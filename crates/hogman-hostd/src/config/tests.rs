@@ -9,7 +9,7 @@ use super::secret_io::CONFIG_TMP_NONCE;
 use super::*;
 use crate::HostdError;
 use crate::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
-use crate::ssrf::{IdentityHeaderConfig, UpstreamPolicy};
+use crate::ssrf::UpstreamPolicy;
 
 #[test]
 fn validates_share_fqdn_and_scope_consistency() {
@@ -20,12 +20,8 @@ fn validates_share_fqdn_and_scope_consistency() {
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     assert!(root_ok.validate("pens.example", &policy).is_ok());
 
@@ -34,10 +30,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         fqdn: "app--team--mypen.pens.example".to_owned(),
         scope: ShareScope::RootPen,
         target: root_ok.target.clone(),
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     assert!(mismatch.validate("pens.example", &policy).is_err());
 
@@ -47,12 +40,8 @@ fn validates_share_fqdn_and_scope_consistency() {
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     assert!(imds_target.validate("pens.example", &policy).is_err());
 
@@ -62,10 +51,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         fqdn: "share--pen.p.hogpen.network".to_owned(),
         scope: ShareScope::RootPen,
         target: root_ok.target.clone(),
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     assert!(prod_root.validate(crate::DEFAULT_PEN_APEX, &policy).is_ok());
 
@@ -73,10 +59,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         fqdn: "a.share--pen.p.hogpen.network".to_owned(),
         scope: ShareScope::RootPen,
         target: root_ok.target,
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     assert!(
         prod_multilabel
@@ -128,17 +111,17 @@ fn unix_socket_peer_cred_policy_defaults_to_sealed_uid_and_rejects_none_none() {
 
 #[test]
 fn enforces_d92_game_port_restrictions_and_loopback_default() {
-    let default_policy = UpstreamPolicy::default();
-    assert!(!default_policy.allow_lan_upstreams);
+    let default_policy = TargetValidationPolicy::default();
+    assert!(default_policy.allow_lan);
+    let loopback_policy = TargetValidationPolicy {
+        allow_lan: false,
+        ..Default::default()
+    };
 
     // Privileged ports (< 1024) must be rejected.
     for port in [0u16, 1, 22, 80, 443, 1023] {
-        let target = UpstreamTarget::Game {
-            protocol: GameProtocol::TcpUdp,
-            target: SocketAddr::from(([127, 0, 0, 1], port)),
-        };
         assert!(
-            validate_upstream_target(&target, &default_policy).is_err(),
+            validate_game_target("tcp_udp", &format!("127.0.0.1:{port}"), &default_policy).is_err(),
             "privileged/zero game port {port} must be rejected"
         );
     }
@@ -148,40 +131,37 @@ fn enforces_d92_game_port_restrictions_and_loopback_default() {
         22u16, 445, 1433, 1521, 2049, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 11211,
         27017,
     ] {
-        let target = UpstreamTarget::Game {
-            protocol: GameProtocol::TcpUdp,
-            target: SocketAddr::from(([127, 0, 0, 1], port)),
-        };
         assert!(
-            validate_upstream_target(&target, &default_policy).is_err(),
+            validate_game_target("tcp_udp", &format!("127.0.0.1:{port}"), &default_policy).is_err(),
             "D-92 denylisted game port {port} must be rejected"
         );
     }
 
     // Standard game ports on loopback must succeed under default policy.
     for port in [25565u16, 7777, 2456, 27015] {
-        let target = UpstreamTarget::Game {
-            protocol: GameProtocol::TcpUdp,
-            target: SocketAddr::from(([127, 0, 0, 1], port)),
-        };
         assert!(
-            validate_upstream_target(&target, &default_policy).is_ok(),
+            validate_game_target("tcp_udp", &format!("127.0.0.1:{port}"), &default_policy).is_ok(),
             "game port {port} on 127.0.0.1 must succeed"
         );
     }
 
-    // LAN game targets are rejected by default (allow_lan_upstreams = false)
-    // and permitted only when explicitly opted in.
-    let lan_game = UpstreamTarget::Game {
-        protocol: GameProtocol::Udp,
-        target: SocketAddr::from(([192, 168, 1, 20], 2456)),
-    };
-    assert!(validate_upstream_target(&lan_game, &default_policy).is_err());
-    let lan_policy = UpstreamPolicy {
-        allow_lan_upstreams: true,
-        allow_public_upstreams: false,
-    };
-    assert!(validate_upstream_target(&lan_game, &lan_policy).is_ok());
+    // LAN game targets are rejected when allow_lan = false
+    // and permitted under default_policy (allow_lan = true).
+    assert!(validate_game_target("udp", "192.168.1.20:2456", &loopback_policy).is_err());
+    assert!(validate_game_target("udp", "192.168.1.20:2456", &default_policy).is_ok());
+
+    // parse_spki_sha256_pin accepts optional case-insensitive "sha256:" prefix.
+    let hex64 = "ab".repeat(32);
+    assert_eq!(parse_spki_sha256_pin(&hex64).unwrap(), [0xAB; 32]);
+    assert_eq!(
+        parse_spki_sha256_pin(&format!("sha256:{hex64}")).unwrap(),
+        [0xAB; 32]
+    );
+    assert_eq!(
+        parse_spki_sha256_pin(&format!("SHA256:{hex64}")).unwrap(),
+        [0xAB; 32]
+    );
+    assert!(parse_spki_sha256_pin("sha256:short").is_err());
 }
 
 fn base_test_config(key_hex: &str) -> HostdConfig {
@@ -330,49 +310,31 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
         scope: ShareScope::RootPen,
         target: UpstreamTarget::UnixSocket {
             path: PathBuf::from("/run/hogman-in/app.sock"),
-            upstream_host: Some("127.0.0.1:8080".to_owned()),
             access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
             peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     }];
     assert!(cfg.validate().is_ok());
 
-    // TCP Http, Https, StaticFolder, and Game targets MUST all be rejected in sealed mode.
+    // TCP Http, Https, and StaticFolder targets MUST all be rejected in sealed mode.
     for bad_target in [
         UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
-            upstream_host: None,
         },
         UpstreamTarget::Https {
             url: Url::parse("https://127.0.0.1:8443").unwrap(),
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
+            tls_pin: None,
         },
         UpstreamTarget::StaticFolder {
             root_dir: PathBuf::from("/var/www"),
-            allow_directory_listing: false,
-            download_only: false,
-            trusted_site: false,
-        },
-        UpstreamTarget::Game {
-            protocol: GameProtocol::TcpUdp,
-            target: SocketAddr::from(([127, 0, 0, 1], 25565)),
         },
     ] {
         cfg.shares = vec![ShareConfig {
             fqdn: "bad--mypen.pens.example".to_owned(),
             scope: ShareScope::RootPen,
             target: bad_target,
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }];
         assert!(
             cfg.validate().is_err(),
@@ -713,12 +675,12 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
     #[cfg(any(unix, windows))]
     {
         assert!(validate_folder_target(&real_dir, &policy).is_ok());
-        assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_ok());
+        assert!(crate::folder::ConfinedFolderServer::open(&real_dir).is_ok());
     }
     #[cfg(not(any(unix, windows)))]
     {
         assert!(validate_folder_target(&real_dir, &policy).is_err());
-        assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_err());
+        assert!(crate::folder::ConfinedFolderServer::open(&real_dir).is_err());
     }
 
     // Relative, empty, root, missing, file, and '..'/'.' traversal paths are rejected.
@@ -740,7 +702,7 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
             "symlinked share root must be refused"
         );
         assert!(
-            crate::folder::ConfinedFolderServer::open(&link_root, false).is_err(),
+            crate::folder::ConfinedFolderServer::open(&link_root).is_err(),
             "ConfinedFolderServer::open must refuse symlinked share root"
         );
 
@@ -772,7 +734,7 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
             "NTFS junction share root must be refused"
         );
         assert!(
-            crate::folder::ConfinedFolderServer::open(&junction_root, false).is_err(),
+            crate::folder::ConfinedFolderServer::open(&junction_root).is_err(),
             "ConfinedFolderServer::open must refuse NTFS junction share root"
         );
         assert!(
@@ -1078,11 +1040,10 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     );
     assert!(LocalSharesFile::load_from_file(&shares_path).is_err());
 
-    // 2. Round-trip save (0600) + load + to_share_configs for Web, Folder, and Game.
+    // 2. Round-trip save (0600) + load + to_share_configs for Web and Folder (v2).
     let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
     file.upsert_share(LocalShareSpec::web("app", "http://127.0.0.1:8080"));
-    file.upsert_share(LocalShareSpec::folder("docs", &folder_root, true));
-    file.upsert_share(LocalShareSpec::game("mcsrv", "tcp_udp", "localhost:25565"));
+    file.upsert_share(LocalShareSpec::folder("docs", &folder_root));
     file.save_to_file(&shares_path).unwrap();
 
     let saved_mode = std::fs::symlink_metadata(&shares_path)
@@ -1096,10 +1057,9 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     assert_eq!(loaded, file);
     let policy = TargetValidationPolicy::default();
     let configs = loaded.to_share_configs("pens.example", &policy).unwrap();
-    assert_eq!(configs.len(), 3);
+    assert_eq!(configs.len(), 2);
     assert_eq!(configs[0].fqdn, "app--mypen.pens.example");
     assert_eq!(configs[1].fqdn, "docs--mypen.pens.example");
-    assert_eq!(configs[2].fqdn, "mcsrv--mypen.pens.example");
 
     // 3. Mode 0400 is permitted; 0644, 0640, and 0700 (owner exec bit) MUST fail closed!
     std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o400)).unwrap();
@@ -1158,15 +1118,19 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(LocalSharesFile::load_from_file(&oversized).is_err());
 
-    // 7. Unsupported schema version & duplicate FQDN fail closed!
+    // 7. Unsupported schema version (including legacy v1) & duplicate FQDN fail closed!
     let bad_ver = dir.join("bad-ver.json");
     write_strict_owner_file(
         &bad_ver,
-        br#"{"version": 2, "shares": []}"#,
+        br#"{"version": 1, "shares": []}"#,
         MAX_LOCAL_SHARES_FILE_BYTES,
     )
     .unwrap();
-    assert!(LocalSharesFile::load_from_file(&bad_ver).is_err());
+    let v1_err = LocalSharesFile::load_from_file(&bad_ver).unwrap_err();
+    assert!(
+        v1_err.to_string().contains("version 1") && v1_err.to_string().contains("hogman apply"),
+        "v1 shares.json must fail closed with actionable migration hint, got: {v1_err}"
+    );
 
     let dup_file = LocalSharesFile::new(
         Some("mypen".to_owned()),
@@ -1462,12 +1426,8 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     });
     assert!(wrong_share_slug.validate().is_err());
 
@@ -1479,71 +1439,17 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
 
 #[test]
 fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_trusted_site() {
-    // Pre-v0.2.1 JSON omitting `download_only` MUST default to `download_only: true` and
-    // `trusted_site: false` so upgraded shares keep their original sandboxed-download posture.
-    let legacy_target: UpstreamTarget =
-        serde_json::from_str(r#"{"kind": "static_folder", "root_dir": "/tmp/legacy"}"#)
-            .expect("StaticFolder JSON with omitted booleans must deserialize");
+    // v0.2.15 slim StaticFolder contains only `root_dir` (opinionated safe-browsing mode).
+    let folder_target: UpstreamTarget =
+        serde_json::from_str(r#"{"kind": "static_folder", "root_dir": "/tmp/site"}"#)
+            .expect("slim StaticFolder JSON must deserialize");
     assert_eq!(
-        legacy_target,
-        UpstreamTarget::StaticFolder {
-            root_dir: PathBuf::from("/tmp/legacy"),
-            allow_directory_listing: true,
-            download_only: true,
-            trusted_site: false,
-        }
-    );
-
-    // Explicit `download_only: false` round-trips and explicitly serializes `"download_only":false`.
-    let site_target: UpstreamTarget = serde_json::from_str(
-        r#"{"kind": "static_folder", "root_dir": "/tmp/site", "download_only": false}"#,
-    )
-    .expect("StaticFolder JSON with explicit download_only=false must deserialize");
-    assert_eq!(
-        site_target,
+        folder_target,
         UpstreamTarget::StaticFolder {
             root_dir: PathBuf::from("/tmp/site"),
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: false,
         }
     );
-    let ser_site = serde_json::to_string(&site_target).unwrap();
-    assert!(
-        ser_site.contains("\"download_only\":false"),
-        "download_only=false must serialize explicitly, got: {ser_site}"
-    );
-    assert!(
-        !ser_site.contains("trusted_site"),
-        "trusted_site=false should be omitted from JSON, got: {ser_site}"
-    );
-
-    // Explicit `trusted_site: true` requires `download_only: false`; conflicting combination fails closed.
-    let trusted_target: UpstreamTarget = serde_json::from_str(
-        r#"{"kind": "static_folder", "root_dir": "/tmp/trusted", "download_only": false, "trusted_site": true}"#,
-    )
-    .expect("StaticFolder JSON with download_only=false and trusted_site=true must deserialize");
-    assert_eq!(
-        trusted_target,
-        UpstreamTarget::StaticFolder {
-            root_dir: PathBuf::from("/tmp/trusted"),
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: true,
-        }
-    );
-    assert!(validate_upstream_target(&trusted_target, &UpstreamPolicy::default()).is_ok());
-
-    let conflict_target = UpstreamTarget::StaticFolder {
-        root_dir: PathBuf::from("/tmp/conflict"),
-        allow_directory_listing: true,
-        download_only: true,
-        trusted_site: true,
-    };
-    assert!(
-        validate_upstream_target(&conflict_target, &UpstreamPolicy::default()).is_err(),
-        "download_only && trusted_site must fail validation"
-    );
+    assert!(validate_upstream_target(&folder_target, &UpstreamPolicy::default()).is_ok());
 
     let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
@@ -1553,36 +1459,32 @@ fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_truste
     std::fs::create_dir_all(&dir).unwrap();
     let dir_json = serde_json::to_string(&dir).unwrap();
 
+    // v2 shares.json accepts slim folder entry and rejects removed v1 folder flags fail-closed.
     let shares_json = format!(
-        r#"{{"version": 1, "pen_slug": "mypen", "shares": [
-            {{"slug": "legacy", "kind": "folder", "root_dir": {dir_json}}},
-            {{"slug": "site", "kind": "folder", "root_dir": {dir_json}, "download_only": false}},
-            {{"slug": "trusted", "kind": "folder", "root_dir": {dir_json}, "download_only": false, "trusted_site": true}}
+        r#"{{"version": 2, "pen_slug": "mypen", "shares": [
+            {{"slug": "site", "kind": "folder", "root_dir": {dir_json}}}
         ]}}"#
     );
     let parsed: LocalSharesFile = serde_json::from_str(&shares_json)
-        .expect("LocalSharesFile JSON with legacy and v0.2.1 folder entries must deserialize");
-    assert!(parsed.shares[0].allow_directory_listing);
-    assert!(
-        parsed.shares[0].download_only,
-        "legacy entry without download_only must default to true"
-    );
-    assert!(!parsed.shares[0].trusted_site);
+        .expect("v2 LocalSharesFile folder entry must deserialize");
+    assert_eq!(parsed.shares.len(), 1);
+    assert_eq!(parsed.shares[0].kind, LocalShareKind::Folder);
 
-    assert!(parsed.shares[1].allow_directory_listing);
-    assert!(!parsed.shares[1].download_only);
-    assert!(!parsed.shares[1].trusted_site);
-
-    assert!(parsed.shares[2].allow_directory_listing);
-    assert!(!parsed.shares[2].download_only);
-    assert!(parsed.shares[2].trusted_site);
-
-    let serialized_site = serde_json::to_string(&parsed.shares[1]).unwrap();
-    assert!(
-        serialized_site.contains("\"download_only\":false"),
-        "LocalShareSpec with download_only=false must serialize explicitly, got: {serialized_site}"
-    );
-    assert!(!serialized_site.contains("trusted_site"));
+    for removed_flag in [
+        r#""download_only": true"#,
+        r#""trusted_site": true"#,
+        r#""allow_directory_listing": false"#,
+    ] {
+        let bad_json = format!(
+            r#"{{"version": 2, "pen_slug": "mypen", "shares": [
+                {{"slug": "site", "kind": "folder", "root_dir": {dir_json}, {removed_flag}}}
+            ]}}"#
+        );
+        assert!(
+            serde_json::from_str::<LocalSharesFile>(&bad_json).is_err(),
+            "removed v1 folder flag {removed_flag} must be rejected in v2 shares.json"
+        );
+    }
 
     #[cfg(any(unix, windows))]
     {
@@ -1591,56 +1493,9 @@ fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_truste
             .expect("to_share_configs must succeed");
         assert!(matches!(
             configs[0].target,
-            UpstreamTarget::StaticFolder {
-                allow_directory_listing: true,
-                download_only: true,
-                trusted_site: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            configs[1].target,
-            UpstreamTarget::StaticFolder {
-                allow_directory_listing: true,
-                download_only: false,
-                trusted_site: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            configs[2].target,
-            UpstreamTarget::StaticFolder {
-                allow_directory_listing: true,
-                download_only: false,
-                trusted_site: true,
-                ..
-            }
+            UpstreamTarget::StaticFolder { .. }
         ));
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let err = parsed
-            .to_share_configs("pens.example", &TargetValidationPolicy::default())
-            .expect_err("folder shares must fail closed on unsupported platforms");
-        assert!(
-            err.to_string().contains("not supported"),
-            "unexpected unsupported-platform folder error: {err}"
-        );
-    }
-
-    // Conflicting `download_only: true` + `trusted_site: true` in LocalShareSpec fails closed.
-    let bad_spec = LocalShareSpec::folder("bad", &dir, true)
-        .with_download_only(true)
-        .with_trusted_site(true);
-    assert!(
-        bad_spec
-            .to_share_config(
-                Some("mypen"),
-                "pens.example",
-                &TargetValidationPolicy::default()
-            )
-            .is_err()
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1656,10 +1511,9 @@ fn local_share_spec_and_share_config_direct_only_roundtrip_and_game_rejection() 
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 1. Default direct_only is false and omitted during serialization; legacy JSON without
-    //    direct_only deserializes as false.
-    let legacy_json = r#"{
-        "version": 1,
+    // 1. Default direct_only is false and omitted during serialization.
+    let v2_json = r#"{
+        "version": 2,
         "pen_slug": "mypen",
         "shares": [
             {
@@ -1675,7 +1529,7 @@ fn local_share_spec_and_share_config_direct_only_roundtrip_and_game_rejection() 
             }
         ]
     }"#;
-    let parsed: LocalSharesFile = serde_json::from_str(legacy_json).unwrap();
+    let parsed: LocalSharesFile = serde_json::from_str(v2_json).unwrap();
     assert!(!parsed.shares[0].direct_only);
     assert!(parsed.shares[1].direct_only);
 
@@ -1699,7 +1553,7 @@ fn local_share_spec_and_share_config_direct_only_roundtrip_and_game_rejection() 
     // 2. Folder share with direct_only=true succeeds on Unix.
     #[cfg(unix)]
     {
-        let folder_spec = LocalShareSpec::folder("drops", &dir, true).with_direct_only(true);
+        let folder_spec = LocalShareSpec::folder("drops", &dir).with_direct_only(true);
         let folder_cfg = folder_spec
             .to_share_config(
                 Some("mypen"),
@@ -1710,183 +1564,77 @@ fn local_share_spec_and_share_config_direct_only_roundtrip_and_game_rejection() 
         assert!(folder_cfg.direct_only);
     }
 
-    // 3. Game share with direct_only=true fails closed in BOTH LocalShareSpec and ShareConfig!
-    let bad_game_spec =
-        LocalShareSpec::game("mcsrv", "tcp", "127.0.0.1:25565").with_direct_only(true);
-    let err = bad_game_spec
-        .to_share_config(
-            Some("mypen"),
-            "pens.example",
-            &TargetValidationPolicy::default(),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("game shares are already direct-only"),
-        "unexpected LocalShareSpec game+direct_only error: {err}"
-    );
-
-    let bad_game_cfg = ShareConfig {
-        fqdn: "mcsrv--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
-        target: UpstreamTarget::Game {
-            protocol: GameProtocol::Tcp,
-            target: "127.0.0.1:25565".parse().unwrap(),
-        },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-        direct_only: true,
-        forwarded_headers: true,
-    };
-    let err2 = bad_game_cfg
-        .validate("pens.example", &UpstreamPolicy::default())
-        .unwrap_err();
-    assert!(
-        err2.to_string().contains("game shares are already direct-only"),
-        "unexpected ShareConfig game+direct_only error: {err2}"
-    );
+    // 3. Game share kind is retired from shares.json v2 and rejected fail-closed.
+    let retired_game_json = r#"{
+        "version": 2,
+        "pen_slug": "mypen",
+        "shares": [
+            {
+                "slug": "mcsrv",
+                "kind": "game",
+                "game_proto": "tcp",
+                "backend_addr": "127.0.0.1:25565"
+            }
+        ]
+    }"#;
+    assert!(serde_json::from_str::<LocalSharesFile>(retired_game_json).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn forwarded_headers_serde_roundtrip_and_fail_closed_on_folder_and_game() {
-    let dir = std::env::temp_dir().join(format!(
-        "hm-fwd-hdr-cfg-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let folder_root = dir.join("drops");
-    std::fs::create_dir_all(&folder_root).unwrap();
-
-    // 1. ShareConfig defaults to forwarded_headers = true and omits it when true.
-    let web_cfg = ShareConfig {
-        fqdn: "app--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
-        target: UpstreamTarget::Http {
-            url: Url::parse("http://127.0.0.1:8080").unwrap(),
-            upstream_host: None,
-        },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-        direct_only: false,
-        forwarded_headers: true,
-    };
-    let web_cfg_json = serde_json::to_string(&web_cfg).unwrap();
-    assert!(
-        !web_cfg_json.contains("forwarded_headers"),
-        "ShareConfig with default forwarded_headers=true must omit key: {web_cfg_json}"
-    );
-    let legacy_decoded: ShareConfig = serde_json::from_str(&web_cfg_json).unwrap();
-    assert!(legacy_decoded.forwarded_headers);
-
-    let mut opt_out_cfg = web_cfg.clone();
-    opt_out_cfg.forwarded_headers = false;
-    let opt_out_json = serde_json::to_string(&opt_out_cfg).unwrap();
-    assert!(opt_out_json.contains("\"forwarded_headers\":false"));
-    let opt_out_decoded: ShareConfig = serde_json::from_str(&opt_out_json).unwrap();
-    assert!(!opt_out_decoded.forwarded_headers);
-
-    // Existing Folder & Game ShareConfigs deserialize forwarded_headers=true and still validate!
-    let folder_cfg = ShareConfig {
-        fqdn: "files--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
-        target: UpstreamTarget::StaticFolder {
-            root_dir: folder_root.clone(),
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: false,
-        },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-        direct_only: false,
-        forwarded_headers: true,
-    };
-    folder_cfg
-        .validate("pens.example", &UpstreamPolicy::default())
-        .expect("Folder ShareConfig with default forwarded_headers=true must remain valid");
-
-    let game_cfg = ShareConfig {
-        fqdn: "mcsrv--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
-        target: UpstreamTarget::Game {
-            protocol: GameProtocol::Tcp,
-            target: "127.0.0.1:25565".parse().unwrap(),
-        },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-        direct_only: false,
-        forwarded_headers: true,
-    };
-    game_cfg
-        .validate("pens.example", &UpstreamPolicy::default())
-        .expect("Game ShareConfig with default forwarded_headers=true must remain valid");
-
-    // 2. LocalShareSpec Web: default omits forwarded_headers; with_forwarded_headers(false) stores Some(false).
-    let default_web = LocalShareSpec::web("app", "http://127.0.0.1:8080");
-    assert_eq!(default_web.forwarded_headers, None);
-    let default_web_json = serde_json::to_string(&default_web).unwrap();
-    assert!(
-        !default_web_json.contains("forwarded_headers"),
-        "default Web LocalShareSpec must stay byte-identical and omit forwarded_headers"
-    );
-    let converted_default = default_web
-        .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
+    // v0.2.15 slim ShareConfig / LocalShareSpec always apply opinionated web defaults
+    // (always-on X-Forwarded-Proto/Host, always-strip Set-Cookie, loopback/UDS-only identity)
+    // and reject removed v1 web knobs in shares.json v2 fail-closed.
+    let pin = format!("sha256:{}", "ab".repeat(32));
+    let https_spec = LocalShareSpec::web("secure", "https://127.0.0.1:8443")
+        .with_tls_pin(Some(pin.clone()));
+    let https_cfg = https_spec
+        .to_share_config(
+            Some("mypen"),
+            "pens.example",
+            &TargetValidationPolicy::default(),
+        )
         .unwrap();
-    assert!(converted_default.forwarded_headers);
-
-    let reenabled_web = LocalShareSpec::web("app", "http://127.0.0.1:8080")
-        .with_forwarded_headers(false)
-        .with_forwarded_headers(true);
-    assert_eq!(reenabled_web.forwarded_headers, None);
-
-    let opt_out_web = LocalShareSpec::web("app", "http://127.0.0.1:8080").with_forwarded_headers(false);
-    assert_eq!(opt_out_web.forwarded_headers, Some(false));
-    let opt_out_web_json = serde_json::to_string(&opt_out_web).unwrap();
-    assert!(opt_out_web_json.contains("\"forwarded_headers\":false"));
-    let round_tripped_web: LocalShareSpec = serde_json::from_str(&opt_out_web_json).unwrap();
-    assert_eq!(round_tripped_web.forwarded_headers, Some(false));
-    let converted_opt_out = round_tripped_web
-        .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
-        .unwrap();
-    assert!(!converted_opt_out.forwarded_headers);
-
-    // Explicit Some(true) from hand-edited JSON on Web also succeeds cleanly.
-    let mut explicit_true_web = LocalShareSpec::web("app", "http://127.0.0.1:8080");
-    explicit_true_web.forwarded_headers = Some(true);
-    let explicit_true_json = serde_json::to_string(&explicit_true_web).unwrap();
-    let parsed_true: LocalShareSpec = serde_json::from_str(&explicit_true_json).unwrap();
-    assert_eq!(parsed_true.forwarded_headers, Some(true));
-    assert!(
-        parsed_true
-            .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
-            .unwrap()
-            .forwarded_headers
+    assert_eq!(
+        https_cfg.target,
+        UpstreamTarget::Https {
+            url: Url::parse("https://127.0.0.1:8443").unwrap(),
+            tls_pin: Some(pin.clone()),
+        }
     );
 
-    // 3. Folder and Game LocalShareSpec fail closed if forwarded_headers is Some(true) OR Some(false).
-    for val in [true, false] {
-        let mut bad_folder = LocalShareSpec::folder("files", &folder_root, true);
-        bad_folder.forwarded_headers = Some(val);
-        let err = bad_folder
-            .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("forwarded_headers is only valid on web shares"),
-            "folder with forwarded_headers={val} error: {err}"
+    // http:// share with tls_pin fails closed.
+    let bad_http = LocalShareSpec::web("plain", "http://127.0.0.1:8080").with_tls_pin(Some(pin));
+    assert!(
+        bad_http
+            .to_share_config(
+                Some("mypen"),
+                "pens.example",
+                &TargetValidationPolicy::default(),
+            )
+            .is_err()
+    );
+
+    // Removed v1 web fields in v2 shares.json fail closed (deny_unknown_fields).
+    for removed in [
+        r#""forwarded_headers": false"#,
+        r#""set_cookie_guard": "reject""#,
+        r#""identity_headers": {"enabled": true}"#,
+        r#""upstream_host": "example.local""#,
+        r#""upstream_ca_pem": "/tmp/ca.pem""#,
+        r#""upstream_cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#,
+        r#""upstream_server_name": "example.local""#,
+    ] {
+        let raw = format!(
+            r#"{{"version": 2, "pen_slug": "mypen", "shares": [
+                {{"slug": "app", "kind": "web", "upstream_url": "http://127.0.0.1:8080", {removed}}}
+            ]}}"#
         );
-
-        let mut bad_game = LocalShareSpec::game("mcsrv", "tcp", "127.0.0.1:25565");
-        bad_game.forwarded_headers = Some(val);
-        let err = bad_game
-            .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
-            .unwrap_err();
         assert!(
-            err.to_string().contains("forwarded_headers is only valid on web shares"),
-            "game with forwarded_headers={val} error: {err}"
+            serde_json::from_str::<LocalSharesFile>(&raw).is_err(),
+            "removed v1 web field {removed} must be rejected in v2 shares.json"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

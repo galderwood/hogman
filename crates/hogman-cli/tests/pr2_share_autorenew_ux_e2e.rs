@@ -30,7 +30,7 @@ use hogman_cli::game_client::{
 #[cfg(unix)]
 use hogman_cli::ops::load_cert_status_file_optional;
 use hogman_cli::ops::{
-    default_cert_status_path, default_shares_file_path, parse_pen_target, resolve_game_share,
+    default_cert_status_path, default_shares_file_path, resolve_connect_target_with_tofu,
 };
 use hogman_cli::state::{ClientStore, open_device_keychains};
 use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
@@ -394,37 +394,40 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     .await
     .expect("hostd must live-reload photos folder route via SIGHUP");
 
-    // 5. 1-command Game share NEVER waits for a cert and prints `Ready: hogman game connect ...`!
+    // 5. 1-command UDP+TCP listener via `hogman listen` NEVER waits for a cert and prints `hogman connect`!
     let (ok_game, out_game, err_game) = run_hogman(
         &host_dir,
         &[
             "--allow-insecure-http",
-            "share",
+            "listen",
             "valheim",
             "127.0.0.1:2456",
-            "--game",
+            "--proto",
             "tcp_udp",
+            "--allow",
+            "all",
             "--pen",
             "homelab",
         ],
         &[],
     )
     .await;
-    assert!(ok_game, "game share failed:\n{out_game}\n{err_game}");
+    assert!(ok_game, "udp listener failed:\n{out_game}\n{err_game}");
     assert!(
         !out_game.contains("Waiting for HTTPS certificate"),
-        "game share must NEVER wait for HTTPS cert:\n{out_game}"
+        "listener must NEVER wait for HTTPS cert:\n{out_game}"
     );
     assert!(
-        out_game.contains("Ready: hogman game connect --pen homelab valheim"),
-        "expected game connect command, got:\n{out_game}"
+        out_game.contains("hogman connect --pen homelab valheim"),
+        "expected connect command, got:\n{out_game}"
     );
 
     // 6. Verify `hogman share list`, `hogman doctor`, and `AdminShareView` all surface validated cert_status.json!
+    //    (Web + Folder shares live in `share list`; `valheim` lives on the listener/connect plane!)
     let host_list =
         run_hogman_json(&host_dir, &["--json", "share", "list", "--pen", "homelab"]).await;
     let host_shares = host_list["shares"].as_array().unwrap();
-    assert_eq!(host_shares.len(), 3);
+    assert_eq!(host_shares.len(), 2);
     let immich_row = host_shares
         .iter()
         .find(|s| s["share_slug"] == "immich")
@@ -436,13 +439,8 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         .unwrap();
     assert_eq!(photos_row["cert_status"]["state"], "rate_limited");
     assert_eq!(photos_row["cert_status"]["scope"], "pen");
-    let game_row = host_shares
-        .iter()
-        .find(|s| s["share_slug"] == "valheim")
-        .unwrap();
-    assert!(game_row["cert_status"].is_null());
 
-    // Client Bob syncs from MockRegistry and discovers all 3 encrypted SignedHostShares!
+    // Client Bob syncs from MockRegistry and discovers the 2 HTTPS shares (+ valheim listener)!
     let _ = run_hogman_json(
         &client_dir,
         &[
@@ -459,7 +457,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         &["--json", "share", "list", "--pen", "homelab"],
     )
     .await;
-    assert_eq!(bob_list["shares"].as_array().unwrap().len(), 3);
+    assert_eq!(bob_list["shares"].as_array().unwrap().len(), 2);
 
     // Doctor surfaces RateLimited cert_status warning!
     let doc_report = run_doctor(&DoctorConfig {
@@ -536,7 +534,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         &["--json", "share", "list", "--pen", "homelab"],
     )
     .await;
-    assert_eq!(bob_after["shares"].as_array().unwrap().len(), 2);
+    assert_eq!(bob_after["shares"].as_array().unwrap().len(), 1);
 
     cancel_hostd.cancel();
     let _ = hostd_run.await;
@@ -1177,14 +1175,13 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     let backend_port = backend_tcp.local_addr().unwrap().port();
     let backend_addr = format!("127.0.0.1:{backend_port}");
 
-    // Publish game share via `hogman.toml` + `hogman apply` with advisory `default_port`!
-    let occupied_advisory = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let advisory_port = occupied_advisory.local_addr().unwrap().port();
+    // Publish TCP+UDP listener via 11-field `hogman.toml` + `hogman apply` (advisory `default_port`
+    // is derived automatically from `target`'s port when >= 1024 and non-denylist)!
     let game_manifest = tmp.join("game-share.toml");
     std::fs::write(
         &game_manifest,
         format!(
-            "version = 1\n\n[pens.gamepen.shares.mcsrv]\nkind = \"game\"\nproto = \"tcp\"\ntarget = \"{backend_addr}\"\ndefault_port = {advisory_port}\n"
+            "version = 1\n\n[pens.gamepen.listeners.mcsrv]\ntarget = \"{backend_addr}\"\nproto = \"tcp_udp\"\nallow = \"all\"\n"
         ),
     )
     .unwrap();
@@ -1199,9 +1196,9 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
         ],
     )
     .await;
-    assert_eq!(apply_game["ok"], true, "apply game share failed: {apply_game}");
+    assert_eq!(apply_game["ok"], true, "apply listener failed: {apply_game}");
 
-    // Start live `HostdServer` reading `shares.json`!
+    // Start live `HostdServer` reading `streams.json`!
     let hostd_cfg_path = tmp.join("hostd.json");
     let hostd_key_path = tmp.join("hostd.key");
     let _ = run_hogman_json(
@@ -1236,7 +1233,7 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
         tokio::spawn(async move { srv.run(c).await })
     };
 
-    // Player syncs and resolves `mc` via `resolve_game_share`!
+    // Player syncs and resolves `mcsrv` via TOFU `resolve_connect_target_with_tofu`!
     let _ = run_hogman_json(
         &client_dir,
         &[
@@ -1249,23 +1246,26 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     )
     .await;
     let mut client_store = ClientStore::open(client_dir.clone()).unwrap();
+    let client_rec = client_store.find_by_slug("gamepen").unwrap().clone();
     let client_state = client_store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let resolved = resolve_game_share(
-        &client_store,
+    let resolved = resolve_connect_target_with_tofu(
+        Some(&mut client_store),
         &client_state,
-        &parse_pen_target("gamepen").unwrap(),
+        &client_rec,
         "mcsrv",
-        unix_now(),
+        None,
     )
-    .expect("player must resolve verified game share mcsrv");
-    assert_eq!(resolved.host_pubkey, host_pk);
+    .expect("player must resolve verified listener mcsrv");
+    assert_eq!(resolved.service.host_peer_id, host_pk);
+    let resolved_fqdn = resolved.service.game_fqdn.clone().expect("game fqdn");
     assert_eq!(
-        resolved.fqdn,
+        resolved_fqdn,
         format!("mcsrv--gamepen.{}", hogman_cli::cli::DEFAULT_PEN_APEX)
     );
-    assert_eq!(resolved.default_port, Some(advisory_port));
+    assert_eq!(resolved.service.default_port, Some(backend_port));
 
-    // Start `GameClientTunnel` with busy advisory_default_port -> binds ephemeral 127.0.0.1!
+    // Start `GameClientTunnel` with busy advisory_default_port (`backend_port` is already bound by
+    // `backend_tcp`!) -> binds ephemeral 127.0.0.1 cleanly!
     let client_kc = open_device_keychains(&client_dir).unwrap();
     let seed = hogman_cli::ops::load_or_init_master_seed(&client_kc).unwrap();
     let client_sk = derive_pen_transport_key(&seed, &gid);
@@ -1282,12 +1282,12 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     let bad_tunnel = GameClientTunnel::start_verified(
         client_ep.clone(),
         GameTunnelConfig {
-            share_fqdn: resolved.fqdn.clone(),
+            share_fqdn: resolved_fqdn.clone(),
             host_addr: dial_addr.clone(),
             protocol: GameProtocol::Tcp,
             local_tcp_port: 0,
             local_udp_port: 0,
-            advisory_default_port: resolved.default_port,
+            advisory_default_port: resolved.service.default_port,
             auto_reconnect: false,
             client_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 12345)),
             udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
@@ -1306,12 +1306,12 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     let tunnel = GameClientTunnel::start_verified(
         client_ep.clone(),
         GameTunnelConfig {
-            share_fqdn: resolved.fqdn.clone(),
+            share_fqdn: resolved_fqdn.clone(),
             host_addr: dial_addr,
             protocol: GameProtocol::Tcp,
             local_tcp_port: 0,
             local_udp_port: 0,
-            advisory_default_port: resolved.default_port,
+            advisory_default_port: resolved.service.default_port,
             auto_reconnect: false,
             client_addr: None,
             udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
@@ -1333,7 +1333,7 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     );
     assert_ne!(
         bound_tcp.port(),
-        advisory_port,
+        backend_port,
         "busy advisory port must fall back to ephemeral loopback port"
     );
 
@@ -1347,7 +1347,6 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     client_ep.shutdown().await;
     cancel_hostd.cancel();
     let _ = hostd_task.await;
-    drop(occupied_advisory);
     drop(backend_tcp);
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);

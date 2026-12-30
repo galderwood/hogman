@@ -40,11 +40,11 @@ use hogman_dag::{
     SetDeviceHostOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
     sign_acme_owner_rotate, sign_device_pop, wrap_gmk,
 };
-use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, LogPushItem, send_direct_log_push};
-use hogman_hostd::config::{HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget};
+use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers, LogPushItem, send_direct_log_push};
+use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
-use hogman_hostd::ssrf::{IdentityHeaderConfig, UpstreamPolicy};
+use hogman_hostd::ssrf::UpstreamPolicy;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
 use hogman_net::NetError;
@@ -873,7 +873,7 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
             hogman_hostd::stream_host::StreamServiceSpec::new(
                 "echo-svc",
                 hogman_hostd::stream_host::StreamTarget::LoopbackTcp(tcp_addr),
-                std::collections::HashSet::from([peer_sk.public_key()]),
+                AllowedPeers::Explicit(std::collections::HashSet::from([peer_sk.public_key()])),
             ),
             &hogman_hostd::ssrf::DialGuard::default(),
         )
@@ -910,12 +910,8 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse(&format!("http://{tcp_addr}")).unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }],
         config_path: None,
         shares_file: None,
@@ -944,15 +940,20 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
     });
     router.attach_embedded_host(Arc::clone(&hostd), host_cancel.clone());
 
-    // Live ALPN union must contain BOTH hosting ALPNs AND ALPN_SEND!
+    // Live ALPN union must contain active hosting ALPNs (web + stream + revocation) AND ALPN_SEND,
+    // without advertising ALPN_GAME when no UDP/TCP+UDP game listeners are configured!
     let union_alpns = host_ep.alpns();
-    for expected in [ALPN_WEB, ALPN_GAME, ALPN_STREAM, ALPN_REVOCATION_PUSH, ALPN_SEND] {
+    for expected in [ALPN_WEB, ALPN_STREAM, ALPN_REVOCATION_PUSH, ALPN_SEND] {
         assert!(
             union_alpns.iter().any(|a| a.as_slice() == expected),
             "union must contain {}",
             String::from_utf8_lossy(expected)
         );
     }
+    assert!(
+        !union_alpns.iter().any(|a| a.as_slice() == ALPN_GAME),
+        "web+stream host with zero game listeners must NOT advertise hogman-game/2"
+    );
 
     // 1. Verify ALPN_STREAM routes cleanly through PenInboundRouter -> HostdServer!
     let host_addr = host_ep.local_addr().to_iroh_addr().unwrap();
@@ -1438,12 +1439,8 @@ async fn pen_inbound_router_enforces_256kib_send_clamp_and_routes_alpn_revocatio
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse("http://127.0.0.1:18080").unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }],
         config_path: None,
         shares_file: None,

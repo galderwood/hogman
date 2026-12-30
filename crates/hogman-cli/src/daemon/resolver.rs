@@ -3,7 +3,7 @@
 //! (`C4`, `#4371`, `#4375`, `#4395`), and verified Layer-0 peer gossip extraction for
 //! outgoing `ALPN_WEB` streams.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
@@ -15,7 +15,7 @@ use hogman_net::preamble::{MAX_PREAMBLE_GOSSIP_ENTRY_BYTES, MAX_PREAMBLE_TOTAL_B
 use hogman_net::transport::PeerEndpointAddr;
 
 use crate::blind_proxy::{GossipProvider, ShareHostResolver};
-use crate::ops::{self, ResolvedShareRoute};
+use crate::ops::{self, ResolvedConnectService, ResolvedShareRoute};
 use crate::state::{PenClientRecord, canonical_share_scope_key};
 
 /// Maximum number of recent verified Layer-0 entry CBOR frames carried as peer gossip
@@ -74,11 +74,18 @@ impl VerifiedAuthorityRoutes {
 }
 
 /// Mutable in-memory routing snapshot for a single active pen powered by
-/// [`ops::resolve_effective_pen_shares`].
+/// [`ops::resolve_effective_pen_shares`] and [`ops::resolve_effective_connect_services`].
 #[derive(Debug, Clone, Default)]
 pub struct LivePenRouteTable {
-    /// Fail-closed resolved shares keyed by canonical share scope key (`<slug>`).
+    /// Fail-closed resolved Web/Folder shares keyed by canonical share scope key (`<slug>`).
     pub resolved_shares: HashMap<String, ResolvedShareRoute>,
+    /// Fail-closed resolved `ALPN_STREAM` and `ALPN_GAME` listener services (verified Layer-0
+    /// `is_host_active` + current `gmk_epoch`, zero `CertGrant` required).
+    pub resolved_connect_services: Vec<ResolvedConnectService>,
+    /// Client-side TOFU host pins (`slug -> host_pubkey`) for `hogman connect` / `connects.json`.
+    pub pinned_stream_hosts: BTreeMap<String, Ed25519PublicKey>,
+    /// Listener slugs whose pinned host was revoked/demoted and must not silently re-pin.
+    pub orphaned_stream_slugs: BTreeSet<String>,
     pub allowed_relay_urls: Vec<Url>,
     pub recent_gossip_cbor: Vec<Vec<u8>>,
     pub direct_addrs: HashMap<Ed25519PublicKey, Vec<SocketAddr>>,
@@ -105,6 +112,9 @@ impl LivePenRouteTable {
             .collect();
         Self {
             resolved_shares: map,
+            resolved_connect_services: Vec::new(),
+            pinned_stream_hosts: BTreeMap::new(),
+            orphaned_stream_slugs: BTreeSet::new(),
             allowed_relay_urls,
             recent_gossip_cbor: authority.recent_gossip_cbor,
             direct_addrs,
@@ -115,7 +125,8 @@ impl LivePenRouteTable {
     }
 
     /// Builds a [`LivePenRouteTable`] directly from a verified [`AuthorityState`] and
-    /// [`PenClientRecord`] via [`ops::resolve_effective_pen_shares`].
+    /// [`PenClientRecord`] via [`ops::resolve_effective_pen_shares`] and
+    /// [`ops::resolve_effective_connect_services`].
     pub fn from_verified_state(
         state: &AuthorityState,
         rec: &PenClientRecord,
@@ -124,12 +135,30 @@ impl LivePenRouteTable {
     ) -> Self {
         let authority = VerifiedAuthorityRoutes::from_authority_state(state);
         let shares = ops::resolve_effective_pen_shares(state, rec, now_unix);
-        Self::new(
+        let mut table = Self::new(
             shares,
             rec.allowed_relay_urls.clone(),
             authority,
             direct_addrs,
-        )
+        );
+        table.update_connect_services(
+            ops::resolve_effective_connect_services(state, rec),
+            rec.pinned_stream_hosts.clone(),
+            rec.orphaned_stream_slugs.clone(),
+        );
+        table
+    }
+
+    /// Updates resolved connect services and TOFU host pin state atomically.
+    pub fn update_connect_services(
+        &mut self,
+        services: Vec<ResolvedConnectService>,
+        pinned_stream_hosts: BTreeMap<String, Ed25519PublicKey>,
+        orphaned_stream_slugs: BTreeSet<String>,
+    ) {
+        self.resolved_connect_services = services;
+        self.pinned_stream_hosts = pinned_stream_hosts;
+        self.orphaned_stream_slugs = orphaned_stream_slugs;
     }
 
     /// Updates resolved share routes, allowed relay URLs, and verified Layer-0 authority sets
@@ -161,11 +190,19 @@ impl LivePenRouteTable {
         let authority = VerifiedAuthorityRoutes::from_authority_state(state);
         let shares = ops::resolve_effective_pen_shares(state, rec, now_unix);
         self.update(shares, rec.allowed_relay_urls.clone(), authority);
+        self.update_connect_services(
+            ops::resolve_effective_connect_services(state, rec),
+            rec.pinned_stream_hosts.clone(),
+            rec.orphaned_stream_slugs.clone(),
+        );
     }
 
     /// Clears all routes, authority sets, relays, gossip frames, and direct hints on revocation or freeze.
     pub fn clear(&mut self) {
         self.resolved_shares.clear();
+        self.resolved_connect_services.clear();
+        self.pinned_stream_hosts.clear();
+        self.orphaned_stream_slugs.clear();
         self.allowed_relay_urls.clear();
         self.recent_gossip_cbor.clear();
         self.direct_addrs.clear();

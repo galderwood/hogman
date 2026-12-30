@@ -19,8 +19,9 @@ use hogman_dag::{
 };
 use hogman_hostd::HostdServer;
 use hogman_hostd::config::{
-    HostdConfig, LocalShareSpec, LocalSharesFile, MAX_LOCAL_SHARES_FILE_BYTES, pid_lock_path,
-    read_pid_file, write_strict_owner_file,
+    HostdConfig, LocalAllowedPeers, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
+    LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES, pid_lock_path, read_pid_file,
+    write_strict_owner_file,
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
@@ -398,6 +399,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let state_dir = tmp.0.join("hostd-state");
     fs::create_dir_all(&state_dir).unwrap();
     let shares_path = state_dir.join("shares.json");
+    let streams_path = state_dir.join("streams.json");
     let folder_dir = tmp.0.join("static-docs");
     fs::create_dir_all(&folder_dir).unwrap();
     fs::write(folder_dir.join("hello.txt"), b"folder-payload-v1").unwrap();
@@ -410,10 +412,14 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let fqdn_folder = "files--mypen.pens.example";
     let fqdn_game = "mcsrv--mypen.pens.example";
 
-    // Start with 1 Web share (`app1`).
+    // Start with 1 Web share (`app1`) and empty `streams.json` v2.
     let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
     file.upsert_share(LocalShareSpec::web("app1", format!("http://{up1_addr}")));
     file.save_to_file(&shares_path).unwrap();
+
+    let mut streams_file = LocalStreamsFile::empty();
+    streams_file.pen_slug = Some("mypen".to_owned());
+    streams_file.save_to_file(&streams_path).unwrap();
 
     let (group_id, owner_sk, host_sk, state) = make_test_pen();
     let host_pk = host_sk.public_key();
@@ -423,7 +429,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     cert_resolver.insert_cert(fqdn2, ca.issue_single_san(fqdn2));
     cert_resolver.insert_cert(fqdn_folder, ca.issue_single_san(fqdn_folder));
 
-    let cfg = make_hostd_config(
+    let mut cfg = make_hostd_config(
         group_id,
         &owner_sk,
         &host_sk,
@@ -431,6 +437,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
         Some(shares_path.clone()),
         Some(state_dir.join("custom.pid")),
     );
+    cfg.streams_file = Some(streams_path.clone());
     let hostd = HostdServer::start(cfg, state, Arc::clone(&cert_resolver))
         .await
         .expect("start hostd with initial share");
@@ -443,17 +450,27 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert_eq!(st2_before, StatusCode::NOT_FOUND);
     assert!(!hostd.game_host().has_share(fqdn_game));
 
-    // 2. Add app2 (Web), files (Folder), and mc (Game) -> reload_shares() returns Ok(4)!
+    // 2. Add app2 (Web) and files (Folder) to shares.json v2, and mcsrv (tcp_udp) to streams.json v2!
     file.upsert_share(LocalShareSpec::web("app2", format!("http://{up2_addr}")));
-    file.upsert_share(LocalShareSpec::folder("files", &folder_dir, false));
-    file.upsert_share(LocalShareSpec::game("mcsrv", "tcp_udp", "localhost:25565"));
+    file.upsert_share(LocalShareSpec::folder("files", &folder_dir));
     file.save_to_file(&shares_path).unwrap();
+
+    streams_file.upsert_stream(LocalStreamSpec::tcp_udp(
+        "mcsrv",
+        "127.0.0.1:25565".parse().unwrap(),
+        LocalAllowedPeers::All,
+    ));
+    streams_file.save_to_file(&streams_path).unwrap();
 
     let new_count = hostd
         .reload_shares()
         .await
         .expect("valid reload_shares must succeed");
-    assert_eq!(new_count, 4);
+    assert_eq!(new_count, 3);
+    hostd
+        .reload_streams_from_file()
+        .await
+        .expect("valid reload_streams_from_file must succeed");
 
     let (st1, body1) = send_https_get(&hostd, &ca, host_pk, fqdn1, "/").await;
     assert_eq!(st1, StatusCode::OK);
@@ -466,7 +483,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert_eq!(body_dir, "folder-payload-v1");
     assert!(hostd.game_host().has_share(fqdn_game));
 
-    // 3. Invalid edits MUST fail closed WITHOUT dropping any of the 4 existing live shares!
+    // 3. Invalid edits MUST fail closed WITHOUT dropping any of the existing live shares/listeners!
     let self_port = *hostd
         .forbidden_self_ports()
         .first()
@@ -493,10 +510,13 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
         "reload targeting hostd's own bound port {self_port} MUST fail closed"
     );
 
-    // 3c. Bad game protocol
-    let mut bad_proto = LocalSharesFile::empty(Some("mypen".to_owned()));
-    bad_proto.upsert_share(LocalShareSpec::game("badgame", "sctp", "127.0.0.1:25565"));
-    bad_proto.save_to_file(&shares_path).unwrap();
+    // 3c. Legacy v1 shares.json (with retired game kind) fails closed on reload
+    write_strict_owner_file(
+        &shares_path,
+        br#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"badgame","kind":"game","protocol":"sctp","target":"127.0.0.1:25565"}]}"#,
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
     assert!(hostd.reload_shares().await.is_err());
 
     // 3d. Corrupt JSON
@@ -524,7 +544,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
         let link_folder = tmp.0.join("symlink-folder");
         std::os::unix::fs::symlink(&folder_dir, &link_folder).unwrap();
         let mut bad_folder = LocalSharesFile::empty(Some("mypen".to_owned()));
-        bad_folder.upsert_share(LocalShareSpec::folder("slink", &link_folder, false));
+        bad_folder.upsert_share(LocalShareSpec::folder("slink", &link_folder));
         bad_folder.save_to_file(&shares_path).unwrap();
         assert!(
             hostd.reload_shares().await.is_err(),
@@ -533,7 +553,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
 
         // 3g. Folder target overlapping hostd's own shares/PID state dir or dot-prefixed dir MUST fail closed!
         let mut bad_state_share = LocalSharesFile::empty(Some("mypen".to_owned()));
-        bad_state_share.upsert_share(LocalShareSpec::folder("steal", &state_dir, false));
+        bad_state_share.upsert_share(LocalShareSpec::folder("steal", &state_dir));
         bad_state_share.save_to_file(&shares_path).unwrap();
         assert!(
             hostd.reload_shares().await.is_err(),
@@ -541,8 +561,8 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
         );
     }
 
-    // Confirm ALL 4 previous valid shares are STILL alive and serving traffic!
-    assert_eq!(hostd.active_shares().len(), 4);
+    // Confirm ALL previous valid shares and game listener are STILL alive and serving traffic!
+    assert_eq!(hostd.active_shares().len(), 3);
     let (st1_after, body1_after) = send_https_get(&hostd, &ca, host_pk, fqdn1, "/").await;
     assert_eq!(st1_after, StatusCode::OK);
     assert_eq!(body1_after, "from-share-one");
@@ -551,11 +571,14 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert_eq!(body2_after, "from-share-two");
     assert!(hostd.game_host().has_share(fqdn_game));
 
-    // 4. Remove app1 and mc -> reload_shares() unloads app1 cert and removes routes!
+    // 4. Remove app1 from shares.json and mcsrv from streams.json -> routes & cert unloaded!
     assert!(file.remove_share("app1"));
-    assert!(file.remove_share("mcsrv"));
     file.save_to_file(&shares_path).unwrap();
     assert_eq!(hostd.reload_shares().await.unwrap(), 2);
+
+    assert!(streams_file.remove_stream("mcsrv"));
+    streams_file.save_to_file(&streams_path).unwrap();
+    hostd.reload_streams_from_file().await.unwrap();
 
     assert!(!hostd.http_proxy().has_route(fqdn1));
     assert!(

@@ -2,7 +2,7 @@
 //! `shares.json`, signing & encrypting [`hogman_dag::SignedHostShares`] under the pen `GMK`,
 //! uploading to `hogman-registry`, and signaling local `hogman-hostd` via `SIGHUP`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -13,8 +13,7 @@ use hogman_dag::{
     AuthorityState, Ed25519PublicKey, Ed25519SecretKey, GameProtocol, GroupId,
     HOST_SHARES_MIN_GAME_PORT, HostShareEntry, HostShareKind, HostSharesPayload,
     derive_pen_transport_key, encrypt_and_sign_host_shares, format_device_name_for_render,
-    sanitize_device_name_for_render, validate_directory_display_str,
-    verify_and_decrypt_host_shares,
+    sanitize_device_name_for_render, verify_and_decrypt_host_shares,
 };
 
 use crate::registry_client::RegistryClient;
@@ -31,9 +30,8 @@ use super::local_shares_io::{
 use super::resolve::PenTarget;
 use super::server::format_short_device_fingerprint;
 use super::share_target_validation::{
-    LocalIdentityHeaderConfig, LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec,
-    LocalSharesFile, TargetValidationPolicy, is_denied_game_port, validate_folder_target,
-    validate_game_port, validate_game_target, validate_web_target,
+    LocalShareKind, LocalShareSpec, LocalSharesFile, TargetValidationPolicy, is_denied_game_port,
+    validate_folder_target, validate_web_target,
 };
 use super::sync_reconstruct::sync_authority_state_from_registry;
 use super::{
@@ -58,88 +56,16 @@ pub fn default_hostd_pid_path(shares_file: &Path) -> PathBuf {
         .join("hostd.pid")
 }
 
-/// Target specification for 1-command `hogman share` publishing.
+/// Target specification for 1-command `hogman share` publishing (strictly Web or Folder).
 #[derive(Debug, Clone)]
 pub enum PublishShareTarget {
     Web {
         url: String,
-        upstream_host: Option<String>,
-        upstream_ca_pem: Option<PathBuf>,
-        upstream_cert_sha256: Option<String>,
-        upstream_server_name: Option<String>,
-        identity_headers: bool,
-        allow_lan_identity_headers: bool,
+        tls_pin: Option<String>,
     },
     Folder {
         root_dir: PathBuf,
-        allow_directory_listing: bool,
-        download_only: bool,
-        trusted_site: bool,
     },
-    Game {
-        proto: GameProtocol,
-        backend_addr: String,
-        default_port: Option<u16>,
-    },
-}
-
-/// Validates `identity_headers` / `allow_lan_identity_headers` against a parsed web/Unix URL
-/// fail-closed:
-/// - Rejects `allow_lan_identity_headers` when `identity_headers` is not set.
-/// - Permits `unix://` local sockets and loopback HTTP/HTTPS hosts (`is_configured_loopback_host`).
-/// - Rejects non-loopback HTTP/HTTPS hosts unless `allow_lan_identity_headers == true`.
-pub fn validate_identity_headers_for_web_url(
-    parsed_url: &url::Url,
-    identity_headers: bool,
-    allow_lan_identity_headers: bool,
-) -> anyhow::Result<()> {
-    if allow_lan_identity_headers && !identity_headers {
-        bail!("allow_lan_identity_headers requires identity_headers = true in hogman.toml");
-    }
-    if !identity_headers {
-        return Ok(());
-    }
-    if parsed_url.scheme().eq_ignore_ascii_case("unix") {
-        return Ok(());
-    }
-    let host = parsed_url.host_str().ok_or_else(|| {
-        anyhow::anyhow!("web share target URL is missing a host; refusing identity_headers")
-    })?;
-    if !hogman_hostd::ssrf::is_configured_loopback_host(host) && !allow_lan_identity_headers {
-        bail!(
-            "identity_headers is restricted to loopback (127.0.0.1, ::1, localhost) or Unix socket upstreams by default; target host '{}' is non-loopback (set allow_lan_identity_headers = true in hogman.toml to permit LAN identity header forwarding)",
-            host
-        );
-    }
-    Ok(())
-}
-
-/// Validates `identity_headers` / `allow_lan_identity_headers` against a resolved
-/// [`hogman_hostd::config::UpstreamTarget`] fail-closed.
-pub fn validate_identity_headers_for_upstream(
-    target: &hogman_hostd::config::UpstreamTarget,
-    identity_headers: bool,
-    allow_lan_identity_headers: bool,
-) -> anyhow::Result<()> {
-    if allow_lan_identity_headers && !identity_headers {
-        bail!("allow_lan_identity_headers requires identity_headers = true in hogman.toml");
-    }
-    if !identity_headers {
-        return Ok(());
-    }
-    match target {
-        hogman_hostd::config::UpstreamTarget::Http { url, .. }
-        | hogman_hostd::config::UpstreamTarget::Https { url, .. } => {
-            validate_identity_headers_for_web_url(url, true, allow_lan_identity_headers)
-        }
-        hogman_hostd::config::UpstreamTarget::UnixSocket { .. } => Ok(()),
-        hogman_hostd::config::UpstreamTarget::StaticFolder { .. } => {
-            bail!("identity_headers is only valid for web (HTTP/HTTPS) shares, not folder shares")
-        }
-        hogman_hostd::config::UpstreamTarget::Game { .. } => {
-            bail!("identity_headers is only valid for web (HTTP/HTTPS) shares, not game shares")
-        }
-    }
 }
 
 /// Request parameters for [`publish_host_share`].
@@ -148,7 +74,6 @@ pub struct PublishHostShareRequest {
     pub pen_target: PenTarget,
     pub slug: String,
     pub target: PublishShareTarget,
-    pub display_name: Option<String>,
     pub direct_only: bool,
     pub shares_file_override: Option<PathBuf>,
     pub pid_file_override: Option<PathBuf>,
@@ -192,49 +117,9 @@ pub struct RemoveHostShareOutcome {
     pub hostd_signal_note: Option<String>,
 }
 
-pub(crate) fn extract_port_from_backend_addr(raw: &str) -> Option<u16> {
-    if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
-        return Some(sock.port());
-    }
-    let (host, port_str) = raw.split_once(':')?;
-    if !port_str.contains(':')
-        && host.eq_ignore_ascii_case("localhost")
-        && !port_str.is_empty()
-        && port_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return port_str.parse::<u16>().ok();
-    }
-    None
-}
-
-type ShareOverrideKey = String;
-type HostShareOverrides = (
-    BTreeMap<ShareOverrideKey, String>,
-    BTreeMap<ShareOverrideKey, u16>,
-);
-
-pub(crate) fn collect_existing_host_overrides(rec: &PenClientRecord) -> HostShareOverrides {
-    let mut display_overrides = BTreeMap::new();
-    let mut port_overrides = BTreeMap::new();
-    if let Some(prev_entries) = rec.cached_host_shares.get(&rec.device_pubkey) {
-        for prev in prev_entries {
-            let k = prev.slug.clone();
-            if let Some(ref dn) = prev.display_name {
-                display_overrides.insert(k.clone(), dn.clone());
-            }
-            if let Some(p) = prev.default_port {
-                port_overrides.insert(k, p);
-            }
-        }
-    }
-    (display_overrides, port_overrides)
-}
-
 pub(crate) fn build_merged_host_share_entries(
     shares_file: Option<&LocalSharesFile>,
     streams_file: Option<&LocalStreamsFile>,
-    display_overrides: &BTreeMap<ShareOverrideKey, String>,
-    port_overrides: &BTreeMap<ShareOverrideKey, u16>,
 ) -> anyhow::Result<Vec<HostShareEntry>> {
     let shares_len = shares_file.map_or(0, |f| f.shares.len());
     let streams_len = streams_file.map_or(0, |f| f.streams.len());
@@ -243,34 +128,16 @@ pub(crate) fn build_merged_host_share_entries(
 
     if let Some(file) = shares_file {
         for spec in &file.shares {
-            let key = &spec.slug;
-            let display_name = display_overrides.get(key).cloned();
-            let (kind, game_proto, default_port) = match spec.kind {
-                LocalShareKind::Web => (HostShareKind::Web, None, None),
-                LocalShareKind::Folder => (HostShareKind::Folder, None, None),
-                LocalShareKind::Game => {
-                    let proto_raw = spec.game_proto.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!("local game share {:?} missing game_proto", spec.slug)
-                    })?;
-                    let proto = GameProtocol::parse_strict(proto_raw)?;
-                    let default_port = if let Some(&p) = port_overrides.get(key) {
-                        validate_game_port(p)?;
-                        Some(p)
-                    } else if let Some(ref addr_str) = spec.backend_addr {
-                        extract_port_from_backend_addr(addr_str)
-                            .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p))
-                    } else {
-                        None
-                    };
-                    (HostShareKind::Game, Some(proto), default_port)
-                }
+            let kind = match spec.kind {
+                LocalShareKind::Web => HostShareKind::Web,
+                LocalShareKind::Folder => HostShareKind::Folder,
             };
             let entry = HostShareEntry {
                 slug: spec.slug.clone(),
                 kind,
-                display_name,
-                game_proto,
-                default_port,
+                display_name: None,
+                game_proto: None,
+                default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
             };
@@ -284,20 +151,49 @@ pub(crate) fn build_merged_host_share_entries(
         for spec in &file.streams {
             if share_slugs.contains(&spec.service) {
                 bail!(
-                    "slug '{}' collides between shares.json and persistent stream listeners (streams.json); choose a unique slug or remove the conflicting share/listener first",
+                    "slug '{}' collides between shares.json and persistent listeners (streams.json); choose a unique slug or remove the conflicting share/listener first",
                     spec.service
                 );
             }
             // Strictly publish discovery metadata only — NEVER target_tcp, target_unix,
-            // allowed_peers, log_requests, or rate limits.
-            let entry = HostShareEntry {
-                slug: spec.service.clone(),
-                kind: HostShareKind::Stream,
-                display_name: None,
-                game_proto: None,
-                default_port: None,
-                stream_http_identity: spec.http_identity,
-                stream_allow_relay: spec.allow_relay,
+            // or allowed_peers.
+            // - TCP -> HostShareKind::Stream (default_port: None in v0.2.15 for v0.2.14 compat)
+            // - UDP / TCP+UDP -> HostShareKind::Game (100% v0.2.14 wire-compatible, auto-derived
+            //   default_port from target_tcp when >= 1024 and non-D-92).
+            let entry = match spec.proto {
+                hogman_hostd::config::GameProtocol::Tcp => HostShareEntry {
+                    slug: spec.service.clone(),
+                    kind: HostShareKind::Stream,
+                    display_name: None,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: spec.http_identity,
+                    stream_allow_relay: !spec.direct_only,
+                },
+                hogman_hostd::config::GameProtocol::Udp => HostShareEntry {
+                    slug: spec.service.clone(),
+                    kind: HostShareKind::Game,
+                    display_name: None,
+                    game_proto: Some(GameProtocol::Udp),
+                    default_port: spec
+                        .target_tcp
+                        .map(|a| a.port())
+                        .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p)),
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                hogman_hostd::config::GameProtocol::TcpUdp => HostShareEntry {
+                    slug: spec.service.clone(),
+                    kind: HostShareKind::Game,
+                    display_name: None,
+                    game_proto: Some(GameProtocol::TcpUdp),
+                    default_port: spec
+                        .target_tcp
+                        .map(|a| a.port())
+                        .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p)),
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
             };
             entry.validate()?;
             entries.push(entry);
@@ -548,8 +444,6 @@ enum LocalSharesMutation {
     Upsert {
         pen_slug: String,
         spec: Box<LocalShareSpec>,
-        display_name: Option<String>,
-        explicit_game_port: Option<u16>,
     },
     Remove {
         slug: String,
@@ -566,17 +460,9 @@ struct PersistHostSharesResult {
 fn apply_local_shares_mutation(
     shares_path: &Path,
     mutation: LocalSharesMutation,
-    display_overrides: &mut BTreeMap<String, String>,
-    port_overrides: &mut BTreeMap<String, u16>,
 ) -> crate::Result<LocalSharesFile> {
     match mutation {
-        LocalSharesMutation::Upsert {
-            pen_slug,
-            spec,
-            display_name,
-            explicit_game_port,
-        } => {
-            let this_key = spec.slug.clone();
+        LocalSharesMutation::Upsert { pen_slug, spec } => {
             let mut file = load_local_shares_file_optional(shares_path)
                 .map_err(|e| crate::CliError::Config(e.to_string()))?
                 .unwrap_or_else(|| LocalSharesFile::empty(Some(pen_slug.clone())));
@@ -584,17 +470,6 @@ fn apply_local_shares_mutation(
                 file.pen_slug = Some(pen_slug);
             }
             file.upsert_share(*spec);
-            match display_name {
-                Some(dn) => {
-                    display_overrides.insert(this_key.clone(), dn);
-                }
-                None => {
-                    display_overrides.remove(&this_key);
-                }
-            }
-            if let Some(p) = explicit_game_port {
-                port_overrides.insert(this_key, p);
-            }
             Ok(file)
         }
         LocalSharesMutation::Remove { slug } => {
@@ -675,24 +550,16 @@ async fn sign_save_upload_and_signal(
                     .checked_add(1)
                     .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
 
-                let (mut display_overrides, mut port_overrides) =
-                    collect_existing_host_overrides(&preview_rec);
                 let local_file = apply_local_shares_mutation(
                     shares_path,
                     mutation_opt.take().expect("mutation executed exactly once"),
-                    &mut display_overrides,
-                    &mut port_overrides,
                 )?;
                 let streams_path = default_streams_file_path(root_dir, &group_id);
                 let streams_file = LocalStreamsFile::load_from_file_optional(&streams_path)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                let entries = build_merged_host_share_entries(
-                    Some(&local_file),
-                    streams_file.as_ref(),
-                    &display_overrides,
-                    &port_overrides,
-                )
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                let entries =
+                    build_merged_host_share_entries(Some(&local_file), streams_file.as_ref())
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
                 let payload = HostSharesPayload {
                     group_id,
                     host_pubkey: device_pubkey,
@@ -847,24 +714,16 @@ async fn sign_save_upload_and_signal(
                     .checked_add(1)
                     .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
 
-                let (mut display_overrides, mut port_overrides) =
-                    collect_existing_host_overrides(updated_rec);
                 let local_file = apply_local_shares_mutation(
                     shares_path,
                     mutation_opt.take().expect("mutation executed exactly once"),
-                    &mut display_overrides,
-                    &mut port_overrides,
                 )?;
                 let streams_path = default_streams_file_path(root_dir, &group_id);
                 let streams_file = LocalStreamsFile::load_from_file_optional(&streams_path)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                let entries = build_merged_host_share_entries(
-                    Some(&local_file),
-                    streams_file.as_ref(),
-                    &display_overrides,
-                    &port_overrides,
-                )
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                let entries =
+                    build_merged_host_share_entries(Some(&local_file), streams_file.as_ref())
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
                 let payload = HostSharesPayload {
                     group_id,
                     host_pubkey: device_pubkey,
@@ -920,16 +779,7 @@ pub async fn publish_host_share(
     keychain: &dyn HotKeychainStore,
     req: PublishHostShareRequest,
 ) -> anyhow::Result<PublishHostShareOutcome> {
-    #[cfg(not(unix))]
-    if matches!(req.target, PublishShareTarget::Folder { .. }) {
-        bail!(
-            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
-        );
-    }
     validate_share_slug(&req.slug)?;
-    if let Some(ref dn) = req.display_name {
-        validate_directory_display_str("host_share.display_name", dn)?;
-    }
     let (rec, sk_host, state, client_opt) = load_verified_host_context(
         store,
         keychain,
@@ -961,28 +811,14 @@ pub async fn publish_host_share(
     let policy = TargetValidationPolicy::with_forbidden_self_ports(req.forbidden_self_ports)
         .with_forbidden_folder_roots(forbidden_folder_roots);
 
-    let (spec, share_kind, explicit_game_port) = match req.target {
-        PublishShareTarget::Web {
-            url,
-            upstream_host,
-            upstream_ca_pem,
-            upstream_cert_sha256,
-            upstream_server_name,
-            identity_headers,
-            allow_lan_identity_headers,
-        } => {
+    let (spec, share_kind) = match req.target {
+        PublishShareTarget::Web { url, tls_pin } => {
             let parsed_url = validate_web_target(&url, &policy)?;
-            validate_identity_headers_for_web_url(
-                &parsed_url,
-                identity_headers,
-                allow_lan_identity_headers,
-            )?;
-            if parsed_url.scheme() == "http"
-                && (upstream_ca_pem.is_some()
-                    || upstream_cert_sha256.is_some()
-                    || upstream_server_name.is_some())
-            {
-                bail!("http:// web share must not set HTTPS-only TLS CA/pinning fields");
+            if parsed_url.scheme() == "http" && tls_pin.is_some() {
+                bail!("http:// web share must not set HTTPS-only tls_pin");
+            }
+            if let Some(ref pin) = tls_pin {
+                hogman_hostd::config::parse_spki_sha256_pin(pin)?;
             }
             (
                 LocalShareSpec {
@@ -990,36 +826,14 @@ pub async fn publish_host_share(
                     fqdn: Some(fqdn.clone()),
                     kind: LocalShareKind::Web,
                     upstream_url: Some(parsed_url.to_string()),
-                    upstream_host,
-                    upstream_ca_pem,
-                    upstream_cert_sha256,
-                    upstream_server_name,
+                    tls_pin,
                     root_dir: None,
-                    allow_directory_listing: false,
-                    download_only: false,
-                    trusted_site: false,
-                    game_proto: None,
-                    backend_addr: None,
-                    identity_headers: LocalIdentityHeaderConfig {
-                        enabled: identity_headers,
-                    },
-                    set_cookie_guard: LocalSetCookieGuardMode::Strip,
                     direct_only: req.direct_only,
-                    forwarded_headers: None,
                 },
                 HostShareKind::Web,
-                None,
             )
         }
-        PublishShareTarget::Folder {
-            root_dir,
-            allow_directory_listing,
-            download_only,
-            trusted_site,
-        } => {
-            if download_only && trusted_site {
-                bail!("folder share cannot enable both download_only and trusted_site");
-            }
+        PublishShareTarget::Folder { root_dir } => {
             let validated_dir = validate_folder_target(&root_dir, &policy)?;
             (
                 LocalShareSpec {
@@ -1027,65 +841,11 @@ pub async fn publish_host_share(
                     fqdn: Some(fqdn.clone()),
                     kind: LocalShareKind::Folder,
                     upstream_url: None,
-                    upstream_host: None,
-                    upstream_ca_pem: None,
-                    upstream_cert_sha256: None,
-                    upstream_server_name: None,
+                    tls_pin: None,
                     root_dir: Some(validated_dir),
-                    allow_directory_listing,
-                    download_only,
-                    trusted_site,
-                    game_proto: None,
-                    backend_addr: None,
-                    identity_headers: LocalIdentityHeaderConfig::default(),
-                    set_cookie_guard: LocalSetCookieGuardMode::Strip,
                     direct_only: req.direct_only,
-                    forwarded_headers: None,
                 },
                 HostShareKind::Folder,
-                None,
-            )
-        }
-        PublishShareTarget::Game {
-            proto,
-            backend_addr,
-            default_port,
-        } => {
-            if req.direct_only {
-                bail!("game shares are already direct-only");
-            }
-            let (validated_proto, validated_addr) =
-                validate_game_target(proto, &backend_addr, &policy)?;
-            let advertised_port = match default_port {
-                Some(p) => {
-                    validate_game_port(p)?;
-                    p
-                }
-                None => validated_addr.port(),
-            };
-            (
-                LocalShareSpec {
-                    slug: req.slug.clone(),
-                    fqdn: Some(fqdn.clone()),
-                    kind: LocalShareKind::Game,
-                    upstream_url: None,
-                    upstream_host: None,
-                    upstream_ca_pem: None,
-                    upstream_cert_sha256: None,
-                    upstream_server_name: None,
-                    root_dir: None,
-                    allow_directory_listing: false,
-                    download_only: false,
-                    trusted_site: false,
-                    game_proto: Some(validated_proto.as_str().to_owned()),
-                    backend_addr: Some(validated_addr.to_string()),
-                    identity_headers: LocalIdentityHeaderConfig::default(),
-                    set_cookie_guard: LocalSetCookieGuardMode::Strip,
-                    direct_only: false,
-                    forwarded_headers: None,
-                },
-                HostShareKind::Game,
-                Some(advertised_port),
             )
         }
     };
@@ -1148,8 +908,6 @@ pub async fn publish_host_share(
         LocalSharesMutation::Upsert {
             pen_slug: rec.pen_slug.clone(),
             spec: Box::new(spec),
-            display_name: req.display_name,
-            explicit_game_port,
         },
         &shares_path,
         &pid_path,
@@ -1550,12 +1308,16 @@ pub async fn publish_hostd_shares(
                     for addr in &cfg.bind_addrs {
                         dg.add_forbidden_port(addr.port());
                     }
-                    file.to_stream_service_specs(&dg, false).with_context(|| {
-                        format!(
-                            "failed validating streams file {}",
-                            streams_path.display()
-                        )
-                    })?;
+                    file.to_listener_specs(
+                        Some(&rec.pen_slug),
+                        &cfg.pen_apex,
+                        cfg.upstream_policy,
+                        &dg,
+                        cfg.sealed_sidecar,
+                    )
+                        .with_context(|| {
+                            format!("failed validating streams file {}", streams_path.display())
+                        })?;
                 }
                 Some(file)
             }
@@ -1566,7 +1328,6 @@ pub async fn publish_hostd_shares(
     };
 
     // 10. Convert each resolved ShareConfig and LocalStreamSpec into HostShareEntry + secret-free summary.
-    let (display_overrides, _port_overrides) = collect_existing_host_overrides(&rec);
     let mut seen_slugs = BTreeSet::new();
     let streams_len = effective_streams.as_ref().map_or(0, |f| f.streams.len());
     let mut entries = Vec::with_capacity(effective_shares.len() + streams_len);
@@ -1591,34 +1352,19 @@ pub async fn publish_hostd_shares(
                 req.config_path.display()
             );
         }
-        let (kind, game_proto, default_port) = match &share.target {
+        let kind = match &share.target {
             hogman_hostd::config::UpstreamTarget::Http { .. }
             | hogman_hostd::config::UpstreamTarget::Https { .. }
-            | hogman_hostd::config::UpstreamTarget::UnixSocket { .. } => {
-                (HostShareKind::Web, None, None)
-            }
-            hogman_hostd::config::UpstreamTarget::StaticFolder { .. } => {
-                (HostShareKind::Folder, None, None)
-            }
-            hogman_hostd::config::UpstreamTarget::Game { protocol, target } => {
-                let dag_proto = match protocol {
-                    hogman_hostd::config::GameProtocol::Tcp => GameProtocol::Tcp,
-                    hogman_hostd::config::GameProtocol::Udp => GameProtocol::Udp,
-                    hogman_hostd::config::GameProtocol::TcpUdp => GameProtocol::TcpUdp,
-                };
-                let port = target.port();
-                validate_game_port(port)?;
-                (HostShareKind::Game, Some(dag_proto), Some(port))
-            }
+            | hogman_hostd::config::UpstreamTarget::UnixSocket { .. } => HostShareKind::Web,
+            hogman_hostd::config::UpstreamTarget::StaticFolder { .. } => HostShareKind::Folder,
         };
 
-        let display_name = display_overrides.get(&slug).cloned();
         let entry = HostShareEntry {
             slug: slug.clone(),
             kind,
-            display_name: display_name.clone(),
-            game_proto,
-            default_port,
+            display_name: None,
+            game_proto: None,
+            default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
         };
@@ -1632,9 +1378,9 @@ pub async fn publish_hostd_shares(
             fqdn,
             url,
             kind,
-            display_name,
-            game_proto,
-            default_port,
+            display_name: None,
+            game_proto: None,
+            default_port: None,
         });
     }
 
@@ -1648,27 +1394,65 @@ pub async fn publish_hostd_shares(
                 );
             }
             // Strictly publish discovery metadata only — NEVER target_tcp, target_unix,
-            // allowed_peers, log_requests, or rate limits.
-            let entry = HostShareEntry {
-                slug: spec.service.clone(),
-                kind: HostShareKind::Stream,
-                display_name: None,
-                game_proto: None,
-                default_port: None,
-                stream_http_identity: spec.http_identity,
-                stream_allow_relay: spec.allow_relay,
-            };
-            entry.validate()?;
-            entries.push(entry);
-            summaries.push(PublishedHostdShareSummary {
-                slug: spec.service.clone(),
-                fqdn: spec.service.clone(),
-                url: format!("hogman-stream://{}", spec.service),
-                kind: HostShareKind::Stream,
-                display_name: None,
-                game_proto: None,
-                default_port: None,
-            });
+            // or allowed_peers.
+            match spec.proto {
+                hogman_hostd::config::GameProtocol::Tcp => {
+                    let entry = HostShareEntry {
+                        slug: spec.service.clone(),
+                        kind: HostShareKind::Stream,
+                        display_name: None,
+                        game_proto: None,
+                        default_port: None,
+                        stream_http_identity: spec.http_identity,
+                        stream_allow_relay: !spec.direct_only,
+                    };
+                    entry.validate()?;
+                    entries.push(entry);
+                    summaries.push(PublishedHostdShareSummary {
+                        slug: spec.service.clone(),
+                        fqdn: spec.service.clone(),
+                        url: format!("hogman-stream://{}", spec.service),
+                        kind: HostShareKind::Stream,
+                        display_name: None,
+                        game_proto: None,
+                        default_port: None,
+                    });
+                }
+                hogman_hostd::config::GameProtocol::Udp
+                | hogman_hostd::config::GameProtocol::TcpUdp => {
+                    let dag_proto = match spec.proto {
+                        hogman_hostd::config::GameProtocol::Udp => GameProtocol::Udp,
+                        hogman_hostd::config::GameProtocol::TcpUdp => GameProtocol::TcpUdp,
+                        hogman_hostd::config::GameProtocol::Tcp => unreachable!(),
+                    };
+                    let default_port = spec
+                        .target_tcp
+                        .map(|a| a.port())
+                        .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p));
+                    let label = ShareLabel::new(&spec.service, &rec.pen_slug)?;
+                    let fqdn = label.to_fqdn(&cfg.pen_apex)?;
+                    let entry = HostShareEntry {
+                        slug: spec.service.clone(),
+                        kind: HostShareKind::Game,
+                        display_name: None,
+                        game_proto: Some(dag_proto),
+                        default_port,
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
+                    };
+                    entry.validate()?;
+                    entries.push(entry);
+                    summaries.push(PublishedHostdShareSummary {
+                        slug: spec.service.clone(),
+                        fqdn,
+                        url: format!("hogman-connect://{}", spec.service),
+                        kind: HostShareKind::Game,
+                        display_name: None,
+                        game_proto: Some(dag_proto),
+                        default_port,
+                    });
+                }
+            }
         }
     }
 
@@ -1883,7 +1667,7 @@ pub async fn publish_hostd_shares(
                 }
                 updated_rec.reconcile_share_pins_with_state(&state);
                 for entry in &committed_entries {
-                    if entry.kind == HostShareKind::Stream {
+                    if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
                         continue;
                     }
                     let scope_key = canonical_share_scope_key(&entry.slug);
@@ -1950,7 +1734,7 @@ pub async fn publish_hostd_shares(
                         }
                         updated_rec.reconcile_share_pins_with_state(&state);
                         for entry in &candidate_entries {
-                            if entry.kind == HostShareKind::Stream {
+                            if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
                                 continue;
                             }
                             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -2005,7 +1789,7 @@ pub async fn publish_hostd_shares(
                     }
                     updated_rec.reconcile_share_pins_with_state(&state);
                     for entry in &candidate_entries {
-                        if entry.kind == HostShareKind::Stream {
+                        if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
                             continue;
                         }
                         let scope_key = canonical_share_scope_key(&entry.slug);
@@ -2103,6 +1887,7 @@ fn apply_local_streams_mutation(
     match mutation {
         LocalStreamsMutation::Upsert { spec } => {
             let mut next_file = existing.clone().unwrap_or_else(LocalStreamsFile::empty);
+            next_file.pen_slug = Some(pen_slug.to_owned());
             next_file.upsert_stream(*spec);
             validate_streams(&next_file).map_err(|e| crate::CliError::Config(e.to_string()))?;
             Ok((existing, Some(next_file)))
@@ -2110,13 +1895,16 @@ fn apply_local_streams_mutation(
         LocalStreamsMutation::Remove { service } => {
             let Some(mut file) = existing.clone() else {
                 return Err(crate::CliError::Config(format!(
-                    "no persistent stream listener named '{service}' in pen '{pen_slug}'"
+                    "no persistent listener named '{service}' in pen '{pen_slug}'"
                 )));
             };
             if !file.remove_stream(&service) {
                 return Err(crate::CliError::Config(format!(
-                    "no persistent stream listener named '{service}' in pen '{pen_slug}'"
+                    "no persistent listener named '{service}' in pen '{pen_slug}'"
                 )));
+            }
+            if file.pen_slug.is_none() {
+                file.pen_slug = Some(pen_slug.to_owned());
             }
             let next_file = if file.streams.is_empty() {
                 None
@@ -2215,8 +2003,6 @@ async fn sign_save_upload_streams(
                 .checked_add(1)
                 .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
 
-            let (display_overrides, port_overrides) =
-                collect_existing_host_overrides(&preview_rec);
             let shares_file = load_local_shares_file_optional(shares_path)
                 .map_err(|e| crate::CliError::Config(e.to_string()))?;
             let (prev_streams_file, next_streams_file) = apply_local_streams_mutation(
@@ -2225,13 +2011,9 @@ async fn sign_save_upload_streams(
                 mutation_opt.take().expect("mutation executed exactly once"),
                 &mut validate_streams,
             )?;
-            let entries = build_merged_host_share_entries(
-                shares_file.as_ref(),
-                next_streams_file.as_ref(),
-                &display_overrides,
-                &port_overrides,
-            )
-            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            let entries =
+                build_merged_host_share_entries(shares_file.as_ref(), next_streams_file.as_ref())
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
             let payload = HostSharesPayload {
                 group_id,
                 host_pubkey: device_pubkey,
@@ -2383,8 +2165,6 @@ async fn sign_save_upload_streams(
                         .checked_add(1)
                         .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
 
-                    let (display_overrides, port_overrides) =
-                        collect_existing_host_overrides(updated_rec);
                     let shares_file = load_local_shares_file_optional(shares_path)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     let (prev_streams_file, next_streams_file) = apply_local_streams_mutation(
@@ -2396,8 +2176,6 @@ async fn sign_save_upload_streams(
                     let entries = build_merged_host_share_entries(
                         shares_file.as_ref(),
                         next_streams_file.as_ref(),
-                        &display_overrides,
-                        &port_overrides,
                     )
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     let payload = HostSharesPayload {
@@ -2505,6 +2283,9 @@ pub async fn publish_host_stream_service(
     req: PublishHostStreamRequest,
 ) -> anyhow::Result<PublishHostStreamOutcome> {
     let state_dir = store.root_dir().to_path_buf();
+    let rec = resolve_pen(store, &req.pen_target.pen_slug)?.clone();
+    let pen_slug = rec.pen_slug.clone();
+    let pen_apex = rec.pen_apex.clone();
     publish_host_stream_service_with_validator(store, keychain, req, move |file| {
         let mut prefixes = vec![state_dir.clone()];
         if let Ok(canon) = std::fs::canonicalize(&state_dir)
@@ -2513,7 +2294,13 @@ pub async fn publish_host_stream_service(
             prefixes.push(canon);
         }
         let dg = hogman_hostd::ssrf::DialGuard::new().with_forbidden_unix_prefixes(prefixes);
-        file.to_stream_service_specs(&dg, false)?;
+        file.to_listener_specs(
+            Some(&pen_slug),
+            &pen_apex,
+            hogman_hostd::ssrf::UpstreamPolicy::default(),
+            &dg,
+            false,
+        )?;
         Ok(())
     })
     .await

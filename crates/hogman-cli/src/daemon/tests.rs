@@ -165,8 +165,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
             url: "https://app--myfarm.pens.example/".to_owned(),
             display_name: "Root App".to_owned(),
             kind: hogman_dag::HostShareKind::Web,
-            game_proto: None,
-            default_port: None,
             host_pubkey: root_host,
             grant_expires_at_unix: future_exp,
             from_owner_directory: true,
@@ -179,8 +177,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
             url: "https://wiki--myfarm.pens.example/".to_owned(),
             display_name: "Wiki App".to_owned(),
             kind: hogman_dag::HostShareKind::Web,
-            game_proto: None,
-            default_port: None,
             host_pubkey: second_host,
             grant_expires_at_unix: future_exp,
             from_owner_directory: true,
@@ -2599,8 +2595,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     };
 
     use crate::ops::{
-        LocalIdentityHeaderConfig, LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec,
-        LocalSharesFile, default_shares_file_path, format_device_fingerprint,
+        LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamsFile,
+        default_shares_file_path, default_streams_file_path, format_device_fingerprint,
         format_short_device_fingerprint, save_local_shares_file, unix_now_secs,
     };
     use crate::state::{
@@ -2926,6 +2922,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         Some(dir),
     );
     rec.is_host = true;
+    rec.host_shares_pins
+        .insert(sk_owner_laptop.public_key(), (state.gmk_epoch(), 1));
     rec.cached_host_shares.insert(
         sk_owner_laptop.public_key(),
         vec![
@@ -2999,84 +2997,41 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 fqdn: Some("photos--myfarm.pens.example".to_owned()),
                 kind: LocalShareKind::Web,
                 upstream_url: Some("http://127.0.0.1:8080/".to_owned()),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
+                tls_pin: None,
                 root_dir: None,
-                allow_directory_listing: false,
-                download_only: false,
-                trusted_site: false,
-                game_proto: None,
-                backend_addr: None,
-                identity_headers: LocalIdentityHeaderConfig::default(),
-                set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "docs".to_owned(),
                 fqdn: Some("docs--myfarm.pens.example".to_owned()),
                 kind: LocalShareKind::Folder,
                 upstream_url: None,
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
+                tls_pin: None,
                 root_dir: Some(shared_docs_dir.clone()),
-                allow_directory_listing: true,
-                download_only: false,
-                trusted_site: false,
-                game_proto: None,
-                backend_addr: None,
-                identity_headers: LocalIdentityHeaderConfig::default(),
-                set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: None,
-            },
-            LocalShareSpec {
-                slug: "minecraft".to_owned(),
-                fqdn: Some("minecraft--myfarm.pens.example".to_owned()),
-                kind: LocalShareKind::Game,
-                upstream_url: None,
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                root_dir: None,
-                allow_directory_listing: false,
-                download_only: false,
-                trusted_site: false,
-                game_proto: Some("tcp".to_owned()),
-                backend_addr: Some("127.0.0.1:25565".to_owned()),
-                identity_headers: LocalIdentityHeaderConfig::default(),
-                set_cookie_guard: LocalSetCookieGuardMode::Strip,
-                direct_only: false,
-                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "remote-app".to_owned(),
                 fqdn: Some("remote-app--myfarm.pens.example".to_owned()),
                 kind: LocalShareKind::Web,
                 upstream_url: Some("http://127.0.0.1:9999/should-never-appear".to_owned()),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
+                tls_pin: None,
                 root_dir: None,
-                allow_directory_listing: false,
-                download_only: false,
-                trusted_site: false,
-                game_proto: None,
-                backend_addr: None,
-                identity_headers: LocalIdentityHeaderConfig::default(),
-                set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: None,
             },
         ],
     };
     save_local_shares_file(&shares_path, &local_shares_file).unwrap();
+    let streams_path = default_streams_file_path(&state_dir, &group_id);
+    let mut local_streams_file = LocalStreamsFile::new(vec![
+        hogman_hostd::config::LocalStreamSpec::tcp_udp(
+            "minecraft",
+            "127.0.0.1:25565".parse().unwrap(),
+            hogman_hostd::config::LocalAllowedPeers::All,
+        ),
+    ]);
+    local_streams_file.pen_slug = Some("myfarm".to_owned());
+    local_streams_file.save_to_file(&streams_path).unwrap();
 
     // Populate PO Box inbox, sealed secret, and agent result.
     let bob_pk_hex = sk_bob_nas.public_key().to_hex();
@@ -3190,7 +3145,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         Some(laptop_grant_exp)
     );
     assert!(!m_laptop.auto_renew_enabled);
-    assert_eq!(m_laptop.share_count, 3);
+    assert_eq!(m_laptop.share_count, 2);
+    assert_eq!(m_laptop.stream_service_count, 1);
 
     let m_phone = find_member(&sk_owner_phone.public_key());
     assert!(!m_phone.is_this_device);

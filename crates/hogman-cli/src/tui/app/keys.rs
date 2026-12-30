@@ -262,21 +262,23 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
         },
         FocusPanel::Shares => match state.selected_share() {
             Ok(Some(share)) => match share.kind {
-                HostShareKind::Game => {
-                    let cmd = format!(
-                        "hogman game connect --pen {} {}",
-                        pen.pen_slug, share.share_slug
-                    );
-                    Ok((cmd.clone(), format!("'{}'", sanitize_single_line(&cmd))))
-                }
-                HostShareKind::Stream => {
-                    let cmd = if share.host_pubkey_hex.is_empty() {
-                        format!("hogman dial --pen {} {}", pen.pen_slug, share.share_slug)
-                    } else {
+                HostShareKind::Game | HostShareKind::Stream => {
+                    let multi_host = pen
+                        .shares
+                        .iter()
+                        .filter(|s| {
+                            matches!(s.kind, HostShareKind::Stream | HostShareKind::Game)
+                                && s.share_slug == share.share_slug
+                        })
+                        .count()
+                        > 1;
+                    let cmd = if multi_host && !share.host_pubkey_hex.is_empty() {
                         format!(
-                            "hogman dial --pen {} {} --peer {}",
+                            "hogman connect --pen {} {} --peer {}",
                             pen.pen_slug, share.share_slug, share.host_pubkey_hex
                         )
+                    } else {
+                        format!("hogman connect --pen {} {}", pen.pen_slug, share.share_slug)
                     };
                     Ok((cmd.clone(), format!("'{}'", sanitize_single_line(&cmd))))
                 }
@@ -345,15 +347,9 @@ pub(crate) fn resolve_open_share_url(state: &TuiState) -> Result<(String, String
         }
     };
     match share.kind {
-        HostShareKind::Game => {
+        HostShareKind::Game | HostShareKind::Stream => {
             return Err(
-                "Game shares cannot open in a browser — press y to copy the connect command."
-                    .to_owned(),
-            );
-        }
-        HostShareKind::Stream => {
-            return Err(
-                "Stream services use hogman dial, not a browser — press y to copy the dial command."
+                "Listeners use hogman connect, not a browser — press y to copy the connect command."
                     .to_owned(),
             );
         }
@@ -1297,16 +1293,16 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
             return;
         }
     };
-    if share.kind == HostShareKind::Stream {
+    if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
+        let safe_slug = sanitize_single_line(&share.share_slug);
+        let safe_pen = sanitize_single_line(&pen.pen_slug);
         let msg = if share.hosted_by_this_device {
             format!(
-                "Stream service '{}' is managed via hogman.toml + `hogman apply --prune`.",
-                sanitize_single_line(&share.share_slug),
+                "Listener '{safe_slug}' — run `hogman listen remove {safe_slug} --pen {safe_pen}` (or manage via hogman.toml + `hogman apply --prune`).",
             )
         } else {
             format!(
-                "Stream service '{}' is hosted on {} — manage it on that host via hogman.toml + `hogman apply --prune`.",
-                sanitize_single_line(&share.share_slug),
+                "Listener '{safe_slug}' is hosted on {} — remove it on that host via `hogman listen remove {safe_slug} --pen {safe_pen}` (or hogman.toml + `hogman apply --prune`).",
                 sanitize_single_line(&share.host_device_name),
             )
         };

@@ -15,16 +15,16 @@ use hogman_dag::{
 #[cfg(unix)]
 use hogman_hostd::config::{HostdRuntimeModeFile, pid_mode_path, write_pid_file_with_mode};
 use hogman_hostd::config::{
-    HostdConfig, LocalStreamSpec, LocalStreamsFile, SetCookieGuardMode, ShareConfig, ShareScope,
+    HostdConfig, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile, ShareConfig, ShareScope,
     UpstreamTarget,
 };
 use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
-use hogman_hostd::ssrf::{IdentityHeaderConfig, UpstreamPolicy};
+use hogman_hostd::ssrf::UpstreamPolicy;
 use url::Url;
 
 use crate::cli::{Cli, Commands};
 #[cfg(unix)]
-use crate::daemon::LocalDialSpec;
+use crate::daemon::LocalConnectSpec;
 use crate::mock_registry::MockRegistry;
 #[cfg(unix)]
 use crate::ops::default_hostd_pid_path;
@@ -46,7 +46,6 @@ use super::schema::{
     ABSOLUTE_PATH_ERROR_MSG, UTF16_BOM_ERROR_MSG, parse_manifest_bytes,
     sniff_and_decode_manifest_utf8, validate_manifest_absolute_path,
 };
-#[cfg(unix)]
 use super::validate::ElevationFlag;
 use super::validate::validate_platform_constraints;
 use clap::Parser;
@@ -81,7 +80,6 @@ impl MockPromptIo {
         }
     }
 
-    #[cfg(unix)]
     fn tty(answer: bool) -> Self {
         Self {
             tty: true,
@@ -465,13 +463,12 @@ fn schema_parse_serialize_deny_unknown_fields_bom_and_absolute_paths() {
         "unexpected UTF-16BE error: {err_be}"
     );
 
-    // 2. UTF-8 BOM stripped cleanly before TOML parse.
+    // 2. UTF-8 BOM stripped cleanly before TOML parse (11-field schema infers web from `target`).
     let mut with_utf8_bom = vec![0xEF, 0xBB, 0xBF];
     with_utf8_bom.extend_from_slice(
         br#"version = 1
 
 [pens.homelab.shares.jellyfin]
-kind = "web"
 target = "http://127.0.0.1:8096"
 direct_only = true
 "#,
@@ -483,7 +480,7 @@ direct_only = true
         Some(true)
     );
 
-    // 3. Unknown fields / version != 1 fail closed.
+    // 3. Unknown fields / version != 1 / removed v0.2.14 keys fail closed with actionable hints.
     assert!(
         parse_manifest_bytes(b"version = 2\n").is_err(),
         "version != 1 must fail closed"
@@ -497,7 +494,7 @@ direct_only = true
             br#"version = 1
 [pens.homelab.tunnels.ssh]
 target = "127.0.0.1:22"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
 "#
         )
         .is_err(),
@@ -507,13 +504,52 @@ allow_peers = ["@alice/laptop"]
         parse_manifest_bytes(
             br#"version = 1
 [pens.homelab.shares.app]
-kind = "web"
 target = "http://127.0.0.1:8080"
 bogus_key = 1
 "#
         )
         .is_err(),
         "unknown share key must fail closed"
+    );
+    // Explicit v0.2.14 migration hints (no bare serde `unknown field`!)
+    let dials_err = parse_manifest_bytes(
+        br#"version = 1
+[pens.homelab.dials.pg]
+service = "postgres"
+bind = "127.0.0.1:15432"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        dials_err.contains("connects"),
+        "expected dials -> connects migration hint, got: {dials_err}"
+    );
+    let kind_err = parse_manifest_bytes(
+        br#"version = 1
+[pens.homelab.shares.app]
+kind = "web"
+target = "http://127.0.0.1:8080"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        kind_err.contains("'kind' was removed"),
+        "expected kind migration hint, got: {kind_err}"
+    );
+    let allow_peers_err = parse_manifest_bytes(
+        br#"version = 1
+[pens.homelab.listeners.ssh]
+target = "127.0.0.1:22"
+allow_peers = ["@alice/laptop"]
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        allow_peers_err.contains("renamed to 'allow'"),
+        "expected allow_peers migration hint, got: {allow_peers_err}"
     );
 
     // 4. Absolute path validator emits exact actionable error message.
@@ -544,32 +580,30 @@ bogus_key = 1
 
 #[test]
 fn windows_phase0_platform_constraints_fail_closed_for_listeners_dials_folders_and_unix_shares() {
-    // Web, game, folder shares, accept_incoming_sends, loopback TCP listeners, and loopback TCP
-    // dials are all permitted on Windows (`I-156`).
+    // Web, folder shares, accept_incoming_sends, loopback TCP/UDP listeners, and loopback TCP
+    // connects are all permitted on Windows (`I-156`).
     let supported_windows = parse_manifest_bytes(
         br#"version = 1
 [pens.homelab]
 accept_incoming_sends = true
 
 [pens.homelab.shares.app]
-kind = "web"
 target = "http://127.0.0.1:8080"
 direct_only = true
 
-[pens.homelab.shares.mc]
-kind = "game"
-proto = "tcp"
-target = "127.0.0.1:25565"
-
 [pens.homelab.shares.drops]
-kind = "folder"
 path = "C:/Media/Drops"
+
+[pens.homelab.listeners.mc]
+target = "127.0.0.1:25565"
+proto = "tcp_udp"
+allow = "all"
 
 [pens.homelab.listeners.ssh]
 target = "127.0.0.1:22"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
 
-[pens.homelab.dials.db]
+[pens.homelab.connects.db]
 service = "postgres"
 peer = "@alice/laptop"
 bind = "127.0.0.1:15432"
@@ -577,15 +611,15 @@ bind = "127.0.0.1:15432"
     )
     .unwrap();
     validate_platform_constraints(&supported_windows, &["homelab".to_owned()], true).expect(
-        "web, game, folder, accept_incoming_sends, TCP listener, and TCP dial must be permitted on Windows",
+        "web, folder, accept_incoming_sends, TCP/UDP listeners, and TCP connects must be permitted on Windows",
     );
 
-    // Unix-socket listener targets (`target_unix`) MUST remain rejected on Windows.
+    // Unix-socket listener targets (`/path.sock`) MUST remain rejected on Windows.
     let with_unix_listener = parse_manifest_bytes(
         br#"version = 1
 [pens.homelab.listeners.api]
-target_unix = "/tmp/api.sock"
-allow_peers = ["@alice/laptop"]
+target = "/tmp/api.sock"
+allow = ["@alice/laptop"]
 "#,
     )
     .unwrap();
@@ -593,25 +627,24 @@ allow_peers = ["@alice/laptop"]
         .unwrap_err();
     assert!(err.to_string().contains("not supported on Windows"), "{err}");
 
-    // Unix-socket dial binds (`bind_unix`) MUST remain rejected on Windows.
-    let with_unix_dial = parse_manifest_bytes(
+    // Unix-socket connect binds (`/path.sock`) MUST remain rejected on Windows.
+    let with_unix_connect = parse_manifest_bytes(
         br#"version = 1
-[pens.homelab.dials.api]
+[pens.homelab.connects.api]
 service = "api"
 peer = "@alice/laptop"
-bind_unix = "/tmp/api-client.sock"
+bind = "/tmp/api-client.sock"
 "#,
     )
     .unwrap();
-    let err =
-        validate_platform_constraints(&with_unix_dial, &["homelab".to_owned()], true).unwrap_err();
+    let err = validate_platform_constraints(&with_unix_connect, &["homelab".to_owned()], true)
+        .unwrap_err();
     assert!(err.to_string().contains("not supported on Windows"), "{err}");
 
     // Unix-socket share targets (`unix://` / `.sock`) MUST remain rejected on Windows.
     let with_unix_target = parse_manifest_bytes(
         br#"version = 1
 [pens.homelab.shares.sock]
-kind = "web"
 target = "unix:///tmp/app.sock"
 "#,
     )
@@ -629,46 +662,63 @@ async fn apply_rejects_invalid_kind_field_combinations_and_game_direct_only() {
 
     let bad_cases = [
         (
-            "game_direct_only_true",
+            "udp_direct_only_false",
             r#"version = 1
-[pens.homelab.shares.minecraft]
-kind = "game"
-proto = "tcp"
-target = "127.0.0.1:25565"
-direct_only = true
-"#,
-            "already direct-only",
-        ),
-        (
-            "game_direct_only_false",
-            r#"version = 1
-[pens.homelab.shares.minecraft]
-kind = "game"
-proto = "tcp"
-target = "127.0.0.1:25565"
+[pens.homelab.listeners.valheim]
+target = "127.0.0.1:2456"
+proto = "udp"
+allow = "all"
 direct_only = false
 "#,
-            "already direct-only",
+            "Direct-Only",
         ),
         (
-            "web_download_only",
+            "udp_http_identity",
             r#"version = 1
-[pens.homelab.shares.app]
-kind = "web"
-target = "http://127.0.0.1:8080"
-download_only = true
+[pens.homelab.listeners.valheim]
+target = "127.0.0.1:2456"
+proto = "udp"
+allow = ["@alice/laptop"]
+http_identity = true
 "#,
-            "must not set folder or game fields",
+            "http_identity",
+        ),
+        (
+            "sensitive_port_allow_all",
+            r#"version = 1
+[pens.homelab.listeners.ssh]
+target = "127.0.0.1:22"
+allow = "all"
+"#,
+            "unconditionally forbidden on sensitive port",
+        ),
+        (
+            "http_identity_allow_all",
+            r#"version = 1
+[pens.homelab.listeners.api]
+target = "127.0.0.1:18080"
+allow = "all"
+http_identity = true
+"#,
+            "unconditionally forbidden with http_identity = true",
         ),
         (
             "http_with_tls_pin",
             r#"version = 1
 [pens.homelab.shares.app]
-kind = "web"
 target = "http://127.0.0.1:8080"
-upstream_server_name = "app.local"
+tls_pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 "#,
-            "HTTPS-only TLS fields",
+            "tls_pin",
+        ),
+        (
+            "share_both_target_and_path",
+            r#"version = 1
+[pens.homelab.shares.both]
+target = "http://127.0.0.1:8080"
+path = "/tmp/drops"
+"#,
+            "not both",
         ),
     ];
 
@@ -696,20 +746,21 @@ upstream_server_name = "app.local"
         std::fs::create_dir_all(&folder_dir).unwrap();
         let folder_cases = [
             (
-                "folder_identity_headers",
+                "folder_with_tls_pin",
                 format!(
-                    "version = 1\n[pens.homelab.shares.drops]\nkind = \"folder\"\npath = {:?}\nidentity_headers = true\n",
-                    folder_dir.display().to_string()
+                    "version = 1\n[pens.homelab.shares.drops]\npath = {:?}\ntls_pin = \"{}\"\n",
+                    folder_dir.display().to_string(),
+                    "aa".repeat(32)
                 ),
-                "must not set web or game fields",
+                "tls_pin",
             ),
             (
-                "folder_download_and_trusted",
+                "folder_removed_trusted_site",
                 format!(
-                    "version = 1\n[pens.homelab.shares.drops]\nkind = \"folder\"\npath = {:?}\ndownload_only = true\ntrusted_site = true\n",
+                    "version = 1\n[pens.homelab.shares.drops]\npath = {:?}\ntrusted_site = true\n",
                     folder_dir.display().to_string()
                 ),
-                "both download_only and trusted_site",
+                "trusted_site",
             ),
         ];
         for (name, toml_body, expected_substr) in folder_cases {
@@ -759,32 +810,24 @@ async fn apply_idempotent_single_publish_additive_prune_and_export_round_trip() 
         r#"version = 1
 
 [pens.homelab.shares.jellyfin]
-kind = "web"
 target = "http://127.0.0.1:8096"
-display_name = "Media Server"
-identity_headers = true
 direct_only = true
 
 [pens.homelab.shares.drops]
-kind = "folder"
 path = {folder_path:?}
-display_name = "File Drops"
-download_only = true
 
-[pens.homelab.shares.minecraft]
-kind = "game"
-proto = "tcp"
+[pens.homelab.listeners.minecraft]
 target = "127.0.0.1:25565"
-default_port = 26665
-display_name = "Survival"
+proto = "tcp_udp"
+allow = "all"
+direct_only = true
 
 [pens.homelab.listeners.ollama]
 target = "127.0.0.1:11434"
-allow_peers = ["@alice/laptop", "@bob/workstation"]
-response_header_timeout_secs = 120
-log_requests = true
+allow = ["@alice/laptop", "@bob/workstation"]
+direct_only = true
 
-[pens.homelab.dials.ci-db]
+[pens.homelab.connects.ci-db]
 service = "postgres"
 peer = "@alice/laptop"
 bind = "127.0.0.1:15432"
@@ -840,7 +883,7 @@ bind = "127.0.0.1:15432"
         rep1.outcomes[0].message
     );
 
-    // 3. Export -> apply --dry-run round-trip yields ZERO diffs!
+    // 3. Export -> apply --dry-run round-trip yields ZERO diffs AND always prints `direct_only` on listeners!
     let exported_path = fx.root.join("exported.toml");
     let exp = export_manifest(
         &fx.state_dir,
@@ -853,10 +896,11 @@ bind = "127.0.0.1:15432"
     assert!(exp.warnings.is_empty());
     assert!(!exp.toml.starts_with('\u{FEFF}'), "export must be BOM-free UTF-8");
     assert!(exp.toml.contains("direct_only = true"));
-    assert!(exp.toml.contains("display_name = \"Media Server\""));
-    assert!(exp.toml.contains("default_port = 26665"));
+    assert!(exp.toml.contains("allow = \"all\""));
+    assert!(exp.toml.contains("proto = \"tcp_udp\""));
     assert!(exp.toml.contains("@alice/laptop"));
     assert!(exp.toml.contains("@bob/workstation"));
+    assert!(exp.toml.contains("[pens.homelab.connects.ci-db]"));
     #[cfg(unix)]
     {
         // Normal user permissions matching the active process umask (NOT forced 0600)!
@@ -898,8 +942,8 @@ bind = "127.0.0.1:15432"
         rt_dry.plan_text
     );
 
-    // 4. Toggling host-local `direct_only` skips registry PUT completely (`shares_seq` stays 1)!
-    let toggled_body = manifest_body.replace("direct_only = true", "direct_only = false");
+    // 4. Toggling host-local `direct_only` on a web share skips registry PUT completely (`shares_seq` stays 1)!
+    let toggled_body = manifest_body.replacen("direct_only = true", "direct_only = false", 1);
     let toggled_path = fx.write_manifest("toggled.toml", &toggled_body);
     let rep_toggle = apply_manifest_with_io(
         &fx.state_dir,
@@ -917,7 +961,7 @@ bind = "127.0.0.1:15432"
     assert_eq!(rep_toggle.outcomes[0].status, ApplyPenStatus::Applied);
     assert_eq!(
         rep_toggle.outcomes[0].published_seq, None,
-        "host-local direct_only change MUST skip SignedHostShares PUT"
+        "host-local web direct_only change MUST skip SignedHostShares PUT"
     );
     let store_check = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
     assert_eq!(
@@ -931,10 +975,7 @@ bind = "127.0.0.1:15432"
         "subset.toml",
         r#"version = 1
 [pens.homelab.shares.jellyfin]
-kind = "web"
 target = "http://127.0.0.1:8096"
-display_name = "Media Server"
-identity_headers = true
 "#,
     );
     let rep_add = apply_manifest_with_io(
@@ -957,7 +998,7 @@ identity_headers = true
             .unwrap()
             .unwrap();
     assert!(
-        shares_after_add.shares.iter().any(|s| s.slug == "minecraft"),
+        shares_after_add.shares.iter().any(|s| s.slug == "drops"),
         "additive mode MUST preserve unlisted shares"
     );
 
@@ -1012,27 +1053,32 @@ async fn widened_elevation_gate_blocks_new_retargeted_peer_expanded_and_relay_fl
     let mut fx = ManifestFixture::start().await;
     fx.add_pen("homelab", true).await;
     let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+    let mut non_tty = MockPromptIo::non_tty();
 
-    // 1. Web `allow_lan_identity_headers` + `upstream_host` change.
-    let lan_v1 = fx.write_manifest(
-        "lan_v1.toml",
+    // 1. E1 (`SensitivePortListener`) + E2 (`LoopbackHttpIdentity`) trigger elevation!
+    let elev_v1 = fx.write_manifest(
+        "elev_v1.toml",
         r#"version = 1
 [pens.homelab.shares.nas]
-kind = "web"
 target = "http://192.168.1.50:8080"
-upstream_host = "nas-a.local"
-identity_headers = true
-allow_lan_identity_headers = true
+
+[pens.homelab.listeners.ssh]
+target = "127.0.0.1:22"
+allow = ["@alice/laptop"]
+
+[pens.homelab.listeners.api]
+target = "127.0.0.1:18080"
+allow = ["@alice/laptop"]
+http_identity = true
 "#,
     );
-    let mut non_tty = MockPromptIo::non_tty();
 
     // Non-TTY with --yes ONLY must fail closed on elevation!
     let err = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(lan_v1.clone()),
+            file: Some(elev_v1.clone()),
             yes: true,
             allow_unsafe: false,
             allow_insecure_http: true,
@@ -1044,12 +1090,12 @@ allow_lan_identity_headers = true
     .unwrap_err();
     assert!(err.to_string().contains("--allow-unsafe"), "got: {err}");
 
-    // Non-TTY with BOTH --yes AND --allow-unsafe succeeds.
+    // Non-TTY with BOTH --yes AND --allow-unsafe succeeds and reports E1 + E2 + LAN badge.
     let rep = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(lan_v1.clone()),
+            file: Some(elev_v1.clone()),
             yes: true,
             allow_unsafe: true,
             allow_insecure_http: true,
@@ -1065,13 +1111,16 @@ allow_lan_identity_headers = true
         "plan should display [LAN] badge and newly-added LAN banner:\n{}",
         rep.plan_text
     );
+    let flags: Vec<ElevationFlag> = rep.plan.all_elevations().iter().map(|e| e.flag).collect();
+    assert!(flags.contains(&ElevationFlag::SensitivePortListener));
+    assert!(flags.contains(&ElevationFlag::LoopbackHttpIdentity));
 
     // Re-applying identical manifest triggers ZERO elevations (passes without --allow-unsafe).
     let re_dry = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(lan_v1),
+            file: Some(elev_v1),
             dry_run: true,
             allow_insecure_http: true,
             ..Default::default()
@@ -1085,23 +1134,20 @@ allow_lan_identity_headers = true
         "unchanged elevated target must NOT re-trigger elevation"
     );
 
-    // Changing `upstream_host` on an already-elevated LAN identity share MUST re-trigger elevation!
-    let lan_v2 = fx.write_manifest(
-        "lan_v2.toml",
+    // E1 re-trigger: adding `@bob/workstation` to `allow` on sensitive-port `ssh` MUST re-trigger!
+    let add_peer = fx.write_manifest(
+        "add_peer.toml",
         r#"version = 1
-[pens.homelab.shares.nas]
-kind = "web"
-target = "http://192.168.1.50:8080"
-upstream_host = "nas-b.local"
-identity_headers = true
-allow_lan_identity_headers = true
+[pens.homelab.listeners.ssh]
+target = "127.0.0.1:22"
+allow = ["@alice/laptop", "@bob/workstation"]
 "#,
     );
-    let err_host = apply_manifest_with_io(
+    let err_peer = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(lan_v2),
+            file: Some(add_peer),
             yes: true,
             allow_unsafe: false,
             allow_insecure_http: true,
@@ -1112,158 +1158,41 @@ allow_lan_identity_headers = true
     .await
     .unwrap_err();
     assert!(
-        err_host.to_string().contains("allow_lan_identity_headers"),
-        "changing upstream_host must trigger elevation: {err_host}"
+        err_peer.to_string().contains("sensitive_port"),
+        "adding peer to sensitive-port listener must trigger E1 elevation: {err_peer}"
     );
 
-    // 2. Unix-only: Listener `allow_sensitive_port` + `allow_loopback_identity_headers` +
-    //    adding a peer to `allow_peers` + flipping `allow_relay: false -> true`, plus Folder `trusted_site`.
-    #[cfg(unix)]
-    {
-        let dir_a = fx.root.join("site-a");
-        let dir_b = fx.root.join("site-b");
-        std::fs::create_dir_all(&dir_a).unwrap();
-        std::fs::create_dir_all(&dir_b).unwrap();
-
-        let unix_v1 = fx.write_manifest(
-            "unix_v1.toml",
-            &format!(
-                r#"version = 1
-[pens.homelab.shares.site]
-kind = "folder"
-path = {:?}
-trusted_site = true
-
-[pens.homelab.listeners.ssh]
-target = "127.0.0.1:22"
-allow_peers = ["@alice/laptop"]
-allow_sensitive_port = true
-
+    // E2 re-trigger: retargeting loopback TCP `http_identity` listener MUST re-trigger even on TTY with --yes!
+    let retarget_api = fx.write_manifest(
+        "retarget_api.toml",
+        r#"version = 1
 [pens.homelab.listeners.api]
-target = "127.0.0.1:18080"
-allow_peers = ["@alice/laptop"]
+target = "127.0.0.1:18081"
+allow = ["@alice/laptop"]
 http_identity = true
-allow_loopback_identity_headers = true
 "#,
-                dir_a.display().to_string()
-            ),
-        );
-
-        // Apply initially with --yes --allow-unsafe.
-        let rep = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(unix_v1),
-                yes: true,
-                allow_unsafe: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut non_tty,
-        )
-        .await
-        .unwrap();
-        assert_eq!(rep.outcomes[0].status, ApplyPenStatus::Applied);
-        let flags: Vec<ElevationFlag> = rep.plan.all_elevations().iter().map(|e| e.flag).collect();
-        assert!(flags.contains(&ElevationFlag::TrustedSite));
-        assert!(flags.contains(&ElevationFlag::AllowSensitivePort));
-        assert!(flags.contains(&ElevationFlag::AllowLoopbackIdentityHeaders));
-
-        // Adding `@bob/workstation` to `allow_peers` on `ssh` MUST trigger elevation!
-        let add_peer = fx.write_manifest(
-            "add_peer.toml",
-            r#"version = 1
-[pens.homelab.listeners.ssh]
-target = "127.0.0.1:22"
-allow_peers = ["@alice/laptop", "@bob/workstation"]
-allow_sensitive_port = true
-"#,
-        );
-        let err_peer = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(add_peer),
-                yes: true,
-                allow_unsafe: false,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut non_tty,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err_peer.to_string().contains("allow_sensitive_port"),
-            "adding peer to sensitive-port listener must trigger elevation: {err_peer}"
-        );
-
-        // Flipping `allow_relay: false -> true` on `api` (loopback identity) MUST trigger elevation!
-        let flip_relay = fx.write_manifest(
-            "flip_relay.toml",
-            r#"version = 1
-[pens.homelab.listeners.api]
-target = "127.0.0.1:18080"
-allow_peers = ["@alice/laptop"]
-http_identity = true
-allow_loopback_identity_headers = true
-allow_relay = true
-"#,
-        );
-        let err_relay = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(flip_relay),
-                yes: true,
-                allow_unsafe: false,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut non_tty,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err_relay
-                .to_string()
-                .contains("allow_loopback_identity_headers"),
-            "flipping allow_relay on loopback-identity listener must trigger elevation: {err_relay}"
-        );
-
-        // Changing folder `path` on `trusted_site` MUST trigger elevation even in interactive TTY with --yes!
-        let change_path = fx.write_manifest(
-            "change_path.toml",
-            &format!(
-                r#"version = 1
-[pens.homelab.shares.site]
-kind = "folder"
-path = {:?}
-trusted_site = true
-"#,
-                dir_b.display().to_string()
-            ),
-        );
-        let mut tty_decline = MockPromptIo::tty(false);
-        let dec = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(change_path),
-                yes: true,
-                allow_unsafe: false,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut tty_decline,
-        )
-        .await
-        .unwrap();
-        assert!(dec.declined, "TTY without --allow-unsafe must still prompt even with --yes");
-        assert_eq!(tty_decline.prompts.len(), 1);
-        assert_eq!(tty_decline.plans_printed.len(), 1);
-    }
+    );
+    let mut tty_decline = MockPromptIo::tty(false);
+    let dec = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(retarget_api),
+            yes: true,
+            allow_unsafe: false,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut tty_decline,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dec.declined,
+        "TTY without --allow-unsafe must still prompt on E2 elevation even with --yes"
+    );
+    assert_eq!(tty_decline.prompts.len(), 1);
+    assert_eq!(tty_decline.plans_printed.len(), 1);
 }
 
 #[tokio::test]
@@ -1280,7 +1209,6 @@ async fn phase3_failure_rolls_back_at_seq_plus_2_and_preserves_monotonic_seq() {
         "v1.toml",
         r#"version = 1
 [pens.homelab.shares.alpha]
-kind = "web"
 target = "http://127.0.0.1:8081"
 "#,
     );
@@ -1304,7 +1232,6 @@ target = "http://127.0.0.1:8081"
         "v2.toml",
         r#"version = 1
 [pens.homelab.shares.beta]
-kind = "web"
 target = "http://127.0.0.1:8082"
 "#,
     );
@@ -1372,15 +1299,12 @@ async fn multi_pen_stop_and_report_processes_sorted_order_and_skips_after_first_
         "multi.toml",
         r#"version = 1
 [pens.gamma.shares.app-g]
-kind = "web"
 target = "http://127.0.0.1:8083"
 
 [pens.alpha.shares.app-a]
-kind = "web"
 target = "http://127.0.0.1:8081"
 
 [pens.beta.shares.app-b]
-kind = "web"
 target = "http://127.0.0.1:8082"
 "#,
     );
@@ -1500,7 +1424,6 @@ async fn standalone_hostd_mode_file_gates_shares_listeners_and_allows_dials_only
             "share.toml",
             r#"version = 1
 [pens.homelab.shares.app]
-kind = "web"
 target = "http://127.0.0.1:8080"
 "#,
         );
@@ -1534,7 +1457,7 @@ target = "http://127.0.0.1:8080"
         let dial_only = fx.write_manifest(
             "dial_only.toml",
             r#"version = 1
-[pens.homelab.dials.pgdb]
+[pens.homelab.connects.pgdb]
 service = "postgres"
 peer = "@alice/laptop"
 bind = "127.0.0.1:15432"
@@ -1570,7 +1493,6 @@ bind = "127.0.0.1:15432"
             "sealed_web.toml",
             r#"version = 1
 [pens.homelab.shares.app]
-kind = "web"
 target = "http://127.0.0.1:8080"
 "#,
         );
@@ -1594,7 +1516,7 @@ target = "http://127.0.0.1:8080"
             r#"version = 1
 [pens.homelab.listeners.rpc]
 target = "127.0.0.1:18080"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
 "#,
         );
         let err_tcp = apply_manifest_with_io(
@@ -1635,7 +1557,7 @@ async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_
     let streams_file = LocalStreamsFile::new(vec![LocalStreamSpec::tcp(
         "rpc",
         "127.0.0.1:18080".parse().unwrap(),
-        vec![alice_pk.to_hex(), revoked_pk.to_hex()],
+        LocalAllowedPeers::Explicit(vec![alice_pk.to_hex(), revoked_pk.to_hex()]),
     )]);
     streams_file.save_to_file(&streams_path).unwrap();
 
@@ -1656,7 +1578,10 @@ async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_
     }
 
     let exp = export_manifest(&fx.state_dir, &ExportOptions::default()).unwrap();
-    let exported_peers = &exp.manifest.pens["homelab"].listeners["rpc"].allow_peers;
+    let exported_peers = match &exp.manifest.pens["homelab"].listeners["rpc"].allow {
+        super::schema::AllowManifestValue::Explicit(peers) => peers,
+        other => panic!("expected explicit allow list, got {other:?}"),
+    };
     assert!(
         exported_peers.contains(&alice_pk.to_hex()),
         "ambiguous @alice/laptop MUST fall back to exact 64-hex peer_id, got: {exported_peers:?}"
@@ -1704,14 +1629,10 @@ async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_
             scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: PathBuf::from("/run/hogman-in/app.sock"),
-                upstream_host: None,
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
                 peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }],
         config_path: None,
         shares_file: None,
@@ -1766,16 +1687,11 @@ async fn live_daemon_validate_pen_config_blocks_ephemeral_and_rt5_collisions_and
         service: "ephem".to_owned(),
         target_tcp: Some("127.0.0.1:18100".parse().unwrap()),
         target_unix: None,
+        proto: crate::daemon::GameProtocolIpc::Tcp,
+        allow_all: false,
         allowed_peer_ids_hex: vec![alice_pk.to_hex()],
-        allow_sensitive_port: false,
-        allow_relay: false,
+        direct_only: true,
         http_identity: false,
-        allow_loopback_identity_headers: false,
-        max_body_bytes: 64 * 1024 * 1024,
-        max_concurrent_streams: 32,
-        max_streams_per_peer: 8,
-        upstream_response_header_timeout_secs: 30,
-        log_requests: false,
     };
     let eph_listen = connect_stream_listen_via_daemon_ipc(&ipc_sock, &eph_req)
         .await
@@ -1788,7 +1704,7 @@ async fn live_daemon_validate_pen_config_blocks_ephemeral_and_rt5_collisions_and
         r#"version = 1
 [pens.homelab.listeners.ephem]
 target = "127.0.0.1:18101"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
 "#,
     );
     let mut io = MockPromptIo::non_tty();
@@ -1821,7 +1737,7 @@ allow_peers = ["@alice/laptop"]
         "ValidatePenConfig rejection MUST occur BEFORE Phase 2 registry PUT"
     );
 
-    // 2. `ValidatePenConfig` MUST reject RT-5 self-dial loop (listener targeting candidate dial port)
+    // 2. `ValidatePenConfig` MUST reject RT-5 self-dial loop (listener targeting candidate connect port)
     //    AND live daemon proxy port collision!
     let proxy_port = runtime.pen_proxy_addr(&gid).await.unwrap().port();
     let rt5_err = validate_pen_config_via_daemon_ipc(
@@ -1831,12 +1747,12 @@ allow_peers = ["@alice/laptop"]
         vec![LocalStreamSpec::tcp(
             "loopsvc",
             "127.0.0.1:19432".parse().unwrap(),
-            vec![alice_pk.to_hex()],
+            LocalAllowedPeers::Explicit(vec![alice_pk.to_hex()]),
         )],
-        vec![LocalDialSpec::tcp(
+        vec![LocalConnectSpec::tcp(
             "loopdial",
             "postgres",
-            alice_pk.to_hex(),
+            Some(alice_pk.to_hex()),
             "127.0.0.1:19432".parse().unwrap(),
         )],
     )
@@ -1852,10 +1768,10 @@ allow_peers = ["@alice/laptop"]
         gid.to_hex(),
         Vec::new(),
         Vec::new(),
-        vec![LocalDialSpec::tcp(
+        vec![LocalConnectSpec::tcp(
             "proxydial",
             "postgres",
-            alice_pk.to_hex(),
+            Some(alice_pk.to_hex()),
             format!("127.0.0.1:{proxy_port}").parse().unwrap(),
         )],
     )
@@ -1863,7 +1779,7 @@ allow_peers = ["@alice/laptop"]
     .unwrap_err();
     assert!(
         proxy_collide_err.to_string().contains("collides"),
-        "dial binding live proxy/ephemeral port must be rejected: {proxy_collide_err}"
+        "connect binding live proxy/ephemeral port must be rejected: {proxy_collide_err}"
     );
 
     drop(eph_listen);
@@ -1874,15 +1790,14 @@ allow_peers = ["@alice/laptop"]
         "live_ok.toml",
         r#"version = 1
 [pens.homelab.shares.webapp]
-kind = "web"
 target = "http://127.0.0.1:18090"
 direct_only = true
 
 [pens.homelab.listeners.rpc]
 target = "127.0.0.1:18091"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
 
-[pens.homelab.dials.pgdb]
+[pens.homelab.connects.pgdb]
 service = "postgres"
 peer = "@alice/laptop"
 bind = "127.0.0.1:18092"
@@ -1910,33 +1825,33 @@ bind = "127.0.0.1:18092"
         "embedded HostdServer must be active after ReloadPenConfig"
     );
 
-    // 4. Re-validating the SAME pen with its own already-bound persistent dial (`127.0.0.1:18092`)
-    //    MUST SUCCEED (baseline subtraction removes ONLY this pen's own persistent dial!),
+    // 4. Re-validating the SAME pen with its own already-bound persistent connect (`127.0.0.1:18092`)
+    //    MUST SUCCEED (baseline subtraction removes ONLY this pen's own persistent connect!),
     //    whereas a SECOND pen trying to claim `127.0.0.1:18092` MUST FAIL!
     validate_pen_config_via_daemon_ipc(
         &ipc_sock,
         gid.to_hex(),
         Vec::new(),
         Vec::new(),
-        vec![LocalDialSpec::tcp(
+        vec![LocalConnectSpec::tcp(
             "pgdb",
             "postgres",
-            alice_pk.to_hex(),
+            Some(alice_pk.to_hex()),
             "127.0.0.1:18092".parse().unwrap(),
         )],
     )
     .await
-    .expect("re-validating own persistent dial bind must succeed via baseline subtraction");
+    .expect("re-validating own persistent connect bind must succeed via baseline subtraction");
 
     let cross_pen_err = validate_pen_config_via_daemon_ipc(
         &ipc_sock,
         work_gid.to_hex(),
         Vec::new(),
         Vec::new(),
-        vec![LocalDialSpec::tcp(
+        vec![LocalConnectSpec::tcp(
             "workdb",
             "postgres",
-            work_alice_pk.to_hex(),
+            Some(work_alice_pk.to_hex()),
             "127.0.0.1:18092".parse().unwrap(),
         )],
     )
@@ -2039,23 +1954,47 @@ async fn manifest_forwarded_headers_opt_out_round_trip_host_local_toggle_and_kin
     let keychain = open_hot_keychain(&fx.state_dir).unwrap();
     let mut io = MockPromptIo::non_tty();
 
-    // 1. Web share with `forwarded_headers = false` + default web share omitting it:
-    //    applies cleanly, persists `Some(false)` / `None` in shares.json, and round-trips via export!
+    // 1. Removed v0.2.14 `forwarded_headers` fails closed with an explicit migration hint
+    //    (in v0.2.15 forwarded headers are unconditionally ON for all web shares).
+    let legacy_fwd = fx.write_manifest(
+        "fwd_legacy.toml",
+        r#"version = 1
+
+[pens.homelab.shares.rails]
+target = "http://127.0.0.1:3000"
+forwarded_headers = false
+"#,
+    );
+    let err_legacy = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(legacy_fwd),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect_err("removed forwarded_headers must fail closed with migration hint");
+    assert!(
+        err_legacy.to_string().contains("forwarded_headers"),
+        "expected forwarded_headers migration hint, got: {err_legacy}"
+    );
+
+    // 2. Slim 11-field web shares apply cleanly and round-trip with zero diffs via export!
     let initial_path = fx.write_manifest(
         "fwd_v1.toml",
         r#"version = 1
 
 [pens.homelab.shares.rails]
-kind = "web"
 target = "http://127.0.0.1:3000"
-forwarded_headers = false
 
 [pens.homelab.shares.nextcloud]
-kind = "web"
 target = "http://127.0.0.1:8080"
 "#,
     );
-
     let rep1 = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
@@ -2068,7 +2007,7 @@ target = "http://127.0.0.1:8080"
         &mut io,
     )
     .await
-    .expect("apply with forwarded_headers = false must succeed");
+    .expect("apply slim web shares must succeed");
     assert!(!rep1.has_failure());
     assert_eq!(rep1.outcomes[0].status, ApplyPenStatus::Applied);
     assert_eq!(rep1.outcomes[0].published_seq, Some(1));
@@ -2082,33 +2021,9 @@ target = "http://127.0.0.1:8080"
         load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
             .unwrap()
             .unwrap();
-    let rails = shares_disk.shares.iter().find(|s| s.slug == "rails").unwrap();
-    let nextcloud = shares_disk
-        .shares
-        .iter()
-        .find(|s| s.slug == "nextcloud")
-        .unwrap();
-    assert_eq!(rails.forwarded_headers, Some(false));
-    assert_eq!(nextcloud.forwarded_headers, None);
+    assert_eq!(shares_disk.shares.len(), 2);
 
-    // Export preserves `forwarded_headers = false` on `rails` and omits it on `nextcloud`!
     let exported = export_manifest(&fx.state_dir, &ExportOptions::default()).unwrap();
-    assert_eq!(
-        exported.manifest.pens["homelab"].shares["rails"].forwarded_headers,
-        Some(false)
-    );
-    assert_eq!(
-        exported.manifest.pens["homelab"].shares["nextcloud"].forwarded_headers,
-        None
-    );
-    assert!(exported.toml.contains("forwarded_headers = false"));
-    assert_eq!(
-        exported.toml.matches("forwarded_headers").count(),
-        1,
-        "default web share must omit forwarded_headers in exported TOML:\n{}",
-        exported.toml
-    );
-
     let exported_file = fx.write_manifest("exported_fwd.toml", &exported.toml);
     let rt_dry = apply_manifest_with_io(
         &fx.state_dir,
@@ -2129,61 +2044,12 @@ target = "http://127.0.0.1:8080"
         rt_dry.plan_text
     );
 
-    // 2. Toggling `forwarded_headers` (`false` -> `true`) is strictly host-local:
-    //    updates shares.json to `None` and skips SignedHostShares registry PUT (`seq` stays 1)!
-    let toggled_path = fx.write_manifest(
-        "fwd_v2.toml",
-        r#"version = 1
-
-[pens.homelab.shares.rails]
-kind = "web"
-target = "http://127.0.0.1:3000"
-forwarded_headers = true
-
-[pens.homelab.shares.nextcloud]
-kind = "web"
-target = "http://127.0.0.1:8080"
-"#,
-    );
-    let rep_toggle = apply_manifest_with_io(
-        &fx.state_dir,
-        &keychain,
-        &ApplyOptions {
-            file: Some(toggled_path),
-            yes: true,
-            allow_insecure_http: true,
-            ..Default::default()
-        },
-        &mut io,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rep_toggle.outcomes[0].status, ApplyPenStatus::Applied);
-    assert_eq!(
-        rep_toggle.outcomes[0].published_seq, None,
-        "host-local forwarded_headers toggle MUST skip SignedHostShares PUT"
-    );
-    let shares_after_toggle =
-        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
-            .unwrap()
-            .unwrap();
-    assert_eq!(
-        shares_after_toggle
-            .shares
-            .iter()
-            .find(|s| s.slug == "rails")
-            .unwrap()
-            .forwarded_headers,
-        None
-    );
-
-    // 3. Newly added LAN http:// web share plan mentions plaintext X-Forwarded-Host transparency note.
+    // 3. Newly added LAN http:// web share plan mentions LAN warning badge!
     let lan_http_path = fx.write_manifest(
         "lan_http.toml",
         r#"version = 1
 
 [pens.homelab.shares.lanapp]
-kind = "web"
 target = "http://192.168.1.40:8080"
 "#,
     );
@@ -2201,71 +2067,38 @@ target = "http://192.168.1.40:8080"
     .await
     .unwrap();
     assert!(
-        lan_dry.plan_text.contains("X-Forwarded-Host")
-            && lan_dry.plan_text.contains("forwarded_headers = false"),
-        "newly added LAN http:// web share plan should note X-Forwarded-Host plaintext behavior:\n{}",
+        lan_dry.plan_text.contains("[LAN]")
+            && lan_dry.plan_text.contains("newly added LAN web target"),
+        "newly added LAN http:// web share plan should display LAN notice:\n{}",
         lan_dry.plan_text
     );
 
-    // 4. Folder and Game shares reject `forwarded_headers` fail-closed (both true and false)!
-    for val in [false, true] {
-        let bad_game = fx.write_manifest(
-            &format!("bad_game_fwd_{val}.toml"),
-            &format!(
-                "version = 1\n[pens.homelab.shares.mcsrv]\nkind = \"game\"\nproto = \"tcp\"\ntarget = \"127.0.0.1:25565\"\nforwarded_headers = {val}\n"
-            ),
-        );
-        let err = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(bad_game),
-                yes: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .unwrap_err();
+    // 4. Every removed v0.2.14 share/listener/connect key emits an actionable migration error!
+    for (bad_key, toml_snippet) in [
+        (
+            "allow_relay",
+            "version = 1\n[pens.homelab.listeners.rpc]\ntarget = \"127.0.0.1:18080\"\nallow = [\"@alice/laptop\"]\nallow_relay = true\n",
+        ),
+        (
+            "set_cookie_guard",
+            "version = 1\n[pens.homelab.shares.app]\ntarget = \"http://127.0.0.1:8080\"\nset_cookie_guard = \"reject\"\n",
+        ),
+        (
+            "upstream_cert_sha256",
+            "version = 1\n[pens.homelab.shares.app]\ntarget = \"https://127.0.0.1:8443\"\nupstream_cert_sha256 = \"aa\"\n",
+        ),
+        (
+            "default_port",
+            "version = 1\n[pens.homelab.listeners.mc]\ntarget = \"127.0.0.1:25565\"\nallow = \"all\"\ndefault_port = 25565\n",
+        ),
+    ] {
+        let err = parse_manifest_bytes(toml_snippet.as_bytes())
+            .expect_err("removed v0.2.14 key must fail closed")
+            .to_string();
         assert!(
-            err.to_string()
-                .contains("forwarded_headers is only valid on web shares"),
-            "game forwarded_headers={val} error: {err}"
+            err.contains(bad_key),
+            "expected migration hint naming {bad_key:?}, got: {err}"
         );
-    }
-
-    #[cfg(unix)]
-    {
-        let folder_dir = fx.root.join("drops-fwd");
-        std::fs::create_dir_all(&folder_dir).unwrap();
-        for val in [false, true] {
-            let bad_folder = fx.write_manifest(
-                &format!("bad_folder_fwd_{val}.toml"),
-                &format!(
-                    "version = 1\n[pens.homelab.shares.drops]\nkind = \"folder\"\npath = {:?}\nforwarded_headers = {val}\n",
-                    folder_dir.display().to_string()
-                ),
-            );
-            let err = apply_manifest_with_io(
-                &fx.state_dir,
-                &keychain,
-                &ApplyOptions {
-                    file: Some(bad_folder),
-                    yes: true,
-                    allow_insecure_http: true,
-                    ..Default::default()
-                },
-                &mut io,
-            )
-            .await
-            .unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("forwarded_headers is only valid on web shares"),
-                "folder forwarded_headers={val} error: {err}"
-            );
-        }
     }
 }
 

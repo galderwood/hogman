@@ -530,17 +530,11 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         service: "box-ssh".to_owned(),
         target_tcp: Some(banner_addr),
         target_unix: None,
+        proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+        allow_all: false,
         allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-        allow_sensitive_port: false,
-        allow_relay: false,
+        direct_only: true,
         http_identity: false,
-        allow_loopback_identity_headers: false,
-        max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-        max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-        max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-        upstream_response_header_timeout_secs:
-            hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-        log_requests: false,
     };
     let listen_sess = connect_stream_listen_via_daemon_ipc(&host_ipc, &listen_req)
         .await
@@ -651,7 +645,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         splice_task.await.unwrap().expect("splice clean exit");
     }
 
-    // 8. Also test real `hogman dial box-ssh --peer @alice/gpu-box` binary in stdio mode!
+    // 8. Also test real `hogman connect box-ssh --stdio --peer @alice/gpu-box` binary in stdio mode!
     {
         let mut child = Command::new(hogman_bin())
             .env("HOGMAN_STATE_DIR", &cli_dir)
@@ -659,10 +653,11 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
             .env("NO_COLOR", "1")
             .args([
                 "--allow-insecure-http",
-                "dial",
+                "connect",
                 "box-ssh",
                 "--pen",
                 "devlab",
+                "--stdio",
                 "--peer",
                 "@alice/gpu-box",
             ])
@@ -670,7 +665,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn hogman dial stdio");
+            .expect("spawn hogman connect --stdio");
 
         let mut child_stdin = child.stdin.take().unwrap();
         let mut child_stdout = child.stdout.take().unwrap();
@@ -699,7 +694,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
             .await
             .expect("CLI wait timeout")
             .expect("CLI wait");
-        assert!(status.success(), "hogman dial stdio exited with {status:?}");
+        assert!(status.success(), "hogman connect --stdio exited with {status:?}");
     }
 
     // 9. Drop `listen_sess` on zero-share host -> HostdServer MUST stop & clear endpoint ALPNs!
@@ -713,7 +708,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         "dropping last StreamListen on zero-share host must stop HostdServer and clear ALPNs"
     );
 
-    // 10. Real `hogman listen` subprocess + `SIGKILL` MUST unregister, stop HostdServer, and clear ALPNs!
+    // 10. Real `hogman listen --temp` subprocess + `SIGKILL` MUST unregister, stop HostdServer, and clear ALPNs!
     {
         let mut listen_child = Command::new(hogman_bin())
             .env("HOGMAN_STATE_DIR", &host_dir)
@@ -724,16 +719,17 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
                 "listen",
                 "--pen",
                 "devlab",
+                "--temp",
                 "cli-svc",
                 &banner_addr.to_string(),
-                "--allow-peer",
+                "--allow",
                 "@bob/laptop",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn hogman listen");
+            .expect("spawn hogman listen --temp");
 
         let stderr = listen_child.stderr.take().unwrap();
         let mut lines = BufReader::new(stderr).lines();
@@ -743,20 +739,20 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
                 if line.contains(&bob_pk.to_hex()) {
                     saw_peer_hex = true;
                 }
-                if line.contains("Listening for stream") {
+                if line.contains("Listening (temporary)") {
                     break;
                 }
             }
         })
         .await
-        .expect("timed out waiting for hogman listen ready");
+        .expect("timed out waiting for hogman listen --temp ready");
         assert!(
             saw_peer_hex,
-            "hogman listen must print resolved 64-hex peer_id to stderr on startup"
+            "hogman listen --temp must print resolved 64-hex peer_id to stderr on startup"
         );
         assert!(host_daemon.is_pen_hosting(&gid).await);
 
-        // SIGKILL `hogman listen` -> daemon must detect EOF, unregister, stop HostdServer & clear ALPNs!
+        // SIGKILL `hogman listen --temp` -> daemon must detect EOF, unregister, stop HostdServer & clear ALPNs!
         listen_child.kill().await.expect("SIGKILL hogman listen");
         let _ = listen_child.wait().await;
         assert!(
@@ -765,7 +761,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
                     && host_daemon.pen_endpoint_alpns(&gid).await == Some(Vec::new())
             })
             .await,
-            "SIGKILL of hogman listen on zero-share host must stop HostdServer and clear ALPNs"
+            "SIGKILL of hogman listen --temp on zero-share host must stop HostdServer and clear ALPNs"
         );
     }
 
@@ -811,12 +807,12 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         "unexpected demoted host error: {demoted_err:#}"
     );
 
-    // CLI flag guards: removed `--http` fails clap cleanly, and `--json` without `--bind` fails closed!
+    // CLI flag guards: removed `--http` fails clap cleanly, and `--json` with `--stdio` fails closed!
     let (ok_http, _, stderr_http) = run_hogman(
         &cli_dir,
         &[
             "--allow-insecure-http",
-            "dial",
+            "connect",
             "box-ssh",
             "--pen",
             "devlab",
@@ -836,16 +832,17 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         &[
             "--allow-insecure-http",
             "--json",
-            "dial",
+            "connect",
             "box-ssh",
             "--pen",
             "devlab",
+            "--stdio",
             "--peer",
             "@alice/gpu-box",
         ],
     )
     .await;
-    assert!(!ok_json && stderr_json.contains("--json cannot be used in stdio mode"));
+    assert!(!ok_json && stderr_json.contains("--json cannot be used in --stdio mode"));
 
     other_daemon.shutdown().await;
     cli_daemon.shutdown().await;
@@ -937,17 +934,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             service: "prod-db".to_owned(),
             target_tcp: Some(bin_addr),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-            upstream_response_header_timeout_secs:
-                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
         },
     )
     .await
@@ -1032,17 +1023,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             service: "ollama".to_owned(),
             target_tcp: Some(http_be_addr),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-            upstream_response_header_timeout_secs:
-                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
         },
     )
     .await
@@ -1132,17 +1117,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             service: "http-smuggle-check".to_owned(),
             target_tcp: Some(eof_be_addr),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-            upstream_response_header_timeout_secs:
-                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
         },
     )
     .await
@@ -1343,7 +1322,7 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
     drop(live_listener);
 
     // 3d. Host exposes a real Unix socket target inside a 0700 dir, and client forwards via
-    //     `hogman dial --bind <path> --json` inside a 0700 dir!
+    //     daemon IPC UDS bind inside a 0700 dir!
     let host_uds_dir = tmp.path().join("huds");
     std::fs::create_dir_all(&host_uds_dir).unwrap();
     std::fs::set_permissions(&host_uds_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1357,57 +1336,33 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             service: "uds-echo".to_owned(),
             target_tcp: None,
             target_unix: Some(backend_sock),
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-            upstream_response_header_timeout_secs:
-                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
         },
     )
     .await
     .expect("listen uds-echo");
 
     let dial_sock = priv_dir.join("dial.sock");
-    let mut dial_child = Command::new(hogman_bin())
-        .env("HOGMAN_STATE_DIR", &cli_dir)
-        .env("HOGMAN_NO_SERVICE", "1")
-        .env("NO_COLOR", "1")
-        .args([
-            "--allow-insecure-http",
-            "--json",
-            "dial",
-            "uds-echo",
-            "--pen",
-            "bindlab",
-            "--peer",
-            "@alice/srv",
-            "--bind",
-            dial_sock.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn hogman dial --bind /path.sock --json");
-
-    let mut stdout_lines = BufReader::new(dial_child.stdout.take().unwrap()).lines();
-    let json_line = tokio::time::timeout(Duration::from_secs(5), stdout_lines.next_line())
-        .await
-        .expect("dial --json stdout timeout")
-        .expect("dial --json read")
-        .expect("dial --json line");
-    let bound_json: serde_json::Value = serde_json::from_str(&json_line).unwrap();
-    assert_eq!(
-        bound_json["addr"].as_str(),
-        Some(dial_sock.to_str().unwrap())
-    );
-    assert_eq!(bound_json["relayed"].as_bool(), Some(false));
+    let uds_dial_sess = connect_stream_dial_bind_via_daemon_ipc(
+        &cli_ipc,
+        &DaemonIpcRequest::StreamDial {
+            group_id_hex: gid.to_hex(),
+            service: "uds-echo".to_owned(),
+            target_peer_hex: host_pk.to_hex(),
+            bind_tcp: None,
+            bind_unix: Some(dial_sock.clone()),
+            http_mode: false,
+            allow_relay: false,
+        },
+    )
+    .await
+    .expect("bind UDS dial via daemon IPC");
+    assert!(!uds_dial_sess.relayed());
+    assert_eq!(uds_dial_sess.local_unix_path(), Some(dial_sock.as_path()));
 
     let dial_mode = std::fs::symlink_metadata(&dial_sock)
         .unwrap()
@@ -1429,12 +1384,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
     }
     assert_eq!(uds_accepts.load(Ordering::SeqCst), 1);
 
-    // SIGKILL `hogman dial --bind /path.sock` -> daemon unlinks `dial_sock` cleanly!
-    dial_child.kill().await.unwrap();
-    let _ = dial_child.wait().await;
+    // Dropping the tethered UDS bind session unlinks `dial_sock` cleanly!
+    drop(uds_dial_sess);
     assert!(
         wait_until(Duration::from_secs(3), || async { !dial_sock.exists() }).await,
-        "stopping hogman dial --bind /path.sock must unlink the Unix socket cleanly"
+        "stopping UDS bind session must unlink the Unix socket cleanly"
     );
 
     cli_daemon.shutdown().await;
@@ -1509,7 +1463,7 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
 
     let (be_addr, _be_accepts, cancel_be) = spawn_banner_echo_tcp_backend(b"").await;
 
-    // 1. Ambiguous `@bob/lap` on `hogman listen --allow-peer` MUST fail closed listing BOTH
+    // 1. Ambiguous `@bob/lap` on `hogman listen --allow` MUST fail closed listing BOTH
     //    64-hex peer_ids and short fingerprints!
     let (ok_ambig, _, stderr_ambig) = run_hogman(
         &host_dir,
@@ -1518,9 +1472,10 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             "listen",
             "--pen",
             "misclab",
+            "--temp",
             "ambig-svc",
             &be_addr.to_string(),
-            "--allow-peer",
+            "--allow",
             "@bob/lap",
         ],
     )
@@ -1533,8 +1488,8 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
         "ambiguity error must list both 64-hex peer_ids:\n{stderr_ambig}"
     );
 
-    // 2. Standalone `hogman listen` acquires `daemon.lock` (no daemon running!), rejects a
-    //    second standalone `hogman listen` when `daemon.lock` is held without `ipc.sock`, and
+    // 2. Standalone `hogman listen --temp` acquires `daemon.lock` (no daemon running!), rejects a
+    //    second standalone `hogman listen --temp` when `daemon.lock` is held without `ipc.sock`, and
     //    releases `daemon.lock` cleanly on SIGINT!
     assert!(!is_daemon_lock_held(&host_dir));
     let mut standalone = Command::new(hogman_bin())
@@ -1546,16 +1501,17 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             "listen",
             "--pen",
             "misclab",
+            "--temp",
             "solo-svc",
             &be_addr.to_string(),
-            "--allow-peer",
+            "--allow",
             &bob1_pk.to_hex(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn standalone hogman listen");
+        .expect("spawn standalone hogman listen --temp");
 
     let mut st_lines = BufReader::new(standalone.stderr.take().unwrap()).lines();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1572,7 +1528,7 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
         "standalone hogman listen must hold daemon.lock"
     );
 
-    // Second `hogman listen` while `daemon.lock` is held without `ipc.sock` MUST fail closed!
+    // Second `hogman listen --temp` while `daemon.lock` is held without `ipc.sock` MUST fail closed!
     let (ok_second, _, stderr_second) = run_hogman(
         &host_dir,
         &[
@@ -1580,9 +1536,10 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             "listen",
             "--pen",
             "misclab",
+            "--temp",
             "second-svc",
             &be_addr.to_string(),
-            "--allow-peer",
+            "--allow",
             &bob1_pk.to_hex(),
         ],
     )
@@ -1611,7 +1568,7 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
         "daemon.lock must be released after standalone listen exits"
     );
 
-    // 3. Relative `--bind ./rel.sock` on real `hogman dial` absolutizes against cwd and works!
+    // 3. Ephemeral TCP `hogman --json connect` with explicit `--peer` binds loopback TCP and works!
     let host_ipc = default_ipc_socket_path(&host_dir);
     let mut host_cfg = DaemonConfig::new(host_dir.clone());
     host_cfg.ipc_socket_path = Some(host_ipc.clone());
@@ -1640,72 +1597,56 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             service: "rel-echo".to_owned(),
             target_tcp: Some(be_addr),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob1_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-            upstream_response_header_timeout_secs:
-                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
         },
     )
     .await
     .expect("listen rel-echo");
 
-    let cwd_priv = tmp.path().join("cw");
-    std::fs::create_dir_all(&cwd_priv).unwrap();
-    std::fs::set_permissions(&cwd_priv, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let expected_abs = cwd_priv.join("r.sock");
-
-    let mut rel_dial = Command::new(hogman_bin())
-        .current_dir(&cwd_priv)
+    let mut rel_connect = Command::new(hogman_bin())
         .env("HOGMAN_STATE_DIR", &cli_dir)
         .env("HOGMAN_NO_SERVICE", "1")
         .env("NO_COLOR", "1")
         .args([
             "--allow-insecure-http",
-            "dial",
+            "--json",
+            "connect",
             "rel-echo",
             "--pen",
             "misclab",
             "--peer",
             "alice/srv",
-            "--bind",
-            "./r.sock",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn relative --bind dial");
+        .expect("spawn hogman connect --json");
 
-    let mut out_lines = BufReader::new(rel_dial.stdout.take().unwrap()).lines();
-    let printed_addr = match tokio::time::timeout(Duration::from_secs(5), out_lines.next_line())
+    let mut out_lines = BufReader::new(rel_connect.stdout.take().unwrap()).lines();
+    let json_line = match tokio::time::timeout(Duration::from_secs(5), out_lines.next_line())
         .await
-        .expect("relative bind stdout timeout")
-        .expect("relative bind stdout read")
+        .expect("connect stdout timeout")
+        .expect("connect stdout read")
     {
         Some(line) => line,
         None => {
-            let out = rel_dial.wait_with_output().await.unwrap();
+            let out = rel_connect.wait_with_output().await.unwrap();
             panic!(
-                "relative bind dial exited without stdout (status={:?})\nstderr:\n{}",
+                "connect exited without stdout (status={:?})\nstderr:\n{}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             );
         }
     };
-    assert_eq!(
-        PathBuf::from(printed_addr.trim()).file_name(),
-        expected_abs.file_name()
-    );
-    assert!(expected_abs.exists());
+    let bound_val: serde_json::Value = serde_json::from_str(json_line.trim()).unwrap();
+    let bound_addr: SocketAddr = bound_val["addr"].as_str().unwrap().parse().unwrap();
 
-    let mut s = UnixStream::connect(&expected_abs).await.unwrap();
+    let mut s = TcpStream::connect(bound_addr).await.unwrap();
     s.write_all(b"rel-ok").await.unwrap();
     let mut buf = [0u8; 6];
     tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut buf))
@@ -1714,9 +1655,8 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
         .unwrap();
     assert_eq!(&buf, b"rel-ok");
 
-    rel_dial.kill().await.unwrap();
-    let _ = rel_dial.wait().await;
-    assert!(wait_until(Duration::from_secs(3), || async { !expected_abs.exists() }).await);
+    rel_connect.kill().await.unwrap();
+    let _ = rel_connect.wait().await;
 
     cli_daemon.shutdown().await;
     host_daemon.shutdown().await;
@@ -1904,25 +1844,12 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
         .set_host_direct_addrs(gid, host_pk, host_ep.direct_addrs.clone())
         .await;
 
-    // 1. Declarative fail-closed: `http_identity = true` on loopback TCP WITHOUT
-    //    `allow_loopback_identity_headers = true` fails in `hogman apply`!
+    // 1. Declarative E2 elevation: `http_identity = true` on loopback TCP triggers the
+    //    `LoopbackHttpIdentity` elevation gate (fails closed in non-TTY without `--allow-unsafe`
+    //    and prints an explicit elevation warning in `--dry-run`)!
     let (tcp_be_addr, _tcp_accepts, cancel_tcp_be) = spawn_http1_backend().await;
-    let bad_lb_toml = format!(
-        "version = 1\n\n[pens.idlab.listeners.bad-lb]\ntarget = \"{tcp_be_addr}\"\nallow_peers = [\"@bob/lap\"]\nhttp_identity = true\n"
-    );
-    let (ok_no_opt, _, stderr_no_opt) =
-        run_apply_toml(&host_dir, tmp.path(), "bad-lb.toml", &bad_lb_toml, false, false).await;
-    assert!(!ok_no_opt, "http_identity on loopback TCP must fail closed");
-    assert!(
-        stderr_no_opt.contains("allow_loopback_identity_headers"),
-        "stderr={stderr_no_opt}"
-    );
-
-    // `http_identity = true` + `allow_loopback_identity_headers = true` on loopback TCP triggers
-    // the widened security elevation gate (fails closed in non-TTY without `--allow-unsafe` and
-    // prints an explicit elevation warning in `--dry-run`)!
     let lb_id_toml = format!(
-        "version = 1\n\n[pens.idlab.listeners.lb-id]\ntarget = \"{tcp_be_addr}\"\nallow_peers = [\"@bob/lap\"]\nhttp_identity = true\nallow_loopback_identity_headers = true\n"
+        "version = 1\n\n[pens.idlab.listeners.lb-id]\ntarget = \"{tcp_be_addr}\"\nallow = [\"@bob/lap\"]\nhttp_identity = true\n"
     );
     let (ok_no_unsafe, _, stderr_no_unsafe) =
         run_apply_toml(&host_dir, tmp.path(), "lb-id.toml", &lb_id_toml, false, false).await;
@@ -1943,16 +1870,16 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
     .await;
     assert!(ok_dry, "dry-run failed:\n{stdout_dry}\n{stderr_dry}");
     assert!(
-        stdout_dry.contains("allow_loopback_identity_headers"),
-        "dry-run plan must surface allow_loopback_identity_headers elevation:\n{stdout_dry}"
+        stdout_dry.contains("http_identity"),
+        "dry-run plan must surface loopback http_identity elevation:\n{stdout_dry}"
     );
 
-    // 2. Start real UDS HTTP/1.1 backend + configure persistent `id-api` via `hogman apply`!
+    // 2. Start real UDS HTTP/1.1 backend + configure persistent `id-api` via 11-field `hogman.toml`!
     let backend_sock = uds_backend_dir.join("id.sock");
     let (uds_accepts, cancel_uds_be) = spawn_http_identity_uds_backend(backend_sock.clone()).await;
 
     let id_api_toml = format!(
-        "version = 1\n\n[pens.idlab.listeners.id-api]\ntarget_unix = {:?}\nallow_peers = [\"@bob/lap\"]\nhttp_identity = true\nmax_body_bytes = 1024\nmax_streams_per_peer = 4\nmax_concurrent_streams = 8\n",
+        "version = 1\n\n[pens.idlab.listeners.id-api]\ntarget = {:?}\nallow = [\"@bob/lap\"]\nhttp_identity = true\n",
         backend_sock.display().to_string()
     );
     let _ = run_apply_toml_json(&host_dir, tmp.path(), "id-api.toml", &id_api_toml, false, false)
@@ -1965,8 +1892,8 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
         id_svcs.iter().any(|s| {
             s["service"] == "id-api"
                 && s["http_identity"] == true
-                && s["max_concurrent_streams"] == 8
-                && s["max_streams_per_peer"] == 4
+                && s["direct_only"] == true
+                && s["proto"] == "tcp"
         }),
         "id-api must be live in `hogman listen list`: {id_svcs:?}"
     );
@@ -2120,17 +2047,16 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
         );
     }
 
-    // 3d. Declared `Content-Length > 1024` -> `413 Payload Too Large` without dialing upstream!
+    // 3d. Declared `Content-Length > 64 MiB` (hardcoded cap) -> `413 Payload Too Large` without dialing upstream!
     let accepts_before_413 = uds_accepts.load(Ordering::SeqCst);
     {
         let mut s = TcpStream::connect(http_addr).await.unwrap();
-        let mut req = format!(
-            "POST /inspect HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 1500\r\n\r\n",
+        let over_cap = hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES + 1;
+        let req = format!(
+            "POST /inspect HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {over_cap}\r\n\r\n",
             http_addr.port()
-        )
-        .into_bytes();
-        req.extend(std::iter::repeat_n(b'X', 1500));
-        s.write_all(&req).await.unwrap();
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
         let mut resp = Vec::new();
         tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
             .await
@@ -2153,16 +2079,11 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
                 service: "id-sse-stop".to_owned(),
                 target_tcp: None,
                 target_unix: Some(backend_sock.clone()),
+                proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+                allow_all: false,
                 allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-                allow_sensitive_port: false,
-                allow_relay: false,
+                direct_only: true,
                 http_identity: true,
-                allow_loopback_identity_headers: false,
-                max_body_bytes: 64 * 1024 * 1024,
-                max_concurrent_streams: 32,
-                max_streams_per_peer: 8,
-                upstream_response_header_timeout_secs: 30,
-                log_requests: false,
             },
         )
         .await
@@ -2353,9 +2274,10 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
             "listen",
             "--pen",
             "dxlab",
+            "--temp",
             "my-svc",
             "127.0.0.1:18080",
-            "--allow-peer",
+            "--allow",
             "@alice/srv",
         ],
     )
@@ -2415,25 +2337,26 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
         &bob_dir,
         &[
             "--allow-insecure-http",
-            "dial",
+            "connect",
             "--pen",
             "dxlab",
             "missing-svc",
+            "--stdio",
             "--peer",
             "@alice/srv",
         ],
     )
     .await;
-    assert!(!timeout_ok, "dial to unreachable peer must fail");
+    assert!(!timeout_ok, "connect to unreachable peer must fail");
     assert!(
-        timeout_err.contains("stream dial to peer")
+        timeout_err.contains("connect to peer")
             && timeout_err.contains("service 'missing-svc' failed:")
             && timeout_err.contains("handshake timed out"),
-        "expected accurate remote stream dial handshake timeout error:\n{timeout_err}"
+        "expected accurate remote connect handshake timeout error:\n{timeout_err}"
     );
     assert!(
         !timeout_err.contains("state lock") && !timeout_err.contains("game bytes"),
-        "remote dial error must NEVER blame state lock or game bytes:\n{timeout_err}"
+        "remote connect error must NEVER blame state lock or game bytes:\n{timeout_err}"
     );
 
     // Now wire direct hints for bob & carol -> host.
@@ -2450,30 +2373,25 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
     assert_eq!(empty_list["daemon_running"], true);
     assert_eq!(empty_list["services"].as_array().unwrap().len(), 0);
 
-    // Start local HTTP/1.1 backend and register `obs-api` (`http_identity`, `log_requests`) via
-    // daemon IPC to verify both `hogman listen list --json` metadata and privacy-safe request logs.
+    // Start local HTTP/1.1 backend and register `obs-api` (`http_identity`) via daemon IPC
+    // to verify `hogman listen list --json` metadata and allowlist isolation.
     let (be_addr, _be_hits, cancel_be) = spawn_http1_backend().await;
-    let mut listen_sess = connect_stream_listen_via_daemon_ipc(
+    let listen_sess = connect_stream_listen_via_daemon_ipc(
         &host_ipc,
         &DaemonIpcRequest::StreamListen {
             group_id_hex: gid.to_hex(),
             service: "obs-api".to_owned(),
             target_tcp: Some(be_addr),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: true,
-            allow_loopback_identity_headers: true,
-            max_body_bytes: 64 * 1024 * 1024,
-            max_concurrent_streams: 32,
-            max_streams_per_peer: 8,
-            upstream_response_header_timeout_secs: 30,
-            log_requests: true,
         },
     )
     .await
-    .expect("register obs-api with log_requests via daemon IPC");
+    .expect("register obs-api via daemon IPC");
 
     // --- FRIC-014: `hogman listen list --json` shows registered listener metadata ---
     let active_list =
@@ -2483,13 +2401,12 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
     assert_eq!(services.len(), 1);
     assert_eq!(services[0]["service"], "obs-api");
     assert_eq!(services[0]["target"], be_addr.to_string());
+    assert_eq!(services[0]["proto"], "tcp");
     assert_eq!(services[0]["http_identity"], true);
-    assert_eq!(services[0]["allow_relay"], false);
-    assert_eq!(services[0]["log_requests"], true);
+    assert_eq!(services[0]["direct_only"], true);
+    assert_eq!(services[0]["allow_all"], false);
     assert_eq!(services[0]["allowed_peers_count"], 1);
     assert_eq!(services[0]["active_streams"], 0);
-    assert_eq!(services[0]["max_concurrent_streams"], 32);
-    assert_eq!(services[0]["max_streams_per_peer"], 8);
 
     // Authorized bob makes an HTTP request with sensitive header/query/body canaries!
     let dial_sess = connect_stream_dial_bind_via_daemon_ipc(
@@ -2528,76 +2445,30 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
     }
 
-    // Unauthorized carol dials obs-api -> denied_allowlist (and FRIC-010: no state lock / game bytes)!
+    // Unauthorized carol connects to obs-api -> denied_allowlist (no state lock / game bytes)!
+    let _ = carol_pk;
     let (carol_ok, _, carol_err) = run_hogman(
         &carol_dir,
         &[
             "--allow-insecure-http",
-            "dial",
+            "connect",
             "--pen",
             "dxlab",
             "obs-api",
+            "--stdio",
             "--peer",
             "@alice/srv",
         ],
     )
     .await;
-    assert!(!carol_ok, "non-allowlisted carol dial must fail");
+    assert!(!carol_ok, "non-allowlisted carol connect must fail");
     assert!(
-        carol_err.contains("stream dial to peer")
+        carol_err.contains("connect to peer")
             && carol_err.contains("service 'obs-api' failed:")
             && !carol_err.contains("state lock")
             && !carol_err.contains("game bytes"),
         "expected clean remote denial without state lock / game bytes:\n{carol_err}"
     );
-
-    // Collect the two `request_log` IPC notices from the daemon listener session!
-    let bob_prefix = &bob_pk.to_hex()[..12];
-    let carol_prefix = &carol_pk.to_hex()[..12];
-    let mut logged_lines = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while logged_lines.len() < 2 {
-            if let Some(notice) = listen_sess.next_notice().await
-                && notice.event == "request_log"
-            {
-                let svc = notice.service.as_deref().unwrap_or("");
-                let peer = notice.peer_prefix.as_deref().unwrap_or("");
-                let outcome = notice.outcome.as_deref().unwrap_or("");
-                let line = match notice.status {
-                    Some(code) => format!("[stream] service={svc} peer={peer} outcome={outcome} status={code}"),
-                    None => format!("[stream] service={svc} peer={peer} outcome={outcome}"),
-                };
-                logged_lines.push(line);
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for request_log IPC notices");
-
-    let joined = logged_lines.join("\n");
-    assert!(
-        joined.contains(&format!(
-            "[stream] service=obs-api peer={bob_prefix} outcome=http_response status=200"
-        )),
-        "missing 200 log line:\n{joined}"
-    );
-    assert!(
-        joined.contains(&format!(
-            "[stream] service=obs-api peer={carol_prefix} outcome=denied_allowlist"
-        )),
-        "missing denied_allowlist log line:\n{joined}"
-    );
-    for canary in [
-        "HEADER_SECRET_CANARY_XYZ",
-        "QUERY_SECRET_CANARY_XYZ",
-        "BODY_SECRET_CANARY_XYZ",
-        "/private",
-    ] {
-        assert!(
-            !joined.contains(canary),
-            "log_requests must NEVER log headers/query/body ({canary}):\n{joined}"
-        );
-    }
 
     // Stop listener -> `listen list --json` returns empty again.
     drop(dial_sess);
@@ -2657,7 +2528,7 @@ fn pick_free_persistent_tcp_port() -> SocketAddr {
 #[tokio::test]
 async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list_e2e() {
     use hogman_cli::daemon::{
-        DaemonEvent, EventsConsumer, LocalDialsFile, default_dials_file_path,
+        DaemonEvent, EventsConsumer, LocalConnectsFile, default_connects_file_path,
         subscribe_events_via_daemon_ipc,
     };
     use hogman_cli::ops::default_streams_file_path;
@@ -2756,7 +2627,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     // 1. Persist listener on Host (`streams.json` via `hogman apply`) with 0 `shares.json` ->
     //    embedded `HostdServer` starts with {ALPN_STREAM, ALPN_REVOCATION_PUSH} (zero ALPN_WEB / ACME!).
     let host_tickets_toml = format!(
-        "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow_peers = [\"@bob/worker\"]\n"
+        "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"@bob/worker\"]\n"
     );
     let _ = run_apply_toml_json(
         &host_dir,
@@ -2784,16 +2655,11 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             service: "tickets".to_owned(),
             target_tcp: Some(be_addr),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: 64 * 1024 * 1024,
-            max_concurrent_streams: 32,
-            max_streams_per_peer: 8,
-            upstream_response_header_timeout_secs: 30,
-            log_requests: false,
         },
     )
     .await;
@@ -2809,23 +2675,18 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             service: "eph-only".to_owned(),
             target_tcp: Some(be_addr),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: 64 * 1024 * 1024,
-            max_concurrent_streams: 32,
-            max_streams_per_peer: 8,
-            upstream_response_header_timeout_secs: 30,
-            log_requests: false,
         },
     )
     .await
     .expect("ephemeral listener on distinct slug succeeds");
 
     let collide_toml = format!(
-        "version = 1\n\n[pens.perslab.listeners.eph-only]\ntarget = \"{be_addr}\"\nallow_peers = [\"@bob/worker\"]\n"
+        "version = 1\n\n[pens.perslab.listeners.eph-only]\ntarget = \"{be_addr}\"\nallow = [\"@bob/worker\"]\n"
     );
     let (pers_collide_ok, _, pers_collide_err) = run_apply_toml(
         &host_dir,
@@ -2855,18 +2716,18 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         false
     );
 
-    // 3. Persist BOTH a TCP dial and a UDS dial on Bob (`dials.json`) in one `hogman apply`!
+    // 3. Persist BOTH a TCP connect and a UDS connect on Bob (`connects.json`) in one `hogman apply`!
     let tcp_dial_addr = pick_free_persistent_tcp_port();
     let uds_dial_path = uds_dir.join("tickets.sock");
-    let bob_dials_toml = format!(
-        "version = 1\n\n[pens.perslab.dials.tickets-tcp]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = \"{tcp_dial_addr}\"\n\n[pens.perslab.dials.tickets-uds]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind_unix = {:?}\n",
+    let bob_connects_toml = format!(
+        "version = 1\n\n[pens.perslab.connects.tickets-tcp]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = \"{tcp_dial_addr}\"\n\n[pens.perslab.connects.tickets-uds]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = {:?}\n",
         uds_dial_path.display().to_string()
     );
     let _ = run_apply_toml_json(
         &bob_dir,
         work.path(),
-        "bob-dials.toml",
-        &bob_dials_toml,
+        "bob-connects.toml",
+        &bob_connects_toml,
         false,
         false,
     )
@@ -2879,9 +2740,9 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
 
     // Initial state is `"idle"` (lazy connect — zero idle background QUIC connection!).
     let dials_idle =
-        run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"]).await;
+        run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"]).await;
     assert_eq!(dials_idle["daemon_running"], true);
-    let dial_arr = dials_idle["dials"].as_array().unwrap();
+    let dial_arr = dials_idle["connects"].as_array().unwrap();
     assert_eq!(dial_arr.len(), 2);
     for d in dial_arr {
         assert_eq!(d["persistent"], true);
@@ -2889,7 +2750,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         assert_eq!(d["peer_id"], host_pk.to_hex());
     }
 
-    // 4. Open a live ephemeral dial alongside the persistent dials -> `dial list --json` shows BOTH!
+    // 4. Open a live ephemeral connect alongside persistent connects -> `connect list --json` shows BOTH!
     let eph_dial = connect_stream_dial_bind_via_daemon_ipc(
         &bob_ipc,
         &DaemonIpcRequest::StreamDial {
@@ -2903,11 +2764,11 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         },
     )
     .await
-    .expect("ephemeral dial succeeds");
+    .expect("ephemeral connect succeeds");
 
     let mixed_dials =
-        run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"]).await;
-    let mixed_arr = mixed_dials["dials"].as_array().unwrap();
+        run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"]).await;
+    let mixed_arr = mixed_dials["connects"].as_array().unwrap();
     assert_eq!(mixed_arr.len(), 3);
     assert!(mixed_arr.iter().any(|d| d["name"] == "tickets-tcp" && d["persistent"] == true));
     assert!(mixed_arr.iter().any(|d| d["name"] == "tickets-uds" && d["persistent"] == true));
@@ -2915,12 +2776,12 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         mixed_arr
             .iter()
             .any(|d| d["service"] == "eph-only" && d["persistent"] == false && d["state"] == "connected"),
-        "live ephemeral dial must appear in dial list: {mixed_arr:?}"
+        "live ephemeral connect must appear in connect list: {mixed_arr:?}"
     );
     drop(eph_dial);
     drop(eph_other);
 
-    // 5. Traffic through BOTH persistent TCP and persistent UDS dials triggers lazy connect -> `"connected"`!
+    // 5. Traffic through BOTH persistent TCP and persistent UDS connects triggers lazy connect -> `"connected"`!
     {
         let mut s = TcpStream::connect(tcp_dial_addr).await.expect("connect tcp dial");
         s.write_all(b"PING-TCP-1").await.unwrap();
@@ -2945,15 +2806,15 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     }
 
     let dials_conn =
-        run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"]).await;
-    for d in dials_conn["dials"].as_array().unwrap() {
-        assert_eq!(d["state"], "connected", "dial={d:?}");
+        run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"]).await;
+    for d in dials_conn["connects"].as_array().unwrap() {
+        assert_eq!(d["state"], "connected", "connect={d:?}");
         assert!(d.get("last_error_reason").is_none() || d["last_error_reason"].is_null());
     }
 
-    // 6. Modify `streams.json` via `hogman apply` removing Bob from `allowed_peers` while a stream is open:
+    // 6. Modify `streams.json` via `hogman apply` removing Bob from `allow` while a stream is open:
     //    - Active stream is torn down immediately!
-    //    - Next connect gets uniform `Denied` (`last_error_reason == "stream_denied"`), dial stays bound!
+    //    - Next connect gets uniform `Denied` (`last_error_reason == "stream_denied"`), connect stays bound!
     //    - Re-adding Bob recovers cleanly!
     let mut held_stream = UnixStream::connect(&uds_dial_path).await.unwrap();
     held_stream.write_all(b"ALIVE").await.unwrap();
@@ -2965,7 +2826,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     assert_eq!(&alive_buf, b"ALIVE");
 
     let host_carol_only_toml = format!(
-        "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow_peers = [\"{}\"]\n",
+        "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\n",
         carol_pk.to_hex()
     );
     let _ = run_apply_toml_json(
@@ -2983,7 +2844,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     let read_after_remove =
         tokio::time::timeout(Duration::from_secs(3), held_stream.read(&mut eof_buf))
             .await
-            .expect("active stream must be torn down promptly on allowed_peers removal");
+            .expect("active stream must be torn down promptly on allow removal");
     assert!(
         matches!(read_after_remove, Ok(0) | Err(_)),
         "expected EOF or reset after allowlist removal, got {read_after_remove:?}"
@@ -3003,9 +2864,9 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             let bob_dir = bob_dir.clone();
             async move {
                 let v =
-                    run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"])
+                    run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"])
                         .await;
-                v["dials"]
+                v["connects"]
                     .as_array()
                     .and_then(|arr| arr.iter().find(|d| d["name"] == "tickets-uds"))
                     .is_some_and(|d| d["last_error_reason"] == "stream_denied")
@@ -3015,9 +2876,9 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "uniform Denied must set last_error_reason = stream_denied"
     );
 
-    // Re-add Bob -> exact same persisted UDS dial recovers cleanly!
+    // Re-add Bob -> exact same persisted UDS connect recovers cleanly!
     let host_bob_hex_toml = format!(
-        "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow_peers = [\"{}\"]\n",
+        "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\n",
         bob_pk.to_hex()
     );
     let _ = run_apply_toml_json(
@@ -3042,7 +2903,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
 
     // 7. Stop & restart Host's persistent listener (`apply --prune` stops embedded HostdServer and
     //    closes the QUIC connection, then `apply` restarts HostdServer!) -> Bob's persisted
-    //    TCP & UDS dials stay bound at exact same port/path and transparently reconnect!
+    //    TCP & UDS connects stay bound at exact same port/path and transparently reconnect!
     let _ = run_apply_toml_json(
         &host_dir,
         work.path(),
@@ -3120,7 +2981,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     let mut after_dis_buf = [0u8; 8];
     let after_dis = tokio::time::timeout(Duration::from_secs(3), held_before_disable.read(&mut after_dis_buf))
         .await
-        .expect("active dial stream must cancel immediately on host demotion");
+        .expect("active connect stream must cancel immediately on host demotion");
     assert!(matches!(after_dis, Ok(0) | Err(_)));
 
     assert!(
@@ -3128,9 +2989,9 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             let bob_dir = bob_dir.clone();
             async move {
                 let v =
-                    run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"])
+                    run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"])
                         .await;
-                v["dials"].as_array().is_some_and(|arr| {
+                v["connects"].as_array().is_some_and(|arr| {
                     arr.iter().all(|d| {
                         d["state"] == "denied" && d["last_error_reason"] == "peer_not_host"
                     })
@@ -3138,7 +2999,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             }
         })
         .await,
-        "host demotion must transition persistent dials to denied (peer_not_host)"
+        "host demotion must transition persistent connects to denied (peer_not_host)"
     );
 
     // Verify `DialStateChanged` with `state="denied", reason=Some("peer_not_host")` arrived on `ipc.sock`!
@@ -3163,7 +3024,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "must emit DialStateChanged(denied, peer_not_host) on ipc.sock"
     );
 
-    // 9. Re-enable hosting on Host -> `streams.json` was NOT revived, and Bob's dials wake
+    // 9. Re-enable hosting on Host -> `streams.json` was NOT revived, and Bob's connects wake
     //    automatically from `"denied"` -> `"idle"` once `is_host_active` returns!
     let (en_ok, en_out, en_err) = run_hogman(
         &host_dir,
@@ -3187,19 +3048,19 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             let bob_dir = bob_dir.clone();
             async move {
                 let v =
-                    run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"])
+                    run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"])
                         .await;
-                v["dials"]
+                v["connects"]
                     .as_array()
                     .is_some_and(|arr| arr.iter().all(|d| d["state"] == "idle"))
             }
         })
         .await,
-        "re-enabling host must wake persistent dials back to idle"
+        "re-enabling host must wake persistent connects back to idle"
     );
 
-    // 10. Test `peer_revoked` by enrolling Carol as a server, persisting a dial to Carol, then
-    //     kicking Carol (`hogman kick`) -> Bob's dial to Carol transitions to `denied` (`peer_revoked`)!
+    // 10. Test `peer_revoked` by enrolling Carol as a server, persisting a connect to Carol, then
+    //     kicking Carol (`hogman kick`) -> Bob's connect to Carol transitions to `denied` (`peer_revoked`)!
     let (en_carol_ok, _, en_carol_err) = run_hogman(
         &host_dir,
         &[
@@ -3218,13 +3079,13 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
 
     let carol_dial_addr = pick_free_persistent_tcp_port();
     let bob_carol_toml = format!(
-        "version = 1\n\n[pens.perslab.dials.carol-svc]\nservice = \"carol-svc\"\npeer = \"{}\"\nbind = \"{carol_dial_addr}\"\n",
+        "version = 1\n\n[pens.perslab.connects.carol-svc]\nservice = \"carol-svc\"\npeer = \"{}\"\nbind = \"{carol_dial_addr}\"\n",
         carol_pk.to_hex()
     );
     let _ = run_apply_toml_json(
         &bob_dir,
         work.path(),
-        "bob-carol-dial.toml",
+        "bob-carol-connect.toml",
         &bob_carol_toml,
         false,
         false,
@@ -3251,9 +3112,9 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             let bob_dir = bob_dir.clone();
             async move {
                 let v =
-                    run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"])
+                    run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"])
                         .await;
-                v["dials"]
+                v["connects"]
                     .as_array()
                     .and_then(|arr| arr.iter().find(|d| d["name"] == "carol-svc"))
                     .is_some_and(|d| {
@@ -3262,12 +3123,12 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             }
         })
         .await,
-        "kicking host peer must transition persistent dial to denied (peer_revoked)"
+        "kicking host peer must transition persistent connect to denied (peer_revoked)"
     );
 
-    // Verify `hogman apply --prune` removes `tickets-uds` cleanly and updates daemon + dials.json!
+    // Verify `hogman apply --prune` removes `tickets-uds` cleanly and updates daemon + connects.json!
     let bob_pruned_toml = format!(
-        "version = 1\n\n[pens.perslab.dials.tickets-tcp]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = \"{tcp_dial_addr}\"\n"
+        "version = 1\n\n[pens.perslab.connects.tickets-tcp]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = \"{tcp_dial_addr}\"\n"
     );
     let _ = run_apply_toml_json(
         &bob_dir,
@@ -3278,21 +3139,25 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         false,
     )
     .await;
-    assert!(!uds_dial_path.exists(), "removed UDS dial must unlink socket cleanly");
+    assert!(!uds_dial_path.exists(), "removed UDS connect must unlink socket cleanly");
     assert!(
         !bob_daemon.dial_guard().is_forbidden_unix_path(&uds_dial_path),
-        "removed UDS dial must release DialGuard path"
+        "removed UDS connect must release DialGuard path"
     );
 
-    // Stop Bob's daemon -> verify offline `hogman dial list --json` reads dials.json!
+    // Stop Bob's daemon -> verify offline `hogman connect list --json` reads connects.json!
     drop(bob_events);
     bob_daemon.shutdown().await;
     let offline_dials =
-        run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "perslab"]).await;
+        run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "perslab"]).await;
     assert_eq!(offline_dials["daemon_running"], false);
-    let dials_file = LocalDialsFile::load_from_file(&default_dials_file_path(&bob_dir, &gid)).unwrap();
-    assert_eq!(offline_dials["dials"].as_array().unwrap().len(), dials_file.dials.len());
-    for d in offline_dials["dials"].as_array().unwrap() {
+    let connects_file =
+        LocalConnectsFile::load_from_file(&default_connects_file_path(&bob_dir, &gid)).unwrap();
+    assert_eq!(
+        offline_dials["connects"].as_array().unwrap().len(),
+        connects_file.connects.len()
+    );
+    for d in offline_dials["connects"].as_array().unwrap() {
         assert_eq!(d["persistent"], true);
         assert_eq!(d["state"], "stopped");
     }
@@ -3302,17 +3167,9 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     registry.shutdown().await;
 }
 
-/// PR 2 resilience & hardening E2E test covering:
-/// - Pre-`503` HTTP CSRF / Host / framing validation while persistent `--http` dial is denied (`RT-7`):
-///   evil `Origin` / evil `Host` -> `403`, ambiguous CL+TE -> `400`, valid loopback -> `503`!
-/// - `bind_error` isolation (`RT-7`): one dial pointing at nonexistent parent dir enters
-///   `"bind_error"` while sibling valid dial stays `"idle"` and transfers traffic cleanly, AND
-///   the `bind_error` dial's UDS path stays blocked in `DialGuard` (`RT-5`)!
-/// - Cross-pen duplicate bind target rejection (`RT-5`): both at CLI `--persist` time and in
-///   `DialSupervisor` if written directly to another pen's `dials.json`.
 #[tokio::test]
 async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pen_collision_e2e() {
-    use hogman_cli::daemon::{LocalDialSpec, LocalDialsFile, default_dials_file_path};
+    use hogman_cli::daemon::{LocalConnectSpec, LocalConnectsFile, default_connects_file_path};
 
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
@@ -3402,8 +3259,9 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
     let host_pk2 = Ed25519PublicKey(host_ep2.peer_id);
 
     let host_penone_toml = format!(
-        "version = 1\n\n[pens.penone.listeners.echo-svc]\ntarget = \"{be_addr}\"\nallow_peers = [\"{}\"]\n",
-        bob_pk1.to_hex()
+        "version = 1\n\n[pens.penone.listeners.echo-svc]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\n\n[pens.penone.listeners.web-api]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\nhttp_identity = true\n",
+        bob_pk1.to_hex(),
+        bob_pk1.to_hex(),
     );
     let _ = run_apply_toml_json(
         &host_dir,
@@ -3411,45 +3269,58 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
         "host-penone.toml",
         &host_penone_toml,
         false,
-        false,
+        true,
+    )
+    .await;
+    // Sync Bob so Bob's verified SignedHostShares cache has `web-api` (`http_identity = true`)!
+    let _ = run_hogman_json(
+        &bob_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "penone"],
     )
     .await;
 
-    // Pre-populate Bob's `penone/dials.json` BEFORE starting Bob's daemon with:
+    // Pre-populate Bob's `penone/connects.json` BEFORE starting Bob's daemon with:
     //  1. `broken-uds`: nonexistent parent directory -> MUST isolate into `bind_error`!
     //  2. `healthy-tcp`: valid loopback TCP -> MUST stay healthy `"idle"` and transfer data!
-    //  3. `http-denied`: valid `--http` loopback TCP pointing at a non-host peer (or host
-    //     whose service isn't listening / peer demoted) -> MUST enforce 403/400 BEFORE 503!
+    //  3. `http-denied`: valid TCP connect pointing at `web-api` (auto-detected `http_identity = true`
+    //     from verified SignedHostShares) while `host_pk1` is denied/revoked or unreachable!
     let missing_uds_path = work.path().join("nonexistent-tmpfs-dir").join("broken.sock");
     let healthy_tcp_addr = pick_free_persistent_tcp_port();
     let http_dial_addr = pick_free_persistent_tcp_port();
-    // Use a valid Ed25519 pubkey that is NOT a member/host in penone so `http-denied` is
-    // immediately in `state = "denied"` (`peer_revoked`) with zero network dialing!
+    let revoked_peer_addr = pick_free_persistent_tcp_port();
     let unknown_peer_hex = hogman_dag::Ed25519SecretKey::generate()
         .unwrap()
         .public_key()
         .to_hex();
 
-    let mut http_spec = LocalDialSpec::tcp(
-        "http-denied",
-        "web-api",
-        unknown_peer_hex,
-        http_dial_addr,
-    );
-    http_spec.http_mode = true;
-
-    let dials1 = LocalDialsFile::new(vec![
-        LocalDialSpec::unix(
+    let connects1 = LocalConnectsFile::new(vec![
+        LocalConnectSpec::unix(
             "broken-uds",
             "echo-svc",
-            host_pk1.to_hex(),
+            Some(host_pk1.to_hex()),
             missing_uds_path.display().to_string(),
         ),
-        LocalDialSpec::tcp("healthy-tcp", "echo-svc", host_pk1.to_hex(), healthy_tcp_addr),
-        http_spec,
+        LocalConnectSpec::tcp(
+            "healthy-tcp",
+            "echo-svc",
+            Some(host_pk1.to_hex()),
+            healthy_tcp_addr,
+        ),
+        LocalConnectSpec::tcp(
+            "http-api",
+            "web-api",
+            Some(host_pk1.to_hex()),
+            http_dial_addr,
+        ),
+        LocalConnectSpec::tcp(
+            "revoked-peer",
+            "echo-svc",
+            Some(unknown_peer_hex),
+            revoked_peer_addr,
+        ),
     ]);
-    dials1
-        .save_to_file(&default_dials_file_path(&bob_dir, &gid1))
+    connects1
+        .save_to_file(&default_connects_file_path(&bob_dir, &gid1))
         .unwrap();
 
     // Start Bob's daemon.
@@ -3466,22 +3337,22 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
         .await;
 
     // 1. Verify `bind_error` isolation AND `DialGuard` protection for `broken-uds`!
-    let list = run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "penone"]).await;
-    let arr = list["dials"].as_array().unwrap();
+    let list = run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "penone"]).await;
+    let arr = list["connects"].as_array().unwrap();
     let broken = arr.iter().find(|d| d["name"] == "broken-uds").unwrap();
     let healthy = arr.iter().find(|d| d["name"] == "healthy-tcp").unwrap();
-    let http_d = arr.iter().find(|d| d["name"] == "http-denied").unwrap();
+    let revoked_d = arr.iter().find(|d| d["name"] == "revoked-peer").unwrap();
     assert_eq!(broken["state"], "bind_error");
     assert_eq!(broken["last_error_reason"], "bind_error");
     assert_eq!(healthy["state"], "idle");
-    assert_eq!(http_d["state"], "denied");
-    assert_eq!(http_d["last_error_reason"], "peer_revoked");
+    assert_eq!(revoked_d["state"], "denied");
+    assert_eq!(revoked_d["last_error_reason"], "peer_revoked");
     assert!(
         bob_daemon.dial_guard().is_forbidden_unix_path(&missing_uds_path),
-        "RT-5: even a bind_error dial's UDS path must stay registered in DialGuard"
+        "RT-5: even a bind_error connect's UDS path must stay registered in DialGuard"
     );
 
-    // Sibling valid dial (`healthy-tcp`) works completely unaffected!
+    // Sibling valid connect (`healthy-tcp`) works completely unaffected!
     {
         let mut s = TcpStream::connect(healthy_tcp_addr).await.unwrap();
         s.write_all(b"SIBLING-OK").await.unwrap();
@@ -3493,7 +3364,7 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
         assert_eq!(&buf, b"SIBLING-OK");
     }
 
-    // 2. Pre-503 HTTP CSRF / Host / framing validation while `http-denied` is denied (`RT-7`)!
+    // 2. Auto-detected HTTP CSRF / Host / framing validation on `http-api` (`RT-7`)!
     let send_raw_http = |addr: SocketAddr, req: String| async move {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(req.as_bytes()).await.unwrap();
@@ -3506,7 +3377,7 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
     };
 
     let p = http_dial_addr.port();
-    // Cross-origin `Origin` MUST get 403 Forbidden (NOT 503!).
+    // Cross-origin `Origin` MUST get 403 Forbidden!
     let resp_origin = send_raw_http(
         http_dial_addr,
         format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: https://evil.example\r\n\r\n"),
@@ -3514,10 +3385,10 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
     .await;
     assert!(
         resp_origin.starts_with("HTTP/1.1 403 Forbidden"),
-        "Origin CSRF must get 403 even while peer is denied, got: {resp_origin:?}"
+        "Origin CSRF must get 403, got: {resp_origin:?}"
     );
 
-    // Evil `Host` MUST get 403 Forbidden (NOT 503!).
+    // Evil `Host` MUST get 403 Forbidden!
     let resp_host = send_raw_http(
         http_dial_addr,
         format!("GET / HTTP/1.1\r\nHost: evil.example:{p}\r\n\r\n"),
@@ -3525,10 +3396,10 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
     .await;
     assert!(
         resp_host.starts_with("HTTP/1.1 403 Forbidden"),
-        "evil Host must get 403 even while peer is denied, got: {resp_host:?}"
+        "evil Host must get 403, got: {resp_host:?}"
     );
 
-    // Ambiguous Content-Length + Transfer-Encoding MUST get 400 Bad Request (NOT 503!).
+    // Ambiguous Content-Length + Transfer-Encoding MUST get 400 Bad Request!
     let resp_smuggle = send_raw_http(
         http_dial_addr,
         format!(
@@ -3538,24 +3409,13 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
     .await;
     assert!(
         resp_smuggle.starts_with("HTTP/1.1 400 Bad Request"),
-        "ambiguous CL+TE must get 400 even while peer is denied, got: {resp_smuggle:?}"
-    );
-
-    // Valid loopback request with no Origin / clean Host gets 503 Service Unavailable!
-    let resp_valid = send_raw_http(
-        http_dial_addr,
-        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
-    )
-    .await;
-    assert!(
-        resp_valid.starts_with("HTTP/1.1 503 Service Unavailable"),
-        "valid loopback HTTP request while denied must get 503, got: {resp_valid:?}"
+        "ambiguous CL+TE must get 400, got: {resp_smuggle:?}"
     );
 
     // 3. Cross-pen duplicate bind target rejection (`RT-5`):
     //    `hogman apply` on `pentwo` trying to claim `healthy_tcp_addr` MUST fail closed!
     let dup_pentwo_toml = format!(
-        "version = 1\n\n[pens.pentwo.dials.echo-svc]\nservice = \"echo-svc\"\npeer = \"{}\"\nbind = \"{healthy_tcp_addr}\"\n",
+        "version = 1\n\n[pens.pentwo.connects.echo-svc]\nservice = \"echo-svc\"\npeer = \"{}\"\nbind = \"{healthy_tcp_addr}\"\n",
         host_pk2.to_hex()
     );
     let (dup_cli_ok, _, dup_cli_err) = run_apply_toml(
@@ -3572,25 +3432,25 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
         "cross-pen duplicate bind target must fail closed in hogman apply: {dup_cli_err}"
     );
 
-    // Even if someone edits `pentwo/dials.json` directly out-of-band, `DialSupervisor` isolates
-    // the colliding pen-2 dial into `bind_error` WITHOUT affecting pen-1's `healthy-tcp`!
-    let dials2 = LocalDialsFile::new(vec![LocalDialSpec::tcp(
+    // Even if someone edits `pentwo/connects.json` directly out-of-band, `ConnectSupervisor` isolates
+    // the colliding pen-2 connect into `bind_error` WITHOUT affecting pen-1's `healthy-tcp`!
+    let connects2 = LocalConnectsFile::new(vec![LocalConnectSpec::tcp(
         "collide-pen2",
         "echo-svc",
-        host_pk2.to_hex(),
+        Some(host_pk2.to_hex()),
         healthy_tcp_addr,
     )]);
-    dials2
-        .save_to_file(&default_dials_file_path(&bob_dir, &gid2))
+    connects2
+        .save_to_file(&default_connects_file_path(&bob_dir, &gid2))
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(3), || {
             let bob_dir = bob_dir.clone();
             async move {
                 let v =
-                    run_hogman_json(&bob_dir, &["--json", "dial", "list", "--pen", "pentwo"])
+                    run_hogman_json(&bob_dir, &["--json", "connect", "list", "--pen", "pentwo"])
                         .await;
-                v["dials"]
+                v["connects"]
                     .as_array()
                     .and_then(|arr| arr.iter().find(|d| d["name"] == "collide-pen2"))
                     .is_some_and(|d| d["state"] == "bind_error")
@@ -3617,23 +3477,10 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
     registry.shutdown().await;
 }
 
-/// Live PR 3 E2E test covering:
-/// - Declarative persistent listener (`hogman apply`) on a stream-only host (ZERO `CertGrant`,
-///   ZERO `shares.json`) automatically publishing `HostShareKind::Stream = 4` into
-///   `SignedHostShares` with display-only `stream_http_identity` and `stream_allow_relay` hints (`RT-3` v3).
-/// - `hogman share list --json` & plain text exposing `stream_services[]` / `[STR]` (NO `https://`!)
-///   while keeping `shares[]` strictly `Web | Folder | Game` (`RT-4`).
-/// - `hogman status --json` keeping `share_count == 0` while reporting `stream_service_count == 1`.
-/// - Fail-closed optional `--peer` on `hogman dial <service>` and display-only hints (`RT-9`):
-///   - 0 matches -> fails closed
-///   - 1 unique remote match -> resolves Host A cleanly and NEVER auto-enables `http_mode` or
-///     `allow_relay` even when both hints are `true` (`RT-9`)!
-///   - 2 competing remote hosts -> fails closed on ambiguity listing BOTH hosts, and explicit
-///     `peer` in `hogman.toml` succeeds!
 #[tokio::test]
 async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_display_only_hints_e2e()
 {
-    use hogman_cli::daemon::{LocalDialsFile, default_dials_file_path};
+    use hogman_cli::daemon::{LocalConnectsFile, default_connects_file_path};
 
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
@@ -3691,29 +3538,27 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
 
     let (be_addr, _be_hits, cancel_be) = spawn_banner_echo_tcp_backend(b"").await;
 
-    // 1. 0 matches: Bob omitting `--peer` on `hogman dial` fails closed cleanly.
+    // 1. 0 matches: Bob omitting `--peer` on `hogman connect` fails closed cleanly.
     let (ok0, _, err0) = run_hogman(
         &bob_dir,
         &[
             "--allow-insecure-http",
-            "dial",
+            "connect",
             "--pen",
             "disclab",
             "tickets",
-            "--bind",
-            "127.0.0.1:0",
         ],
     )
     .await;
     assert!(
-        !ok0 && err0.contains("no active host advertises stream 'tickets'") && err0.contains("--peer"),
-        "0-match dial without --peer must fail closed: {err0}"
+        !ok0 && err0.contains("no remote host is currently advertising listener 'tickets'") && err0.contains("--peer"),
+        "0-match connect without --peer must fail closed: {err0}"
     );
 
-    // 2. Host A persists `tickets` via `hogman apply` with BOTH `http_identity` and `allow_relay`
-    //    hints true (and ZERO CertGrant / ZERO shares.json!).
+    // 2. Host A persists `tickets` via 11-field `hogman.toml` with `http_identity = true` and
+    //    `direct_only = false` (and ZERO CertGrant / ZERO shares.json!).
     let host_a_toml = format!(
-        "version = 1\n\n[pens.disclab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow_peers = [\"{}\"]\nhttp_identity = true\nallow_loopback_identity_headers = true\nallow_relay = true\n",
+        "version = 1\n\n[pens.disclab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\nhttp_identity = true\ndirect_only = false\n",
         bob_pk.to_hex()
     );
     let pub_a =
@@ -3736,7 +3581,7 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
     assert_eq!(
         share_list_json["shares"].as_array().unwrap().len(),
         0,
-        "RT-4: shares[] must remain strictly Web|Folder|Game"
+        "RT-4: shares[] must remain strictly Web|Folder"
     );
     let stream_svcs = share_list_json["stream_services"].as_array().unwrap();
     assert_eq!(stream_svcs.len(), 1);
@@ -3754,7 +3599,7 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
     assert!(plain_out.contains("[STR] tickets"), "plain=\n{plain_out}");
     assert!(
         !plain_out.contains("https://tickets"),
-        "stream service must NEVER emit https:// URL:\n{plain_out}"
+        "listener must NEVER emit https:// URL:\n{plain_out}"
     );
 
     let status_json =
@@ -3771,40 +3616,33 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
     assert_eq!(alice_dev["stream_service_count"], 1);
 
     // 3. 1 unique remote match:
-    //    - Declarative `hogman.toml` with explicit `peer = "@alice/srv-a"` (and omitting `http` /
-    //      `allow_relay`) MUST keep `http_mode: false` and `allow_relay: false` (`RT-9`: hints never
-    //      auto-enable HTTP or relay!).
-    //    - Ephemeral `hogman dial tickets --bind 127.0.0.1:0` omitting `--peer` resolves Host A
-    //      automatically, emits the stderr notice, and connects direct-only (`relayed: false`)!
+    //    - Declarative `hogman.toml` writes `connects.json` cleanly with optional/explicit `peer`!
+    //    - Foreground `hogman --json connect tickets` (omitting `--peer`) TOFU-pins Host A on first
+    //      connect, emits `Pinned 'tickets' -> @alice/srv-a ... (first connect)` on stderr, and connects!
     let dial_port_1 = pick_free_persistent_tcp_port();
     let bob_decl_toml = format!(
-        "version = 1\n\n[pens.disclab.dials.tickets]\nservice = \"tickets\"\npeer = \"@alice/srv-a\"\nbind = \"{dial_port_1}\"\n"
+        "version = 1\n\n[pens.disclab.connects.tickets]\nservice = \"tickets\"\npeer = \"@alice/srv-a\"\nbind = \"{dial_port_1}\"\n"
     );
     let _ = run_apply_toml_json(
         &bob_dir,
         work.path(),
-        "bob-decl-dial.toml",
+        "bob-decl-connect.toml",
         &bob_decl_toml,
         false,
         false,
     )
     .await;
 
-    let dials_file =
-        LocalDialsFile::load_from_file(&default_dials_file_path(&bob_dir, &gid)).unwrap();
-    assert_eq!(dials_file.dials.len(), 1);
-    assert_eq!(dials_file.dials[0].peer_id, host_a_pk.to_hex());
-    assert!(
-        !dials_file.dials[0].http_mode,
-        "RT-9: MUST NEVER auto-enable http_mode from stream_http_identity hint"
-    );
-    assert!(
-        !dials_file.dials[0].allow_relay,
-        "RT-9: MUST NEVER auto-enable allow_relay from stream_allow_relay hint"
+    let connects_file =
+        LocalConnectsFile::load_from_file(&default_connects_file_path(&bob_dir, &gid)).unwrap();
+    assert_eq!(connects_file.connects.len(), 1);
+    assert_eq!(
+        connects_file.connects[0].peer_id.as_deref(),
+        Some(host_a_pk.to_hex().as_str())
     );
 
-    // Start Host A + Bob daemons so ephemeral `hogman dial tickets --bind 127.0.0.1:0` (no `--peer`)
-    // connects live to Host A and emits the auto-resolution stderr notice with `relayed: false`!
+    // Start Host A + Bob daemons so foreground `hogman --json connect tickets` (no `--peer`)
+    // connects live to Host A and emits the TOFU first-connect stderr notice!
     let host_a_ipc = default_ipc_socket_path(&host_a_dir);
     let mut host_a_cfg = DaemonConfig::new(host_a_dir.clone());
     host_a_cfg.ipc_socket_path = Some(host_a_ipc);
@@ -3832,31 +3670,29 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
         .args([
             "--allow-insecure-http",
             "--json",
-            "dial",
+            "connect",
             "--pen",
             "disclab",
             "tickets",
-            "--bind",
-            "127.0.0.1:0",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn ephemeral dial without --peer");
+        .expect("spawn foreground connect without --peer");
     let mut auto_stdout = BufReader::new(auto_dial.stdout.take().unwrap()).lines();
     let mut auto_stderr = BufReader::new(auto_dial.stderr.take().unwrap()).lines();
     let bound_line = tokio::time::timeout(Duration::from_secs(10), auto_stdout.next_line())
         .await
-        .expect("ephemeral auto-dial stdout timeout")
+        .expect("foreground connect stdout timeout")
         .expect("read stdout")
         .expect("stdout json line");
     let bound_json: serde_json::Value = serde_json::from_str(&bound_line).unwrap();
-    assert_eq!(bound_json["relayed"], false, "RT-9: auto-dial must never auto-enable relay");
+    assert_eq!(bound_json["relayed"], false);
     let mut stderr_lines = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Ok(Some(line)) = auto_stderr.next_line().await {
-            let found = line.contains("@alice/srv-a") && line.contains("pin --peer");
+            let found = line.contains("Pinned 'tickets'") && line.contains("@alice/srv-a");
             stderr_lines.push(line);
             if found {
                 break;
@@ -3864,11 +3700,11 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
         }
     })
     .await
-    .expect("ephemeral auto-dial stderr notice timeout");
+    .expect("TOFU first-connect stderr notice timeout");
     let stderr_joined = stderr_lines.join("\n");
     assert!(
-        stderr_joined.contains("@alice/srv-a") && stderr_joined.contains("pin --peer"),
-        "expected auto-resolved stderr notice, got:\n{stderr_joined}"
+        stderr_joined.contains("Pinned 'tickets'") && stderr_joined.contains("@alice/srv-a"),
+        "expected TOFU pin stderr notice, got:\n{stderr_joined}"
     );
     auto_dial.kill().await.unwrap();
     let _ = auto_dial.wait().await;
@@ -3876,10 +3712,20 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
     bob_daemon.shutdown().await;
     host_a_daemon.shutdown().await;
 
-    // 4. Host B ALSO advertises `tickets` -> Bob syncs -> omitting `--peer` fails closed on
-    //    ambiguity listing BOTH hosts, while explicit `peer = "@dave/srv-b"` in `hogman.toml` succeeds!
+    // 4. Host A stops advertising `tickets` and Host B starts advertising `tickets` -> Bob syncs ->
+    //    TOFU anti-hijack MUST fail closed with `HOST CHANGED` + `hogman connect trust`, AND
+    //    `hogman connect trust --peer <host_b> --yes` cleanly updates the trust pin!
+    let _ = run_apply_toml_json(
+        &host_a_dir,
+        work.path(),
+        "host-a-empty.toml",
+        "version = 1\n\n[pens.disclab]\n",
+        true,
+        false,
+    )
+    .await;
     let host_b_toml = format!(
-        "version = 1\n\n[pens.disclab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow_peers = [\"{}\"]\n",
+        "version = 1\n\n[pens.disclab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\n",
         bob_pk.to_hex()
     );
     let _ = run_apply_toml_json(
@@ -3897,32 +3743,47 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
     )
     .await;
 
-    let (ambig_ok, _, ambig_err) = run_hogman(
+    let (hijack_ok, _, hijack_err) = run_hogman(
         &bob_dir,
         &[
             "--allow-insecure-http",
-            "dial",
+            "connect",
             "--pen",
             "disclab",
             "tickets",
-            "--bind",
-            "127.0.0.1:0",
         ],
     )
     .await;
     assert!(
-        !ambig_ok
-            && ambig_err.contains("@alice/srv-a")
-            && ambig_err.contains(&host_a_pk.to_hex()[..12])
-            && ambig_err.contains("@dave/srv-b")
-            && ambig_err.contains(&host_b_pk.to_hex()[..12])
-            && ambig_err.contains("--peer"),
-        "2-host ambiguity must fail closed listing both hosts: {ambig_err}"
+        !hijack_ok
+            && hijack_err.contains("HOST CHANGED")
+            && hijack_err.contains("hogman connect trust"),
+        "TOFU host change MUST fail closed with HOST CHANGED + connect trust hint:\n{hijack_err}"
     );
+
+    // Explicit `hogman connect trust tickets --peer <host_b> --yes` transfers the pin!
+    let trust_out = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "connect",
+            "trust",
+            "tickets",
+            "--peer",
+            &host_b_pk.to_hex(),
+            "--pen",
+            "disclab",
+            "--yes",
+        ],
+    )
+    .await;
+    assert_eq!(trust_out["peer_id"], host_b_pk.to_hex());
+    assert_eq!(trust_out["previous_peer_id"], host_a_pk.to_hex());
 
     let dial_port_2 = pick_free_persistent_tcp_port();
     let bob_disambig_toml = format!(
-        "version = 1\n\n[pens.disclab.dials.tickets-b]\nservice = \"tickets\"\npeer = \"@dave/srv-b\"\nbind = \"{dial_port_2}\"\n"
+        "version = 1\n\n[pens.disclab.connects.tickets-b]\nservice = \"tickets\"\npeer = \"@dave/srv-b\"\nbind = \"{dial_port_2}\"\n"
     );
     let _ = run_apply_toml_json(
         &bob_dir,
@@ -3933,14 +3794,17 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
         false,
     )
     .await;
-    let dials_file_2 =
-        LocalDialsFile::load_from_file(&default_dials_file_path(&bob_dir, &gid)).unwrap();
-    let tickets_b = dials_file_2
-        .dials
+    let connects_file_2 =
+        LocalConnectsFile::load_from_file(&default_connects_file_path(&bob_dir, &gid)).unwrap();
+    let tickets_b = connects_file_2
+        .connects
         .iter()
         .find(|d| d.name == "tickets-b")
         .expect("tickets-b persisted");
-    assert_eq!(tickets_b.peer_id, host_b_pk.to_hex());
+    assert_eq!(
+        tickets_b.peer_id.as_deref(),
+        Some(host_b_pk.to_hex().as_str())
+    );
 
     cancel_be.cancel();
     registry.shutdown().await;

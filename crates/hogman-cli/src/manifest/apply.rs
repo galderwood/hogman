@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use hogman_dag::{
-    AuthorityState, Ed25519SecretKey, HostShareEntry, HostSharesPayload,
+    AuthorityState, Ed25519SecretKey, HostShareEntry, HostShareKind, HostSharesPayload,
     encrypt_and_sign_host_shares,
 };
 use hogman_hostd::config::LocalSharesFile;
@@ -19,7 +19,7 @@ use hogman_hostd::ssrf::DialGuard;
 
 use crate::cli::sanitize_cli_display;
 use crate::daemon::{
-    DialBindTarget, LocalDialsFile, default_dials_file_path, default_ipc_socket_path,
+    ConnectBindTarget, LocalConnectsFile, default_connects_file_path, default_ipc_socket_path,
     is_daemon_lock_held, is_ipc_endpoint_present,
 };
 use crate::ops::{
@@ -226,11 +226,11 @@ pub async fn apply_manifest_with_io(
     let ipc_sock_path = default_ipc_socket_path(state_dir);
     let ipc_active = is_daemon_lock_held(state_dir) && is_ipc_endpoint_present(&ipc_sock_path);
 
-    // Collect existing dial binds/counts from UNTOUCHED pens (so MAX_PERSISTENT_DIALS_TOTAL = 64
+    // Collect existing connect binds/counts from UNTOUCHED pens (so MAX_PERSISTENT_CONNECTS_TOTAL = 64
     // and cross-pen bind uniqueness are enforced across the whole machine in Phase 0!).
     let selected_set: HashSet<&str> = selected_pens.iter().map(String::as_str).collect();
-    let mut untouched_dial_binds: HashSet<DialBindTarget> = HashSet::new();
-    let mut untouched_dial_count: usize = 0;
+    let mut untouched_connect_binds: HashSet<ConnectBindTarget> = HashSet::new();
+    let mut untouched_connect_count: usize = 0;
     for rec in store.list_pens() {
         if !matches!(rec.status, PenLifecycleStatus::Active) {
             continue;
@@ -238,21 +238,21 @@ pub async fn apply_manifest_with_io(
         if selected_set.contains(rec.pen_slug.as_str()) {
             continue;
         }
-        let dials_path = default_dials_file_path(state_dir, &rec.group_id);
-        if let Some(df) = LocalDialsFile::load_from_file_optional(&dials_path)? {
-            untouched_dial_count = untouched_dial_count.saturating_add(df.dials.len());
+        let connects_path = default_connects_file_path(state_dir, &rec.group_id);
+        if let Some(cf) = LocalConnectsFile::load_from_file_optional(&connects_path)? {
+            untouched_connect_count = untouched_connect_count.saturating_add(cf.connects.len());
             let dg = DialGuard::new();
-            if let Ok(validated) = df.validate_entries(&rec.device_pubkey, &dg) {
-                for vd in validated {
-                    untouched_dial_binds.insert(vd.bind);
+            if let Ok(validated) = cf.validate_entries(&rec.device_pubkey, &dg) {
+                for vc in validated {
+                    untouched_connect_binds.insert(vc.bind);
                 }
             }
         }
     }
 
-    // Track cumulative dial binds/counts across earlier targeted pens in this same manifest!
-    let mut cumulative_dial_binds = untouched_dial_binds;
-    let mut cumulative_dial_count = untouched_dial_count;
+    // Track cumulative connect binds/counts across earlier targeted pens in this same manifest!
+    let mut cumulative_connect_binds = untouched_connect_binds;
+    let mut cumulative_connect_count = untouched_connect_count;
 
     let mut pen_contexts: Vec<PenRuntimeContext> = Vec::with_capacity(selected_pens.len());
     let mut plans_for_display: Vec<PenPlan> = Vec::with_capacity(selected_pens.len());
@@ -312,27 +312,27 @@ pub async fn apply_manifest_with_io(
             pen_manifest,
             opts.prune,
             ipc_active,
-            &cumulative_dial_binds,
-            cumulative_dial_count,
+            &cumulative_connect_binds,
+            cumulative_connect_count,
         )?;
 
         if plan.requires_host_active && !state.is_host_active(&rec.device_pubkey) {
             bail!(
-                "Hosting is not enabled on this computer for pen '{pen_slug}' (required to serve shares or listeners; dials-only pens do not require hosting)."
+                "Hosting is not enabled on this computer for pen '{pen_slug}' (required to serve shares or listeners; connects-only pens do not require hosting)."
             );
         }
 
-        // Accumulate this pen's validated desired dials for cross-pen collision checks against
+        // Accumulate this pen's validated desired connects for cross-pen collision checks against
         // subsequent pens in the same multi-pen manifest.
         let dg = DialGuard::new();
-        for vd in plan
-            .desired_dials_file
+        for vc in plan
+            .desired_connects_file
             .validate_entries(&rec.device_pubkey, &dg)?
         {
-            cumulative_dial_binds.insert(vd.bind);
+            cumulative_connect_binds.insert(vc.bind);
         }
-        cumulative_dial_count =
-            cumulative_dial_count.saturating_add(plan.desired_dials_file.dials.len());
+        cumulative_connect_count =
+            cumulative_connect_count.saturating_add(plan.desired_connects_file.connects.len());
 
         plans_for_display.push(plan.clone());
         if let Some(sk_host) = sk_host_opt {
@@ -521,7 +521,7 @@ async fn apply_single_pen(
             gid.to_hex(),
             ctx.plan.desired_shares_file.shares.clone(),
             ctx.plan.desired_streams_file.streams.clone(),
-            ctx.plan.desired_dials_file.dials.clone(),
+            ctx.plan.desired_connects_file.connects.clone(),
         )
         .await
         {
@@ -676,7 +676,7 @@ async fn apply_single_pen(
     // --- Phase 3: Snapshot previous local files, single `.state.lock` atomic commit, reload ---
     let shares_path = default_shares_file_path(state_dir, &gid);
     let streams_path = default_streams_file_path(state_dir, &gid);
-    let dials_path = default_dials_file_path(state_dir, &gid);
+    let connects_path = default_connects_file_path(state_dir, &gid);
     let pid_path = ctx
         .plan
         .standalone_hostd
@@ -692,7 +692,7 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 None,
                 None,
                 None,
@@ -713,7 +713,7 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 None,
                 None,
@@ -726,7 +726,7 @@ async fn apply_single_pen(
             .await;
         }
     };
-    let prev_dials_bytes = match read_optional_existing_bytes(&dials_path) {
+    let prev_connects_bytes = match read_optional_existing_bytes(&connects_path) {
         Ok(b) => b,
         Err(err) => {
             return run_phase3_rollback(
@@ -734,7 +734,7 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
                 None,
@@ -742,7 +742,7 @@ async fn apply_single_pen(
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
                 daemon_ipc_sock.as_deref(),
-                format!("failed snapshotting dials.json before commit: {err}"),
+                format!("failed snapshotting connects.json before commit: {err}"),
             )
             .await;
         }
@@ -755,10 +755,10 @@ async fn apply_single_pen(
             &ctx,
             &shares_path,
             &streams_path,
-            &dials_path,
+            &connects_path,
             prev_shares_bytes.as_deref(),
             prev_streams_bytes.as_deref(),
-            prev_dials_bytes.as_deref(),
+            prev_connects_bytes.as_deref(),
             published_seq,
             &prior_entries_for_rollback,
             gmk_for_rollback.as_ref(),
@@ -768,7 +768,7 @@ async fn apply_single_pen(
         .await;
     }
 
-    let dials_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_dials_file) {
+    let connects_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_connects_file) {
         Ok(b) => b,
         Err(err) => {
             return run_phase3_rollback(
@@ -776,15 +776,15 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
                 daemon_ipc_sock.as_deref(),
-                format!("failed serializing dials.json: {err}"),
+                format!("failed serializing connects.json: {err}"),
             )
             .await;
         }
@@ -797,10 +797,10 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
@@ -818,10 +818,10 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
@@ -832,8 +832,8 @@ async fn apply_single_pen(
         }
     };
 
-    let write_dials = ctx.plan.dials_changed
-        || (prev_dials_bytes.is_none() && !ctx.plan.desired_dials_file.dials.is_empty());
+    let write_connects = ctx.plan.connects_changed
+        || (prev_connects_bytes.is_none() && !ctx.plan.desired_connects_file.connects.is_empty());
     let write_shares = ctx.plan.shares_changed
         || (prev_shares_bytes.is_none() && !ctx.plan.desired_shares_file.shares.is_empty());
     let write_streams = ctx.plan.streams_changed
@@ -890,18 +890,18 @@ async fn apply_single_pen(
             Ok(())
         },
         |updated_rec, _root_dir| {
-            // Write dials -> shares -> streams atomically via atomic_write_private (0600 / Windows PROTECTED_DACL).
-            let mut wrote_dials = false;
+            // Write connects -> shares -> streams atomically via atomic_write_private (0600 / Windows PROTECTED_DACL).
+            let mut wrote_connects = false;
             let mut wrote_shares = false;
-            if write_dials {
-                atomic_write_private(&dials_path, &dials_bytes)?;
-                wrote_dials = true;
+            if write_connects {
+                atomic_write_private(&connects_path, &connects_bytes)?;
+                wrote_connects = true;
             }
             if write_shares
                 && let Err(err) = atomic_write_private(&shares_path, &shares_bytes)
             {
-                if wrote_dials {
-                    let _ = restore_file_bytes(&dials_path, prev_dials_bytes.as_deref());
+                if wrote_connects {
+                    let _ = restore_file_bytes(&connects_path, prev_connects_bytes.as_deref());
                 }
                 return Err(err);
             } else if write_shares {
@@ -913,8 +913,8 @@ async fn apply_single_pen(
                 if wrote_shares {
                     let _ = restore_file_bytes(&shares_path, prev_shares_bytes.as_deref());
                 }
-                if wrote_dials {
-                    let _ = restore_file_bytes(&dials_path, prev_dials_bytes.as_deref());
+                if wrote_connects {
+                    let _ = restore_file_bytes(&connects_path, prev_connects_bytes.as_deref());
                 }
                 return Err(err);
             }
@@ -950,6 +950,9 @@ async fn apply_single_pen(
                 }
                 updated_rec.reconcile_share_pins_with_state(&ctx.state);
                 for entry in &ctx.plan.desired_host_entries {
+                    if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
+                        continue;
+                    }
                     let scope_key = canonical_share_scope_key(&entry.slug);
                     if !updated_rec.orphaned_share_slugs.contains(&scope_key) {
                         updated_rec
@@ -971,10 +974,10 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
@@ -995,10 +998,10 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
@@ -1070,10 +1073,10 @@ async fn run_phase3_rollback(
     ctx: &PenRuntimeContext,
     shares_path: &Path,
     streams_path: &Path,
-    dials_path: &Path,
+    connects_path: &Path,
     prev_shares_bytes: Option<&[u8]>,
     prev_streams_bytes: Option<&[u8]>,
-    prev_dials_bytes: Option<&[u8]>,
+    prev_connects_bytes: Option<&[u8]>,
     published_seq: Option<u64>,
     prior_entries: &[HostShareEntry],
     gmk_for_rollback: Option<&hogman_dag::Gmk>,
@@ -1086,7 +1089,7 @@ async fn run_phase3_rollback(
     let current_gmk_epoch = ctx.state.gmk_epoch();
 
     // 1. Restore local JSON files atomically.
-    let _ = restore_file_bytes(dials_path, prev_dials_bytes);
+    let _ = restore_file_bytes(connects_path, prev_connects_bytes);
     let _ = restore_file_bytes(shares_path, prev_shares_bytes);
     let _ = restore_file_bytes(streams_path, prev_streams_bytes);
     if ctx.plan.accept_incoming_sends_changed {

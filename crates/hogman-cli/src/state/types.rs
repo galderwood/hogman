@@ -610,6 +610,15 @@ pub struct PenClientRecord {
     /// binds them to an active host.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub orphaned_share_slugs: BTreeSet<String>,
+    /// TOFU anti-hijack pin mapping canonical listener slug (`"<name>"`) to its trusted
+    /// hosting `Ed25519PublicKey` (`#6354`). Never silently transferred when a host drops a slug.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_stream_hosts: BTreeMap<String, Ed25519PublicKey>,
+    /// Listener slugs whose pinned host was revoked or demoted (`!state.is_host_active`).
+    /// Remains fail-closed against automatic TOFU re-pinning until explicitly trusted via
+    /// `hogman connect trust <name> --peer <64-hex>`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub orphaned_stream_slugs: BTreeSet<String>,
     /// Local-only `0600` auto-renew grant list (`#4402`, `#4416`, `#4433`). Never populated
     /// from registry or Admin UI.
     #[serde(default)]
@@ -700,11 +709,14 @@ pub struct PendingMemberRestore {
 }
 
 impl PendingMemberRestore {
-    /// Returns `true` iff this pending restore is well-formed and strictly unexpired at `now_unix`.
+    /// Returns `true` iff this pending restore is well-formed, bounded within
+    /// [`PENDING_MEMBER_RESTORE_TTL_SECS`], and strictly unexpired at `now_unix`.
     pub fn is_active_at(&self, now_unix: i64) -> bool {
         self.member_id != [0u8; hogman_dag::MEMBER_ID_LEN]
             && self.created_at_unix > 0
             && self.expires_at_unix > self.created_at_unix
+            && self.expires_at_unix.saturating_sub(self.created_at_unix)
+                <= PENDING_MEMBER_RESTORE_TTL_SECS
             && now_unix < self.expires_at_unix
     }
 }
@@ -751,6 +763,14 @@ impl fmt::Debug for PenClientRecord {
             .field(
                 "orphaned_share_slugs_count",
                 &self.orphaned_share_slugs.len(),
+            )
+            .field(
+                "pinned_stream_hosts_count",
+                &self.pinned_stream_hosts.len(),
+            )
+            .field(
+                "orphaned_stream_slugs_count",
+                &self.orphaned_stream_slugs.len(),
             )
             .field("auto_renew_grants_count", &self.auto_renew_grants.len())
             .field("pending_notices_count", &self.pending_notices.len())
@@ -836,6 +856,8 @@ impl PenClientRecord {
             local_host_shares_seq: 0,
             pinned_share_hosts: BTreeMap::new(),
             orphaned_share_slugs: BTreeSet::new(),
+            pinned_stream_hosts: BTreeMap::new(),
+            orphaned_stream_slugs: BTreeSet::new(),
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
@@ -900,6 +922,8 @@ impl PenClientRecord {
             local_host_shares_seq: 0,
             pinned_share_hosts: BTreeMap::new(),
             orphaned_share_slugs: BTreeSet::new(),
+            pinned_stream_hosts: BTreeMap::new(),
+            orphaned_stream_slugs: BTreeSet::new(),
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
@@ -1056,6 +1080,25 @@ impl PenClientRecord {
                     self.orphaned_share_slugs.insert(scope_key);
                 }
             }
+        }
+    }
+
+    /// Reconciles `pinned_stream_hosts` and `orphaned_stream_slugs` against verified Layer-0
+    /// `state` (`#6354`): moves every pin whose `host_pubkey` fails `state.is_host_active`
+    /// out of `pinned_stream_hosts` and into `orphaned_stream_slugs`, while preserving all
+    /// still-active pins across GMK rotations.
+    pub fn reconcile_stream_pins_with_state(&mut self, state: &AuthorityState) {
+        let mut newly_orphaned = Vec::new();
+        self.pinned_stream_hosts.retain(|slug, pinned_pk| {
+            if state.is_host_active(pinned_pk) {
+                true
+            } else {
+                newly_orphaned.push(slug.clone());
+                false
+            }
+        });
+        for slug in newly_orphaned {
+            self.orphaned_stream_slugs.insert(slug);
         }
     }
 

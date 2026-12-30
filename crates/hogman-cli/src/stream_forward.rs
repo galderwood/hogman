@@ -286,7 +286,7 @@ impl StreamClientConnection {
             watch_task.abort();
             conn.close(VarInt::from_u32(STREAM_ABORT_CODE), b"direct path lost");
             return Err(StreamConnectError::DirectRequired(
-                "direct peer-to-peer path required for stream tunnel (set allow_relay = true in hogman.toml to permit relay)"
+                "direct peer-to-peer path required for listener (set direct_only = false in hogman.toml on the listening host to permit relay)"
                     .to_owned(),
             ));
         }

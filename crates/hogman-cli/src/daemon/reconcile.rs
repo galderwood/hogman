@@ -18,12 +18,13 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{AuthorityState, Ed25519SecretKey, GroupId, derive_pen_transport_key};
+use hogman_hostd::game_host::GameHostRegistry;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
-use crate::ops::{self, ResolvedShareRoute, SyncPenOutcome};
+use crate::ops::{self, ResolvedConnectService, ResolvedShareRoute, SyncPenOutcome};
 use crate::state::{
     ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
     PenLifecycleStatus, open_hot_keychain, open_owner_vault, open_owner_vault_readonly,
@@ -32,7 +33,7 @@ use crate::state::{
 
 use super::api_dial_adapter::ApiDialPool;
 use super::autorenew::run_autorenew_pass_for_pen;
-use super::dials::DialSupervisor;
+use super::connects::ConnectSupervisor;
 use super::events::{DaemonEvent, PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
 use super::hosting::{
     SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
@@ -55,6 +56,7 @@ struct PenSnapshotFromDisk {
     authority_state: Option<AuthorityState>,
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
+    resolved_connect_services: Vec<ResolvedConnectService>,
     revoked_published_wakers: Vec<crate::state::RevokedPublishedWaker>,
     authority_log_error: bool,
     master_seed: Option<Zeroizing<[u8; 32]>>,
@@ -66,6 +68,7 @@ pub(super) type LockFreeSyncResult = (
     Option<AuthorityState>,
     VerifiedAuthorityRoutes,
     Vec<ResolvedShareRoute>,
+    Vec<ResolvedConnectService>,
     bool,
 );
 
@@ -240,6 +243,7 @@ impl DaemonInner {
                         authority_state,
                         authority_routes,
                         resolved_shares,
+                        resolved_connect_services,
                         revoked_published_wakers,
                         authority_log_error,
                     ) = match authority_cache.get_or_load_readonly(&store, &rec) {
@@ -264,6 +268,8 @@ impl DaemonInner {
                                 now_unix,
                                 &mut shares,
                             );
+                            let connect_services =
+                                ops::resolve_effective_connect_services(&st, &rec);
                             let revoked_wakers =
                                 if matches!(rec.status, PenLifecycleStatus::Active) {
                                     crate::state::detect_revoked_published_wakers_readonly(
@@ -275,11 +281,19 @@ impl DaemonInner {
                                 } else {
                                     Vec::new()
                                 };
-                            (Some((*st).clone()), routes, shares, revoked_wakers, false)
+                            (
+                                Some((*st).clone()),
+                                routes,
+                                shares,
+                                connect_services,
+                                revoked_wakers,
+                                false,
+                            )
                         }
                         Ok(None) => (
                             None,
                             VerifiedAuthorityRoutes::default(),
+                            Vec::new(),
                             Vec::new(),
                             Vec::new(),
                             false,
@@ -294,6 +308,7 @@ impl DaemonInner {
                             (
                                 None,
                                 VerifiedAuthorityRoutes::default(),
+                                Vec::new(),
                                 Vec::new(),
                                 Vec::new(),
                                 true,
@@ -311,6 +326,7 @@ impl DaemonInner {
                         authority_state,
                         authority_routes,
                         resolved_shares,
+                        resolved_connect_services,
                         revoked_published_wakers,
                         authority_log_error,
                         master_seed: pen_master_seed,
@@ -426,15 +442,21 @@ impl DaemonInner {
                     } else {
                         running.head_seq.store(item.rec.head_seq, Ordering::Release);
                         if !item.authority_log_error {
-                            running
+                            let mut tbl = running
                                 .routes
                                 .write()
-                                .expect("route table lock poisoned")
-                                .update(
-                                    item.resolved_shares.clone(),
-                                    item.rec.allowed_relay_urls.clone(),
-                                    item.authority_routes.clone(),
-                                );
+                                .expect("route table lock poisoned");
+                            tbl.update(
+                                item.resolved_shares.clone(),
+                                item.rec.allowed_relay_urls.clone(),
+                                item.authority_routes.clone(),
+                            );
+                            tbl.update_connect_services(
+                                item.resolved_connect_services.clone(),
+                                item.rec.pinned_stream_hosts.clone(),
+                                item.rec.orphaned_stream_slugs.clone(),
+                            );
+                            drop(tbl);
                             running
                                 .routes_version
                                 .send_modify(|v| *v = v.wrapping_add(1));
@@ -481,6 +503,7 @@ impl DaemonInner {
                         sk_transport,
                         item.authority_routes,
                         item.resolved_shares,
+                        item.resolved_connect_services,
                         next_event_snap,
                     )
                     .await
@@ -492,12 +515,12 @@ impl DaemonInner {
                         "failed starting live pen endpoint/proxy"
                     );
                 } else {
-                    if let Err(err) = self.reconcile_dials_for_pen(&gid).await {
+                    if let Err(err) = self.reconcile_connects_for_pen(&gid).await {
                         warn!(
                             pen = %item.rec.pen_slug,
                             group_id = %gid.to_hex(),
                             %err,
-                            "failed reconciling persistent dials.json during pen startup (fail-closed)"
+                            "failed reconciling persistent connects.json during pen startup (fail-closed)"
                         );
                     }
                     host_reconcile_queue.push((
@@ -511,12 +534,12 @@ impl DaemonInner {
                 if let Some(next_snap) = next_event_snap {
                     self.update_and_emit_pen_events(gid, next_snap);
                 }
-                if let Err(err) = self.reconcile_dials_for_pen(&gid).await {
+                if let Err(err) = self.reconcile_connects_for_pen(&gid).await {
                     warn!(
                         pen = %item.rec.pen_slug,
                         group_id = %gid.to_hex(),
                         %err,
-                        "failed reconciling persistent dials.json during daemon refresh (fail-closed)"
+                        "failed reconciling persistent connects.json during daemon refresh (fail-closed)"
                     );
                 }
                 host_reconcile_queue.push((
@@ -529,7 +552,7 @@ impl DaemonInner {
         }
 
         // Phase 2: Reconcile embedded `HostdServer` (`shares.json` + `streams.json`) strictly
-        // AFTER all active pens' persistent dials have claimed their `DialGuard` ports/UDS paths.
+        // AFTER all active pens' persistent connects have claimed their `DialGuard` ports/UDS paths.
         for (rec, authority_state, authority_log_error, sk_transport) in host_reconcile_queue {
             self.reconcile_embedded_host_for_pen(
                 &rec,
@@ -544,8 +567,8 @@ impl DaemonInner {
         Ok(())
     }
 
-    /// Reconciles persistent `dials.json` into the active `RunningPen`'s [`DialSupervisor`].
-    pub(super) async fn reconcile_dials_for_pen(
+    /// Reconciles persistent `connects.json` into the active `RunningPen`'s [`ConnectSupervisor`].
+    pub(super) async fn reconcile_connects_for_pen(
         self: &Arc<Self>,
         group_id: &GroupId,
     ) -> anyhow::Result<()> {
@@ -554,7 +577,7 @@ impl DaemonInner {
         }
         let supervisor_opt = {
             let pens = self.active_pens.lock().await;
-            pens.get(group_id).map(|r| Arc::clone(&r.dial_supervisor))
+            pens.get(group_id).map(|r| Arc::clone(&r.connect_supervisor))
         };
         if let Some(supervisor) = supervisor_opt {
             supervisor.reconcile_from_disk(self).await?;
@@ -719,6 +742,7 @@ impl DaemonInner {
         sk_transport: Ed25519SecretKey,
         authority_routes: VerifiedAuthorityRoutes,
         resolved_shares: Vec<ResolvedShareRoute>,
+        resolved_connect_services: Vec<ResolvedConnectService>,
         initial_event_snap: Option<PenEventSnapshot>,
     ) -> anyhow::Result<()> {
         validate_control_plane_url("registry", &rec.registry_url, self.config.allow_insecure_http)?;
@@ -785,12 +809,18 @@ impl DaemonInner {
             .get(&rec.group_id)
             .cloned()
             .unwrap_or_default();
-        let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
+        let mut route_table = LivePenRouteTable::new(
             resolved_shares,
             rec.allowed_relay_urls.clone(),
             authority_routes,
             hints,
-        )));
+        );
+        route_table.update_connect_services(
+            resolved_connect_services,
+            rec.pinned_stream_hosts.clone(),
+            rec.orphaned_stream_slugs.clone(),
+        );
+        let routes = Arc::new(RwLock::new(route_table));
         let resolver = Arc::new(DynamicShareHostResolver::new(Arc::clone(&routes)));
         let self_dial_slot: SelfDialSlot = Arc::new(ArcSwap::from_pointee(None));
         let dialer = Arc::new(
@@ -900,7 +930,7 @@ impl DaemonInner {
         if rec.accept_incoming_sends {
             let _ = inbound_router.set_send_persistent_enabled(true);
         }
-        let dial_supervisor = DialSupervisor::new(
+        let connect_supervisor = ConnectSupervisor::new(
             rec.pen_slug.clone(),
             rec.group_id,
             rec.device_pubkey,
@@ -937,10 +967,11 @@ impl DaemonInner {
             self_dial_slot,
             inbound_router,
             stream_registry: StreamHostRegistry::new(),
-            dial_supervisor,
+            game_registry: GameHostRegistry::new(),
+            connect_supervisor,
             api_dial_pool,
-            ephemeral_dials: Arc::new(DashMap::new()),
-            next_ephemeral_dial_id: AtomicU64::new(1),
+            ephemeral_connects: Arc::new(DashMap::new()),
+            next_ephemeral_connect_id: AtomicU64::new(1),
             embedded_host: None,
             registered_endpoint_ports,
             registered_proxy_port,
@@ -1203,7 +1234,7 @@ impl DaemonInner {
                     .map(VerifiedAuthorityRoutes::from_authority_state)
                     .unwrap_or_default();
                 let now_unix = ops::unix_now_secs();
-                let resolved_shares = match (&state_opt, &updated_rec) {
+                let (resolved_shares, resolved_connect_services) = match (&state_opt, &updated_rec) {
                     (Some(st), Some(rec)) => {
                         let mut shares = ops::resolve_effective_pen_shares(st, rec, now_unix);
                         merge_local_hosted_shares_for_self_dial(
@@ -1213,9 +1244,10 @@ impl DaemonInner {
                             now_unix,
                             &mut shares,
                         );
-                        shares
+                        let connects = ops::resolve_effective_connect_services(st, rec);
+                        (shares, connects)
                     }
-                    _ => Vec::new(),
+                    _ => (Vec::new(), Vec::new()),
                 };
                 Ok(Some((
                     outcome,
@@ -1223,6 +1255,7 @@ impl DaemonInner {
                     state_opt,
                     authority_routes,
                     resolved_shares,
+                    resolved_connect_services,
                     verified_revoked_or_frozen,
                 )))
             })
@@ -1247,6 +1280,7 @@ impl DaemonInner {
             state_opt,
             authority_routes,
             resolved_shares,
+            resolved_connect_services,
             verified_revoked_or_frozen,
         ) = match self.sync_pen_lock_free(group_id, false).await? {
             LockFreeSyncOutcome::PenRemovedLocally => {
@@ -1303,15 +1337,22 @@ impl DaemonInner {
                 let mut pens = self.active_pens.lock().await;
                 if let Some(running) = pens.get_mut(&group_id) {
                     running.head_seq.store(rec.head_seq, Ordering::Release);
-                    running
-                        .routes
-                        .write()
-                        .expect("route table lock poisoned")
-                        .update(
+                    {
+                        let mut tbl = running
+                            .routes
+                            .write()
+                            .expect("route table lock poisoned");
+                        tbl.update(
                             resolved_shares,
                             rec.allowed_relay_urls.clone(),
                             authority_routes,
                         );
+                        tbl.update_connect_services(
+                            resolved_connect_services,
+                            rec.pinned_stream_hosts.clone(),
+                            rec.orphaned_stream_slugs.clone(),
+                        );
+                    }
                     running
                         .routes_version
                         .send_modify(|v| *v = v.wrapping_add(1));
@@ -1453,8 +1494,8 @@ impl DaemonInner {
         // Shut down persistent dials BEFORE clearing `running.routes` so every dial emits
         // terminal `DialStateChanged { state: "stopped", reason: Some("pen_revoked") }`
         // cleanly and releases DialGuard UDS paths & TCP ports (`RT-1`, `RT-5`).
-        running.dial_supervisor.shutdown(Some("pen_revoked")).await;
-        running.ephemeral_dials.clear();
+        running.connect_supervisor.shutdown(Some("pen_revoked")).await;
+        running.ephemeral_connects.clear();
         running
             .routes
             .write()
@@ -1473,6 +1514,7 @@ impl DaemonInner {
         }
         running.self_dial_slot.store(Arc::new(None));
         running.stream_registry.cancel_all();
+        running.game_registry.cancel_all();
         if let Some(embedded_host) = running.embedded_host.take() {
             stop_embedded_host(
                 embedded_host,

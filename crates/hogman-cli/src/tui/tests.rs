@@ -809,7 +809,7 @@ fn osc8_web_folder_emitted_game_never_emitted_and_modals_clear_all_links() {
         "https://wiki--homepen.p.example.net"
     );
 
-    // 3. Game share (`mc`) MUST NEVER emit an OSC 8 link or https:// URL; shows `hogman game connect`.
+    // 3. Game/UDP listener (`mc`) MUST NEVER emit an OSC 8 link or https:// URL; shows `hogman connect`.
     let _ = press(&mut state, KeyCode::Char('j'), now);
     let (term_game, out_game) = render_with_output_to_terminal(120, 36, &state, &theme);
     assert!(
@@ -818,7 +818,7 @@ fn osc8_web_folder_emitted_game_never_emitted_and_modals_clear_all_links() {
         out_game.links
     );
     let game_text = buffer_text(&term_game);
-    assert!(game_text.contains("hogman game connect --pen homepen mc"));
+    assert!(game_text.contains("hogman connect --pen homepen mc"));
     assert!(!game_text.contains("https://mc--homepen.p.example.net"));
 
     // 4. Back to Web share + open ANY modal -> `out.links` MUST be unconditionally empty!
@@ -861,12 +861,12 @@ fn pen_overview_emits_osc8_links_for_web_folder_not_game_stream_and_clears_on_mo
     assert!(!text.contains('\x1b'));
     assert!(text.contains("Shares (4):"), "overview:\n{text}");
     assert!(
-        text.contains("hogman game connect --pen homepen mc"),
-        "Game share must render CLI command:\n{text}"
+        text.contains("hogman connect --pen homepen mc"),
+        "UDP/Game listener must render connect command:\n{text}"
     );
     assert!(
-        text.contains("hogman dial --pen homepen rpc"),
-        "Stream share must render dial command:\n{text}"
+        text.contains("hogman connect --pen homepen rpc"),
+        "TCP listener must render connect command:\n{text}"
     );
     assert!(
         !text.contains("https://mc--homepen"),
@@ -1107,10 +1107,10 @@ fn copy_y_allowlist_for_all_panels_and_live_door_band() {
         resolve_copy_payload(&state).unwrap().0,
         "https://photos--homepen.p.example.net"
     );
-    let _ = press(&mut state, KeyCode::Char('G'), now); // Jump to `mc` (Game)
+    let _ = press(&mut state, KeyCode::Char('G'), now); // Jump to `mc` (UDP/Game listener)
     assert_eq!(
         resolve_copy_payload(&state).unwrap().0,
-        "hogman game connect --pen homepen mc"
+        "hogman connect --pen homepen mc"
     );
 
     // [4] Doors & Requests -> LiveDoor copies `hgd1.` key; PersistedDoor fails closed; Request copies Key ID.
@@ -7026,7 +7026,7 @@ fn step3_open_share_in_browser_key_gating_and_ssh_guard() {
     assert!(
         resolve_open_share_url(&state)
             .unwrap_err()
-            .contains("Game shares cannot open")
+            .contains("Listeners use hogman connect")
     );
 
     // 4. Folder share (`docs`, index 3) -> allowed!
@@ -7228,22 +7228,22 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
     assert_eq!(selected.kind, HostShareKind::Stream);
     assert_eq!(selected.share_slug, "tickets");
 
-    // 1. Render panel & inspector: MUST show `[STR]` and Dial CLI, NEVER `https://` or `[O]`!
+    // 1. Render panel & inspector: MUST show `[TCP]` and Connect CLI, NEVER `https://` or `[O]`!
     let theme = Theme::amber();
     let (rendered_buf, out) = render_with_output_to_terminal(120, 36, &state, &theme);
     let text = buffer_text(&rendered_buf);
-    assert!(text.contains("[STR]"), "expected [STR] badge:\n{text}");
+    assert!(text.contains("[TCP]"), "expected [TCP] badge:\n{text}");
     assert!(
-        text.contains("Stream (ALPN_STREAM)"),
-        "expected Stream inspector header:\n{text}"
+        text.contains("Listener (TCP)"),
+        "expected Listener inspector header:\n{text}"
     );
     assert!(
-        text.contains("hogman dial --pen homepen tickets"),
-        "expected Dial CLI in inspector:\n{text}"
+        text.contains("hogman connect --pen homepen tickets --peer"),
+        "expected Connect CLI with disambiguating --peer in inspector:\n{text}"
     );
     assert!(
-        text.contains("display hints only"),
-        "expected display-only hint label:\n{text}"
+        text.contains("http_identity, direct_only=false"),
+        "expected listener mode label:\n{text}"
     );
     assert!(
         !text.contains("https://tickets"),
@@ -7259,11 +7259,11 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         out.links
     );
 
-    // 2. Pressing `O` on `[STR]` refuses to launch a browser and shows a clean status note!
+    // 2. Pressing `O` on `[TCP]` refuses to launch a browser and shows a clean status note!
     let open_err = resolve_open_share_url(&state)
         .expect_err("O on HostShareKind::Stream must refuse browser open");
     assert!(
-        open_err.contains("hogman dial") && open_err.contains("not a browser"),
+        open_err.contains("hogman connect") && open_err.contains("not a browser"),
         "unexpected O refusal message: {open_err}"
     );
     assert_eq!(press(&mut state, KeyCode::Char('O'), now), KeyAction::None);
@@ -7271,33 +7271,34 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         state
             .toast
             .as_ref()
-            .is_some_and(|(_, m, _)| m.contains("hogman dial")),
-        "pressing O on [STR] must set status toast: {:?}",
+            .is_some_and(|(_, m, _)| m.contains("hogman connect")),
+        "pressing O on [TCP] must set status toast: {:?}",
         state.toast
     );
 
-    // 3. Pressing `y` copies the exact `hogman dial` command with pinned `--peer`!
+    // 3. Pressing `y` copies the exact `hogman connect` command with disambiguating `--peer`
+    //    because multiple hosts advertise `tickets`!
     match press(&mut state, KeyCode::Char('y'), now) {
         KeyAction::CopyToClipboard { payload, .. } => {
             assert_eq!(
                 payload,
-                format!("hogman dial --pen homepen tickets --peer {}", "aa".repeat(32))
+                format!("hogman connect --pen homepen tickets --peer {}", "aa".repeat(32))
             );
         }
         other => panic!("expected KeyAction::CopyToClipboard on y, got {other:?}"),
     }
 
-    // 4. Pressing `x` on `[STR]` refuses RemoveShare modal (never runs `hogman unshare`)!
+    // 4. Pressing `x` on `[TCP]` refuses RemoveShare modal and directs to `hogman listen remove`!
     assert_eq!(press(&mut state, KeyCode::Char('x'), now), KeyAction::None);
     assert!(
         state.modal.is_none(),
-        "x on [STR] must NOT open RemoveShare modal"
+        "x on [TCP] must NOT open RemoveShare modal"
     );
     assert!(
-        state
-            .toast
-            .as_ref()
-            .is_some_and(|(_, m, _)| m.contains("hogman.toml") && m.contains("hogman apply --prune")),
+        state.toast.as_ref().is_some_and(|(_, m, _)| {
+            m.contains("hogman listen remove tickets --pen homepen")
+                && m.contains("hogman apply --prune")
+        }),
         "x on [STR] must point user to hogman.toml + hogman apply --prune: {:?}",
         state.toast
     );

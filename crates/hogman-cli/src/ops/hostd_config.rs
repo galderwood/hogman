@@ -22,7 +22,7 @@ use crate::state::{
 };
 
 use super::host_shares::{default_hostd_pid_path, default_shares_file_path};
-use super::{load_master_seed_readonly, resolve_pen};
+use super::{default_streams_file_path, load_master_seed_readonly, resolve_pen};
 
 /// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`https://acme.hogman.network`
 /// in prod; `https://acme.dev.hogman-test.jp.net` under `--features dev-client`).
@@ -152,6 +152,8 @@ struct HostdConfigJson {
     shares: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shares_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streams_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pid_file: Option<PathBuf>,
 }
@@ -305,6 +307,7 @@ pub(crate) fn init_hostd_config_locked(
     let min_owner_epoch = rec.min_owner_epoch.max(rec.owner_epoch).max(1);
 
     let shares_file_path = default_shares_file_path(&canonical_state_dir, &rec.group_id);
+    let streams_file_path = default_streams_file_path(&canonical_state_dir, &rec.group_id);
     let pid_file_path = default_hostd_pid_path(&shares_file_path);
 
     let mut pen_slug_binding = rec.pen_slug_binding.clone().or_else(|| {
@@ -397,6 +400,7 @@ pub(crate) fn init_hostd_config_locked(
         },
         shares: Vec::new(),
         shares_file: Some(shares_file_path),
+        streams_file: Some(streams_file_path),
         pid_file: Some(pid_file_path),
     };
 

@@ -1,4 +1,4 @@
-//! Read-only, zero-network, secret-free `hogman export` implementation (`v1.1 §2.6`).
+//! Read-only, zero-network, secret-free `hogman export` implementation (`v0.2.15` 11-field schema).
 //!
 //! Security & truthfulness invariants:
 //! - Performs ZERO network calls (no `RegistryClient`, no `iroh::Endpoint`).
@@ -7,6 +7,7 @@
 //! - Enforces D-56 truthfulness: inspects `hostd.json` and (if standalone `hogman-hostd` is
 //!   live) `<pid_file>.mode.json`, failing closed whenever `sealed_sidecar == true` or inline
 //!   `hostd.json` shares exist that `hogman.toml` cannot express.
+//! - ALWAYS prints `direct_only = true|false` explicitly on every exported listener.
 //! - `-o/--out` writes clean BOM-free UTF-8 atomically with normal umask/user permissions
 //!   while strictly rejecting symlinks and Windows reparse points at the destination path.
 
@@ -18,22 +19,21 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use hogman_dag::{AuthorityState, DirectorySnapshot, Ed25519PublicKey};
 use hogman_hostd::config::{
-    LocalShareKind, LocalShareSpec, LocalStreamSpec, LocalStreamsFile, SetCookieGuardMode,
+    LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalStreamSpec, LocalStreamsFile,
 };
 
 use crate::cli::{resolve_stream_peer_arg, sanitize_cli_display};
-use crate::daemon::{LocalDialSpec, LocalDialsFile, default_dials_file_path};
+use crate::daemon::{LocalConnectSpec, LocalConnectsFile, default_connects_file_path};
 use crate::ops::{
-    collect_existing_host_overrides, default_shares_file_path, default_streams_file_path,
-    extract_port_from_backend_addr, load_local_shares_file_optional,
+    default_shares_file_path, default_streams_file_path, load_local_shares_file_optional,
 };
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, atomic_write_public_utf8};
 
 use super::schema::{
-    DialManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest, SetCookieGuardManifest,
-    ShareKindManifest, ShareManifestEntry,
+    AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
+    ShareManifestEntry,
 };
-use super::validate::{inspect_pen_hostd_constraints, share_uses_lan_identity_headers};
+use super::validate::inspect_pen_hostd_constraints;
 
 /// Options for [`export_manifest`].
 #[derive(Debug, Clone, Default)]
@@ -54,8 +54,8 @@ pub struct ExportReport {
     pub warnings: Vec<String>,
 }
 
-/// Exports current local shares, persistent listeners, and persistent dials into canonical
-/// `version = 1` `hogman.toml` with zero network calls and zero secret-store access.
+/// Exports current local shares, persistent listeners, and persistent connects into canonical
+/// 11-field `version = 1` `hogman.toml` with zero network calls and zero secret-store access.
 pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result<ExportReport> {
     let mut store = ClientStore::open_readonly(state_dir.to_path_buf())?;
 
@@ -76,8 +76,6 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
     };
     target_records.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
 
-    // Probe whether `hogman daemon` local IPC is currently active so standalone hostd mode file
-    // inspection runs strictly when standalone hostd (not unified daemon) is active.
     let ipc_sock_path = crate::daemon::default_ipc_socket_path(state_dir);
     let ipc_active = crate::daemon::is_daemon_lock_held(state_dir)
         && crate::daemon::is_ipc_endpoint_present(&ipc_sock_path);
@@ -137,13 +135,11 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
         let authority_state = store.load_pen_authority_log(&rec.group_id)?;
         let shares_path = default_shares_file_path(state_dir, &rec.group_id);
         let streams_path = default_streams_file_path(state_dir, &rec.group_id);
-        let dials_path = default_dials_file_path(state_dir, &rec.group_id);
+        let connects_path = default_connects_file_path(state_dir, &rec.group_id);
 
         let shares_file = load_local_shares_file_optional(&shares_path)?;
         let streams_file = LocalStreamsFile::load_from_file_optional(&streams_path)?;
-        let dials_file = LocalDialsFile::load_from_file_optional(&dials_path)?;
-
-        let (display_overrides, port_overrides) = collect_existing_host_overrides(rec);
+        let connects_file = LocalConnectsFile::load_from_file_optional(&connects_path)?;
 
         let mut pen_manifest = PenManifest::default();
         if rec.accept_incoming_sends {
@@ -154,11 +150,7 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
             let mut sorted = sf.shares;
             sorted.sort_by(|a, b| a.slug.cmp(&b.slug));
             for spec in sorted {
-                let entry = export_share_entry(
-                    &spec,
-                    display_overrides.get(&spec.slug).cloned(),
-                    port_overrides.get(&spec.slug).copied(),
-                )?;
+                let entry = export_share_entry(&spec)?;
                 pen_manifest.shares.insert(spec.slug, entry);
             }
         }
@@ -178,18 +170,18 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
             }
         }
 
-        if let Some(df) = dials_file {
-            let mut sorted = df.dials;
+        if let Some(cf) = connects_file {
+            let mut sorted = cf.connects;
             sorted.sort_by(|a, b| a.name.cmp(&b.name));
             for spec in sorted {
-                let entry = export_dial_entry(
+                let entry = export_connect_entry(
                     &rec.pen_slug,
                     &spec,
                     authority_state.as_ref(),
                     rec.directory.as_ref(),
                     &mut warnings,
                 )?;
-                pen_manifest.dials.insert(spec.name, entry);
+                pen_manifest.connects.insert(spec.name, entry);
             }
         }
 
@@ -212,107 +204,25 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
     })
 }
 
-fn export_share_entry(
-    spec: &LocalShareSpec,
-    display_name: Option<String>,
-    published_port: Option<u16>,
-) -> anyhow::Result<ShareManifestEntry> {
-    let display_name = display_name.filter(|dn| dn != &spec.slug);
+fn export_share_entry(spec: &LocalShareSpec) -> anyhow::Result<ShareManifestEntry> {
     match spec.kind {
-        LocalShareKind::Web => {
-            let allow_lan_identity = share_uses_lan_identity_headers(spec);
-            let upstream_ca_pem = spec
-                .upstream_ca_pem
-                .as_ref()
-                .map(|p| path_to_utf8_string("upstream_ca_pem", p))
-                .transpose()?;
-            Ok(ShareManifestEntry {
-                kind: ShareKindManifest::Web,
-                display_name,
-                target: spec.upstream_url.clone(),
-                upstream_host: spec.upstream_host.clone(),
-                upstream_ca_pem,
-                upstream_cert_sha256: spec.upstream_cert_sha256.clone(),
-                upstream_server_name: spec.upstream_server_name.clone(),
-                identity_headers: if spec.identity_headers.enabled {
-                    Some(true)
-                } else {
-                    None
-                },
-                allow_lan_identity_headers: if allow_lan_identity { Some(true) } else { None },
-                set_cookie_guard: match spec.set_cookie_guard {
-                    SetCookieGuardMode::Strip => None,
-                    SetCookieGuardMode::Reject => Some(SetCookieGuardManifest::Reject),
-                },
-                forwarded_headers: if spec.forwarded_headers == Some(false) {
-                    Some(false)
-                } else {
-                    None
-                },
-                path: None,
-                allow_directory_listing: None,
-                download_only: None,
-                trusted_site: None,
-                proto: None,
-                default_port: None,
-                direct_only: if spec.direct_only { Some(true) } else { None },
-            })
-        }
+        LocalShareKind::Web => Ok(ShareManifestEntry {
+            target: spec.upstream_url.clone(),
+            path: None,
+            direct_only: if spec.direct_only { Some(true) } else { None },
+            tls_pin: spec.tls_pin.clone(),
+        }),
         LocalShareKind::Folder => {
-            let root = spec.root_dir.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("folder share '{}' missing root_dir", spec.slug)
-            })?;
+            let root = spec
+                .root_dir
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("folder share '{}' missing root_dir", spec.slug))?;
             let path_str = path_to_utf8_string("path", root)?;
             Ok(ShareManifestEntry {
-                kind: ShareKindManifest::Folder,
-                display_name,
                 target: None,
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: None,
-                allow_lan_identity_headers: None,
-                set_cookie_guard: None,
-                forwarded_headers: None,
                 path: Some(path_str),
-                allow_directory_listing: if spec.allow_directory_listing {
-                    None
-                } else {
-                    Some(false)
-                },
-                download_only: if spec.download_only { Some(true) } else { None },
-                trusted_site: if spec.trusted_site { Some(true) } else { None },
-                proto: None,
-                default_port: None,
                 direct_only: if spec.direct_only { Some(true) } else { None },
-            })
-        }
-        LocalShareKind::Game => {
-            let target_port = spec
-                .backend_addr
-                .as_deref()
-                .and_then(extract_port_from_backend_addr);
-            let default_port = published_port.filter(|p| Some(*p) != target_port);
-            Ok(ShareManifestEntry {
-                kind: ShareKindManifest::Game,
-                display_name,
-                target: spec.backend_addr.clone(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: None,
-                allow_lan_identity_headers: None,
-                set_cookie_guard: None,
-                forwarded_headers: None,
-                path: None,
-                allow_directory_listing: None,
-                download_only: None,
-                trusted_site: None,
-                proto: spec.game_proto.clone(),
-                default_port,
-                direct_only: None,
+                tls_pin: None,
             })
         }
     }
@@ -325,61 +235,81 @@ fn export_listener_entry(
     directory: Option<&DirectorySnapshot>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<ListenerManifestEntry> {
-    let mut allow_peers = Vec::with_capacity(spec.allowed_peers.len());
-    for peer_hex in &spec.allowed_peers {
-        let formatted = format_export_peer(
-            pen_slug,
-            &format!("listener '{}'", spec.service),
-            peer_hex,
-            false,
-            authority_state,
-            directory,
-            warnings,
-        );
-        allow_peers.push(formatted);
-    }
-    allow_peers.sort();
-    allow_peers.dedup();
+    let target = match (&spec.target_tcp, &spec.target_unix) {
+        (Some(addr), None) => addr.to_string(),
+        (None, Some(unix)) => unix.clone(),
+        _ => bail!(
+            "cannot export listener '{}': invalid target specification",
+            spec.service
+        ),
+    };
+
+    let allow = match &spec.allowed_peers {
+        LocalAllowedPeers::All => AllowManifestValue::All,
+        LocalAllowedPeers::Explicit(peers) => {
+            let mut formatted_peers = Vec::with_capacity(peers.len());
+            for peer_hex in peers {
+                formatted_peers.push(format_export_peer(
+                    pen_slug,
+                    &format!("listener '{}'", spec.service),
+                    peer_hex,
+                    false,
+                    authority_state,
+                    directory,
+                    warnings,
+                ));
+            }
+            formatted_peers.sort();
+            formatted_peers.dedup();
+            AllowManifestValue::Explicit(formatted_peers)
+        }
+    };
+
+    let proto = match spec.proto {
+        hogman_hostd::config::GameProtocol::Tcp => None,
+        hogman_hostd::config::GameProtocol::Udp => Some("udp".to_owned()),
+        hogman_hostd::config::GameProtocol::TcpUdp => Some("tcp_udp".to_owned()),
+    };
 
     Ok(ListenerManifestEntry {
-        target: spec.target_tcp.map(|a| a.to_string()),
-        target_unix: spec.target_unix.clone(),
-        allow_peers,
+        target,
+        allow,
+        proto,
+        direct_only: spec.direct_only,
         http_identity: spec.http_identity,
-        allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
-        allow_relay: spec.allow_relay,
-        allow_sensitive_port: spec.allow_sensitive_port,
-        max_concurrent_streams: spec.max_concurrent_streams,
-        max_streams_per_peer: spec.max_streams_per_peer,
-        max_body_bytes: spec.max_body_bytes,
-        response_header_timeout_secs: spec.upstream_response_header_timeout_secs,
-        log_requests: spec.log_requests,
     })
 }
 
-fn export_dial_entry(
+fn export_connect_entry(
     pen_slug: &str,
-    spec: &LocalDialSpec,
+    spec: &LocalConnectSpec,
     authority_state: Option<&AuthorityState>,
     directory: Option<&DirectorySnapshot>,
     warnings: &mut Vec<String>,
-) -> anyhow::Result<DialManifestEntry> {
-    let peer = format_export_peer(
-        pen_slug,
-        &format!("dial '{}'", spec.name),
-        &spec.peer_id,
-        true,
-        authority_state,
-        directory,
-        warnings,
-    );
-    Ok(DialManifestEntry {
+) -> anyhow::Result<ConnectManifestEntry> {
+    let bind = match (&spec.bind_tcp, &spec.bind_unix) {
+        (Some(addr), None) => addr.to_string(),
+        (None, Some(unix)) => unix.clone(),
+        _ => bail!(
+            "cannot export connect '{}': invalid bind specification",
+            spec.name
+        ),
+    };
+    let peer = spec.peer_id.as_deref().map(|peer_hex| {
+        format_export_peer(
+            pen_slug,
+            &format!("connect '{}'", spec.name),
+            peer_hex,
+            true,
+            authority_state,
+            directory,
+            warnings,
+        )
+    });
+    Ok(ConnectManifestEntry {
         service: spec.service.clone(),
+        bind,
         peer,
-        bind: spec.bind_tcp.map(|a| a.to_string()),
-        bind_unix: spec.bind_unix.clone(),
-        http: spec.http_mode,
-        allow_relay: spec.allow_relay,
     })
 }
 
@@ -424,15 +354,11 @@ fn format_export_peer(
 
 fn path_to_utf8_string(field: &str, path: &Path) -> anyhow::Result<String> {
     if !path.is_absolute() {
-        bail!(
-            "cannot export non-absolute {field} '{}'",
-            path.display()
-        );
+        bail!("cannot export non-absolute {field} '{}'", path.display());
     }
     path.to_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| anyhow::anyhow!("cannot export non-UTF-8 {field} '{}'", path.display()))
 }
 
-// Keep unused-import lints clean on all platforms.
 const _: fn() -> BTreeMap<String, PenManifest> = BTreeMap::new;

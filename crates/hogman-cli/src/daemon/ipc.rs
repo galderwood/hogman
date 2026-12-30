@@ -50,19 +50,15 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use hogman_dag::names::validate_pen_slug;
+use hogman_dag::names::{ShareLabel, validate_pen_slug};
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
+use hogman_hostd::acl::AllowedPeers;
 use hogman_hostd::config::{LocalShareSpec, LocalStreamSpec};
+use hogman_hostd::game_host::{GameListenerRegistration, GameListenerSpec};
 use hogman_hostd::ssrf::unmap_ip;
-use hogman_hostd::stream_host::{
-    DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT,
-    DEFAULT_STREAM_MAX_PER_PEER, DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
-    MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-    MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS, StreamRequestLogEvent, StreamServiceSpec,
-    StreamTarget,
-};
+use hogman_hostd::stream_host::{StreamServiceRegistration, StreamServiceSpec, StreamTarget};
 use hogman_net::stream::validate_stream_service_slug;
+use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{PeerEndpointAddr, PenTransport};
 
 use crate::game_client::{
@@ -86,7 +82,9 @@ use crate::stream_forward::{
     StreamClientConnection, StreamLocalForwarder, build_stream_bind_preamble,
 };
 
-use super::dials::{DialListEntry, EphemeralDialEntry, EphemeralDialGuard, LocalDialSpec};
+use super::connects::{
+    ConnectListEntry, EphemeralConnectEntry, EphemeralConnectGuard, LocalConnectSpec,
+};
 use super::events::DaemonEvent;
 use super::inbound_router::{EphemeralReceiveGuard, is_send_peer_authorized_in_state};
 #[cfg(windows)]
@@ -255,20 +253,12 @@ impl From<GameProtocolIpc> for GameProtocol {
     }
 }
 
-const fn default_stream_max_body_bytes() -> u64 {
-    DEFAULT_STREAM_MAX_BODY_BYTES
+const fn default_stream_listen_proto() -> GameProtocolIpc {
+    GameProtocolIpc::Tcp
 }
 
-const fn default_stream_max_concurrent_streams() -> usize {
-    DEFAULT_STREAM_MAX_CONCURRENT
-}
-
-const fn default_stream_max_streams_per_peer() -> usize {
-    DEFAULT_STREAM_MAX_PER_PEER
-}
-
-const fn default_stream_upstream_response_header_timeout_secs() -> u64 {
-    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+const fn default_true() -> bool {
+    true
 }
 
 /// Typed error returned by local daemon `ipc.sock` client helpers so callers can clearly
@@ -283,7 +273,8 @@ pub enum DaemonIpcError {
     DaemonRejected(String),
 }
 
-/// Read-only metadata entry for one active `ALPN_STREAM` listener returned by `stream_list`.
+/// Read-only metadata entry for one active listener (`ALPN_STREAM` TCP or `ALPN_GAME` UDP/TCP+UDP)
+/// returned by `stream_list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamServiceListEntry {
@@ -291,15 +282,16 @@ pub struct StreamServiceListEntry {
     pub group_id: String,
     pub service: String,
     pub target: String,
+    /// Protocol (`"tcp"` | `"udp"` | `"tcp_udp"`).
+    pub proto: String,
     #[serde(default)]
     pub persistent: bool,
     pub http_identity: bool,
-    pub allow_relay: bool,
-    pub log_requests: bool,
+    pub direct_only: bool,
+    #[serde(default)]
+    pub allow_all: bool,
     pub allowed_peers_count: usize,
     pub active_streams: usize,
-    pub max_concurrent_streams: usize,
-    pub max_streams_per_peer: usize,
 }
 
 /// Single newline-delimited tagged JSON request sent by host CLI commands over `ipc.sock`.
@@ -329,25 +321,16 @@ pub enum DaemonIpcRequest {
         target_tcp: Option<SocketAddr>,
         #[serde(default)]
         target_unix: Option<PathBuf>,
+        #[serde(default = "default_stream_listen_proto")]
+        proto: GameProtocolIpc,
+        #[serde(default)]
+        allow_all: bool,
+        #[serde(default)]
         allowed_peer_ids_hex: Vec<String>,
-        #[serde(default)]
-        allow_sensitive_port: bool,
-        #[serde(default)]
-        allow_relay: bool,
+        #[serde(default = "default_true")]
+        direct_only: bool,
         #[serde(default)]
         http_identity: bool,
-        #[serde(default)]
-        allow_loopback_identity_headers: bool,
-        #[serde(default = "default_stream_max_body_bytes")]
-        max_body_bytes: u64,
-        #[serde(default = "default_stream_max_concurrent_streams")]
-        max_concurrent_streams: usize,
-        #[serde(default = "default_stream_max_streams_per_peer")]
-        max_streams_per_peer: usize,
-        #[serde(default = "default_stream_upstream_response_header_timeout_secs")]
-        upstream_response_header_timeout_secs: u64,
-        #[serde(default)]
-        log_requests: bool,
     },
     StreamDial {
         group_id_hex: String,
@@ -362,22 +345,22 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         allow_relay: bool,
     },
-    /// Read-only listing of currently registered `ALPN_STREAM` listeners in `hogman daemon`.
+    /// Read-only listing of currently registered TCP & UDP/TCP+UDP listeners in `hogman daemon`.
     StreamList {
         #[serde(default)]
         group_id_hex: Option<String>,
     },
-    /// Read-only listing of persistent and live daemon-proxied ephemeral `ALPN_STREAM` dials.
-    ListDials {
+    /// Read-only listing of persistent and live daemon-proxied ephemeral connects.
+    ListConnects {
         #[serde(default)]
         group_id_hex: Option<String>,
     },
     /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/streams.json`.
     ReloadStreams { group_id_hex: String },
-    /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/dials.json`.
-    ReloadDials { group_id_hex: String },
-    /// Read-only pre-publish validation of candidate `shares`, `streams`, and `dials` for one
-    /// active pen against live daemon `DialGuard`, ephemeral listeners/dials, and
+    /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/connects.json`.
+    ReloadConnects { group_id_hex: String },
+    /// Read-only pre-publish validation of candidate `shares`, `streams`, and `connects` for one
+    /// active pen against live daemon `DialGuard`, ephemeral listeners/connects, and
     /// `TargetValidationPolicy`. Never mutates disk or runtime state (`@swinherd` `#6204` #2).
     ValidatePenConfig {
         group_id_hex: String,
@@ -386,11 +369,11 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         streams: Vec<LocalStreamSpec>,
         #[serde(default)]
-        dials: Vec<LocalDialSpec>,
+        connects: Vec<LocalConnectSpec>,
     },
-    /// Atomic single-reload nudge after writing `<state_dir>/pens/<gid>/{shares,streams,dials}.json`:
+    /// Atomic single-reload nudge after writing `<state_dir>/pens/<gid>/{shares,streams,connects}.json`:
     /// re-validates via `validate_pen_config_candidate`, reconciles in `RT-5` order
-    /// (`dials -> shares -> streams`), and refreshes `LivePenRouteTable` + `NativeHostSnapshot`.
+    /// (`connects -> shares -> streams`), and refreshes `LivePenRouteTable` + `NativeHostSnapshot`.
     ReloadPenConfig { group_id_hex: String },
     /// Post-upload wake handoff from `hogman msg` CLI to the running daemon's `WakeDispatcher`
     /// (Design v2.1 §7.1). Carries ONLY `group_id_hex` and accepted recipient device pubkeys —
@@ -473,7 +456,7 @@ pub struct DaemonIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<StreamServiceListEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dials: Option<Vec<DialListEntry>>,
+    pub connects: Option<Vec<ConnectListEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offers: Option<Vec<PendingOfferSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,7 +480,7 @@ impl DaemonIpcResponse {
             local_unix_path: None,
             relayed: None,
             services: None,
-            dials: None,
+            connects: None,
             offers: None,
             partials: None,
             cleaned_count: None,
@@ -529,15 +512,15 @@ impl DaemonIpcResponse {
         }
     }
 
-    /// Constructs a successful `list_dials` response.
-    pub fn ok_dials_list(dials: Vec<DialListEntry>) -> Self {
+    /// Constructs a successful `list_connects` response.
+    pub fn ok_connects_list(connects: Vec<ConnectListEntry>) -> Self {
         Self {
-            dials: Some(dials),
+            connects: Some(connects),
             ..Self::ok_empty()
         }
     }
 
-    /// Constructs a successful `reload_streams` / `reload_dials` response.
+    /// Constructs a successful `reload_streams` / `reload_connects` response.
     pub fn ok_reload() -> Self {
         Self::ok_empty()
     }
@@ -618,8 +601,7 @@ impl DaemonIpcResponse {
 }
 
 /// Best-effort notice frame written by the daemon on a non-stdio tethered tunnel/listener
-/// (`game_connect`, `stream_listen`, or `stream_dial --bind`) for teardown (`event: "closed"`)
-/// or opt-in `--log-requests` events (`event: "request_log"`).
+/// (`game_connect`, `stream_listen`, or `stream_dial --bind`) on teardown (`event: "closed"`).
 ///
 /// Never written on raw stdio `stream_dial` connections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -628,14 +610,6 @@ pub struct DaemonIpcNotice {
     pub event: String,
     #[serde(default)]
     pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<u16>,
 }
 
 impl DaemonIpcNotice {
@@ -643,21 +617,6 @@ impl DaemonIpcNotice {
         Self {
             event: "closed".to_owned(),
             reason: reason.into(),
-            peer_prefix: None,
-            service: None,
-            outcome: None,
-            status: None,
-        }
-    }
-
-    pub fn request_log(ev: StreamRequestLogEvent) -> Self {
-        Self {
-            event: "request_log".to_owned(),
-            reason: String::new(),
-            peer_prefix: Some(ev.peer_prefix),
-            service: Some(ev.service),
-            outcome: Some(ev.outcome),
-            status: ev.status,
         }
     }
 }
@@ -681,16 +640,10 @@ pub(crate) struct ValidatedStreamListenRequest {
     pub service: String,
     pub target_tcp: Option<SocketAddr>,
     pub target_unix: Option<PathBuf>,
-    pub allowed_peers: Vec<Ed25519PublicKey>,
-    pub allow_sensitive_port: bool,
-    pub allow_relay: bool,
+    pub proto: GameProtocol,
+    pub allowed_peers: AllowedPeers,
+    pub direct_only: bool,
     pub http_identity: bool,
-    pub allow_loopback_identity_headers: bool,
-    pub max_body_bytes: u64,
-    pub max_concurrent_streams: usize,
-    pub max_streams_per_peer: usize,
-    pub upstream_response_header_timeout_secs: u64,
-    pub log_requests: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -864,79 +817,52 @@ pub(crate) fn validate_stream_listen_fields(
     service: String,
     target_tcp: Option<SocketAddr>,
     target_unix: Option<PathBuf>,
+    proto: GameProtocolIpc,
+    allow_all: bool,
     allowed_peer_ids_hex: Vec<String>,
-    allow_sensitive_port: bool,
-    allow_relay: bool,
+    direct_only: bool,
     http_identity: bool,
-    allow_loopback_identity_headers: bool,
-    max_body_bytes: u64,
-    max_concurrent_streams: usize,
-    max_streams_per_peer: usize,
-    upstream_response_header_timeout_secs: u64,
-    log_requests: bool,
 ) -> Result<ValidatedStreamListenRequest, String> {
     let group_id =
         GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
     let service = validate_stream_service_slug(&service)
         .map_err(|err| format!("invalid stream service slug: {err}"))?;
+    let proto: GameProtocol = proto.into();
 
-    if allow_loopback_identity_headers && !http_identity {
-        return Err(
-            "allow_loopback_identity_headers requires http_identity = true".to_owned(),
-        );
-    }
-    if max_body_bytes == 0 || max_body_bytes > MAX_STREAM_MAX_BODY_BYTES {
-        return Err(format!(
-            "max_body_bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES}, got {max_body_bytes}"
-        ));
-    }
-    if max_concurrent_streams == 0 || max_concurrent_streams > MAX_STREAM_MAX_CONCURRENT {
-        return Err(format!(
-            "max_concurrent_streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}, got {max_concurrent_streams}"
-        ));
-    }
-    if max_streams_per_peer == 0 || max_streams_per_peer > MAX_STREAM_MAX_PER_PEER {
-        return Err(format!(
-            "max_streams_per_peer must be in 1..={MAX_STREAM_MAX_PER_PEER}, got {max_streams_per_peer}"
-        ));
-    }
-    if max_streams_per_peer > max_concurrent_streams {
-        return Err(format!(
-            "max_streams_per_peer ({max_streams_per_peer}) must not exceed max_concurrent_streams ({max_concurrent_streams})"
-        ));
-    }
-    if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
-        ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
-        .contains(&upstream_response_header_timeout_secs)
-    {
-        return Err(format!(
-            "upstream_response_header_timeout_secs must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}, got {upstream_response_header_timeout_secs}"
-        ));
-    }
-    if std::time::Duration::from_secs(upstream_response_header_timeout_secs)
-        > DEFAULT_STREAM_IDLE_TIMEOUT
-    {
-        return Err(format!(
-            "upstream_response_header_timeout_secs ({upstream_response_header_timeout_secs}) must not exceed idle_timeout ({}s)",
-            DEFAULT_STREAM_IDLE_TIMEOUT.as_secs()
-        ));
+    let is_game_proto = matches!(proto, GameProtocol::Udp | GameProtocol::TcpAndUdp);
+    if is_game_proto {
+        if target_unix.is_some() {
+            return Err(
+                "UDP / TCP+UDP listeners do not support target_unix; use loopback target_tcp"
+                    .to_owned(),
+            );
+        }
+        if !direct_only {
+            return Err(
+                "UDP / TCP+UDP listeners are strictly Direct-Only (direct_only must be true)"
+                    .to_owned(),
+            );
+        }
+        if http_identity {
+            return Err("UDP / TCP+UDP listeners do not support http_identity".to_owned());
+        }
     }
 
     match (&target_tcp, &target_unix) {
         (Some(addr), None) => {
             if !unmap_ip(addr.ip()).is_loopback() {
                 return Err(format!(
-                    "refusing non-loopback target_tcp {addr}; stream listeners target loopback (127.0.0.1 / ::1) ONLY"
+                    "refusing non-loopback target_tcp {addr}; listeners target loopback (127.0.0.1 / ::1) ONLY"
                 ));
             }
             if addr.port() == 0 {
                 return Err("target_tcp port must be non-zero".to_owned());
             }
-            if http_identity && !allow_loopback_identity_headers {
-                return Err(
-                    "http_identity over loopback target_tcp fails closed unless allow_loopback_identity_headers is explicitly set"
-                        .to_owned(),
-                );
+            if allow_all && is_denied_game_port(addr.port()) {
+                return Err(format!(
+                    "refusing allow_all on sensitive port {}; sensitive ports require explicit per-device peer allowlists",
+                    addr.port()
+                ));
             }
         }
         (None, Some(path)) => {
@@ -958,45 +884,54 @@ pub(crate) fn validate_stream_listen_fields(
         }
     }
 
-    if allowed_peer_ids_hex.is_empty() {
-        return Err(
-            "stream_listen requires at least one allowed peer in allowed_peer_ids_hex (default-deny)"
-                .to_owned(),
-        );
-    }
-    if allowed_peer_ids_hex.len() > MAX_STREAM_LISTEN_ALLOWED_PEERS {
-        return Err(format!(
-            "allowed_peer_ids_hex count {} exceeds maximum ({MAX_STREAM_LISTEN_ALLOWED_PEERS})",
-            allowed_peer_ids_hex.len()
-        ));
-    }
-
-    let mut allowed_peers = Vec::with_capacity(allowed_peer_ids_hex.len());
-    for raw_hex in allowed_peer_ids_hex {
-        let pk = Ed25519PublicKey::from_hex(&raw_hex)
-            .map_err(|err| format!("invalid allowed peer_id '{raw_hex}': {err}"))?;
-        pk.validate()
-            .map_err(|err| format!("invalid allowed peer_id '{raw_hex}': {err}"))?;
-        if !allowed_peers.contains(&pk) {
-            allowed_peers.push(pk);
+    let allowed_peers = if allow_all {
+        if !allowed_peer_ids_hex.is_empty() {
+            return Err(
+                "stream_listen cannot set both allow_all=true and explicit allowed_peer_ids_hex"
+                    .to_owned(),
+            );
         }
-    }
+        if http_identity {
+            return Err(
+                "refusing allow_all with http_identity = true; HTTP identity injection requires explicit per-device peer allowlists"
+                    .to_owned(),
+            );
+        }
+        AllowedPeers::AllPenMembers
+    } else {
+        if allowed_peer_ids_hex.is_empty() {
+            return Err(
+                "stream_listen requires allow_all=true or at least one peer in allowed_peer_ids_hex (default-deny)"
+                    .to_owned(),
+            );
+        }
+        if allowed_peer_ids_hex.len() > MAX_STREAM_LISTEN_ALLOWED_PEERS {
+            return Err(format!(
+                "allowed_peer_ids_hex count {} exceeds maximum ({MAX_STREAM_LISTEN_ALLOWED_PEERS})",
+                allowed_peer_ids_hex.len()
+            ));
+        }
+
+        let mut set = HashSet::with_capacity(allowed_peer_ids_hex.len());
+        for raw_hex in allowed_peer_ids_hex {
+            let pk = Ed25519PublicKey::from_hex(&raw_hex)
+                .map_err(|err| format!("invalid allowed peer_id '{raw_hex}': {err}"))?;
+            pk.validate()
+                .map_err(|err| format!("invalid allowed peer_id '{raw_hex}': {err}"))?;
+            set.insert(pk);
+        }
+        AllowedPeers::Explicit(set)
+    };
 
     Ok(ValidatedStreamListenRequest {
         group_id,
         service,
         target_tcp,
         target_unix,
+        proto,
         allowed_peers,
-        allow_sensitive_port,
-        allow_relay,
+        direct_only,
         http_identity,
-        allow_loopback_identity_headers,
-        max_body_bytes,
-        max_concurrent_streams,
-        max_streams_per_peer,
-        upstream_response_header_timeout_secs,
-        log_requests,
     })
 }
 
@@ -1761,16 +1696,11 @@ async fn handle_ipc_connection(
             service,
             target_tcp,
             target_unix,
+            proto,
+            allow_all,
             allowed_peer_ids_hex,
-            allow_sensitive_port,
-            allow_relay,
+            direct_only,
             http_identity,
-            allow_loopback_identity_headers,
-            max_body_bytes,
-            max_concurrent_streams,
-            max_streams_per_peer,
-            upstream_response_header_timeout_secs,
-            log_requests,
         } => {
             let Ok(op_permit) = Arc::clone(&pools.stream_listen).try_acquire_owned() else {
                 drop(handshake_permit);
@@ -1787,16 +1717,11 @@ async fn handle_ipc_connection(
                 service,
                 target_tcp,
                 target_unix,
+                proto,
+                allow_all,
                 allowed_peer_ids_hex,
-                allow_sensitive_port,
-                allow_relay,
+                direct_only,
                 http_identity,
-                allow_loopback_identity_headers,
-                max_body_bytes,
-                max_concurrent_streams,
-                max_streams_per_peer,
-                upstream_response_header_timeout_secs,
-                log_requests,
             ) {
                 Ok(v) => v,
                 Err(err) => {
@@ -1818,29 +1743,29 @@ async fn handle_ipc_connection(
             handle_stream_list(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
-        DaemonIpcRequest::ListDials { group_id_hex } => {
-            handle_list_dials(group_id_hex, reader, write_half, inner).await;
+        DaemonIpcRequest::ListConnects { group_id_hex } => {
+            handle_list_connects(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
         DaemonIpcRequest::ReloadStreams { group_id_hex } => {
             handle_reload_streams(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
-        DaemonIpcRequest::ReloadDials { group_id_hex } => {
-            handle_reload_dials(group_id_hex, reader, write_half, inner).await;
+        DaemonIpcRequest::ReloadConnects { group_id_hex } => {
+            handle_reload_connects(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
         DaemonIpcRequest::ValidatePenConfig {
             group_id_hex,
             shares,
             streams,
-            dials,
+            connects,
         } => {
             handle_validate_pen_config(
                 group_id_hex,
                 shares,
                 streams,
-                dials,
+                connects,
                 reader,
                 write_half,
                 inner,
@@ -2060,6 +1985,8 @@ async fn handle_game_connect(
         running_relays,
         route_direct_addrs,
         route_relays,
+        ephemeral_connects,
+        ephemeral_connect_id,
     ) = {
         let pens = inner.active_pens.lock().await;
         let Some(running) = pens.get(&validated.group_id) else {
@@ -2084,7 +2011,7 @@ async fn handle_game_connect(
             send_error_and_drain(
                 &mut write_half,
                 &mut reader,
-                "game share is hosted locally on this device — connect directly to its local port instead",
+                "listener is hosted locally on this device — connect directly to its local port instead",
             )
             .await;
             return;
@@ -2100,6 +2027,9 @@ async fn handle_game_connect(
                 tbl.allowed_relay_urls.clone(),
             )
         };
+        let eph_id = running
+            .next_ephemeral_connect_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (
             Arc::clone(&running.endpoint),
             running.cancel.clone(),
@@ -2108,6 +2038,8 @@ async fn handle_game_connect(
             running.allowed_relays.clone(),
             route_direct_addrs,
             route_relays,
+            Arc::clone(&running.ephemeral_connects),
+            eph_id,
         )
     };
 
@@ -2264,6 +2196,37 @@ async fn handle_game_connect(
 
     let local_tcp_addr = tunnel.local_tcp_addr();
     let local_udp_addr = tunnel.local_udp_addr();
+    let service_slug = validated
+        .share_fqdn
+        .split("--")
+        .next()
+        .unwrap_or(&validated.share_fqdn)
+        .to_owned();
+    let proto_str = match validated.protocol {
+        GameProtocol::Tcp => "tcp",
+        GameProtocol::Udp => "udp",
+        GameProtocol::TcpAndUdp => "tcp_udp",
+    };
+    let bind_display = match (local_tcp_addr, local_udp_addr) {
+        (Some(t), Some(u)) if t == u => t.to_string(),
+        (Some(t), Some(u)) => format!("{t} (udp {u})"),
+        (Some(t), None) => t.to_string(),
+        (None, Some(u)) => u.to_string(),
+        (None, None) => "loopback".to_owned(),
+    };
+    let _ephemeral_guard = EphemeralConnectGuard::register(
+        ephemeral_connects,
+        ephemeral_connect_id,
+        EphemeralConnectEntry {
+            service: service_slug,
+            peer_id: validated.host_pubkey.to_hex(),
+            proto: proto_str.to_owned(),
+            bind: bind_display,
+            http_mode: false,
+            direct_only: true,
+            state: "connected".to_owned(),
+        },
+    );
 
     if let Err(err) = write_json_line(
         &mut write_half,
@@ -2348,14 +2311,39 @@ async fn handle_stream_list(
                     group_id: gid.to_hex(),
                     service: info.service,
                     target,
+                    proto: "tcp".to_owned(),
                     persistent: info.persistent,
                     http_identity: info.http_identity,
-                    allow_relay: info.allow_relay,
-                    log_requests: info.log_requests,
-                    allowed_peers_count: info.allowed_peers.len(),
+                    direct_only: info.direct_only,
+                    allow_all: info.allowed_peers.is_all(),
+                    allowed_peers_count: info
+                        .allowed_peers
+                        .explicit_peers()
+                        .map_or(0, |s| s.len()),
                     active_streams: info.active_streams,
-                    max_concurrent_streams: info.max_concurrent_streams,
-                    max_streams_per_peer: info.max_streams_per_peer,
+                });
+            }
+            for info in running.game_registry.list_listeners() {
+                let proto = match info.protocol {
+                    hogman_hostd::config::GameProtocol::Tcp => "tcp",
+                    hogman_hostd::config::GameProtocol::Udp => "udp",
+                    hogman_hostd::config::GameProtocol::TcpUdp => "tcp_udp",
+                };
+                entries.push(StreamServiceListEntry {
+                    pen_slug: running.pen_slug.clone(),
+                    group_id: gid.to_hex(),
+                    service: info.service,
+                    target: info.target.to_string(),
+                    proto: proto.to_owned(),
+                    persistent: info.persistent,
+                    http_identity: false,
+                    direct_only: true,
+                    allow_all: info.allowed_peers.is_all(),
+                    allowed_peers_count: info
+                        .allowed_peers
+                        .explicit_peers()
+                        .map_or(0, |s| s.len()),
+                    active_streams: info.active_sessions,
                 });
             }
         }
@@ -2375,7 +2363,7 @@ async fn handle_stream_list(
     let _ = write_half.shutdown().await;
 }
 
-async fn handle_list_dials(
+async fn handle_list_connects(
     group_id_hex: Option<String>,
     mut reader: BufReader<IpcReadHalf>,
     mut write_half: IpcWriteHalf,
@@ -2397,7 +2385,7 @@ async fn handle_list_dials(
         None => None,
     };
 
-    let mut entries: Vec<DialListEntry> = Vec::new();
+    let mut entries: Vec<ConnectListEntry> = Vec::new();
     {
         let pens = inner.active_pens.lock().await;
         for (gid, running) in pens.iter() {
@@ -2406,21 +2394,22 @@ async fn handle_list_dials(
             {
                 continue;
             }
-            entries.extend(running.dial_supervisor.list_dials());
-            for item in running.ephemeral_dials.iter() {
+            entries.extend(running.connect_supervisor.list_connects());
+            for item in running.ephemeral_connects.iter() {
                 let e = item.value();
-                entries.push(DialListEntry {
+                entries.push(ConnectListEntry {
                     pen_slug: running.pen_slug.clone(),
                     group_id: gid.to_hex(),
                     name: e.service.clone(),
                     service: e.service.clone(),
                     peer_id: e.peer_id.clone(),
+                    proto: e.proto.clone(),
                     bind: e.bind.clone(),
                     state: e.state.clone(),
                     last_error_reason: None,
                     persistent: false,
                     http_mode: e.http_mode,
-                    allow_relay: e.allow_relay,
+                    direct_only: e.direct_only,
                 });
             }
         }
@@ -2435,7 +2424,7 @@ async fn handle_list_dials(
 
     let _ = write_json_line(
         &mut write_half,
-        &DaemonIpcResponse::ok_dials_list(entries),
+        &DaemonIpcResponse::ok_connects_list(entries),
         IPC_CONNECT_TIMEOUT,
     )
     .await;
@@ -2476,7 +2465,7 @@ async fn handle_reload_streams(
     }
 }
 
-async fn handle_reload_dials(
+async fn handle_reload_connects(
     group_id_hex: String,
     mut reader: BufReader<IpcReadHalf>,
     mut write_half: IpcWriteHalf,
@@ -2504,7 +2493,7 @@ async fn handle_reload_dials(
         .await;
         return;
     }
-    match inner.reconcile_dials_for_pen(&gid).await {
+    match inner.reconcile_connects_for_pen(&gid).await {
         Ok(()) => {
             let _ = write_json_line(
                 &mut write_half,
@@ -2524,7 +2513,7 @@ async fn handle_validate_pen_config(
     group_id_hex: String,
     shares: Vec<LocalShareSpec>,
     streams: Vec<LocalStreamSpec>,
-    dials: Vec<LocalDialSpec>,
+    connects: Vec<LocalConnectSpec>,
     mut reader: BufReader<IpcReadHalf>,
     mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
@@ -2542,7 +2531,7 @@ async fn handle_validate_pen_config(
         }
     };
     match inner
-        .validate_pen_config_candidate(&gid, &shares, &streams, &dials)
+        .validate_pen_config_candidate(&gid, &shares, &streams, &connects)
         .await
     {
         Ok(()) => {
@@ -2682,8 +2671,17 @@ async fn handle_stream_listen(
         }
     };
 
-    // 2. Look up the live RunningPen and obtain its persistent StreamHostRegistry.
-    let (stream_registry, pen_cancel, routes, mut routes_rx, local_device_pubkey) = {
+    // 2. Look up the live RunningPen and obtain its TCP StreamHostRegistry & UDP GameHostRegistry.
+    let (
+        pen_slug,
+        pen_apex,
+        stream_registry,
+        game_registry,
+        pen_cancel,
+        routes,
+        mut routes_rx,
+        local_device_pubkey,
+    ) = {
         let pens = inner.active_pens.lock().await;
         let Some(running) = pens.get(&validated.group_id) else {
             drop(pens);
@@ -2699,7 +2697,10 @@ async fn handle_stream_listen(
             return;
         };
         (
+            running.pen_slug.clone(),
+            running.pen_apex.clone(),
             Arc::clone(&running.stream_registry),
+            Arc::clone(&running.game_registry),
             running.cancel.clone(),
             Arc::clone(&running.routes),
             running.routes_version.subscribe(),
@@ -2707,60 +2708,145 @@ async fn handle_stream_listen(
         )
     };
 
-    let target = match (validated.target_tcp, validated.target_unix) {
-        (Some(addr), None) => StreamTarget::LoopbackTcp(addr),
-        #[cfg(unix)]
-        (None, Some(path)) => StreamTarget::UnixSocket(path),
-        #[cfg(not(unix))]
-        (None, Some(_)) => {
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                "Unix domain socket stream targets are not supported on this platform (use loopback TCP target_tcp instead)",
-            )
-            .await;
-            return;
-        }
-        _ => {
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                "invalid stream target specification",
-            )
-            .await;
-            return;
-        }
-    };
-    let mut log_rx: Option<mpsc::Receiver<StreamRequestLogEvent>> = None;
-    let allowed_peers: HashSet<Ed25519PublicKey> = validated.allowed_peers.into_iter().collect();
-    let mut spec = StreamServiceSpec::new(validated.service.clone(), target, allowed_peers);
-    spec.allow_relay = validated.allow_relay;
-    spec.allow_sensitive_port = validated.allow_sensitive_port;
-    spec.http_identity = validated.http_identity;
-    spec.allow_loopback_identity_headers = validated.allow_loopback_identity_headers;
-    spec.max_body_bytes = validated.max_body_bytes;
-    spec.max_concurrent_streams = validated.max_concurrent_streams;
-    spec.max_streams_per_peer = validated.max_streams_per_peer;
-    spec.upstream_response_header_timeout_secs = validated.upstream_response_header_timeout_secs;
-    spec.log_requests = validated.log_requests;
-    if validated.log_requests {
-        let (tx, rx) = mpsc::channel(128);
-        spec.request_log_tx = Some(tx);
-        log_rx = Some(rx);
+    enum EphemeralListenerGuard {
+        Tcp(StreamServiceRegistration),
+        Game(GameListenerRegistration),
     }
 
-    // 3. Register atomically in StreamHostRegistry (validates D-92, DialGuard, 0700 UDS parent,
-    //    and fails closed on duplicate service name).
-    let registration = match stream_registry.register(spec, &inner.dial_guard) {
-        Ok(reg) => reg,
-        Err(err) => {
-            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-            return;
+    impl EphemeralListenerGuard {
+        fn cancel_token(&self) -> CancellationToken {
+            match self {
+                Self::Tcp(r) => r.cancel_token(),
+                Self::Game(r) => r.cancel_token(),
+            }
+        }
+    }
+
+    // 3. Register atomically in either StreamHostRegistry (TCP) or GameHostRegistry (UDP / TCP+UDP),
+    //    checking cross-registry slug collisions fail-closed.
+    let registration = match validated.proto {
+        GameProtocol::Tcp => {
+            if game_registry
+                .list_listeners()
+                .iter()
+                .any(|l| l.service == validated.service)
+            {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    &format!(
+                        "listener '{}' is already registered as a UDP/TCP+UDP listener in this pen",
+                        validated.service
+                    ),
+                )
+                .await;
+                return;
+            }
+            let target = match (validated.target_tcp, validated.target_unix) {
+                (Some(addr), None) => StreamTarget::LoopbackTcp(addr),
+                #[cfg(unix)]
+                (None, Some(path)) => StreamTarget::UnixSocket(path),
+                #[cfg(not(unix))]
+                (None, Some(_)) => {
+                    send_error_and_drain(
+                        &mut write_half,
+                        &mut reader,
+                        "Unix domain socket stream targets are not supported on this platform (use loopback TCP target_tcp instead)",
+                    )
+                    .await;
+                    return;
+                }
+                _ => {
+                    send_error_and_drain(
+                        &mut write_half,
+                        &mut reader,
+                        "invalid stream target specification",
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let mut spec =
+                StreamServiceSpec::new(validated.service.clone(), target, validated.allowed_peers);
+            spec.direct_only = validated.direct_only;
+            spec.http_identity = validated.http_identity;
+
+            match stream_registry.register(spec, &inner.dial_guard) {
+                Ok(reg) => EphemeralListenerGuard::Tcp(reg),
+                Err(err) => {
+                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                    return;
+                }
+            }
+        }
+        GameProtocol::Udp | GameProtocol::TcpAndUdp => {
+            if stream_registry
+                .list_services()
+                .iter()
+                .any(|s| s.service == validated.service)
+            {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    &format!(
+                        "listener '{}' is already registered as a TCP listener in this pen",
+                        validated.service
+                    ),
+                )
+                .await;
+                return;
+            }
+            let Some(backend_addr) = validated.target_tcp else {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    "UDP / TCP+UDP listeners require loopback target_tcp",
+                )
+                .await;
+                return;
+            };
+            let fqdn = match ShareLabel::new(&validated.service, &pen_slug)
+                .and_then(|l| l.to_fqdn(&pen_apex))
+            {
+                Ok(fqdn) => fqdn,
+                Err(err) => {
+                    send_error_and_drain(
+                        &mut write_half,
+                        &mut reader,
+                        &format!("failed deriving listener FQDN: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let hostd_proto = match validated.proto {
+                GameProtocol::Udp => hogman_hostd::config::GameProtocol::Udp,
+                GameProtocol::TcpAndUdp => hogman_hostd::config::GameProtocol::TcpUdp,
+                GameProtocol::Tcp => unreachable!(),
+            };
+            let spec = GameListenerSpec::new(
+                validated.service.clone(),
+                fqdn,
+                hostd_proto,
+                backend_addr,
+                validated.allowed_peers,
+            );
+            match game_registry.register_ephemeral(
+                spec,
+                hogman_hostd::ssrf::UpstreamPolicy::default(),
+                &inner.dial_guard,
+            ) {
+                Ok(reg) => EphemeralListenerGuard::Game(reg),
+                Err(err) => {
+                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                    return;
+                }
+            }
         }
     };
 
     // 4. Trigger immediate embedded HostdServer reconcile so zero-share hosts start HostdServer
-    //    and advertise {ALPN_STREAM, ALPN_REVOCATION_PUSH} synchronously before `ok: true`.
+    //    and advertise ONLY the needed listener ALPN(s) synchronously before `ok: true`.
     inner
         .reconcile_embedded_host_for_pen(&rec, Some(state), false, None)
         .await;
@@ -2778,7 +2864,7 @@ async fn handle_stream_listen(
         send_error_and_drain(
             &mut write_half,
             &mut reader,
-            "failed starting embedded ALPN_STREAM host for pen",
+            "failed starting embedded listener host for pen",
         )
         .await;
         return;
@@ -2802,47 +2888,27 @@ async fn handle_stream_listen(
     info!(
         group_id = %validated.group_id.to_hex(),
         service = %validated.service,
-        allow_relay = validated.allow_relay,
-        "registered daemon-coordinated ALPN_STREAM listener"
+        proto = ?validated.proto,
+        direct_only = validated.direct_only,
+        "registered daemon-coordinated ephemeral listener"
     );
 
-    // 5. Tether registration directly to the `ipc.sock` stream lifetime (and forward opt-in
-    //    `--log-requests` events back to the listening CLI process over the same tether).
+    // 5. Tether registration directly to the `ipc.sock` stream lifetime.
     let reg_cancel = registration.cancel_token();
-    let close_reason: Option<&'static str> = loop {
-        tokio::select! {
-            biased;
-            _ = daemon_cancel.cancelled() => break Some("daemon shutting down"),
-            _ = server_cancel.cancelled() => break Some("daemon shutting down"),
-            _ = pen_cancel.cancelled() => break Some("pen stopped or revoked"),
-            _ = reg_cancel.cancelled() => break Some("stream listener stopped or host demoted"),
-            _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, local_device_pubkey) => {
-                break Some("local device is no longer an active server");
-            }
-            _ = wait_for_client_disconnect(&mut reader) => break None,
-            maybe_ev = async {
-                match log_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let Some(ev) = maybe_ev else {
-                    log_rx = None;
-                    continue;
-                };
-                let notice = DaemonIpcNotice::request_log(ev);
-                if write_json_line(&mut write_half, &notice, Duration::from_secs(1))
-                    .await
-                    .is_err()
-                {
-                    break None;
-                }
-            }
+    let close_reason: Option<&'static str> = tokio::select! {
+        biased;
+        _ = daemon_cancel.cancelled() => Some("daemon shutting down"),
+        _ = server_cancel.cancelled() => Some("daemon shutting down"),
+        _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
+        _ = reg_cancel.cancelled() => Some("listener stopped or host demoted"),
+        _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, local_device_pubkey) => {
+            Some("local device is no longer an active server")
         }
+        _ = wait_for_client_disconnect(&mut reader) => None,
     };
 
-    // Unregister FIRST so active streams cancel immediately and `stream_registry.is_empty()`
-    // is accurate before reconciling embedded hosting.
+    // Unregister FIRST so active streams/sessions cancel immediately and registries are empty
+    // before reconciling embedded hosting.
     drop(registration);
 
     if let Some(reason) = close_reason {
@@ -2879,8 +2945,8 @@ async fn handle_stream_dial(
         route_direct_addrs,
         route_relays,
         route_gossip,
-        ephemeral_dials,
-        ephemeral_dial_id,
+        ephemeral_connects,
+        ephemeral_connect_id,
     ) = {
         let pens = inner.active_pens.lock().await;
         let Some(running) = pens.get(&validated.group_id) else {
@@ -2923,7 +2989,7 @@ async fn handle_stream_dial(
             )
         };
         let eph_id = running
-            .next_ephemeral_dial_id
+            .next_ephemeral_connect_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (
             Arc::clone(&running.endpoint),
@@ -2934,7 +3000,7 @@ async fn handle_stream_dial(
             route_direct_addrs,
             route_relays,
             route_gossip,
-            Arc::clone(&running.ephemeral_dials),
+            Arc::clone(&running.ephemeral_connects),
             eph_id,
         )
     };
@@ -3113,15 +3179,16 @@ async fn handle_stream_dial(
                 return;
             }
 
-            let _ephemeral_guard = EphemeralDialGuard::register(
-                ephemeral_dials,
-                ephemeral_dial_id,
-                EphemeralDialEntry {
+            let _ephemeral_guard = EphemeralConnectGuard::register(
+                ephemeral_connects,
+                ephemeral_connect_id,
+                EphemeralConnectEntry {
                     service: validated.service.clone(),
                     peer_id: validated.target_peer.to_hex(),
+                    proto: "tcp".to_owned(),
                     bind: "stdio".to_owned(),
                     http_mode: false,
-                    allow_relay: validated.allow_relay,
+                    direct_only: !validated.allow_relay,
                     state: "connected".to_owned(),
                 },
             );
@@ -3168,14 +3235,14 @@ async fn handle_stream_dial(
             stream_conn.close(b"stdio stream ended");
         }
 
-        // Mode B/C: Hardened loopback TCP forwarder (raw HTTP-prefix guard OR explicit `--http`).
+        // Mode B/C: Hardened loopback TCP forwarder (raw HTTP-prefix guard OR explicit HTTP mode).
         (Some(bind_addr), None) => {
             if bind_addr.port() != 0 {
                 let canonical = SocketAddr::new(unmap_ip(bind_addr.ip()), bind_addr.port());
                 let collides = inner
-                    .claimed_dial_tcp_binds
+                    .claimed_connect_tcp_binds
                     .lock()
-                    .expect("claimed_dial_tcp_binds lock poisoned")
+                    .expect("claimed_connect_tcp_binds lock poisoned")
                     .contains(&canonical);
                 if collides {
                     stream_conn.close(b"tcp bind target already claimed");
@@ -3183,7 +3250,7 @@ async fn handle_stream_dial(
                         &mut write_half,
                         &mut reader,
                         &format!(
-                            "loopback TCP bind address {canonical} is already claimed by a persistent dial"
+                            "loopback TCP bind address {canonical} is already claimed by a persistent connect"
                         ),
                     )
                     .await;
@@ -3210,15 +3277,16 @@ async fn handle_stream_dial(
                 }
             };
             let local_tcp_addr = forwarder.local_tcp_addr().expect("TCP forwarder addr");
-            let _ephemeral_guard = EphemeralDialGuard::register(
-                ephemeral_dials,
-                ephemeral_dial_id,
-                EphemeralDialEntry {
+            let _ephemeral_guard = EphemeralConnectGuard::register(
+                ephemeral_connects,
+                ephemeral_connect_id,
+                EphemeralConnectEntry {
                     service: validated.service.clone(),
                     peer_id: validated.target_peer.to_hex(),
+                    proto: "tcp".to_owned(),
                     bind: local_tcp_addr.to_string(),
                     http_mode: validated.http_mode,
-                    allow_relay: validated.allow_relay,
+                    direct_only: !validated.allow_relay,
                     state: "connected".to_owned(),
                 },
             );
@@ -3307,15 +3375,16 @@ async fn handle_stream_dial(
                 .local_unix_path()
                 .expect("Unix forwarder path")
                 .to_path_buf();
-            let _ephemeral_guard = EphemeralDialGuard::register(
-                ephemeral_dials,
-                ephemeral_dial_id,
-                EphemeralDialEntry {
+            let _ephemeral_guard = EphemeralConnectGuard::register(
+                ephemeral_connects,
+                ephemeral_connect_id,
+                EphemeralConnectEntry {
                     service: validated.service.clone(),
                     peer_id: validated.target_peer.to_hex(),
+                    proto: "tcp".to_owned(),
                     bind: local_unix_path.display().to_string(),
                     http_mode: validated.http_mode,
-                    allow_relay: validated.allow_relay,
+                    direct_only: !validated.allow_relay,
                     state: "connected".to_owned(),
                 },
             );
@@ -4590,15 +4659,15 @@ pub async fn list_stream_services_via_daemon_ipc(
     Ok(resp.services.unwrap_or_default())
 }
 
-/// Queries persistent and live daemon-proxied ephemeral `ALPN_STREAM` dials over `ipc.sock`.
-pub async fn list_dials_via_daemon_ipc(
+/// Queries persistent and live daemon-proxied ephemeral connects over `ipc.sock`.
+pub async fn list_connects_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
-) -> Result<Vec<DialListEntry>, DaemonIpcError> {
-    let req = DaemonIpcRequest::ListDials { group_id_hex };
+) -> Result<Vec<ConnectListEntry>, DaemonIpcError> {
+    let req = DaemonIpcRequest::ListConnects { group_id_hex };
     let (resp, _reader, _write_half) =
         send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(resp.dials.unwrap_or_default())
+    Ok(resp.connects.unwrap_or_default())
 }
 
 /// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/streams.json`.
@@ -4612,32 +4681,32 @@ pub async fn reload_streams_via_daemon_ipc(
     Ok(())
 }
 
-/// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/dials.json`.
-pub async fn reload_dials_via_daemon_ipc(
+/// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/connects.json`.
+pub async fn reload_connects_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
 ) -> Result<(), DaemonIpcError> {
-    let req = DaemonIpcRequest::ReloadDials { group_id_hex };
+    let req = DaemonIpcRequest::ReloadConnects { group_id_hex };
     let (_resp, _reader, _write_half) =
         send_ipc_request_and_read_response(socket_path, &req).await?;
     Ok(())
 }
 
-/// Validates a candidate pen configuration (`shares`, `streams`, `dials`) read-only against the
-/// running `hogman daemon`'s live `DialGuard`, ephemeral listeners/dials, and
+/// Validates a candidate pen configuration (`shares`, `streams`, `connects`) read-only against the
+/// running `hogman daemon`'s live `DialGuard`, ephemeral listeners/connects, and
 /// `TargetValidationPolicy` BEFORE publishing `SignedHostShares` (`@swinherd` `#6204` #2).
 pub async fn validate_pen_config_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
     shares: Vec<LocalShareSpec>,
     streams: Vec<LocalStreamSpec>,
-    dials: Vec<LocalDialSpec>,
+    connects: Vec<LocalConnectSpec>,
 ) -> Result<(), DaemonIpcError> {
     let req = DaemonIpcRequest::ValidatePenConfig {
         group_id_hex,
         shares,
         streams,
-        dials,
+        connects,
     };
     let (_resp, _reader, _write_half) =
         send_ipc_request_and_read_response(socket_path, &req).await?;
@@ -5253,313 +5322,198 @@ mod tests {
             .contains("non-loopback")
         );
 
-        // StreamListen: non-empty allowed_peers, TCP XOR Unix, loopback-only, http_identity & bounds
+        // StreamListen: explicit peers XOR allow_all, TCP XOR Unix, loopback-only,
+        // sensitive-port + http_identity ban on allow_all, and UDP/TCP+UDP bans on UDS/relay/http_identity.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
                 None,
+                GameProtocolIpc::Tcp,
+                false,
                 vec![pk.to_hex()],
                 true,
-                false,
-                false,
-                false,
-                DEFAULT_STREAM_MAX_BODY_BYTES,
-                DEFAULT_STREAM_MAX_CONCURRENT,
-                DEFAULT_STREAM_MAX_PER_PEER,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_ok()
         );
+        // Empty allowed_peers with allow_all=false fails closed.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
                 None,
+                GameProtocolIpc::Tcp,
+                false,
                 Vec::new(),
                 true,
-                false,
-                false,
-                false,
-                DEFAULT_STREAM_MAX_BODY_BYTES,
-                DEFAULT_STREAM_MAX_CONCURRENT,
-                DEFAULT_STREAM_MAX_PER_PEER,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
         );
+        // allow_all=true on sensitive port 22 fails closed unconditionally!
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "box-ssh".to_owned(),
+                Some("127.0.0.1:22".parse().unwrap()),
+                None,
+                GameProtocolIpc::Tcp,
+                true,
+                Vec::new(),
+                true,
+                false,
+            )
+            .is_err()
+        );
+        // allow_all=true on non-sensitive port 18080 without http_identity succeeds.
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "app-tcp".to_owned(),
+                Some("127.0.0.1:18080".parse().unwrap()),
+                None,
+                GameProtocolIpc::Tcp,
+                true,
+                Vec::new(),
+                true,
+                false,
+            )
+            .is_ok()
+        );
+        // allow_all=true with http_identity=true fails closed unconditionally!
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                Some("127.0.0.1:18080".parse().unwrap()),
+                None,
+                GameProtocolIpc::Tcp,
+                true,
+                Vec::new(),
+                true,
+                true,
+            )
+            .is_err()
+        );
+        // Non-loopback target rejected.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
                 "box-ssh".to_owned(),
                 Some("192.168.1.2:22".parse().unwrap()),
                 None,
+                GameProtocolIpc::Tcp,
+                false,
                 vec![pk.to_hex()],
                 true,
-                false,
-                false,
-                false,
-                DEFAULT_STREAM_MAX_BODY_BYTES,
-                DEFAULT_STREAM_MAX_CONCURRENT,
-                DEFAULT_STREAM_MAX_PER_PEER,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
         );
+        // Both TCP and Unix rejected.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
                 Some(abs_sock.clone()),
+                GameProtocolIpc::Tcp,
+                false,
                 vec![pk.to_hex()],
                 true,
-                false,
-                false,
-                false,
-                DEFAULT_STREAM_MAX_BODY_BYTES,
-                DEFAULT_STREAM_MAX_CONCURRENT,
-                DEFAULT_STREAM_MAX_PER_PEER,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
         );
+        // Relative Unix path rejected.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
                 "box-ssh".to_owned(),
                 None,
                 Some(PathBuf::from("relative.sock")),
+                GameProtocolIpc::Tcp,
+                false,
                 vec![pk.to_hex()],
-                false,
-                false,
-                false,
-                false,
-                DEFAULT_STREAM_MAX_BODY_BYTES,
-                DEFAULT_STREAM_MAX_CONCURRENT,
-                DEFAULT_STREAM_MAX_PER_PEER,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+                true,
                 false,
             )
             .is_err()
         );
-        // http_identity fail-closed on loopback TCP without explicit opt-in, and opt-in without http_identity
+        // Explicit peer list with http_identity=true on loopback TCP succeeds.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
                 "id-api".to_owned(),
                 Some("127.0.0.1:18080".parse().unwrap()),
                 None,
+                GameProtocolIpc::Tcp,
+                false,
                 vec![pk.to_hex()],
                 false,
-                false,
-                true,
-                false,
-                DEFAULT_STREAM_MAX_BODY_BYTES,
-                DEFAULT_STREAM_MAX_CONCURRENT,
-                DEFAULT_STREAM_MAX_PER_PEER,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                Some("127.0.0.1:18080".parse().unwrap()),
-                None,
-                vec![pk.to_hex()],
-                false,
-                false,
-                false,
-                true,
-                DEFAULT_STREAM_MAX_BODY_BYTES,
-                DEFAULT_STREAM_MAX_CONCURRENT,
-                DEFAULT_STREAM_MAX_PER_PEER,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                Some("127.0.0.1:18080".parse().unwrap()),
-                None,
-                vec![pk.to_hex()],
-                false,
-                false,
-                true,
-                true,
-                1024,
-                16,
-                8,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 true,
             )
             .is_ok()
         );
-        // Bounds fail closed: max_body_bytes=0, max_body_bytes>512MiB, max_per_peer>max_concurrent, >64, >256
+        // UDP/TCP+UDP: valid loopback + direct_only=true; rejects target_unix, direct_only=false, http_identity=true.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
-                "id-api".to_owned(),
+                "valheim".to_owned(),
+                Some("127.0.0.1:2456".parse().unwrap()),
                 None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
+                GameProtocolIpc::Udp,
                 true,
-                false,
-                0,
-                32,
-                8,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
+                Vec::new(),
                 true,
-                false,
-                MAX_STREAM_MAX_BODY_BYTES + 1,
-                32,
-                8,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
-                true,
-                false,
-                1024,
-                4,
-                8,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
-                true,
-                false,
-                1024,
-                MAX_STREAM_MAX_CONCURRENT + 1,
-                8,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
-                true,
-                false,
-                1024,
-                128,
-                MAX_STREAM_MAX_PER_PEER + 1,
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                false,
-            )
-            .is_err()
-        );
-        // upstream_response_header_timeout_secs bounds: 0 and > 600 rejected, 1 and 600 accepted.
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
-                true,
-                false,
-                1024,
-                32,
-                8,
-                0,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
-                true,
-                false,
-                1024,
-                32,
-                8,
-                MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS + 1,
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_stream_listen_fields(
-                gid.clone(),
-                "id-api".to_owned(),
-                None,
-                Some(abs_sock.clone()),
-                vec![pk.to_hex()],
-                false,
-                false,
-                true,
-                false,
-                1024,
-                32,
-                8,
-                MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_ok()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "valheim".to_owned(),
+                None,
+                Some(abs_sock.clone()),
+                GameProtocolIpc::Udp,
+                false,
+                vec![pk.to_hex()],
+                true,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "valheim".to_owned(),
+                Some("127.0.0.1:2456".parse().unwrap()),
+                None,
+                GameProtocolIpc::TcpAndUdp,
+                false,
+                vec![pk.to_hex()],
+                false,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "valheim".to_owned(),
+                Some("127.0.0.1:2456".parse().unwrap()),
+                None,
+                GameProtocolIpc::Udp,
+                false,
+                vec![pk.to_hex()],
+                true,
+                true,
+            )
+            .is_err()
         );
 
         // StreamDial: http_mode requires bind_tcp or bind_unix (rejected in stdio mode),

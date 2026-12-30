@@ -41,19 +41,16 @@ use common::mock_registry::MockRegistry;
 use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
 use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, is_daemon_lock_held};
 use hogman_cli::ops::{
-    InitHostdConfigRequest, LocalIdentityHeaderConfig, LocalSetCookieGuardMode, LocalShareKind,
-    LocalShareSpec, LocalSharesFile, default_shares_file_path, init_hostd_config,
-    save_local_shares_file,
+    InitHostdConfigRequest, LocalShareKind, LocalShareSpec, LocalSharesFile,
+    default_shares_file_path, init_hostd_config, save_local_shares_file,
 };
 use hogman_cli::state::{ClientStore, HotKeySlot, HotKeychainStore, open_device_keychains, open_hot_keychain_readonly};
 use hogman_dag::{ALPN_GAME, ALPN_WEB, GroupId};
 use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
-use hogman_hostd::config::{
-    HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
-};
+use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
-use hogman_hostd::ssrf::{IdentityHeaderConfig, UpstreamPolicy};
+use hogman_hostd::ssrf::UpstreamPolicy;
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PenTransport;
@@ -896,7 +893,10 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
     for gid in [gid_a, gid_b] {
         let alpns = host_daemon.pen_endpoint_alpns(&gid).await.unwrap();
         assert!(alpns.contains(&ALPN_WEB.to_vec()));
-        assert!(alpns.contains(&ALPN_GAME.to_vec()));
+        assert!(
+            !alpns.contains(&ALPN_GAME.to_vec()),
+            "web-only host must NOT advertise ALPN_GAME"
+        );
         assert!(alpns.contains(&ALPN_REVOCATION_PUSH.to_vec()));
     }
 
@@ -910,9 +910,11 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
             .expect("G1 self-dial on penalpha must succeed");
     assert_eq!(st_a, StatusCode::OK);
     assert_eq!(body_a, "hello-pen-a");
-    assert!(
-        hdrs_a.get("x-echo-hogman").is_none(),
-        "spoofed X-Hogman-* header MUST be stripped on self-dial"
+    let host_pk_a_hex = init_a["device_pubkey"].as_str().unwrap();
+    assert_eq!(
+        hdrs_a.get("x-echo-hogman").and_then(|v| v.to_str().ok()),
+        Some(host_pk_a_hex),
+        "spoofed X-Hogman-Peer-Id MUST be stripped and replaced with authentic peer_id on loopback web share"
     );
     assert_eq!(
         hdrs_a
@@ -1532,20 +1534,9 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
         fqdn: None,
         kind: LocalShareKind::Folder,
         upstream_url: None,
-        upstream_host: None,
-        upstream_ca_pem: None,
-        upstream_cert_sha256: None,
-        upstream_server_name: None,
+        tls_pin: None,
         root_dir: Some(state_dir.join("keys")),
-        allow_directory_listing: true,
-        download_only: true,
-        trusted_site: false,
-        game_proto: None,
-        backend_addr: None,
-        identity_headers: LocalIdentityHeaderConfig::default(),
-        set_cookie_guard: LocalSetCookieGuardMode::default(),
         direct_only: false,
-        forwarded_headers: None,
     });
     save_local_shares_file(&bad_shares_path, &bad_folder_file).unwrap();
     daemon
@@ -1599,14 +1590,10 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
             scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
-                upstream_host: None,
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
                 peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }],
         config_path: None,
         shares_file: None,
@@ -2418,12 +2405,8 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse(&format!("http://{backend_addr}")).unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }])
         .unwrap();
 
@@ -3227,27 +3210,16 @@ async fn e2e_p2_4_shares_watcher_reloads_after_chmod_0600_fixes_0644_file() {
     // Write valid shares.json with UNSAFE mode 0644 -> watcher must reject it fail-closed.
     let shares_path = default_shares_file_path(&state_dir, &gid);
     let shares_file = LocalSharesFile {
-        version: 1,
+        version: hogman_hostd::config::LOCAL_SHARES_FILE_VERSION,
         pen_slug: Some("chmodpen".to_owned()),
         shares: vec![LocalShareSpec {
             slug: "app".to_owned(),
             fqdn: Some(fqdn.clone()),
             kind: LocalShareKind::Web,
             upstream_url: Some(format!("http://{backend_addr}")),
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
+            tls_pin: None,
             root_dir: None,
-            allow_directory_listing: true,
-            download_only: true,
-            trusted_site: false,
-            game_proto: None,
-            backend_addr: None,
-            identity_headers: LocalIdentityHeaderConfig::default(),
-            set_cookie_guard: LocalSetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: None,
         }],
     };
     let pen_dir = shares_path.parent().unwrap();
@@ -3574,21 +3546,22 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
     )
     .await;
 
-    // 2. Host publishes a real TCP+UDP Direct-Only game share on a local echo backend.
+    // 2. Host publishes a real TCP+UDP Direct-Only listener on a local echo backend.
     let (game_be_port, cancel_game_be) = spawn_tcp_udp_game_echo_backend().await;
     let _ = run_hogman_json(
         &host_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "share",
+            "listen",
             "valheim",
             &format!("127.0.0.1:{game_be_port}"),
-            "--game",
+            "--proto",
             "tcp_udp",
+            "--allow",
+            "all",
             "--pen",
             "gamepen",
-            "--no-wait",
         ],
     )
     .await;
@@ -3911,7 +3884,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         "dropping shared-port TCP+UDP game tunnel must decrement refcount 2 -> 0 and clear DialGuard"
     );
 
-    // 7. Phase C: Real `hogman game connect` subprocess + `SIGKILL` crash-proof tether teardown!
+    // 7. Phase C: Real `hogman --json connect` subprocess + `SIGKILL` crash-proof tether teardown!
     {
         let mut cmd = std::process::Command::new(hogman_bin());
         cmd.env("HOGMAN_STATE_DIR", &client_dir)
@@ -3919,26 +3892,26 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
             .env("NO_COLOR", "1")
             .args([
                 "--allow-insecure-http",
-                "game",
+                "--json",
                 "connect",
                 "valheim",
                 "--pen",
                 "gamepen",
             ]);
-        let mut child = TestChildGuard::spawn("game-connect-valheim", cmd);
+        let mut child = TestChildGuard::spawn("connect-valheim", cmd);
 
         let mut cli_tcp: Option<SocketAddr> = None;
         let mut cli_udp: Option<SocketAddr> = None;
         let matched = child
             .read_stdout_until("phase-c valheim startup", Duration::from_secs(15), |line| {
-                if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
-                    cli_tcp = Some(addr_str.trim().parse().expect("parse CLI TCP addr"));
-                } else if let Some(addr_str) =
-                    line.strip_prefix("Direct-Only Game UDP listening on ")
-                {
-                    cli_udp = Some(addr_str.trim().parse().expect("parse CLI UDP addr"));
-                } else if line.contains("Press Ctrl-C") {
-                    return true;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    if let Some(t) = v["tcp_addr"].as_str() {
+                        cli_tcp = Some(t.parse().expect("parse CLI TCP addr"));
+                    }
+                    if let Some(u) = v["udp_addr"].as_str() {
+                        cli_udp = Some(u.parse().expect("parse CLI UDP addr"));
+                    }
+                    return cli_tcp.is_some() && cli_udp.is_some();
                 }
                 false
             })
@@ -3946,7 +3919,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
             .unwrap_or_else(|err| panic!("{err}"));
         assert!(
             matched,
-            "valheim `hogman game connect` exited before reporting startup\nstdout:\n{}\nstderr:\n{}",
+            "valheim `hogman connect` exited before reporting startup\nstdout:\n{}\nstderr:\n{}",
             child.captured_stdout(),
             child.captured_stderr()
         );
@@ -4109,7 +4082,7 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
     )
     .await;
 
-    // Publish one game share on `server_dir` and one on `owner_dir`.
+    // Publish one TCP+UDP listener on `server_dir` and one on `owner_dir`.
     let (be_srv_port, cancel_be_srv) = spawn_tcp_udp_game_echo_backend().await;
     let (be_owner_port, cancel_be_owner) = spawn_tcp_udp_game_echo_backend().await;
     let _ = run_hogman_json(
@@ -4117,14 +4090,15 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
         &[
             "--allow-insecure-http",
             "--json",
-            "share",
+            "listen",
             "arena",
             &format!("127.0.0.1:{be_srv_port}"),
-            "--game",
+            "--proto",
             "tcp_udp",
+            "--allow",
+            "all",
             "--pen",
             "revgame",
-            "--no-wait",
         ],
     )
     .await;
@@ -4133,14 +4107,15 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
         &[
             "--allow-insecure-http",
             "--json",
-            "share",
+            "listen",
             "lobby",
             &format!("127.0.0.1:{be_owner_port}"),
-            "--game",
+            "--proto",
             "tcp_udp",
+            "--allow",
+            "all",
             "--pen",
             "revgame",
-            "--no-wait",
         ],
     )
     .await;
@@ -4418,14 +4393,15 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         &[
             "--allow-insecure-http",
             "--json",
-            "share",
+            "listen",
             "craft",
             &format!("127.0.0.1:{be_port}"),
-            "--game",
+            "--proto",
             "tcp_udp",
+            "--allow",
+            "all",
             "--pen",
             "secgame",
-            "--no-wait",
         ],
     )
     .await;
@@ -4590,17 +4566,11 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
                 service: format!("svc-{i:02}"),
                 target_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
                 target_unix: None,
+                proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+                allow_all: false,
                 allowed_peer_ids_hex: vec![peer_pk.to_hex()],
-                allow_sensitive_port: false,
-                allow_relay: false,
+                direct_only: true,
                 http_identity: false,
-                allow_loopback_identity_headers: false,
-                max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-                max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-                max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-                upstream_response_header_timeout_secs:
-                    hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-                log_requests: false,
             };
             let sess = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &req)
                 .await
@@ -4614,17 +4584,11 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             service: "svc-overflow".to_owned(),
             target_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
             target_unix: None,
+            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            allow_all: false,
             allowed_peer_ids_hex: vec![peer_pk.to_hex()],
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
-            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
-            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
-            upstream_response_header_timeout_secs:
-                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
         };
         let overflow_err = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &overflow_req)
             .await
@@ -4707,7 +4671,6 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         &peer_dir,
         &[
             "--allow-insecure-http",
-            "game",
             "connect",
             "craft",
             "--pen",
@@ -4719,7 +4682,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     .await;
     assert!(
         !ok,
-        "hogman game connect MUST fail closed when daemon.lock is held and ipc.sock is missing"
+        "hogman connect MUST fail closed when daemon.lock is held and ipc.sock is missing"
     );
     assert!(
         stderr.contains("ipc.sock") && stderr.contains("refusing to bind a conflicting second"),
@@ -4840,14 +4803,15 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         &[
             "--allow-insecure-http",
             "--json",
-            "share",
+            "listen",
             "craft",
             &format!("127.0.0.1:{be_port}"),
-            "--game",
+            "--proto",
             "tcp_udp",
+            "--allow",
+            "all",
             "--pen",
             "lockgame",
-            "--no-wait",
         ],
         Duration::from_secs(20),
     )
@@ -4881,7 +4845,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     let host_ep_addr = host_daemon.pen_local_addr(&gid).await.unwrap();
     let host_direct_arg = host_ep_addr.direct_addrs[0].to_string();
 
-    // --- Order 1: Standalone `hogman game connect` FIRST, then `DaemonRuntime::start` ---
+    // --- Order 1: Standalone `hogman connect` FIRST, then `DaemonRuntime::start` ---
     assert!(!is_daemon_lock_held(&peer_dir));
     assert!(!default_ipc_socket_path(&peer_dir).exists());
 
@@ -4892,7 +4856,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         .env("NO_COLOR", "1")
         .args([
             "--allow-insecure-http",
-            "game",
+            "--json",
             "connect",
             "craft",
             "--pen",
@@ -4901,17 +4865,18 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             &host_direct_arg,
         ]);
     let mut standalone_child =
-        TestChildGuard::spawn("standalone-game-connect", standalone_cmd);
+        TestChildGuard::spawn("standalone-connect", standalone_cmd);
 
     let mut standalone_tcp: Option<SocketAddr> = None;
     let standalone_ready = standalone_child
         .read_stdout_until(
-            "order1 standalone game connect startup",
+            "order1 standalone connect startup",
             Duration::from_secs(15),
             |line| {
-                if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
-                    standalone_tcp = Some(addr_str.trim().parse().expect("parse standalone TCP addr"));
-                } else if line.contains("Press Ctrl-C") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+                    && let Some(t) = v["tcp_addr"].as_str()
+                {
+                    standalone_tcp = Some(t.parse().expect("parse standalone TCP addr"));
                     return true;
                 }
                 false
@@ -4929,10 +4894,10 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
 
     assert!(
         is_daemon_lock_held(&peer_dir),
-        "standalone hogman game connect must hold daemon.lock for the entire session"
+        "standalone hogman connect must hold daemon.lock for the entire session"
     );
 
-    // Mid-session `hogman daemon` start MUST fail closed naming the standalone game session!
+    // Mid-session `hogman daemon` start MUST fail closed naming the standalone tunnel session!
     let mut blocked_peer_cfg = DaemonConfig::new(peer_dir.clone());
     blocked_peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
     blocked_peer_cfg.ipc_socket_path = Some(default_ipc_socket_path(&peer_dir));
@@ -4948,17 +4913,17 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     {
         Ok(d) => {
             d.shutdown().await;
-            panic!("DaemonRuntime::start must fail closed while standalone game connect runs");
+            panic!("DaemonRuntime::start must fail closed while standalone connect runs");
         }
         Err(err) => err,
     };
     let daemon_err_msg = daemon_err.to_string();
     assert!(
-        daemon_err_msg.contains("standalone `hogman game connect` session"),
-        "daemon startup error must name the standalone game session, got: {daemon_err_msg}"
+        daemon_err_msg.contains("standalone `hogman listen` or `hogman connect` session"),
+        "daemon startup error must name the standalone session, got: {daemon_err_msg}"
     );
 
-    // A second standalone `hogman game connect` MUST also fail closed (no second endpoint)!
+    // A second standalone `hogman connect` MUST also fail closed (no second endpoint)!
     let mut second_cmd = std::process::Command::new(hogman_bin());
     second_cmd
         .env("HOGMAN_STATE_DIR", &peer_dir)
@@ -4967,7 +4932,6 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         .env("NO_COLOR", "1")
         .args([
             "--allow-insecure-http",
-            "game",
             "connect",
             "craft",
             "--pen",
@@ -5078,7 +5042,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         .env("NO_COLOR", "1")
         .args([
             "--allow-insecure-http",
-            "game",
+            "--json",
             "connect",
             "craft",
             "--pen",
@@ -5086,17 +5050,18 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "--addr",
             &host_direct_arg,
         ]);
-    let mut coord_child = TestChildGuard::spawn("coord-game-connect", coord_cmd);
+    let mut coord_child = TestChildGuard::spawn("coord-connect", coord_cmd);
 
     let mut coord_tcp: Option<SocketAddr> = None;
     let coord_ready = coord_child
         .read_stdout_until(
-            "order2 coord game connect startup",
+            "order2 coord connect startup",
             Duration::from_secs(15),
             |line| {
-                if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
-                    coord_tcp = Some(addr_str.trim().parse().expect("parse coordinated TCP addr"));
-                } else if line.contains("Press Ctrl-C") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+                    && let Some(t) = v["tcp_addr"].as_str()
+                {
+                    coord_tcp = Some(t.parse().expect("parse coordinated TCP addr"));
                     return true;
                 }
                 false

@@ -616,7 +616,7 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
 
 pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'static str, Style) {
     match share.kind {
-        HostShareKind::Stream => return ("[STR]", theme.bright()),
+        HostShareKind::Stream => return ("[TCP]", theme.bright()),
         HostShareKind::Game => {
             return match share.game_proto {
                 Some(GameProtocol::Tcp) => ("[TCP]", theme.bright()),

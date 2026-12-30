@@ -1,6 +1,6 @@
 //! Unified fail-closed share routing (`resolve_effective_pen_shares`), anti-hijack host pinning
-//! (`#4395`), effective share listing, and Direct-Only Game share resolution (`resolve_game_share`,
-//! `#4417`, `#4420`).
+//! (`#4395`), unified TCP/UDP listener discovery (`resolve_effective_connect_services`), and
+//! TOFU stream/listener host pinning (`#6354`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -9,21 +9,21 @@ use anyhow::bail;
 use serde::Serialize;
 use tracing::{info, warn};
 
-use hogman_dag::names::{ShareLabel, validate_share_slug};
+use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AuthorityState, Ed25519PublicKey, GameProtocol, Gmk, GroupId, HOST_SHARES_MIN_GAME_PORT,
     HostShareKind, LogOp, SignedHostShares, verify_and_decrypt_host_shares,
 };
+use hogman_net::stream::validate_stream_service_slug;
 
 use crate::state::{ClientStore, PenClientRecord, canonical_share_scope_key};
 
 use super::server::format_short_device_fingerprint;
-use super::resolve::PenTarget;
 use super::share_target_validation::is_denied_game_port;
 use super::{resolve_pen, unix_now_secs};
 
-/// Single fail-closed resolved share route shared by `daemon/resolver.rs`,
-/// `daemon/snapshots.rs`, share listing, and `resolve_game_share`.
+/// Single fail-closed resolved HTTPS (`Web` / `Folder`) share route shared by
+/// `daemon/resolver.rs`, `daemon/snapshots.rs`, and `hogman share list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedShareRoute {
     pub scope_key: String,
@@ -32,36 +32,63 @@ pub struct ResolvedShareRoute {
     pub url: String,
     pub display_name: String,
     pub kind: HostShareKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_proto: Option<GameProtocol>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_port: Option<u16>,
     pub host_pubkey: Ed25519PublicKey,
     pub grant_expires_at_unix: i64,
     pub from_owner_directory: bool,
     pub has_verified_host_metadata: bool,
 }
 
-/// Verified Direct-Only `ALPN_GAME` share metadata returned by [`resolve_game_share`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ResolvedGameShare {
-    pub fqdn: String,
-    pub share_slug: String,
-    pub host_pubkey: Ed25519PublicKey,
-    pub game_proto: GameProtocol,
-    pub default_port: Option<u16>,
+/// Transport ALPN selected for a unified `hogman connect` service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectAlpn {
+    /// TCP / HTTP-identity tunnel over `ALPN_STREAM` (`hogman-stream/1`).
+    Stream,
+    /// Direct-Only UDP / TCP+UDP tunnel over `ALPN_GAME` (`hogman-game/1`).
+    Game,
 }
 
-/// Verified `ALPN_STREAM` service entry discovered from a host's GMK-encrypted
-/// [`SignedHostShares`] (`HostShareKind::Stream = 4`, `RT-4`).
+/// Verified unified `hogman connect` service discovered from an active host's GMK-encrypted
+/// [`SignedHostShares`] (`HostShareKind::Stream` for TCP or `HostShareKind::Game` for UDP /
+/// TCP+UDP).
 ///
-/// Strictly separated from [`ResolvedShareRoute`]: keyed by `(host_peer_id, slug)`, requires ONLY
-/// active Layer-0 `is_host_active` + verified `SignedHostShares` at the current `gmk_epoch` (zero
-/// `CertGrant` and zero TOFU single-host restriction, because multiple hosts may legitimately
-/// advertise the same stream slug and callers disambiguate via `--peer`).
-///
-/// `http_identity` and `allow_relay` are strictly display-only hints (`RT-9`); CLI and daemon
-/// MUST NEVER auto-enable `--http` or `--allow-relay` from them.
+/// Strictly separated from [`ResolvedShareRoute`]: requires ONLY active Layer-0
+/// `state.is_host_active(&host_peer_id)` + verified `SignedHostShares` at the current `gmk_epoch`
+/// (ZERO `CertGrant` requirement).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedConnectService {
+    pub slug: String,
+    pub host_peer_id: Ed25519PublicKey,
+    pub host_handle: Option<String>,
+    pub host_device_name: Option<String>,
+    pub proto: GameProtocol,
+    pub alpn: ConnectAlpn,
+    /// `<slug>--<pen_slug>.<pen_apex>` used in `GameBindPreamble` when `alpn == ConnectAlpn::Game`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_fqdn: Option<String>,
+    /// Validated advisory local bind port (`>= 1024`, non-D-92), when advertised by host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_port: Option<u16>,
+    /// Auto-detected HTTP/1.1 identity-header proxy framing (`HostShareKind::Stream` CBOR key `6`).
+    pub http_identity: bool,
+    /// `true` when listener forbids relay fallback (`ALPN_GAME` is always `true`; `ALPN_STREAM`
+    /// is `!stream_allow_relay`).
+    pub direct_only: bool,
+    pub local_owned: bool,
+}
+
+/// Result of TOFU-enforced [`resolve_connect_target_with_tofu`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConnectTarget {
+    pub service: ResolvedConnectService,
+    /// Plain-English notice printed to stderr on first-connect TOFU pinning.
+    pub newly_pinned_notice: Option<String>,
+    /// Warning printed to stderr when `--peer` explicitly overrides a different existing pin.
+    pub override_warning: Option<String>,
+}
+
+/// Verified `ALPN_STREAM` TCP service entry (filtered view of [`ResolvedConnectService`] used by
+/// `api.sock` / `dial.sock`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedStreamService {
     pub slug: String,
@@ -227,12 +254,12 @@ pub fn detect_share_slug_conflicts(
             continue;
         }
         for entry in entries {
-            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
+            if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder)
+                || entry.validate().is_err()
+            {
                 continue;
             }
-            if entry.kind.requires_cert_grant()
-                && active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none()
-            {
+            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -290,17 +317,16 @@ pub fn detect_share_slug_conflicts(
     conflicts
 }
 
-/// Computes all currently routable shares for a pen, enforcing ALL THREE fail-closed rules
-/// identically for `daemon/resolver.rs`, `daemon/snapshots.rs`, share listing, and
-/// `resolve_game_share`:
+/// Computes all currently routable HTTPS (`Web` / `Folder`) shares for a pen, enforcing ALL THREE
+/// fail-closed rules identically for `daemon/resolver.rs`, `daemon/snapshots.rs`, and `share list`:
 ///
 /// 1. `state.is_host_active(&host_pubkey)`
-/// 2. Active non-expired, non-revoked Layer-0 `CertGrant` for HTTPS share kinds (`Web` / `Folder`);
-///    `HostShareKind::Game` requires ONLY `state.is_host_active` (`requires_cert_grant() == false`)
+/// 2. Active non-expired, non-revoked Layer-0 `CertGrant`
 /// 3. Exact host ownership matching Owner `DirectorySnapshot` (always takes precedence) OR
 ///    anti-hijack pinned `SignedHostShares` host (NEVER routing to another host that merely
-///    holds a valid cert for that slug, and failing closed on multi-host unpinned slug collisions
-///    per `#6389` #2!).
+///    holds a valid cert for that slug, failing closed on multi-host unpinned slug collisions
+///    per `#6389` #2, and strictly excluding `HostShareKind::Stream` and `HostShareKind::Game`
+///    which belong exclusively to the `hogman connect` plane).
 pub fn resolve_effective_pen_shares(
     state: &AuthorityState,
     rec: &PenClientRecord,
@@ -337,33 +363,29 @@ pub fn resolve_effective_pen_shares(
                 continue;
             }
 
-            // Optional metadata enrichment strictly from the SAME owning host's SignedHostShares
-            // (strictly ignoring `HostShareKind::Stream` entries per `RT-4`).
-            let matching_host_entry =
-                rec.cached_host_shares
-                    .get(&def.host_pubkey)
-                    .and_then(|entries| {
-                        entries.iter().find(|e| {
-                            e.slug == def.share_slug
-                                && e.kind != HostShareKind::Stream
-                                && e.validate().is_ok()
-                        })
-                    });
-            let (kind, game_proto, default_port, has_verified_host_metadata) =
-                match matching_host_entry {
-                    Some(e) => (e.kind, e.game_proto, e.default_port, true),
-                    None => (HostShareKind::Web, None, None, false),
-                };
+            // Optional metadata enrichment strictly from the SAME owning host's SignedHostShares.
+            // If the owning host explicitly classifies this slug as Game or Stream, exclude it
+            // from the browser HTTPS share plane.
+            let matching_host_entry = rec
+                .cached_host_shares
+                .get(&def.host_pubkey)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|e| e.slug == def.share_slug && e.validate().is_ok())
+                });
+            let (kind, has_verified_host_metadata) = match matching_host_entry {
+                Some(e) if matches!(e.kind, HostShareKind::Web | HostShareKind::Folder) => {
+                    (e.kind, true)
+                }
+                Some(_) => continue,
+                None => (HostShareKind::Web, false),
+            };
 
-            let grant_expires_at_unix = if kind.requires_cert_grant() {
-                let Some(exp) =
-                    active_cert_grant_expiry_for_scope(state, &def.host_pubkey, now_unix)
-                else {
-                    continue;
-                };
-                exp
-            } else {
-                active_cert_grant_expiry_for_scope(state, &def.host_pubkey, now_unix).unwrap_or(0)
+            let Some(grant_expires_at_unix) =
+                active_cert_grant_expiry_for_scope(state, &def.host_pubkey, now_unix)
+            else {
+                continue;
             };
 
             resolved.insert(
@@ -375,8 +397,6 @@ pub fn resolve_effective_pen_shares(
                     fqdn,
                     display_name: def.display_name.clone(),
                     kind,
-                    game_proto,
-                    default_port,
                     host_pubkey: def.host_pubkey,
                     grant_expires_at_unix,
                     from_owner_directory: true,
@@ -395,7 +415,9 @@ pub fn resolve_effective_pen_shares(
             continue;
         }
         for entry in entries {
-            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
+            if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder)
+                || entry.validate().is_err()
+            {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -405,9 +427,7 @@ pub fn resolve_effective_pen_shares(
             {
                 continue;
             }
-            if entry.kind.requires_cert_grant()
-                && active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none()
-            {
+            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
                 continue;
             }
             unpinned_advertisers
@@ -439,14 +459,16 @@ pub fn resolve_effective_pen_shares(
     }
 
     // Pass 2: Verified decrypted SignedHostShares enforcing anti-hijack host pinning (#4395).
-    // Strictly skips `HostShareKind::Stream` entries (`RT-4`) so streams NEVER enter
+    // Strictly skips `HostShareKind::Stream` and `HostShareKind::Game` so listeners NEVER enter
     // `LivePenRouteTable`, `BlindConnectProxy`, `NativeHostSnapshot`, or `api.sock` `shares[]`.
     for (&host_pk, entries) in &rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
             continue;
         }
         for entry in entries {
-            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
+            if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder)
+                || entry.validate().is_err()
+            {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -473,14 +495,10 @@ pub fn resolve_effective_pen_shares(
                 continue;
             }
 
-            let grant_expires_at_unix = if entry.kind.requires_cert_grant() {
-                let Some(exp) = active_cert_grant_expiry_for_scope(state, &host_pk, now_unix)
-                else {
-                    continue;
-                };
-                exp
-            } else {
-                active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).unwrap_or(0)
+            let Some(grant_expires_at_unix) =
+                active_cert_grant_expiry_for_scope(state, &host_pk, now_unix)
+            else {
+                continue;
             };
 
             let Ok(label) = ShareLabel::new(&entry.slug, &rec.pen_slug) else {
@@ -502,8 +520,6 @@ pub fn resolve_effective_pen_shares(
                         .clone()
                         .unwrap_or_else(|| entry.slug.clone()),
                     kind: entry.kind,
-                    game_proto: entry.game_proto,
-                    default_port: entry.default_port,
                     host_pubkey: host_pk,
                     grant_expires_at_unix,
                     from_owner_directory: false,
@@ -518,20 +534,21 @@ pub fn resolve_effective_pen_shares(
     out
 }
 
-/// Resolves all advertised `ALPN_STREAM` services (`HostShareKind::Stream = 4`) for a pen,
-/// strictly separate from [`resolve_effective_pen_shares`] (`RT-4`):
+/// Resolves ALL advertised `hogman connect` services (`HostShareKind::Stream` for TCP and
+/// `HostShareKind::Game` for UDP / TCP+UDP) for a pen, strictly separate from
+/// [`resolve_effective_pen_shares`]:
 ///
 /// 1. Pen must be active (not frozen, pending delete, or quarantined).
 /// 2. Advertising host must be active in verified Layer-0 (`state.is_host_active(&host_pk)`).
 /// 3. Host's `SignedHostShares` pin must match the current `state.gmk_epoch()` (zero stale-epoch
 ///    entries survive GMK rotation).
-/// 4. Zero `CertGrant` required and zero single-host TOFU / orphan restriction: multiple active
-///    hosts MAY advertise the same stream slug (keyed by `(host_pubkey, slug)` and returned
-///    deterministically sorted by `(slug, host_pubkey)`).
-pub fn resolve_effective_stream_services(
+/// 4. **ZERO `CertGrant` requirement** (fixes the v0.2.14 `Game` `CertGrant` filter bug).
+/// 5. Validated `default_port` (`>= 1024 && !is_denied_game_port(p)`), exact `game_proto` on
+///    `Game` entries, and deterministic sorting by `(slug, host_peer_id)`.
+pub fn resolve_effective_connect_services(
     state: &AuthorityState,
     rec: &PenClientRecord,
-) -> Vec<ResolvedStreamService> {
+) -> Vec<ResolvedConnectService> {
     if state.is_frozen()
         || state.is_pending_delete()
         || rec.is_quarantined()
@@ -544,7 +561,7 @@ pub fn resolve_effective_stream_services(
         return Vec::new();
     }
     let dir = rec.directory.as_ref();
-    let mut resolved: BTreeMap<(String, Ed25519PublicKey), ResolvedStreamService> = BTreeMap::new();
+    let mut resolved: BTreeMap<(String, Ed25519PublicKey), ResolvedConnectService> = BTreeMap::new();
 
     for (&host_pk, entries) in &rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
@@ -562,25 +579,78 @@ pub fn resolve_effective_stream_services(
         let local_owned = host_pk == rec.device_pubkey;
 
         for entry in entries {
-            if entry.kind != HostShareKind::Stream || entry.validate().is_err() {
+            if entry.validate().is_err() {
                 continue;
             }
-            resolved.insert(
-                (entry.slug.clone(), host_pk),
-                ResolvedStreamService {
+            let valid_default_port = entry
+                .default_port
+                .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p));
+            let svc = match entry.kind {
+                HostShareKind::Stream => ResolvedConnectService {
                     slug: entry.slug.clone(),
                     host_peer_id: host_pk,
                     host_handle: host_handle.clone(),
                     host_device_name: host_device_name.clone(),
+                    proto: GameProtocol::Tcp,
+                    alpn: ConnectAlpn::Stream,
+                    game_fqdn: None,
+                    default_port: valid_default_port,
                     http_identity: entry.stream_http_identity,
-                    allow_relay: entry.stream_allow_relay,
+                    direct_only: !entry.stream_allow_relay,
                     local_owned,
                 },
-            );
+                HostShareKind::Game => {
+                    let Some(proto) = entry.game_proto else {
+                        continue;
+                    };
+                    let Ok(label) = ShareLabel::new(&entry.slug, &rec.pen_slug) else {
+                        continue;
+                    };
+                    let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
+                        continue;
+                    };
+                    ResolvedConnectService {
+                        slug: entry.slug.clone(),
+                        host_peer_id: host_pk,
+                        host_handle: host_handle.clone(),
+                        host_device_name: host_device_name.clone(),
+                        proto,
+                        alpn: ConnectAlpn::Game,
+                        game_fqdn: Some(fqdn),
+                        default_port: valid_default_port,
+                        http_identity: false,
+                        direct_only: true,
+                        local_owned,
+                    }
+                }
+                HostShareKind::Web | HostShareKind::Folder => continue,
+            };
+            resolved.insert((entry.slug.clone(), host_pk), svc);
         }
     }
 
     resolved.into_values().collect()
+}
+
+/// Resolves all advertised TCP `ALPN_STREAM` services (`HostShareKind::Stream = 4`) for a pen
+/// (used by `api.sock` / `dial.sock`).
+pub fn resolve_effective_stream_services(
+    state: &AuthorityState,
+    rec: &PenClientRecord,
+) -> Vec<ResolvedStreamService> {
+    resolve_effective_connect_services(state, rec)
+        .into_iter()
+        .filter(|s| s.alpn == ConnectAlpn::Stream)
+        .map(|s| ResolvedStreamService {
+            slug: s.slug,
+            host_peer_id: s.host_peer_id,
+            host_handle: s.host_handle,
+            host_device_name: s.host_device_name,
+            http_identity: s.http_identity,
+            allow_relay: !s.direct_only,
+            local_owned: s.local_owned,
+        })
+        .collect()
 }
 
 /// Verifies, decrypts, rollback-pins, and merges fetched [`SignedHostShares`] into
@@ -664,27 +734,30 @@ pub fn apply_fetched_host_shares_and_pins(
     // Prune local auto-renew records if grant was revoked, host demoted, or pen frozen.
     updated_rec.prune_auto_renew_against_state(state);
 
-    // Update anti-hijack share pins (#4395, I-155):
-    // Step A: Move pins pointing to revoked/inactive hosts into `orphaned_share_slugs` (keeping
+    // Update anti-hijack share & stream/listener pins (#4395, I-155, #6354):
+    // Step A: Move pins pointing to revoked/inactive hosts into `orphaned_*_slugs` (keeping
     //         pins for still-active hosts, including across GMK rotations).
     // Step B: Owner-signed DirectorySnapshot.shares entries take precedence: active-host bindings
     //         update `pinned_share_hosts` and clear `orphaned_share_slugs`.
     updated_rec.reconcile_share_pins_with_state(state);
+    updated_rec.reconcile_stream_pins_with_state(state);
 
-    // Step C: For truly unpinned and non-orphaned shares discovered from SignedHostShares:
+    // Step C: For truly unpinned and non-orphaned HTTPS shares discovered from SignedHostShares:
     // - If exactly ONE authorized active host advertises the slug, TOFU-pin it and display the
     //   hosting `@handle/device [XXXX-XXXX]`.
     // - If TWO OR MORE active eligible hosts advertise the same unpinned slug, FAIL CLOSED
     //   (`#6389` #2) — do NOT auto-pin lowest `host_add_seq`; require `hogman share assign`!
     // - NEVER transfer an existing pin on host drop/grant expiry, NEVER TOFU-pin an orphaned
-    //   slug, and NEVER pin `HostShareKind::Stream` entries (`RT-4`)!
+    //   slug, and NEVER pin `HostShareKind::Stream` or `HostShareKind::Game` entries here!
     let mut unpinned_advertisers: BTreeMap<String, BTreeSet<Ed25519PublicKey>> = BTreeMap::new();
     for (&host_pk, entries) in &updated_rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
             continue;
         }
         for entry in entries {
-            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
+            if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder)
+                || entry.validate().is_err()
+            {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -693,9 +766,7 @@ pub fn apply_fetched_host_shares_and_pins(
             {
                 continue;
             }
-            if entry.kind.requires_cert_grant()
-                && active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none()
-            {
+            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
                 continue;
             }
             unpinned_advertisers
@@ -756,7 +827,249 @@ pub fn update_share_host_pin(
     Ok(())
 }
 
-/// Lists all effective routable shares in `pen_or_target`, applying
+/// Explicitly confirms/transfers an anti-hijack listener host pin (`#6354`) after verifying
+/// `state.is_host_active(&new_host_pubkey)`. Returns the previous pinned host pubkey, if any.
+pub fn update_stream_host_pin(
+    store: &mut ClientStore,
+    state: &AuthorityState,
+    group_id: &GroupId,
+    service_name: &str,
+    new_host_pubkey: Ed25519PublicKey,
+) -> anyhow::Result<Option<Ed25519PublicKey>> {
+    let norm = validate_stream_service_slug(service_name)
+        .map_err(|e| anyhow::anyhow!("invalid listener name '{service_name}': {e}"))?;
+    new_host_pubkey.validate()?;
+    if state.is_frozen() || state.is_pending_delete() {
+        bail!("cannot trust listener host while pen is frozen or pending deletion");
+    }
+    if !state.is_host_active(&new_host_pubkey) {
+        bail!(
+            "peer {} is not an active host (`is_host=true`) in verified Layer-0 state",
+            new_host_pubkey.to_hex()
+        );
+    }
+    let mut previous = None;
+    store.mutate_pen_atomic(group_id, |rec| {
+        previous = rec.pinned_stream_hosts.insert(norm.clone(), new_host_pubkey);
+        rec.orphaned_stream_slugs.remove(&norm);
+        Ok(())
+    })?;
+    Ok(previous)
+}
+
+/// Resolves a `hogman connect` target with TOFU host pinning (`#6354`):
+///
+/// - When `explicit_peer` is `Some(pk)`: connects strictly to `pk` (verifying `is_host_active`)
+///   WITHOUT mutating `pinned_stream_hosts`; returns `override_warning` if `pk` differs from an
+///   existing pin. If `pk` is not currently advertising `service_name` (e.g. unadvertised `--temp`
+///   listener), synthesizes a direct-only TCP `ALPN_STREAM` descriptor for `pk`.
+/// - When `explicit_peer` is `None`:
+///   - Filters advertised services for `service_name` strictly to non-self active hosts.
+///   - Refuses orphaned slugs (`orphaned_stream_slugs`) fail-closed directing to `hogman connect trust`.
+///   - If already pinned in `pinned_stream_hosts`:
+///     - Connects directly if the pinned host advertises `service_name` (logging a warning if any
+///       other host shadows the name).
+///     - Refuses fail-closed with an explicit `HOST CHANGED` hijack warning if a different host
+///       advertises `service_name`, or fails closed if the pinned host is offline/not advertising.
+///   - If unpinned and non-orphaned:
+///     - `0` candidates -> fails closed (hinting `--peer` for unadvertised `--temp` listeners).
+///     - `>= 2` candidates -> fails closed listing every candidate and `hogman connect trust`.
+///     - `1` candidate -> atomically pins `pinned_stream_hosts[service_name] = host_pk` when
+///       `store` is provided and returns `newly_pinned_notice`.
+pub fn resolve_connect_target_with_tofu(
+    store: Option<&mut ClientStore>,
+    state: &AuthorityState,
+    rec: &PenClientRecord,
+    service_name: &str,
+    explicit_peer: Option<Ed25519PublicKey>,
+) -> anyhow::Result<ResolvedConnectTarget> {
+    let norm = validate_stream_service_slug(service_name)
+        .map_err(|e| anyhow::anyhow!("invalid listener name '{service_name}': {e}"))?;
+    let all_services = resolve_effective_connect_services(state, rec);
+
+    if let Some(peer_pk) = explicit_peer {
+        if !state.is_host_active(&peer_pk) {
+            bail!(
+                "peer {} is not an active host in pen '{}'",
+                peer_pk.to_hex(),
+                rec.pen_slug
+            );
+        }
+        let override_warning = rec
+            .pinned_stream_hosts
+            .get(&norm)
+            .filter(|&&pinned| pinned != peer_pk)
+            .map(|pinned| {
+                format!(
+                    "Warning: overriding pinned host {} for '{}' with explicit --peer {} (saved pin unchanged)",
+                    format_host_label_for_tofu(rec, pinned),
+                    norm,
+                    format_host_label_for_tofu(rec, &peer_pk)
+                )
+            });
+        let service = if let Some(found) = all_services
+            .into_iter()
+            .find(|s| s.slug == norm && s.host_peer_id == peer_pk)
+        {
+            found
+        } else {
+            let profile = rec.directory.as_ref().and_then(|d| d.members.get(&peer_pk));
+            ResolvedConnectService {
+                slug: norm.clone(),
+                host_peer_id: peer_pk,
+                host_handle: profile.map(|p| p.handle.clone()),
+                host_device_name: profile.map(|p| p.device_name.clone()),
+                proto: GameProtocol::Tcp,
+                alpn: ConnectAlpn::Stream,
+                game_fqdn: None,
+                default_port: None,
+                http_identity: false,
+                direct_only: true,
+                local_owned: peer_pk == rec.device_pubkey,
+            }
+        };
+        return Ok(ResolvedConnectTarget {
+            service,
+            newly_pinned_notice: None,
+            override_warning,
+        });
+    }
+
+    let candidates: Vec<ResolvedConnectService> = all_services
+        .into_iter()
+        .filter(|s| s.slug == norm && !s.local_owned)
+        .collect();
+
+    if rec.orphaned_stream_slugs.contains(&norm) {
+        let mut msg = format!(
+            "previous pinned host for listener '{norm}' in pen '{}' is no longer active (orphaned).\n\
+             Refusing to connect automatically to prevent hijacking.",
+            rec.pen_slug
+        );
+        if !candidates.is_empty() {
+            msg.push_str("\nAdvertising now:");
+            for c in &candidates {
+                msg.push_str(&format!(
+                    "\n  - {} (peer_id={})",
+                    format_host_label_for_tofu(rec, &c.host_peer_id),
+                    c.host_peer_id.to_hex()
+                ));
+            }
+            msg.push_str(&format!(
+                "\nIf this host change is intentional, verify the host and run:\n  hogman connect trust {norm} --peer {} --pen {}",
+                candidates[0].host_peer_id.to_hex(),
+                rec.pen_slug
+            ));
+        } else {
+            msg.push_str(&format!(
+                "\nOnce a new host advertises '{norm}', verify it and run:\n  hogman connect trust {norm} --peer <64-hex-peer> --pen {}",
+                rec.pen_slug
+            ));
+        }
+        bail!("{msg}");
+    }
+
+    if let Some(&pinned_pk) = rec.pinned_stream_hosts.get(&norm) {
+        if !state.is_host_active(&pinned_pk) {
+            bail!(
+                "pinned host {} for listener '{norm}' in pen '{}' is no longer active; verify a replacement host and run:\n  hogman connect trust {norm} --peer <64-hex-peer> --pen {}",
+                format_host_label_for_tofu(rec, &pinned_pk),
+                rec.pen_slug,
+                rec.pen_slug
+            );
+        }
+        if let Some(pinned_svc) = candidates
+            .iter()
+            .find(|c| c.host_peer_id == pinned_pk)
+            .cloned()
+        {
+            for other in candidates.iter().filter(|c| c.host_peer_id != pinned_pk) {
+                warn!(
+                    pen = %rec.pen_slug,
+                    service = %norm,
+                    pinned_host = %format_host_label_for_tofu(rec, &pinned_pk),
+                    shadowing_host = %format_host_label_for_tofu(rec, &other.host_peer_id),
+                    "ignoring non-pinned host shadowing pinned listener"
+                );
+            }
+            return Ok(ResolvedConnectTarget {
+                service: pinned_svc,
+                newly_pinned_notice: None,
+                override_warning: None,
+            });
+        }
+
+        if let Some(first_other) = candidates.first() {
+            let mut advertising = String::new();
+            for c in &candidates {
+                if !advertising.is_empty() {
+                    advertising.push_str(", ");
+                }
+                advertising.push_str(&format!(
+                    "{} (peer_id={})",
+                    format_host_label_for_tofu(rec, &c.host_peer_id),
+                    c.host_peer_id.to_hex()
+                ));
+            }
+            bail!(
+                "HOST CHANGED for listener '{norm}' in pen '{}'!\n  Pinned host:     {} (peer_id={})\n  Advertising now: {advertising}\nRefusing to connect automatically to prevent hijacking.\nIf this host change is intentional, verify the host and run:\n  hogman connect trust {norm} --peer {} --pen {}",
+                rec.pen_slug,
+                format_host_label_for_tofu(rec, &pinned_pk),
+                pinned_pk.to_hex(),
+                first_other.host_peer_id.to_hex(),
+                rec.pen_slug
+            );
+        }
+        bail!(
+            "pinned host {} is not currently advertising listener '{norm}' in pen '{}' (pass --peer to connect to an unadvertised --temp listener)",
+            format_host_label_for_tofu(rec, &pinned_pk),
+            rec.pen_slug
+        );
+    }
+
+    match candidates.len() {
+        0 => bail!(
+            "no remote host is currently advertising listener '{norm}' in pen '{}' (pass --peer <@handle/device|64-hex> for unadvertised --temp listeners)",
+            rec.pen_slug
+        ),
+        1 => {
+            let svc = candidates.into_iter().next().expect("checked len == 1");
+            if let Some(store) = store {
+                store.mutate_pen_atomic(&rec.group_id, |pen_rec| {
+                    pen_rec.pinned_stream_hosts.insert(norm.clone(), svc.host_peer_id);
+                    pen_rec.orphaned_stream_slugs.remove(&norm);
+                    Ok(())
+                })?;
+            }
+            let host_label = format_host_label_for_tofu(rec, &svc.host_peer_id);
+            Ok(ResolvedConnectTarget {
+                service: svc,
+                newly_pinned_notice: Some(format!("Pinned '{norm}' -> {host_label} (first connect)")),
+                override_warning: None,
+            })
+        }
+        _ => {
+            let mut msg = format!(
+                "multiple hosts advertise listener '{norm}' in pen '{}':",
+                rec.pen_slug
+            );
+            for c in &candidates {
+                msg.push_str(&format!(
+                    "\n  - {} peer_id={}",
+                    format_host_label_for_tofu(rec, &c.host_peer_id),
+                    c.host_peer_id.to_hex()
+                ));
+            }
+            msg.push_str(&format!(
+                "\nPin the intended host with:\n  hogman connect trust {norm} --peer <64-hex> --pen {}",
+                rec.pen_slug
+            ));
+            bail!("{msg}");
+        }
+    }
+}
+
+/// Lists all effective routable HTTPS shares in `pen_or_target`, applying
 /// [`resolve_effective_pen_shares`] against verified Layer-0 state.
 pub fn list_effective_shares(
     store: &mut ClientStore,
@@ -768,58 +1081,6 @@ pub fn list_effective_shares(
     };
     let now_unix = unix_now_secs();
     Ok(resolve_effective_pen_shares(&state, &rec, now_unix))
-}
-
-/// Resolves a Direct-Only Game share by name, enforcing:
-/// - verified `is_host_active` + active non-expired `CertGrant` + anti-hijack pin via
-///   [`resolve_effective_pen_shares`]
-/// - `kind == HostShareKind::Game`
-/// - strict `game_proto` presence (never coerces)
-/// - `default_port >= 1024` and not on the D-92 denylist when present.
-pub fn resolve_game_share(
-    store: &ClientStore,
-    state: &AuthorityState,
-    pen_target: &PenTarget,
-    share_name: &str,
-    now_unix: i64,
-) -> anyhow::Result<ResolvedGameShare> {
-    validate_share_slug(share_name)?;
-    let rec = resolve_pen(store, &pen_target.pen_slug)?;
-    let routes = resolve_effective_pen_shares(state, rec, now_unix);
-    let wanted_key = canonical_share_scope_key(share_name);
-    let Some(route) = routes.into_iter().find(|r| r.scope_key == wanted_key) else {
-        bail!(
-            "game share '{share_name}' not found or not currently authorized in '{}'",
-            pen_target.display_target()
-        );
-    };
-
-    if route.kind != HostShareKind::Game {
-        bail!(
-            "share '{share_name}' in '{}' is a {} share, not a game share",
-            pen_target.display_target(),
-            route.kind.as_str()
-        );
-    }
-    let game_proto = route.game_proto.ok_or_else(|| {
-        anyhow::anyhow!(
-            "game share '{share_name}' in '{}' is missing required game_proto",
-            pen_target.display_target()
-        )
-    })?;
-    if let Some(port) = route.default_port
-        && (port < HOST_SHARES_MIN_GAME_PORT || is_denied_game_port(port))
-    {
-        bail!("game share '{share_name}' advertised forbidden default_port {port}");
-    }
-
-    Ok(ResolvedGameShare {
-        fqdn: route.fqdn,
-        share_slug: route.share_slug,
-        host_pubkey: route.host_pubkey,
-        game_proto,
-        default_port: route.default_port,
-    })
 }
 
 #[cfg(test)]
@@ -1444,14 +1705,16 @@ mod tests {
         // Evaluate past the 90-day CertGrant expiry so neither host has ANY active CertGrant!
         let now_no_grant = fx.now + 100 * 86_400;
 
+        fx.rec.host_shares_pins.insert(host_a_pk, (1, 1));
+        fx.rec.host_shares_pins.insert(host_b_pk, (1, 1));
         fx.rec.cached_host_shares.insert(
             host_a_pk,
             vec![
                 HostShareEntry {
                     slug: "minecraft".to_owned(),
-                    display_name: Some("Minecraft".to_owned()),
+                    display_name: None,
                     kind: HostShareKind::Game,
-                    game_proto: Some(hogman_dag::GameProtocol::Tcp),
+                    game_proto: Some(hogman_dag::GameProtocol::TcpUdp),
                     default_port: Some(25565),
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -1471,7 +1734,7 @@ mod tests {
             host_b_pk,
             vec![HostShareEntry {
                 slug: "valheim".to_owned(),
-                display_name: Some("Valheim".to_owned()),
+                display_name: None,
                 kind: HostShareKind::Game,
                 game_proto: Some(hogman_dag::GameProtocol::Udp),
                 default_port: Some(2456),
@@ -1490,19 +1753,28 @@ mod tests {
             },
         );
 
+        // Browser HTTPS share plane (`resolve_effective_pen_shares`) strictly excludes Game shares
+        // and filters out Web shares without an active CertGrant!
         let routes = resolve_effective_pen_shares(&fx.state, &fx.rec, now_no_grant);
-        assert_eq!(routes.len(), 2, "both Game shares must resolve with 0 active CertGrant");
-        assert!(routes.iter().all(|r| r.kind == HostShareKind::Game));
         assert!(
-            routes.iter().all(|r| r.grant_expires_at_unix == 0),
-            "Game shares without active CertGrant report grant_expires_at_unix == 0"
-        );
-        assert!(
-            !routes.iter().any(|r| r.share_slug == "blog"),
-            "Web share without active CertGrant MUST stay filtered out"
+            routes.is_empty(),
+            "HTTPS share plane must exclude Game listeners and ungranted Web shares; got {routes:?}"
         );
 
-        // LivePenRouteTable (ALPN_WEB) refuses Game shares (grant_expires_at_unix == 0 <= now)!
+        // Unified `hogman connect` plane resolves BOTH Game listeners with ZERO active CertGrant!
+        let connects = resolve_effective_connect_services(&fx.state, &fx.rec);
+        assert_eq!(connects.len(), 2);
+        assert_eq!(connects[0].slug, "minecraft");
+        assert_eq!(connects[0].alpn, ConnectAlpn::Game);
+        assert_eq!(connects[0].proto, GameProtocol::TcpUdp);
+        assert_eq!(connects[0].default_port, Some(25565));
+        assert!(connects[0].direct_only);
+        assert_eq!(connects[1].slug, "valheim");
+        assert_eq!(connects[1].alpn, ConnectAlpn::Game);
+        assert_eq!(connects[1].proto, GameProtocol::Udp);
+        assert_eq!(connects[1].default_port, Some(2456));
+
+        // LivePenRouteTable (ALPN_WEB) refuses Game shares completely!
         let live_rt = crate::daemon::LivePenRouteTable::from_verified_state(
             &fx.state,
             &fx.rec,
@@ -1513,6 +1785,115 @@ mod tests {
         assert!(
             live_rt.resolve_at(&mc_label, now_no_grant).is_none(),
             "LivePenRouteTable must never route Game share over ALPN_WEB"
+        );
+    }
+
+    #[test]
+    fn v0215_connect_tofu_pinning_blocks_hijack_orphan_and_multi_host_collision() {
+        let mut fx = ShareResolveFixture::setup();
+        let host_a_pk = fx.host_a_sk.public_key();
+        let host_b_pk = fx.host_b_sk.public_key();
+
+        fx.rec.host_shares_pins.insert(host_a_pk, (1, 1));
+        fx.rec.host_shares_pins.insert(host_b_pk, (1, 1));
+        fx.rec.cached_host_shares.insert(
+            host_a_pk,
+            vec![HostShareEntry {
+                slug: "valheim".to_owned(),
+                display_name: None,
+                kind: HostShareKind::Game,
+                game_proto: Some(GameProtocol::Udp),
+                default_port: Some(2456),
+                stream_http_identity: false,
+                stream_allow_relay: false,
+            }],
+        );
+
+        // 1. First connect against unique advertiser produces TOFU pin notice (zero SignedHostShares jargon).
+        let first = resolve_connect_target_with_tofu(None, &fx.state, &fx.rec, "valheim", None)
+            .expect("unique advertiser resolves cleanly");
+        assert_eq!(first.service.host_peer_id, host_a_pk);
+        assert_eq!(first.service.alpn, ConnectAlpn::Game);
+        let notice = first.newly_pinned_notice.expect("first connect notice");
+        assert!(notice.contains("Pinned 'valheim'"));
+        assert!(!notice.contains("SignedHostShares"));
+        fx.rec
+            .pinned_stream_hosts
+            .insert("valheim".to_owned(), host_a_pk);
+
+        // 2. Host A drops `valheim` and Host B advertises it -> REFUSE FAIL-CLOSED with HOST CHANGED!
+        fx.rec.cached_host_shares.remove(&host_a_pk);
+        fx.rec.cached_host_shares.insert(
+            host_b_pk,
+            vec![HostShareEntry {
+                slug: "valheim".to_owned(),
+                display_name: None,
+                kind: HostShareKind::Game,
+                game_proto: Some(GameProtocol::Udp),
+                default_port: Some(2456),
+                stream_http_identity: false,
+                stream_allow_relay: false,
+            }],
+        );
+        let hijack_err =
+            resolve_connect_target_with_tofu(None, &fx.state, &fx.rec, "valheim", None)
+                .expect_err("host change MUST fail closed");
+        assert!(hijack_err.to_string().contains("HOST CHANGED"));
+        assert!(hijack_err.to_string().contains("hogman connect trust valheim"));
+
+        // 3. Explicit --peer overrides WITHOUT mutating saved pin and emits override warning.
+        let explicit = resolve_connect_target_with_tofu(
+            None,
+            &fx.state,
+            &fx.rec,
+            "valheim",
+            Some(host_b_pk),
+        )
+        .expect("explicit --peer succeeds");
+        assert_eq!(explicit.service.host_peer_id, host_b_pk);
+        assert!(explicit.override_warning.is_some());
+        assert_eq!(fx.rec.pinned_stream_hosts.get("valheim"), Some(&host_a_pk));
+
+        // 4. Revoking Host A moves `valheim` into orphaned_stream_slugs and blocks auto-TOFU!
+        fx.revoke_device(host_a_pk);
+        fx.rec.gmk_epoch = fx.state.gmk_epoch();
+        fx.rec.reconcile_stream_pins_with_state(&fx.state);
+        assert!(fx.rec.orphaned_stream_slugs.contains("valheim"));
+        assert!(!fx.rec.pinned_stream_hosts.contains_key("valheim"));
+        fx.rec.host_shares_pins.insert(host_b_pk, (fx.rec.gmk_epoch, 1));
+        let orphan_err =
+            resolve_connect_target_with_tofu(None, &fx.state, &fx.rec, "valheim", None)
+                .expect_err("orphaned slug MUST fail closed");
+        assert!(orphan_err.to_string().contains("orphaned"));
+        assert!(orphan_err.to_string().contains("hogman connect trust valheim"));
+
+        // 5. Multi-advertiser unpinned collision fails closed listing candidates.
+        let mut fx2 = ShareResolveFixture::setup();
+        let host_a2 = fx2.host_a_sk.public_key();
+        let host_b2 = fx2.host_b_sk.public_key();
+        fx2.rec.host_shares_pins.insert(host_a2, (1, 1));
+        fx2.rec.host_shares_pins.insert(host_b2, (1, 1));
+        let stream_entry = HostShareEntry {
+            slug: "shared-db".to_owned(),
+            display_name: None,
+            kind: HostShareKind::Stream,
+            game_proto: None,
+            default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        };
+        fx2.rec
+            .cached_host_shares
+            .insert(host_a2, vec![stream_entry.clone()]);
+        fx2.rec
+            .cached_host_shares
+            .insert(host_b2, vec![stream_entry]);
+        let multi_err =
+            resolve_connect_target_with_tofu(None, &fx2.state, &fx2.rec, "shared-db", None)
+                .expect_err("multi-advertiser unpinned collision MUST fail closed");
+        assert!(
+            multi_err.to_string().contains("multiple hosts advertise"),
+            "unexpected multi_err: {multi_err}"
         );
     }
 

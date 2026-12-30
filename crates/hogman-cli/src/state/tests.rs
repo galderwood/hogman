@@ -80,6 +80,8 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         local_host_shares_seq: 0,
         pinned_share_hosts: std::collections::BTreeMap::new(),
         orphaned_share_slugs: std::collections::BTreeSet::new(),
+        pinned_stream_hosts: std::collections::BTreeMap::new(),
+        orphaned_stream_slugs: std::collections::BTreeSet::new(),
         auto_renew_grants: Vec::new(),
         auto_renew_audit: Vec::new(),
         pending_notices: Vec::new(),

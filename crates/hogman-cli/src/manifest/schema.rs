@@ -1,5 +1,6 @@
-//! Canonical `hogman.toml` (`version = 1`) schema, BOM sniffing, absolute-path enforcement,
-//! and deterministic canonical TOML serialization.
+//! Canonical 11-field `hogman.toml` (`version = 1`) schema, BOM sniffing, pre-deserialization
+//! migration error diagnostics for removed `v0.2.14` keys, absolute-path enforcement, and
+//! deterministic canonical TOML serialization.
 
 #![forbid(unsafe_code)]
 
@@ -7,12 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use anyhow::bail;
-use hogman_hostd::config::SetCookieGuardMode;
-use hogman_hostd::stream_host::{
-    DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
-    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Supported `hogman.toml` schema version.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -33,36 +29,8 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-const fn default_listener_max_concurrent() -> usize {
-    DEFAULT_STREAM_MAX_CONCURRENT
-}
-
-fn is_default_listener_max_concurrent(v: &usize) -> bool {
-    *v == DEFAULT_STREAM_MAX_CONCURRENT
-}
-
-const fn default_listener_max_per_peer() -> usize {
-    DEFAULT_STREAM_MAX_PER_PEER
-}
-
-fn is_default_listener_max_per_peer(v: &usize) -> bool {
-    *v == DEFAULT_STREAM_MAX_PER_PEER
-}
-
-const fn default_listener_max_body_bytes() -> u64 {
-    DEFAULT_STREAM_MAX_BODY_BYTES
-}
-
-fn is_default_listener_max_body_bytes(v: &u64) -> bool {
-    *v == DEFAULT_STREAM_MAX_BODY_BYTES
-}
-
-const fn default_listener_response_header_timeout() -> u64 {
-    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
-}
-
-fn is_default_listener_response_header_timeout(v: &u64) -> bool {
-    *v == DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+const fn default_true() -> bool {
+    true
 }
 
 /// Top-level `hogman.toml` (`version = 1`) manifest.
@@ -113,15 +81,15 @@ pub struct PenManifest {
     /// (defaults to `false`; enabling on an owner-vault machine triggers the elevation gate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept_incoming_sends: Option<bool>,
-    /// Web, folder, and game shares under `[pens.<pen_slug>.shares.<share_slug>]`.
+    /// HTTPS Web and Folder shares under `[pens.<pen_slug>.shares.<share_slug>]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shares: BTreeMap<String, ShareManifestEntry>,
-    /// Persistent `ALPN_STREAM` listeners under `[pens.<pen_slug>.listeners.<service_slug>]`.
+    /// Persistent TCP / UDP / TCP+UDP / Unix-socket listeners under `[pens.<pen_slug>.listeners.<service>]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub listeners: BTreeMap<String, ListenerManifestEntry>,
-    /// Persistent `ALPN_STREAM` dials under `[pens.<pen_slug>.dials.<dial_name>]`.
+    /// Persistent local connects (TCP / UDP / TCP+UDP / Unix-socket) under `[pens.<pen_slug>.connects.<name>]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub dials: BTreeMap<String, DialManifestEntry>,
+    pub connects: BTreeMap<String, ConnectManifestEntry>,
 }
 
 impl PenManifest {
@@ -129,167 +97,137 @@ impl PenManifest {
         self.accept_incoming_sends.is_none()
             && self.shares.is_empty()
             && self.listeners.is_empty()
-            && self.dials.is_empty()
+            && self.connects.is_empty()
     }
 }
 
-/// Share kind discriminator in `[pens.<pen_slug>.shares.<share_slug>]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShareKindManifest {
-    Web,
-    Folder,
-    Game,
-}
-
-/// `Set-Cookie` wider-domain guard mode for web shares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SetCookieGuardManifest {
-    Strip,
-    Reject,
-}
-
-impl From<SetCookieGuardManifest> for SetCookieGuardMode {
-    fn from(mode: SetCookieGuardManifest) -> Self {
-        match mode {
-            SetCookieGuardManifest::Strip => Self::Strip,
-            SetCookieGuardManifest::Reject => Self::Reject,
-        }
-    }
-}
-
-impl From<SetCookieGuardMode> for SetCookieGuardManifest {
-    fn from(mode: SetCookieGuardMode) -> Self {
-        match mode {
-            SetCookieGuardMode::Strip => Self::Strip,
-            SetCookieGuardMode::Reject => Self::Reject,
-        }
-    }
-}
-
-/// One share declaration under `[pens.<pen_slug>.shares.<share_slug>]`.
+/// One Web or Folder share declaration under `[pens.<pen_slug>.shares.<share_slug>]`.
 ///
-/// Kind-specific fields use `Option<...>` so setting a field belonging to another `kind`
-/// (e.g. `direct_only` on `kind = "game"` or `identity_headers` on `kind = "folder"`) is
-/// detected and rejected fail-closed with an explicit field-level error.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Kind is inferred cleanly from `target` (Web: `http://`/`https://` URL) XOR `path`
+/// (Folder: absolute filesystem path). Setting both or neither fails closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShareManifestEntry {
-    /// Required share kind (`"web"`, `"folder"`, or `"game"`).
-    pub kind: ShareKindManifest,
-    /// Optional human-readable display name published in `SignedHostShares`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-
-    // Web (`http://`/`https://` URL) or Game (`<ip>:<port>` / `localhost:<port>`) target.
+    /// Web share upstream URL (`http://...` or `https://...`). Mutually exclusive with `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    // Web-only optional fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_ca_pem: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_cert_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_server_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_headers: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allow_lan_identity_headers: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub set_cookie_guard: Option<SetCookieGuardManifest>,
-    /// Trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <share-fqdn>` injection
-    /// (Web shares only; defaults to `true`, set `false` to opt out for strict host-allowlist
-    /// apps such as Rails `config.hosts`). Note: on LAN `http://` upstreams,
-    /// `X-Forwarded-Host` carries the share FQDN in plaintext on the local network.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarded_headers: Option<bool>,
-
-    // Folder-only fields.
+    /// Folder share absolute root directory path. Mutually exclusive with `target`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allow_directory_listing: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_only: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trusted_site: Option<bool>,
-
-    // Game-only fields.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proto: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_port: Option<u16>,
-
-    // Host-local direct-P2P-only enforcement (Web and Folder ONLY; forbidden on Game).
+    /// Optional host-local direct-P2P-only enforcement (default `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_only: Option<bool>,
+    /// Optional leaf SPKI SHA-256 pin (`sha256:<64-hex>` or `<64-hex>`) for `https://` Web shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_pin: Option<String>,
 }
 
-/// One persistent `ALPN_STREAM` listener declaration under `[pens.<pen_slug>.listeners.<service>]`.
+/// Declarative listener peer allowlist value in `[pens.<pen_slug>.listeners.<service>]`:
+/// either `"all"` (every verified active pen member) or an explicit array of `1..=128`
+/// `@handle/device` or 64-hex peer IDs. Wildcards (`"*"`) and `"pen"` fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowManifestValue {
+    All,
+    Explicit(Vec<String>),
+}
+
+impl Serialize for AllowManifestValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => serializer.serialize_str("all"),
+            Self::Explicit(peers) => peers.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AllowManifestValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawAllow {
+            Str(String),
+            List(Vec<String>),
+        }
+
+        match RawAllow::deserialize(deserializer)? {
+            RawAllow::Str(s) => match s.trim() {
+                "all" => Ok(Self::All),
+                "*" => Err(serde::de::Error::custom(
+                    "wildcard '*' is forbidden in 'allow' — use \"all\" for all pen members or an explicit list like [\"@alice/laptop\"]",
+                )),
+                "pen" => Err(serde::de::Error::custom(
+                    "use \"all\" (not \"pen\") to allow all active pen members",
+                )),
+                other => Err(serde::de::Error::custom(format!(
+                    "invalid string value {other:?} for 'allow' — expected \"all\" or a list of peers like [\"@alice/laptop\"]"
+                ))),
+            },
+            RawAllow::List(list) => {
+                if list.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "'allow' list must contain at least one peer (or use allow = \"all\")",
+                    ));
+                }
+                for item in &list {
+                    let trimmed = item.trim();
+                    if trimmed == "*" {
+                        return Err(serde::de::Error::custom(
+                            "wildcard '*' is forbidden in 'allow' — use allow = \"all\" for all pen members or explicit [\"@handle/device\"] entries",
+                        ));
+                    }
+                    if trimmed.eq_ignore_ascii_case("all") {
+                        return Err(serde::de::Error::custom(
+                            "use allow = \"all\" (a string), not [\"all\"], to allow all active pen members",
+                        ));
+                    }
+                    if trimmed.eq_ignore_ascii_case("pen") {
+                        return Err(serde::de::Error::custom(
+                            "use allow = \"all\" (not \"pen\") to allow all active pen members",
+                        ));
+                    }
+                }
+                Ok(Self::Explicit(list))
+            }
+        }
+    }
+}
+
+/// One persistent listener declaration under `[pens.<pen_slug>.listeners.<service>]`.
+///
+/// Supports TCP (`ALPN_STREAM`, loopback TCP or absolute Unix socket), UDP (`ALPN_GAME`,
+/// loopback TCP/UDP only, direct-only), and TCP+UDP (`ALPN_GAME`, loopback only, direct-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerManifestEntry {
-    /// Loopback TCP target (`127.0.0.1:<port>` or `[::1]:<port>`). XOR with `target_unix`.
+    /// Loopback `host:port` (`127.0.0.1:<port>` / `[::1]:<port>`) OR absolute Unix socket path (`/abs/path.sock`).
+    pub target: String,
+    /// Required peer allowlist: `"all"` OR `["@handle/device", "<64-hex>", ...]`.
+    pub allow: AllowManifestValue,
+    /// Optional protocol: `"tcp"` (default), `"udp"`, or `"tcp_udp"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    /// Strictly absolute Unix socket path (`<= 103` B, never `unix://`). XOR with `target`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_unix: Option<String>,
-    /// Explicit remote peers (`@handle/device` or 64-hex peer_id; `1..=128`, no `"*"`).
-    pub allow_peers: Vec<String>,
+    pub proto: Option<String>,
+    /// Direct-P2P-only enforcement (default `true`; ALWAYS serialized explicitly by `hogman export`).
+    #[serde(default = "default_true")]
+    pub direct_only: bool,
+    /// Optional HTTP/1.1 identity-header injection (TCP listeners only; forbidden with `allow = "all"`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub http_identity: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub allow_loopback_identity_headers: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub allow_relay: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub allow_sensitive_port: bool,
-    #[serde(
-        default = "default_listener_max_concurrent",
-        skip_serializing_if = "is_default_listener_max_concurrent"
-    )]
-    pub max_concurrent_streams: usize,
-    #[serde(
-        default = "default_listener_max_per_peer",
-        skip_serializing_if = "is_default_listener_max_per_peer"
-    )]
-    pub max_streams_per_peer: usize,
-    #[serde(
-        default = "default_listener_max_body_bytes",
-        skip_serializing_if = "is_default_listener_max_body_bytes"
-    )]
-    pub max_body_bytes: u64,
-    #[serde(
-        default = "default_listener_response_header_timeout",
-        skip_serializing_if = "is_default_listener_response_header_timeout"
-    )]
-    pub response_header_timeout_secs: u64,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub log_requests: bool,
 }
 
-/// One persistent `ALPN_STREAM` dial declaration under `[pens.<pen_slug>.dials.<dial_name>]`.
+/// One persistent connect declaration under `[pens.<pen_slug>.connects.<name>]`.
+///
+/// Framing (`http_identity`), protocol (`tcp`/`udp`/`tcp_udp`), and transport (`direct_only`)
+/// are auto-detected from the TOFU-pinned or explicitly specified host's verified `SignedHostShares`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DialManifestEntry {
-    /// Remote `ALPN_STREAM` service slug (`3..=32` chars).
+pub struct ConnectManifestEntry {
+    /// Remote listener service slug (`3..=32` chars).
     pub service: String,
-    /// Explicit remote host peer (`@handle/device` or 64-hex peer_id).
-    pub peer: String,
-    /// Fixed loopback TCP bind (`127.0.0.1:<port>` or `[::1]:<port>`, port `>= 1024`). XOR with `bind_unix`.
+    /// Fixed loopback TCP/UDP bind (`127.0.0.1:<port >= 1024>` / `[::1]:<port>`) OR absolute Unix socket path (`/abs/path.sock`).
+    pub bind: String,
+    /// Optional explicit remote host peer (`@handle/device` or 64-hex); TOFU-pinned automatically when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind: Option<String>,
-    /// Strictly absolute Unix socket bind path (`<= 103` B, never `unix://`). XOR with `bind`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_unix: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub http: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub allow_relay: bool,
+    pub peer: Option<String>,
 }
 
 /// Sniffs leading BOM bytes before UTF-8 decoding (`@shepherd` `#6203`):
@@ -310,8 +248,175 @@ pub fn sniff_and_decode_manifest_utf8(raw: &[u8]) -> anyhow::Result<&str> {
         .map_err(|err| anyhow::anyhow!("hogman.toml is not valid UTF-8: {err}"))
 }
 
-/// Decodes (with BOM handling), parses strictly (`deny_unknown_fields`), and validates
-/// `version == 1` for a `hogman.toml` byte slice.
+/// Inspects a parsed `toml::Table` BEFORE typed deserialization so every retired `v0.2.14`
+/// key emits a crisp, actionable one-line migration hint instead of a raw serde `unknown field`.
+fn check_removed_v0214_keys(root: &toml::Table) -> anyhow::Result<()> {
+    let Some(pens) = root.get("pens").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+
+    for (pen_slug, pen_val) in pens {
+        let Some(pen_tbl) = pen_val.as_table() else {
+            continue;
+        };
+
+        if pen_tbl.contains_key("dials") {
+            bail!(
+                "'[pens.{pen_slug}.dials]' was renamed to '[pens.{pen_slug}.connects]' — rename the section and re-run 'hogman apply'."
+            );
+        }
+
+        if let Some(shares) = pen_tbl.get("shares").and_then(toml::Value::as_table) {
+            for (share_slug, share_val) in shares {
+                let Some(tbl) = share_val.as_table() else {
+                    continue;
+                };
+                let ctx = format!("[pens.{pen_slug}.shares.{share_slug}]");
+                if tbl.contains_key("kind") {
+                    bail!(
+                        "{ctx}: 'kind' was removed — web vs folder shares are inferred from 'target' vs 'path' (move game shares to '[pens.{pen_slug}.listeners.{share_slug}]')."
+                    );
+                }
+                if tbl.contains_key("display_name") {
+                    bail!(
+                        "{ctx}: 'display_name' was removed — the share slug '{share_slug}' is now used as its display name; delete 'display_name' from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("upstream_cert_sha256")
+                    || tbl.contains_key("upstream_ca_pem")
+                    || tbl.contains_key("upstream_server_name")
+                {
+                    bail!(
+                        "{ctx}: 'upstream_cert_sha256' was renamed to 'tls_pin' (CA PEM and SNI overrides were removed; pin the leaf SPKI with 'tls_pin')."
+                    );
+                }
+                if tbl.contains_key("trusted_site") || tbl.contains_key("static_site") {
+                    bail!(
+                        "{ctx}: 'trusted_site' was removed — folder shares are strictly sandboxed; run a local web server and share its 'target' for active HTML/JS sites."
+                    );
+                }
+                if tbl.contains_key("upstream_host") {
+                    bail!(
+                        "{ctx}: 'upstream_host' was removed — hogman always forwards the target host header; delete 'upstream_host' from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("forwarded_headers") {
+                    bail!(
+                        "{ctx}: 'forwarded_headers' was removed — X-Forwarded-Proto and X-Forwarded-Host are always enabled on web shares; delete 'forwarded_headers' from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("set_cookie_guard") {
+                    bail!(
+                        "{ctx}: 'set_cookie_guard' was removed — wider-domain Set-Cookie headers are always stripped; delete 'set_cookie_guard' from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("identity_headers")
+                    || tbl.contains_key("allow_lan_identity_headers")
+                {
+                    bail!(
+                        "{ctx}: 'identity_headers' and 'allow_lan_identity_headers' were removed — identity headers are always ON for loopback/Unix upstreams and always OFF for LAN IPs; delete them from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("allow_directory_listing") {
+                    bail!(
+                        "{ctx}: 'allow_directory_listing' was removed — folder shares always serve index.html when present or a sandboxed directory listing otherwise; delete 'allow_directory_listing' from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("download_only") {
+                    bail!(
+                        "{ctx}: 'download_only' was removed — folder shares always sandbox HTML/SVG and attach active scripts while rendering safe media inline; delete 'download_only' from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("proto") || tbl.contains_key("default_port") {
+                    bail!(
+                        "{ctx}: game shares were moved to listeners — move '{share_slug}' under '[pens.{pen_slug}.listeners.{share_slug}]' with 'target', 'proto', and 'allow' (default_port is derived automatically from target)."
+                    );
+                }
+            }
+        }
+
+        if let Some(listeners) = pen_tbl.get("listeners").and_then(toml::Value::as_table) {
+            for (svc_slug, listener_val) in listeners {
+                let Some(tbl) = listener_val.as_table() else {
+                    continue;
+                };
+                let ctx = format!("[pens.{pen_slug}.listeners.{svc_slug}]");
+                if tbl.contains_key("target_unix") {
+                    bail!(
+                        "{ctx}: 'target_unix' was merged into 'target' — pass the absolute '/path/to.sock' directly in 'target'."
+                    );
+                }
+                if tbl.contains_key("allow_peers") {
+                    bail!(
+                        "{ctx}: 'allow_peers' was renamed to 'allow' (accepts \"all\" or [\"@handle/device\", ...])."
+                    );
+                }
+                if tbl.contains_key("allow_relay") {
+                    bail!(
+                        "{ctx}: 'allow_relay' was removed — set 'direct_only = false' on the listener instead (connects inherit host policy automatically)."
+                    );
+                }
+                if tbl.contains_key("allow_sensitive_port") {
+                    bail!(
+                        "{ctx}: 'allow_sensitive_port' was removed — sensitive ports now use explicit 'allow' peers + 'hogman apply' confirmation."
+                    );
+                }
+                if tbl.contains_key("allow_loopback_identity_headers") {
+                    bail!(
+                        "{ctx}: 'allow_loopback_identity_headers' was removed — 'http_identity = true' on loopback TCP now uses 'hogman apply' confirmation."
+                    );
+                }
+                if tbl.contains_key("default_port") {
+                    bail!(
+                        "{ctx}: 'default_port' was removed — client advisory port is now derived automatically from 'target'."
+                    );
+                }
+                for removed_knob in [
+                    "max_concurrent_streams",
+                    "max_streams_per_peer",
+                    "max_body_bytes",
+                    "response_header_timeout_secs",
+                    "log_requests",
+                ] {
+                    if tbl.contains_key(removed_knob) {
+                        bail!(
+                            "{ctx}: '{removed_knob}' was removed — listeners now use fixed internal limits (32 concurrent, 8/peer, 64 MiB body, 30 s response timeout); delete '{removed_knob}' from hogman.toml."
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(connects) = pen_tbl.get("connects").and_then(toml::Value::as_table) {
+            for (conn_name, conn_val) in connects {
+                let Some(tbl) = conn_val.as_table() else {
+                    continue;
+                };
+                let ctx = format!("[pens.{pen_slug}.connects.{conn_name}]");
+                if tbl.contains_key("bind_unix") {
+                    bail!(
+                        "{ctx}: 'bind_unix' was merged into 'bind' — pass the absolute '/path/to.sock' directly in 'bind'."
+                    );
+                }
+                if tbl.contains_key("http") {
+                    bail!(
+                        "{ctx}: 'http' was removed — HTTP mode is now auto-detected from the host's verified listener metadata; delete 'http' from hogman.toml."
+                    );
+                }
+                if tbl.contains_key("allow_relay") {
+                    bail!(
+                        "{ctx}: 'allow_relay' was removed — connects automatically honor the listening host's 'direct_only' policy; delete 'allow_relay' from hogman.toml."
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Decodes (with BOM handling), checks removed `v0.2.14` keys for actionable migration hints,
+/// parses strictly (`deny_unknown_fields`), and validates `version == 1` for a `hogman.toml` slice.
 pub fn parse_manifest_bytes(raw: &[u8]) -> anyhow::Result<HogmanManifest> {
     if raw.len() > MAX_MANIFEST_FILE_BYTES {
         bail!(
@@ -320,6 +425,9 @@ pub fn parse_manifest_bytes(raw: &[u8]) -> anyhow::Result<HogmanManifest> {
         );
     }
     let text = sniff_and_decode_manifest_utf8(raw)?;
+    let raw_table: toml::Table = toml::from_str(text)
+        .map_err(|err| anyhow::anyhow!("failed to parse hogman.toml: {err}"))?;
+    check_removed_v0214_keys(&raw_table)?;
     let manifest: HogmanManifest = toml::from_str(text)
         .map_err(|err| anyhow::anyhow!("failed to parse hogman.toml: {err}"))?;
     if manifest.version != MANIFEST_VERSION {
@@ -331,9 +439,9 @@ pub fn parse_manifest_bytes(raw: &[u8]) -> anyhow::Result<HogmanManifest> {
     Ok(manifest)
 }
 
-/// Validates that a manifest filesystem path (`path`, `target_unix`, `bind_unix`,
-/// `upstream_ca_pem`) is strictly absolute, never uses `~` / `$VAR` / `%VAR%` / `unix://`,
-/// and contains zero NUL bytes or `..` traversal components.
+/// Validates that a manifest filesystem path (`path`, Unix-socket `target`, Unix-socket `bind`)
+/// is strictly absolute, never uses `~` / `$VAR` / `%VAR%` / `unix://`, and contains zero
+/// NUL bytes or `..` traversal components.
 pub fn validate_manifest_absolute_path(field_label: &str, raw: &str) -> anyhow::Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty()

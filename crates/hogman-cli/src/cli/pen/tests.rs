@@ -1,17 +1,14 @@
 use std::io::Write;
-use std::path::PathBuf;
 
 use url::Url;
 
+use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
-    GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
-    SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
-    encrypt_directory, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+    AuthorityState, DirectorySnapshot, Ed25519SecretKey, GeneratedRecoveryBundle, Gmk,
+    MemberProfile, SignedLogEntry, WrapAlg,
 };
 
 use crate::cli::DEFAULT_PEN_APEX;
-use crate::ops::unix_now_secs;
 use crate::state::{ClientStore, PenClientRecord};
 
 use super::init::{
@@ -19,27 +16,6 @@ use super::init::{
     format_init_created_line, format_init_ready_footer,
 };
 use super::recovery::run_with_recovery_phrase_guard;
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
-        let dir = std::env::temp_dir().join(format!("hm-pen-test-{label}-{}", hex::encode(rnd)));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn build_genesis_fixture() -> (
     GeneratedRecoveryBundle,
@@ -51,102 +27,32 @@ fn build_genesis_fixture() -> (
     Gmk,
     DirectorySnapshot,
 ) {
-    let sk_owner = Ed25519SecretKey::generate().expect("sk_owner");
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &sk_owner.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .expect("recovery bundle");
-    let sk_transport = Ed25519SecretKey::generate().expect("sk_transport");
-    let owner_kem = HybridKemKeyPair::generate().expect("owner_kem");
-    let dev_kem = HybridKemKeyPair::generate().expect("dev_kem");
-    let gmk = Gmk::generate().expect("gmk");
-    let now = unix_now_secs();
-    let dev_ek = dev_kem.public_key().expect("dev_ek");
-    let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek).expect("dev_pop");
-    let owner_ek_hash =
-        compute_owner_ek_hash(&owner_kem.public_key().expect("owner_ek")).expect("ek_hash");
-    let dev_wrap =
-        wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &sk_transport.public_key()).expect("dev wrap");
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )
-    .expect("rec wrap");
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let mut dir_snap = DirectorySnapshot {
-        pen_name: "testpen".to_owned(),
-        pen_slug: "testpen".to_owned(),
-        ..DirectorySnapshot::default()
-    };
-    dir_snap.members.insert(
-        sk_transport.public_key(),
+    let mut fx = DagFixture::new_pen_with_options("testpen", true, true);
+    fx.directory.members.insert(
+        fx.initial_device_pk,
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "hostbox".to_owned(),
             member_id: None,
         },
     );
-    let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap)
-        .expect("encrypt dir");
-    let freshness = sign_genesis_freshness_attestation(&rec_bundle.sk_recovery, group_id, now)
-        .expect("freshness");
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: sk_owner.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery.clone(),
-            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-            initial_device_pubkey: sk_transport.public_key(),
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: dev_ek,
-            initial_device_pop: dev_pop,
-            initial_device_is_host: true,
-            initial_device_wrap: dev_wrap,
-            recovery_wrap: rec_wrap,
-            key_commit,
-            directory: enc_dir,
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: freshness,
-            owner_ek_hash: Some(owner_ek_hash),
-        })),
-    }
-    .sign(&sk_owner)
-    .expect("sign genesis");
-    let state = AuthorityState::from_genesis(genesis.clone()).expect("authority state");
+    let genesis = fx.genesis_entry().clone();
     (
-        rec_bundle,
-        group_id,
+        fx.rec_bundle,
+        fx.group_id,
         genesis,
-        state,
-        sk_owner,
-        sk_transport,
-        gmk,
-        dir_snap,
+        fx.state,
+        fx.owner_sk,
+        fx.initial_device_sk,
+        fx.gmk,
+        fx.directory,
     )
 }
 
 #[test]
 fn recovery_phrase_guard_emits_phrase_on_save_authority_log_failure() {
     for json_mode in [false, true] {
-        let tmp = TestDir::new(if json_mode { "json" } else { "human" });
+        let tmp = TempStateDir::new(if json_mode { "pen-json" } else { "pen-human" });
         let mut store = ClientStore::open(tmp.path().to_path_buf()).expect("open store");
         // Replace `<state_dir>/logs` with a regular file so `persist_pending_op` and
         // `upsert_pen` succeed while `save_pen_authority_log` deterministically fails.
@@ -427,7 +333,7 @@ fn existing_pens_summary_and_default_handle_prefers_default_pen_and_os_fallback(
     );
 
     // Populated store sorts slugs and prefers `default_pen`'s local device handle.
-    let tmp = TestDir::new("existing-pens");
+    let tmp = TempStateDir::new("pen-existing-pens");
     let mut store = ClientStore::open(tmp.path().to_path_buf()).expect("open store");
     seed_pen_with_handle(&mut store, "zebra", "zoe");
     seed_pen_with_handle(&mut store, "alpha", "alice");
@@ -486,7 +392,7 @@ fn propose_default_handle_and_device_name_reuse_across_pens_and_respect_readonly
     use crate::config::{HogmanConfig, load_config};
     use hogman_dag::DefaultDeviceNameProposal;
 
-    let tmp = TestDir::new("identity-reuse");
+    let tmp = TempStateDir::new("pen-identity-reuse");
     let state_dir = tmp.path().join("state");
     let mut store = ClientStore::open(state_dir.clone()).expect("open store");
     // Seed pen #1 with custom handle and non-hostname device name (`hostbox`).
@@ -569,7 +475,7 @@ async fn init_offline_persists_identity_defaults_and_survives_readonly_config() 
     use crate::cli::pen::init::{InitCommandArgs, run_init_with_verbosity};
     use crate::config::{HogmanConfig, load_config};
 
-    let tmp = TestDir::new("init-defaults");
+    let tmp = TempStateDir::new("pen-init-defaults");
     let state_dir = tmp.path().join("state");
     let ctx = CliContext {
         state_dir: state_dir.clone(),
@@ -670,7 +576,7 @@ fn pen_list_is_readonly_sorted_marks_default_and_excludes_all_secrets() {
     use hogman_dag::{GrantId, ShareDefinition, SignupAdmissionVoucher};
 
     // 1. Missing directory stays strictly read-only.
-    let tmp = TestDir::new("pen-list");
+    let tmp = TempStateDir::new("pen-list");
     let missing = tmp.path().join("missing-state");
     let empty_report = build_pen_list_report(&missing, &HogmanConfig::default()).unwrap();
     assert!(empty_report.pens.is_empty());
@@ -790,4 +696,210 @@ fn pen_list_is_readonly_sorted_marks_default_and_excludes_all_secrets() {
         assert!(!plain.contains(&secret), "secret {secret} leaked in plain");
         assert!(!json.contains(&secret), "secret {secret} leaked in json");
     }
+}
+
+#[tokio::test]
+async fn owner_kem_init_and_recover_rotates_key_and_updates_directory_owner_ek() {
+    use crate::cli::pen::init::{InitCommandArgs, run_init_with_verbosity};
+    use crate::cli::{CliContext, RecoverCliOptions, ScriptedIo, run_recover_with_io};
+    use crate::config::HogmanConfig;
+    use crate::ops::{
+        load_owner_kem_keypair_opt, store_device_hybrid_kem, store_owner_kem_keypair,
+        store_owner_secret_key, store_pen_gmk,
+    };
+    use crate::registry_client::RegistryClient;
+    use crate::state::open_device_keychains;
+    use hogman_dag::{CanonicalCbor, compute_owner_ek_hash};
+    use hogman_test_support::mock_registry::MockRegistry;
+
+    let registry = MockRegistry::start().await;
+    let reg_url = Url::parse(&registry.url_str()).unwrap();
+
+    // 1. `run_init_with_verbosity` generates fresh owner_kem, persists KeychainSlot::owner_kem_key,
+    //    commits GenesisOp.owner_ek_hash, and sets DirectorySnapshot.owner_ek!
+    let init_tmp = TempStateDir::new("owner-kem-init");
+    let init_dir = init_tmp.child("owner");
+    let init_ctx = CliContext {
+        state_dir: init_dir.clone(),
+        using_default_state_dir: false,
+        json: true,
+        verbose: false,
+        allow_insecure_http: true,
+        password_file: None,
+        config: HogmanConfig::default(),
+    };
+    run_init_with_verbosity(
+        &init_ctx,
+        InitCommandArgs {
+            code: None,
+            pen: Some("keminit".to_owned()),
+            name: None,
+            apex: None,
+            handle: Some("owner".to_owned()),
+            device_name: Some("owner-mac".to_owned()),
+            registry: Some(reg_url.clone()),
+            relays: Vec::new(),
+            server: false,
+            client_only: false,
+            no_browser_open: true,
+            offline: false,
+            no_service: true,
+            no_browser_setup: true,
+            admission_voucher_file: None,
+            claim_code_file: None,
+            claim_code_stdin: false,
+            email: None,
+            signup_url: None,
+            lock: false,
+        },
+        false,
+    )
+    .await
+    .expect("online init must succeed");
+
+    let init_store = ClientStore::open(init_dir.clone()).unwrap();
+    let init_rec = init_store.find_by_slug("keminit").unwrap();
+    let init_kc = open_device_keychains(&init_dir).unwrap();
+    let init_owner_kem = load_owner_kem_keypair_opt(&init_kc, init_rec.group_id)
+        .unwrap()
+        .expect("init must persist owner_kem_key in keychain");
+    let init_owner_ek = init_owner_kem.public_key().unwrap();
+    let init_owner_ek_hash = compute_owner_ek_hash(&init_owner_ek).unwrap();
+    assert_eq!(
+        registry
+            .authority_state(init_rec.group_id)
+            .unwrap()
+            .owner_ek_hash(),
+        Some(&init_owner_ek_hash)
+    );
+    assert_eq!(
+        init_rec.directory.as_ref().unwrap().owner_ek.as_ref(),
+        Some(&init_owner_ek)
+    );
+
+    // 2. `run_recover_with_io` (`RotateOwner`) MUST rotate owner_kem away from the previous key,
+    //    update RotateOwnerOp.owner_ek_hash, persist rotated owner_kem_key, and publish matching
+    //    DirectorySnapshot.owner_ek (`#4680` §2)!
+    let rec_tmp = TempStateDir::new("owner-kem-recover");
+    let rec_dir = rec_tmp.child("owner");
+    let mut fx = DagFixture::new_pen_with_options("kemrot", false, true);
+    fx.directory.members.insert(
+        fx.initial_device_pk,
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "owner-mac".to_owned(),
+            member_id: None,
+        },
+    );
+    let old_owner_kem = fx.owner_kem.clone().expect("owner_kem");
+    let old_owner_ek = old_owner_kem.public_key().unwrap();
+    let old_owner_ek_hash = compute_owner_ek_hash(&old_owner_ek).unwrap();
+    let signed_dir = fx.signed_directory();
+    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    reg_client
+        .create_pen(&fx.owner_sk, fx.genesis_entry(), &[], None)
+        .await
+        .unwrap();
+    reg_client
+        .put_directory(
+            &fx.group_id,
+            &fx.owner_sk,
+            &signed_dir.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut store = ClientStore::open(rec_dir.clone()).unwrap();
+    let kc = open_device_keychains(&rec_dir).unwrap();
+    store_owner_secret_key(&kc, fx.group_id, &fx.owner_sk).unwrap();
+    store_owner_kem_keypair(&kc, fx.group_id, &old_owner_kem).unwrap();
+    store_device_hybrid_kem(&kc, fx.group_id, &fx.initial_device_kem).unwrap();
+    store_pen_gmk(&kc, fx.group_id, &fx.gmk).unwrap();
+    let mut rec = PenClientRecord::new_active(
+        fx.group_id,
+        fx.genesis_hash(),
+        "kemrot".to_owned(),
+        DEFAULT_PEN_APEX.to_owned(),
+        fx.initial_device_pk,
+        fx.owner_pk,
+        fx.rec_bundle.pk_recovery,
+        1,
+        1,
+        1,
+        fx.state.head_seq(),
+        fx.state.head_hash(),
+        reg_url,
+        Vec::new(),
+        Some(fx.directory.clone()),
+    );
+    rec.directory_seq = 1;
+    rec.record_verified_authority_head(&fx.state);
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&fx.state).unwrap();
+    drop(store);
+
+    let rec_ctx = CliContext {
+        state_dir: rec_dir.clone(),
+        using_default_state_dir: false,
+        json: true,
+        verbose: false,
+        allow_insecure_http: true,
+        password_file: None,
+        config: HogmanConfig::default(),
+    };
+    let mut io = ScriptedIo::non_interactive::<[&str; 0], &str>([]);
+    run_recover_with_io(
+        &rec_ctx,
+        RecoverCliOptions {
+            pen: "kemrot".to_owned(),
+            keep_devices: Vec::new(),
+            revoke: Vec::new(),
+            keep_all_others: true,
+            dry_run: false,
+            yes: true,
+            authority_log: None,
+            offline: false,
+            lock: false,
+            no_lock: false,
+            clear_retired_handles: false,
+        },
+        &fx.rec_bundle.phrase,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("recover RotateOwner succeeds");
+
+    let parsed: serde_json::Value = serde_json::from_str(io.outputs()).unwrap();
+    assert_eq!(parsed["next_owner_epoch"], 2);
+    assert_eq!(parsed["registry_synced"], true);
+
+    let rotated_owner_kem = load_owner_kem_keypair_opt(&kc, fx.group_id)
+        .unwrap()
+        .expect("recover must persist fresh owner_kem_key");
+    let rotated_owner_ek = rotated_owner_kem.public_key().unwrap();
+    let rotated_owner_ek_hash = compute_owner_ek_hash(&rotated_owner_ek).unwrap();
+    assert_ne!(
+        rotated_owner_ek, old_owner_ek,
+        "#4680 §2: RotateOwner MUST rotate away from the previous owner_kem"
+    );
+    assert_ne!(rotated_owner_ek_hash, old_owner_ek_hash);
+
+    let st_rot = registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(st_rot.owner_epoch(), 2);
+    assert_eq!(st_rot.owner_ek_hash(), Some(&rotated_owner_ek_hash));
+    let store_after = ClientStore::open(rec_dir).unwrap();
+    assert_eq!(
+        store_after
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .owner_ek
+            .as_ref(),
+        Some(&rotated_owner_ek)
+    );
+
+    registry.shutdown().await;
 }

@@ -78,3 +78,4 @@ hyper-util.workspace = true
 rcgen.workspace = true
 rustls-pki-types.workspace = true
 tokio-rustls.workspace = true
+hogman-dag = { workspace = true, features = ["test-support"] }

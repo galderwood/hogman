@@ -27,7 +27,7 @@ use hogman_dag::names::validate_pen_slug;
 use hogman_net::stream::validate_stream_service_slug;
 use serde::{Deserialize, Serialize};
 
-use crate::state::read_private_file_bounded_readonly;
+use hogman_client_core::state::read_private_file_bounded_readonly;
 
 /// Filename of the isolated opt-in developer API config inside `<state_dir>`.
 pub const DEVELOPER_API_CONFIG_FILENAME: &str = "developer_api.json";

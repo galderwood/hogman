@@ -111,6 +111,16 @@ pub enum GameProtocol {
     TcpAndUdp,
 }
 
+impl From<hogman_dag::GameProtocol> for GameProtocol {
+    fn from(v: hogman_dag::GameProtocol) -> Self {
+        match v {
+            hogman_dag::GameProtocol::Tcp => Self::Tcp,
+            hogman_dag::GameProtocol::Udp => Self::Udp,
+            hogman_dag::GameProtocol::TcpUdp => Self::TcpAndUdp,
+        }
+    }
+}
+
 /// Configuration for a local direct-only game port tunnel.
 #[derive(Debug, Clone)]
 pub struct GameTunnelConfig {

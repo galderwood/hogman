@@ -7,14 +7,12 @@
 //!   periodic reconciliation loop
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
-mod api_dial;
+use hogman_api_server::{api_dial, api_server, developer_api_config, events};
+
 mod api_dial_adapter;
 mod api_pobox;
-mod api_server;
 mod autorenew;
 mod connects;
-mod developer_api_config;
-mod events;
 mod hosting;
 mod inbound_router;
 mod ipc;
@@ -34,8 +32,6 @@ mod ops_daemon_tests;
 mod phase_b1_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod wake_tests;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -93,7 +89,8 @@ pub use ipc::{
     MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
     MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_CONCURRENT_TUI_EVENT_STREAMS,
     MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
-    MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry, connect_game_via_daemon_ipc,
+    MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry, ValidatedWakeNotifyRequest,
+    connect_game_via_daemon_ipc,
     connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
     connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
     list_connects_via_daemon_ipc, list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc,
@@ -101,7 +98,7 @@ pub use ipc::{
     receive_list_via_daemon_ipc, receive_listen_via_daemon_ipc, receive_set_enabled_via_daemon_ipc,
     reload_connects_via_daemon_ipc, reload_pen_config_via_daemon_ipc,
     reload_streams_via_daemon_ipc, start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc,
-    validate_pen_config_via_daemon_ipc,
+    validate_pen_config_via_daemon_ipc, validate_wake_notify_fields,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use inbound_router::{
@@ -127,9 +124,10 @@ pub use snapshots::{
 };
 pub use sync_loop::{
     AUTO_REPUBLISH_BACKOFF_INITIAL, AUTO_REPUBLISH_BACKOFF_MAX, AUTO_REPUBLISH_JITTER_MAX,
-    AUTO_REPUBLISH_JITTER_MIN, AutoRepublishTiming, MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser,
+    AUTO_REPUBLISH_JITTER_MIN, AutoRepublishTiming, MAX_SSE_FRAME_BYTES, PoboxWake, SseEvent,
+    SseLineParser, handle_pobox_wake_with_bus,
 };
-pub(crate) use sync_loop::start_standalone_pobox_sync;
+pub use sync_loop::{StandalonePoboxSyncHandle, start_standalone_pobox_sync};
 pub use wake_dispatch::{
     MAX_WAKE_CONCURRENT_TASKS, MAX_WAKE_QUEUE_ENTRIES, MAX_WAKE_TIMERS,
     WAKE_TRAILING_JITTER_MAX_SECS, WAKE_TRANSIENT_RETRY_DELAY, WakeDispatcher,

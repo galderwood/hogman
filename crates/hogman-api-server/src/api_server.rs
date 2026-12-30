@@ -59,27 +59,30 @@ use hogman_dag::{
     AuthorityState, Ed25519PublicKey, GroupId, LogOp, normalize_member_handle,
 };
 
-#[cfg(unix)]
-use crate::native_host::{NativeHostError, bind_hardened_unix_listener};
-use crate::ops::pobox::{
+use hogman_client_core::cert_status::{
+    ShareCertStatus, default_cert_status_path, load_cert_status_file_optional,
+};
+use hogman_client_core::pobox_query::{
     RecipientTarget, parse_msg_id_hex, query_local_messages, query_local_shouts,
 };
-use crate::ops::{
-    ShareCertStatus, default_cert_status_path, default_shares_file_path,
-    format_short_device_fingerprint, load_cert_status_file_optional, resolve_effective_pen_shares,
-    resolve_effective_stream_services, unix_now_secs,
+use hogman_client_core::share_query::{
+    default_shares_file_path, format_short_device_fingerprint, resolve_effective_pen_shares,
+    resolve_effective_stream_services,
 };
-use crate::state::{
+use hogman_client_core::state::{
     AgentResultEnvelope, ClientStore, PenClientRecord, PenLifecycleStatus, ValidatedAuthorityCache,
     delete_agent_result, list_agent_results_filtered, list_inbox_entries_in_dir,
     list_sealed_secrets_in_dir, validate_agent_result_app, validate_agent_result_content_type,
 };
+use hogman_client_core::unix_now_secs;
+#[cfg(unix)]
+use hogman_client_core::unix_sock::{UnixSocketError, bind_hardened_unix_listener};
 
 #[cfg(unix)]
-use super::api_dial::unlink_owned_socket;
-use super::api_pobox::{ApiPoboxSender, ApiProxyPortLookup};
-use super::developer_api_config::{DeveloperApiConfig, PenAllowMatch};
-use super::events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEventBus, format_directory_etag};
+use crate::api_dial::unlink_owned_socket;
+use crate::api_traits::{ApiPoboxSender, ApiProxyPortLookup};
+use crate::developer_api_config::{DeveloperApiConfig, PenAllowMatch};
+use crate::events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEventBus, format_directory_etag};
 
 /// Subdirectory inside `<state_dir>` isolating `api.sock` for `:ro` container bind-mounts.
 pub const API_SOCKET_DIR_NAME: &str = "api";
@@ -237,7 +240,7 @@ impl ApiRateLimiter {
 ///
 /// Compile-time invariant (`#5608`): contains ZERO keychain handles (`KeychainStore`,
 /// `LocalFileKeychain`, `KeychainSlot`) and ZERO references to `DaemonInner` or Owner ops.
-pub(crate) struct ApiServerState {
+pub struct ApiServerState {
     pub(crate) state_dir: PathBuf,
     pub(crate) store_lock: Arc<Mutex<()>>,
     pub(crate) authority_cache: Arc<ValidatedAuthorityCache>,
@@ -257,7 +260,7 @@ pub(crate) struct ApiServerState {
 impl ApiServerState {
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         state_dir: PathBuf,
         store_lock: Arc<Mutex<()>>,
         authority_cache: Arc<ValidatedAuthorityCache>,
@@ -833,7 +836,7 @@ async fn handle_get_status(state: &ApiServerState) -> Result<Response<ApiBody>, 
     Ok(json_response(
         StatusCode::OK,
         &serde_json::json!({
-            "version": crate::CRATE_VERSION,
+            "version": env!("CARGO_PKG_VERSION"),
             "healthy": true,
             "dial_socket_available": state.dial_socket_available,
             "allowed_active_pens": pens.len(),
@@ -1693,7 +1696,8 @@ fn unlink_if_socket(path: &Path) {
 /// owner-only directory (`<state_dir>/api/`), atomically renamed into place so Linux `:ro`
 /// container bind-mounts of `<state_dir>/api` survive daemon restarts.
 #[cfg(unix)]
-pub(crate) struct BoundApiSocket {
+#[derive(Debug)]
+pub struct BoundApiSocket {
     socket_path: PathBuf,
     listener: Option<tokio::net::UnixListener>,
     expected_uid: u32,
@@ -1701,7 +1705,7 @@ pub(crate) struct BoundApiSocket {
 
 #[cfg(unix)]
 impl BoundApiSocket {
-    pub(crate) fn bind(socket_path: PathBuf) -> Result<Self, NativeHostError> {
+    pub fn bind(socket_path: PathBuf) -> Result<Self, UnixSocketError> {
         let (listener, expected_uid) = bind_hardened_unix_listener(&socket_path)?;
         Ok(Self {
             socket_path,
@@ -1722,7 +1726,7 @@ impl Drop for BoundApiSocket {
 
 /// Opt-in local `<state_dir>/api/api.sock` HTTP/JSON daemon server.
 #[cfg(unix)]
-pub(crate) struct UnixDeveloperApiServer {
+pub struct UnixDeveloperApiServer {
     socket_path: PathBuf,
     cancel: CancellationToken,
     accept_task: Option<JoinHandle<()>>,
@@ -1739,7 +1743,7 @@ impl fmt::Debug for UnixDeveloperApiServer {
 
 #[cfg(unix)]
 impl UnixDeveloperApiServer {
-    pub(crate) fn start(mut bound: BoundApiSocket, state: Arc<ApiServerState>) -> Self {
+    pub fn start(mut bound: BoundApiSocket, state: Arc<ApiServerState>) -> Self {
         let socket_path = bound.socket_path.clone();
         let listener = bound
             .listener
@@ -1836,7 +1840,7 @@ impl UnixDeveloperApiServer {
         }
     }
 
-    pub(crate) async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) {
         self.cancel.cancel();
         if let Some(task) = self.accept_task.take() {
             let _ = task.await;
@@ -1907,8 +1911,8 @@ mod tests {
             WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
         };
 
-        use super::super::api_pobox::ApiBoxFuture;
-        use crate::ops::pobox::{SendDirectOutcome, SendShoutOutcome};
+        use crate::api_traits::ApiBoxFuture;
+        use hogman_client_core::pobox_query::{SendDirectOutcome, SendShoutOutcome};
 
         struct CountingPoboxSender {
             dm_calls: AtomicUsize,
@@ -2242,7 +2246,7 @@ mod tests {
             "open_pobox_door",
         ];
 
-        // 1. `daemon/api_server.rs`
+        // 1. `api_server.rs`
         let prod_server_code = strip_tests_and_comments(include_str!("api_server.rs"));
         for forbidden in strict_forbidden {
             assert!(
@@ -2251,41 +2255,7 @@ mod tests {
             );
         }
 
-        // 2. `daemon/api_pobox.rs` narrow adapter (permitted strictly `HotKeychain` device/GMK access;
-        //    zero KeychainStore/LocalFileKeychain/OwnerKeyVault/DeviceKeychains/Owner/recovery ops)
-        let prod_pobox_code = strip_tests_and_comments(include_str!("api_pobox.rs"));
-        for forbidden in [
-            "KeychainStore",
-            "LocalFileKeychain",
-            "KeychainSlot",
-            "OwnerKeyVault",
-            "OwnerKeyVaultStore",
-            "open_owner_vault",
-            "DeviceKeychains",
-            "open_device_keychains",
-            "OwnerUnlockContext",
-            "Hgo1",
-            "HGO1",
-            "argon2",
-            "owner_key",
-            "pending_owner_key",
-            "owner_kem_key",
-            "load_owner_secret_key",
-            "sk_owner",
-            "sk_recovery",
-            "recovery",
-            "sync_pen_lock_free",
-            "kick_device",
-            "approve_",
-            "open_pobox_door",
-        ] {
-            assert!(
-                !prod_pobox_code.contains(forbidden),
-                "api_pobox.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
-            );
-        }
-
-        // 3. `daemon/api_dial.rs` (100% free of DaemonInner, ClientStore, store_lock, keychain, Owner ops)
+        // 2. `api_dial.rs` (100% free of DaemonInner, ClientStore, store_lock, keychain, Owner ops)
         let prod_dial_code = strip_tests_and_comments(include_str!("api_dial.rs"));
         for forbidden in strict_forbidden
             .into_iter()
@@ -2297,29 +2267,39 @@ mod tests {
             );
         }
 
-        // 4. `daemon/api_dial_adapter.rs` (narrow Weak<DaemonInner> adapter: zero ClientStore, store_lock, keychain, Owner ops)
-        let prod_dial_adapter_code =
-            strip_tests_and_comments(include_str!("api_dial_adapter.rs"));
+        // 3. `api_traits.rs` (narrow traits only: zero DaemonInner, ClientStore, store_lock, keychain, Owner ops)
+        let prod_traits_code = strip_tests_and_comments(include_str!("api_traits.rs"));
         for forbidden in strict_forbidden
             .into_iter()
-            .chain(["ClientStore", "store_lock"])
+            .chain(["DaemonInner", "ClientStore", "store_lock"])
         {
             assert!(
-                !prod_dial_adapter_code.contains(forbidden),
-                "api_dial_adapter.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+                !prod_traits_code.contains(forbidden),
+                "api_traits.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
 
-        // 5. `daemon/wake_dispatch.rs` (zero keychain handles, zero DaemonInner, zero ClientStore::open, zero store_lock, zero Owner ops)
-        let prod_wake_dispatch_code =
-            strip_tests_and_comments(include_str!("wake_dispatch.rs"));
+        // 4. `developer_api_config.rs` (isolated config only: zero DaemonInner, ClientStore, store_lock, keychain, Owner ops)
+        let prod_cfg_code = strip_tests_and_comments(include_str!("developer_api_config.rs"));
         for forbidden in strict_forbidden
             .into_iter()
-            .chain(["DaemonInner", "store_lock"])
+            .chain(["DaemonInner", "ClientStore", "store_lock"])
         {
             assert!(
-                !prod_wake_dispatch_code.contains(forbidden),
-                "wake_dispatch.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+                !prod_cfg_code.contains(forbidden),
+                "developer_api_config.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
+
+        // 5. `events.rs` (metadata-only event bus: zero DaemonInner, ClientStore, store_lock, keychain, Owner ops)
+        let prod_events_code = strip_tests_and_comments(include_str!("events.rs"));
+        for forbidden in strict_forbidden
+            .into_iter()
+            .chain(["DaemonInner", "ClientStore", "store_lock"])
+        {
+            assert!(
+                !prod_events_code.contains(forbidden),
+                "events.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
     }
@@ -2327,8 +2307,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn v0215_api_members_exposes_phase_b_member_id_retired_handles_and_members_can_host() {
-        use super::super::api_pobox::ApiBoxFuture;
-        use crate::ops::pobox::{RecipientTarget, SendDirectOutcome, SendShoutOutcome};
+        use crate::api_traits::ApiBoxFuture;
+        use hogman_client_core::pobox_query::{RecipientTarget, SendDirectOutcome, SendShoutOutcome};
         use http_body_util::BodyExt as _;
         use hogman_dag::{
             AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash,

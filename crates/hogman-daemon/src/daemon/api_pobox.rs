@@ -13,13 +13,12 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex;
 
+use hogman_api_server::api_traits::{ApiBoxFuture, ApiPoboxSender, ApiProxyPortLookup};
 use hogman_dag::pobox::MailBody;
 use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
 
@@ -36,44 +35,6 @@ use crate::state::{ClientStore, HotKeychain, ValidatedAuthorityCache, open_hot_k
 
 use super::runtime::DaemonInner;
 use super::wake_dispatch::WakeDispatcher;
-
-pub(crate) type ApiBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Narrow, non-owner PO Box send interface given to `ApiServerState`.
-pub(crate) trait ApiPoboxSender: Send + Sync {
-    fn send_text_dm<'a>(
-        &'a self,
-        group_id: GroupId,
-        target: RecipientTarget,
-        text: String,
-    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
-
-    fn send_agent_result<'a>(
-        &'a self,
-        group_id: GroupId,
-        recipient_device: Ed25519PublicKey,
-        app: String,
-        content_type: String,
-        body: Vec<u8>,
-    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
-
-    fn send_shout<'a>(
-        &'a self,
-        group_id: GroupId,
-        text: String,
-    ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>>;
-}
-
-/// Narrow read-only proxy-port and active-slug lookup interface given to `ApiServerState`.
-pub(crate) trait ApiProxyPortLookup: Send + Sync {
-    fn active_proxy_ports(&self) -> ApiBoxFuture<'_, HashMap<GroupId, u16>>;
-
-    /// Returns the set of `pen_slug`s currently shared by more than one active pen so
-    /// unfiltered `/v1/events` can fail closed on slug-only allowlist collisions (`Sec P1-2`).
-    fn colliding_pen_slugs(&self) -> ApiBoxFuture<'_, HashSet<String>> {
-        Box::pin(async { HashSet::new() })
-    }
-}
 
 /// Live [`ApiProxyPortLookup`] backed by a weak reference to [`DaemonInner`].
 pub(crate) struct DaemonApiProxyPorts {
@@ -276,5 +237,110 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
             // Hardcoded `pinned = false`: pinned shouts are Owner-only and forbidden over api.sock.
             send_shout(&client, &sk_device, &state, &gmk, &text, false, unix_now_secs()).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn compile_time_sk_owner_isolation_5608_daemon_adapters_source_audit() {
+        let strip_tests_and_comments = |src: &str| -> String {
+            let prod = src
+                .find("#[cfg(test)]\nmod tests")
+                .map_or(src, |idx| &src[..idx]);
+            prod.lines()
+                .filter(|l| !l.trim().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let strict_forbidden = [
+            "KeychainStore",
+            "LocalFileKeychain",
+            "KeychainSlot",
+            "HotKeychain",
+            "HotKeychainStore",
+            "open_hot_keychain",
+            "OwnerKeyVault",
+            "OwnerKeyVaultStore",
+            "open_owner_vault",
+            "DeviceKeychains",
+            "open_device_keychains",
+            "OwnerUnlockContext",
+            "Hgo1",
+            "HGO1",
+            "argon2",
+            "ClientStore::open(",
+            "sync_pen_lock_free",
+            "owner_key",
+            "load_owner_secret_key",
+            "sk_owner",
+            "sk_recovery",
+            "kick_device",
+            "approve_",
+            "open_pobox_door",
+        ];
+
+        // 1. `daemon/api_pobox.rs` narrow adapter (permitted strictly `HotKeychain` device/GMK
+        //    access; zero KeychainStore/LocalFileKeychain/OwnerKeyVault/DeviceKeychains/Owner ops)
+        let prod_pobox_code = strip_tests_and_comments(include_str!("api_pobox.rs"));
+        for forbidden in [
+            "KeychainStore",
+            "LocalFileKeychain",
+            "KeychainSlot",
+            "OwnerKeyVault",
+            "OwnerKeyVaultStore",
+            "open_owner_vault",
+            "DeviceKeychains",
+            "open_device_keychains",
+            "OwnerUnlockContext",
+            "Hgo1",
+            "HGO1",
+            "argon2",
+            "owner_key",
+            "pending_owner_key",
+            "owner_kem_key",
+            "load_owner_secret_key",
+            "sk_owner",
+            "sk_recovery",
+            "recovery",
+            "sync_pen_lock_free",
+            "kick_device",
+            "approve_",
+            "open_pobox_door",
+        ] {
+            assert!(
+                !prod_pobox_code.contains(forbidden),
+                "api_pobox.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
+
+        // 2. `daemon/api_dial_adapter.rs` (narrow Weak<DaemonInner> adapter: zero ClientStore,
+        //    store_lock, keychain, Owner ops)
+        let prod_dial_adapter_code =
+            strip_tests_and_comments(include_str!("api_dial_adapter.rs"));
+        for forbidden in strict_forbidden
+            .into_iter()
+            .chain(["ClientStore", "store_lock"])
+        {
+            assert!(
+                !prod_dial_adapter_code.contains(forbidden),
+                "api_dial_adapter.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
+
+        // 3. `daemon/wake_dispatch.rs` (zero keychain handles, zero DaemonInner, zero
+        //    ClientStore::open, zero store_lock, zero Owner ops)
+        let prod_wake_dispatch_code =
+            strip_tests_and_comments(include_str!("wake_dispatch.rs"));
+        for forbidden in strict_forbidden
+            .into_iter()
+            .chain(["DaemonInner", "store_lock"])
+        {
+            assert!(
+                !prod_wake_dispatch_code.contains(forbidden),
+                "wake_dispatch.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
     }
 }

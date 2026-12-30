@@ -367,7 +367,7 @@ const POBOX_WAKE_SHOUT: u8 = 0b10;
 
 /// PO Box lane wakeup classified from a signed SSE frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PoboxWake {
+pub enum PoboxWake {
     Direct,
     Shout,
     Both,
@@ -606,8 +606,9 @@ async fn hydrate_standalone_pen_directory_best_effort(
     }
 }
 
-#[cfg(test)]
-pub(super) async fn handle_pobox_wake_with_bus(
+/// Drains local PO Box lanes for `group_id` on an explicit wakeup and publishes
+/// metadata-only [`DaemonEvent`]s onto `event_bus`.
+pub async fn handle_pobox_wake_with_bus(
     state_dir: &std::path::Path,
     group_id: &GroupId,
     registry_url: &Url,
@@ -1291,7 +1292,8 @@ fn spawn_pen_sse_watcher_inner(
 
 /// Background handle owning standalone SSE + startup/reconnect/periodic PO Box sync tasks
 /// for `hogman inbox --watch --standalone` (all tasks abort cleanly on [`Drop`]).
-pub(crate) struct StandalonePoboxSyncHandle {
+#[derive(Debug)]
+pub struct StandalonePoboxSyncHandle {
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -1309,7 +1311,7 @@ impl Drop for StandalonePoboxSyncHandle {
 /// reconnect drain + live `pobox_*` wakes, and periodic tick drain) publishing metadata-only
 /// [`DaemonEvent`]s onto `event_bus`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start_standalone_pobox_sync(
+pub fn start_standalone_pobox_sync(
     state_dir: PathBuf,
     group_id: GroupId,
     registry_url: Url,

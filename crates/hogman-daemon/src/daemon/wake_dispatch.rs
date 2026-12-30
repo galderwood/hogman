@@ -164,17 +164,39 @@ impl WakeDispatcher {
         event_bus: DaemonEventBus,
         cancel: CancellationToken,
     ) -> Self {
-        Self::new_with_config(
+        Self::new_with_executor(
             state_dir,
             authority_cache,
             event_bus,
             Arc::new(LiveWakeHttpExecutor),
             cancel,
+            WAKE_TRAILING_JITTER_MAX_SECS,
+            WAKE_TRANSIENT_RETRY_DELAY,
+        )
+    }
+
+    /// Creates a [`WakeDispatcher`] using the standard Design v2.1 §7 concurrency/queue/timer
+    /// bounds and caller-supplied [`WakeHttpExecutor`] + trailing/retry timings.
+    pub(crate) fn new_with_executor(
+        state_dir: PathBuf,
+        authority_cache: Arc<ValidatedAuthorityCache>,
+        event_bus: DaemonEventBus,
+        executor: Arc<dyn WakeHttpExecutor>,
+        cancel: CancellationToken,
+        trailing_jitter_max_secs: u64,
+        transient_retry_delay: Duration,
+    ) -> Self {
+        Self::new_with_config(
+            state_dir,
+            authority_cache,
+            event_bus,
+            executor,
+            cancel,
             MAX_WAKE_CONCURRENT_TASKS,
             MAX_WAKE_QUEUE_ENTRIES,
             MAX_WAKE_TIMERS,
-            WAKE_TRAILING_JITTER_MAX_SECS,
-            WAKE_TRANSIENT_RETRY_DELAY,
+            trailing_jitter_max_secs,
+            transient_retry_delay,
             Arc::new(crate::ops::unix_now_secs),
         )
     }

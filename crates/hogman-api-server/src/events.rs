@@ -15,8 +15,8 @@ use hogman_dag::{AuthorityState, DirectorySnapshot, Ed25519PublicKey, GroupId, H
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::ops::ResolvedShareRoute;
-use crate::state::PenClientRecord;
+use hogman_client_core::share_query::{ResolvedShareRoute, resolve_effective_stream_services};
+use hogman_client_core::state::PenClientRecord;
 
 /// Bounded capacity of the daemon's in-memory broadcast event bus (`§3.4`).
 pub const DAEMON_EVENT_BUS_CAPACITY: usize = 64;
@@ -367,7 +367,7 @@ impl DaemonEventBus {
 /// deterministically diffs membership, directory ETag, and resolved shares to emit
 /// [`DaemonEvent`]s without spurious duplicates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PenEventSnapshot {
+pub struct PenEventSnapshot {
     pub pen_slug: String,
     pub group_id_hex: String,
     pub owner_epoch: u64,
@@ -382,7 +382,7 @@ pub(super) struct PenEventSnapshot {
 }
 
 impl PenEventSnapshot {
-    pub(super) fn capture(
+    pub fn capture(
         rec: &PenClientRecord,
         authority: Option<&AuthorityState>,
         resolved_shares: &[ResolvedShareRoute],
@@ -419,7 +419,7 @@ impl PenEventSnapshot {
 
         let mut stream_services = BTreeMap::new();
         if let Some(st) = authority {
-            for svc in crate::ops::resolve_effective_stream_services(st, rec) {
+            for svc in resolve_effective_stream_services(st, rec) {
                 stream_services.insert(
                     (svc.host_peer_id, svc.slug),
                     (svc.http_identity, svc.allow_relay),
@@ -442,7 +442,7 @@ impl PenEventSnapshot {
 
 /// Computes the deterministic sequence of [`DaemonEvent`]s representing transitions from `prev`
 /// to `next`.
-pub(super) fn diff_pen_event_snapshots(
+pub fn diff_pen_event_snapshots(
     prev: &PenEventSnapshot,
     next: &PenEventSnapshot,
 ) -> Vec<DaemonEvent> {
@@ -552,7 +552,7 @@ pub(super) fn diff_pen_event_snapshots(
 }
 
 /// Helper building a [`DaemonEvent::PenRevoked`] event.
-pub(super) fn pen_revoked_event(
+pub fn pen_revoked_event(
     pen_slug: impl Into<String>,
     group_id: &GroupId,
     reason: impl Into<String>,

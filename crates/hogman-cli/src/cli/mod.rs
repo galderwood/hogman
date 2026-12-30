@@ -33,6 +33,8 @@ pub(crate) mod wake;
 pub(crate) mod ops_cli_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake_tests;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -69,8 +71,6 @@ pub use pen::{
     resolve_init_prompts_with_proposal_io,
 };
 pub use runtime::run_native_host_multicall;
-#[cfg(test)]
-pub(crate) use runtime::spawn_native_snapshot_watcher;
 pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use status::{

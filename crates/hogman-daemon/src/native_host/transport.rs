@@ -1,17 +1,22 @@
 //! Owner-verified local daemon IPC transports (Unix `0600` domain socket server/client
 //! and Windows authenticated owner-only local named-pipe server/client).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hogman_dag::GroupId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+use crate::state::ClientStore;
 
 use super::{DaemonSnapshotSource, NativeHostError, NativeHostSnapshot, SnapshotFuture};
 
@@ -122,6 +127,110 @@ pub fn daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSourc
             sock_path.to_string_lossy().into_owned(),
         ))
     }
+}
+
+/// Maps active (`up && port >= 1024`) entries from a live [`NativeHostSnapshot`] onto
+/// `ClientStore` pen [`GroupId`]s so callers reflect live running daemon proxies.
+pub fn proxy_ports_from_native_snapshot(
+    store: &ClientStore,
+    snap: &NativeHostSnapshot,
+) -> HashMap<GroupId, u16> {
+    let mut ports = HashMap::new();
+    for rec in store.list_pens() {
+        if let Some(entry) = snap
+            .pens
+            .iter()
+            .find(|e| e.up && e.port >= 1024 && e.pen == rec.pen_slug && e.apex == rec.pen_apex)
+        {
+            ports.insert(rec.group_id, entry.port);
+        }
+    }
+    ports
+}
+
+fn format_native_host_ipc_error(err: NativeHostError) -> String {
+    match err {
+        NativeHostError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => "timed out".to_owned(),
+            std::io::ErrorKind::ConnectionRefused => "connection refused (stale socket)".to_owned(),
+            std::io::ErrorKind::NotFound => "daemon socket not found".to_owned(),
+            _ => io_err.to_string(),
+        },
+        NativeHostError::InvalidSnapshot(msg) | NativeHostError::InsecureDaemonSocket(msg) => msg,
+        other => other.to_string(),
+    }
+}
+
+/// Queries the running daemon over `source` with a bounded timeout, returning an explicit error
+/// string when the IPC call times out or fails instead of silently discarding errors.
+pub async fn fetch_live_daemon_proxy_ports(
+    store: &ClientStore,
+    source: &dyn DaemonSnapshotSource,
+) -> Result<HashMap<GroupId, u16>, String> {
+    match tokio::time::timeout(Duration::from_secs(5), source.fetch_snapshot()).await {
+        Ok(Ok(snap)) => Ok(proxy_ports_from_native_snapshot(store, &snap)),
+        Ok(Err(err)) => Err(format_native_host_ipc_error(err)),
+        Err(_) => Err("timed out".to_owned()),
+    }
+}
+
+/// Spawns a polling watcher that periodically fetches [`NativeHostSnapshot`] from `source`
+/// and forwards changed snapshots over a [`watch::Receiver`] until `cancel` fires.
+pub async fn spawn_native_snapshot_watcher(
+    source: Arc<dyn DaemonSnapshotSource>,
+    poll_interval: Duration,
+    cancel: CancellationToken,
+) -> (watch::Receiver<NativeHostSnapshot>, JoinHandle<()>) {
+    let mut last_err_msg: Option<String> = None;
+    let initial = match source.fetch_snapshot().await {
+        Ok(snap) => snap,
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::warn!(
+                error = %msg,
+                "initial native-host daemon snapshot fetch failed; starting with empty snapshot"
+            );
+            last_err_msg = Some(msg);
+            NativeHostSnapshot::v2(Vec::new())
+        }
+    };
+    let (tx, rx) = watch::channel(initial);
+    let interval_dur = poll_interval.max(Duration::from_millis(50));
+
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval_dur);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    match source.fetch_snapshot().await {
+                        Ok(next_snap) => {
+                            last_err_msg = None;
+                            if next_snap != *tx.borrow() {
+                                let _ = tx.send(next_snap);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if last_err_msg.as_deref() != Some(msg.as_str()) {
+                                tracing::warn!(
+                                    error = %msg,
+                                    "native-host daemon snapshot poll failed"
+                                );
+                                last_err_msg = Some(msg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    (rx, handle)
 }
 
 /// Read-only daemon snapshot client that verifies `0600` ownership + `peer_cred()` UID

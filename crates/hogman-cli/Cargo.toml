@@ -25,44 +25,33 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-arc-swap.workspace = true
 aws-lc-rs = { workspace = true, features = ["unstable"] }
 axum.workspace = true
 blake3.workspace = true
-bytes.workspace = true
-cap-std.workspace = true
-chacha20poly1305.workspace = true
-ciborium.workspace = true
 clap.workspace = true
 crossterm.workspace = true
-dashmap.workspace = true
 data-encoding.workspace = true
 hex.workspace = true
-hogman-acme.workspace = true
+hogman-api-server.workspace = true
 hogman-client-core.workspace = true
 hogman-client-ops.workspace = true
+hogman-daemon.workspace = true
 hogman-dag.workspace = true
 hogman-hostd = { path = "../hogman-hostd" }
 hogman-net = { workspace = true, features = ["portmapper"] }
 hogman-owner-keys.workspace = true
 http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 iroh.workspace = true
 jiff.workspace = true
 rand.workspace = true
 ratatui.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
-rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-socket2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "fs", "io-std", "process"] }
-tokio-rustls.workspace = true
 tokio-util.workspace = true
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse", "display"] }
 tracing.workspace = true
@@ -72,16 +61,20 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-rustix.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-hogman-darwin-proc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 hogman-win-proc.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
+ciborium.workspace = true
 futures-util.workspace = true
+hogman-acme.workspace = true
 hogman-client-ops = { workspace = true, features = ["test-support"] }
 hogman-test-support.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 rcgen.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true

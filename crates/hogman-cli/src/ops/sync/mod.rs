@@ -362,6 +362,49 @@ pub async fn sync_pen_once(
             &mut state,
         ))
         .await;
+        if !outcome.revoked
+            && !outcome.frozen
+            && !outcome.pending_delete
+            && !outcome.registry_access_denied
+            && outcome.gmk_unwrap_ok
+        {
+            // Synchronous immediate republish (zero jitter) when this active host holds
+            // unpublished local `shares.json`/`streams.json` for `state.gmk_epoch()` (`#6481`, `#6485`).
+            // Uses strictly `&dyn HotKeychainStore` (ZERO `sk_owner` access) and sanitized logs.
+            match crate::ops::auto_republish_local_host_shares_for_sync(
+                store,
+                keychain,
+                &state,
+                &prepared.target_registry,
+                prepared.proxy_url.as_ref(),
+                prepared.allow_insecure_http,
+            )
+            .await
+            {
+                Ok(crate::ops::AutoRepublishHostSharesOutcome::Republished {
+                    gmk_epoch,
+                    entry_count,
+                    ..
+                }) => {
+                    tracing::info!(
+                        group_id = %outcome.group_id.to_hex(),
+                        pen_slug = %outcome.pen_slug,
+                        gmk_epoch,
+                        entry_count,
+                        "republished local host shares for current GMK epoch during sync"
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!(
+                        group_id = %outcome.group_id.to_hex(),
+                        pen_slug = %outcome.pen_slug,
+                        gmk_epoch = state.gmk_epoch(),
+                        "deferred automatic host-shares republish during sync"
+                    );
+                }
+            }
+        }
     }
     Ok(outcome)
 }

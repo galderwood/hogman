@@ -156,6 +156,9 @@ struct MockPen {
     directory: Option<(u64, u64, u64, Vec<u8>)>,
     /// `host_pubkey -> (gmk_epoch, shares_seq, canonical_cbor)`
     host_shares: HashMap<Ed25519PublicKey, (u64, u64, Vec<u8>)>,
+    /// Total `PUT /v2/pens/{group_id}/host-shares/{host_pubkey}` requests received for this pen
+    /// (counted before fault/auth rejection so tests can assert exact attempt counts).
+    put_host_shares_attempts: usize,
     revocation_acks: HashMap<Ed25519PublicKey, (i64, Vec<u8>)>,
     admission_voucher: Option<SignupAdmissionVoucher>,
     plan_tier: String,
@@ -406,6 +409,16 @@ impl MockRegistry {
             .pens
             .get(&group_id)
             .map_or(0, |p| p.host_shares.len())
+    }
+
+    /// Returns total `PUT /v2/pens/{group_id}/host-shares/*` attempts received for `group_id`.
+    pub fn put_host_shares_attempts(&self, group_id: GroupId) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .pens
+            .get(&group_id)
+            .map_or(0, |p| p.put_host_shares_attempts)
     }
 
     /// Forces all currently open SSE `/watch` connections on `group_id` to terminate cleanly
@@ -1005,6 +1018,7 @@ async fn handle_create_pen(
             checkpoints: HashMap::new(),
             directory: None,
             host_shares: HashMap::new(),
+            put_host_shares_attempts: 0,
             revocation_acks: HashMap::new(),
             admission_voucher: req.admission_voucher,
             plan_tier,
@@ -1658,6 +1672,9 @@ async fn handle_put_host_shares(
         Ok(b) => Ed25519PublicKey(b),
         Err(r) => return r,
     };
+    if let Some(pen) = st.inner.lock().unwrap().pens.get_mut(&group_id) {
+        pen.put_host_shares_attempts = pen.put_host_shares_attempts.saturating_add(1);
+    }
     if body.len() > MAX_HOST_SHARES_HTTP_BODY_BYTES {
         return err_resp(
             StatusCode::PAYLOAD_TOO_LARGE,

@@ -41,6 +41,168 @@ pub(super) const SSE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum idle interval without receiving any SSE chunk/keepalive before reconnecting (`CC-08`).
 pub(super) const SSE_IDLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Minimum anti-thundering-herd jitter delay before automatic post-GMK-rotation
+/// `SignedHostShares` republish (`2 s`, `#6485` #3).
+pub const AUTO_REPUBLISH_JITTER_MIN: Duration = Duration::from_secs(2);
+
+/// Maximum anti-thundering-herd jitter delay before automatic post-GMK-rotation
+/// `SignedHostShares` republish (`45 s`, `#6485` #3).
+pub const AUTO_REPUBLISH_JITTER_MAX: Duration = Duration::from_secs(45);
+
+/// Initial exponential backoff on transient network errors during automatic
+/// `SignedHostShares` republish (`5 s`).
+pub const AUTO_REPUBLISH_BACKOFF_INITIAL: Duration = Duration::from_secs(5);
+
+/// Hard upper cap on exponential backoff during automatic `SignedHostShares` republish (`300 s`).
+pub const AUTO_REPUBLISH_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// Timing configuration for automatic post-GMK-rotation `SignedHostShares` republishing.
+///
+/// Production defaults spread re-PUTs across `2..=45 s` with `5 s -> 10 s -> ... -> 300 s`
+/// bounded backoff on transient failures; tests may override to `Duration::ZERO` via
+/// [`Self::zero_for_test`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoRepublishTiming {
+    pub jitter_min: Duration,
+    pub jitter_max: Duration,
+    pub backoff_initial: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Default for AutoRepublishTiming {
+    fn default() -> Self {
+        Self {
+            jitter_min: AUTO_REPUBLISH_JITTER_MIN,
+            jitter_max: AUTO_REPUBLISH_JITTER_MAX,
+            backoff_initial: AUTO_REPUBLISH_BACKOFF_INITIAL,
+            backoff_max: AUTO_REPUBLISH_BACKOFF_MAX,
+        }
+    }
+}
+
+impl AutoRepublishTiming {
+    /// Zero-jitter, fast-retry timing helper for deterministic tests.
+    pub const fn zero_for_test() -> Self {
+        Self {
+            jitter_min: Duration::ZERO,
+            jitter_max: Duration::ZERO,
+            backoff_initial: Duration::from_millis(25),
+            backoff_max: Duration::from_millis(200),
+        }
+    }
+
+    pub(crate) fn sample_jitter(&self) -> Duration {
+        use rand::RngExt;
+
+        let min_ms = u64::try_from(self.jitter_min.as_millis()).unwrap_or(u64::MAX);
+        let max_ms = u64::try_from(self.jitter_max.as_millis()).unwrap_or(u64::MAX);
+        if max_ms <= min_ms {
+            return Duration::from_millis(min_ms);
+        }
+        let sampled_ms = rand::rng().random_range(min_ms..=max_ms);
+        Duration::from_millis(sampled_ms)
+    }
+}
+
+/// Per-pen daemon in-memory scheduler and `(gmk_epoch, content_hash)` idempotency tracker for
+/// automatic post-GMK-rotation `SignedHostShares` republish (`#6481`, `#6485`).
+#[derive(Debug, Clone)]
+pub(crate) struct HostSharesAutoRepublishState {
+    timing: AutoRepublishTiming,
+    last_published: Option<(u64, [u8; 32])>,
+    pending: Option<(u64, [u8; 32], tokio::time::Instant)>,
+    backoff: Duration,
+    backoff_epoch: Option<u64>,
+}
+
+impl HostSharesAutoRepublishState {
+    pub(crate) fn new(timing: AutoRepublishTiming) -> Self {
+        Self {
+            timing,
+            last_published: None,
+            pending: None,
+            backoff: Duration::ZERO,
+            backoff_epoch: None,
+        }
+    }
+
+    /// Immediately clears all pending republish timers and backoff state (called on revocation,
+    /// host demotion, freeze, pending delete, pen removal, or empty local shares/streams).
+    pub(crate) fn clear_pending_and_backoff(&mut self) {
+        self.pending = None;
+        self.backoff = Duration::ZERO;
+        self.backoff_epoch = None;
+    }
+
+    /// Records that `(gmk_epoch, content_hash)` is already published and up to date, clearing
+    /// any pending timer and resetting backoff.
+    pub(crate) fn record_published(&mut self, gmk_epoch: u64, content_hash: [u8; 32]) {
+        self.last_published = Some((gmk_epoch, content_hash));
+        self.pending = None;
+        self.backoff = Duration::ZERO;
+        self.backoff_epoch = None;
+    }
+
+    /// Returns `true` iff `(gmk_epoch, content_hash)` was already published in memory.
+    pub(crate) fn is_already_published(&self, gmk_epoch: u64, content_hash: [u8; 32]) -> bool {
+        self.last_published == Some((gmk_epoch, content_hash))
+    }
+
+    /// Schedules a randomized jittered republish for `(gmk_epoch, content_hash)` unless already
+    /// published or already scheduled for the identical tuple. Resets backoff cleanly when
+    /// `gmk_epoch` advances. Returns `Some(delay)` if newly scheduled, `None` if skipped/kept.
+    pub(crate) fn schedule_if_needed(
+        &mut self,
+        gmk_epoch: u64,
+        content_hash: [u8; 32],
+        now: tokio::time::Instant,
+    ) -> Option<Duration> {
+        if self.last_published == Some((gmk_epoch, content_hash)) {
+            self.pending = None;
+            return None;
+        }
+        if let Some((pend_ep, pend_hash, _)) = self.pending
+            && pend_ep == gmk_epoch
+            && pend_hash == content_hash
+        {
+            return None;
+        }
+        if self.backoff_epoch != Some(gmk_epoch) {
+            self.backoff = Duration::ZERO;
+            self.backoff_epoch = Some(gmk_epoch);
+        }
+        let jitter = self.timing.sample_jitter();
+        self.pending = Some((gmk_epoch, content_hash, now + jitter));
+        Some(jitter)
+    }
+
+    /// Records a transient network failure and schedules the next retry using bounded
+    /// exponential backoff (`5 s -> 10 s -> 20 s -> ... -> 300 s` cap).
+    pub(crate) fn record_transient_failure(
+        &mut self,
+        gmk_epoch: u64,
+        content_hash: [u8; 32],
+        now: tokio::time::Instant,
+    ) -> Duration {
+        let next_backoff = if self.backoff_epoch != Some(gmk_epoch) || self.backoff.is_zero() {
+            self.timing.backoff_initial
+        } else {
+            self.backoff
+                .saturating_mul(2)
+                .min(self.timing.backoff_max)
+        };
+        self.backoff = next_backoff;
+        self.backoff_epoch = Some(gmk_epoch);
+        self.pending = Some((gmk_epoch, content_hash, now + next_backoff));
+        next_backoff
+    }
+
+    /// Returns the next scheduled republish deadline, if any.
+    pub(crate) fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending.map(|(_, _, at)| at)
+    }
+}
+
 struct AbortOnDrop(JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -1937,5 +2099,75 @@ mod pobox_tests {
 
         srv_handle.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_shares_auto_republish_state_jitter_backoff_idempotency_and_clear() {
+        let timing = AutoRepublishTiming::default();
+        assert_eq!(timing.jitter_min, Duration::from_secs(2));
+        assert_eq!(timing.jitter_max, Duration::from_secs(45));
+        assert_eq!(timing.backoff_initial, Duration::from_secs(5));
+        assert_eq!(timing.backoff_max, Duration::from_secs(300));
+
+        // 1. Production jitter stays strictly within [2s, 45s].
+        for _ in 0..64 {
+            let j = timing.sample_jitter();
+            assert!(
+                j >= Duration::from_secs(2) && j <= Duration::from_secs(45),
+                "jitter out of bounds: {j:?}"
+            );
+        }
+
+        let now = tokio::time::Instant::now();
+        let hash_a = [0x11u8; 32];
+        let hash_b = [0x22u8; 32];
+        let mut st = HostSharesAutoRepublishState::new(timing);
+
+        // 2. First schedule produces a jittered deadline; repeat for same (epoch, hash) keeps it.
+        let delay1 = st
+            .schedule_if_needed(2, hash_a, now)
+            .expect("initial schedule must arm timer");
+        assert!(delay1 >= Duration::from_secs(2) && delay1 <= Duration::from_secs(45));
+        let first_deadline = st.next_deadline().expect("pending deadline set");
+        assert!(
+            st.schedule_if_needed(2, hash_a, now + Duration::from_secs(1))
+                .is_none(),
+            "duplicate schedule for identical (epoch, hash) must preserve original deadline"
+        );
+        assert_eq!(st.next_deadline(), Some(first_deadline));
+
+        // 3. Bounded exponential backoff: 5s -> 10s -> 20s -> 40s -> 80s -> 160s -> 300s -> 300s.
+        let expected_backoffs = [5, 10, 20, 40, 80, 160, 300, 300];
+        for secs in expected_backoffs {
+            let got = st.record_transient_failure(2, hash_a, now);
+            assert_eq!(got, Duration::from_secs(secs));
+        }
+
+        // 4. Epoch advance resets backoff cleanly.
+        assert!(st.schedule_if_needed(3, hash_a, now).is_some());
+        assert_eq!(
+            st.record_transient_failure(3, hash_a, now),
+            Duration::from_secs(5)
+        );
+
+        // 5. Recording success makes subsequent schedules for the same (epoch, hash) no-ops!
+        st.record_published(3, hash_a);
+        assert!(st.is_already_published(3, hash_a));
+        assert!(st.next_deadline().is_none());
+        assert!(st.schedule_if_needed(3, hash_a, now).is_none());
+        assert!(st.next_deadline().is_none());
+
+        // 6. Content change or epoch advance re-arms; clear_pending_and_backoff stops retries!
+        assert!(st.schedule_if_needed(3, hash_b, now).is_some());
+        assert!(st.next_deadline().is_some());
+        st.clear_pending_and_backoff();
+        assert!(st.next_deadline().is_none());
+        assert_eq!(
+            st.record_transient_failure(3, hash_b, now),
+            Duration::from_secs(5),
+            "clear_pending_and_backoff must reset backoff cleanly"
+        );
+        st.clear_pending_and_backoff();
+        assert!(st.next_deadline().is_none());
     }
 }

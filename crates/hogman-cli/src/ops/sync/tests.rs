@@ -1447,3 +1447,1038 @@ mod perf002_tests {
         h.shutdown();
     }
 }
+
+#[tokio::test]
+async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer_and_is_idempotent()
+    {
+        use hogman_dag::{GrantId, HostShareKind, IssueCertGrantOp, sign_acme_root_grant};
+        use hogman_hostd::config::{
+            GameProtocol, LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile,
+            LocalStreamSpec, LocalStreamsFile,
+        };
+
+        use crate::ops::{
+            default_shares_file_path, default_streams_file_path,
+            resolve_effective_connect_services, resolve_effective_pen_shares,
+            save_local_shares_file, sync_pen_once, unix_now_secs,
+        };
+
+        let mut fx = OwnerSyncFixture::setup().await;
+        let now = unix_now_secs();
+        let owner_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+
+        // Provision 3 non-owner devices (NONE of them hold `sk_owner`!):
+        // - Host B: active server (`is_host = true`) with local `shares.json` + `streams.json`
+        // - Victim C: member device that will be kicked to rotate GMK 1 -> 2
+        // - Peer D: surviving member device that will discover Host B's share & listener after kick
+        let host_b_dir = fx.root.join("host_b");
+        let peer_d_dir = fx.root.join("peer_d");
+        std::fs::create_dir_all(&host_b_dir).unwrap();
+        std::fs::create_dir_all(&peer_d_dir).unwrap();
+
+        let host_b_kc = SpyKeychain::new();
+        let host_b_seed = load_or_init_master_seed(&host_b_kc).unwrap();
+        let host_b_sk = derive_pen_transport_key(&host_b_seed, &fx.group_id);
+        let host_b_pk = host_b_sk.public_key();
+        let host_b_kem = HybridKemKeyPair::generate().unwrap();
+        store_device_hybrid_kem(&host_b_kc, fx.group_id, &host_b_kem).unwrap();
+        let host_b_ek = host_b_kem.public_key().unwrap();
+
+        let victim_sk = Ed25519SecretKey::generate().unwrap();
+        let victim_pk = victim_sk.public_key();
+        let victim_kem = HybridKemKeyPair::generate().unwrap();
+        let victim_ek = victim_kem.public_key().unwrap();
+
+        let peer_d_kc = SpyKeychain::new();
+        let peer_d_seed = load_or_init_master_seed(&peer_d_kc).unwrap();
+        let peer_d_sk = derive_pen_transport_key(&peer_d_seed, &fx.group_id);
+        let peer_d_pk = peer_d_sk.public_key();
+        let peer_d_kem = HybridKemKeyPair::generate().unwrap();
+        store_device_hybrid_kem(&peer_d_kc, fx.group_id, &peer_d_kem).unwrap();
+        let peer_d_ek = peer_d_kem.public_key().unwrap();
+
+        for (dev_sk, dev_ek, is_host, handle, dev_name) in [
+            (&host_b_sk, &host_b_ek, true, "bob", "bob-srv"),
+            (&victim_sk, &victim_ek, false, "carol", "carol-phone"),
+            (&peer_d_sk, &peer_d_ek, false, "dave", "dave-laptop"),
+        ] {
+            let pk = dev_sk.public_key();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: fx.group_id,
+                seq: fx.state.head_seq() + 1,
+                prev_hash: fx.state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: fx.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: pk,
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: dev_ek.clone(),
+                    device_pop: sign_device_pop(dev_sk, &fx.group_id, dev_ek).unwrap(),
+                    is_host,
+                    device_wrap: wrap_gmk(&fx.gmk, dev_ek, &fx.group_id, 1, 1, &pk).unwrap(),
+                })),
+            }
+            .sign(&fx.sk_owner)
+            .unwrap();
+            fx.state.apply_entry(entry.clone(), None).unwrap();
+            owner_client
+                .append_entry(&fx.sk_owner, &fx.group_id, &entry, None, &[])
+                .await
+                .unwrap();
+            fx.dir.members.insert(
+                pk,
+                MemberProfile {
+                    handle: handle.to_owned(),
+                    device_name: dev_name.to_owned(),
+                    member_id: None,
+                },
+            );
+        }
+
+        // Issue active 90-day CertGrant for Host B so its Web share resolves cleanly on Peer D.
+        let grant_id = GrantId::generate().unwrap();
+        let grant_exp = now + 90 * 86_400;
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_b_pk,
+                expires_at_unix: grant_exp,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &fx.sk_owner,
+                    &fx.group_id,
+                    1,
+                    &grant_id,
+                    &host_b_pk,
+                    grant_exp,
+                ),
+            }),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(grant_entry.clone(), None).unwrap();
+        owner_client
+            .append_entry(&fx.sk_owner, &fx.group_id, &grant_entry, None, &[])
+            .await
+            .unwrap();
+
+        // Seed Host B and Peer D stores at epoch 1.
+        let mut host_b_store = ClientStore::open(host_b_dir.clone()).unwrap();
+        let mut host_b_rec = PenClientRecord::new_active(
+            fx.group_id,
+            fx.state.genesis_hash(),
+            "g5pen".to_owned(),
+            "pens.example".to_owned(),
+            host_b_pk,
+            fx.sk_owner.public_key(),
+            fx.pk_recovery,
+            1,
+            1,
+            1,
+            fx.state.head_seq(),
+            fx.state.head_hash(),
+            fx.reg_url.clone(),
+            Vec::new(),
+            Some(fx.dir.clone()),
+        );
+        host_b_rec.is_host = true;
+        host_b_store.upsert_pen(host_b_rec).unwrap();
+        host_b_store.save_pen_authority_log(&fx.state).unwrap();
+        store_pen_gmk(&host_b_kc, fx.group_id, &fx.gmk).unwrap();
+
+        let mut peer_d_store = ClientStore::open(peer_d_dir.clone()).unwrap();
+        let peer_d_rec = PenClientRecord::new_active(
+            fx.group_id,
+            fx.state.genesis_hash(),
+            "g5pen".to_owned(),
+            "pens.example".to_owned(),
+            peer_d_pk,
+            fx.sk_owner.public_key(),
+            fx.pk_recovery,
+            1,
+            1,
+            1,
+            fx.state.head_seq(),
+            fx.state.head_hash(),
+            fx.reg_url.clone(),
+            Vec::new(),
+            Some(fx.dir.clone()),
+        );
+        peer_d_store.upsert_pen(peer_d_rec).unwrap();
+        peer_d_store.save_pen_authority_log(&fx.state).unwrap();
+        store_pen_gmk(&peer_d_kc, fx.group_id, &fx.gmk).unwrap();
+
+        // Write Host B's local `shares.json` (Web share `app`) + `streams.json` (TCP listener `api`).
+        let shares_file = LocalSharesFile::new(
+            Some("g5pen".to_owned()),
+            vec![LocalShareSpec {
+                slug: "app".to_owned(),
+                fqdn: Some("app--g5pen.pens.example".to_owned()),
+                kind: LocalShareKind::Web,
+                upstream_url: Some("http://127.0.0.1:8080".to_owned()),
+                tls_pin: None,
+                root_dir: None,
+                direct_only: false,
+            }],
+        );
+        save_local_shares_file(
+            &default_shares_file_path(&host_b_dir, &fx.group_id),
+            &shares_file,
+        )
+        .unwrap();
+
+        let mut streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
+            service: "api".to_owned(),
+            proto: GameProtocol::Tcp,
+            target_tcp: Some("127.0.0.1:18080".parse().unwrap()),
+            target_unix: None,
+            allowed_peers: LocalAllowedPeers::Explicit(vec![peer_d_pk.to_hex()]),
+            http_identity: false,
+            direct_only: true,
+        }]);
+        streams_file.pen_slug = Some("g5pen".to_owned());
+        streams_file
+            .save_to_file(&default_streams_file_path(&host_b_dir, &fx.group_id))
+            .unwrap();
+
+        // Owner kicks Victim C -> rotates GMK 1 -> 2 (MockRegistry clears epoch-1 host_shares!).
+        let gmk2 = Gmk::generate().unwrap();
+        fx.dir.members.remove(&victim_pk);
+        let revoke_seq = fx.state.head_seq() + 1;
+        let revoke_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: revoke_seq,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: victim_pk,
+                additional_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&fx.group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &fx.rec_ek,
+                    &fx.group_id,
+                    1,
+                    2,
+                    &fx.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &fx.group_id,
+                    1,
+                    2,
+                    revoke_seq,
+                    &fx.sk_owner.public_key(),
+                    &fx.dir,
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(revoke_entry.clone(), None).unwrap();
+        let mut wraps2 = Vec::new();
+        for (pk, dev) in fx.state.active_devices() {
+            let w = wrap_gmk(&gmk2, &dev.ek, &fx.group_id, 1, 2, pk).unwrap();
+            wraps2.push(WrapUpload::from_wrapped_gmk(1, 2, pk, &w).unwrap());
+        }
+        owner_client
+            .append_entry(&fx.sk_owner, &fx.group_id, &revoke_entry, None, &wraps2)
+            .await
+            .unwrap();
+        assert_eq!(fx.registry.count_host_shares(fx.group_id), 0);
+        assert_eq!(fx.registry.put_host_shares_attempts(fx.group_id), 0);
+
+        // 1. Host B runs `sync_pen_once` (STRICTLY member host with ZERO `sk_owner`!):
+        //    automatically unwraps gmk2 and republishes BOTH `app` (Web) and `api` (Stream) at gmk_epoch=2!
+        host_b_kc.reset_counts();
+        let b_out = sync_pen_once(
+            &mut host_b_store,
+            &host_b_kc,
+            "g5pen",
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("Host B sync_pen_once must succeed");
+        assert_eq!(b_out.gmk_epoch, 2);
+        assert_eq!(
+            host_b_kc.owner_key_loads(fx.group_id),
+            0,
+            "auto-republish MUST NEVER load sk_owner"
+        );
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            1,
+            "Host B must emit exactly 1 PUT /host-shares after GMK rotation"
+        );
+        assert_eq!(fx.registry.count_host_shares(fx.group_id), 1);
+
+        // 2. Peer D syncs and discovers BOTH the Web share and TCP listener WITHOUT Host B
+        //    running manual `apply`, `share`, or `listen`!
+        let d_out = sync_pen_once(
+            &mut peer_d_store,
+            &peer_d_kc,
+            "g5pen",
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("Peer D sync_pen_once must succeed");
+        assert_eq!(d_out.gmk_epoch, 2);
+        let d_state = peer_d_store
+            .load_pen_authority_log_readonly(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        let d_rec = peer_d_store.get_pen(&fx.group_id).unwrap();
+        let discovered_shares = resolve_effective_pen_shares(&d_state, d_rec, now);
+        assert_eq!(discovered_shares.len(), 1);
+        assert_eq!(discovered_shares[0].share_slug, "app");
+        assert_eq!(discovered_shares[0].kind, HostShareKind::Web);
+        assert_eq!(discovered_shares[0].host_pubkey, host_b_pk);
+
+        let discovered_listeners = resolve_effective_connect_services(&d_state, d_rec);
+        assert_eq!(discovered_listeners.len(), 1);
+        assert_eq!(discovered_listeners[0].slug, "api");
+        assert_eq!(discovered_listeners[0].host_peer_id, host_b_pk);
+
+        // 3. Idempotency: Host B syncing again at the same (gmk_epoch=2, content_hash) emits
+        //    ZERO additional PUTs!
+        let _ = sync_pen_once(
+            &mut host_b_store,
+            &host_b_kc,
+            "g5pen",
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("repeat Host B sync_pen_once must succeed");
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            1,
+            "repeat sync at same (gmk_epoch, content_hash) MUST emit 0 additional PUTs"
+        );
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
+        use std::time::Duration;
+
+        use hogman_dag::{GrantId, HostShareKind, IssueCertGrantOp, sign_acme_root_grant};
+        use hogman_hostd::config::{
+            GameProtocol, LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile,
+            LocalStreamSpec, LocalStreamsFile,
+        };
+
+        use crate::daemon::{AutoRepublishTiming, DaemonConfig, DaemonRuntime};
+        use crate::ops::{
+            default_shares_file_path, default_streams_file_path,
+            resolve_effective_connect_services, resolve_effective_pen_shares,
+            save_local_shares_file, sync_pen_once, unix_now_secs,
+        };
+        use crate::state::open_device_keychains;
+
+        let mut fx = OwnerSyncFixture::setup().await;
+        let now = unix_now_secs();
+        let owner_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+
+        let host_b_dir = fx.root.join("daemon_host_b");
+        let peer_d_dir = fx.root.join("daemon_peer_d");
+        std::fs::create_dir_all(&host_b_dir).unwrap();
+        std::fs::create_dir_all(&peer_d_dir).unwrap();
+
+        // Host B uses real on-disk HotKeychain (ZERO owner key!).
+        let host_b_kc = open_device_keychains(&host_b_dir).unwrap();
+        let host_b_seed = load_or_init_master_seed(&host_b_kc).unwrap();
+        let host_b_sk = derive_pen_transport_key(&host_b_seed, &fx.group_id);
+        let host_b_pk = host_b_sk.public_key();
+        let host_b_kem = HybridKemKeyPair::generate().unwrap();
+        store_device_hybrid_kem(&host_b_kc, fx.group_id, &host_b_kem).unwrap();
+        let host_b_ek = host_b_kem.public_key().unwrap();
+
+        let victim_sk = Ed25519SecretKey::generate().unwrap();
+        let victim_pk = victim_sk.public_key();
+        let victim_kem = HybridKemKeyPair::generate().unwrap();
+        let victim_ek = victim_kem.public_key().unwrap();
+
+        let peer_d_kc = SpyKeychain::new();
+        let peer_d_seed = load_or_init_master_seed(&peer_d_kc).unwrap();
+        let peer_d_sk = derive_pen_transport_key(&peer_d_seed, &fx.group_id);
+        let peer_d_pk = peer_d_sk.public_key();
+        let peer_d_kem = HybridKemKeyPair::generate().unwrap();
+        store_device_hybrid_kem(&peer_d_kc, fx.group_id, &peer_d_kem).unwrap();
+        let peer_d_ek = peer_d_kem.public_key().unwrap();
+
+        for (dev_sk, dev_ek, is_host, handle, dev_name) in [
+            (&host_b_sk, &host_b_ek, true, "bob", "bob-srv"),
+            (&victim_sk, &victim_ek, false, "carol", "carol-phone"),
+            (&peer_d_sk, &peer_d_ek, false, "dave", "dave-laptop"),
+        ] {
+            let pk = dev_sk.public_key();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: fx.group_id,
+                seq: fx.state.head_seq() + 1,
+                prev_hash: fx.state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: fx.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: pk,
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: dev_ek.clone(),
+                    device_pop: sign_device_pop(dev_sk, &fx.group_id, dev_ek).unwrap(),
+                    is_host,
+                    device_wrap: wrap_gmk(&fx.gmk, dev_ek, &fx.group_id, 1, 1, &pk).unwrap(),
+                })),
+            }
+            .sign(&fx.sk_owner)
+            .unwrap();
+            fx.state.apply_entry(entry.clone(), None).unwrap();
+            owner_client
+                .append_entry(&fx.sk_owner, &fx.group_id, &entry, None, &[])
+                .await
+                .unwrap();
+            fx.dir.members.insert(
+                pk,
+                MemberProfile {
+                    handle: handle.to_owned(),
+                    device_name: dev_name.to_owned(),
+                    member_id: None,
+                },
+            );
+        }
+
+        let grant_id = GrantId::generate().unwrap();
+        let grant_exp = now + 90 * 86_400;
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_b_pk,
+                expires_at_unix: grant_exp,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &fx.sk_owner,
+                    &fx.group_id,
+                    1,
+                    &grant_id,
+                    &host_b_pk,
+                    grant_exp,
+                ),
+            }),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(grant_entry.clone(), None).unwrap();
+        owner_client
+            .append_entry(&fx.sk_owner, &fx.group_id, &grant_entry, None, &[])
+            .await
+            .unwrap();
+
+        let mut host_b_store = ClientStore::open(host_b_dir.clone()).unwrap();
+        let mut host_b_rec = PenClientRecord::new_active(
+            fx.group_id,
+            fx.state.genesis_hash(),
+            "g5pen".to_owned(),
+            "pens.example".to_owned(),
+            host_b_pk,
+            fx.sk_owner.public_key(),
+            fx.pk_recovery,
+            1,
+            1,
+            1,
+            fx.state.head_seq(),
+            fx.state.head_hash(),
+            fx.reg_url.clone(),
+            Vec::new(),
+            Some(fx.dir.clone()),
+        );
+        host_b_rec.is_host = true;
+        host_b_store.upsert_pen(host_b_rec).unwrap();
+        host_b_store.save_pen_authority_log(&fx.state).unwrap();
+        store_pen_gmk(&host_b_kc, fx.group_id, &fx.gmk).unwrap();
+
+        let mut peer_d_store = ClientStore::open(peer_d_dir.clone()).unwrap();
+        let peer_d_rec = PenClientRecord::new_active(
+            fx.group_id,
+            fx.state.genesis_hash(),
+            "g5pen".to_owned(),
+            "pens.example".to_owned(),
+            peer_d_pk,
+            fx.sk_owner.public_key(),
+            fx.pk_recovery,
+            1,
+            1,
+            1,
+            fx.state.head_seq(),
+            fx.state.head_hash(),
+            fx.reg_url.clone(),
+            Vec::new(),
+            Some(fx.dir.clone()),
+        );
+        peer_d_store.upsert_pen(peer_d_rec).unwrap();
+        peer_d_store.save_pen_authority_log(&fx.state).unwrap();
+        store_pen_gmk(&peer_d_kc, fx.group_id, &fx.gmk).unwrap();
+
+        // Populate Host B's local `shares.json` + `streams.json` and pre-publish epoch 1.
+        let shares_file = LocalSharesFile::new(
+            Some("g5pen".to_owned()),
+            vec![LocalShareSpec {
+                slug: "dash".to_owned(),
+                fqdn: Some("dash--g5pen.pens.example".to_owned()),
+                kind: LocalShareKind::Web,
+                upstream_url: Some("http://127.0.0.1:8081".to_owned()),
+                tls_pin: None,
+                root_dir: None,
+                direct_only: false,
+            }],
+        );
+        save_local_shares_file(
+            &default_shares_file_path(&host_b_dir, &fx.group_id),
+            &shares_file,
+        )
+        .unwrap();
+        let mut streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
+            service: "rpc".to_owned(),
+            proto: GameProtocol::Tcp,
+            target_tcp: Some("127.0.0.1:19090".parse().unwrap()),
+            target_unix: None,
+            allowed_peers: LocalAllowedPeers::Explicit(vec![peer_d_pk.to_hex()]),
+            http_identity: false,
+            direct_only: true,
+        }]);
+        streams_file.pen_slug = Some("g5pen".to_owned());
+        streams_file
+            .save_to_file(&default_streams_file_path(&host_b_dir, &fx.group_id))
+            .unwrap();
+
+        // Initial epoch-1 publish so epoch-1 baseline is clean before starting DaemonRuntime.
+        let _ = sync_pen_once(&mut host_b_store, &host_b_kc, "g5pen", None, false, true)
+            .await
+            .unwrap();
+        let baseline_puts = fx.registry.put_host_shares_attempts(fx.group_id);
+        assert_eq!(baseline_puts, 1);
+
+        // Start live DaemonRuntime on Host B with zero jitter & 200ms sync interval.
+        let mut dcfg = DaemonConfig::new(host_b_dir.clone());
+        dcfg.allow_insecure_http = true;
+        dcfg.allow_relay_disabled = true;
+        dcfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        dcfg.sync_interval = Duration::from_millis(200);
+        dcfg.auto_republish_timing = AutoRepublishTiming::zero_for_test();
+        let runtime = DaemonRuntime::start(dcfg).await.expect("start host B daemon");
+
+        // Confirm daemon startup at unchanged epoch 1 emits ZERO extra PUTs.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            baseline_puts,
+            "daemon at unchanged (gmk_epoch=1, content_hash) must emit 0 extra PUTs"
+        );
+
+        // Kick Victim C -> rotates GMK 1 -> 2 (clears registry epoch-1 host_shares).
+        let gmk2 = Gmk::generate().unwrap();
+        fx.dir.members.remove(&victim_pk);
+        let revoke_seq = fx.state.head_seq() + 1;
+        let revoke_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: revoke_seq,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: victim_pk,
+                additional_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&fx.group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &fx.rec_ek,
+                    &fx.group_id,
+                    1,
+                    2,
+                    &fx.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &fx.group_id,
+                    1,
+                    2,
+                    revoke_seq,
+                    &fx.sk_owner.public_key(),
+                    &fx.dir,
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(revoke_entry.clone(), None).unwrap();
+        let mut wraps2 = Vec::new();
+        for (pk, dev) in fx.state.active_devices() {
+            let w = wrap_gmk(&gmk2, &dev.ek, &fx.group_id, 1, 2, pk).unwrap();
+            wraps2.push(WrapUpload::from_wrapped_gmk(1, 2, pk, &w).unwrap());
+        }
+        owner_client
+            .append_entry(&fx.sk_owner, &fx.group_id, &revoke_entry, None, &wraps2)
+            .await
+            .unwrap();
+
+        // Wait up to 5s for Host B's live daemon to detect epoch 2 and auto-republish.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fx.registry.count_host_shares(fx.group_id) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "daemon failed to auto-republish host shares after GMK rotation"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            baseline_puts + 1,
+            "daemon must emit exactly 1 PUT for epoch 2"
+        );
+
+        // Wait across multiple subsequent sync ticks (600ms > 2 * 200ms) -> ZERO additional PUTs!
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            baseline_puts + 1,
+            "subsequent daemon sync ticks at same (gmk_epoch, content_hash) must emit 0 additional PUTs"
+        );
+
+        // Peer D syncs and discovers BOTH `dash` (Web) and `rpc` (Stream) automatically!
+        sync_pen_once(&mut peer_d_store, &peer_d_kc, "g5pen", None, false, true)
+            .await
+            .unwrap();
+        let d_state = peer_d_store
+            .load_pen_authority_log_readonly(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        let d_rec = peer_d_store.get_pen(&fx.group_id).unwrap();
+        let shares = resolve_effective_pen_shares(&d_state, d_rec, now);
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].share_slug, "dash");
+        assert_eq!(shares[0].kind, HostShareKind::Web);
+        let listeners = resolve_effective_connect_services(&d_state, d_rec);
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].slug, "rpc");
+
+        runtime.shutdown().await;
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn gmk_rotation_revoked_host_frozen_pen_and_invalid_local_files_never_republish() {
+        use hogman_hostd::config::{LocalShareKind, LocalShareSpec, LocalSharesFile};
+
+        use crate::ops::{
+            AutoRepublishHostSharesPlan, default_shares_file_path,
+            prepare_auto_republish_local_host_shares, save_local_shares_file, sync_pen_once,
+        };
+
+        let mut fx = OwnerSyncFixture::setup().await;
+        let owner_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+
+        let host_b_dir = fx.root.join("revoked_host_b");
+        let host_c_dir = fx.root.join("frozen_host_c");
+        std::fs::create_dir_all(&host_b_dir).unwrap();
+        std::fs::create_dir_all(&host_c_dir).unwrap();
+
+        let host_b_kc = SpyKeychain::new();
+        let host_b_seed = load_or_init_master_seed(&host_b_kc).unwrap();
+        let host_b_sk = derive_pen_transport_key(&host_b_seed, &fx.group_id);
+        let host_b_pk = host_b_sk.public_key();
+        let host_b_kem = HybridKemKeyPair::generate().unwrap();
+        store_device_hybrid_kem(&host_b_kc, fx.group_id, &host_b_kem).unwrap();
+        let host_b_ek = host_b_kem.public_key().unwrap();
+
+        let host_c_kc = SpyKeychain::new();
+        let host_c_seed = load_or_init_master_seed(&host_c_kc).unwrap();
+        let host_c_sk = derive_pen_transport_key(&host_c_seed, &fx.group_id);
+        let host_c_pk = host_c_sk.public_key();
+        let host_c_kem = HybridKemKeyPair::generate().unwrap();
+        store_device_hybrid_kem(&host_c_kc, fx.group_id, &host_c_kem).unwrap();
+        let host_c_ek = host_c_kem.public_key().unwrap();
+
+        for (dev_sk, dev_ek, handle, dev_name) in [
+            (&host_b_sk, &host_b_ek, "bob", "bob-srv"),
+            (&host_c_sk, &host_c_ek, "carol", "carol-srv"),
+        ] {
+            let pk = dev_sk.public_key();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: fx.group_id,
+                seq: fx.state.head_seq() + 1,
+                prev_hash: fx.state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: fx.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: pk,
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: dev_ek.clone(),
+                    device_pop: sign_device_pop(dev_sk, &fx.group_id, dev_ek).unwrap(),
+                    is_host: true,
+                    device_wrap: wrap_gmk(&fx.gmk, dev_ek, &fx.group_id, 1, 1, &pk).unwrap(),
+                })),
+            }
+            .sign(&fx.sk_owner)
+            .unwrap();
+            fx.state.apply_entry(entry.clone(), None).unwrap();
+            owner_client
+                .append_entry(&fx.sk_owner, &fx.group_id, &entry, None, &[])
+                .await
+                .unwrap();
+            fx.dir.members.insert(
+                pk,
+                MemberProfile {
+                    handle: handle.to_owned(),
+                    device_name: dev_name.to_owned(),
+                    member_id: None,
+                },
+            );
+        }
+
+        // Seed both Host B and Host C at epoch 1 with valid local shares.json.
+        let mut host_b_store = ClientStore::open(host_b_dir.clone()).unwrap();
+        let mut host_b_rec = PenClientRecord::new_active(
+            fx.group_id,
+            fx.state.genesis_hash(),
+            "g5pen".to_owned(),
+            "pens.example".to_owned(),
+            host_b_pk,
+            fx.sk_owner.public_key(),
+            fx.pk_recovery,
+            1,
+            1,
+            1,
+            fx.state.head_seq(),
+            fx.state.head_hash(),
+            fx.reg_url.clone(),
+            Vec::new(),
+            Some(fx.dir.clone()),
+        );
+        host_b_rec.is_host = true;
+        host_b_store.upsert_pen(host_b_rec).unwrap();
+        host_b_store.save_pen_authority_log(&fx.state).unwrap();
+        store_pen_gmk(&host_b_kc, fx.group_id, &fx.gmk).unwrap();
+        save_local_shares_file(
+            &default_shares_file_path(&host_b_dir, &fx.group_id),
+            &LocalSharesFile::new(
+                Some("g5pen".to_owned()),
+                vec![LocalShareSpec {
+                    slug: "webb".to_owned(),
+                    fqdn: Some("webb--g5pen.pens.example".to_owned()),
+                    kind: LocalShareKind::Web,
+                    upstream_url: Some("http://127.0.0.1:8082".to_owned()),
+                    tls_pin: None,
+                    root_dir: None,
+                    direct_only: false,
+                }],
+            ),
+        )
+        .unwrap();
+
+        let mut host_c_store = ClientStore::open(host_c_dir.clone()).unwrap();
+        let mut host_c_rec = PenClientRecord::new_active(
+            fx.group_id,
+            fx.state.genesis_hash(),
+            "g5pen".to_owned(),
+            "pens.example".to_owned(),
+            host_c_pk,
+            fx.sk_owner.public_key(),
+            fx.pk_recovery,
+            1,
+            1,
+            1,
+            fx.state.head_seq(),
+            fx.state.head_hash(),
+            fx.reg_url.clone(),
+            Vec::new(),
+            Some(fx.dir.clone()),
+        );
+        host_c_rec.is_host = true;
+        host_c_store.upsert_pen(host_c_rec).unwrap();
+        host_c_store.save_pen_authority_log(&fx.state).unwrap();
+        store_pen_gmk(&host_c_kc, fx.group_id, &fx.gmk).unwrap();
+
+        // Write an INVALID SSRF target into Host C's local `shares.json` to prove fresh disk
+        // re-validation fails closed (NEVER replays cached blobs or publishes invalid targets!).
+        let bad_shares = LocalSharesFile::new(
+            Some("g5pen".to_owned()),
+            vec![LocalShareSpec {
+                slug: "badweb".to_owned(),
+                fqdn: Some("badweb--g5pen.pens.example".to_owned()),
+                kind: LocalShareKind::Web,
+                upstream_url: Some("http://169.254.169.254/latest/meta-data".to_owned()),
+                tls_pin: None,
+                root_dir: None,
+                direct_only: false,
+            }],
+        );
+        save_local_shares_file(
+            &default_shares_file_path(&host_c_dir, &fx.group_id),
+            &bad_shares,
+        )
+        .unwrap();
+
+        // 1. Kick Host B itself -> rotates GMK 1 -> 2.
+        let gmk2 = Gmk::generate().unwrap();
+        fx.dir.members.remove(&host_b_pk);
+        let revoke_seq = fx.state.head_seq() + 1;
+        let revoke_b = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: revoke_seq,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: host_b_pk,
+                additional_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&fx.group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &fx.rec_ek,
+                    &fx.group_id,
+                    1,
+                    2,
+                    &fx.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &fx.group_id,
+                    1,
+                    2,
+                    revoke_seq,
+                    &fx.sk_owner.public_key(),
+                    &fx.dir,
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(revoke_b.clone(), None).unwrap();
+        let mut wraps2 = Vec::new();
+        for (pk, dev) in fx.state.active_devices() {
+            let w = wrap_gmk(&gmk2, &dev.ek, &fx.group_id, 1, 2, pk).unwrap();
+            wraps2.push(WrapUpload::from_wrapped_gmk(1, 2, pk, &w).unwrap());
+        }
+        owner_client
+            .append_entry(&fx.sk_owner, &fx.group_id, &revoke_b, None, &wraps2)
+            .await
+            .unwrap();
+
+        // Kicked Host B syncs against registry -> receives HTTP 403 (`registry_access_denied`),
+        // preserves zero-cloud-kill-switch semantics, and emits ZERO PUT attempts!
+        let b_out_403 = sync_pen_once(&mut host_b_store, &host_b_kc, "g5pen", None, false, true)
+            .await
+            .expect("revoked host sync handles HTTP 403 cleanly");
+        assert!(b_out_403.registry_access_denied);
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            0,
+            "kicked/revoked host on HTTP 403 MUST emit 0 PUT attempts"
+        );
+        // Once signed Layer-0 `RevokeDevice(host_b)` proof reaches Host B (e.g. via gossip),
+        // Host B quarantines on sync AND `prepare_auto_republish_local_host_shares` returns
+        // `NotEligible` with ZERO PUT attempts!
+        host_b_store.save_pen_authority_log(&fx.state).unwrap();
+        let b_out = sync_pen_once(&mut host_b_store, &host_b_kc, "g5pen", None, false, true)
+            .await
+            .expect("revoked host sync with verified Layer-0 proof quarantines");
+        assert!(b_out.revoked);
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            0,
+            "kicked/revoked host MUST emit 0 PUT attempts"
+        );
+        assert!(matches!(
+            prepare_auto_republish_local_host_shares(
+                &host_b_store,
+                &host_b_kc,
+                &fx.state,
+                None,
+                None,
+                true,
+                None,
+            )
+            .unwrap(),
+            AutoRepublishHostSharesPlan::NotEligible
+        ));
+
+        // 2. Host C (with tampered SSRF target in shares.json) syncs -> fresh disk validation
+        //    fails closed with 0 PUT attempts!
+        let c_out = sync_pen_once(&mut host_c_store, &host_c_kc, "g5pen", None, false, true)
+            .await
+            .expect("Host C sync itself succeeds even when local share validation fails closed");
+        assert_eq!(c_out.gmk_epoch, 2);
+        assert_eq!(
+            fx.registry.put_host_shares_attempts(fx.group_id),
+            0,
+            "tampered invalid shares.json MUST fail fresh validation with 0 PUT attempts"
+        );
+
+        // 3. Repair Host C's local `shares.json`, then construct a Frozen AuthorityState:
+        //    frozen pen MUST NOT republish (NotEligible, 0 PUT attempts)!
+        save_local_shares_file(
+            &default_shares_file_path(&host_c_dir, &fx.group_id),
+            &LocalSharesFile::new(
+                Some("g5pen".to_owned()),
+                vec![LocalShareSpec {
+                    slug: "goodweb".to_owned(),
+                    fqdn: Some("goodweb--g5pen.pens.example".to_owned()),
+                    kind: LocalShareKind::Web,
+                    upstream_url: Some("http://127.0.0.1:8083".to_owned()),
+                    tls_pin: None,
+                    root_dir: None,
+                    direct_only: false,
+                }],
+            ),
+        )
+        .unwrap();
+
+        let seq_next = fx.state.head_seq() + 1;
+        let prev = fx.state.head_hash();
+        let exp_a = crate::ops::unix_now_secs() + 30 * 86_400;
+        let gid_a = hogman_dag::GrantId::generate().unwrap();
+        let gid_b = hogman_dag::GrantId::generate().unwrap();
+        let fork_a = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: seq_next,
+            prev_hash: prev,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(hogman_dag::IssueCertGrantOp {
+                grant_id: gid_a,
+                host_pubkey: host_c_pk,
+                expires_at_unix: exp_a,
+                ns1_grant_sig: hogman_dag::sign_acme_root_grant(
+                    &fx.sk_owner,
+                    &fx.group_id,
+                    1,
+                    &gid_a,
+                    &host_c_pk,
+                    exp_a,
+                ),
+            }),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        let fork_b = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: seq_next,
+            prev_hash: prev,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(hogman_dag::IssueCertGrantOp {
+                grant_id: gid_b,
+                host_pubkey: host_c_pk,
+                expires_at_unix: exp_a + 86_400,
+                ns1_grant_sig: hogman_dag::sign_acme_root_grant(
+                    &fx.sk_owner,
+                    &fx.group_id,
+                    1,
+                    &gid_b,
+                    &host_c_pk,
+                    exp_a + 86_400,
+                ),
+            }),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        let mut frozen_state = fx.state.clone();
+        frozen_state.apply_entry(fork_a, None).unwrap();
+        let equiv = frozen_state.observe_conflicting_entry(&fork_b).unwrap();
+        assert!(
+            matches!(equiv, hogman_dag::EquivocationOutcome::Frozen { .. }),
+            "conflicting active-epoch owner entry must freeze state, got {equiv:?}"
+        );
+        assert!(frozen_state.is_frozen());
+
+        assert!(
+            matches!(
+                prepare_auto_republish_local_host_shares(
+                    &host_c_store,
+                    &host_c_kc,
+                    &frozen_state,
+                    None,
+                    None,
+                    true,
+                    None,
+                )
+                .unwrap(),
+                AutoRepublishHostSharesPlan::NotEligible
+            ),
+            "frozen pen MUST return NotEligible and never republish"
+        );
+        assert_eq!(fx.registry.put_host_shares_attempts(fx.group_id), 0);
+
+        fx.shutdown().await;
+    }

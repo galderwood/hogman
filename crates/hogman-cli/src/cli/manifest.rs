@@ -14,37 +14,12 @@ use super::CliContext;
 use super::args::{ApplyArgs, ExportArgs};
 
 #[derive(Debug, Serialize)]
-struct ApplyJsonPen {
-    pen: String,
-    status: String,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    published_seq: Option<u64>,
-    #[serde(skip_serializing_if = "is_false")]
-    registry_ahead: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct ApplyJsonOutput {
-    manifest: String,
-    dry_run: bool,
-    prune: bool,
-    declined: bool,
-    ok: bool,
-    pens: Vec<ApplyJsonPen>,
-}
-
-#[derive(Debug, Serialize)]
 struct ExportJsonOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     out_file: Option<String>,
     pens: Vec<String>,
     toml: String,
     warnings: Vec<String>,
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 pub(super) async fn run_apply(ctx: &CliContext, args: ApplyArgs) -> anyhow::Result<()> {
@@ -117,24 +92,7 @@ pub(super) async fn run_apply(ctx: &CliContext, args: ApplyArgs) -> anyhow::Resu
     }
 
     if ctx.json {
-        let json_out = ApplyJsonOutput {
-            manifest: report.plan.manifest_display_path.display().to_string(),
-            dry_run: report.dry_run,
-            prune: report.plan.prune,
-            declined: report.declined,
-            ok: !report.has_failure(),
-            pens: report
-                .outcomes
-                .iter()
-                .map(|o| ApplyJsonPen {
-                    pen: o.pen_slug.clone(),
-                    status: o.status.as_str().to_owned(),
-                    message: o.message.clone(),
-                    published_seq: o.published_seq,
-                    registry_ahead: o.registry_ahead,
-                })
-                .collect(),
-        };
+        let json_out = report.to_json_output();
         println!("{}", serde_json::to_string_pretty(&json_out)?);
     } else if report.dry_run {
         print!("{}", report.plan_text);

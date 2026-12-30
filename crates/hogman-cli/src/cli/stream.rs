@@ -93,6 +93,36 @@ fn format_short_peer_label(
     }
 }
 
+fn format_peer_handle_device_for_error(
+    directory: Option<&DirectorySnapshot>,
+    pk: &Ed25519PublicKey,
+) -> String {
+    match directory.and_then(|d| d.members.get(pk)) {
+        Some(profile) => format!(
+            "@{}/{}",
+            sanitize_cli_display(&sanitize_device_name_for_render(&profile.handle)),
+            sanitize_cli_display(&format_device_name_for_render(&profile.device_name, pk)),
+        ),
+        None => format!("[{}]", short_fingerprint(pk)),
+    }
+}
+
+pub(crate) fn format_connect_transport_error(
+    peer_handle_device: &str,
+    peer_prefix: &str,
+    service: &str,
+    raw_err: &str,
+) -> anyhow::Error {
+    let safe_svc = sanitize_cli_display(service);
+    if crate::stream_forward::is_unadvertised_or_denied_listener_error(raw_err) {
+        anyhow::anyhow!(
+            "peer {peer_handle_device} has no active listener for '{safe_svc}' (or did not allow this device); check 'hogman connect list' or verify the host is running 'hogman listen'"
+        )
+    } else {
+        anyhow::anyhow!("connect to peer {peer_prefix} service '{safe_svc}' failed: {raw_err}")
+    }
+}
+
 /// Resolves a CLI `--allow` / `--peer` argument strictly against verified Layer-0
 /// `state.active_devices()` and decrypted `DirectorySnapshot`:
 /// - Accepts a 64-hex `Ed25519PublicKey` (verified active in `state`; if `require_host`,
@@ -632,15 +662,15 @@ struct StreamConnectListJson {
 
 fn format_connect_ipc_error(
     ipc_sock: &Path,
+    peer_handle_device: &str,
     peer_prefix: &str,
     service: &str,
     err: crate::daemon::DaemonIpcError,
 ) -> anyhow::Error {
     match err {
-        crate::daemon::DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
-            "connect to peer {peer_prefix} service '{}' failed: {reason}",
-            sanitize_cli_display(service)
-        ),
+        crate::daemon::DaemonIpcError::DaemonRejected(reason) => {
+            format_connect_transport_error(peer_handle_device, peer_prefix, service, &reason)
+        }
         crate::daemon::DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
             "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {local_err}",
             sanitize_cli_display(&ipc_sock.display().to_string())
@@ -1886,6 +1916,7 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
     let peer_hex = host_pk.to_hex();
     let peer_prefix = &peer_hex[..12];
     let host_label = format_short_peer_label(rec.directory.as_ref(), &host_pk);
+    let peer_handle_device = format_peer_handle_device_for_error(rec.directory.as_ref(), &host_pk);
 
     if stdio && svc.alpn == ConnectAlpn::Game {
         bail!(
@@ -1986,7 +2017,15 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
             };
             let mut session = connect_game_via_daemon_ipc(&ipc_sock, &req)
                 .await
-                .map_err(|err| format_connect_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
+                .map_err(|err| {
+                    format_connect_ipc_error(
+                        &ipc_sock,
+                        &peer_handle_device,
+                        peer_prefix,
+                        &service,
+                        err,
+                    )
+                })?;
             print_game_bound(session.local_tcp_addr(), session.local_udp_addr())?;
 
             tokio::select! {
@@ -2075,10 +2114,12 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
             Err(err) => {
                 endpoint.shutdown().await;
                 drop(standalone_lock);
-                bail!(
-                    "connect to peer {peer_prefix} service '{}' failed: {err}",
-                    sanitize_cli_display(&service)
-                );
+                return Err(format_connect_transport_error(
+                    &peer_handle_device,
+                    peer_prefix,
+                    &service,
+                    &err.to_string(),
+                ));
             }
         };
 
@@ -2142,7 +2183,15 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
             };
             let session = connect_stream_dial_stdio_via_daemon_ipc(&ipc_sock, &req)
                 .await
-                .map_err(|err| format_connect_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
+                .map_err(|err| {
+                    format_connect_ipc_error(
+                        &ipc_sock,
+                        &peer_handle_device,
+                        peer_prefix,
+                        &service,
+                        err,
+                    )
+                })?;
             emit_relay_warning(session.relayed());
             let cancel = CancellationToken::new();
             let sig_cancel = cancel.clone();
@@ -2186,12 +2235,21 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
                     let ephem = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
                     let s = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &make_req(ephem))
                         .await
-                        .map_err(|e| format_connect_ipc_error(&ipc_sock, peer_prefix, &service, e))?;
+                        .map_err(|e| {
+                            format_connect_ipc_error(
+                                &ipc_sock,
+                                &peer_handle_device,
+                                peer_prefix,
+                                &service,
+                                e,
+                            )
+                        })?;
                     (s, svc.default_port)
                 }
                 Err(err) => {
                     return Err(format_connect_ipc_error(
                         &ipc_sock,
+                        &peer_handle_device,
                         peer_prefix,
                         &service,
                         err,
@@ -2266,10 +2324,12 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
             Err(err) => {
                 endpoint.shutdown().await;
                 drop(standalone_lock);
-                bail!(
-                    "connect to peer {peer_prefix} service '{}' failed: {err}",
-                    sanitize_cli_display(&service)
-                );
+                return Err(format_connect_transport_error(
+                    &peer_handle_device,
+                    peer_prefix,
+                    &service,
+                    &err.to_string(),
+                ));
             }
         };
     let relayed = stream_conn.is_relayed();
@@ -2334,9 +2394,11 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
                 sig_task.abort();
                 Ok(())
             }
-            Err(err) => Err(anyhow::anyhow!(
-                "connect to peer {peer_prefix} service '{}' failed: {err}",
-                sanitize_cli_display(&service)
+            Err(err) => Err(format_connect_transport_error(
+                &peer_handle_device,
+                peer_prefix,
+                &service,
+                &err.to_string(),
             )),
         }
     } else {
@@ -2902,6 +2964,7 @@ mod tests {
         let sock = PathBuf::from("/tmp/fake/ipc.sock");
         let remote_err = format_connect_ipc_error(
             &sock,
+            "@alice/srv",
             "a1b2c3d4e5f6",
             "my-api",
             DaemonIpcError::DaemonRejected(
@@ -2921,6 +2984,7 @@ mod tests {
 
         let local_err = format_connect_ipc_error(
             &sock,
+            "@alice/srv",
             "a1b2c3d4e5f6",
             "my-api",
             DaemonIpcError::LocalIpc("Connection refused".to_owned()),
@@ -2928,6 +2992,53 @@ mod tests {
         .to_string();
         assert!(local_err.contains("holds the state lock"), "err={local_err}");
         assert!(local_err.contains("local daemon IPC"), "err={local_err}");
+    }
+
+    #[test]
+    fn connect_unadvertised_listener_error_maps_quic_120_and_denied_to_plain_english() {
+        use crate::daemon::DaemonIpcError;
+
+        let expected = "peer @alice/srv has no active listener for 'ghost-svc' (or did not allow this device); check 'hogman connect list' or verify the host is running 'hogman listen'";
+        let raw_variants = [
+            "hogman-stream/1 handshake failed: connection lost: peer doesn't support any known protocol",
+            "ALPN_STREAM handshake failed: the cryptographic handshake failed: error 120: no_application_protocol",
+            "hogman-stream/1 handshake failed: CRYPTO_ERROR(120)",
+            "hogman-stream/1 handshake failed: transport code 0x178",
+            "remote peer denied stream connection for service 'ghost-svc' (unknown service, peer not allowlisted, concurrency limit, or upstream unavailable)",
+            "StreamBindAck denied by remote host",
+        ];
+        for raw in raw_variants {
+            let direct = format_connect_transport_error("@alice/srv", "a1b2c3d4e5f6", "ghost-svc", raw)
+                .to_string();
+            assert_eq!(direct, expected, "raw={raw}");
+            assert!(
+                !direct.contains("120"),
+                "must not leak raw QUIC error 120: {direct}"
+            );
+
+            let ipc = format_connect_ipc_error(
+                Path::new("/tmp/fake/ipc.sock"),
+                "@alice/srv",
+                "a1b2c3d4e5f6",
+                "ghost-svc",
+                DaemonIpcError::DaemonRejected(raw.to_owned()),
+            )
+            .to_string();
+            assert_eq!(ipc, expected, "ipc raw={raw}");
+        }
+
+        // Unrelated transport timeout retains its original plain-English guidance.
+        let timeout_err = format_connect_transport_error(
+            "@alice/srv",
+            "a1b2c3d4e5f6",
+            "my-api",
+            "direct-only path barrier timed out",
+        )
+        .to_string();
+        assert!(
+            timeout_err.contains("direct-only path barrier timed out"),
+            "timeout_err={timeout_err}"
+        );
     }
 
     #[test]

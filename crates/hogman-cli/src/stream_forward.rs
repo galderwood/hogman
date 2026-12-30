@@ -168,6 +168,26 @@ impl fmt::Display for StreamOpenError {
 
 impl std::error::Error for StreamOpenError {}
 
+/// Returns `true` iff a raw QUIC/connect/bind error indicates the target host does not have an
+/// active listener for the requested service or denied this device:
+/// - TLS alert 120 (`no_application_protocol` / `peer doesn't support any known protocol` / `error 120` / `0x178`)
+/// - Uniform `StreamBindAck::Denied` (`remote peer denied stream connection` / `stream_denied`).
+pub fn is_unadvertised_or_denied_listener_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("peer doesn't support any known protocol")
+        || lower.contains("no_application_protocol")
+        || lower.contains("no application protocol")
+        || lower.contains("error 120")
+        || lower.contains("crypto_error(120)")
+        || lower.contains("crypto(120)")
+        || lower.contains("crypto error 120")
+        || lower.contains("crypto_error 0x78")
+        || lower.contains("0x178")
+        || lower.contains("remote peer denied stream connection")
+        || lower.contains("streambindack")
+        || lower.contains("stream_denied")
+}
+
 struct AbortHandleOnDrop(AbortHandle);
 
 impl Drop for AbortHandleOnDrop {

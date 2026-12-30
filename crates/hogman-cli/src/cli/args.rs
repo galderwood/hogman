@@ -511,7 +511,7 @@ pub struct ApplyArgs {
     pub file: Option<PathBuf>,
 
     /// Target only a single pen slug from the manifest.
-    #[arg(long, value_name = "SLUG")]
+    #[arg(long, value_name = "SLUG", hide = true)]
     pub pen: Option<String>,
 
     /// Preview planned changes and security elevations without writing files or publishing to the registry.
@@ -523,7 +523,7 @@ pub struct ApplyArgs {
     pub prune: bool,
 
     /// Skip interactive confirmation prompt (required in non-TTY mode).
-    #[arg(long, hide = true)]
+    #[arg(long)]
     pub yes: bool,
 
     /// Authorize newly introduced or retargeted security elevations (sensitive-port listeners, loopback `http_identity`, or `accept_incoming_sends` on an owner-vault machine).

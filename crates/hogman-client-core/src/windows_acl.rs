@@ -505,6 +505,54 @@ pub fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Resul
         .context("failed applying owner-only Windows DACL on open file handle")
 }
 
+/// Verifies ONLY the owner SID (`O:`) of a Windows SDDL string is trusted for private local
+/// files (`current_user_sid`, `NT AUTHORITY\SYSTEM`, or `BUILTIN\Administrators`). Used when
+/// securely zero-wiping retired private files so we refuse foreign-owned files without refusing
+/// to erase an owner-owned file whose DACL drifted.
+pub fn verify_windows_private_owner_sddl(sddl: &str, current_user_sid: &str) -> anyhow::Result<()> {
+    let trimmed_sid = current_user_sid.trim();
+    if trimmed_sid.is_empty() || trimmed_sid.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("invalid current_user_sid for Windows private owner check");
+    }
+    let parsed = parse_sddl_sections(sddl.trim())?;
+    let Some(owner) = parsed.owner.map(str::trim).filter(|s| !s.is_empty()) else {
+        bail!("refusing Windows private file with missing owner SID (O:) in SDDL");
+    };
+    if !is_private_windows_owner(owner, trimmed_sid) {
+        bail!(
+            "refusing Windows private file owned by untrusted SID '{owner}' (expected current user '{trimmed_sid}', SYSTEM, or Administrators)"
+        );
+    }
+    Ok(())
+}
+
+/// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
+/// `hogman-win-proc` (rejecting reparse points) and enforces [`verify_windows_private_owner_sddl`].
+#[cfg(windows)]
+pub fn verify_windows_private_owner(target: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let clean_target = strip_windows_verbatim_prefix(target);
+    let current_sid = hogman_win_proc::current_user_sid_string().with_context(|| {
+        format!(
+            "failed resolving current Windows user SID while verifying owner of '{}'",
+            clean_target.display()
+        )
+    })?;
+    let sddl = hogman_win_proc::read_path_sddl(&clean_target, true).with_context(|| {
+        format!(
+            "Windows private owner verification failed for '{}'",
+            clean_target.display()
+        )
+    })?;
+    verify_windows_private_owner_sddl(&sddl, current_sid).with_context(|| {
+        format!(
+            "Windows private owner check failed for '{}'",
+            clean_target.display()
+        )
+    })
+}
+
 /// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
 /// `hogman-win-proc` (rejecting reparse points) and enforces [`verify_windows_owner_only_sddl`].
 #[cfg(windows)]

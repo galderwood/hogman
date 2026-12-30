@@ -6,6 +6,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use hogman_dag::GroupId;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{CliError, Result};
@@ -425,25 +426,51 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 const MAX_WIPE_ZERO_BYTES: u64 = 64 * 1024 * 1024;
 /// Reusable chunk size for zero-overwriting private files (64 KiB).
 const WIPE_ZERO_CHUNK_BYTES: usize = 64 * 1024;
+/// Filename of the retired Wave 4C-1 PO Box webhook wake store inside `pens/<gid>/`.
+const RETIRED_WAKES_FILENAME: &str = "wakes.json";
 
-pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
         match std::fs::symlink_metadata(path) {
             Ok(sym) => {
-                if sym.file_type().is_symlink()
-                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
+                if is_symlink_or_reparse_point(&sym) {
                     return Err(CliError::Config(format!(
                         "refusing to wipe/remove symlink or reparse point {}",
+                        path.display()
+                    )));
+                }
+                if !sym.file_type().is_file() {
+                    return Err(CliError::Config(format!(
+                        "refusing to wipe/remove non-regular private file {}",
                         path.display()
                     )));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(CliError::Io(err)),
+        }
+        if let Err(err) = crate::windows_acl::verify_windows_private_owner(path) {
+            if std::fs::symlink_metadata(path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(());
+            }
+            return Err(CliError::Config(format!("{err:#}")));
         }
     }
     let mut opts = std::fs::OpenOptions::new();
@@ -461,6 +488,18 @@ pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
                     "refusing to wipe/remove non-regular private file {}",
                     path.display()
                 )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+                if meta.uid() != expected_uid {
+                    return Err(CliError::Config(format!(
+                        "refusing to wipe/remove private file {} owned by UID {} (expected UID {expected_uid})",
+                        path.display(),
+                        meta.uid()
+                    )));
+                }
             }
             #[cfg(windows)]
             {
@@ -499,6 +538,64 @@ pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(CliError::Io(err)),
     }
+}
+
+/// One-time zero-wipe cleanup for a retired `<pen_dir>/wakes.json` file left on disk by
+/// pre-Wave-4C-1 versions (`#6610`).
+///
+/// - Returns `Ok(false)` when `<pen_dir>` or `<pen_dir>/wakes.json` does not exist.
+/// - Refuses symlinks, Windows reparse points, and non-regular files (and symlinked
+///   `<pen_dir>` itself) without following them or modifying any target.
+/// - Otherwise verifies regular, owner-owned, non-symlink invariants and zero-overwrites,
+///   fsyncs, and unlinks via [`wipe_and_remove_private_file`], returning `Ok(true)`.
+pub fn cleanup_retired_wakes_file_in_pen_dir(pen_dir: &Path) -> Result<bool> {
+    let dir_meta = match std::fs::symlink_metadata(pen_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse_point(&dir_meta) || !dir_meta.file_type().is_dir() {
+        return Err(CliError::Config(format!(
+            "refusing to clean retired {RETIRED_WAKES_FILENAME} inside symlink or non-directory {}",
+            pen_dir.display()
+        )));
+    }
+
+    let path = pen_dir.join(RETIRED_WAKES_FILENAME);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "refusing to wipe retired {RETIRED_WAKES_FILENAME} {}: symlink or non-regular file",
+            path.display()
+        )));
+    }
+
+    wipe_and_remove_private_file(&path)?;
+    Ok(true)
+}
+
+/// One-time zero-wipe cleanup for a retired `<state_dir>/pens/<group_id>/wakes.json` file
+/// (`#6610`). Refuses symlinked `pens/` or `pens/<group_id>/` directories as well as a
+/// symlinked, non-regular, or non-owner-owned `wakes.json`, returning `Ok(true)` when a
+/// regular file was wiped and `Ok(false)` when no file existed.
+pub fn cleanup_retired_wakes_file(state_dir: &Path, group_id: &GroupId) -> Result<bool> {
+    let pens_dir = state_dir.join("pens");
+    let pens_meta = match std::fs::symlink_metadata(&pens_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse_point(&pens_meta) || !pens_meta.file_type().is_dir() {
+        return Err(CliError::Config(format!(
+            "refusing to clean retired {RETIRED_WAKES_FILENAME} under symlink or non-directory {}",
+            pens_dir.display()
+        )));
+    }
+    cleanup_retired_wakes_file_in_pen_dir(&pens_dir.join(group_id.to_hex()))
 }
 
 struct PrivateTempFileGuard {

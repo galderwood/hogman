@@ -232,6 +232,16 @@ pub fn wipe_pen_local_state(
         .remove_pen_and_run_locked(&gid, |remaining_pens, removed_rec, root_dir| {
             let mut first_keychain_err: Option<anyhow::Error> = None;
 
+            // #6610: Zero-wipe any leftover retired `pens/<gid>/wakes.json` BEFORE
+            // `wipe_dir_regular_files_and_remove`'s 4096-entry directory traversal budget.
+            if let Err(err) = crate::state::cleanup_retired_wakes_file(root_dir, &gid) {
+                warn!(
+                    group_id = %gid_hex,
+                    %err,
+                    "refused or failed cleaning up retired wakes.json during local pen wipe"
+                );
+            }
+
             // Securely wipe <state_dir>/pens/<gid_hex>/ and remove the directory.
             let pen_dir = root_dir.join("pens").join(&gid_hex);
             let mut budget = MAX_WIPE_ENTRIES;

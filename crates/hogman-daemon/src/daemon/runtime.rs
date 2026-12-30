@@ -292,6 +292,7 @@ impl DaemonRuntime {
                     ops::unix_now_secs(),
                 );
                 super::sync_loop::sweep_non_active_pen_gmks_on_startup(&state_dir_for_prep);
+                super::sync_loop::sweep_retired_wakes_files_on_startup(&state_dir_for_prep);
 
                 // Condition 3 (`@swinherd` #5425) + Step 2 §3.2 + Compute Substrate v4 §4.1:
                 // block daemon <state_dir>, <state_dir>/api, api.sock, dial.sock, daemon.sock,

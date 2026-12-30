@@ -27,6 +27,16 @@ use super::{
     FetchedActivePenSync, FetchedPenSync, NewMemberDeviceNotice, PreparedPenSync, SyncPenOutcome,
 };
 
+fn cleanup_retired_wakes_best_effort(root_dir: &std::path::Path, group_id: &GroupId) {
+    if let Err(err) = crate::state::cleanup_retired_wakes_file(root_dir, group_id) {
+        warn!(
+            group_id = %group_id.to_hex(),
+            %err,
+            "refused or failed cleaning up retired wakes.json during pen sync"
+        );
+    }
+}
+
 /// Stage 3 of lock-free sync (`C5`): re-verifies monotonic pins (`R8-82-1` + `directory_seq`)
 /// against the latest on-disk [`PenClientRecord`] and persists atomically under brief `store_lock`.
 pub fn apply_pen_sync_result(
@@ -96,6 +106,7 @@ pub fn apply_pen_sync_result_split(
                 },
                 |q_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
+                    cleanup_retired_wakes_best_effort(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
@@ -145,8 +156,9 @@ pub fn apply_pen_sync_result_split(
                     };
                     Ok(())
                 },
-                |_, _| {
+                |_, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
+                    cleanup_retired_wakes_best_effort(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     delete_res?;
@@ -219,6 +231,7 @@ pub fn apply_pen_sync_result_split(
                 },
                 |pd_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
+                    cleanup_retired_wakes_best_effort(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
@@ -486,6 +499,10 @@ pub fn apply_pen_sync_result_split(
                         Ok(())
                     },
                     |_validated_rec, root_dir| {
+                        // #6610: One-time zero-wipe of retired pre-Wave-4C-1 `pens/<gid>/wakes.json`
+                        // on active pen sync (best-effort so a refused symlink never bricks sync).
+                        cleanup_retired_wakes_best_effort(root_dir, &group_id);
+
                         // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key`
                         // against verified Layer-0 state ONLY after pen presence + monotonic pins
                         // pass under exclusive `.state.lock` (so a concurrent wipe cannot have

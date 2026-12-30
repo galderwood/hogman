@@ -86,6 +86,9 @@ pub use terminal::{
     prompt_pen_name_with_io, propose_default_device_name, propose_default_device_name_with_config,
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use terminal::ScriptedIo;
 
 pub use hogman_client_core::dev_guard::{
     DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, default_state_dir,

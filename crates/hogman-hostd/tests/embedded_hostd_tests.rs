@@ -1505,103 +1505,17 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
 
 #[test]
 fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::path::Path;
 
+    use hogman_dag::test_support::lock_boundary::LockGraph;
+
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
 
     // 1. Parse workspace `Cargo.lock` directly (offline, zero subprocesses) to build the exact
     //    transitive dependency graph of `hogman-hostd`.
-    let lock_path = workspace_root.join("Cargo.lock");
-    let lock_text = std::fs::read_to_string(&lock_path)
-        .unwrap_or_else(|e| panic!("failed reading {}: {e}", lock_path.display()));
-
-    #[derive(Default)]
-    struct LockPkg {
-        has_source: bool,
-        deps: Vec<String>,
-    }
-
-    let mut packages: BTreeMap<String, LockPkg> = BTreeMap::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur_pkg = LockPkg::default();
-    let mut in_deps_array = false;
-
-    let flush =
-        |packages: &mut BTreeMap<String, LockPkg>, name: &mut Option<String>, pkg: &mut LockPkg| {
-            if let Some(pkg_name) = name.take() {
-                let entry = packages.entry(pkg_name).or_default();
-                entry.has_source |= pkg.has_source;
-                entry.deps.append(&mut pkg.deps);
-                *pkg = LockPkg::default();
-            }
-        };
-
-    for raw_line in lock_text.lines() {
-        let line = raw_line.trim();
-        if line == "[[package]]" {
-            flush(&mut packages, &mut cur_name, &mut cur_pkg);
-            in_deps_array = false;
-            continue;
-        }
-        if in_deps_array {
-            if line == "]" {
-                in_deps_array = false;
-                continue;
-            }
-            if let Some(stripped) = line.strip_prefix('"')
-                && let Some(end) = stripped.find('"')
-            {
-                let dep_spec = &stripped[..end];
-                if let Some(dep_name) = dep_spec.split_whitespace().next() {
-                    cur_pkg.deps.push(dep_name.to_owned());
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("name = \"")
-            && let Some(end) = rest.find('"')
-        {
-            cur_name = Some(rest[..end].to_owned());
-        } else if line.starts_with("source = ") {
-            cur_pkg.has_source = true;
-        } else if line.starts_with("dependencies = [") {
-            if line.ends_with(']') {
-                // Single-line array (e.g. `dependencies = ["foo"]`).
-                for part in line.split('"').skip(1).step_by(2) {
-                    if let Some(dep_name) = part.split_whitespace().next() {
-                        cur_pkg.deps.push(dep_name.to_owned());
-                    }
-                }
-            } else {
-                in_deps_array = true;
-            }
-        }
-    }
-    flush(&mut packages, &mut cur_name, &mut cur_pkg);
-
-    assert!(
-        packages.contains_key("hogman-hostd"),
-        "Cargo.lock must contain hogman-hostd"
-    );
-
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    visited.insert("hogman-hostd".to_owned());
-    queue.push_back("hogman-hostd".to_owned());
-    while let Some(pkg_name) = queue.pop_front() {
-        if let Some(pkg) = packages.get(&pkg_name) {
-            for dep in &pkg.deps {
-                if visited.insert(dep.clone()) {
-                    queue.push_back(dep.clone());
-                }
-            }
-        }
-    }
+    let graph = LockGraph::from_manifest_dir(manifest_dir)
+        .expect("workspace Cargo.lock must be present for S1 crate-boundary verification");
+    let visited = graph.transitive_closure("hogman-hostd");
     assert!(
         visited.len() > 10,
         "sanity check: expected non-trivial transitive closure for hogman-hostd, got {}",
@@ -1612,25 +1526,16 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
     //    (blocks `hogman-cli`, `hogman-mobile`, `hogman-darwin-proc`, `hogman-win-proc`, and any
     //    future client store or keychain workspace crate). `netwatch` is a local path patch of
     //    crates.io `netwatch 0.20.3` (`crates/patches/netwatch`, `PERF-001`).
-    let allowed_workspace_crates: BTreeSet<&str> = [
+    graph.assert_workspace_allowlist(
         "hogman-hostd",
-        "hogman-dag",
-        "hogman-net",
-        "hogman-acme",
-        "netwatch",
-    ]
-    .into_iter()
-    .collect();
-    for pkg_name in &visited {
-        let is_workspace_pkg = packages.get(pkg_name).is_some_and(|p| !p.has_source)
-            || pkg_name.starts_with("hogman-");
-        if is_workspace_pkg {
-            assert!(
-                allowed_workspace_crates.contains(pkg_name.as_str()),
-                "S1 crate-boundary violation: hogman-hostd transitively depends on disallowed workspace crate '{pkg_name}'"
-            );
-        }
-    }
+        &[
+            "hogman-hostd",
+            "hogman-dag",
+            "hogman-net",
+            "hogman-acme",
+            "netwatch",
+        ],
+    );
 
     // 3. Explicit forbidden external crate denylist for OS keychains, client UI, and client stores.
     let forbidden_external_crates = [
@@ -1666,21 +1571,11 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
         "toml_writer",
         "serde_spanned",
     ];
-    for forbidden in forbidden_external_crates {
-        assert!(
-            !visited.contains(forbidden),
-            "S1 crate-boundary violation: hogman-hostd transitively pulls in forbidden crate '{forbidden}'"
-        );
-    }
+    graph.assert_forbidden_transitive("hogman-hostd", &forbidden_external_crates);
 
     // 4. Direct Cargo.toml + production source audit: `hogman-hostd/src` must never reference
     //    `hogman_cli` or client-store / keychain types.
-    let hostd_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
-        .expect("read hogman-hostd Cargo.toml");
-    assert!(
-        !hostd_toml.contains("hogman-cli"),
-        "hogman-hostd/Cargo.toml must never depend on hogman-cli"
-    );
+    LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, &forbidden_external_crates);
 
     let forbidden_src_tokens = [
         "hogman_cli",

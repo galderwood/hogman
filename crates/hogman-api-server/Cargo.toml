@@ -40,4 +40,5 @@ url.workspace = true
 
 [dev-dependencies]
 aws-lc-rs.workspace = true
+hogman-dag = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

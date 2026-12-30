@@ -4114,81 +4114,13 @@ fn live_windows_long_path_over_260_atomic_write_and_dacl_verify() {
 
 #[test]
 fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use hogman_dag::test_support::lock_boundary::LockGraph;
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-    let lock_path = workspace_root.join("Cargo.lock");
-    if !lock_path.is_file() {
+    let Some(graph) = LockGraph::from_manifest_dir(manifest_dir) else {
         eprintln!("skipping Cargo.lock boundary check: relocated test binary without checkout");
         return;
-    }
-    let lock_src = std::fs::read_to_string(&lock_path).expect("read Cargo.lock");
-
-    #[derive(Default)]
-    struct LockPkg {
-        deps: Vec<String>,
-    }
-
-    let mut packages: BTreeMap<String, LockPkg> = BTreeMap::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur_pkg = LockPkg::default();
-    let mut in_deps_array = false;
-
-    let flush = |packages: &mut BTreeMap<String, LockPkg>,
-                 cur_name: &mut Option<String>,
-                 cur_pkg: &mut LockPkg| {
-        if let Some(name) = cur_name.take() {
-            let entry = packages.entry(name).or_default();
-            entry.deps.append(&mut cur_pkg.deps);
-        }
-        *cur_pkg = LockPkg::default();
     };
-
-    for raw_line in lock_src.lines() {
-        let line = raw_line.trim();
-        if line == "[[package]]" {
-            flush(&mut packages, &mut cur_name, &mut cur_pkg);
-            in_deps_array = false;
-            continue;
-        }
-        if in_deps_array {
-            if line == "]" {
-                in_deps_array = false;
-                continue;
-            }
-            if let Some(quoted) = line.strip_prefix('"')
-                && let Some(end) = quoted.find('"')
-                && let Some(dep_name) = quoted[..end].split_whitespace().next()
-            {
-                cur_pkg.deps.push(dep_name.to_owned());
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("name = \"")
-            && let Some(end) = rest.find('"')
-        {
-            cur_name = Some(rest[..end].to_owned());
-        } else if line.starts_with("dependencies = [") {
-            if line.ends_with(']') {
-                for part in line.split('"').skip(1).step_by(2) {
-                    if let Some(dep_name) = part.split_whitespace().next() {
-                        cur_pkg.deps.push(dep_name.to_owned());
-                    }
-                }
-            } else {
-                in_deps_array = true;
-            }
-        }
-    }
-    flush(&mut packages, &mut cur_name, &mut cur_pkg);
-
-    let core_pkg = packages
-        .get("hogman-client-core")
-        .expect("Cargo.lock must contain hogman-client-core");
 
     // 1. Direct dependencies in Cargo.lock & Cargo.toml must exclude all cold/UI/server/AEAD crates.
     let forbidden_direct = [
@@ -4206,36 +4138,13 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
         "toml",
         "iroh",
     ];
-    let core_toml =
-        std::fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
-    for forbidden in forbidden_direct {
-        assert!(
-            !core_pkg.deps.iter().any(|d| d == forbidden),
-            "RT-15 crate-boundary violation: hogman-client-core directly depends on '{forbidden}' in Cargo.lock"
-        );
-        assert!(
-            !core_toml.contains(&format!("{forbidden} "))
-                && !core_toml.contains(&format!("{forbidden}.workspace")),
-            "RT-15 crate-boundary violation: hogman-client-core/Cargo.toml references '{forbidden}'"
-        );
-    }
+    graph.assert_forbidden_direct("hogman-client-core", &forbidden_direct);
+    LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, &forbidden_direct);
 
     // 2. Full transitive closure in Cargo.lock must exclude owner-keys, KDF, hostd, acme, UI, and axum.
     //    (Note: `hogman-dag` uses `chacha20poly1305` for DAG directory/host-shares/GMK encryption,
     //    and `hogman-net` uses `iroh`; direct non-dependence on both is enforced above.)
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    visited.insert("hogman-client-core".to_owned());
-    queue.push_back("hogman-client-core".to_owned());
-    while let Some(pkg_name) = queue.pop_front() {
-        if let Some(pkg) = packages.get(&pkg_name) {
-            for dep in &pkg.deps {
-                if visited.insert(dep.clone()) {
-                    queue.push_back(dep.clone());
-                }
-            }
-        }
-    }
+    let visited = graph.transitive_closure("hogman-client-core");
     assert!(
         visited.len() > 10,
         "sanity check: expected non-trivial transitive closure for hogman-client-core, got {}",
@@ -4255,12 +4164,7 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
         "axum",
         "toml",
     ];
-    for forbidden in forbidden_transitive {
-        assert!(
-            !visited.contains(forbidden),
-            "RT-15 crate-boundary violation: hogman-client-core transitively pulls in '{forbidden}'"
-        );
-    }
+    graph.assert_forbidden_transitive("hogman-client-core", &forbidden_transitive);
 
     // 3. Production source audit inside hogman-client-core/src: zero cold owner-key or UI/hostd symbols.
     let forbidden_src_tokens = [

@@ -1476,6 +1476,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "hex",
+ "hogman-acme",
  "hogman-dag",
  "http",
  "http-body-util",
@@ -1536,6 +1537,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hogman-acme",
+ "hogman-cli",
  "hogman-client-core",
  "hogman-client-ops",
  "hogman-daemon",
@@ -1824,13 +1826,16 @@ dependencies = [
  "ciborium",
  "futures-util",
  "hex",
+ "hogman-client-core",
  "hogman-dag",
+ "hogman-owner-keys",
  "rand 0.10.5",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "url",
+ "zeroize",
 ]
 
 [[package]]

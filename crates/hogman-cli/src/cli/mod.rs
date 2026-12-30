@@ -674,14 +674,77 @@ fn dispatch_cli_command(
                     "hogman vt100 is interactive and does not support --json; use hogman status --json"
                 );
             }
+            struct CliDoctorRunner;
+
+            impl hogman_tui::DoctorRunner for CliDoctorRunner {
+                fn run_doctor<'a>(
+                    &'a self,
+                    state_dir: &'a std::path::Path,
+                    using_default_state_dir: bool,
+                    config: &'a crate::config::HogmanConfig,
+                    allow_insecure_http: bool,
+                ) -> hogman_tui::DoctorFuture<'a> {
+                    let state_dir = state_dir.to_path_buf();
+                    let sock_path = config.resolved_daemon_socket_path(&state_dir);
+                    Box::pin(async move {
+                        let (service_env, browser_setup_env) = if using_default_state_dir {
+                            (
+                                Some(crate::service::ServiceEnv::from_system(state_dir.clone())),
+                                Some(crate::browser_setup::BrowserSetupEnv::from_system(
+                                    state_dir.clone(),
+                                )),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        let report = crate::doctor::run_doctor(&crate::doctor::DoctorConfig {
+                            daemon_socket_path: Some(sock_path),
+                            state_dir: Some(state_dir),
+                            service_env,
+                            browser_setup_env,
+                            allow_insecure_http,
+                            ..crate::doctor::DoctorConfig::default()
+                        })
+                        .await;
+                        report
+                            .checks
+                            .into_iter()
+                            .map(|check| hogman_tui::DoctorCheckView {
+                                name: check.name,
+                                status: match check.status {
+                                    crate::doctor::CheckStatus::Pass => {
+                                        hogman_tui::DoctorCheckStatus::Pass
+                                    }
+                                    crate::doctor::CheckStatus::Warn => {
+                                        hogman_tui::DoctorCheckStatus::Warn
+                                    }
+                                    crate::doctor::CheckStatus::Fail => {
+                                        hogman_tui::DoctorCheckStatus::Fail
+                                    }
+                                },
+                                detail: check.detail,
+                                remediation: check.remediation,
+                            })
+                            .collect()
+                    })
+                }
+            }
+
             let owner_unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
             let door = Box::new(crate::tui::PoboxDoorController::with_unlock_cache(
                 ctx.state_dir.clone(),
                 ctx.allow_insecure_http,
                 std::sync::Arc::clone(&owner_unlock_cache),
             ));
+            let launch = crate::tui::TuiLaunchConfig {
+                state_dir: ctx.state_dir.clone(),
+                using_default_state_dir: ctx.using_default_state_dir,
+                allow_insecure_http: ctx.allow_insecure_http,
+                config: ctx.config.clone(),
+                doctor_runner: std::sync::Arc::new(CliDoctorRunner),
+            };
             crate::tui::app::run_terminal_with_door_and_cache(
-                &ctx,
+                &launch,
                 pen,
                 refresh_secs,
                 door,

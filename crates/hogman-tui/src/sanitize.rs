@@ -4,7 +4,7 @@
 //! matching [`hogman_dag::is_forbidden_display_char`] (C0 `< 0x20`, DEL `0x7F`, C1
 //! `U+0080..=U+009F`, BiDi overrides/isolates, zero-width chars, line/paragraph separators,
 //! variation selectors, Unicode tags, and BOM) as `\u{xxxx}`, matching
-//! `crate::cli::sanitize_cli_display`.
+//! `hogman_client_core::sanitize_cli_display`.
 
 use hogman_dag::is_forbidden_display_char;
 

@@ -16,11 +16,10 @@ use crate::daemon::{
 use crate::send::{PendingOfferSummary, TransferIpcStreamEvent};
 
 use super::super::commands::{
-    ActionReport, CommandContext, execute_commit_add_own_forward, execute_commit_join_approval,
-    execute_commit_join_backfill, execute_commit_own_device_backfill,
-    execute_commit_owner_device_add, execute_decline_door_drop,
-    execute_doctor, execute_kick_device, execute_kick_member, execute_refresh_approvals,
-    execute_send_dm,
+    ActionReport, CommandContext, DoctorRunner, execute_commit_add_own_forward,
+    execute_commit_join_approval, execute_commit_join_backfill, execute_commit_own_device_backfill,
+    execute_commit_owner_device_add, execute_decline_door_drop, execute_doctor,
+    execute_kick_device, execute_kick_member, execute_refresh_approvals, execute_send_dm,
     execute_send_shout, execute_share_publish, execute_share_remove, execute_sync_pen,
     execute_unlock_owner_vault,
 };
@@ -117,6 +116,7 @@ pub(super) fn spawn_foreground_action(
     action: KeyAction,
     ctx: CommandContext,
     door: Arc<AsyncMutex<Box<dyn DoorController>>>,
+    doctor_runner: Arc<dyn DoctorRunner>,
 ) -> Option<JoinHandle<BgTaskResult>> {
     match action {
         KeyAction::None
@@ -331,7 +331,9 @@ pub(super) fn spawn_foreground_action(
                         result,
                     }
                 }
-                KeyAction::RunDoctor => BgTaskResult::Action(execute_doctor(ctx).await),
+                KeyAction::RunDoctor => {
+                    BgTaskResult::Action(execute_doctor(ctx, doctor_runner).await)
+                }
                 KeyAction::None
                 | KeyAction::Quit
                 | KeyAction::LockOwnerVaults

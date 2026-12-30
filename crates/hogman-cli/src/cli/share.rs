@@ -69,10 +69,11 @@ fn resolve_list_pen_target(
 }
 
 #[cfg(test)]
-pub(crate) use crate::ops::infer_publish_target_with_base_dir;
 pub(crate) use crate::ops::{
-    emit_ct_log_notice_once, format_ct_log_visibility_notice, infer_publish_target,
-    should_emit_ct_log_notice_before_write,
+    format_ct_log_visibility_notice, infer_publish_target_with_base_dir,
+};
+pub(crate) use crate::ops::{
+    emit_ct_log_notice_once, infer_publish_target, should_emit_ct_log_notice_before_write,
 };
 
 /// Validates a CLI share `<name>` argument against `hogman-dag`'s canonical share slug rules

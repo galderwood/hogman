@@ -2196,7 +2196,7 @@ async fn broken_client_state_surfaces_error_banner_never_misleading_no_pen() {
         std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    let cfg = crate::config::HogmanConfig::default();
+    let cfg = crate::client_config::HogmanConfig::default();
     let snap = load_tui_snapshot(&state_dir, false, &cfg).await;
     assert!(
         snap.state_error
@@ -2301,7 +2301,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
         store_owner_secret_key, store_pen_gmk, unix_now_secs,
     };
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::client_state::{ClientStore, open_device_keychains, PenClientRecord};
 
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let owner_dir = std::env::temp_dir().join(format!("hm-vt100-owner-{tag}-{}", hex::encode(rnd)));
@@ -2533,8 +2533,8 @@ async fn submit_test_join_knock(
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let dir = std::env::temp_dir().join(format!("hm-vt100-joiner-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut store = crate::state::ClientStore::open(dir.clone()).unwrap();
-    let kc = crate::state::InMemoryKeychain::new();
+    let mut store = crate::client_state::ClientStore::open(dir.clone()).unwrap();
+    let kc = crate::client_state::InMemoryKeychain::new();
     let client = crate::registry_client::RegistryClient::new(registry_url.clone(), true).unwrap();
     let knocked = crate::ops::pobox_door::submit_pobox_knock(
         &mut store,
@@ -2561,8 +2561,8 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
     let snap = load_tui_snapshot(&fx.state_dir, false, &ctx.config).await;
     let mut state = TuiState::new(Some("farm".to_owned()), snap);
@@ -2714,9 +2714,9 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     // 8. Close door wipes local door secret and closes remotely.
     let msg = door.close(Some("farm"), None).await.unwrap();
     assert!(msg.contains("Closed door"));
-    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
-        crate::state::load_door_secret(&kc, &door_id)
+        crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
             .is_none()
     );
@@ -2731,15 +2731,15 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         state_dir: fx.member_state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
     let owner_ctx = CommandContext {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
 
     // 1. Non-owner (`alice`) fails closed on bare `own_device = false` and on `max_drops > 1`,
@@ -2788,9 +2788,9 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
-    let mem_kc = crate::state::open_device_keychains(&fx.member_state_dir).unwrap();
+    let mem_kc = crate::client_state::open_device_keychains(&fx.member_state_dir).unwrap();
     assert!(
-        crate::state::load_door_secret(&mem_kc, &door_id)
+        crate::client_state::load_door_secret(&mem_kc, &door_id)
             .unwrap()
             .is_none()
     );
@@ -2860,7 +2860,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
         load_tui_snapshot(
             &fx.state_dir,
             false,
-            &crate::config::HogmanConfig::default(),
+            &crate::client_config::HogmanConfig::default(),
         )
         .await,
     );
@@ -2907,9 +2907,9 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
             st.event_log
         );
     }
-    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
-        crate::state::load_door_secret(&kc, &door_id)
+        crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
             .is_none()
     );
@@ -2936,7 +2936,7 @@ async fn i152_single_use_door_close_is_terminal_under_aggressive_1ms_poller() {
             load_tui_snapshot(
                 &fx.state_dir,
                 false,
-                &crate::config::HogmanConfig::default(),
+                &crate::client_config::HogmanConfig::default(),
             )
             .await,
         );
@@ -3262,7 +3262,7 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
 
     // Point both owner and member ClientStore records at our messaging-capable mock server.
     for dir in [&fx.state_dir, &fx.member_state_dir] {
-        let mut store = crate::state::ClientStore::open(dir.clone()).unwrap();
+        let mut store = crate::client_state::ClientStore::open(dir.clone()).unwrap();
         let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
         rec.registry_url = msg_url.clone();
         store.upsert_pen(rec).unwrap();
@@ -3272,15 +3272,15 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
     let member_ctx = CommandContext {
         state_dir: fx.member_state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
 
     // 1. Owner posts pinned shout -> succeeds and syncs straight into local `inbox.json`.
@@ -3891,15 +3891,15 @@ fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_
 
 #[tokio::test]
 async fn p1_5_dm_and_shout_executors_reject_quarantined_pending_delete_and_frozen_pens() {
-    use crate::state::{ClientStore, PenLifecycleStatus};
+    use crate::client_state::{ClientStore, PenLifecycleStatus};
 
     let fx = setup_pobox_tui_fixture("msg-lifecycle").await;
     let ctx = CommandContext {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
 
     for bad_status in [
@@ -4077,9 +4077,9 @@ async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
     let door_id = parse_door_id_hex(&opened.window_id_hex).unwrap();
 
     // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
-    let store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
-    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
-    crate::state::delete_door_secret(&store, &kc, &door_id).unwrap();
+    let store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    crate::client_state::delete_door_secret(&store, &kc, &door_id).unwrap();
 
     let mut saw_closed = false;
     for _ in 0..80 {
@@ -4429,8 +4429,8 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
@@ -4564,9 +4564,9 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         carol_rep.close_live_door_id.is_none(),
         "multi-device door (max_drops=2) must NOT auto-close after streaming 3 drops"
     );
-    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
-        crate::state::load_door_secret(&kc, &door_id)
+        crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
             .is_some()
     );
@@ -4672,7 +4672,7 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
     use super::pobox_door::PoboxDoorController;
 
     let fx = setup_pobox_tui_fixture("reknock-decline").await;
-    let config = crate::config::HogmanConfig::default();
+    let config = crate::client_config::HogmanConfig::default();
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
     let active = door.open("farm", 3600, 5, false).await.unwrap();
@@ -4682,8 +4682,8 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-reknock-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&joiner_dir).unwrap();
-    let mut joiner_store = crate::state::ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_kc = crate::state::InMemoryKeychain::new();
+    let mut joiner_store = crate::client_state::ClientStore::open(joiner_dir.clone()).unwrap();
+    let joiner_kc = crate::client_state::InMemoryKeychain::new();
     let client =
         crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
@@ -4798,7 +4798,7 @@ async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exac
     use super::pobox_door::PoboxDoorController;
 
     let fx = setup_pobox_tui_fixture("dup-same-pk").await;
-    let config = crate::config::HogmanConfig::default();
+    let config = crate::client_config::HogmanConfig::default();
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
     let active = door.open("farm", 3600, 5, false).await.unwrap();
@@ -4807,8 +4807,8 @@ async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exac
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-dup-pk-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&joiner_dir).unwrap();
-    let mut joiner_store = crate::state::ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_kc = crate::state::InMemoryKeychain::new();
+    let mut joiner_store = crate::client_state::ClientStore::open(joiner_dir.clone()).unwrap();
+    let joiner_kc = crate::client_state::InMemoryKeychain::new();
     let client =
         crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
@@ -4971,7 +4971,7 @@ async fn vt100_pobox_resolve_knock_fails_closed_on_mismatched_door_or_missing_dr
     use super::pobox_door::PoboxDoorController;
 
     let fx = setup_pobox_tui_fixture("resolve-fail-closed").await;
-    let config = crate::config::HogmanConfig::default();
+    let config = crate::client_config::HogmanConfig::default();
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
 
@@ -5069,8 +5069,8 @@ async fn vt100_pobox_add_own_device_acks_invalid_and_wants_host_drops_unwedging_
         state_dir: fx.member_state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
@@ -5271,7 +5271,7 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
     //    device key active. Stale local owner calling `PoboxDoorController::open("farm", 3600, 100)`
     //    (as `OpenDoorConfig` would before snapshot refresh) MUST fail closed instead of opening
     //    an `AddOwnDevice` door with `max_drops = 100`!
-    let mut owner_store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let mut owner_store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
     let state = owner_store
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
@@ -5351,13 +5351,13 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
 async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases() {
     use super::pobox_door::PoboxDoorController;
     use crate::ops::pobox_door::open_pobox_door;
-    use crate::state::{
+    use crate::client_state::{
         ClientStore, KeychainSlot, KeychainStore, open_device_keychains, list_door_index,
         load_door_secret,
     };
 
     let fx = setup_pobox_tui_fixture("door-reattach").await;
-    let config = crate::config::HogmanConfig::default();
+    let config = crate::client_config::HogmanConfig::default();
 
     // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
     let opened = {
@@ -5704,7 +5704,7 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     let mut next_snap = state.snapshot.clone();
     next_snap.sent_dms_by_pen.insert(
         "pen-a".to_owned(),
-        vec![crate::state::SentDmEntry {
+        vec![crate::client_state::SentDmEntry {
             msg_id_hex: "aa".repeat(16),
             recipient: "bob".to_owned(),
             sent_at_unix: 1_700_000_250,
@@ -5799,7 +5799,7 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     // Add a local sent DM echo, sealed secret, and agent result to pen-b in chronological order.
     state.snapshot.sent_dms_by_pen.insert(
         "pen-b".to_owned(),
-        vec![crate::state::SentDmEntry {
+        vec![crate::client_state::SentDmEntry {
             msg_id_hex: "cc".repeat(16),
             recipient: "bob".to_owned(),
             sent_at_unix: 1_700_000_250,
@@ -6587,7 +6587,7 @@ fn step3_terminal_theme_emits_no_rgb_and_preserves_visible_selections_across_wor
 
 #[test]
 fn vt100_color_capability_downgrade_emits_zero_rgb_in_color256_and_zero_indexed_in_basic16() {
-    use crate::tui::theme::{ColorCapability, detect_color_capability_from};
+    use crate::theme::{ColorCapability, detect_color_capability_from};
 
     let mut state = sample_populated_state();
     state.active_door = Some(sample_door_view(Vec::new()));
@@ -7136,42 +7136,6 @@ fn step3_open_share_in_browser_key_gating_and_ssh_guard() {
 }
 
 #[test]
-fn step3_vt100_cli_refresh_secs_clap_parsing_and_precedence() {
-    use crate::cli::{Cli, Commands};
-    use clap::Parser;
-
-    // Omitted `--refresh-secs` parses as None so vt100.json takes precedence over default 5.
-    let cli_none = Cli::try_parse_from(["hogman", "vt100"]).expect("parse vt100");
-    let Commands::Vt100 { refresh_secs, .. } = cli_none.command else {
-        panic!("expected Vt100 command");
-    };
-    assert_eq!(refresh_secs, None);
-
-    let cfg = Vt100Config {
-        refresh_secs: 20,
-        ..Vt100Config::default()
-    };
-    assert_eq!(cfg.effective_refresh_secs(refresh_secs), 20);
-    assert_eq!(
-        Vt100Config::default().effective_refresh_secs(refresh_secs),
-        5
-    );
-
-    // Explicit `--refresh-secs` overrides vt100.json.
-    let cli_override =
-        Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "9"]).expect("parse 9");
-    let Commands::Vt100 { refresh_secs, .. } = cli_override.command else {
-        panic!("expected Vt100 command");
-    };
-    assert_eq!(refresh_secs, Some(9));
-    assert_eq!(cfg.effective_refresh_secs(refresh_secs), 9);
-
-    // Out-of-range values (< 2 or > 300) are rejected by Clap.
-    assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "1"]).is_err());
-    assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "301"]).is_err());
-}
-
-#[test]
 fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
     let now = Instant::now();
     let mut state = sample_populated_state();
@@ -7397,7 +7361,7 @@ fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u
 
     // 5. SecretModalInput rejects multi-line / control-char paste and oversized paste,
     //    advances activity_tick on paste, and resets on clear.
-    let mut secret_in = crate::tui::state::SecretModalInput::default();
+    let mut secret_in = crate::state::SecretModalInput::default();
     assert!(secret_in.is_empty());
     assert_eq!(secret_in.activity_tick(), 0);
     assert!(secret_in.paste("line1\nline2").is_err());
@@ -7718,12 +7682,12 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
     use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
 
     let fx = setup_pobox_tui_fixture("owner-own-device-vt100").await;
-    let unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+    let unlock_cache = std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new());
     let ctx = CommandContext {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
+        config: crate::client_config::HogmanConfig::default(),
         owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
     };
 
@@ -7851,7 +7815,7 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
         "standalone owner own-device approval must NOT forward to pobox/owner"
     );
 
-    let store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
     let dir = store
         .get_pen(&fx.group_id)
         .unwrap()
@@ -7882,12 +7846,12 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     };
 
     let fx = setup_pobox_tui_fixture("owner-own-bf-vt100").await;
-    let unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+    let unlock_cache = std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new());
     let ctx = CommandContext {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
+        config: crate::client_config::HogmanConfig::default(),
         owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
     };
 
@@ -7897,10 +7861,10 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     let mid_member = [0xC2u8; MEMBER_ID_LEN];
     let mid_former = [0xD2u8; MEMBER_ID_LEN];
     let client = crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-    let kc = crate::state::open_session_keychains(&fx.state_dir, std::sync::Arc::clone(&unlock_cache))
+    let kc = crate::client_state::open_session_keychains(&fx.state_dir, std::sync::Arc::clone(&unlock_cache))
         .unwrap();
     let sk_owner = crate::ops::load_owner_secret_key(&kc, fx.group_id).unwrap();
-    let mut store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let mut store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
     let owner_dev_pk = store.get_pen(&fx.group_id).unwrap().device_pubkey;
     let (mut st, _) = crate::ops::sync_authority_state_from_registry(
         &mut store,
@@ -8937,15 +8901,15 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         state_dir: fx.member_state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
     let owner_ctx = CommandContext {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
-        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        config: crate::client_config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
 
     // Snapshot alice's initial single device pubkey (`alice_pk1`).
@@ -9047,16 +9011,16 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
 async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and_expiry() {
     use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
     use crate::ops::{cancel_restore_member, kick_devices, restore_member};
-    use crate::state::PendingMemberRestore;
+    use crate::client_state::PendingMemberRestore;
 
     let fx = setup_pobox_tui_fixture("member-restore-vt100").await;
-    let unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+    let unlock_cache = std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new());
     let theme = Theme::amber();
 
     // Upgrade fixture pen to Phase-B so kick retires `alice` into `retired_handles`.
     {
-        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+        let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
         crate::ops::upgrade_pen_format(&mut st, &kc, "farm", false, true)
             .await
             .unwrap();
@@ -9086,7 +9050,7 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: crate::config::HogmanConfig::default(),
+        config: crate::client_config::HogmanConfig::default(),
         owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
     };
     let _ = execute_commit_join_approval(
@@ -9101,8 +9065,8 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
     .await;
 
     let carol_mid = {
-        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+        let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
         let gid = st.find_by_slug("farm").unwrap().group_id;
         let mid = st
             .get_pen(&gid)
@@ -9191,7 +9155,7 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         load_tui_snapshot(
             &fx.state_dir,
             false,
-            &crate::config::HogmanConfig::default(),
+            &crate::client_config::HogmanConfig::default(),
         )
         .await,
     );
@@ -9317,7 +9281,7 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         } if handle == "carol"
     ));
     {
-        let st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
         let rec = st.find_by_slug("farm").unwrap();
         let dir = rec.directory.as_ref().unwrap();
         assert_eq!(dir.members[&carol2.device_pubkey].member_id, Some(carol_mid));
@@ -9349,8 +9313,8 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
 
     // 5. Kick `carol` again -> authorize restore -> `--cancel` -> subsequent knock refused as retired!
     {
-        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+        let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
         kick_devices(&mut st, &kc, "farm", &[carol2.device_pubkey], true)
             .await
             .unwrap();
@@ -9399,7 +9363,7 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
 
     // 6. Expired pending restore (> 7 days old) -> fails closed as retired handle and gets pruned!
     {
-        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
         let gid = st.find_by_slug("farm").unwrap().group_id;
         let now = crate::ops::unix_now_secs();
         st.mutate_pen_atomic(&gid, |r| {
@@ -9433,7 +9397,7 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         "expired restore must fail closed noting expiry: {:?}",
         exp_rep.logs
     );
-    let st_after_exp = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let st_after_exp = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
     assert!(
         !st_after_exp
             .find_by_slug("farm")

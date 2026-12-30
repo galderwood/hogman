@@ -29,10 +29,8 @@ aws-lc-rs = { workspace = true, features = ["unstable"] }
 axum.workspace = true
 blake3.workspace = true
 clap.workspace = true
-crossterm.workspace = true
 data-encoding.workspace = true
 hex.workspace = true
-hogman-api-server.workspace = true
 hogman-client-core.workspace = true
 hogman-client-ops.workspace = true
 hogman-daemon.workspace = true
@@ -40,17 +38,15 @@ hogman-dag.workspace = true
 hogman-hostd = { path = "../hogman-hostd" }
 hogman-net = { workspace = true, features = ["portmapper"] }
 hogman-owner-keys.workspace = true
+hogman-tui.workspace = true
 http.workspace = true
 iroh.workspace = true
-jiff.workspace = true
 rand.workspace = true
-ratatui.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "fs", "io-std", "process"] }
 tokio-util.workspace = true
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse", "display"] }
@@ -71,6 +67,7 @@ ciborium.workspace = true
 futures-util.workspace = true
 hogman-acme.workspace = true
 hogman-client-ops = { workspace = true, features = ["test-support"] }
+hogman-daemon = { workspace = true, features = ["test-support"] }
 hogman-test-support.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

@@ -348,11 +348,20 @@ impl DaemonRuntime {
         config: DaemonConfig,
         daemon_lock: DaemonLockGuard,
     ) -> anyhow::Result<Self> {
-        Self::start_with_lock_inner(config, daemon_lock, None).await
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            Self::start_with_lock_inner(config, daemon_lock, None).await
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            Self::start_with_lock_inner(config, daemon_lock).await
+        }
     }
 
     /// Starts [`DaemonRuntime`] with a caller-supplied [`crate::ops::WakeHttpExecutor`] (used by
     /// integration tests injecting a mock wake HTTP executor without live network calls).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub async fn start_with_wake_executor(
         config: DaemonConfig,
         wake_executor: Arc<dyn crate::ops::WakeHttpExecutor>,
@@ -367,6 +376,7 @@ impl DaemonRuntime {
     async fn start_with_lock_inner(
         config: DaemonConfig,
         daemon_lock: DaemonLockGuard,
+        #[cfg(any(test, feature = "test-support"))]
         wake_executor_override: Option<Arc<dyn crate::ops::WakeHttpExecutor>>,
     ) -> anyhow::Result<Self> {
         crate::dev_guard::ensure_not_prod_state_dir(&config.state_dir)?;
@@ -509,6 +519,7 @@ impl DaemonRuntime {
         let direct_hints = config.direct_addrs.clone();
         let cancel = CancellationToken::new();
         let event_bus = DaemonEventBus::new();
+        #[cfg(any(test, feature = "test-support"))]
         let wake_dispatcher = match wake_executor_override {
             Some(exec) => Arc::new(WakeDispatcher::new_with_executor(
                 config.state_dir.clone(),
@@ -526,6 +537,13 @@ impl DaemonRuntime {
                 cancel.child_token(),
             )),
         };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let wake_dispatcher = Arc::new(WakeDispatcher::new(
+            config.state_dir.clone(),
+            Arc::clone(&authority_cache),
+            event_bus.clone(),
+            cancel.child_token(),
+        ));
         let transfer_manager = PenTransferManager::new(
             config.state_dir.clone(),
             event_bus.clone(),

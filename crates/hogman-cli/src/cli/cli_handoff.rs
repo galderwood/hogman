@@ -35,10 +35,8 @@ use zeroize::Zeroizing;
 use super::admission::{
     MAX_CLAIM_CODE_FILE_BYTES, read_claim_code_stdin_or_prompt, validate_pig_claim_code,
 };
-#[cfg(any(not(unix), test))]
-use super::terminal::MAX_SECRET_LINE_BYTES;
 #[cfg(not(unix))]
-use super::terminal::read_bounded_secret_line;
+use super::terminal::{MAX_SECRET_LINE_BYTES, read_bounded_secret_line};
 use super::terminal::{emit_secret_received_ok, read_structured_secret_line_masked};
 
 /// Maximum accepted `POST /callback` body size in bytes (rejects oversize with HTTP 413).
@@ -178,11 +176,10 @@ fn build_handoff_router(state: HandoffState) -> Router {
 pub(crate) use hogman_client_core::browser_open::check_browser_launcher_status;
 #[cfg(test)]
 pub(crate) use hogman_client_core::browser_open::{
-    linux_browser_open_command, macos_browser_open_command, windows_browser_open_command,
+    linux_browser_open_command, macos_browser_open_command, open_url_in_browser_nonblocking,
+    windows_browser_open_command,
 };
-pub(crate) use hogman_client_core::browser_open::{
-    open_url_in_browser, open_url_in_browser_nonblocking, should_open_cli_browser,
-};
+pub(crate) use hogman_client_core::browser_open::{open_url_in_browser, should_open_cli_browser};
 
 /// Builds the `GET <signup_url>/cli?port=<u16>&state=<hex32>` URL strictly bound to `127.0.0.1:<port>`.
 pub fn build_cli_handoff_url(signup_url: &Url, port: u16, state_hex: &str) -> anyhow::Result<Url> {
@@ -705,63 +702,5 @@ mod tests {
                 .expect("wait_readable_non_regular_fd should succeed");
         let _ = std::fs::remove_file(&path);
         assert!(!ready, "empty regular file must report false (fallback)");
-    }
-
-    #[tokio::test]
-    async fn cancellable_event_paste_callback_win_preserves_subsequent_prompt_input() {
-        use super::super::terminal::{SecretFeedbackMode, read_line_from_event_source};
-        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct CancelOnDrop(Arc<AtomicBool>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let remaining = Arc::new(std::sync::Mutex::new(VecDeque::from([Event::Key(
-            KeyEvent::new_with_kind(KeyCode::Char('m'), KeyModifiers::NONE, KeyEventKind::Press),
-        )])));
-
-        let (tx, rx) = oneshot::channel::<&'static str>();
-        let _ = tx.send("callback-won");
-
-        let cancel_worker = Arc::clone(&cancel);
-        let remaining_worker = Arc::clone(&remaining);
-        let winner = {
-            let cancel_guard = CancelOnDrop(Arc::clone(&cancel));
-            let mut reader = tokio::task::spawn_blocking(move || {
-                let mut sink = Vec::new();
-                read_line_from_event_source(
-                    MAX_SECRET_LINE_BYTES,
-                    true,
-                    SecretFeedbackMode::MaskStars,
-                    &mut sink,
-                    &cancel_worker,
-                    || {
-                        std::thread::sleep(Duration::from_millis(20));
-                        Ok(false)
-                    },
-                    || Ok(remaining_worker.lock().unwrap().pop_front().expect("event")),
-                )
-            });
-            let w = tokio::select! {
-                res = rx => res.unwrap(),
-                _ = &mut reader => "stdin-won",
-            };
-            drop(cancel_guard);
-            let _ = reader.await;
-            w
-        };
-        assert_eq!(winner, "callback-won");
-        assert!(cancel.load(Ordering::Acquire));
-        assert_eq!(
-            remaining.lock().unwrap().len(),
-            1,
-            "subsequent prompt keystroke must remain unconsumed after callback win"
-        );
     }
 }

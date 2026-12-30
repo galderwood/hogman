@@ -13,7 +13,7 @@ use crate::daemon::{
     AdminAgentResultView, AdminInboxMessageView, AdminMemberView, AdminPenView,
     AdminSealedSecretView, AdminShareView,
 };
-use crate::state::SentDmEntry;
+use crate::client_state::SentDmEntry;
 
 use super::super::config::Vt100TimeFormat;
 use super::super::osc8::{Osc8Link, build_validated_share_https_url};

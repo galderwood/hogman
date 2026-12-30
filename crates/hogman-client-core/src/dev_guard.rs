@@ -55,6 +55,7 @@ use std::sync::OnceLock;
 
 use anyhow::bail;
 use data_encoding::BASE64;
+use hogman_dag::voucher::ED25519_SPKI_PREFIX;
 use http::HeaderMap;
 use url::Url;
 
@@ -66,11 +67,7 @@ pub const IS_DEV_CLIENT: bool = cfg!(feature = "dev-client");
 /// Canonical build-channel environment tag (`"prod"` in prod builds, `"dev"` under
 /// `--features dev-client`), used for cryptographic domain separation (`HGO1` vault AAD and
 /// Windows DPAPI entropy) so downstream crates never need their own `dev-client` feature flag.
-#[cfg(not(feature = "dev-client"))]
-pub const BUILD_CHANNEL_TAG: &str = "prod";
-/// Canonical build-channel environment tag (`"dev"` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const BUILD_CHANNEL_TAG: &str = "dev";
+pub const BUILD_CHANNEL_TAG: &str = if IS_DEV_CLIENT { "dev" } else { "prod" };
 
 /// Default `hogman-v2-dev` registry base URL for `dev-client` builds.
 pub const DEV_DEFAULT_REGISTRY_URL: &str = "https://registry.dev.hogman-test.jp.net";
@@ -85,35 +82,50 @@ pub const DEV_DEFAULT_PEN_APEX: &str = "p.dev.hogman-test.jp.net";
 pub const DEV_DEFAULT_ACME_NS1_URL: &str = "https://acme.dev.hogman-test.jp.net";
 
 /// Dedicated pen apex domain (`p.hogpen.network` in prod; `p.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_PEN_APEX: &str = hogman_dag::DEFAULT_PEN_APEX;
-/// Dedicated pen apex domain (`p.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_PEN_APEX: &str = DEV_DEFAULT_PEN_APEX;
+pub const DEFAULT_PEN_APEX: &str = if IS_DEV_CLIENT {
+    DEV_DEFAULT_PEN_APEX
+} else {
+    hogman_dag::DEFAULT_PEN_APEX
+};
 
 /// Default registry URL used when `--registry` is omitted.
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
-/// Default registry URL used when `--registry` is omitted (`hogman-v2-dev` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_REGISTRY_URL: &str = DEV_DEFAULT_REGISTRY_URL;
+pub const DEFAULT_REGISTRY_URL: &str = if IS_DEV_CLIENT {
+    DEV_DEFAULT_REGISTRY_URL
+} else {
+    "https://registry.hogman.network"
+};
 
 /// Default Hogman V2 signup admission base URL (`https://get.hogman.network` in prod;
 /// `https://get.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_SIGNUP_URL: &str = "https://get.hogman.network";
-/// Default Hogman V2 signup admission base URL (`hogman-v2-dev` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_SIGNUP_URL: &str = DEV_DEFAULT_SIGNUP_URL;
+pub const DEFAULT_SIGNUP_URL: &str = if IS_DEV_CLIENT {
+    DEV_DEFAULT_SIGNUP_URL
+} else {
+    "https://get.hogman.network"
+};
 
 /// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`https://acme.hogman.network`
 /// in prod; `https://acme.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_ACME_NS1_URL: &str = "https://acme.hogman.network";
-/// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`hogman-v2-dev` under
-/// `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_ACME_NS1_URL: &str = DEV_DEFAULT_ACME_NS1_URL;
+pub const DEFAULT_ACME_NS1_URL: &str = if IS_DEV_CLIENT {
+    DEV_DEFAULT_ACME_NS1_URL
+} else {
+    "https://acme.hogman.network"
+};
+
+/// Binary name shown by `clap` (`hogman` in prod builds, `hogman-dev` in `dev-client` builds).
+pub const CLI_BINARY_NAME: &str = if IS_DEV_CLIENT { "hogman-dev" } else { "hogman" };
+
+/// Version string displayed by `--version` (`CARGO_PKG_VERSION` in prod builds;
+/// explicitly annotated with `-dev (dev-client, non-prod)` under `--features dev-client`).
+pub const CLI_VERSION_DISPLAY: &str = if IS_DEV_CLIENT {
+    concat!(env!("CARGO_PKG_VERSION"), "-dev (dev-client, non-prod)")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
+/// Error returned whenever `hogman-dev update` is invoked under `--features dev-client`.
+pub const DEV_CLIENT_UPDATE_REFUSED_MSG: &str = "self-update is disabled in hogman-dev \
+    (dev-client builds never fetch /releases/latest or verify against production \
+    Ed25519/ML-DSA-87 release pins); re-run install-dev.sh to update hogman-dev";
 
 /// References to compiled-in production release and promotion signing public key pins
 /// passed in by `hogman-cli` (keeping the single source of truth in
@@ -135,43 +147,14 @@ pub fn register_prod_release_pins(pins: ReleasePinRefs<'static>) {
     let _ = REGISTERED_RELEASE_PINS.set(pins);
 }
 
-/// Fixed 12-byte RFC 8410 SubjectPublicKeyInfo prefix for Ed25519 (`OID 1.3.101.112`).
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
-
 fn decode_ed25519_spki_raw(spki_b64: &str) -> Option<[u8; 32]> {
     let compact: String = spki_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let der = BASE64.decode(compact.as_bytes()).ok()?;
-    if der.len() != 44 || der[..12] != ED25519_SPKI_PREFIX {
+    if der.len() != ED25519_SPKI_PREFIX.len() + 32 || !der.starts_with(&ED25519_SPKI_PREFIX) {
         return None;
     }
-    let mut raw = [0u8; 32];
-    raw.copy_from_slice(&der[12..]);
-    Some(raw)
+    der[ED25519_SPKI_PREFIX.len()..].try_into().ok()
 }
-
-/// Binary name shown by `clap` (`hogman` in prod builds, `hogman-dev` in `dev-client` builds).
-#[cfg(not(feature = "dev-client"))]
-pub const CLI_BINARY_NAME: &str = "hogman";
-/// Binary name shown by `clap` (`hogman` in prod builds, `hogman-dev` in `dev-client` builds).
-#[cfg(feature = "dev-client")]
-pub const CLI_BINARY_NAME: &str = "hogman-dev";
-
-/// Version string displayed by `--version` (`CARGO_PKG_VERSION` in prod builds;
-/// explicitly annotated with `-dev (dev-client, non-prod)` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub const CLI_VERSION_DISPLAY: &str = env!("CARGO_PKG_VERSION");
-/// Version string displayed by `--version` (`CARGO_PKG_VERSION` in prod builds;
-/// explicitly annotated with `-dev (dev-client, non-prod)` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const CLI_VERSION_DISPLAY: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "-dev (dev-client, non-prod)");
-
-/// Error returned whenever `hogman-dev update` is invoked under `--features dev-client`.
-pub const DEV_CLIENT_UPDATE_REFUSED_MSG: &str = "self-update is disabled in hogman-dev \
-    (dev-client builds never fetch /releases/latest or verify against production \
-    Ed25519/ML-DSA-87 release pins); re-run install-dev.sh to update hogman-dev";
 
 /// Production root domains strictly forbidden in `dev-client` builds (`#5781`).
 const FORBIDDEN_PROD_DOMAINS: &[&str] = &["hogman.network", "hogpen.network"];
@@ -205,9 +188,6 @@ const SIGNING_KEY_IDENTITY_HEADERS: &[&str] = &[
     "x-hogman-voucher-pubkey",
 ];
 
-/// Normalizes a hostname / authority / apex string by trimming whitespace, stripping an optional
-/// `:port` suffix (when not an IPv6 literal), stripping any trailing DNS root dots (`.`), and
-/// lowercasing ASCII characters.
 fn normalize_host_candidate(raw: &str) -> String {
     let trimmed = raw.trim();
     let without_brackets = trimmed
@@ -226,12 +206,10 @@ fn normalize_host_candidate(raw: &str) -> String {
 /// stripping trailing DNS root dots.
 pub fn is_forbidden_prod_host(raw: &str) -> bool {
     let norm = normalize_host_candidate(raw);
-    if norm.is_empty() {
-        return false;
-    }
-    FORBIDDEN_PROD_DOMAINS
-        .iter()
-        .any(|root| norm == *root || norm.ends_with(&format!(".{root}")))
+    !norm.is_empty()
+        && FORBIDDEN_PROD_DOMAINS
+            .iter()
+            .any(|root| norm == *root || norm.ends_with(&format!(".{root}")))
 }
 
 /// Evaluates whether `url` targets a forbidden production host (pure helper, always available
@@ -274,22 +252,12 @@ pub fn check_not_prod_domain(label: &str, domain: &str) -> Result<()> {
     Ok(())
 }
 
-/// Strips optional PEM `-----BEGIN ...-----` / `-----END ...-----` armor lines and ASCII
-/// whitespace so PEM, base64, and hex key representations can be compared canonically.
 fn strip_pem_and_whitespace(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("-----BEGIN ") || trimmed.starts_with("-----END ") {
-            continue;
-        }
-        for ch in trimmed.chars() {
-            if !ch.is_ascii_whitespace() {
-                out.push(ch);
-            }
-        }
-    }
-    out
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("-----BEGIN ") && !l.starts_with("-----END "))
+        .flat_map(|l| l.chars().filter(|c| !c.is_ascii_whitespace()))
+        .collect()
 }
 
 /// Returns `true` iff `raw` matches any supplied production signing public key pin in `pins`
@@ -301,44 +269,35 @@ pub fn is_pinned_prod_signing_key_with_pins(raw: &str, pins: ReleasePinRefs<'_>)
     }
     let compact_lower = compact.to_ascii_lowercase();
 
-    for spki_b64 in pins
-        .ed25519_spki_b64
+    pins.ed25519_spki_b64
         .iter()
         .chain(pins.promotion_ed25519_spki_b64.iter())
-    {
-        if compact == *spki_b64 {
-            return true;
-        }
-        if let Some(raw_pk) = decode_ed25519_spki_raw(spki_b64) {
-            if compact_lower == hex::encode(raw_pk) {
-                return true;
-            }
-            if compact == BASE64.encode(&raw_pk) {
-                return true;
-            }
-        }
-    }
-
-    for pq_b64 in pins
-        .mldsa87_pub_b64
-        .iter()
-        .chain(pins.promotion_mldsa87_pub_b64.iter())
-    {
-        if compact == *pq_b64 {
-            return true;
-        }
-    }
-
-    false
+        .any(|spki_b64| {
+            compact == *spki_b64
+                || decode_ed25519_spki_raw(spki_b64).is_some_and(|raw_pk| {
+                    compact_lower == hex::encode(raw_pk) || compact == BASE64.encode(&raw_pk)
+                })
+        })
+        || pins
+            .mldsa87_pub_b64
+            .iter()
+            .chain(pins.promotion_mldsa87_pub_b64.iter())
+            .any(|pq_b64| compact == *pq_b64)
 }
 
-/// Rejects any server-provided signing key or public key that matches a production release or
-/// promotion signing key pin in `pins` (`#5781`).
-pub fn check_not_prod_signing_key_with_pins(
+fn check_not_prod_signing_key_opt(
     label: &str,
     raw: &str,
-    pins: ReleasePinRefs<'_>,
+    pins: Option<ReleasePinRefs<'_>>,
 ) -> Result<()> {
+    let Some(pins) = pins else {
+        if !strip_pem_and_whitespace(raw).is_empty() {
+            return Err(CliError::Config(format!(
+                "refusing server signing key in {label} under hogman-dev: production release pins not registered"
+            )));
+        }
+        return Ok(());
+    };
     if is_pinned_prod_signing_key_with_pins(raw, pins) {
         return Err(CliError::Config(format!(
             "refusing production pinned signing key in {label} under hogman-dev \
@@ -348,47 +307,28 @@ pub fn check_not_prod_signing_key_with_pins(
     Ok(())
 }
 
+/// Rejects any server-provided signing key or public key that matches a production release or
+/// promotion signing key pin in `pins` (`#5781`).
+pub fn check_not_prod_signing_key_with_pins(
+    label: &str,
+    raw: &str,
+    pins: ReleasePinRefs<'_>,
+) -> Result<()> {
+    check_not_prod_signing_key_opt(label, raw, Some(pins))
+}
+
 /// Rejects any server-provided signing key or public key that matches a registered production
 /// release or promotion signing key pin (`#5781`), failing closed if a non-empty key arrives
 /// before production pins were registered.
 pub fn check_not_prod_signing_key(label: &str, raw: &str) -> Result<()> {
-    let Some(&pins) = REGISTERED_RELEASE_PINS.get() else {
-        if !strip_pem_and_whitespace(raw).is_empty() {
-            return Err(CliError::Config(format!(
-                "refusing server signing key in {label} under hogman-dev: production release pins not registered"
-            )));
-        }
-        return Ok(());
-    };
-    check_not_prod_signing_key_with_pins(label, raw, pins)
+    check_not_prod_signing_key_opt(label, raw, REGISTERED_RELEASE_PINS.get().copied())
 }
 
-/// Inspects HTTP response headers from a control-plane server (`registry`, `signup`, or
-/// `registry-sse`) against explicit `pins` and fails closed if any server-identity header
-/// advertises production environment markers, a forbidden `hogman.network` / `hogpen.network`
-/// host/apex, or a production pinned signing key (`#5781`).
-pub fn check_not_prod_http_response_headers_with_pins(
+fn check_not_prod_http_response_headers_opt(
     label: &str,
     headers: &HeaderMap,
-    pins: ReleasePinRefs<'_>,
+    pins: Option<ReleasePinRefs<'_>>,
 ) -> Result<()> {
-    check_env_and_domain_response_headers(label, headers)?;
-    for &hdr_name in SIGNING_KEY_IDENTITY_HEADERS {
-        for value in headers.get_all(hdr_name) {
-            let Ok(text) = value.to_str() else {
-                continue;
-            };
-            check_not_prod_signing_key_with_pins(
-                &format!("{label} response header {hdr_name}"),
-                text,
-                pins,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn check_env_and_domain_response_headers(label: &str, headers: &HeaderMap) -> Result<()> {
     for &hdr_name in ENV_IDENTITY_HEADERS {
         for value in headers.get_all(hdr_name) {
             let Ok(text) = value.to_str() else {
@@ -413,33 +353,41 @@ fn check_env_and_domain_response_headers(label: &str, headers: &HeaderMap) -> Re
             };
             for token in text.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
                 let clean = token.trim().trim_matches(|c| matches!(c, '<' | '>' | '"'));
-                if clean.is_empty() {
-                    continue;
+                if !clean.is_empty() {
+                    check_not_prod_url_str(&format!("{label} response header {hdr_name}"), clean)?;
                 }
-                check_not_prod_url_str(&format!("{label} response header {hdr_name}"), clean)?;
             }
+        }
+    }
+
+    for &hdr_name in SIGNING_KEY_IDENTITY_HEADERS {
+        for value in headers.get_all(hdr_name) {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            check_not_prod_signing_key_opt(
+                &format!("{label} response header {hdr_name}"),
+                text,
+                pins,
+            )?;
         }
     }
 
     Ok(())
 }
 
-/// Inspects HTTP response headers from a control-plane server (`registry`, `signup`, or
-/// `registry-sse`) and fails closed if any server-identity header advertises production
-/// environment markers, a forbidden `hogman.network` / `hogpen.network` host/apex, or a
-/// registered production pinned signing key (`#5781`).
-pub fn check_not_prod_http_response_headers(label: &str, headers: &HeaderMap) -> Result<()> {
-    check_env_and_domain_response_headers(label, headers)?;
-    for &hdr_name in SIGNING_KEY_IDENTITY_HEADERS {
-        for value in headers.get_all(hdr_name) {
-            let Ok(text) = value.to_str() else {
-                continue;
-            };
-            check_not_prod_signing_key(&format!("{label} response header {hdr_name}"), text)?;
-        }
-    }
+/// Inspects HTTP response headers from a control-plane server against explicit `pins` (`#5781`).
+pub fn check_not_prod_http_response_headers_with_pins(
+    label: &str,
+    headers: &HeaderMap,
+    pins: ReleasePinRefs<'_>,
+) -> Result<()> {
+    check_not_prod_http_response_headers_opt(label, headers, Some(pins))
+}
 
-    Ok(())
+/// Inspects HTTP response headers from a control-plane server against registered pins (`#5781`).
+pub fn check_not_prod_http_response_headers(label: &str, headers: &HeaderMap) -> Result<()> {
+    check_not_prod_http_response_headers_opt(label, headers, REGISTERED_RELEASE_PINS.get().copied())
 }
 
 /// Inspects registry response relay metadata (`pinned_relay_url`, `allowed_relay_urls`) and fails
@@ -457,132 +405,68 @@ pub fn check_not_prod_registry_metadata(
     Ok(())
 }
 
-/// Feature-gated wrapper around [`check_not_prod_url`] (active ONLY under `--features dev-client`).
 #[inline]
 pub fn reject_prod_url_in_dev_client(label: &str, url: &Url) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
-        check_not_prod_url(label, url)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (label, url);
-        Ok(())
-    }
+    if IS_DEV_CLIENT { check_not_prod_url(label, url) } else { Ok(()) }
 }
 
-/// Feature-gated wrapper around [`check_not_prod_url_str`] (active ONLY under `--features dev-client`).
 #[inline]
 pub fn reject_prod_url_str_in_dev_client(label: &str, raw: &str) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
-        check_not_prod_url_str(label, raw)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (label, raw);
-        Ok(())
-    }
+    if IS_DEV_CLIENT { check_not_prod_url_str(label, raw) } else { Ok(()) }
 }
 
-/// Feature-gated wrapper around [`check_not_prod_domain`] (active ONLY under `--features dev-client`).
 #[inline]
 pub fn reject_prod_domain_in_dev_client(label: &str, domain: &str) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
-        check_not_prod_domain(label, domain)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (label, domain);
-        Ok(())
-    }
+    if IS_DEV_CLIENT { check_not_prod_domain(label, domain) } else { Ok(()) }
 }
 
-/// Feature-gated wrapper around [`check_not_prod_signing_key`] (active ONLY under `--features dev-client`).
 #[inline]
 pub fn reject_prod_signing_key_in_dev_client(label: &str, raw: &str) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
-        check_not_prod_signing_key(label, raw)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (label, raw);
-        Ok(())
-    }
+    if IS_DEV_CLIENT { check_not_prod_signing_key(label, raw) } else { Ok(()) }
 }
 
-/// Feature-gated wrapper around [`check_not_prod_http_response_headers`] (active ONLY under
-/// `--features dev-client`).
 #[inline]
 pub fn reject_prod_http_response_headers_in_dev_client(
     label: &str,
     headers: &HeaderMap,
 ) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
-        check_not_prod_http_response_headers(label, headers)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (label, headers);
-        Ok(())
-    }
+    if IS_DEV_CLIENT { check_not_prod_http_response_headers(label, headers) } else { Ok(()) }
 }
 
-/// Feature-gated wrapper around [`check_not_prod_registry_metadata`] (active ONLY under
-/// `--features dev-client`).
 #[inline]
 pub fn reject_prod_registry_metadata_in_dev_client(
     pinned_relay_url: &str,
     allowed_relay_urls: &[String],
 ) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
+    if IS_DEV_CLIENT {
         check_not_prod_registry_metadata(pinned_relay_url, allowed_relay_urls)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (pinned_relay_url, allowed_relay_urls);
+    } else {
         Ok(())
     }
 }
 
-/// Feature-gated wrapper around [`check_not_prod_signing_key_with_pins`] (active ONLY under
-/// `--features dev-client`).
 #[inline]
 pub fn reject_prod_signing_key_in_dev_client_with_pins(
     label: &str,
     raw: &str,
     pins: ReleasePinRefs<'_>,
 ) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
+    if IS_DEV_CLIENT {
         check_not_prod_signing_key_with_pins(label, raw, pins)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (label, raw, pins);
+    } else {
         Ok(())
     }
 }
 
-/// Feature-gated wrapper around [`check_not_prod_http_response_headers_with_pins`] (active ONLY
-/// under `--features dev-client`).
 #[inline]
 pub fn reject_prod_http_response_headers_in_dev_client_with_pins(
     label: &str,
     headers: &HeaderMap,
     pins: ReleasePinRefs<'_>,
 ) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
+    if IS_DEV_CLIENT {
         check_not_prod_http_response_headers_with_pins(label, headers, pins)
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = (label, headers, pins);
+    } else {
         Ok(())
     }
 }
@@ -591,31 +475,22 @@ pub fn reject_prod_http_response_headers_in_dev_client_with_pins(
 // Default state directory resolution & state-dir isolation guard (`#5779` #3)
 // ---------------------------------------------------------------------------
 
+const STATE_XDG_DIR_NAME: &str = if IS_DEV_CLIENT { "hogman-dev" } else { "hogman" };
+const STATE_HOME_DIR_NAME: &str = if IS_DEV_CLIENT { ".hogman-dev" } else { ".hogman" };
+
 /// Resolves the default local state directory from explicit `XDG_STATE_HOME` / `HOME` values
 /// cleanly without embedding personal paths or falling back to world-shared `/tmp`.
 pub fn resolve_default_state_dir(
     xdg_state_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> anyhow::Result<PathBuf> {
-    #[cfg(not(feature = "dev-client"))]
-    const XDG_DIR_NAME: &str = "hogman";
-    #[cfg(feature = "dev-client")]
-    const XDG_DIR_NAME: &str = "hogman-dev";
-
-    #[cfg(not(feature = "dev-client"))]
-    const HOME_DIR_NAME: &str = ".hogman";
-    #[cfg(feature = "dev-client")]
-    const HOME_DIR_NAME: &str = ".hogman-dev";
-
-    if let Some(xdg) = xdg_state_home
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join(XDG_DIR_NAME));
-    }
-    if let Some(home) = home
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home).join(HOME_DIR_NAME));
+    for (base, leaf) in [
+        (xdg_state_home, STATE_XDG_DIR_NAME),
+        (home, STATE_HOME_DIR_NAME),
+    ] {
+        if let Some(dir) = base.filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(dir).join(leaf));
+        }
     }
     bail!(
         "cannot determine local Hogman state directory: neither XDG_STATE_HOME nor HOME is set \
@@ -629,29 +504,13 @@ pub fn default_state_dir() -> anyhow::Result<PathBuf> {
     let xdg = std::env::var_os("XDG_STATE_HOME");
     let home = std::env::var_os("HOME");
     #[cfg(windows)]
-    {
-        #[cfg(not(feature = "dev-client"))]
-        const WIN_LOCAL_DIR_NAME: &str = "hogman";
-        #[cfg(feature = "dev-client")]
-        const WIN_LOCAL_DIR_NAME: &str = "hogman-dev";
-
-        #[cfg(not(feature = "dev-client"))]
-        const WIN_PROFILE_DIR_NAME: &str = ".hogman";
-        #[cfg(feature = "dev-client")]
-        const WIN_PROFILE_DIR_NAME: &str = ".hogman-dev";
-
-        if xdg.as_deref().is_none_or(|v| v.is_empty())
-            && home.as_deref().is_none_or(|v| v.is_empty())
-        {
-            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-                && !local_app_data.is_empty()
-            {
-                return Ok(PathBuf::from(local_app_data).join(WIN_LOCAL_DIR_NAME));
-            }
-            if let Some(user_profile) = std::env::var_os("USERPROFILE")
-                && !user_profile.is_empty()
-            {
-                return Ok(PathBuf::from(user_profile).join(WIN_PROFILE_DIR_NAME));
+    if xdg.as_deref().is_none_or(OsStr::is_empty) && home.as_deref().is_none_or(OsStr::is_empty) {
+        for (env_var, leaf) in [
+            ("LOCALAPPDATA", STATE_XDG_DIR_NAME),
+            ("USERPROFILE", STATE_HOME_DIR_NAME),
+        ] {
+            if let Some(dir) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+                return Ok(PathBuf::from(dir).join(leaf));
             }
         }
     }
@@ -667,38 +526,15 @@ pub fn prod_default_state_dir_roots(
     local_app_data: Option<&OsStr>,
     user_profile: Option<&OsStr>,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(xdg) = xdg_state_home
-        && !xdg.is_empty()
-    {
-        roots.push(PathBuf::from(xdg).join("hogman"));
-    }
-    if let Some(h) = home
-        && !h.is_empty()
-    {
-        roots.push(PathBuf::from(h).join(".hogman"));
-    }
-    if let Some(lad) = local_app_data
-        && !lad.is_empty()
-    {
-        roots.push(PathBuf::from(lad).join("hogman"));
-    }
-    if let Some(up) = user_profile
-        && !up.is_empty()
-    {
-        roots.push(PathBuf::from(up).join(".hogman"));
-    }
-    roots
-}
-
-fn absolutize_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    }
+    [
+        (xdg_state_home, "hogman"),
+        (home, ".hogman"),
+        (local_app_data, "hogman"),
+        (user_profile, ".hogman"),
+    ]
+    .into_iter()
+    .filter_map(|(base, leaf)| base.filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(leaf)))
+    .collect()
 }
 
 fn lexically_normalize(path: &Path) -> PathBuf {
@@ -719,15 +555,12 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Canonicalizes the deepest existing ancestor of `abs_path` and appends the remaining
-/// non-existent tail components so macOS `/var` -> `/private/var` and intermediate symlinks
-/// resolve identically even for paths that do not exist yet.
 fn canonicalize_deepest_existing_ancestor(abs_path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(abs_path) {
         return canon;
     }
     let mut cur = abs_path.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut tail = Vec::new();
     while !cur.exists() {
         let Some(name) = cur.file_name() else {
             break;
@@ -738,20 +571,22 @@ fn canonicalize_deepest_existing_ancestor(abs_path: &Path) -> PathBuf {
         }
     }
     let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
+    tail.into_iter().rev().for_each(|part| base.push(part));
     lexically_normalize(&base)
 }
 
-/// Produces the normalized path variants for `path` (both symlink-resolved-first and
-/// lexically-normalized-first) so neither symlink hops (`link/..`) nor non-existent traversal
-/// (`nonexistent/../.hogman`) can bypass the guard.
 fn normalized_path_variants(path: &Path) -> [PathBuf; 2] {
-    let abs = absolutize_path(path);
-    let direct = canonicalize_deepest_existing_ancestor(&abs);
-    let lexical = canonicalize_deepest_existing_ancestor(&lexically_normalize(&abs));
-    [direct, lexical]
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    [
+        canonicalize_deepest_existing_ancestor(&abs),
+        canonicalize_deepest_existing_ancestor(&lexically_normalize(&abs)),
+    ]
 }
 
 fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
@@ -771,23 +606,19 @@ fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
 fn path_is_same_or_descendant(candidate: &Path, root: &Path) -> bool {
     let cand_comps: Vec<Component<'_>> = candidate.components().collect();
     let root_comps: Vec<Component<'_>> = root.components().collect();
-    if root_comps.is_empty() || cand_comps.len() < root_comps.len() {
-        return false;
-    }
-    root_comps
-        .iter()
-        .zip(cand_comps.iter())
-        .all(|(r, c)| components_equal(*r, *c))
+    !root_comps.is_empty()
+        && cand_comps.len() >= root_comps.len()
+        && root_comps
+            .iter()
+            .zip(cand_comps.iter())
+            .all(|(r, c)| components_equal(*r, *c))
 }
 
 fn looks_like_unexpanded_prod_tilde(candidate: &Path) -> bool {
-    let Some(s) = candidate.to_str() else {
-        return false;
-    };
-    let trimmed = s.trim();
-    let norm = trimmed.replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    lower == "~/.hogman" || lower.starts_with("~/.hogman/")
+    candidate.to_str().is_some_and(|s| {
+        let lower = s.trim().replace('\\', "/").to_ascii_lowercase();
+        lower == "~/.hogman" || lower.starts_with("~/.hogman/")
+    })
 }
 
 /// Validates that `candidate` does NOT resolve to any production default state directory
@@ -815,17 +646,16 @@ pub fn check_not_prod_state_dir_with_env(
     let cand_variants = normalized_path_variants(candidate);
     for prod_root in &prod_roots {
         let root_variants = normalized_path_variants(prod_root);
-        for cv in &cand_variants {
-            for rv in &root_variants {
-                if path_is_same_or_descendant(cv, rv) {
-                    return Err(CliError::Config(format!(
-                        "refusing production state directory '{}' in hogman-dev \
-                         (matches production state root '{}'; dev-client builds must use ~/.hogman-dev or another isolated directory)",
-                        candidate.display(),
-                        prod_root.display()
-                    )));
-                }
-            }
+        if cand_variants
+            .iter()
+            .any(|cv| root_variants.iter().any(|rv| path_is_same_or_descendant(cv, rv)))
+        {
+            return Err(CliError::Config(format!(
+                "refusing production state directory '{}' in hogman-dev \
+                 (matches production state root '{}'; dev-client builds must use ~/.hogman-dev or another isolated directory)",
+                candidate.display(),
+                prod_root.display()
+            )));
         }
     }
 
@@ -838,25 +668,16 @@ pub fn check_not_prod_state_dir_with_env(
 /// (or `$XDG_STATE_HOME/hogman` / Windows equivalents) or any subpath inside it (`#5779` #3).
 #[inline]
 pub fn ensure_not_prod_state_dir(candidate: &Path) -> Result<()> {
-    #[cfg(feature = "dev-client")]
-    {
-        let xdg = std::env::var_os("XDG_STATE_HOME");
-        let home = std::env::var_os("HOME");
-        let local_app_data = std::env::var_os("LOCALAPPDATA");
-        let user_profile = std::env::var_os("USERPROFILE");
-        check_not_prod_state_dir_with_env(
-            candidate,
-            xdg.as_deref(),
-            home.as_deref(),
-            local_app_data.as_deref(),
-            user_profile.as_deref(),
-        )
+    if !IS_DEV_CLIENT {
+        return Ok(());
     }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        let _ = candidate;
-        Ok(())
-    }
+    check_not_prod_state_dir_with_env(
+        candidate,
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
 }
 
 #[cfg(test)]

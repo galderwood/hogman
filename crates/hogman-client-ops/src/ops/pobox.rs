@@ -13,10 +13,9 @@
 //!   shouts across `gmk_epoch`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
 use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::pobox::{
@@ -254,357 +253,41 @@ pub fn resolve_recipient_devices(
     Ok(targets)
 }
 
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-#[cfg(windows)]
-fn verify_windows_not_reparse_point(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    if meta.file_type().is_symlink()
-        || (meta.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    {
-        bail!(
-            "refusing symlink or Windows reparse point '{}'",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-/// Rejects an existing `path` if it is a symlink, Windows reparse point, or non-regular file.
-fn reject_symlink_or_non_regular_if_exists(path: &Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing symlink secret output path '{}'", path.display());
-            }
-            #[cfg(windows)]
-            verify_windows_not_reparse_point(path, &meta)?;
-            if !meta.file_type().is_file() {
-                bail!(
-                    "refusing non-regular secret output path '{}'",
-                    path.display()
-                );
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => {
-            Err(err).with_context(|| format!("failed inspecting secret path '{}'", path.display()))
-        }
-    }
-}
-
 /// Reads a `SecretDrop` source file with `O_NOFOLLOW | O_NONBLOCK` (on Unix) and symlink/reparse
 /// point rejection (on Windows) directly into a [`Zeroizing`] buffer, rejecting files exceeding
 /// [`MAX_SECRET_DROP_BYTES`] without truncating.
 pub fn read_secret_drop_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    #[cfg(windows)]
-    {
-        let sym = std::fs::symlink_metadata(path)
-            .with_context(|| format!("failed stating secret file '{}'", path.display()))?;
-        verify_windows_not_reparse_point(path, &sym)?;
-        if !sym.file_type().is_file() {
-            bail!("refusing non-regular secret file '{}'", path.display());
-        }
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        let sym = std::fs::symlink_metadata(path)
-            .with_context(|| format!("failed stating secret file '{}'", path.display()))?;
-        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-            bail!(
-                "refusing symlink or non-regular secret file '{}'",
+    crate::state::read_regular_file_nofollow_bounded_zeroizing(path, MAX_SECRET_DROP_BYTES)
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "failed reading secret file '{}' (maximum {MAX_SECRET_DROP_BYTES} bytes, never truncated): {err}",
                 path.display()
-            );
-        }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts
-        .open(path)
-        .with_context(|| format!("failed opening secret file '{}'", path.display()))?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!("refusing non-regular secret file '{}'", path.display());
-    }
-    #[cfg(windows)]
-    verify_windows_not_reparse_point(path, &meta)?;
-    if meta.len() > MAX_SECRET_DROP_BYTES as u64 {
-        bail!(
-            "secret file '{}' ({} bytes) exceeds maximum {MAX_SECRET_DROP_BYTES} bytes (never truncated)",
-            path.display(),
-            meta.len()
-        );
-    }
-    let mut buf = Zeroizing::new(Vec::new());
-    file.take((MAX_SECRET_DROP_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .with_context(|| format!("failed reading secret file '{}'", path.display()))?;
-    if buf.len() > MAX_SECRET_DROP_BYTES {
-        bail!(
-            "secret file '{}' exceeds maximum {MAX_SECRET_DROP_BYTES} bytes (never truncated)",
-            path.display()
-        );
-    }
-    Ok(buf)
+            )
+        })
 }
 
-/// Atomically writes `secret` to `out_path` with `0600` permissions on Unix (`create_new` sibling
-/// temp file + `fsync` + `rename`) and a protected Windows DACL granting Full Control strictly to
-/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
-/// applied before writing decrypted bytes on Windows, rejecting symlink/reparse-point targets
+/// Atomically writes `secret` to `out_path` with `0600` permissions on Unix and a protected
+/// owner-only Windows DACL applied before writing bytes, rejecting symlink/reparse-point targets
 /// without mutating parent permissions.
 fn write_secret_file_atomic_private(out_path: &Path, secret: &[u8]) -> anyhow::Result<()> {
-    reject_symlink_or_non_regular_if_exists(out_path)?;
-    let parent = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed creating parent directory '{}'", parent.display()))?;
-    }
-    let suffix: [u8; 8] = random_bytes()?;
-    let tmp_name = format!(
-        ".{}.tmp-{}",
-        out_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("hogman-secret"),
-        hex::encode(suffix)
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let write_res = (|| -> anyhow::Result<()> {
-        #[cfg(windows)]
-        {
-            // Create empty temp file and enforce protected Windows DACL ({current user SID,
-            // NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}) BEFORE
-            // writing any decrypted secret bytes so plaintext never hits disk under inherited ACLs.
-            let created = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .with_context(|| {
-                    format!(
-                        "failed creating temporary output file '{}'",
-                        tmp_path.display()
-                    )
-                })?;
-            drop(created);
-            crate::service::windows_acl::apply_windows_owner_only_dacl(&tmp_path)?;
-            crate::service::windows_acl::verify_windows_owner_only_dacl(&tmp_path)?;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .with_context(|| {
-                    format!(
-                        "failed reopening temporary output file '{}'",
-                        tmp_path.display()
-                    )
-                })?;
-            let meta = file.metadata()?;
-            verify_windows_not_reparse_point(&tmp_path, &meta)?;
-            if !meta.file_type().is_file() {
-                bail!(
-                    "refusing non-regular temporary secret file '{}'",
-                    tmp_path.display()
-                );
-            }
-            file.write_all(secret)?;
-            file.sync_all()?;
-            drop(file);
-            reject_symlink_or_non_regular_if_exists(out_path)?;
-            std::fs::rename(&tmp_path, out_path).with_context(|| {
-                format!(
-                    "failed moving secret file into place at '{}'",
-                    out_path.display()
-                )
-            })?;
-        }
-        #[cfg(not(windows))]
-        {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = opts.open(&tmp_path).with_context(|| {
-                format!(
-                    "failed creating temporary output file '{}'",
-                    tmp_path.display()
-                )
-            })?;
-            file.write_all(secret)?;
-            file.sync_all()?;
-            drop(file);
-            reject_symlink_or_non_regular_if_exists(out_path)?;
-            std::fs::rename(&tmp_path, out_path).with_context(|| {
-                format!(
-                    "failed moving secret file into place at '{}'",
-                    out_path.display()
-                )
-            })?;
-        }
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::state::atomic_write_private_user_path(out_path, secret).map_err(|err| {
+        anyhow::anyhow!(
+            "failed atomically writing secret file '{}': {err}",
+            out_path.display()
+        )
+    })
 }
 
 /// Atomically writes `secret` to a brand-new `out_path` with `0600` permissions on Unix and a
-/// protected Windows DACL granting Full Control strictly to
-/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
-/// applied before writing bytes on Windows, failing closed if `out_path` already exists
-/// (including symlinks or reparse points; no race or silent overwrite).
+/// protected owner-only Windows DACL applied before writing bytes, failing closed if `out_path`
+/// already exists (including symlinks or reparse points; no race or silent overwrite).
 fn write_secret_file_exclusive_private(out_path: &Path, secret: &[u8]) -> anyhow::Result<()> {
-    match out_path.symlink_metadata() {
-        Ok(_) => bail!(
-            "refusing to overwrite existing output file '{}' (pass --force to overwrite)",
+    crate::state::write_private_file_exclusive(out_path, secret).map_err(|err| {
+        anyhow::anyhow!(
+            "failed exclusively writing secret file '{}': {err}",
             out_path.display()
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!("failed inspecting output path '{}'", out_path.display())
-            });
-        }
-    }
-    let parent = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed creating parent directory '{}'", parent.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        let suffix: [u8; 8] = random_bytes()?;
-        let tmp_name = format!(
-            ".{}.tmp-{}",
-            out_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("hogman-secret"),
-            hex::encode(suffix)
-        );
-        let tmp_path = parent.join(tmp_name);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let link_res = (|| -> anyhow::Result<()> {
-            let mut file = opts.open(&tmp_path).with_context(|| {
-                format!(
-                    "failed creating temporary output file '{}'",
-                    tmp_path.display()
-                )
-            })?;
-            file.write_all(secret)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::hard_link(&tmp_path, out_path).with_context(|| {
-                format!(
-                    "failed linking secret file into place at '{}' (pass --force to overwrite if it already exists)",
-                    out_path.display()
-                )
-            })?;
-            Ok(())
-        })();
-        let _ = std::fs::remove_file(&tmp_path);
-        link_res
-    }
-    #[cfg(windows)]
-    {
-        // Create brand-new empty file exclusively, apply and verify protected Windows DACL
-        // ({current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators
-        // (S-1-5-32-544)}), confirm not a symlink/reparse point, and only then write decrypted
-        // secret bytes.
-        let created = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(out_path)
-            .with_context(|| {
-                format!(
-                    "refusing to overwrite existing output file '{}' (pass --force to overwrite)",
-                    out_path.display()
-                )
-            })?;
-        drop(created);
-        let res = (|| -> anyhow::Result<()> {
-            crate::service::windows_acl::apply_windows_owner_only_dacl(out_path)?;
-            crate::service::windows_acl::verify_windows_owner_only_dacl(out_path)?;
-            let sym = std::fs::symlink_metadata(out_path).with_context(|| {
-                format!("failed inspecting output path '{}'", out_path.display())
-            })?;
-            verify_windows_not_reparse_point(out_path, &sym)?;
-            if !sym.file_type().is_file() {
-                bail!(
-                    "refusing non-regular secret output path '{}'",
-                    out_path.display()
-                );
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(out_path)
-                .with_context(|| {
-                    format!("failed reopening output file '{}'", out_path.display())
-                })?;
-            let meta = file.metadata()?;
-            verify_windows_not_reparse_point(out_path, &meta)?;
-            if !meta.file_type().is_file() {
-                bail!(
-                    "refusing non-regular secret output path '{}'",
-                    out_path.display()
-                );
-            }
-            file.write_all(secret)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(out_path);
-        }
-        res
-    }
-    #[cfg(all(not(unix), not(windows)))]
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        let mut file = opts.open(out_path).with_context(|| {
-            format!(
-                "refusing to overwrite existing output file '{}' (pass --force to overwrite)",
-                out_path.display()
-            )
-        })?;
-        let res = (|| -> anyhow::Result<()> {
-            file.write_all(secret)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(file);
-        if res.is_err() {
-            let _ = std::fs::remove_file(out_path);
-        }
-        res
-    }
+        )
+    })
 }
 
 fn validate_direct_body(body: &MailBody) -> anyhow::Result<()> {

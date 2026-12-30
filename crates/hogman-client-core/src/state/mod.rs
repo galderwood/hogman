@@ -25,13 +25,18 @@ pub use fs_security::{
     unix_o_nofollow, unix_o_nonblock,
 };
 pub use fs_security::{
-    acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    atomic_write_public_utf8, cleanup_retired_wakes_file, cleanup_retired_wakes_file_in_pen_dir,
-    ensure_private_dir, read_private_file_bounded_readonly,
-    read_regular_file_nofollow_bounded_optional, read_regular_file_owner_nofollow_bounded_optional,
-    read_strict_owner_file_optional, wipe_and_remove_private_file,
+    VerifiedPrivateDir, acquire_state_lock_exclusive, acquire_state_lock_shared,
+    atomic_write_private, atomic_write_private_strict_in_dir, atomic_write_private_user_path,
+    atomic_write_public_utf8, atomic_write_verified_file, cleanup_retired_wakes_file,
+    cleanup_retired_wakes_file_in_pen_dir, create_dir_all_with_mode, ensure_private_dir,
+    is_symlink_or_reparse_point, open_verified_owner_0600_file, read_private_file_bounded_readonly,
+    read_private_file_strict_with_dir_pin, read_regular_file_nofollow_bounded_optional,
+    read_regular_file_nofollow_bounded_zeroizing, read_regular_file_owner_nofollow_bounded_optional,
+    read_strict_owner_file_optional, remove_verified_regular_file,
+    verify_existing_owner_dir_nofollow, verify_optional_regular_owner_file,
+    verify_or_create_private_dir_strict, verify_regular_target_owner_nofollow,
+    wipe_and_remove_private_file, write_private_file_exclusive,
 };
-pub(crate) use fs_security::rename_replace_atomic;
 #[cfg(any(windows, test))]
 pub use hot_keychain::{
     STRAY_SLOT_TEMP_MIN_AGE, cleanup_stray_slot_temp_files,

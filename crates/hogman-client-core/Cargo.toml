@@ -25,6 +25,7 @@ data-encoding.workspace = true
 hex.workspace = true
 hogman-dag.workspace = true
 hogman-net.workspace = true
+hogman-win-proc.workspace = true
 http.workspace = true
 hyper.workspace = true
 reqwest.workspace = true
@@ -44,9 +45,6 @@ libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hogman-darwin-proc.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-hogman-win-proc.workspace = true
 
 [dev-dependencies]
 hogman-dag = { workspace = true, features = ["test-support"] }

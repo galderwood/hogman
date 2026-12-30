@@ -84,54 +84,19 @@ pub struct StateResetPlan {
 /// Verifies that `state_dir` is a real directory owned by the current user (not a symlink or
 /// Windows reparse point) before planning or executing a backup-and-reset.
 fn verify_reset_source_dir(state_dir: &Path) -> anyhow::Result<()> {
-    let meta = match std::fs::symlink_metadata(state_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    match crate::state::verify_existing_owner_dir_nofollow(state_dir) {
+        Ok(()) => Ok(()),
+        Err(crate::CliError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             bail!(
                 "state directory '{}' does not exist; nothing to back up or reset",
                 state_dir.display()
             );
         }
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed inspecting state directory '{}'",
-                    state_dir.display()
-                )
-            });
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        bail!(
-            "refusing to back up or reset non-directory/symlink state path '{}'",
+        Err(err) => Err(anyhow::anyhow!(
+            "refusing to back up or reset state directory '{}': {err}",
             state_dir.display()
-        );
+        )),
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let expected_uid = crate::peer_uid::current_uid()
-            .map_err(|err| anyhow::anyhow!("failed determining current UID: {err}"))?;
-        if meta.uid() != expected_uid {
-            bail!(
-                "refusing to back up or reset state directory '{}' owned by UID {} (expected UID {expected_uid})",
-                state_dir.display(),
-                meta.uid()
-            );
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!(
-                "refusing to back up or reset reparse-point state path '{}'",
-                state_dir.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Validates `state_dir` fail-closed and constructs a collision-resistant sibling backup path

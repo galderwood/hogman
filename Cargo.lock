@@ -1764,29 +1764,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hogman-mobile"
-version = "0.2.14"
-dependencies = [
- "bytes",
- "hex",
- "hogman-dag",
- "hogman-net",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "socket2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "url",
- "zeroize",
-]
-
-[[package]]
 name = "hogman-net"
 version = "0.2.14"
 dependencies = [

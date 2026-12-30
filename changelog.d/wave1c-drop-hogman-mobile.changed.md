@@ -1,0 +1,1 @@
+- Workspace / `hogman-mobile`: removed the unused V2 `crates/hogman-mobile` C-ABI crate (`libhogman.a` / `libhogman.so` prototype with zero in-repo or downstream callers) from the Cargo workspace, `Cargo.lock`, and active architecture/developer docs until mobile support is designed on top of the slimmed core; full prior implementation remains preserved in git history.

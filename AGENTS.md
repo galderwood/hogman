@@ -1,21 +1,21 @@
 # AGENTS.md
 
-Agent operating map for `galderwood/hogman` (Hogman V2 client, host daemon, extension, mobile).
+Agent operating map for `galderwood/hogman` (Hogman V2 client, host daemon, extension).
 
 ## Repo map
 
 - `crates/hogman-dag`: canonical RFC 8949 CBOR codec, Layer-0 authority log, PQ `GMK` wraps, PO Box.
 - `crates/hogman-net`, `crates/hogman-acme`: `iroh`/`noq` QUIC transport, `ALPN_GAME` barrier, DNS-01 ACME client.
 - `crates/hogman-hostd`: embedded/sealed host daemon library (RFC 9113 triple-lock, `cap-std` folders, sidecar).
-- `crates/hogman-cli` (+ `hogman-mobile`, `hogman-darwin-proc`, `browser-ext/`): `hogman` CLI/daemon, `api.sock`, `vt100`, MV3 extension.
+- `crates/hogman-cli` (+ `hogman-darwin-proc`, `browser-ext/`): `hogman` CLI/daemon, `api.sock`, `vt100`, MV3 extension.
 - `formal/hogman_v2.qnt` & `deploy/`: Gate 5 Quint model; release, workflow, diff-guard, and test harness scripts (`deploy/tests.json`).
 
 ## Local tests
 
 - **Routine `dev` PRs (targeted local checks):** Run fast invariant suites (`deploy/run-tests.sh pr --suite diff-guards --suite changelog-check --suite s1-crate-boundary --suite rust-clippy`) plus targeted `cargo test -p <changed-crates> --locked` for the crates you touched (and native Windows tests when touching Windows code). Avoid burning 8+ minutes re-running the entire workspace test suite on single-block `dev` PRs unless the change is workspace-wide.
 - **`dev -> main` release PRs (full gate):** Run the full `deploy/run-tests.sh pr` (`--list` to inspect suites, `--verbose` for full logs) before cutting a release PR; CI runs full checks on `dev -> main`.
-- Run `deploy/run-tests.sh full` for extended checks (`quint`, `cargo-deny`, `ios-check`, `sidecar-check`), or `deploy/run-tests.sh formal` for Quint only.
-  - Prereqs for `full`/`formal`: `(cd formal && npm ci --ignore-scripts --no-audit --no-fund)`, `cargo-deny`, Docker buildx, `rustup target add aarch64-apple-ios`.
+- Run `deploy/run-tests.sh full` for extended checks (`quint`, `cargo-deny`), or `deploy/run-tests.sh formal` for Quint only.
+  - Prereqs for `full`/`formal`: `(cd formal && npm ci --ignore-scripts --no-audit --no-fund)`, `cargo-deny`.
 
 ## Permanent invariants
 

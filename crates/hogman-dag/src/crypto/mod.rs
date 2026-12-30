@@ -28,11 +28,11 @@ pub use directory::{
     sanitize_device_name_for_render, validate_directory_display_str, validate_relay_url,
 };
 pub use host_shares::{
-    GameProtocol, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,
+    HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,
     HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS,
     HOST_SHARES_SIGNING_CONTEXT, HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind,
-    HostSharesPayload, SignedHostShares, derive_host_shares_key, encrypt_and_sign_host_shares,
-    verify_and_decrypt_host_shares,
+    HostSharesPayload, SignedHostShares, StreamProto, derive_host_shares_key,
+    encrypt_and_sign_host_shares, verify_and_decrypt_host_shares,
 };
 pub use hybrid_kem::{
     HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, compute_owner_ek_hash,

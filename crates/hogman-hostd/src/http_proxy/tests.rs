@@ -838,7 +838,7 @@ async fn direct_only_unknown_path_returns_503_h1_and_h2_without_reading_body_or_
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use hogman_net::game::WEB_DIRECT_ONLY_STOP_CODE;
+    use hogman_net::direct::WEB_DIRECT_ONLY_STOP_CODE;
     use http_body_util::BodyExt;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use rustls_pki_types::ServerName;

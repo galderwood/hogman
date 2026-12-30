@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
-use hogman_net::game::is_direct_selected;
+use hogman_net::direct::is_direct_selected;
 use hogman_net::send::{
     DeclineReason, OfferDecision, SEND_CLOSE_CODE_CANCELLED, SEND_CLOSE_CODE_DISABLED,
     SEND_CLOSE_CODE_REVOKED, TransferOffer, derive_send_resume_key, promote_send_receive_window,

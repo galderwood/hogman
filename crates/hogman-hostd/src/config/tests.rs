@@ -472,9 +472,9 @@ fn target_validation_game_protocol_parsing_and_hostd_error_mapping() {
     let policy = TargetValidationPolicy::with_forbidden_self_ports([25566]);
 
     for (proto, expected) in [
-        ("tcp", GameProtocol::Tcp),
-        ("udp", GameProtocol::Udp),
-        ("tcp_udp", GameProtocol::TcpUdp),
+        ("tcp", StreamProto::Tcp),
+        ("udp", StreamProto::Udp),
+        ("tcp_udp", StreamProto::TcpUdp),
     ] {
         let (got_proto, got_addr) = validate_game_target(proto, "localhost:25565", &policy)
             .unwrap_or_else(|e| panic!("expected game ({proto}) to pass: {e}"));

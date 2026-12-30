@@ -22,7 +22,7 @@ pub use hogman_client_core::{
 };
 pub use hogman_client_ops::{ops, service};
 pub use hogman_daemon::{
-    blind_proxy, browser_setup, daemon, game_client, native_host, send, stream_forward,
+    blind_proxy, browser_setup, daemon, native_host, send, stream_forward,
 };
 
 // Compile-time RT-2 / RT-12 invariant: `hogman-cli`'s `dev-client` feature must always match
@@ -397,9 +397,9 @@ mod entrypoint_tests {
             .finish();
 
         tracing::subscriber::with_default(cli_sub, || {
-            tracing::debug!(target: "hogman_cli::game_client", "cli debug visible");
-            tracing::debug!(target: "hogman_net::game::direct", "net debug visible");
-            tracing::debug!(target: "hogman_hostd::game_host", "hostd debug visible");
+            tracing::debug!(target: "hogman_cli::stream_forward", "cli debug visible");
+            tracing::debug!(target: "hogman_net::direct", "net debug visible");
+            tracing::debug!(target: "hogman_hostd::stream_host", "hostd debug visible");
             tracing::debug!(target: "iroh::net", "third party debug suppressed");
             tracing::warn!(target: "iroh::net", "third party warn visible");
         });
@@ -419,7 +419,7 @@ mod entrypoint_tests {
             .finish();
 
         tracing::subscriber::with_default(daemon_sub, || {
-            tracing::debug!(target: "hogman_net::game::direct", "daemon net debug visible");
+            tracing::debug!(target: "hogman_net::direct", "daemon net debug visible");
             tracing::info!(target: "hogman::stream_request", "daemon stream request info visible");
         });
 

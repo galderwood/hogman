@@ -1416,9 +1416,9 @@ async fn live_daemon_validate_pen_config_blocks_ephemeral_and_rt5_collisions_and
     let eph_req = DaemonIpcRequest::StreamListen {
         group_id_hex: gid.to_hex(),
         service: "ephem".to_owned(),
-        target_tcp: Some("127.0.0.1:18100".parse().unwrap()),
+        target_addr: Some("127.0.0.1:18100".parse().unwrap()),
         target_unix: None,
-        proto: crate::daemon::GameProtocolIpc::Tcp,
+        proto: hogman_dag::StreamProto::Tcp,
         allow_all: false,
         allowed_peer_ids_hex: vec![alice_pk.to_hex()],
         direct_only: true,

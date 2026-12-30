@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519PublicKey, GameProtocol, GroupId, HostShareKind,
-    LogOp, normalize_member_handle,
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, GroupId, HostShareKind, LogOp,
+    StreamProto, normalize_member_handle,
 };
 
 use crate::native_host::{
@@ -202,7 +202,7 @@ pub struct AdminShareView {
     #[serde(default = "default_share_kind")]
     pub kind: HostShareKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_proto: Option<GameProtocol>,
+    pub stream_proto: Option<StreamProto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_port: Option<u16>,
     /// Display-only hint for [`HostShareKind::Stream`].
@@ -512,7 +512,7 @@ fn build_admin_pen_view(
             .as_ref()
             .and_then(|f| f.streams.iter().find(|s| s.service == slug))
             .and_then(|s| {
-                s.target_tcp
+                s.target_addr
                     .map(|a| a.to_string())
                     .or_else(|| s.target_unix.clone())
             })
@@ -537,7 +537,7 @@ fn build_admin_pen_view(
                 fqdn: route.fqdn,
                 display_name: route.display_name,
                 kind: route.kind,
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -555,17 +555,13 @@ fn build_admin_pen_view(
             } else {
                 None
             };
-            let kind = match svc.alpn {
-                ops::ConnectAlpn::Stream => HostShareKind::Stream,
-                ops::ConnectAlpn::Game => HostShareKind::Game,
-            };
             shares.push(AdminShareView {
                 share_slug: svc.slug.clone(),
                 // Listener services NEVER have an HTTPS URL (`RT-4`, `RT-9`).
                 fqdn: String::new(),
                 display_name: svc.slug,
-                kind,
-                game_proto: Some(svc.proto),
+                kind: HostShareKind::Stream,
+                stream_proto: Some(svc.proto),
                 default_port: svc.default_port,
                 stream_http_identity: svc.http_identity,
                 stream_allow_relay: !svc.direct_only,
@@ -597,8 +593,8 @@ fn build_admin_pen_view(
                                 && e.validate().is_ok()
                         })
                     });
-            let (kind, game_proto, default_port) = match matching_host_entry {
-                Some(e) => (e.kind, e.game_proto, e.default_port),
+            let (kind, stream_proto, default_port) = match matching_host_entry {
+                Some(e) => (e.kind, e.stream_proto, e.default_port),
                 None => (HostShareKind::Web, None, None),
             };
             let hosted_by_this_device = def.host_pubkey == rec.device_pubkey;
@@ -617,7 +613,7 @@ fn build_admin_pen_view(
                 fqdn,
                 display_name: def.display_name.clone(),
                 kind,
-                game_proto,
+                stream_proto,
                 default_port,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -630,8 +626,8 @@ fn build_admin_pen_view(
         }
     }
     shares.sort_by(|a, b| {
-        matches!(a.kind, HostShareKind::Stream | HostShareKind::Game)
-            .cmp(&matches!(b.kind, HostShareKind::Stream | HostShareKind::Game))
+        matches!(a.kind, HostShareKind::Stream)
+            .cmp(&matches!(b.kind, HostShareKind::Stream))
             .then_with(|| a.fqdn.cmp(&b.fqdn))
             .then_with(|| a.share_slug.cmp(&b.share_slug))
             .then_with(|| a.host_pubkey_hex.cmp(&b.host_pubkey_hex))
@@ -640,7 +636,7 @@ fn build_admin_pen_view(
     let mut shares_by_host: HashMap<&str, usize> = HashMap::new();
     let mut streams_by_host: HashMap<&str, usize> = HashMap::new();
     for share in &shares {
-        if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
+        if matches!(share.kind, HostShareKind::Stream) {
             *streams_by_host
                 .entry(share.host_pubkey_hex.as_str())
                 .or_insert(0) += 1;

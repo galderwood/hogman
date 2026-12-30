@@ -22,23 +22,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hogman_acme::build_certified_key;
 use hogman_dag::{
-    ALPN_GAME, ALPN_WEB, AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot,
+    ALPN_STREAM, ALPN_WEB, AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot,
     Ed25519PublicKey, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
     GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SelfRevokeDeviceOp, SigAlg, SignedLogEntry,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    StreamProto, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
+    wrap_gmk,
 };
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, AllowedPeers};
-use hogman_hostd::config::{
-    GameProtocol, HostdConfig, ShareConfig, UpstreamTarget, is_denied_game_port,
-};
-use hogman_hostd::game_host::{GameHostServer, GameListenerSpec, send_game_bind_control};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget, is_denied_game_port};
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
+};
+use hogman_hostd::stream_host::{
+    StreamHostRegistry, StreamHostServer, StreamServiceSpec, StreamTarget,
 };
 use hogman_hostd::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+use hogman_net::stream::{StreamBindAck, StreamBindPreamble, exchange_stream_bind};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -559,9 +561,8 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
 async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     let pen = EmbeddedTestPen::new();
     let acl = pen.pinned_acl();
-    let game_fqdn = "mc--pena.pens.example";
 
-    // Bind a local loopback TCP listener on a valid non-D92 unprivileged game port.
+    // Bind a local loopback TCP listener on a valid non-D92 unprivileged port.
     let mut held_listeners = Vec::new();
     let tcp_listener = loop {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -600,21 +601,24 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     });
 
     let dial_guard = DialGuard::new();
-    let game_host = GameHostServer::new_with_dial_guard(
+    let registry = StreamHostRegistry::new();
+    let stream_host = StreamHostServer::new(
         Arc::clone(&acl),
-        UpstreamPolicy::default(),
+        Arc::clone(&registry),
         dial_guard.clone(),
     );
 
-    // Register game listener BEFORE pivot_port is added to forbidden_self_ports.
-    game_host
-        .register_listener(GameListenerSpec {
-            service: "mcsrv".to_owned(),
-            fqdn: game_fqdn.to_owned(),
-            protocol: GameProtocol::Tcp,
-            target: game_target,
-            allowed_peers: AllowedPeers::AllPenMembers,
-        })
+    // Register TcpUdp stream listener BEFORE pivot_port is added to forbidden_self_ports.
+    let _reg = registry
+        .register(
+            StreamServiceSpec::new(
+                "mcsrv",
+                StreamTarget::LoopbackAddr(game_target),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_proto(StreamProto::TcpUdp),
+            &dial_guard,
+        )
         .unwrap();
 
     // Bind loopback server & client ManagedPenEndpoints.
@@ -625,7 +629,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     );
     srv_ep_cfg.allow_relay_disabled = true;
     srv_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    srv_ep_cfg.alpns = vec![ALPN_GAME.to_vec()];
+    srv_ep_cfg.alpns = vec![ALPN_STREAM.to_vec()];
     let srv_ep = ManagedPenEndpoint::bind(srv_ep_cfg).await.unwrap();
 
     let mut cli_ep_cfg = PenEndpointConfig::new(
@@ -635,41 +639,46 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     );
     cli_ep_cfg.allow_relay_disabled = true;
     cli_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    cli_ep_cfg.alpns = vec![ALPN_GAME.to_vec()];
+    cli_ep_cfg.alpns = vec![ALPN_STREAM.to_vec()];
     let cli_ep = ManagedPenEndpoint::bind(cli_ep_cfg).await.unwrap();
 
-    // Part A: Dynamically forbid pivot_port BEFORE connection -> run_game_bridge refuses with Ssrf!
+    // Part A: Dynamically forbid pivot_port BEFORE connection -> bind MUST fail closed (Denied)!
     dial_guard.add_forbidden_port(pivot_port);
     {
         let srv_ep_c = Arc::clone(&srv_ep);
-        let gh = Arc::clone(&game_host);
+        let sh = Arc::clone(&stream_host);
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
         let srv_task = tokio::spawn(async move {
             let conn = srv_ep_c.accept().await.unwrap().unwrap();
-            gh.handle_connection(conn).await
+            sh.handle_connection(conn, cancel_c).await
         });
 
         let cli_conn = cli_ep
-            .connect(srv_ep.local_addr(), ALPN_GAME)
+            .connect(srv_ep.local_addr(), ALPN_STREAM)
             .await
             .unwrap();
-        let bind_err = send_game_bind_control(&cli_conn, game_fqdn)
-            .await
-            .expect_err("bind must fail closed when game target loopback port is forbidden");
-        let _ = bind_err;
-        let srv_res = tokio::time::timeout(Duration::from_secs(5), srv_task)
-            .await
-            .expect("game host task must finish")
-            .unwrap();
-        assert!(
-            matches!(srv_res, Err(HostdError::Ssrf(_))),
-            "expected HostdError::Ssrf when game loopback port is dynamically forbidden, got {srv_res:?}"
+        let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("mcsrv").unwrap(),
+        )
+        .await
+        .expect("denied ack returned");
+        assert_eq!(
+            ack,
+            StreamBindAck::denied(),
+            "bind must fail closed when target loopback port is dynamically forbidden"
         );
         assert_eq!(
             accepted_conns.load(Ordering::Acquire),
             0,
-            "forbidden loopback TCP port must never be dialed by GameHostServer"
+            "forbidden loopback TCP port must never be dialed by StreamHostServer"
         );
         cli_conn.close(0, b"done");
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), srv_task).await;
     }
 
     // Part B: Mid-session dynamic pivot: connect while allowed, prove TCP works, THEN forbid
@@ -677,20 +686,29 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     dial_guard.remove_forbidden_port(pivot_port);
     {
         let srv_ep_c = Arc::clone(&srv_ep);
-        let gh = Arc::clone(&game_host);
+        let sh = Arc::clone(&stream_host);
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
         let srv_task = tokio::spawn(async move {
             let conn = srv_ep_c.accept().await.unwrap().unwrap();
-            gh.handle_connection(conn).await
+            sh.handle_connection(conn, cancel_c).await
         });
 
         let cli_conn = cli_ep
-            .connect(srv_ep.local_addr(), ALPN_GAME)
+            .connect(srv_ep.local_addr(), ALPN_STREAM)
             .await
             .unwrap();
-        send_game_bind_control(&cli_conn, game_fqdn).await.unwrap();
 
         // First TCP stream succeeds while allowed.
         let (mut s1, mut r1) = cli_conn.open_bi().await.unwrap();
+        let ack1 = exchange_stream_bind(
+            &mut s1,
+            &mut r1,
+            &StreamBindPreamble::new("mcsrv").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack1, StreamBindAck::ok());
         s1.write_all(b"ping").await.unwrap();
         s1.finish().unwrap();
         let mut echo = [0u8; 4];
@@ -698,28 +716,31 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
         assert_eq!(&echo, b"ping");
         assert_eq!(accepted_conns.load(Ordering::Acquire), 1);
 
-        // Dynamically forbid pivot_port while the game connection is open.
+        // Dynamically forbid pivot_port while the ALPN_STREAM connection is open.
         dial_guard.add_forbidden_port(pivot_port);
 
-        // Second TCP stream MUST be reset/refused before TcpStream::connect!
+        // Second TCP stream MUST be denied before TcpStream::connect!
         let (mut s2, mut r2) = cli_conn.open_bi().await.unwrap();
-        let _ = s2.write_all(b"pivot").await;
-        let _ = s2.finish();
-        let mut buf = [0u8; 16];
-        let read_res = tokio::time::timeout(Duration::from_secs(2), r2.read(&mut buf))
-            .await
-            .expect("refused TCP stream must not hang");
-        assert!(
-            !matches!(read_res, Ok(n) if n > 0),
-            "dynamically forbidden game TCP stream must not receive backend bytes, got {read_res:?}"
+        let ack2 = exchange_stream_bind(
+            &mut s2,
+            &mut r2,
+            &StreamBindPreamble::new("mcsrv").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ack2,
+            StreamBindAck::denied(),
+            "dynamically forbidden TCP stream must be denied before connect"
         );
         assert_eq!(
             accepted_conns.load(Ordering::Acquire),
             1,
-            "bridge_tcp_streams must not connect after port enters forbidden_self_ports"
+            "StreamHostServer must not connect after port enters forbidden_self_ports"
         );
 
         cli_conn.close(0, b"done");
+        cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 
@@ -1168,7 +1189,6 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
  {
     let pen = EmbeddedTestPen::new();
     let web_fqdn = "web--stoptest.pens.example";
-    let game_fqdn = "game--stoptest.pens.example";
 
     let acme_dir =
         std::env::temp_dir().join(format!("hogman-embed-stop-acme-{}", std::process::id()));
@@ -1252,17 +1272,14 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         .unwrap();
     assert_eq!(count, 1);
     server
-        .game_host()
-        .reconcile_persistent(vec![GameListenerSpec {
-            service: "mcsrv".to_owned(),
-            fqdn: game_fqdn.to_owned(),
-            protocol: GameProtocol::Tcp,
-            target: SocketAddr::from(([127, 0, 0, 1], game_port)),
-            allowed_peers: AllowedPeers::AllPenMembers,
-        }])
+        .reload_streams(vec![StreamServiceSpec::new(
+            "mcsrv",
+            StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], game_port))),
+            AllowedPeers::AllPenMembers,
+        )])
         .unwrap();
     assert_eq!(server.http_proxy().route_count(), 1);
-    assert_eq!(server.game_host().share_count(), 1);
+    assert_eq!(server.stream_registry().len(), 1);
 
     let cancel = CancellationToken::new();
     let srv_run = Arc::clone(&server);
@@ -1282,7 +1299,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         !server.acl().is_self_revoked(),
         "graceful embedded stop must NOT set self_revoked"
     );
-    assert_eq!(server.game_host().share_count(), 0);
+    assert_eq!(server.stream_registry().len(), 0);
     assert_eq!(server.http_proxy().route_count(), 0);
     assert!(server.http_proxy().cert_resolver().is_empty());
     assert!(endpoint.alpns().is_empty());

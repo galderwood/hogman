@@ -1407,18 +1407,18 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     );
     assert!(host_line.contains("[cert=ready]"));
 
-    // Game share keeps `[game (direct-only)]`.
-    let game_line = super::share::format_share_list_line(
+    // Stream listener keeps `[stream (ALPN_STREAM)]`.
+    let stream_line = super::share::format_share_list_line(
         "mc--myfarm",
         "https://mc--myfarm.p.hogpen.network/",
         &pk,
-        HostShareKind::Game,
+        HostShareKind::Stream,
         true,
         None,
         1_700_000_000,
         "Minecraft",
     );
-    assert!(game_line.contains("[game (direct-only)]"));
+    assert!(stream_line.contains("[stream (ALPN_STREAM)]"));
 
     let mut rnd = [0u8; 6];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -3654,7 +3654,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let missing_log = assert_clean(
         "missing_local_pen_state",
-        &runtime::verify_pen_game_host(&mut store, "alpha", &dev_sk.public_key()).unwrap_err(),
+        &runtime::verify_pen_stream_host(&mut store, "alpha", &dev_sk.public_key()).unwrap_err(),
     );
     assert!(
         missing_log.contains("no local pen state found")
@@ -3664,7 +3664,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let frozen_err = assert_clean(
         "frozen_pen",
-        &runtime::verify_pen_game_host(&mut store, "bravo", &dev_sk.public_key()).unwrap_err(),
+        &runtime::verify_pen_stream_host(&mut store, "bravo", &dev_sk.public_key()).unwrap_err(),
     );
     assert!(
         frozen_err.contains("hogman recover --pen bravo"),
@@ -3673,7 +3673,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let quarantined_err = assert_clean(
         "quarantined_pen",
-        &runtime::verify_pen_game_host(&mut store, "charlie", &dev_sk.public_key()).unwrap_err(),
+        &runtime::verify_pen_stream_host(&mut store, "charlie", &dev_sk.public_key()).unwrap_err(),
     );
     assert!(
         quarantined_err.contains("hogman recover --pen charlie"),
@@ -5060,21 +5060,21 @@ fn share_direct_only_cli_parsing_help_and_human_list_badge() {
         "non-direct-only web share must not show [direct-only] badge: {line_normal}"
     );
 
-    let line_game = super::share::format_share_list_line_with_direct_only(
+    let line_stream = super::share::format_share_list_line_with_direct_only(
         "mc--homelab",
         "https://mc--homelab.p.hogpen.network/",
         host_hex,
-        HostShareKind::Game,
+        HostShareKind::Stream,
         true,
         None,
         1_700_000_000,
         "Minecraft",
         true,
     );
-    assert!(line_game.contains("[game (direct-only)]"));
+    assert!(line_stream.contains("[stream (ALPN_STREAM)]"));
     assert!(
-        !line_game.contains("[direct-only]"),
-        "game share must not duplicate [direct-only] badge: {line_game}"
+        !line_stream.contains("[direct-only]"),
+        "stream listener must not duplicate [direct-only] badge: {line_stream}"
     );
 }
 
@@ -5317,7 +5317,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
                     slug: "remapp".to_owned(),
                     kind: HostShareKind::Web,
                     display_name: Some("Remote App".to_owned()),
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,

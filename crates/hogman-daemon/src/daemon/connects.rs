@@ -1,9 +1,9 @@
 //! Per-pen persistent unified connect specification (`<state_dir>/pens/<gid_hex>/connects.json`),
-//! lazy on-demand [`ConnectSupervisor`] supporting BOTH `ALPN_STREAM` (TCP/HTTP-identity, 1
-//! dedicated QUIC connection per connect) and `ALPN_GAME` (UDP/TCP+UDP Direct-Only via
-//! [`GameClientTunnel`]) with dynamic framing/transport auto-detection from verified TOFU-pinned
-//! `SignedHostShares`, per-connect flap-damped host-only [`DaemonEvent::DialStateChanged`] emitter,
-//! and live ephemeral connect tracking (`RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023`).
+//! lazy on-demand [`ConnectSupervisor`] supporting unified `ALPN_STREAM` (TCP/HTTP-identity and
+//! Direct-Only UDP/TCP+UDP via [`StreamUdpTunnel`], 1 dedicated QUIC connection per connect) with
+//! dynamic framing/transport auto-detection from verified TOFU-pinned `SignedHostShares`,
+//! per-connect flap-damped host-only [`DaemonEvent::DialStateChanged`] emitter, and live ephemeral
+//! connect tracking (`RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023`).
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +23,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use hogman_dag::{Ed25519PublicKey, GameProtocol as DagGameProtocol, GroupId};
+use hogman_dag::{Ed25519PublicKey, GroupId, StreamProto};
 use hogman_hostd::config::{
     read_strict_owner_file, read_strict_owner_file_optional, write_strict_owner_file,
 };
@@ -36,20 +36,18 @@ use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::stream::validate_stream_service_slug;
 use hogman_net::transport::PeerEndpointAddr;
 
-use crate::game_client::{
-    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
-    GameProtocol, GameTunnelConfig, LiveHostActivityMonitor,
-};
-use crate::ops::{ConnectAlpn, ResolvedConnectService, format_short_device_fingerprint};
+use crate::ops::{ResolvedConnectService, format_short_device_fingerprint};
 use crate::peer_uid::verify_loopback_tcp_peer_uid;
 use crate::state::{ClientStore, validate_control_plane_url};
 use crate::stream_forward::{
+    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
     HTTP_400_BAD_REQUEST_RESPONSE, HTTP_403_FORBIDDEN_RESPONSE,
     HTTP_503_SERVICE_UNAVAILABLE_RESPONSE, HTTP_MODE_HEAD_READ_TIMEOUT, HttpHeadInspectOutcome,
-    HttpHostPolicy, MAX_LOCAL_STREAM_FORWARD_CONNS, RAW_TCP_PREFIX_INSPECT_TIMEOUT,
-    RawTcpInspectOutcome, StreamClientConnection, StreamOpenError, ValidatedHttp1Request,
-    build_stream_bind_preamble, inspect_raw_tcp_initial_bytes, read_and_validate_http1_head,
-    splice_quic_and_http1_stream, splice_quic_and_stream,
+    HttpHostPolicy, LiveHostActivityMonitor, MAX_LOCAL_STREAM_FORWARD_CONNS,
+    RAW_TCP_PREFIX_INSPECT_TIMEOUT, RawTcpInspectOutcome, StreamClientConnection, StreamOpenError,
+    StreamUdpTunnel, StreamUdpTunnelConfig, ValidatedHttp1Request, build_stream_bind_preamble,
+    inspect_raw_tcp_initial_bytes, read_and_validate_http1_head, splice_quic_and_http1_stream,
+    splice_quic_and_stream,
 };
 #[cfg(unix)]
 use crate::stream_forward::{
@@ -121,7 +119,7 @@ impl Default for LocalConnectsFile {
 
 /// A single persistent connect specification in [`LocalConnectsFile`].
 ///
-/// Transport protocol (`ALPN_STREAM` vs `ALPN_GAME`), HTTP-identity framing, and direct-only vs
+/// Transport protocol (`StreamProto` over unified `ALPN_STREAM`), HTTP-identity framing, and direct-only vs
 /// relay policy are resolved dynamically from the host's verified `SignedHostShares` (with TOFU
 /// host pinning when `peer_id` is omitted).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,8 +698,8 @@ struct ManagedConnectHandle {
     task: JoinHandle<()>,
 }
 
-/// Per-pen lazy-connect persistent unified supervisor (`ALPN_STREAM` + `ALPN_GAME`, `RT-1`,
-/// `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023` C5).
+/// Per-pen lazy-connect persistent unified supervisor (unified `ALPN_STREAM` for TCP, UDP, and
+/// TCP+UDP, `RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023` C5).
 pub(super) struct ConnectSupervisor {
     pen_slug: String,
     group_id: GroupId,
@@ -991,9 +989,7 @@ struct ResolvedConnectPolicy {
     host_peer_id: Ed25519PublicKey,
     peer_addr: PeerEndpointAddr,
     gossip_cbor: Vec<Vec<u8>>,
-    alpn: ConnectAlpn,
-    proto: DagGameProtocol,
-    game_fqdn: Option<String>,
+    proto: StreamProto,
     http_identity: bool,
     direct_only: bool,
     needs_tofu_pin: bool,
@@ -1062,12 +1058,8 @@ struct ConnectSharedState {
     state_notify: tokio::sync::Notify,
 }
 
-fn proto_wire_str(proto: DagGameProtocol) -> &'static str {
-    match proto {
-        DagGameProtocol::Tcp => "tcp",
-        DagGameProtocol::Udp => "udp",
-        DagGameProtocol::TcpUdp => "tcp_udp",
-    }
+fn proto_wire_str(proto: StreamProto) -> &'static str {
+    proto.as_str()
 }
 
 impl ConnectSharedState {
@@ -1116,9 +1108,7 @@ impl ConnectSharedState {
             host_peer_id: svc.host_peer_id,
             peer_addr,
             gossip_cbor,
-            alpn: svc.alpn,
             proto: svc.proto,
-            game_fqdn: svc.game_fqdn.clone(),
             http_identity: svc.http_identity,
             direct_only: svc.direct_only,
             needs_tofu_pin,
@@ -1160,7 +1150,7 @@ impl ConnectSharedState {
                 let policy =
                     self.policy_from_service(svc, relays, route_direct, gossip_cbor, false);
                 drop(tbl);
-                if policy.alpn == ConnectAlpn::Game
+                if policy.proto.allows_udp()
                     && matches!(self.spec.bind, ConnectBindTarget::Unix(_))
                 {
                     return ConnectResolution::Denied {
@@ -1179,9 +1169,7 @@ impl ConnectSharedState {
                 host_peer_id: explicit_pk,
                 peer_addr,
                 gossip_cbor,
-                alpn: ConnectAlpn::Stream,
-                proto: DagGameProtocol::Tcp,
-                game_fqdn: None,
+                proto: StreamProto::Tcp,
                 http_identity: false,
                 direct_only: true,
                 needs_tofu_pin: false,
@@ -1225,7 +1213,7 @@ impl ConnectSharedState {
                 let policy =
                     self.policy_from_service(svc, relays, route_direct, gossip_cbor, false);
                 drop(tbl);
-                if policy.alpn == ConnectAlpn::Game
+                if policy.proto.allows_udp()
                     && matches!(self.spec.bind, ConnectBindTarget::Unix(_))
                 {
                     return ConnectResolution::Denied {
@@ -1279,7 +1267,7 @@ impl ConnectSharedState {
                 let policy =
                     self.policy_from_service(svc, relays, route_direct, gossip_cbor, true);
                 drop(tbl);
-                if policy.alpn == ConnectAlpn::Game
+                if policy.proto.allows_udp()
                     && matches!(self.spec.bind, ConnectBindTarget::Unix(_))
                 {
                     return ConnectResolution::Denied {
@@ -1537,7 +1525,7 @@ impl ConnectSharedState {
         // 1. Always verify Layer-0 authority + TOFU pin BEFORE touching the network (`RT-2`).
         let policy = match self.evaluate_connect_resolution() {
             ConnectResolution::Ready(p) => {
-                if p.alpn != ConnectAlpn::Stream {
+                if p.proto.allows_udp() {
                     return Err(());
                 }
                 if p.needs_tofu_pin && !self.persist_tofu_pin_if_needed(p.host_peer_id).await {
@@ -1646,7 +1634,7 @@ impl ConnectSharedState {
 
         let policy = match self.evaluate_connect_resolution() {
             ConnectResolution::Ready(p) => {
-                if p.alpn != ConnectAlpn::Stream {
+                if p.proto.allows_udp() {
                     return Err(());
                 }
                 if p.needs_tofu_pin && !self.persist_tofu_pin_if_needed(p.host_peer_id).await {
@@ -1926,10 +1914,10 @@ enum BoundConnectListener {
     },
 }
 
-/// Runs a persistent `ALPN_GAME` (`udp` or `tcp_udp`) Direct-Only tunnel loop on `bind_addr`,
-/// re-checking Layer-0 authority & TOFU pins on every route update and returning cleanly if the
-/// service transitions back to `ALPN_STREAM` or if `ctx.cancel` fires.
-async fn run_persistent_game_connect_mode(
+/// Runs a persistent Direct-Only UDP or TCP+UDP tunnel over unified `ALPN_STREAM` on
+/// `bind_addr`, re-checking Layer-0 authority & TOFU pins on every route update and returning
+/// cleanly if the service transitions back to TCP or if `ctx.cancel` fires.
+async fn run_persistent_udp_connect_mode(
     shared: &Arc<ConnectSharedState>,
     ctx: &mut ManagedConnectContext,
     bind_addr: SocketAddr,
@@ -1942,8 +1930,8 @@ async fn run_persistent_game_connect_mode(
         }
         let policy = match shared.evaluate_connect_resolution() {
             ConnectResolution::Ready(p) => {
-                if p.alpn == ConnectAlpn::Stream {
-                    // Service switched back to TCP ALPN_STREAM; return to outer mode dispatcher.
+                if !p.proto.allows_udp() {
+                    // Service switched back to TCP-only ALPN_STREAM; return to outer mode dispatcher.
                     return;
                 }
                 if p.needs_tofu_pin && !shared.persist_tofu_pin_if_needed(p.host_peer_id).await {
@@ -1993,14 +1981,6 @@ async fn run_persistent_game_connect_mode(
             }
         };
 
-        let Some(share_fqdn) = policy.game_fqdn.clone() else {
-            shared.set_state("denied", Some("service_unavailable"));
-            if let Some(tx) = ctx.ready_tx.take() {
-                let _ = tx.send(());
-            }
-            return;
-        };
-
         let host_pk = policy.host_peer_id;
         let state_res = {
             let _store_guard = ctx.inner.store_lock.lock().await;
@@ -2042,21 +2022,18 @@ async fn run_persistent_game_connect_mode(
             check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
         };
 
-        let proto: GameProtocol = policy.proto.into();
-        let tunnel_cfg = GameTunnelConfig {
-            share_fqdn,
+        let proto = policy.proto;
+        let tunnel_cfg = StreamUdpTunnelConfig {
+            service: ctx.spec.service.clone(),
+            gossip_entries_cbor: policy.gossip_cbor.clone(),
             host_addr: policy.peer_addr.clone(),
-            protocol: proto,
-            local_tcp_port: if matches!(proto, GameProtocol::Tcp | GameProtocol::TcpAndUdp) {
+            proto,
+            local_tcp_port: if proto.allows_tcp() {
                 bind_addr.port()
             } else {
                 0
             },
-            local_udp_port: if matches!(proto, GameProtocol::Udp | GameProtocol::TcpAndUdp) {
-                bind_addr.port()
-            } else {
-                0
-            },
+            local_udp_port: bind_addr.port(),
             advisory_default_port: None,
             auto_reconnect: true,
             client_addr: None,
@@ -2066,7 +2043,7 @@ async fn run_persistent_game_connect_mode(
         let start_res = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return,
-            res = GameClientTunnel::start_verified(
+            res = StreamUdpTunnel::start_verified(
                 Arc::clone(&ctx.endpoint),
                 tunnel_cfg,
                 &state,
@@ -2087,7 +2064,7 @@ async fn run_persistent_game_connect_mode(
                     service = %ctx.spec.service,
                     proto = proto_wire_str(policy.proto),
                     bind = %bind_addr,
-                    "started persistent Direct-Only ALPN_GAME connect tunnel"
+                    "started persistent Direct-Only ALPN_STREAM UDP connect tunnel"
                 );
                 loop {
                     let flush_deadline = shared.next_damper_deadline();
@@ -2110,10 +2087,9 @@ async fn run_persistent_game_connect_mode(
                             let still_valid = match shared.evaluate_connect_resolution() {
                                 ConnectResolution::Ready(next) => {
                                     shared.sync_entry_metadata(&next);
-                                    next.alpn == ConnectAlpn::Game
+                                    next.proto.allows_udp()
                                         && next.host_peer_id == host_pk
                                         && next.proto == policy.proto
-                                        && next.game_fqdn == policy.game_fqdn
                                 }
                                 ConnectResolution::Denied { reason, .. } => {
                                     tunnel.shutdown().await;
@@ -2150,7 +2126,7 @@ async fn run_persistent_game_connect_mode(
                     connect = %ctx.spec.name,
                     %err,
                     ?backoff,
-                    "persistent ALPN_GAME connect failed; backing off"
+                    "persistent ALPN_STREAM UDP connect failed; backing off"
                 );
                 shared.set_state("reconnecting", Some("direct_loss"));
                 if let Some(tx) = ctx.ready_tx.take() {
@@ -2276,15 +2252,15 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
             }
         }
 
-        // If the target service is already resolved as UDP/TCP+UDP (`ConnectAlpn::Game`) on a
-        // loopback TCP bind, dispatch directly into `GameClientTunnel` mode!
+        // If the target service is already resolved as UDP/TCP+UDP on a loopback bind,
+        // dispatch directly into unified `ALPN_STREAM` `StreamUdpTunnel` mode!
         if let ConnectBindTarget::Tcp(bind_addr) = ctx.spec.bind
             && matches!(
                 shared.evaluate_connect_resolution(),
-                ConnectResolution::Ready(ref p) if p.alpn == ConnectAlpn::Game
+                ConnectResolution::Ready(ref p) if p.proto.allows_udp()
             )
         {
-            run_persistent_game_connect_mode(&shared, &mut ctx, bind_addr).await;
+            run_persistent_udp_connect_mode(&shared, &mut ctx, bind_addr).await;
             continue 'mode_loop;
         }
 
@@ -2406,7 +2382,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
         let mut housekeeping = tokio::time::interval(ctx.timings.housekeeping_tick);
         housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         housekeeping.tick().await;
-        let mut switch_to_game_mode = false;
+        let mut switch_to_udp_mode = false;
 
         loop {
             let flush_deadline = shared.next_damper_deadline();
@@ -2433,12 +2409,12 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
                         }
                         ConnectResolution::Ready(policy) => {
                             shared.sync_entry_metadata(&policy);
-                            if policy.alpn == ConnectAlpn::Game
+                            if policy.proto.allows_udp()
                                 && matches!(ctx.spec.bind, ConnectBindTarget::Tcp(_))
                             {
                                 // Host switched service to UDP/TCP+UDP: release TcpListener and
-                                // transition cleanly into GameClientTunnel mode!
-                                switch_to_game_mode = true;
+                                // transition cleanly into StreamUdpTunnel mode!
+                                switch_to_udp_mode = true;
                                 break;
                             }
                             {
@@ -2564,7 +2540,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
         active_conns.shutdown().await;
         drop(bound_listener);
 
-        if switch_to_game_mode && !ctx.cancel.is_cancelled() {
+        if switch_to_udp_mode && !ctx.cancel.is_cancelled() {
             continue 'mode_loop;
         }
         break 'mode_loop;
@@ -3492,9 +3468,7 @@ mod tests {
             host_peer_id: host_a,
             host_handle: Some("alice".to_owned()),
             host_device_name: Some("srv-a".to_owned()),
-            alpn: ConnectAlpn::Game,
-            proto: DagGameProtocol::Udp,
-            game_fqdn: Some("valh--lab.p.example".to_owned()),
+            proto: StreamProto::Udp,
             default_port: Some(2456),
             http_identity: false,
             direct_only: true,
@@ -3539,7 +3513,7 @@ mod tests {
             }
         ));
 
-        // 2. TCP bind resolves UDP service as `ConnectAlpn::Game`, `needs_tofu_pin = true`.
+        // 2. TCP bind resolves UDP service with `StreamProto::Udp`, `needs_tofu_pin = true`.
         let shared_tcp = ConnectSharedState {
             spec: ValidatedConnectSpec {
                 name: "valh".to_owned(),
@@ -3569,11 +3543,10 @@ mod tests {
         match shared_tcp.evaluate_connect_resolution() {
             ConnectResolution::Ready(p) => {
                 assert_eq!(p.host_peer_id, host_a);
-                assert_eq!(p.alpn, ConnectAlpn::Game);
-                assert_eq!(p.proto, DagGameProtocol::Udp);
+                assert_eq!(p.proto, StreamProto::Udp);
                 assert!(p.needs_tofu_pin);
             }
-            other => panic!("expected Ready(Game/Udp), got {other:?}"),
+            other => panic!("expected Ready(StreamProto::Udp), got {other:?}"),
         }
 
         // 3. Pin host_a, then replace advertiser with host_b -> fail closed `host_changed`!

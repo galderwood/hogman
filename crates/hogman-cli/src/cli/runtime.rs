@@ -22,7 +22,7 @@ use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
 };
-use crate::game_client::verify_game_host_active;
+use crate::stream_forward::verify_stream_host_active;
 pub(crate) use crate::native_host::{fetch_live_daemon_proxy_ports, spawn_native_snapshot_watcher};
 use crate::native_host::{
     AllowedOrigins, chrome_native_manifest_json, firefox_native_manifest_json,
@@ -39,8 +39,8 @@ use super::{BrowserTarget, CliContext};
 const NATIVE_HOST_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
-/// from `store` and enforces `state.is_host_active(peer_pk)` fail-closed before dialing `ALPN_GAME` (`C4`).
-pub(crate) fn verify_pen_game_host(
+/// from `store` and enforces `state.is_host_active(peer_pk)` fail-closed before dialing `ALPN_STREAM` (`C4`).
+pub(crate) fn verify_pen_stream_host(
     store: &mut ClientStore,
     pen: &str,
     peer_pk: &Ed25519PublicKey,
@@ -70,7 +70,7 @@ pub(crate) fn verify_pen_game_host(
                 "no local pen state found for '{pen}'; run `hogman sync --pen {pen}` first"
             )
         })?;
-    verify_game_host_active(&state, peer_pk)?;
+    verify_stream_host_active(&state, peer_pk)?;
     Ok((rec, state))
 }
 

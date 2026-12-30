@@ -10,7 +10,6 @@
 pub mod blind_proxy;
 pub mod browser_setup;
 pub mod daemon;
-pub mod game_client;
 pub mod native_host;
 pub mod send;
 pub mod stream_forward;

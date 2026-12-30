@@ -79,8 +79,8 @@ impl VerifiedAuthorityRoutes {
 pub struct LivePenRouteTable {
     /// Fail-closed resolved Web/Folder shares keyed by canonical share scope key (`<slug>`).
     pub resolved_shares: HashMap<String, ResolvedShareRoute>,
-    /// Fail-closed resolved `ALPN_STREAM` and `ALPN_GAME` listener services (verified Layer-0
-    /// `is_host_active` + current `gmk_epoch`, zero `CertGrant` required).
+    /// Fail-closed resolved `ALPN_STREAM` listener services (TCP, UDP, and TCP+UDP; verified
+    /// Layer-0 `is_host_active` + current `gmk_epoch`, zero `CertGrant` required).
     pub resolved_connect_services: Vec<ResolvedConnectService>,
     /// Client-side TOFU host pins (`slug -> host_pubkey`) for `hogman connect` / `connects.json`.
     pub pinned_stream_hosts: BTreeMap<String, Ed25519PublicKey>,
@@ -336,9 +336,9 @@ mod live_route_table_tests {
     use super::*;
     use crate::state::PenClientRecord;
     use hogman_dag::{
-        DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol, GeneratedRecoveryBundle,
-        GenesisOp, Gmk, GrantId, HostShareEntry, HostShareKind, HostSharesPayload,
-        HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+        DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
+        GrantId, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair,
+        IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, StreamProto,
         UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_and_sign_host_shares,
         encrypt_directory, sign_acme_root_grant, sign_device_pop,
         sign_genesis_freshness_attestation, wrap_gmk,
@@ -497,16 +497,16 @@ mod live_route_table_tests {
                         slug: "app".to_owned(),
                         kind: HostShareKind::Web,
                         display_name: Some("App".to_owned()),
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
                     },
                     HostShareEntry {
                         slug: "minecraft".to_owned(),
-                        kind: HostShareKind::Game,
+                        kind: HostShareKind::Stream,
                         display_name: None,
-                        game_proto: Some(GameProtocol::TcpUdp),
+                        stream_proto: Some(StreamProto::TcpUdp),
                         default_port: Some(25565),
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -515,7 +515,7 @@ mod live_route_table_tests {
                         slug: "tickets".to_owned(),
                         kind: HostShareKind::Stream,
                         display_name: None,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: true,
                         stream_allow_relay: false,

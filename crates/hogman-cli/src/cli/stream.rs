@@ -769,7 +769,7 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
             if let Some(file) = LocalStreamsFile::load_from_file_optional(&streams_path)? {
                 for spec in file.streams {
                     let target = spec
-                        .target_tcp
+                        .target_addr
                         .map(|a| a.to_string())
                         .or(spec.target_unix)
                         .unwrap_or_default();
@@ -936,12 +936,11 @@ async fn run_listen_remove(
 pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use hogman_dag::{Ed25519SecretKey, derive_pen_transport_key};
-    use hogman_dag::names::{ShareLabel, validate_share_slug};
+    use hogman_dag::{Ed25519SecretKey, StreamProto, derive_pen_transport_key};
+    use hogman_dag::names::validate_share_slug;
     use hogman_hostd::config::{
         DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig, LocalStreamSpec,
     };
-    use hogman_hostd::game_host::{GameHostRegistry, GameListenerSpec};
     use hogman_hostd::http_proxy::ShareCertResolver;
     use hogman_hostd::ssrf::UpstreamPolicy;
     use hogman_hostd::stream_host::{StreamHostRegistry, StreamServiceSpec, StreamTarget};
@@ -995,12 +994,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         )
     })?;
     let target_addr = parse_listen_cli_tcp_target(&target)?;
-    let dag_proto: hogman_dag::GameProtocol = proto.into();
-    let hostd_proto: hogman_hostd::config::GameProtocol = match proto {
-        super::args::CliGameProto::Tcp => hogman_hostd::config::GameProtocol::Tcp,
-        super::args::CliGameProto::Udp => hogman_hostd::config::GameProtocol::Udp,
-        super::args::CliGameProto::TcpAndUdp => hogman_hostd::config::GameProtocol::TcpUdp,
-    };
+    let dag_proto: StreamProto = proto.into();
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
@@ -1058,7 +1052,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
             LocalAllowedPeers::Explicit(allowed_peer_ids_hex.clone())
         };
         let mut spec = LocalStreamSpec::tcp(service.clone(), target_addr, local_allow);
-        spec.proto = hostd_proto;
+        spec.proto = dag_proto;
         spec.direct_only = true;
         spec.http_identity = false;
 
@@ -1171,15 +1165,12 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     let Some(standalone_lock) = DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
     else {
         let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-        let ipc_proto = crate::daemon::GameProtocolIpc::from(
-            crate::game_client::GameProtocol::from(proto),
-        );
         let req = DaemonIpcRequest::StreamListen {
             group_id_hex: rec.group_id.to_hex(),
             service: service.clone(),
-            target_tcp: Some(target_addr),
+            target_addr: Some(target_addr),
             target_unix: None,
-            proto: ipc_proto,
+            proto: dag_proto,
             allow_all,
             allowed_peer_ids_hex,
             direct_only: true,
@@ -1258,50 +1249,22 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         AllowedPeers::Explicit(allowed_pks)
     };
 
-    let mut stream_reg_guard = None;
-    let mut game_reg_guard = None;
     let stream_registry = StreamHostRegistry::new();
-    let game_registry = GameHostRegistry::new();
-    let reg_cancel: CancellationToken;
-
-    if dag_proto == hogman_dag::GameProtocol::Tcp {
-        let spec = StreamServiceSpec::new(
-            service.clone(),
-            StreamTarget::LoopbackTcp(target_addr),
-            allowed_peers,
-        );
-        match stream_registry.register(spec, &dial_guard) {
-            Ok(reg) => {
-                reg_cancel = reg.cancel_token();
-                stream_reg_guard = Some(reg);
-            }
-            Err(err) => {
-                endpoint.shutdown().await;
-                drop(standalone_lock);
-                return Err(err.into());
-            }
+    let mut spec = StreamServiceSpec::new(
+        service.clone(),
+        StreamTarget::LoopbackAddr(target_addr),
+        allowed_peers,
+    );
+    spec.proto = dag_proto;
+    let stream_reg_guard = match stream_registry.register(spec, &dial_guard) {
+        Ok(reg) => reg,
+        Err(err) => {
+            endpoint.shutdown().await;
+            drop(standalone_lock);
+            return Err(err.into());
         }
-    } else {
-        let fqdn = ShareLabel::new(&service, &rec.pen_slug)?.to_fqdn(&rec.pen_apex)?;
-        let spec = GameListenerSpec::new(
-            service.clone(),
-            fqdn,
-            hostd_proto,
-            target_addr,
-            allowed_peers,
-        );
-        match game_registry.register_ephemeral(spec, UpstreamPolicy::default(), &dial_guard) {
-            Ok(reg) => {
-                reg_cancel = reg.cancel_token();
-                game_reg_guard = Some(reg);
-            }
-            Err(err) => {
-                endpoint.shutdown().await;
-                drop(standalone_lock);
-                return Err(err.into());
-            }
-        }
-    }
+    };
+    let reg_cancel = stream_reg_guard.cancel_token();
 
     let hostd_cfg = HostdConfig {
         group_id: rec.group_id,
@@ -1333,14 +1296,12 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint), sk_transport);
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&stream_registry));
-    opts.game_registry = Some(Arc::clone(&game_registry));
 
     let server =
         match HostdServer::start_embedded(hostd_cfg, state, ShareCertResolver::new(), opts).await {
             Ok(srv) => srv,
             Err(err) => {
                 drop(stream_reg_guard);
-                drop(game_reg_guard);
                 endpoint.shutdown().await;
                 drop(standalone_lock);
                 return Err(err.into());
@@ -1353,7 +1314,6 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         Ok(p) => p,
         Err(err) => {
             drop(stream_reg_guard);
-            drop(game_reg_guard);
             endpoint.shutdown().await;
             drop(standalone_lock);
             return Err(err.into());
@@ -1367,7 +1327,6 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         Ok(c) => c,
         Err(err) => {
             drop(stream_reg_guard);
-            drop(game_reg_guard);
             endpoint.shutdown().await;
             drop(standalone_lock);
             return Err(err.into());
@@ -1503,7 +1462,6 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
 
     host_cancel.cancel();
     drop(stream_reg_guard);
-    drop(game_reg_guard);
     sse_handle.abort();
     sync_handle.abort();
     if tokio::time::timeout(Duration::from_secs(3), &mut server_task)
@@ -1867,22 +1825,8 @@ async fn run_connect_trust(
     Ok(())
 }
 
-fn is_daemon_addr_in_use_error(err: &crate::daemon::DaemonIpcError) -> bool {
-    match err {
-        crate::daemon::DaemonIpcError::DaemonRejected(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            lower.contains("address already in use")
-                || lower.contains("addrinuse")
-                || lower.contains("already bound")
-                || lower.contains("in use")
-        }
-        crate::daemon::DaemonIpcError::LocalIpc(_) => false,
-    }
-}
-
 pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::Result<()> {
-    use hogman_dag::derive_pen_transport_key;
-    use hogman_dag::names::ShareLabel;
+    use hogman_dag::{StreamProto, derive_pen_transport_key};
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use hogman_net::stream::validate_stream_service_slug;
     use hogman_net::transport::PeerEndpointAddr;
@@ -1891,19 +1835,15 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
     use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcRequest, DaemonLockGuard, MAX_DAEMON_GOSSIP_ENTRIES,
-        connect_game_via_daemon_ipc, connect_stream_dial_bind_via_daemon_ipc,
-        connect_stream_dial_stdio_via_daemon_ipc, default_ipc_socket_path,
-        extract_recent_gossip_cbor,
+        connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
+        default_ipc_socket_path, extract_recent_gossip_cbor,
     };
-    use crate::game_client::{
-        DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
-        GameProtocol, GameTunnelConfig, LiveHostActivityMonitor,
-    };
-    use crate::ops::{ConnectAlpn, parse_pen_target, resolve_connect_target_with_tofu};
+    use crate::ops::{parse_pen_target, resolve_connect_target_with_tofu};
     use crate::state::{ClientStore, open_hot_keychain, validate_control_plane_url};
     use crate::stream_forward::{
-        StreamClientConnection, StreamLocalForwarder, build_stream_bind_preamble,
-        splice_quic_and_stream,
+        DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
+        LiveHostActivityMonitor, StreamClientConnection, StreamLocalForwarder, StreamUdpTunnel,
+        StreamUdpTunnelConfig, build_stream_bind_preamble, splice_quic_and_stream,
     };
 
     let ConnectArgs {
@@ -1992,7 +1932,7 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
     let host_label = format_short_peer_label(rec.directory.as_ref(), &host_pk);
     let peer_handle_device = format_peer_handle_device_for_error(rec.directory.as_ref(), &host_pk);
 
-    if stdio && svc.alpn == ConnectAlpn::Game {
+    if stdio && svc.proto.allows_udp() {
         bail!(
             "--stdio is supported only for TCP listeners; service '{}' uses {}",
             sanitize_cli_display(&service),
@@ -2008,233 +1948,67 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
         }
     };
 
-    // -------------------------------------------------------------------------
-    // Branch A: UDP / TCP+UDP listeners (`ALPN_GAME`, strictly Direct-Only)
-    // -------------------------------------------------------------------------
-    if svc.alpn == ConnectAlpn::Game {
-        let game_proto: GameProtocol = svc.proto.into();
-        let share_fqdn = match svc.game_fqdn {
-            Some(fqdn) => fqdn,
-            None => ShareLabel::new(&service, &rec.pen_slug)?.to_fqdn(&rec.pen_apex)?,
-        };
-        let (local_tcp_port, local_udp_port) = match (port, game_proto) {
-            (Some(p), GameProtocol::Tcp) => (p, 0),
-            (Some(p), GameProtocol::Udp) => (0, p),
-            (Some(p), GameProtocol::TcpAndUdp) => (p, p),
-            (None, _) => (0, 0),
-        };
-        let advisory_default_port = if port.is_none() {
-            svc.default_port
-        } else {
-            None
-        };
+    let http_mode = !stdio && !svc.proto.allows_udp() && svc.http_identity;
+    let allow_relay = !svc.proto.allows_udp() && !svc.direct_only;
+    let auto_reconnect = svc.proto.allows_udp();
+    let advisory_default_port = if port.is_none() {
+        svc.default_port
+    } else {
+        None
+    };
 
-        let print_game_bound =
-            |tcp_addr: Option<SocketAddr>, udp_addr: Option<SocketAddr>| -> anyhow::Result<()> {
-                if let Some(adv) = advisory_default_port {
-                    let actual_port = udp_addr.or(tcp_addr).map(|a| a.port());
-                    if actual_port.is_some_and(|p| p != adv) {
-                        let shown = udp_addr
-                            .or(tcp_addr)
-                            .map(|a| a.to_string())
-                            .unwrap_or_default();
-                        eprintln!(
-                            "default port {adv} busy locally; listening on {shown}"
-                        );
-                    }
-                }
-                if ctx.json {
-                    let primary = udp_addr.or(tcp_addr).map(|a| a.to_string());
-                    println!(
-                        "{}",
-                        serde_json::to_string(&StreamConnectBindJson {
-                            service: service.clone(),
-                            proto: svc.proto.as_str().to_owned(),
-                            addr: primary,
-                            tcp_addr: tcp_addr.map(|a| a.to_string()),
-                            udp_addr: udp_addr.map(|a| a.to_string()),
-                            relayed: false,
-                        })?
-                    );
-                } else {
-                    let mut parts = Vec::new();
-                    if let Some(t) = tcp_addr {
-                        parts.push(format!("tcp {t}"));
-                    }
-                    if let Some(u) = udp_addr {
-                        parts.push(format!("udp {u}"));
-                    }
-                    println!(
-                        "Listening on {} -> {} ({host_label}, {}) — Ctrl-C to stop",
-                        parts.join(", "),
-                        sanitize_cli_display(&service),
-                        svc.proto.as_str(),
-                    );
-                }
-                Ok(())
+    let print_bound = |tcp_addr: Option<SocketAddr>,
+                       udp_addr: Option<SocketAddr>,
+                       relayed: bool|
+     -> anyhow::Result<()> {
+        if let Some(adv) = advisory_default_port {
+            let primary_addr = if svc.proto.allows_udp() {
+                udp_addr.or(tcp_addr)
+            } else {
+                tcp_addr
             };
-
-        let Some(standalone_lock) =
-            DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
-        else {
-            let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-            let req = DaemonIpcRequest::GameConnect {
-                group_id_hex: rec.group_id.to_hex(),
-                share_fqdn,
-                host_pubkey_hex: peer_hex.clone(),
-                direct_addrs: direct_addrs.clone(),
-                protocol: game_proto.into(),
-                local_tcp_port,
-                local_udp_port,
-                advisory_default_port,
-                client_addr: None,
-            };
-            let mut session = connect_game_via_daemon_ipc(&ipc_sock, &req)
-                .await
-                .map_err(|err| {
-                    format_connect_ipc_error(
-                        &ipc_sock,
-                        &peer_handle_device,
-                        peer_prefix,
-                        &service,
-                        err,
-                    )
-                })?;
-            print_game_bound(session.local_tcp_addr(), session.local_udp_addr())?;
-
-            tokio::select! {
-                _ = super::runtime::wait_for_shutdown_signal() => {}
-                closed_reason = session.wait_closed() => {
-                    match closed_reason {
-                        Some(reason) => eprintln!(
-                            "Connect forwarder closed ({}).",
-                            sanitize_cli_display(&reason)
-                        ),
-                        None => eprintln!("Connect forwarder closed."),
-                    }
-                }
+            if primary_addr.is_some_and(|a| a.port() != adv) {
+                let shown = primary_addr.map(|a| a.to_string()).unwrap_or_default();
+                eprintln!("default port {adv} busy locally; listening on {shown}");
             }
-            drop(session);
-            return Ok(());
-        };
-
-        // Standalone ALPN_GAME mode.
-        for relay in &rec.allowed_relay_urls {
-            validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
-        }
-
-        let keychain = open_hot_keychain(&ctx.state_dir)?;
-        let master_seed = super::load_or_init_master_seed(&keychain)?;
-        let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-        if sk_transport.public_key() != rec.device_pubkey {
-            drop(standalone_lock);
-            bail!("derived device transport key does not match stored device_pubkey");
-        }
-
-        let mut ep_cfg = PenEndpointConfig::new(
-            *rec.group_id.as_bytes(),
-            *sk_transport.as_bytes(),
-            rec.allowed_relay_urls.clone(),
-        );
-        ep_cfg.alpns = Vec::new();
-        ep_cfg.allow_insecure_http = ctx.allow_insecure_http;
-        if ep_cfg.allowed_relay_urls.is_empty() {
-            ep_cfg.allow_relay_disabled = true;
-        }
-        let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
-
-        let mut host_addr = PeerEndpointAddr::new(*host_pk.as_bytes());
-        for addr in &direct_addrs {
-            host_addr = host_addr.with_direct_addr(*addr);
-        }
-        for relay in &rec.allowed_relay_urls {
-            host_addr = host_addr.with_relay_url(relay.clone());
-        }
-
-        let mon_dir = ctx.state_dir.clone();
-        let mon_pen = pen_target.pen_slug.clone();
-        let host_monitor = LiveHostActivityMonitor {
-            check_host_active: Arc::new(move || {
-                let mut live_store =
-                    ClientStore::open(mon_dir.clone()).map_err(|e| e.to_string())?;
-                Ok(super::runtime::verify_pen_game_host(&mut live_store, &mon_pen, &host_pk)
-                    .is_ok())
-            }),
-            check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
-        };
-
-        let tunnel_cfg = GameTunnelConfig {
-            share_fqdn,
-            host_addr,
-            protocol: game_proto,
-            local_tcp_port,
-            local_udp_port,
-            advisory_default_port,
-            auto_reconnect: true,
-            client_addr: None,
-            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
-        };
-
-        let tunnel = match GameClientTunnel::start_verified(
-            Arc::clone(&endpoint),
-            tunnel_cfg,
-            &state,
-            Some(host_monitor),
-        )
-        .await
-        {
-            Ok(t) => t,
-            Err(err) => {
-                endpoint.shutdown().await;
-                drop(standalone_lock);
-                return Err(format_connect_transport_error(
-                    &peer_handle_device,
-                    peer_prefix,
-                    &service,
-                    &err.to_string(),
-                ));
-            }
-        };
-
-        print_game_bound(tunnel.local_tcp_addr(), tunnel.local_udp_addr())?;
-        tokio::select! {
-            _ = super::runtime::wait_for_shutdown_signal() => {}
-            _ = tunnel.closed() => {
-                eprintln!("Connect forwarder closed.");
-            }
-        }
-        tunnel.shutdown().await;
-        endpoint.shutdown().await;
-        drop(standalone_lock);
-        return Ok(());
-    }
-
-    // -------------------------------------------------------------------------
-    // Branch B: TCP listeners (`ALPN_STREAM`)
-    // -------------------------------------------------------------------------
-    let http_mode = !stdio && svc.http_identity;
-    let allow_relay = !svc.direct_only;
-
-    let print_tcp_bound = |addr_str: &str, relayed: bool, fallback_from: Option<u16>| -> anyhow::Result<()> {
-        if let Some(adv) = fallback_from {
-            eprintln!("default port {adv} busy locally; listening on {addr_str}");
         }
         if ctx.json {
+            let primary = if svc.proto.allows_udp() {
+                udp_addr.or(tcp_addr)
+            } else {
+                tcp_addr
+            }
+            .map(|a| a.to_string());
             println!(
                 "{}",
                 serde_json::to_string(&StreamConnectBindJson {
                     service: service.clone(),
-                    proto: "tcp".to_owned(),
-                    addr: Some(addr_str.to_owned()),
-                    tcp_addr: Some(addr_str.to_owned()),
-                    udp_addr: None,
+                    proto: svc.proto.as_str().to_owned(),
+                    addr: primary,
+                    tcp_addr: tcp_addr.map(|a| a.to_string()),
+                    udp_addr: udp_addr.map(|a| a.to_string()),
                     relayed,
                 })?
             );
-        } else {
+        } else if svc.proto == StreamProto::Tcp {
+            let shown = tcp_addr.map(|a| a.to_string()).unwrap_or_default();
             println!(
-                "Listening on {addr_str} -> {} ({host_label}, tcp) — Ctrl-C to stop",
+                "Listening on {shown} -> {} ({host_label}, tcp) — Ctrl-C to stop",
                 sanitize_cli_display(&service),
+            );
+        } else {
+            let mut parts = Vec::new();
+            if let Some(t) = tcp_addr {
+                parts.push(format!("tcp {t}"));
+            }
+            if let Some(u) = udp_addr {
+                parts.push(format!("udp {u}"));
+            }
+            println!(
+                "Listening on {} -> {} ({host_label}, {}) — Ctrl-C to stop",
+                parts.join(", "),
+                sanitize_cli_display(&service),
+                svc.proto.as_str(),
             );
         }
         Ok(())
@@ -2249,10 +2023,13 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
                 group_id_hex: rec.group_id.to_hex(),
                 service: service.clone(),
                 target_peer_hex: peer_hex.clone(),
+                proto: StreamProto::Tcp,
                 bind_tcp: None,
                 bind_unix: None,
+                advisory_default_port: None,
                 http_mode: false,
                 allow_relay,
+                auto_reconnect: false,
             };
             let session = connect_stream_dial_stdio_via_daemon_ipc(&ipc_sock, &req)
                 .await
@@ -2279,64 +2056,41 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
             return res;
         }
 
-        // Default TCP loopback bind via daemon IPC: try explicit `--port`, else validated
-        // advisory `default_port` with clean `AddrInUse` fallback to `127.0.0.1:0`.
-        let preferred_port = port.or(svc.default_port);
-        let initial_bind = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            preferred_port.unwrap_or(0),
-        );
-        let make_req = |addr: SocketAddr| DaemonIpcRequest::StreamDial {
+        // Unified TCP / UDP / TCP+UDP loopback bind over `ipc.sock` (`ALPN_STREAM`).
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port.unwrap_or(0));
+        let req = DaemonIpcRequest::StreamDial {
             group_id_hex: rec.group_id.to_hex(),
             service: service.clone(),
             target_peer_hex: peer_hex.clone(),
-            bind_tcp: Some(addr),
+            proto: svc.proto,
+            bind_tcp: Some(bind_addr),
             bind_unix: None,
+            advisory_default_port,
             http_mode,
             allow_relay,
+            auto_reconnect,
         };
-
-        let (mut session, fallback_from) =
-            match connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &make_req(initial_bind)).await
-            {
-                Ok(s) => (s, None),
-                Err(err)
-                    if port.is_none()
-                        && svc.default_port.is_some()
-                        && is_daemon_addr_in_use_error(&err) =>
-                {
-                    let ephem = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-                    let s = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &make_req(ephem))
-                        .await
-                        .map_err(|e| {
-                            format_connect_ipc_error(
-                                &ipc_sock,
-                                &peer_handle_device,
-                                peer_prefix,
-                                &service,
-                                e,
-                            )
-                        })?;
-                    (s, svc.default_port)
-                }
-                Err(err) => {
-                    return Err(format_connect_ipc_error(
-                        &ipc_sock,
-                        &peer_handle_device,
-                        peer_prefix,
-                        &service,
-                        err,
-                    ));
-                }
-            };
+        let mut session = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &req)
+            .await
+            .map_err(|err| {
+                format_connect_ipc_error(
+                    &ipc_sock,
+                    &peer_handle_device,
+                    peer_prefix,
+                    &service,
+                    err,
+                )
+            })?;
 
         emit_relay_warning(session.relayed());
-        let bound_str = if let Some(tcp) = session.local_tcp_addr() {
-            tcp.to_string()
-        } else {
-            bail!("daemon IPC response omitted bound TCP address");
-        };
-        print_tcp_bound(&bound_str, session.relayed(), fallback_from)?;
+        if session.local_tcp_addr().is_none() && session.local_udp_addr().is_none() {
+            bail!("daemon IPC response omitted bound loopback address");
+        }
+        print_bound(
+            session.local_tcp_addr(),
+            session.local_udp_addr(),
+            session.relayed(),
+        )?;
 
         tokio::select! {
             _ = super::runtime::wait_for_shutdown_signal() => {}
@@ -2354,7 +2108,7 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
         return Ok(());
     };
 
-    // Standalone ALPN_STREAM mode: daemon is NOT running and we hold `daemon.lock`.
+    // Standalone unified ALPN_STREAM mode: daemon is NOT running and we hold `daemon.lock`.
     for relay in &rec.allowed_relay_urls {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
     }
@@ -2388,6 +2142,73 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
         peer_addr = peer_addr.with_relay_url(relay.clone());
     }
     let gossip = extract_recent_gossip_cbor(&state, MAX_DAEMON_GOSSIP_ENTRIES);
+
+    if svc.proto.allows_udp() {
+        let local_tcp_port = if svc.proto.allows_tcp() {
+            port.unwrap_or(0)
+        } else {
+            0
+        };
+        let local_udp_port = port.unwrap_or(0);
+        let mon_dir = ctx.state_dir.clone();
+        let mon_pen = pen_target.pen_slug.clone();
+        let host_monitor = LiveHostActivityMonitor {
+            check_host_active: Arc::new(move || {
+                let mut live_store =
+                    ClientStore::open(mon_dir.clone()).map_err(|e| e.to_string())?;
+                Ok(super::runtime::verify_pen_stream_host(&mut live_store, &mon_pen, &host_pk)
+                    .is_ok())
+            }),
+            check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
+        };
+
+        let tunnel_cfg = StreamUdpTunnelConfig {
+            service: service.clone(),
+            gossip_entries_cbor: gossip,
+            host_addr: peer_addr,
+            proto: svc.proto,
+            local_tcp_port,
+            local_udp_port,
+            advisory_default_port,
+            auto_reconnect: true,
+            client_addr: None,
+            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
+        };
+
+        let tunnel = match StreamUdpTunnel::start_verified(
+            Arc::clone(&endpoint),
+            tunnel_cfg,
+            &state,
+            Some(host_monitor),
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(err) => {
+                endpoint.shutdown().await;
+                drop(standalone_lock);
+                return Err(format_connect_transport_error(
+                    &peer_handle_device,
+                    peer_prefix,
+                    &service,
+                    &err.to_string(),
+                ));
+            }
+        };
+
+        print_bound(tunnel.local_tcp_addr(), tunnel.local_udp_addr(), false)?;
+        tokio::select! {
+            _ = super::runtime::wait_for_shutdown_signal() => {}
+            _ = tunnel.closed() => {
+                eprintln!("Connect forwarder closed.");
+            }
+        }
+        tunnel.shutdown().await;
+        endpoint.shutdown().await;
+        drop(standalone_lock);
+        return Ok(());
+    }
+
     let preamble = build_stream_bind_preamble(&service, &gossip)?;
 
     let stream_conn =
@@ -2474,52 +2295,23 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
             )),
         }
     } else {
-        let preferred_port = port.or(svc.default_port);
-        let initial_addr = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            preferred_port.unwrap_or(0),
-        );
-        let start_res = StreamLocalForwarder::start_tcp(
+        let initial_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port.unwrap_or(0));
+        match StreamLocalForwarder::start_tcp_with_advisory(
             initial_addr,
+            advisory_default_port,
             http_mode,
             Arc::clone(&stream_conn),
-            preamble.clone(),
+            preamble,
             |bound| {
                 dial_guard.add_forbidden_port(bound.port());
             },
         )
-        .await;
-        let (fwd_res, fallback_from) = match start_res {
-            Ok(fwd) => (Ok(fwd), None),
-            Err(err) if port.is_none() && svc.default_port.is_some() => {
-                let is_busy = err
-                    .chain()
-                    .filter_map(|cause| cause.downcast_ref::<io::Error>())
-                    .any(|e| e.kind() == io::ErrorKind::AddrInUse);
-                if is_busy {
-                    let ephem = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-                    let r = StreamLocalForwarder::start_tcp(
-                        ephem,
-                        http_mode,
-                        Arc::clone(&stream_conn),
-                        preamble,
-                        |bound| {
-                            dial_guard.add_forbidden_port(bound.port());
-                        },
-                    )
-                    .await;
-                    (r, svc.default_port)
-                } else {
-                    (Err(err), None)
-                }
-            }
-            Err(err) => (Err(err), None),
-        };
-        match fwd_res {
+        .await
+        {
             Ok(forwarder) => {
                 emit_relay_warning(relayed);
                 let bound = forwarder.local_tcp_addr().expect("TCP bound addr");
-                print_tcp_bound(&bound.to_string(), relayed, fallback_from)?;
+                print_bound(Some(bound), None, relayed)?;
                 tokio::select! {
                     _ = super::runtime::wait_for_shutdown_signal() => {}
                     _ = session_cancel.cancelled() => {}
@@ -3162,9 +2954,9 @@ mod tests {
 
     #[test]
     fn pr3_dial_optional_peer_clap_and_fail_closed_discovery_resolution() {
-        use hogman_dag::{HostShareEntry, HostShareKind};
+        use hogman_dag::{HostShareEntry, HostShareKind, StreamProto};
 
-        use crate::ops::{ConnectAlpn, resolve_connect_target_with_tofu};
+        use crate::ops::resolve_connect_target_with_tofu;
 
         // Clap allows omitting `--peer` on foreground `hogman connect` while `connect list`
         // rejects `--peer`.
@@ -3219,7 +3011,7 @@ mod tests {
                 slug: "tickets".to_owned(),
                 kind: HostShareKind::Stream,
                 display_name: None,
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: true,
                 stream_allow_relay: true,
@@ -3228,7 +3020,7 @@ mod tests {
         let resolved = resolve_connect_target_with_tofu(None, &state, &rec, "tickets", None)
             .expect("unique non-self host must resolve");
         assert_eq!(resolved.service.host_peer_id, host_a);
-        assert_eq!(resolved.service.alpn, ConnectAlpn::Stream);
+        assert_eq!(resolved.service.proto, StreamProto::Tcp);
         assert!(resolved.service.http_identity);
         assert!(!resolved.service.direct_only);
         let notice = resolved.newly_pinned_notice.expect("first-connect pin notice");
@@ -3253,7 +3045,7 @@ mod tests {
                 slug: "tickets".to_owned(),
                 kind: HostShareKind::Stream,
                 display_name: None,
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -3341,12 +3133,7 @@ response_header_timeout_secs = 300
         valid_spec.http_identity = true;
         assert!(
             LocalStreamsFile::new(vec![valid_spec])
-                .to_listener_specs(
-                    Some("lab"),
-                    "pens.example",
-                    hogman_hostd::ssrf::UpstreamPolicy::default(),
-                    &dg,
-                )
+                .to_stream_service_specs(&dg)
                 .is_ok()
         );
 
@@ -3358,12 +3145,7 @@ response_header_timeout_secs = 300
         bad_all_http.http_identity = true;
         assert!(
             LocalStreamsFile::new(vec![bad_all_http])
-                .to_listener_specs(
-                    Some("lab"),
-                    "pens.example",
-                    hogman_hostd::ssrf::UpstreamPolicy::default(),
-                    &dg,
-                )
+                .to_stream_service_specs(&dg)
                 .is_err(),
             "allow = all with http_identity = true must fail closed"
         );

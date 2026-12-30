@@ -822,8 +822,8 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
         .unwrap();
     assert_eq!(cached_stream.kind, HostShareKind::Stream);
     assert_eq!(cached_stream.display_name, None);
-    assert_eq!(cached_stream.game_proto, None);
-    assert_eq!(cached_stream.default_port, None);
+    assert_eq!(cached_stream.stream_proto, None);
+    assert_eq!(cached_stream.default_port, Some(18090));
     assert!(cached_stream.stream_http_identity);
     assert!(cached_stream.stream_allow_relay);
 
@@ -920,10 +920,10 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
 async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     use std::time::Duration;
 
-    use hogman_dag::{GrantId, HostShareKind, IssueCertGrantOp, sign_acme_root_grant};
+    use hogman_dag::{GrantId, HostShareKind, IssueCertGrantOp, StreamProto, sign_acme_root_grant};
     use hogman_hostd::config::{
-        GameProtocol, LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile,
-        LocalStreamSpec, LocalStreamsFile,
+        LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
+        LocalStreamsFile,
     };
 
     use crate::daemon::{AutoRepublishTiming, DaemonConfig, DaemonRuntime};
@@ -1108,16 +1108,15 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
         &shares_file,
     )
     .unwrap();
-    let mut streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
+    let streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
         service: "rpc".to_owned(),
-        proto: GameProtocol::Tcp,
-        target_tcp: Some("127.0.0.1:19090".parse().unwrap()),
+        proto: StreamProto::Tcp,
+        target_addr: Some("127.0.0.1:19090".parse().unwrap()),
         target_unix: None,
         allowed_peers: LocalAllowedPeers::Explicit(vec![peer_d_pk.to_hex()]),
         http_identity: false,
         direct_only: true,
     }]);
-    streams_file.pen_slug = Some("g5pen".to_owned());
     streams_file
         .save_to_file(&default_streams_file_path(&host_b_dir, &fx.group_id))
         .unwrap();

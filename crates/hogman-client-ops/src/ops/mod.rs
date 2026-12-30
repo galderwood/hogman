@@ -109,12 +109,12 @@ pub use server::{
     server_enable,
 };
 pub use share_resolve::{
-    ConnectAlpn, ResolvedConnectService, ResolvedConnectTarget, ResolvedShareRoute,
-    ResolvedStreamService, ShareSlugConflict, active_cert_grant_expiry_for_scope,
-    apply_fetched_host_shares_and_pins, detect_share_slug_conflicts, host_add_seq,
-    host_has_active_https_shares, list_effective_shares, resolve_connect_target_with_tofu,
-    resolve_effective_connect_services, resolve_effective_pen_shares,
-    resolve_effective_stream_services, update_share_host_pin, update_stream_host_pin,
+    ResolvedConnectService, ResolvedConnectTarget, ResolvedShareRoute, ResolvedStreamService,
+    ShareSlugConflict, active_cert_grant_expiry_for_scope, apply_fetched_host_shares_and_pins,
+    detect_share_slug_conflicts, host_add_seq, host_has_active_https_shares, list_effective_shares,
+    resolve_connect_target_with_tofu, resolve_effective_connect_services,
+    resolve_effective_pen_shares, resolve_effective_stream_services, update_share_host_pin,
+    update_stream_host_pin,
 };
 pub use share_target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec,

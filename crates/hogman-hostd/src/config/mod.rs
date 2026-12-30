@@ -39,9 +39,10 @@ pub use secret_io::{
     validate_control_plane_url,
 };
 pub use crate::acl::AllowedPeers;
+pub use hogman_dag::StreamProto;
 pub use share::{
-    GAME_PORT_DENYLIST, GAME_PORT_MIN, GameProtocol, ShareConfig, UpstreamTarget,
-    is_denied_game_port, parse_spki_sha256_pin, validate_upstream_target,
+    GAME_PORT_DENYLIST, GAME_PORT_MIN, ShareConfig, UpstreamTarget, is_denied_game_port,
+    parse_spki_sha256_pin, validate_upstream_target,
 };
 pub use shares_file::{
     LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,

@@ -63,7 +63,7 @@ use crate::http_proxy::{CancellableIrohBiStream, strip_hop_by_hop_headers};
 use crate::ssrf::{DialGuard, strip_untrusted_ingress_headers};
 use crate::stream_host::{
     AbortHandleOnDrop, LiveStreamService, StreamTarget, record_activity,
-    validate_stream_tcp_target, wait_for_idle_timeout,
+    validate_stream_loopback_target, wait_for_idle_timeout,
 };
 use crate::{HostdError, Result};
 
@@ -1056,7 +1056,7 @@ async fn handle_http_identity_request(
 
     let upstream_host = match ctx.service.target() {
         StreamTarget::UnixSocket(_) => "localhost".to_owned(),
-        StreamTarget::LoopbackTcp(addr) => addr.to_string(),
+        StreamTarget::LoopbackAddr(addr) => addr.to_string(),
     };
     let Ok(host_hv) = HeaderValue::from_str(&upstream_host) else {
         return log_and_return(
@@ -1310,8 +1310,8 @@ async fn dial_verified_upstream(ctx: &HttpIdentityContext) -> Result<BoxedUpstre
         ));
     }
     match ctx.service.target() {
-        StreamTarget::LoopbackTcp(addr) => {
-            let validated = validate_stream_tcp_target(
+        StreamTarget::LoopbackAddr(addr) => {
+            let validated = validate_stream_loopback_target(
                 ctx.service.service(),
                 *addr,
                 ctx.service.allowed_peers(),
@@ -1494,7 +1494,7 @@ mod tests {
         let registry = StreamHostRegistry::new();
         let mut spec = StreamServiceSpec::new(
             "sse-direct-loss",
-            StreamTarget::LoopbackTcp(addr),
+            StreamTarget::LoopbackAddr(addr),
             crate::acl::AllowedPeers::Explicit(HashSet::from([peer])),
         );
         spec.http_identity = true;

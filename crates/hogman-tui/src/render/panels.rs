@@ -1,7 +1,7 @@
 //! Left 4-panel accordion rail (`[1] Pens`, `[2] Members`, `[3] Shares`, `[4] Doors & Requests`)
 //! and share status badge formatting.
 
-use hogman_dag::{GameProtocol, HostShareKind};
+use hogman_dag::{HostShareKind, StreamProto};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
@@ -616,12 +616,11 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
 
 pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'static str, Style) {
     match share.kind {
-        HostShareKind::Stream => return ("[TCP]", theme.bright()),
-        HostShareKind::Game => {
-            return match share.game_proto {
-                Some(GameProtocol::Tcp) => ("[TCP]", theme.bright()),
-                Some(GameProtocol::Udp) => ("[UDP]", theme.bright()),
-                Some(GameProtocol::TcpUdp) | None => ("[T+U]", theme.bright()),
+        HostShareKind::Stream => {
+            return match share.stream_proto {
+                Some(StreamProto::Udp) => ("[UDP]", theme.bright()),
+                Some(StreamProto::TcpUdp) => ("[T+U]", theme.bright()),
+                Some(StreamProto::Tcp) | None => ("[TCP]", theme.bright()),
             };
         }
         HostShareKind::Web | HostShareKind::Folder => {}
@@ -658,14 +657,14 @@ pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'st
                 match share.kind {
                     HostShareKind::Folder => ("[DIR]", theme.base()),
                     HostShareKind::Web => ("[WEB]", theme.base()),
-                    HostShareKind::Game | HostShareKind::Stream => unreachable!(),
+                    HostShareKind::Stream => unreachable!(),
                 }
             }
         }
         None => match share.kind {
             HostShareKind::Folder => ("[DIR]", theme.dim()),
             HostShareKind::Web => ("[---]", theme.dim()),
-            HostShareKind::Game | HostShareKind::Stream => unreachable!(),
+            HostShareKind::Stream => unreachable!(),
         },
     }
 }
@@ -683,7 +682,7 @@ mod tests {
             fqdn: "app--pen.pens.example".to_owned(),
             display_name: "App".to_owned(),
             kind: HostShareKind::Web,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,

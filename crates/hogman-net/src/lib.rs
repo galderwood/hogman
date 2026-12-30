@@ -1,7 +1,7 @@
 //! Transport layer over `iroh` and `noq` for Hogman V2:
 //! lazy per-active-pen `iroh::Endpoint` lifecycle, relay preflight diagnostics,
-//! authoritative relay-URL sync, and dedicated `ALPN_GAME` direct-only barrier +
-//! 6-byte UDP framer.
+//! authoritative relay-URL sync, generic direct-only path barrier, and unified
+//! `ALPN_STREAM` TCP + 6-byte framed UDP transport.
 
 #![forbid(unsafe_code)]
 
@@ -11,8 +11,8 @@ use thiserror::Error;
 use url::Url;
 
 pub mod cert_status;
+pub mod direct;
 pub mod endpoint;
-pub mod game;
 pub mod preamble;
 pub mod send;
 pub mod stream;
@@ -25,7 +25,7 @@ pub use cert_status::{
     ShareCertStatus, compute_retry_wait_minutes, default_cert_status_path,
     sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
-pub use hogman_dag::{ALPN_GAME, ALPN_SEND, ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
+pub use hogman_dag::{ALPN_SEND, ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
 pub use stream::validate_stream_service_slug;
 #[cfg(unix)]
 pub use target_validation::SENSITIVE_SYSTEM_DIRS;

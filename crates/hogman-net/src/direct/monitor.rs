@@ -1,7 +1,7 @@
 //! Unified non-closing per-connection direct-path barrier and watcher for multiplexed
 //! `ALPN_WEB` connections (`#6167` / `#6170`).
 //!
-//! Unlike `ALPN_GAME` (`wait_for_direct_path` / `watch_direct_only`), a single `ALPN_WEB`
+//! Unlike direct-only `ALPN_STREAM` (`wait_for_direct_path` / `watch_direct_only`), a single `ALPN_WEB`
 //! QUIC connection multiplexes streams for both `direct_only = true` and `direct_only = false`
 //! shares. Therefore [`DirectPathMonitor`] **never** calls `conn.close(...)` on timeout or
 //! relay fallback:
@@ -27,7 +27,7 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use super::direct::{
+use super::{
     DIRECT_IP_HANDOFF_GRACE, IpPathClosedAction, classify_ip_path_closed, has_open_direct_ip_path,
     has_open_non_ip_path, is_direct_selected, should_close_on_selected_path,
 };

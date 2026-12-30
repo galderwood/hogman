@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use url::Url;
 
-use hogman_dag::GameProtocol;
+use hogman_dag::StreamProto;
 
 pub use hogman_hostd::config::{
     LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
@@ -35,10 +35,10 @@ pub fn validate_web_target(raw_url: &str, policy: &TargetValidationPolicy) -> an
 /// Strictly validates a Direct-Only Game share backend (`<ip>:<port>` or `localhost:<port>`),
 /// D-92 port restrictions, and strict `tcp|udp|tcp_udp` protocol.
 pub fn validate_game_target(
-    proto: GameProtocol,
+    proto: StreamProto,
     backend_addr: &str,
     policy: &TargetValidationPolicy,
-) -> anyhow::Result<(GameProtocol, SocketAddr)> {
+) -> anyhow::Result<(StreamProto, SocketAddr)> {
     Ok(hogman_net::target_validation::validate_game_target(
         proto,
         backend_addr,

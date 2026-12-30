@@ -13,8 +13,8 @@
 //! - [`folder`]: `cap-std 4.0.3` confined static folder server with `noDotfiles`,
 //!   Unix `O_NONBLOCK | O_NOFOLLOW` + `file_type().is_file()` FIFO defense,
 //!   mandatory `Content-Disposition: attachment` + sandbox CSP, and single-range `Range:`.
-//! - [`game_host`]: Direct-Only `ALPN_GAME` server barrier (`enforce_server_direct_only`
-//!   post-`incoming.await` + `watch_direct_only`) and TCP / 6-byte framed UDP bridge.
+//! - [`stream_host`]: Unified direct-first `ALPN_STREAM` TCP and 6-byte framed UDP
+//!   host with Direct-Path Barrier, `watch_direct_only`, and `RT-1` live ACL revocation.
 //! - [`unix_sock`]: Hardened Unix domain socket verification (`O_NOFOLLOW`, `O_PATH`,
 //!   and kernel `SO_PEERCRED` / `LOCAL_PEERCRED`).
 
@@ -24,7 +24,6 @@ pub mod acl;
 pub mod acme_worker;
 pub mod config;
 pub mod folder;
-pub mod game_host;
 pub mod http_proxy;
 pub mod ssrf;
 pub mod stream_host;
@@ -39,9 +38,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use hogman_dag::{
-    ALPN_GAME, ALPN_STREAM, ALPN_WEB, AuthorityState, ED25519_SIG_LEN, Ed25519PublicKey,
-    Ed25519SecretKey, GroupId, PenSlugBinding, PenSlugBindingStatus, SigAlg,
-    SignupAdmissionVoucher, validate_pen_slug,
+    ALPN_STREAM, ALPN_WEB, AuthorityState, ED25519_SIG_LEN, Ed25519PublicKey, Ed25519SecretKey,
+    GroupId, PenSlugBinding, PenSlugBindingStatus, SigAlg, SignupAdmissionVoucher,
+    validate_pen_slug,
 };
 use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::transport::{IrohPeerConnection, PeerEndpointAddr};
@@ -62,7 +61,6 @@ use crate::acme_worker::{
 use crate::config::{
     HostdConfig, ShareConfig, TargetValidationPolicy, enforce_inline_share_policy,
 };
-use crate::game_host::{GameHostRegistry, GameHostServer, GameListenerSpec, GameReconcileOutcome};
 use crate::http_proxy::{
     CancellableIrohBiStream, DEFAULT_MAX_H2_CONCURRENT_STREAMS, HttpProxyConfig, HttpProxyServer,
     ShareCertResolver,
@@ -74,28 +72,23 @@ use crate::stream_host::{
 
 /// Computes the exact deterministic ALPN union for a pen endpoint:
 /// - `{ALPN_WEB}` iff `has_web_or_folder_shares`
-/// - `{ALPN_GAME}` iff `has_game_listeners`
-/// - `{ALPN_STREAM}` iff `has_stream_listeners`
-/// - `{ALPN_REVOCATION_PUSH}` iff any of the three is `true`
+/// - `{ALPN_STREAM}` iff `has_stream_listeners` (covering TCP, UDP, and TCP+UDP listeners)
+/// - `{ALPN_REVOCATION_PUSH}` iff either is `true`
 ///
-/// Decoupling `ALPN_WEB` from `ALPN_GAME` ensures UDP/TCP+UDP-only hosts advertise ONLY
-/// `{ALPN_GAME, ALPN_REVOCATION_PUSH}` with zero `ALPN_WEB` and zero ACME issuance.
+/// Decoupling `ALPN_WEB` from `ALPN_STREAM` ensures listener-only hosts advertise ONLY
+/// `{ALPN_STREAM, ALPN_REVOCATION_PUSH}` with zero `ALPN_WEB` and zero ACME issuance.
 pub fn compute_endpoint_alpns(
     has_web_or_folder_shares: bool,
-    has_game_listeners: bool,
     has_stream_listeners: bool,
 ) -> Vec<Vec<u8>> {
-    let mut alpns = Vec::with_capacity(4);
+    let mut alpns = Vec::with_capacity(3);
     if has_web_or_folder_shares {
         alpns.push(ALPN_WEB.to_vec());
-    }
-    if has_game_listeners {
-        alpns.push(ALPN_GAME.to_vec());
     }
     if has_stream_listeners {
         alpns.push(ALPN_STREAM.to_vec());
     }
-    if has_web_or_folder_shares || has_game_listeners || has_stream_listeners {
+    if has_web_or_folder_shares || has_stream_listeners {
         alpns.push(ALPN_REVOCATION_PUSH.to_vec());
     }
     alpns
@@ -105,14 +98,9 @@ pub fn compute_endpoint_alpns(
 pub fn recompute_endpoint_alpns(
     endpoint: &ManagedPenEndpoint,
     has_web_or_folder_shares: bool,
-    has_game_listeners: bool,
     has_stream_listeners: bool,
 ) -> Result<Vec<Vec<u8>>> {
-    let alpns = compute_endpoint_alpns(
-        has_web_or_folder_shares,
-        has_game_listeners,
-        has_stream_listeners,
-    );
+    let alpns = compute_endpoint_alpns(has_web_or_folder_shares, has_stream_listeners);
     endpoint.set_alpns(alpns.clone())?;
     Ok(alpns)
 }
@@ -191,13 +179,9 @@ pub struct EmbeddedHostdOptions {
     /// `hostd.key` file or hex copy).
     pub host_secret_key: Ed25519SecretKey,
     /// Optional caller-owned [`StreamHostRegistry`] shared with the unified daemon's
-    /// `ipc.sock` tunnel manager so TCP `ALPN_STREAM` listeners can be registered before or
-    /// after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
-    pub stream_registry: Option<Arc<StreamHostRegistry>>,
-    /// Optional caller-owned [`GameHostRegistry`] shared with the unified daemon's
-    /// `ipc.sock` tunnel manager so UDP / TCP+UDP `ALPN_GAME` listeners can be registered
+    /// `ipc.sock` tunnel manager so TCP / UDP / TCP+UDP `ALPN_STREAM` listeners can be registered
     /// before or after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
-    pub game_registry: Option<Arc<GameHostRegistry>>,
+    pub stream_registry: Option<Arc<StreamHostRegistry>>,
     /// When `true`, an external daemon-owned inbound router (`PenInboundRouter`) owns
     /// `endpoint.endpoint().accept()` and `endpoint.set_alpns(...)`. `HostdServer` publishes
     /// its desired hosting ALPNs via [`HostdServer::subscribe_hosting_alpns`] and runs only
@@ -228,7 +212,6 @@ impl EmbeddedHostdOptions {
             on_external_authority_entries: None,
             host_secret_key,
             stream_registry: None,
-            game_registry: None,
             external_inbound_router: false,
             initial_peer_identities: None,
         }
@@ -249,7 +232,6 @@ impl fmt::Debug for EmbeddedHostdOptions {
                 &self.on_external_authority_entries.is_some(),
             )
             .field("has_stream_registry", &self.stream_registry.is_some())
-            .field("has_game_registry", &self.game_registry.is_some())
             .field("external_inbound_router", &self.external_inbound_router)
             .field(
                 "initial_peer_identities_len",
@@ -259,20 +241,28 @@ impl fmt::Debug for EmbeddedHostdOptions {
     }
 }
 
-/// Pre-built per-ALPN `iroh::endpoint::ServerConfig`s and dynamic stream multi-ALPN
-/// fallback configs for PQ-safe flow-control enforcement (`Sec P0-1`, `#5962`, `#5974`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamFallbackCacheKey {
+    alpns: Vec<Vec<u8>>,
+    any_allow_relay: bool,
+    any_allows_udp: bool,
+}
+
+/// Pre-built per-ALPN `iroh::endpoint::ServerConfig`s and cached stream multi-ALPN
+/// fallback config for PQ-safe flow-control and datagram-buffer enforcement
+/// (`Sec P0-1`, `#5962`, `#5974`).
 struct PerAlpnServerConfigs {
     web: Arc<iroh::endpoint::ServerConfig>,
-    game: Arc<iroh::endpoint::ServerConfig>,
     stream_direct: Arc<iroh::endpoint::ServerConfig>,
+    stream_direct_udp: Arc<iroh::endpoint::ServerConfig>,
     stream_relayed: Arc<iroh::endpoint::ServerConfig>,
+    stream_relayed_udp: Arc<iroh::endpoint::ServerConfig>,
     revocation_push: Arc<iroh::endpoint::ServerConfig>,
-    fallback_stream_direct: std::sync::RwLock<(Vec<Vec<u8>>, Arc<iroh::endpoint::ServerConfig>)>,
-    fallback_relay_clamped: std::sync::RwLock<(Vec<Vec<u8>>, Arc<iroh::endpoint::ServerConfig>)>,
+    fallback_stream: std::sync::RwLock<Option<(StreamFallbackCacheKey, Arc<iroh::endpoint::ServerConfig>)>>,
 }
 
 impl PerAlpnServerConfigs {
-    fn build(endpoint: &ManagedPenEndpoint, initial_alpns: &[Vec<u8>]) -> Self {
+    fn build(endpoint: &ManagedPenEndpoint) -> Self {
         let ep = endpoint.endpoint();
         let build_single = |alpn: &[u8], transport: iroh::endpoint::QuicTransportConfig| {
             Arc::new(
@@ -282,134 +272,92 @@ impl PerAlpnServerConfigs {
             )
         };
         let web = build_single(ALPN_WEB, hogman_net::stream::server_web_transport_config());
-        let game = build_single(
-            ALPN_GAME,
-            hogman_net::stream::server_clamped_control_transport_config(),
-        );
         let stream_direct = build_single(
             ALPN_STREAM,
-            hogman_net::stream::server_stream_direct_transport_config(),
+            hogman_net::stream::server_stream_transport_config(false, false),
+        );
+        let stream_direct_udp = build_single(
+            ALPN_STREAM,
+            hogman_net::stream::server_stream_transport_config(false, true),
         );
         let stream_relayed = build_single(
             ALPN_STREAM,
-            hogman_net::stream::server_stream_relayed_transport_config(),
+            hogman_net::stream::server_stream_transport_config(true, false),
+        );
+        let stream_relayed_udp = build_single(
+            ALPN_STREAM,
+            hogman_net::stream::server_stream_transport_config(true, true),
         );
         let revocation_push = build_single(
             ALPN_REVOCATION_PUSH,
             hogman_net::stream::server_clamped_control_transport_config(),
         );
-        let fallback_direct_cfg = Self::build_stream_direct_fallback(endpoint, initial_alpns);
-        let fallback_relay_cfg = Self::build_relay_clamped_fallback(endpoint, initial_alpns);
         Self {
             web,
-            game,
             stream_direct,
+            stream_direct_udp,
             stream_relayed,
+            stream_relayed_udp,
             revocation_push,
-            fallback_stream_direct: std::sync::RwLock::new((
-                initial_alpns.to_vec(),
-                fallback_direct_cfg,
-            )),
-            fallback_relay_clamped: std::sync::RwLock::new((
-                initial_alpns.to_vec(),
-                fallback_relay_cfg,
-            )),
+            fallback_stream: std::sync::RwLock::new(None),
         }
     }
 
-    fn build_stream_direct_fallback(
+    fn stream_config(&self, any_allow_relay: bool, any_allows_udp: bool) -> Arc<iroh::endpoint::ServerConfig> {
+        match (any_allow_relay, any_allows_udp) {
+            (false, false) => Arc::clone(&self.stream_direct),
+            (false, true) => Arc::clone(&self.stream_direct_udp),
+            (true, false) => Arc::clone(&self.stream_relayed),
+            (true, true) => Arc::clone(&self.stream_relayed_udp),
+        }
+    }
+
+    fn invalidate_fallback(&self) {
+        if let Ok(mut guard) = self.fallback_stream.write() {
+            *guard = None;
+        }
+    }
+
+    fn stream_fallback_for(
+        &self,
         endpoint: &ManagedPenEndpoint,
         alpns: &[Vec<u8>],
+        any_allow_relay: bool,
+        any_allows_udp: bool,
     ) -> Arc<iroh::endpoint::ServerConfig> {
-        Arc::new(
+        let key = StreamFallbackCacheKey {
+            alpns: alpns.to_vec(),
+            any_allow_relay,
+            any_allows_udp,
+        };
+        if let Ok(guard) = self.fallback_stream.read()
+            && let Some((ref cached_key, ref cached_cfg)) = *guard
+            && *cached_key == key
+        {
+            return Arc::clone(cached_cfg);
+        }
+        let next = Arc::new(
             endpoint
                 .endpoint()
                 .create_server_config_builder(alpns.to_vec())
                 .set_transport_config(
-                    hogman_net::stream::endpoint_stream_direct_fallback_transport_config(),
+                    hogman_net::stream::endpoint_stream_fallback_transport_config(
+                        any_allow_relay,
+                        any_allows_udp,
+                    ),
                 )
                 .build(),
-        )
-    }
-
-    fn build_relay_clamped_fallback(
-        endpoint: &ManagedPenEndpoint,
-        alpns: &[Vec<u8>],
-    ) -> Arc<iroh::endpoint::ServerConfig> {
-        Arc::new(
-            endpoint
-                .endpoint()
-                .create_server_config_builder(alpns.to_vec())
-                .set_transport_config(
-                    hogman_net::stream::endpoint_relay_clamped_fallback_transport_config(),
-                )
-                .build(),
-        )
-    }
-
-    fn refresh_fallbacks(&self, endpoint: &ManagedPenEndpoint, alpns: &[Vec<u8>]) {
-        let needs_direct = self
-            .fallback_stream_direct
-            .read()
-            .map(|g| g.0 != alpns)
-            .unwrap_or(true);
-        if needs_direct {
-            let next = Self::build_stream_direct_fallback(endpoint, alpns);
-            if let Ok(mut guard) = self.fallback_stream_direct.write() {
-                *guard = (alpns.to_vec(), next);
-            }
-        }
-        let needs_relay = self
-            .fallback_relay_clamped
-            .read()
-            .map(|g| g.0 != alpns)
-            .unwrap_or(true);
-        if needs_relay {
-            let next = Self::build_relay_clamped_fallback(endpoint, alpns);
-            if let Ok(mut guard) = self.fallback_relay_clamped.write() {
-                *guard = (alpns.to_vec(), next);
-            }
-        }
-    }
-
-    fn stream_direct_fallback_for(
-        &self,
-        endpoint: &ManagedPenEndpoint,
-        alpns: &[Vec<u8>],
-    ) -> Arc<iroh::endpoint::ServerConfig> {
-        if let Ok(guard) = self.fallback_stream_direct.read()
-            && guard.0 == alpns
-        {
-            return Arc::clone(&guard.1);
-        }
-        let next = Self::build_stream_direct_fallback(endpoint, alpns);
-        if let Ok(mut guard) = self.fallback_stream_direct.write() {
-            *guard = (alpns.to_vec(), Arc::clone(&next));
-        }
-        next
-    }
-
-    fn relay_clamped_fallback_for(
-        &self,
-        endpoint: &ManagedPenEndpoint,
-        alpns: &[Vec<u8>],
-    ) -> Arc<iroh::endpoint::ServerConfig> {
-        if let Ok(guard) = self.fallback_relay_clamped.read()
-            && guard.0 == alpns
-        {
-            return Arc::clone(&guard.1);
-        }
-        let next = Self::build_relay_clamped_fallback(endpoint, alpns);
-        if let Ok(mut guard) = self.fallback_relay_clamped.write() {
-            *guard = (alpns.to_vec(), Arc::clone(&next));
+        );
+        if let Ok(mut guard) = self.fallback_stream.write() {
+            *guard = Some((key, Arc::clone(&next)));
         }
         next
     }
 }
 
 /// Top-level embedded Hogman V2 host engine wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
-/// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` & `ALPN_STREAM` hosts, local-first
-/// revocation, and live share/listener reloading via [`HostdServer::start_embedded`].
+/// Triple-Lock HTTPS/folder proxy, unified Direct-First `ALPN_STREAM` (TCP + framed UDP) host,
+/// local-first revocation, and live share/listener reloading via [`HostdServer::start_embedded`].
 pub struct HostdServer {
     config: HostdConfig,
     external_inbound_router: bool,
@@ -419,7 +367,6 @@ pub struct HostdServer {
     hosting_alpns_tx: watch::Sender<Vec<Vec<u8>>>,
     acl: Arc<AclController>,
     http_proxy: Arc<HttpProxyServer>,
-    game_host: Arc<GameHostServer>,
     stream_registry: Arc<StreamHostRegistry>,
     stream_host: Arc<StreamHostServer>,
     dial_guard: DialGuard,
@@ -440,7 +387,6 @@ impl fmt::Debug for HostdServer {
             .field("max_inbound_connections", &self.max_inbound_connections)
             .field("acl", &self.acl)
             .field("http_proxy", &self.http_proxy)
-            .field("game_host", &self.game_host)
             .field("stream_host", &self.stream_host)
             .finish()
     }
@@ -555,13 +501,6 @@ impl HostdServer {
             webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
         );
         let http_proxy = HttpProxyServer::new(Arc::clone(&acl), cert_resolver, proxy_cfg, root_store)?;
-        let game_registry = opts.game_registry.unwrap_or_default();
-        let game_host = GameHostServer::new_with_registry(
-            Arc::clone(&acl),
-            game_registry,
-            config.upstream_policy,
-            opts.dial_guard.clone(),
-        );
         let stream_registry = opts.stream_registry.unwrap_or_default();
         let stream_host = StreamHostServer::new(
             Arc::clone(&acl),
@@ -583,15 +522,11 @@ impl HostdServer {
         // Enable exact deterministic inbound hosting ALPNs on the shared endpoint only after
         // all validation and share preparation have succeeded cleanly (or publish them to the
         // external daemon-owned `PenInboundRouter` without overwriting non-hosting ALPNs).
-        let initial_alpns = compute_endpoint_alpns(
-            has_initial_shares,
-            !game_host.is_empty(),
-            !stream_registry.is_empty(),
-        );
+        let initial_alpns = compute_endpoint_alpns(has_initial_shares, !stream_registry.is_empty());
         if !opts.external_inbound_router {
             opts.endpoint.set_alpns(initial_alpns.clone())?;
         }
-        let server_configs = PerAlpnServerConfigs::build(&opts.endpoint, &initial_alpns);
+        let server_configs = PerAlpnServerConfigs::build(&opts.endpoint);
         let (hosting_alpns_tx, _) = watch::channel(initial_alpns);
 
         Ok(Arc::new(Self {
@@ -603,7 +538,6 @@ impl HostdServer {
             hosting_alpns_tx,
             acl,
             http_proxy,
-            game_host,
             stream_registry,
             stream_host,
             dial_guard: opts.dial_guard,
@@ -685,11 +619,6 @@ impl HostdServer {
         &self.http_proxy
     }
 
-    /// Returns the [`GameHostServer`].
-    pub fn game_host(&self) -> &Arc<GameHostServer> {
-        &self.game_host
-    }
-
     /// Returns the live [`StreamHostRegistry`] backing `ALPN_STREAM` listeners on this server.
     pub fn stream_registry(&self) -> &Arc<StreamHostRegistry> {
         &self.stream_registry
@@ -701,8 +630,7 @@ impl HostdServer {
     }
 
     /// Recomputes and applies the exact deterministic ALPN union onto this server's
-    /// endpoint based on current local shares, UDP/TCP+UDP `ALPN_GAME` listeners, and TCP
-    /// `ALPN_STREAM` listeners.
+    /// endpoint based on current local shares and `ALPN_STREAM` listeners.
     ///
     /// When running under an external daemon-owned inbound router
     /// (`external_inbound_router = true`), publishes the updated hosting ALPNs via
@@ -719,19 +647,14 @@ impl HostdServer {
             Vec::new()
         } else {
             let has_web_or_folder_shares = !self.shares_tx.borrow().is_empty();
-            let has_game_listeners = !self.game_host.is_empty();
             let has_stream_listeners = !self.stream_registry.is_empty();
-            compute_endpoint_alpns(
-                has_web_or_folder_shares,
-                has_game_listeners,
-                has_stream_listeners,
-            )
+            compute_endpoint_alpns(has_web_or_folder_shares, has_stream_listeners)
         };
         self.hosting_alpns_tx.send_replace(alpns.clone());
         if !self.external_inbound_router {
             self.endpoint.set_alpns(alpns.clone())?;
         }
-        self.server_configs.refresh_fallbacks(&self.endpoint, &alpns);
+        self.server_configs.invalidate_fallback();
         Ok(alpns)
     }
 
@@ -757,23 +680,25 @@ impl HostdServer {
         self.stream_registry.any_allow_relay()
     }
 
+    /// Returns `true` iff any registered `ALPN_STREAM` service allows UDP datagrams.
+    pub fn any_stream_allows_udp(&self) -> bool {
+        self.stream_registry.any_allows_udp()
+    }
+
     /// Returns `true` iff at least one `ALPN_STREAM` listener is registered.
     pub fn has_stream_listeners(&self) -> bool {
         !self.stream_registry.is_empty()
     }
 
     /// Returns the pre-built per-ALPN [`iroh::endpoint::ServerConfig`] for a hosting ALPN
-    /// (`ALPN_WEB`, `ALPN_GAME`, `ALPN_STREAM`, `ALPN_REVOCATION_PUSH`), or `None` for any
-    /// non-hosting ALPN.
+    /// (`ALPN_WEB`, `ALPN_STREAM`, `ALPN_REVOCATION_PUSH`), or `None` for any non-hosting ALPN.
     pub fn server_config_for_alpn(&self, alpn: &[u8]) -> Option<Arc<iroh::endpoint::ServerConfig>> {
         match alpn {
             ALPN_WEB => Some(Arc::clone(&self.server_configs.web)),
-            ALPN_GAME => Some(Arc::clone(&self.server_configs.game)),
-            ALPN_STREAM => Some(if self.stream_registry.any_allow_relay() {
-                Arc::clone(&self.server_configs.stream_relayed)
-            } else {
-                Arc::clone(&self.server_configs.stream_direct)
-            }),
+            ALPN_STREAM => Some(self.server_configs.stream_config(
+                self.stream_registry.any_allow_relay(),
+                self.stream_registry.any_allows_udp(),
+            )),
             ALPN_REVOCATION_PUSH => Some(Arc::clone(&self.server_configs.revocation_push)),
             _ => None,
         }
@@ -997,30 +922,6 @@ impl HostdServer {
         Ok(outcome)
     }
 
-    /// Atomically reconciles persistent UDP / TCP+UDP `ALPN_GAME` listeners in
-    /// [`Self::game_host`] against `specs`, immediately cancelling any active sessions for
-    /// removed/retargeted routes or peers removed from `allowed_peers`, and recomputing
-    /// endpoint ALPNs.
-    pub fn reload_game_listeners(
-        &self,
-        specs: Vec<GameListenerSpec>,
-    ) -> Result<GameReconcileOutcome> {
-        if self.acl.is_stopped() {
-            return Err(HostdError::Forbidden("host stopped".to_owned()));
-        }
-        let outcome = self.game_host.reconcile_persistent(specs)?;
-        self.recompute_alpns()?;
-        info!(
-            added = outcome.added,
-            updated = outcome.updated,
-            removed = outcome.removed,
-            unchanged = outcome.unchanged,
-            total_persistent = outcome.total_persistent,
-            "reconciled hogman-hostd persistent ALPN_GAME listeners"
-        );
-        Ok(outcome)
-    }
-
     fn clear_share_routes(&self) {
         let default_policy = TargetValidationPolicy::default();
         let empty_http = self
@@ -1097,7 +998,6 @@ impl HostdServer {
                     self.server.http_proxy.cert_resolver().clear();
                     self.server.clear_share_routes();
                     self.server.stream_registry.cancel_all();
-                    self.server.game_host.cancel_all();
                     self.server.acl.cancel_all_sessions_and_connections(
                         HOSTD_CLOSE_CODE_REVOKED,
                         b"embedded hostd stopped",
@@ -1156,12 +1056,10 @@ impl HostdServer {
         let inbound_rt = self.inbound_runtime_handle();
         let self_revoked = self.acl.self_revoked_token();
         let mut stream_reg_rx = self.stream_registry.subscribe_changes();
-        let mut game_reg_rx = self.game_host.subscribe_changes();
         let _ = self.recompute_alpns();
         info!(
             peer_id = %hex::encode(self.endpoint.local_peer_id()),
             shares = initial_shares.len(),
-            game_listeners = self.game_host.len(),
             stream_listeners = self.stream_registry.len(),
             acme_enabled = acme_handle.is_some(),
             max_inbound_connections = self.max_inbound_connections,
@@ -1170,11 +1068,10 @@ impl HostdServer {
 
         let mut quarantined = false;
         let mut stream_reg_open = true;
-        let mut game_reg_open = true;
         if self.external_inbound_router {
             // Daemon-owned `PenInboundRouter` exclusively owns `endpoint.endpoint().accept()`
             // and `endpoint.set_alpns(...)`. This control loop handles quarantine, cancellation,
-            // and live stream/game registry ALPN updates without racing `accept()`.
+            // and live stream registry ALPN updates without racing `accept()`.
             loop {
                 tokio::select! {
                     biased;
@@ -1202,18 +1099,6 @@ impl HostdServer {
                             }
                             Err(_) => {
                                 stream_reg_open = false;
-                            }
-                        }
-                    }
-                    res = game_reg_rx.changed(), if game_reg_open => {
-                        match res {
-                            Ok(()) => {
-                                if let Err(err) = self.recompute_alpns() {
-                                    debug!(%err, "failed recomputing hosting ALPNs after game listener registry update");
-                                }
-                            }
-                            Err(_) => {
-                                game_reg_open = false;
                             }
                         }
                     }
@@ -1247,19 +1132,6 @@ impl HostdServer {
                             }
                             Err(_) => {
                                 stream_reg_open = false;
-                            }
-                        }
-                        continue;
-                    }
-                    res = game_reg_rx.changed(), if game_reg_open => {
-                        match res {
-                            Ok(()) => {
-                                if let Err(err) = self.recompute_alpns() {
-                                    debug!(%err, "failed recomputing endpoint ALPNs after game listener registry update");
-                                }
-                            }
-                            Err(_) => {
-                                game_reg_open = false;
                             }
                         }
                         continue;
@@ -1334,7 +1206,6 @@ impl HostdServer {
         self.http_proxy.cert_resolver().clear();
         self.clear_share_routes();
         self.stream_registry.cancel_all();
-        self.game_host.cancel_all();
         self.acl
             .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
         worker_cancel.cancel();
@@ -1409,42 +1280,35 @@ impl HostdServer {
 
         let has_stream_listeners = !self.stream_registry.is_empty();
         let any_allow_relay = self.stream_registry.any_allow_relay();
+        let any_allows_udp = self.stream_registry.any_allows_udp();
         match matched_alpn.as_deref() {
             Some(ALPN_WEB) => incoming
                 .accept_with(Arc::clone(&self.server_configs.web))
                 .map(Some),
-            Some(ALPN_GAME) => incoming
-                .accept_with(Arc::clone(&self.server_configs.game))
+            Some(ALPN_STREAM) => incoming
+                .accept_with(
+                    self.server_configs
+                        .stream_config(any_allow_relay, any_allows_udp),
+                )
                 .map(Some),
-            Some(ALPN_STREAM) => {
-                let cfg = if any_allow_relay {
-                    Arc::clone(&self.server_configs.stream_relayed)
-                } else {
-                    Arc::clone(&self.server_configs.stream_direct)
-                };
-                incoming.accept_with(cfg).map(Some)
-            }
             Some(ALPN_REVOCATION_PUSH) => incoming
                 .accept_with(Arc::clone(&self.server_configs.revocation_push))
                 .map(Some),
             _ => {
                 // Multi-packet PQ ClientHello (`None`) or unmatched ALPN:
-                // - When any stream service allows relay, clamp the multi-ALPN fallback
-                //   `send_window` to `256 KiB` (+ 5 s keepalive / 90 s idle) via `accept_with`.
-                // - When direct-only stream listeners are registered, use the server-side
-                //   direct-stream fallback (`8 MiB` send + 5 s keepalive / 90 s idle) so
-                //   endpoint-wide defaults (`hogman-mobile` / `ALPN_WEB`) keep iroh's 30 s
-                //   default idle timeout.
-                // - Otherwise (web/game-only host) fall back cleanly to `incoming.accept()`.
-                if any_allow_relay {
-                    let fallback = self
-                        .server_configs
-                        .relay_clamped_fallback_for(&self.endpoint, &active_alpns);
-                    incoming.accept_with(fallback).map(Some)
-                } else if has_stream_listeners {
-                    let fallback = self
-                        .server_configs
-                        .stream_direct_fallback_for(&self.endpoint, &active_alpns);
+                // - When any stream listener is registered, use the cached multi-ALPN fallback
+                //   configured for `(any_allow_relay, any_allows_udp)` (datagrams strictly disabled
+                //   unless `any_allows_udp == true`, send_window clamped to `256 KiB` when
+                //   `any_allow_relay == true`).
+                // - Otherwise (Web/Folder-only host) fall back cleanly to `incoming.accept()`
+                //   (endpoint default has `256 KiB` initial rx and datagrams disabled).
+                if has_stream_listeners {
+                    let fallback = self.server_configs.stream_fallback_for(
+                        &self.endpoint,
+                        &active_alpns,
+                        any_allow_relay,
+                        any_allows_udp,
+                    );
                     incoming.accept_with(fallback).map(Some)
                 } else {
                     incoming.accept().map(Some)
@@ -1531,20 +1395,6 @@ impl HostdServer {
                             debug!(%err, "ALPN_WEB stream finished with error");
                         }
                     });
-                }
-            }
-            ALPN_GAME => {
-                hogman_net::stream::clamp_game_connection_receive_window(conn.inner());
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
-                    }
-                    res = self.game_host.handle_connection(conn.clone()) => {
-                        if let Err(err) = res {
-                            debug!(%err, "ALPN_GAME connection finished with error");
-                        }
-                    }
                 }
             }
             ALPN_STREAM => {

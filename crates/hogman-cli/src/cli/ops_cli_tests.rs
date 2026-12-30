@@ -10,8 +10,8 @@ use url::Url;
 
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GameProtocol, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind,
-    HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind, HybridKemKeyPair,
+    IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, StreamProto,
     UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant,
     sign_device_pop, wrap_gmk,
 };

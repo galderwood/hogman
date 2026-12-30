@@ -10,7 +10,7 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 
 use hogman_dag::pobox::DoorKind;
-use hogman_dag::{Ed25519PublicKey, GameProtocol, HostShareKind};
+use hogman_dag::{Ed25519PublicKey, HostShareKind, StreamProto};
 
 use crate::daemon::{
     AdminAgentResultView, AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView,
@@ -247,7 +247,7 @@ fn sample_populated_state() -> TuiState {
                         fqdn: "photos--homepen.p.example.net".to_owned(),
                         display_name: "Family Photos".to_owned(),
                         kind: HostShareKind::Web,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -262,7 +262,7 @@ fn sample_populated_state() -> TuiState {
                         fqdn: "wiki--homepen.p.example.net".to_owned(),
                         display_name: "Wiki".to_owned(),
                         kind: HostShareKind::Folder,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -276,8 +276,8 @@ fn sample_populated_state() -> TuiState {
                         share_slug: "mc".to_owned(),
                         fqdn: "mc--homepen.p.example.net".to_owned(),
                         display_name: "Minecraft".to_owned(),
-                        kind: HostShareKind::Game,
-                        game_proto: Some(GameProtocol::Tcp),
+                        kind: HostShareKind::Stream,
+                        stream_proto: Some(StreamProto::TcpUdp),
                         default_port: Some(25565),
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -813,7 +813,7 @@ fn osc8_web_folder_emitted_game_never_emitted_and_modals_clear_all_links() {
     let (term_game, out_game) = render_with_output_to_terminal(120, 36, &state, &theme);
     assert!(
         out_game.links.is_empty(),
-        "HostShareKind::Game must NEVER emit OSC 8 links: {:?}",
+        "HostShareKind::Stream must NEVER emit OSC 8 links: {:?}",
         out_game.links
     );
     let game_text = buffer_text(&term_game);
@@ -842,7 +842,7 @@ fn pen_overview_emits_osc8_links_for_web_folder_not_game_stream_and_clears_on_mo
         fqdn: "rpc--homepen.p.example.net".to_owned(),
         display_name: "RPC Stream".to_owned(),
         kind: HostShareKind::Stream,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: true,
         stream_allow_relay: false,
@@ -6942,7 +6942,7 @@ fn step3_open_share_in_browser_key_gating_and_ssh_guard() {
             fqdn: "docs--homepen.p.example.net".to_owned(),
             display_name: "Docs".to_owned(),
             kind: HostShareKind::Folder,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -7101,7 +7101,7 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         fqdn: String::new(),
         display_name: "tickets".to_owned(),
         kind: HostShareKind::Stream,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: true,
         stream_allow_relay: true,
@@ -7116,7 +7116,7 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         fqdn: String::new(),
         display_name: "tickets".to_owned(),
         kind: HostShareKind::Stream,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,

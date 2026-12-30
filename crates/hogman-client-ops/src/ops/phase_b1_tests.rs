@@ -9,8 +9,8 @@ use url::Url;
 
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GameProtocol, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind,
-    HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind, HybridKemKeyPair,
+    IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, StreamProto,
     UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant,
     sign_device_pop, wrap_gmk,
 };
@@ -730,14 +730,14 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
         );
     }
 
-    // 3. Game target D-92 validation.
-    assert!(validate_game_target(GameProtocol::Udp, "127.0.0.1:25565", &policy).is_ok());
-    assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:443", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:5432", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Udp, "127.0.0.1:6379", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Udp, "169.254.1.1:25565", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Tcp, "8.8.8.8:25565", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:9443", &policy).is_err());
+    // 3. Stream/Game target D-92 validation.
+    assert!(validate_game_target(StreamProto::Udp, "127.0.0.1:25565", &policy).is_ok());
+    assert!(validate_game_target(StreamProto::Tcp, "127.0.0.1:443", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Tcp, "127.0.0.1:5432", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Udp, "127.0.0.1:6379", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Udp, "169.254.1.1:25565", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Tcp, "8.8.8.8:25565", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Tcp, "127.0.0.1:9443", &policy).is_err());
 
     // 4. Folder target symlink/junction/UNC rejection (Unix + Windows) and fail-closed fallback.
     #[cfg(unix)]
@@ -845,7 +845,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     );
 
     // 2. Server publishes a Web share, a Folder share (cross-platform Unix+Windows `#6472`),
-    //    and a UDP listener (`streams.json` v2 -> `HostShareKind::Game`).
+    //    and a UDP listener (`streams.json` v2 -> unified `HostShareKind::Stream`).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
     let srv_kc = open_hot_keychain(&server_dir).unwrap();
     let web_out = publish_host_share(
@@ -941,12 +941,9 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         None,
     )
     .unwrap();
-    assert_eq!(
-        resolved_game.service.game_fqdn.as_deref(),
-        Some("minecraft--myfarm.pens.example")
-    );
+    assert_eq!(resolved_game.service.slug, "minecraft");
     assert_eq!(resolved_game.service.host_peer_id, server_pk);
-    assert_eq!(resolved_game.service.proto, GameProtocol::Udp);
+    assert_eq!(resolved_game.service.proto, StreamProto::Udp);
     assert_eq!(resolved_game.service.default_port, Some(25565));
 
     // Attempting connect resolution on Web share `plex` MUST fail closed!
@@ -1072,12 +1069,12 @@ fn wildcard_self_listener_blocks_rfc1918_and_ula_targets_in_cli_validation() {
     }
     for blocked_game in ["192.168.1.50:7842", "[fd00::1]:7842", "192.168.1.50:7843"] {
         assert!(
-            validate_game_target(GameProtocol::Udp, blocked_game, &policy).is_err(),
+            validate_game_target(StreamProto::Udp, blocked_game, &policy).is_err(),
             "CLI wildcard self-listener MUST block game target {blocked_game}"
         );
     }
     assert!(validate_web_target("http://192.168.1.50:8080", &policy).is_ok());
-    assert!(validate_game_target(GameProtocol::Udp, "192.168.1.50:25565", &policy).is_ok());
+    assert!(validate_game_target(StreamProto::Udp, "192.168.1.50:25565", &policy).is_ok());
 }
 
 #[cfg(unix)]

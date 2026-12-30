@@ -4,7 +4,7 @@
 #   1. direct         (unencrypted baseline wire floor)
 #   2. kernel-wg      (Linux kernel WireGuard)
 #   3. wireguard-go   (userspace WireGuard TUN)
-#   4. hogman         (unmodified shipped `hogman` binary across ALPN_GAME,
+#   4. hogman         (unmodified shipped `hogman` binary across ALPN_STREAM UDP/TCP,
 #                      ALPN_STREAM, and ALPN_WEB via BlindConnectProxy)
 #
 # Topology (strictly RFC 1918 10.200.0.0/16 — zero RFC 6598 CGNAT addresses):
@@ -1082,7 +1082,7 @@ EOF_TOML
     HOGMAN_STATE_DIR="$client_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
     "$HOGMAN_BIN" ${extra_flags:+$extra_flags} sync --pen "$HOGMAN_PEN_SLUG" >/dev/null
 
-  # 10. Start client ALPN_GAME tunnel (`hogman --json connect benchgame`).
+  # 10. Start client ALPN_STREAM UDP+TCP tunnel (`hogman --json connect benchgame`).
   local game_log="$TMP_DIR/hogman-game.log"
   ip netns exec "$NS_CLIENT" env \
     HOGMAN_STATE_DIR="$client_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
@@ -1256,7 +1256,7 @@ run_hogman_profile() {
     ip netns exec "$NS_CLIENT" python3 "$WORKLOAD_PY" run \
       --workload nat-rebind \
       --system hogman-game \
-      --transport alpn-game \
+      --transport alpn-stream-udp \
       --profile "$profile" \
       --host 127.0.0.1 \
       --tcp-port "$HOGMAN_GAME_TCP_PORT" \
@@ -1271,7 +1271,7 @@ run_hogman_profile() {
     return 0
   fi
 
-  # 1. hogman-game (`ALPN_GAME` TCP ticks + UDP datagrams; saturated via concurrent ALPN_STREAM bulk!)
+  # 1. hogman-game (unified `ALPN_STREAM` UDP/TCP+UDP low-buffer channel; saturated via concurrent ALPN_STREAM bulk!)
   local game_sat_flags=()
   if [ "$sat" -eq 1 ]; then
     game_sat_flags=("--saturated" "--bulk-host" "127.0.0.1" "--bulk-port" "$HOGMAN_STREAM_BULK_PORT" "--bulk-mib" "$BULK_MIB")
@@ -1279,7 +1279,7 @@ run_hogman_profile() {
   ip netns exec "$NS_CLIENT" python3 "$WORKLOAD_PY" run \
     --workload game \
     --system hogman-game \
-    --transport alpn-game \
+    --transport alpn-stream-udp \
     --profile "$profile" \
     --host 127.0.0.1 \
     --tcp-port "$HOGMAN_GAME_TCP_PORT" \

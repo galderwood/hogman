@@ -23,9 +23,8 @@
 //!    `Content-Disposition: attachment` + sandbox CSP + `nosniff` + `X-Frame-Options: DENY`
 //!    on `.html`/`.svg`/`.js`, allows single-range `206`, rejects multi-range amplification
 //!    with `416`.
-//! 6. Direct-Only `ALPN_GAME` server barrier (`enforce_server_direct_only` post-`incoming.await`
-//!    and `watch_direct_only`), TCP bi-stream & 6-byte framed 4 KB UDP loopback bridge,
-//!    and live kick termination.
+//! 6. Direct-Only `ALPN_STREAM` TCP + 6-byte framed UDP bridge (Direct-Path Barrier,
+//!    `watch_direct_only`, `RT-1` live ACL revocation, and live kick termination).
 //! 7. Persistent `hogman-registry` watch stream ingestion, signed `RevocationAck` POST,
 //!    and zero cloud kill-switch offline operation.
 //! 8. End-to-end 3-container sealed sidecar topology (`HttpProxyServer` -> `O_NOFOLLOW` &
@@ -45,19 +44,23 @@ use futures_util::{SinkExt, StreamExt};
 use hogman_acme::build_certified_key;
 use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    ALPN_WEB, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
+    ALPN_STREAM, ALPN_WEB, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
     Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId,
-    HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg,
-    compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, SignedLogEntry, StreamProto,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers, LogPushItem, send_direct_log_push};
-use hogman_hostd::config::{GameProtocol, HostdConfig, ShareConfig, UpstreamTarget};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::folder::{ConfinedFolderServer, STATIC_SITE_SANDBOX_CSP};
-use hogman_hostd::game_host::{GameListenerSpec, send_game_bind_control};
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
 };
-use hogman_net::game::{UdpFragmenter, UdpReassembler};
+use hogman_hostd::stream_host::{StreamServiceSpec, StreamTarget};
+use hogman_net::direct::DIRECT_BARRIER_TIMEOUT;
+use hogman_net::stream::{
+    StreamBindAck, StreamBindPreamble, UdpFragmenter, UdpReassembler, connect_stream_udp_direct,
+    exchange_stream_bind, send_stream_udp_bind_control,
+};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -1156,9 +1159,6 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         }
     });
 
-    let game_tcp_fqdn = format!("mine--mypen.{PEN_APEX}");
-    let game_udp_fqdn = format!("valh--mypen.{PEN_APEX}");
-
     let host_cfg = pen.hostd_config();
 
     let (host, _host_ep) = start_embedded_for_test(
@@ -1169,33 +1169,30 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     )
     .await
     .unwrap();
-    // Register game listeners on GameHostServer:
+    // Register unified ALPN_STREAM listeners:
     // - `mine`: explicit peer1 only (proves RT-1 per-listener allowlist blocks peer2!)
-    // - `valh`: AllPenMembers (UDP 4000B fragmented echo + live peer removal test)
+    // - `valh`: AllPenMembers (UDP 4000B fragmented echo + live peer removal & kick tests)
     let mut only_peer1 = std::collections::HashSet::new();
     only_peer1.insert(pen.peer_pk);
-    host.game_host()
-        .reconcile_persistent(vec![
-            GameListenerSpec {
-                service: "mine".to_owned(),
-                fqdn: game_tcp_fqdn.clone(),
-                protocol: if same_port {
-                    GameProtocol::TcpUdp
-                } else {
-                    GameProtocol::Tcp
-                },
-                target: tcp_addr,
-                allowed_peers: AllowedPeers::Explicit(only_peer1),
-            },
-            GameListenerSpec {
-                service: "valh".to_owned(),
-                fqdn: game_udp_fqdn.clone(),
-                protocol: GameProtocol::Udp,
-                target: udp_addr,
-                allowed_peers: AllowedPeers::AllPenMembers,
-            },
-        ])
-        .unwrap();
+    host.reload_streams(vec![
+        StreamServiceSpec::new(
+            "mine",
+            StreamTarget::LoopbackAddr(tcp_addr),
+            AllowedPeers::Explicit(only_peer1),
+        )
+        .with_proto(if same_port {
+            StreamProto::TcpUdp
+        } else {
+            StreamProto::Tcp
+        }),
+        StreamServiceSpec::new(
+            "valh",
+            StreamTarget::LoopbackAddr(udp_addr),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_proto(StreamProto::Udp),
+    ])
+    .unwrap();
     let host_cancel = CancellationToken::new();
     let host_runner = {
         let host = Arc::clone(&host);
@@ -1204,11 +1201,11 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
             let _ = host.run(c).await;
         })
     };
-    // Wait for dynamic ALPN update: UDP/Game-only host MUST advertise ALPN_GAME + ALPN_REVOCATION_PUSH ONLY (zero ALPN_WEB)!
+    // Wait for dynamic ALPN update: listener-only host MUST advertise ALPN_STREAM + ALPN_REVOCATION_PUSH ONLY (zero ALPN_WEB)!
     tokio::time::timeout(Duration::from_secs(3), async {
         while host.endpoint().alpns()
             != vec![
-                hogman_dag::ALPN_GAME.to_vec(),
+                ALPN_STREAM.to_vec(),
                 hogman_hostd::acl::ALPN_REVOCATION_PUSH.to_vec(),
             ]
         {
@@ -1216,39 +1213,94 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         }
     })
     .await
-    .expect("game-only host must advertise strictly [ALPN_GAME, ALPN_REVOCATION_PUSH]");
+    .expect("listener-only host must advertise strictly [ALPN_STREAM, ALPN_REVOCATION_PUSH]");
 
     let peer1_ep = bind_loopback_endpoint(pen.group_id, &pen.peer_sk).await;
     let peer2_ep = bind_loopback_endpoint(pen.group_id, &pen.peer2_sk).await;
 
-    let host_addr = host.local_addr();
+    let host_addr = host.local_addr().to_iroh_addr().unwrap();
 
-    // 1. peer1 connects to Root-Pen TCP game share -> Direct-Path Barrier passes & TCP echoes!
-    let tcp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
-    send_game_bind_control(&tcp_conn, &game_tcp_fqdn)
-        .await
-        .unwrap();
+    // 1. peer1 connects to Root-Pen TCP/TcpUdp listener -> Direct-Path Barrier passes & TCP echoes!
+    let (tcp_conn, _tcp_guard) =
+        connect_stream_udp_direct(peer1_ep.endpoint(), host_addr.clone(), DIRECT_BARRIER_TIMEOUT)
+            .await
+            .unwrap();
     let (mut g_send, mut g_recv) = tcp_conn.open_bi().await.unwrap();
+    let ack = exchange_stream_bind(
+        &mut g_send,
+        &mut g_recv,
+        &StreamBindPreamble::new("mine").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack, StreamBindAck::ok());
     g_send.write_all(b"minecraft-chunk-packet").await.unwrap();
     let mut tcp_reply = [0u8; 22];
     g_recv.read_exact(&mut tcp_reply).await.unwrap();
     assert_eq!(&tcp_reply, b"minecraft-chunk-packet");
 
-    // 1b. RT-1: peer2 is NOT in `mine`'s AllowedPeers::Explicit -> GameBindControl MUST reject!
-    let p2_denied_conn = peer2_ep.connect_game(host_addr.clone()).await.unwrap();
-    assert!(
-        send_game_bind_control(&p2_denied_conn, &game_tcp_fqdn)
+    // 1b. RT-1: peer2 is NOT in `mine`'s AllowedPeers::Explicit -> StreamBindAck MUST be Denied!
+    let (p2_denied_conn, _p2_guard) =
+        connect_stream_udp_direct(peer2_ep.endpoint(), host_addr.clone(), DIRECT_BARRIER_TIMEOUT)
             .await
-            .is_err(),
-        "RT-1: unlisted peer2 must be rejected on AllowedPeers::Explicit game listener"
-    );
-    p2_denied_conn.close(0, b"done");
-
-    // 2. peer1 connects to UDP game share -> 6-byte fragmented 4,000 B datagram round-trip!
-    let udp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
-    send_game_bind_control(&udp_conn, &game_udp_fqdn)
+            .unwrap();
+    let (mut p2_s, mut p2_r) = p2_denied_conn.open_bi().await.unwrap();
+    assert_eq!(
+        exchange_stream_bind(
+            &mut p2_s,
+            &mut p2_r,
+            &StreamBindPreamble::new("mine").unwrap(),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        StreamBindAck::denied(),
+        "RT-1: unlisted peer2 must be rejected on AllowedPeers::Explicit listener"
+    );
+    p2_denied_conn.close(0u32.into(), b"done");
+
+    // 2. peer1 connects to UDP listener -> UdpDatagram control bind + 6-byte fragmented 4,000 B echo!
+    let (udp_conn, _udp_guard) =
+        connect_stream_udp_direct(peer1_ep.endpoint(), host_addr.clone(), DIRECT_BARRIER_TIMEOUT)
+            .await
+            .unwrap();
+    assert_eq!(
+        send_stream_udp_bind_control(&udp_conn, &StreamBindPreamble::new_udp("valh").unwrap())
+            .await
+            .unwrap(),
+        StreamBindAck::ok()
+    );
+
+    // 2a. Security checks on UDP-bound connection:
+    //     - Second UdpDatagram bind on the SAME connection MUST be denied!
+    assert_eq!(
+        send_stream_udp_bind_control(&udp_conn, &StreamBindPreamble::new_udp("valh").unwrap())
+            .await
+            .unwrap(),
+        StreamBindAck::denied(),
+        "max 1 UDP bridge per QUIC connection must be enforced"
+    );
+    //     - TcpStream bind on UDP-only service `valh` MUST be denied!
+    {
+        let (mut s, mut r) = udp_conn.open_bi().await.unwrap();
+        assert_eq!(
+            exchange_stream_bind(&mut s, &mut r, &StreamBindPreamble::new("valh").unwrap())
+                .await
+                .unwrap(),
+            StreamBindAck::denied(),
+            "TcpStream bind against UDP-only service must be denied"
+        );
+    }
+    //     - Cross-service TcpStream bind (`mine`) on `valh`'s UDP-bound connection MUST be denied!
+    {
+        let (mut s, mut r) = udp_conn.open_bi().await.unwrap();
+        assert_eq!(
+            exchange_stream_bind(&mut s, &mut r, &StreamBindPreamble::new("mine").unwrap())
+                .await
+                .unwrap(),
+            StreamBindAck::denied(),
+            "cross-service TCP bind on UDP-bound QUIC connection must be denied"
+        );
+    }
 
     let big_payload: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
     let mds = udp_conn
@@ -1278,60 +1330,58 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     .expect("fragmented 4000B UDP datagram must echo back via hostd 6B bridge");
     assert_eq!(&echoed[..], &big_payload[..]);
 
-    // 2b. RT-1: Live reconcile removing peer1 from `mine` immediately terminates `tcp_conn`
+    // 2b. RT-1: Live reconcile removing peer1 from `mine` immediately aborts `g_recv`/`g_send`
     //     while leaving `udp_conn` (on `valh`, AllPenMembers) alive!
     {
         let mut only_peer2 = std::collections::HashSet::new();
         only_peer2.insert(pen.peer2_sk.public_key());
-        host.game_host()
-            .reconcile_persistent(vec![
-                GameListenerSpec {
-                    service: "mine".to_owned(),
-                    fqdn: game_tcp_fqdn.clone(),
-                    protocol: if same_port {
-                        GameProtocol::TcpUdp
-                    } else {
-                        GameProtocol::Tcp
-                    },
-                    target: tcp_addr,
-                    allowed_peers: AllowedPeers::Explicit(only_peer2),
-                },
-                GameListenerSpec {
-                    service: "valh".to_owned(),
-                    fqdn: game_udp_fqdn.clone(),
-                    protocol: GameProtocol::Udp,
-                    target: udp_addr,
-                    allowed_peers: AllowedPeers::AllPenMembers,
-                },
-            ])
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !tcp_conn.is_closed() {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .expect("RT-1: removing peer1 from game listener allowlist must close active session");
+        host.reload_streams(vec![
+            StreamServiceSpec::new(
+                "mine",
+                StreamTarget::LoopbackAddr(tcp_addr),
+                AllowedPeers::Explicit(only_peer2),
+            )
+            .with_proto(if same_port {
+                StreamProto::TcpUdp
+            } else {
+                StreamProto::Tcp
+            }),
+            StreamServiceSpec::new(
+                "valh",
+                StreamTarget::LoopbackAddr(udp_addr),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_proto(StreamProto::Udp),
+        ])
+        .unwrap();
+        let mut probe = [0u8; 8];
+        let terminated = tokio::time::timeout(Duration::from_secs(2), g_recv.read(&mut probe))
+            .await
+            .expect("RT-1: removing peer1 from stream allowlist must terminate active stream");
         assert!(
-            !udp_conn.is_closed(),
-            "unrelated game listener session must remain alive"
+            !matches!(terminated, Ok(Some(n)) if n > 0),
+            "removed peer1 stream must abort/close immediately, got {terminated:?}"
+        );
+        assert!(
+            udp_conn.close_reason().is_none(),
+            "unrelated UDP listener session must remain alive"
         );
     }
 
-    // 3. Live Root-Pen kick terminates peer1's remaining UDP game connection immediately!
+    // 3. Live Root-Pen kick terminates peer1's remaining UDP connection immediately!
     let kick = pen.sign_root_kick(pen.peer_pk);
     host.acl().apply_log_entry(kick, None).await.unwrap();
 
     let udp_closed = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if udp_conn.is_closed() && tcp_conn.is_closed() {
+            if udp_conn.close_reason().is_some() && tcp_conn.close_reason().is_some() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("ALPN_GAME connections must close immediately on Root-Pen kick");
+    .expect("ALPN_STREAM connections must close immediately on Root-Pen kick");
     assert!(udp_closed);
 
     peer1_ep.shutdown().await;

@@ -2,7 +2,7 @@
 //! pre-wrapping, horizontal breathing room, scroll indicators, MUD-style newest-at-bottom
 //! `Messages`, and exact post-draw OSC 8 hyperlink placement.
 
-use hogman_dag::{GameProtocol, HostShareKind};
+use hogman_dag::{HostShareKind, StreamProto};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -574,14 +574,13 @@ fn append_pen_overview_lines(
                         ));
                     }
                 }
-                HostShareKind::Game | HostShareKind::Stream => {
+                HostShareKind::Stream => {
                     // NEVER emit an https:// URL or OSC 8 link for listeners.
                     let multi_host = pen
                         .shares
                         .iter()
                         .filter(|s| {
-                            matches!(s.kind, HostShareKind::Stream | HostShareKind::Game)
-                                && s.share_slug == share.share_slug
+                            s.kind == HostShareKind::Stream && s.share_slug == share.share_slug
                         })
                         .count()
                         > 1;
@@ -983,47 +982,30 @@ fn append_share_inspector_lines(
     let kind_label = match share.kind {
         HostShareKind::Web => format!("Web {badge}"),
         HostShareKind::Folder => format!("Folder {badge}"),
-        HostShareKind::Game => {
-            let proto = match share.game_proto {
-                Some(GameProtocol::Tcp) => "TCP",
-                Some(GameProtocol::Udp) => "UDP",
-                Some(GameProtocol::TcpUdp) => "TCP+UDP",
-                None => "UDP",
+        HostShareKind::Stream => {
+            let proto = match share.stream_proto {
+                Some(StreamProto::Udp) => "UDP",
+                Some(StreamProto::TcpUdp) => "TCP+UDP",
+                Some(StreamProto::Tcp) | None => "TCP",
             };
             match share.default_port {
                 Some(p) => format!("Listener ({proto} :{p}) {badge}"),
                 None => format!("Listener ({proto}) {badge}"),
             }
         }
-        HostShareKind::Stream => format!("Listener (TCP) {badge}"),
     };
     lines.push(kv_row("Kind:", kind_label, theme.bright(), theme));
 
-    let multi_host_listener = matches!(share.kind, HostShareKind::Stream | HostShareKind::Game)
+    let multi_host_listener = share.kind == HostShareKind::Stream
         && pen
             .shares
             .iter()
-            .filter(|s| {
-                matches!(s.kind, HostShareKind::Stream | HostShareKind::Game)
-                    && s.share_slug == share.share_slug
-            })
+            .filter(|s| s.kind == HostShareKind::Stream && s.share_slug == share.share_slug)
             .count()
             > 1;
 
     let mut osc8_candidate = None;
     match share.kind {
-        HostShareKind::Game => {
-            // NEVER emit an https:// URL or OSC 8 link for listeners.
-            let connect_cmd = if multi_host_listener && !share.host_pubkey_hex.is_empty() {
-                format!(
-                    "hogman connect --pen {pen_slug} {slug} --peer {}",
-                    sanitize_single_line(&share.host_pubkey_hex)
-                )
-            } else {
-                format!("hogman connect --pen {pen_slug} {slug}")
-            };
-            lines.push(kv_row("Connect CLI:", connect_cmd, theme.bright(), theme));
-        }
         HostShareKind::Stream => {
             // NEVER emit an https:// URL or OSC 8 link for listeners (`RT-4`, `RT-9`).
             let connect_cmd = if multi_host_listener && !share.host_pubkey_hex.is_empty() {
@@ -1035,11 +1017,15 @@ fn append_share_inspector_lines(
                 format!("hogman connect --pen {pen_slug} {slug}")
             };
             lines.push(kv_row("Connect CLI:", connect_cmd, theme.bright(), theme));
-            let mode_str = match (share.stream_http_identity, share.stream_allow_relay) {
-                (true, true) => "http_identity, direct_only=false",
-                (true, false) => "http_identity, direct_only=true",
-                (false, true) => "raw, direct_only=false",
-                (false, false) => "raw, direct_only=true",
+            let mode_str = if share.stream_proto.is_some_and(StreamProto::allows_udp) {
+                "raw, direct_only=true"
+            } else {
+                match (share.stream_http_identity, share.stream_allow_relay) {
+                    (true, true) => "http_identity, direct_only=false",
+                    (true, false) => "http_identity, direct_only=true",
+                    (false, true) => "raw, direct_only=false",
+                    (false, false) => "raw, direct_only=true",
+                }
             };
             lines.push(kv_row("Listener Mode:", mode_str.to_owned(), theme.base(), theme));
         }
@@ -1074,8 +1060,13 @@ fn append_share_inspector_lines(
     }
 
     let tls_str = match share.kind {
-        HostShareKind::Game => "n/a (Direct-Only ALPN_GAME QUIC)".to_owned(),
-        HostShareKind::Stream => "n/a (ALPN_STREAM mutual Ed25519 QUIC)".to_owned(),
+        HostShareKind::Stream => {
+            if share.stream_proto.is_some_and(StreamProto::allows_udp) {
+                "n/a (Direct-Only ALPN_STREAM QUIC)".to_owned()
+            } else {
+                "n/a (ALPN_STREAM mutual Ed25519 QUIC)".to_owned()
+            }
+        }
         HostShareKind::Web | HostShareKind::Folder => share
             .cert_status
             .as_deref()
@@ -1101,7 +1092,7 @@ fn append_share_inspector_lines(
     ));
 
     let upstream_str = if share.hosted_by_this_device {
-        let fallback = if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
+        let fallback = if share.kind == HostShareKind::Stream {
             "(configured in local streams.json)"
         } else {
             "(configured in local shares.json)"
@@ -1124,7 +1115,7 @@ fn append_share_inspector_lines(
 
     lines.push((Line::from(""), 0));
     let copy_what = match share.kind {
-        HostShareKind::Game | HostShareKind::Stream => "connect cmd",
+        HostShareKind::Stream => "connect cmd",
         HostShareKind::Web | HostShareKind::Folder => "URL",
     };
     let mut actions = Vec::new();
@@ -1136,7 +1127,7 @@ fn append_share_inspector_lines(
     actions.push(Span::styled(format!(" copy {copy_what}  "), theme.dim()));
     actions.push(Span::styled("[n]", theme.bright()));
     actions.push(Span::styled(" new share  ", theme.dim()));
-    if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
+    if share.kind == HostShareKind::Stream {
         actions.push(Span::styled("manage via hogman listen", theme.dim()));
     } else if share.hosted_by_this_device {
         actions.push(Span::styled("[x]", theme.bright()));

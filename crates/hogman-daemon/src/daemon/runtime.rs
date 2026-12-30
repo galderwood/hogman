@@ -18,7 +18,6 @@ use tracing::{debug, warn};
 use url::Url;
 
 use hogman_dag::{CheckpointBlob, Ed25519PublicKey, GroupId, SignedLogEntry};
-use hogman_hostd::game_host::GameHostRegistry;
 use hogman_hostd::ssrf::DialGuard;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointManager};
@@ -80,7 +79,6 @@ pub(super) struct RunningPen {
     pub(super) self_dial_slot: SelfDialSlot,
     pub(super) inbound_router: Arc<PenInboundRouter>,
     pub(super) stream_registry: Arc<StreamHostRegistry>,
-    pub(super) game_registry: Arc<GameHostRegistry>,
     pub(super) connect_supervisor: Arc<ConnectSupervisor>,
     pub(super) api_dial_pool: Arc<ApiDialPool>,
     pub(super) ephemeral_connects: Arc<DashMap<u64, EphemeralConnectEntry>>,
@@ -110,7 +108,6 @@ impl Drop for RunningPen {
         self.self_dial_slot.store(Arc::new(None));
         self.inbound_router.shutdown_sync();
         self.stream_registry.cancel_all();
-        self.game_registry.cancel_all();
         drop(self.embedded_host.take());
         drop(self.proxy.take());
     }
@@ -1251,7 +1248,6 @@ impl DaemonInner {
             }
             running.self_dial_slot.store(Arc::new(None));
             running.stream_registry.cancel_all();
-            running.game_registry.cancel_all();
             if let Some(embedded_host) = running.embedded_host.take() {
                 stop_embedded_host(
                     embedded_host,

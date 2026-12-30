@@ -2,7 +2,7 @@
 //! - Non-host default OFF: advertises `alpns = []` and calls `incoming.refuse()` on unsolicited
 //!   `ALPN_SEND` and `ALPN_WEB` before TLS/PQ/handler.
 //! - Non-host send enabled: advertises ONLY `[ALPN_SEND]`, accepts an authorized Layer-0 active
-//!   pen member (`is_host = false` on BOTH sides!), refuses hosting ALPNs (`ALPN_WEB`/`ALPN_GAME`/
+//!   pen member (`is_host = false` on BOTH sides!), refuses hosting ALPNs (`ALPN_WEB`/
 //!   `ALPN_STREAM`/`ALPN_REVOCATION_PUSH`), and rejects unknown/revoked peers before handler.
 //! - Ephemeral foreground receive refcount (`acquire_ephemeral_receive`): advertises `ALPN_SEND`
 //!   while guards are held and immediately drops back to `[]` when the last guard drops.
@@ -33,7 +33,7 @@ use hogman_daemon::daemon::{
     VerifiedAuthorityRoutes, is_send_peer_authorized_in_state,
 };
 use hogman_dag::{
-    ALPN_GAME, ALPN_SEND, ALPN_STREAM, ALPN_WEB, AddDeviceOp, AuthorityState, DirectorySnapshot,
+    ALPN_SEND, ALPN_STREAM, ALPN_WEB, AddDeviceOp, AuthorityState, DirectorySnapshot,
     Ed25519PublicKey, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
     GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RevokeDeviceOp, RotateOwnerOp,
     SetDeviceHostOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
@@ -678,8 +678,8 @@ async fn non_host_send_enabled_accepts_non_host_peer_refuses_hosting_alpns_and_r
         vec![active_peer_sk.public_key()]
     );
 
-    // 2. Hosting ALPNs (ALPN_WEB, ALPN_GAME, ALPN_STREAM, ALPN_REVOCATION_PUSH) MUST all be refused!
-    for hosting_alpn in [ALPN_WEB, ALPN_GAME, ALPN_STREAM, ALPN_REVOCATION_PUSH] {
+    // 2. Hosting ALPNs (ALPN_WEB, ALPN_STREAM, ALPN_REVOCATION_PUSH) MUST all be refused!
+    for hosting_alpn in [ALPN_WEB, ALPN_STREAM, ALPN_REVOCATION_PUSH] {
         let res = tokio::time::timeout(
             Duration::from_secs(3),
             active_ep.connect(recv_ep.local_addr(), hosting_alpn),
@@ -869,7 +869,7 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
         .register(
             hogman_hostd::stream_host::StreamServiceSpec::new(
                 "echo-svc",
-                hogman_hostd::stream_host::StreamTarget::LoopbackTcp(tcp_addr),
+                hogman_hostd::stream_host::StreamTarget::LoopbackAddr(tcp_addr),
                 AllowedPeers::Explicit(std::collections::HashSet::from([peer_sk.public_key()])),
             ),
             &hogman_hostd::ssrf::DialGuard::default(),
@@ -929,8 +929,7 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
     });
     router.attach_embedded_host(Arc::clone(&hostd), host_cancel.clone());
 
-    // Live ALPN union must contain active hosting ALPNs (web + stream + revocation) AND ALPN_SEND,
-    // without advertising ALPN_GAME when no UDP/TCP+UDP game listeners are configured!
+    // Live ALPN union must contain active hosting ALPNs (web + stream + revocation) AND ALPN_SEND!
     let union_alpns = host_ep.alpns();
     for expected in [ALPN_WEB, ALPN_STREAM, ALPN_REVOCATION_PUSH, ALPN_SEND] {
         assert!(
@@ -939,10 +938,6 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
             String::from_utf8_lossy(expected)
         );
     }
-    assert!(
-        !union_alpns.iter().any(|a| a.as_slice() == ALPN_GAME),
-        "web+stream host with zero game listeners must NOT advertise hogman-game/2"
-    );
 
     // 1. Verify ALPN_STREAM routes cleanly through PenInboundRouter -> HostdServer!
     let host_addr = host_ep.local_addr().to_iroh_addr().unwrap();

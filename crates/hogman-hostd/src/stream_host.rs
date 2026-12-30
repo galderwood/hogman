@@ -1,66 +1,71 @@
-//! Generic direct-first `ALPN_STREAM` tunnel host for `hogman-hostd`.
+//! Generic direct-first TCP and framed-UDP `ALPN_STREAM` tunnel host for `hogman-hostd`.
 //!
 //! Security & transport invariants:
 //! - Hosted directly inside [`crate::HostdServer`]'s single `accept()` dispatcher alongside
-//!   `ALPN_WEB`, `ALPN_GAME`, and `ALPN_REVOCATION_PUSH`.
+//!   `ALPN_WEB` and `ALPN_REVOCATION_PUSH`.
 //! - Per-service `AllowedPeers` (`AllPenMembers | Explicit(HashSet<Ed25519PublicKey>)`),
-//!   plus active Layer-0 pen membership & `is_host_active` verification via [`AclController`].
+//!   plus active Layer-0 pen membership & `is_host_active` verification via [`AclController`],
+//!   and race-free `(service, peer)` active session tokens for live ACL revocation (`RT-1`).
 //!   `AllowedPeers::AllPenMembers` is unconditionally forbidden on `< 1024` / D-92 sensitive
 //!   ports and whenever `http_identity == true`.
-//! - Bounded `StreamBindPreamble` (`<= 8 KiB`, `5 s` timeout, `D-56` fail-closed) with
-//!   automatic Layer-0 peer gossip ingestion and uniform [`StreamBindAck::denied`] responses.
-//! - Direct-only by default (`direct_only == true`): enforces `enforce_stream_direct_only`
-//!   and arms `watch_direct_only` BEFORE sending `StreamBindAck::ok()` or dialing the target,
-//!   and refuses pooling `direct_only` and relayed services onto the same QUIC connection.
-//! - Dynamic connection receive-window adjustment via `spawn_stream_path_window_adjuster`
-//!   (`256 KiB` relayed, `8 MiB` direct).
-//! - Fixed internal per-service (`32`) and per-peer (`8`) concurrent stream caps, `64 MiB`
+//! - Bounded `StreamBindPreamble` (`<= 8 KiB`, `5 s` timeout, `D-56` fail-closed) supporting
+//!   both [`StreamBindMode::TcpStream`] and [`StreamBindMode::UdpDatagram`] with automatic
+//!   Layer-0 peer gossip ingestion and uniform [`StreamBindAck::denied`] responses.
+//! - Direct-only by default (`direct_only == true`, mandatory for `Udp` and `TcpUdp`):
+//!   enforces `enforce_stream_direct_only` and arms `watch_direct_only` BEFORE sending
+//!   `StreamBindAck::ok()` or dialing the target, refuses pooling `direct_only` and relayed
+//!   services onto the same QUIC connection, allows at most 1 UDP bridge per connection, and
+//!   forbids cross-service mixing with a UDP-bound connection.
+//! - Delayed connection receive-window promotion: starts at fail-closed `256 KiB` and only
+//!   arms `spawn_stream_path_window_adjuster` (`256 KiB` relayed, `16 MiB` direct) after the
+//!   first authorized `TcpStream` bind for a `StreamProto::Tcp` service (`Udp`/`TcpUdp` stay
+//!   clamped at `256 KiB`).
+//! - Fixed internal per-service (`32`) and per-peer (`8`) concurrent stream/UDP caps, `64 MiB`
 //!   HTTP/1.1 request body cap, `30 s` response-header timeout, and `30 m` activity-resetting
-//!   idle timeout, with immediate teardown on `service_cancel`, `acl_cancel` (`hogman kick` /
-//!   `ALPN_REVOCATION_PUSH`), or `direct_loss`.
-//! - Re-verifies [`DialGuard`] (loopback self-ports & sensitive-port policy for TCP; system
+//!   idle timeout, with immediate teardown (`conn.close` on UDP cancellation) on
+//!   `peer_session_cancel`, `service_cancel`, `acl_cancel`, or `direct_loss`.
+//! - Re-verifies [`DialGuard`] (loopback self-ports & sensitive-port policy for TCP/UDP; system
 //!   prefixes + `0700` owner-only parent + `SO_PEERCRED` exact UID for Unix sockets)
-//!   immediately before dialing the local target on EVERY accepted stream.
-//! - Opt-in strict HTTP/1.1 identity bridge (`http_identity = true`): when enabled (strictly
-//!   with explicit `AllowedPeers::Explicit`), terminates a single HTTP/1.1 request per QUIC
-//!   bi-stream, strips all hop-by-hop and untrusted ingress headers, drops inbound chunked
-//!   trailers, enforces `D-56` `max_body_bytes` (`64 MiB`), and injects ONLY the 4 GMK-free
-//!   verified headers (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`, `X-Hogman-Service`,
-//!   `X-Hogman-Scope: root`).
-//! - **Unix socket backend trust domain**: for `StreamTarget::UnixSocket`, the backend trust
-//!   domain is the **daemon UID** — any local process running under the same UID can connect
-//!   directly to that Unix socket. Co-located containers MUST use the dual-socket pattern and
-//!   NEVER mount the identity-trusted socket directly into untrusted containers.
-//! - **Loopback TCP identity elevation**: `http_identity = true` over `LoopbackTcp` is gated
-//!   behind `hogman apply`'s typed elevation confirmation (`E2`) and requires explicit
-//!   `AllowedPeers::Explicit` (`allow = "all"` is unconditionally forbidden).
+//!   immediately before dialing the local target on EVERY accepted stream / UDP session.
+//! - Opt-in strict HTTP/1.1 identity bridge (`http_identity = true`, TCP-only): terminates a
+//!   single HTTP/1.1 request per QUIC bi-stream, strips all hop-by-hop and untrusted ingress
+//!   headers, drops inbound chunked trailers, enforces `D-56` `max_body_bytes` (`64 MiB`), and
+//!   injects ONLY the 4 GMK-free verified headers (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`,
+//!   `X-Hogman-Service`, `X-Hogman-Scope: root`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use hogman_dag::{ALPN_STREAM, Ed25519PublicKey};
-use hogman_net::game::{DirectLossReason, is_direct_selected, watch_direct_only};
+use futures_util::FutureExt;
+use hogman_dag::{ALPN_STREAM, Ed25519PublicKey, StreamProto};
+use hogman_net::UDP_FRAME_MAX_PAYLOAD;
+use hogman_net::direct::{
+    DIRECT_CLOSE_CODE_RELAY_FALLBACK, DirectLossReason, is_direct_selected, watch_direct_only,
+};
 use hogman_net::stream::{
-    DEFAULT_PREAMBLE_READ_TIMEOUT, STREAM_DIRECT_BARRIER_TIMEOUT, StreamBindAck,
-    StreamBindPreamble, enforce_stream_direct_only, spawn_stream_path_window_adjuster,
-    validate_stream_service_slug,
+    DEFAULT_PREAMBLE_READ_TIMEOUT, REASSEMBLER_EXPIRY, STREAM_DIRECT_BARRIER_TIMEOUT,
+    StreamBindAck, StreamBindMode, StreamBindPreamble, UdpFragmenter, UdpReassembler,
+    enforce_stream_direct_only, spawn_stream_path_window_adjuster, validate_stream_service_slug,
 };
 use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::acl::{AclController, AllowedPeers, HOSTD_CLOSE_CODE_REVOKED};
+use crate::acl::{
+    AclController, AllowedPeers, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    HOSTD_CLOSE_CODE_REVOKED,
+};
 use crate::config::MAX_STREAM_ALLOWED_PEERS;
 use crate::ssrf::{DialGuard, unmap_ip};
 use crate::{HostdError, Result};
@@ -94,6 +99,10 @@ pub const DEFAULT_STREAM_DIRECT_BARRIER_TIMEOUT: Duration = STREAM_DIRECT_BARRIE
 /// so one peer cannot spawn unbounded stalled preamble readers.
 const MAX_INFLIGHT_STREAMS_PER_CONNECTION: usize = 64;
 
+/// Maximum pre-ack queued QUIC datagrams drained non-blockingly before writing
+/// `StreamBindAck::ok()` for a `UdpDatagram` session (anti pre-bind smuggling bound).
+const MAX_PRE_ACK_DATAGRAM_DRAIN: usize = 512;
+
 /// Copy buffer size per direction during raw bidirectional stream splicing (`64 KiB`, `PERF-006`).
 const SPLICE_BUF_BYTES: usize = 64 * 1024;
 
@@ -108,9 +117,9 @@ impl Drop for AbortHandleOnDrop {
 /// Local forwarding target for a registered `ALPN_STREAM` service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamTarget {
-    /// Local loopback TCP target (`127.0.0.1:<port>` or `[::1]:<port>`).
-    LoopbackTcp(SocketAddr),
-    /// Local owner-only Unix domain socket path inside a `0700` owner-only directory.
+    /// Local loopback TCP/UDP target (`127.0.0.1:<port>` or `[::1]:<port>`).
+    LoopbackAddr(SocketAddr),
+    /// Local owner-only Unix domain socket path inside a `0700` owner-only directory (TCP only).
     ///
     /// **Trust domain (daemon UID):** with `http_identity = true`, the backend trust domain
     /// is the daemon's effective UID — any same-UID local process can connect directly to this
@@ -119,17 +128,20 @@ pub enum StreamTarget {
     UnixSocket(PathBuf),
 }
 
-/// Registration specification for one live `ALPN_STREAM` listener service.
+/// Registration specification for one live `ALPN_STREAM` listener service (TCP, UDP, or TCP+UDP).
 #[derive(Debug, Clone)]
 pub struct StreamServiceSpec {
     pub service: String,
     pub target: StreamTarget,
+    pub proto: StreamProto,
     pub allowed_peers: AllowedPeers,
-    /// Require direct peer-to-peer path (`true`, default) or allow relay fallback (`false`).
+    /// Require direct peer-to-peer path (`true`, default; mandatory for `Udp` / `TcpUdp`)
+    /// or allow relay fallback (`false`, TCP-only).
     pub direct_only: bool,
-    /// When `true`, bridges strictly one HTTP/1.1 request per QUIC bi-stream with inbound
-    /// header sanitization and verified GMK-free `X-Hogman-*` identity header injection.
-    /// Unconditionally forbidden when `allowed_peers` is [`AllowedPeers::AllPenMembers`].
+    /// When `true` (TCP-only), bridges strictly one HTTP/1.1 request per QUIC bi-stream with
+    /// inbound header sanitization and verified GMK-free `X-Hogman-*` identity header injection.
+    /// Unconditionally forbidden when `allowed_peers` is [`AllowedPeers::AllPenMembers`] or
+    /// when `proto` allows UDP.
     pub http_identity: bool,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
@@ -140,8 +152,9 @@ pub struct StreamServiceSpec {
 
 impl StreamServiceSpec {
     /// Builds a [`StreamServiceSpec`] with opinionated fail-closed defaults:
-    /// `direct_only = true`, `http_identity = false`, and fixed internal bounds
-    /// (`32` concurrent, `8` per peer, `64 MiB` body, `30 s` response header timeout, `30 m` idle).
+    /// `proto = StreamProto::Tcp`, `direct_only = true`, `http_identity = false`, and fixed
+    /// internal bounds (`32` concurrent, `8` per peer, `64 MiB` body, `30 s` response header
+    /// timeout, `30 m` idle).
     pub fn new(
         service: impl Into<String>,
         target: StreamTarget,
@@ -150,6 +163,7 @@ impl StreamServiceSpec {
         Self {
             service: service.into(),
             target,
+            proto: StreamProto::Tcp,
             allowed_peers,
             direct_only: true,
             http_identity: false,
@@ -159,6 +173,12 @@ impl StreamServiceSpec {
             max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
             upstream_response_header_timeout: DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
         }
+    }
+
+    /// Sets the transport protocol (`Tcp`, `Udp`, or `TcpUdp`) on this spec.
+    pub const fn with_proto(mut self, proto: StreamProto) -> Self {
+        self.proto = proto;
+        self
     }
 
     /// Returns `true` iff relay fallback is enabled (`!self.direct_only`).
@@ -228,6 +248,7 @@ pub struct StreamReconcileOutcome {
 pub struct StreamServiceInfo {
     pub service: String,
     pub target: StreamTarget,
+    pub proto: StreamProto,
     pub allowed_peers: AllowedPeers,
     pub direct_only: bool,
     pub http_identity: bool,
@@ -235,7 +256,8 @@ pub struct StreamServiceInfo {
     pub persistent: bool,
 }
 
-/// Validates a [`StreamServiceSpec`] fail-closed against slug grammar, allowlist policy
+/// Validates a [`StreamServiceSpec`] fail-closed against slug grammar, protocol constraints
+/// (UDP/TCP+UDP strictly direct-only, no `http_identity`, no Unix socket), allowlist policy
 /// (unconditionally forbidding `allow = "all"` on `< 1024`/D-92 sensitive ports and with
 /// `http_identity = true`), fixed internal bounds, loopback policy, [`DialGuard`], and
 /// owner-only `0700` Unix socket parent directory requirements.
@@ -247,6 +269,27 @@ pub fn validate_stream_service_spec(
 ) -> Result<(String, StreamTarget)> {
     let service = validate_stream_service_slug(&spec.service)
         .map_err(|err| HostdError::Config(format!("invalid stream service slug: {err}")))?;
+
+    if spec.proto.allows_udp() {
+        if !spec.direct_only {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': proto {} is strictly direct-only (allow_relay / direct_only = false is forbidden)",
+                spec.proto.as_str()
+            )));
+        }
+        if spec.http_identity {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': proto {} cannot enable http_identity (TCP-only)",
+                spec.proto.as_str()
+            )));
+        }
+        if matches!(spec.target, StreamTarget::UnixSocket(_)) {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': proto {} does not support Unix socket targets (TCP-only)",
+                spec.proto.as_str()
+            )));
+        }
+    }
 
     match &spec.allowed_peers {
         AllowedPeers::AllPenMembers => {}
@@ -285,10 +328,10 @@ pub fn validate_stream_service_spec(
     }
 
     let canonical_target = match &spec.target {
-        StreamTarget::LoopbackTcp(addr) => {
+        StreamTarget::LoopbackAddr(addr) => {
             let validated =
-                validate_stream_tcp_target(&service, *addr, &spec.allowed_peers, dial_guard)?;
-            StreamTarget::LoopbackTcp(validated)
+                validate_stream_loopback_target(&service, *addr, &spec.allowed_peers, dial_guard)?;
+            StreamTarget::LoopbackAddr(validated)
         }
         StreamTarget::UnixSocket(path) => {
             let validated = validate_stream_unix_target(path, dial_guard)?;
@@ -299,7 +342,7 @@ pub fn validate_stream_service_spec(
     Ok((service, canonical_target))
 }
 
-pub(crate) fn validate_stream_tcp_target(
+pub(crate) fn validate_stream_loopback_target(
     service: &str,
     addr: SocketAddr,
     allowed_peers: &AllowedPeers,
@@ -308,18 +351,18 @@ pub(crate) fn validate_stream_tcp_target(
     let canonical_ip = unmap_ip(addr.ip());
     if !canonical_ip.is_loopback() {
         return Err(HostdError::Ssrf(format!(
-            "stream TCP target {addr} must be a loopback address (127.0.0.0/8 or ::1)"
+            "stream target {addr} must be a loopback address (127.0.0.0/8 or ::1)"
         )));
     }
     let port = addr.port();
     if port == 0 {
         return Err(HostdError::Config(
-            "stream TCP target port must be in 1..=65535, got 0".to_owned(),
+            "stream target port must be in 1..=65535, got 0".to_owned(),
         ));
     }
     if dial_guard.is_forbidden_loopback_port(port) {
         return Err(HostdError::Ssrf(format!(
-            "stream TCP target loopback port {port} is a forbidden local daemon/proxy port"
+            "stream target loopback port {port} is a forbidden local daemon/proxy port"
         )));
     }
     if allowed_peers.is_all() && is_denied_game_port(port) {
@@ -410,6 +453,7 @@ pub struct LiveStreamService {
     source: StreamRegistrationSource,
     service: String,
     target: StreamTarget,
+    proto: StreamProto,
     allowed_peers: AllowedPeers,
     direct_only: bool,
     http_identity: bool,
@@ -429,6 +473,7 @@ impl fmt::Debug for LiveStreamService {
             .field("registration_id", &self.registration_id)
             .field("service", &self.service)
             .field("target", &self.target)
+            .field("proto", &self.proto)
             .field("allowed_peers_all", &self.allowed_peers.is_all())
             .field(
                 "allowed_peers_count",
@@ -460,8 +505,12 @@ impl LiveStreamService {
     }
 
     fn matches_spec(&self, target: &StreamTarget, spec: &StreamServiceSpec) -> bool {
+        self.backend_unchanged(target, spec) && self.allowed_peers == spec.allowed_peers
+    }
+
+    fn backend_unchanged(&self, target: &StreamTarget, spec: &StreamServiceSpec) -> bool {
         self.target == *target
-            && self.allowed_peers == spec.allowed_peers
+            && self.proto == spec.proto
             && self.direct_only == spec.direct_only
             && self.http_identity == spec.http_identity
             && self.max_concurrent_streams == spec.max_concurrent_streams
@@ -471,8 +520,24 @@ impl LiveStreamService {
             && self.upstream_response_header_timeout == spec.upstream_response_header_timeout
     }
 
+    fn backend_unchanged_from(&self, other: &LiveStreamService) -> bool {
+        self.target == other.target
+            && self.proto == other.proto
+            && self.direct_only == other.direct_only
+            && self.http_identity == other.http_identity
+            && self.max_concurrent_streams == other.max_concurrent_streams
+            && self.max_streams_per_peer == other.max_streams_per_peer
+            && self.idle_timeout == other.idle_timeout
+            && self.max_body_bytes == other.max_body_bytes
+            && self.upstream_response_header_timeout == other.upstream_response_header_timeout
+    }
+
     pub fn target(&self) -> &StreamTarget {
         &self.target
+    }
+
+    pub const fn proto(&self) -> StreamProto {
+        self.proto
     }
 
     pub fn allowed_peers(&self) -> &AllowedPeers {
@@ -524,6 +589,7 @@ impl LiveStreamService {
         StreamServiceInfo {
             service: self.service.clone(),
             target: self.target.clone(),
+            proto: self.proto,
             allowed_peers: self.allowed_peers.clone(),
             direct_only: self.direct_only,
             http_identity: self.http_identity,
@@ -612,10 +678,46 @@ impl Drop for StreamServiceRegistration {
     }
 }
 
-/// Thread-safe registry of live ephemeral `ALPN_STREAM` services hosted by one pen.
+type ActiveStreamSessionsMap = DashMap<(String, Ed25519PublicKey), Vec<(u64, CancellationToken)>>;
+
+/// RAII guard removing one active `(service, peer)` session token from
+/// [`StreamHostRegistry::active_sessions`] when the stream or UDP bridge exits.
+struct ActiveStreamSessionGuard {
+    active_sessions: Arc<ActiveStreamSessionsMap>,
+    key: (String, Ed25519PublicKey),
+    session_id: u64,
+    cancel: CancellationToken,
+}
+
+impl ActiveStreamSessionGuard {
+    fn token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for ActiveStreamSessionGuard {
+    fn drop(&mut self) {
+        let session_id = self.session_id;
+        let remove_key = if let Some(mut entry) = self.active_sessions.get_mut(&self.key) {
+            entry.retain(|(id, _)| *id != session_id);
+            entry.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.active_sessions
+                .remove_if(&self.key, |_, v| v.is_empty());
+        }
+    }
+}
+
+/// Thread-safe registry of live ephemeral and persistent `ALPN_STREAM` services hosted by one pen,
+/// with race-free `(service, peer)` active session tracking for instant `RT-1` live revocation.
 pub struct StreamHostRegistry {
     services: RwLock<HashMap<String, Arc<LiveStreamService>>>,
+    active_sessions: Arc<ActiveStreamSessionsMap>,
     next_reg_id: AtomicU64,
+    next_session_id: AtomicU64,
     change_tx: watch::Sender<u64>,
 }
 
@@ -623,6 +725,7 @@ impl fmt::Debug for StreamHostRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamHostRegistry")
             .field("len", &self.len())
+            .field("active_session_keys", &self.active_sessions.len())
             .finish()
     }
 }
@@ -632,7 +735,9 @@ impl Default for StreamHostRegistry {
         let (change_tx, _) = watch::channel(0u64);
         Self {
             services: RwLock::new(HashMap::new()),
+            active_sessions: Arc::new(DashMap::new()),
             next_reg_id: AtomicU64::new(1),
+            next_session_id: AtomicU64::new(1),
             change_tx,
         }
     }
@@ -642,6 +747,82 @@ impl StreamHostRegistry {
     /// Creates an empty [`StreamHostRegistry`].
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Registers an active `(service, peer)` session token derived from `service_cancel` BEFORE
+    /// re-checking the live service table (`RT-1` race-free revocation pattern).
+    fn register_active_session(
+        &self,
+        service: String,
+        peer: Ed25519PublicKey,
+        service_cancel: &CancellationToken,
+    ) -> ActiveStreamSessionGuard {
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = service_cancel.child_token();
+        self.active_sessions
+            .entry((service.clone(), peer))
+            .or_default()
+            .push((session_id, cancel.clone()));
+        ActiveStreamSessionGuard {
+            active_sessions: Arc::clone(&self.active_sessions),
+            key: (service, peer),
+            session_id,
+            cancel,
+        }
+    }
+
+    /// Cancels every active `(service, peer)` session whose service was removed, whose backend
+    /// parameters changed, or whose `peer` is no longer permitted by the updated `allowed_peers`.
+    fn cancel_invalidated_sessions(
+        &self,
+        prev_services: &HashMap<String, Arc<LiveStreamService>>,
+        next_services: &HashMap<String, Arc<LiveStreamService>>,
+    ) {
+        let mut to_cancel: Vec<CancellationToken> = Vec::new();
+        for entry in self.active_sessions.iter() {
+            let (service, peer) = entry.key();
+            let keep = match (prev_services.get(service), next_services.get(service)) {
+                (Some(prev), Some(next)) => {
+                    prev.backend_unchanged_from(next) && next.allowed_peers.permits(peer)
+                }
+                (None, Some(next)) => next.allowed_peers.permits(peer),
+                (_, None) => false,
+            };
+            if !keep {
+                for (_, tok) in entry.value() {
+                    to_cancel.push(tok.clone());
+                }
+            }
+        }
+        for tok in to_cancel {
+            tok.cancel();
+        }
+    }
+
+    fn cancel_sessions_for_service(&self, service: &str) {
+        let mut to_cancel: Vec<CancellationToken> = Vec::new();
+        for entry in self.active_sessions.iter() {
+            if entry.key().0 == service {
+                for (_, tok) in entry.value() {
+                    to_cancel.push(tok.clone());
+                }
+            }
+        }
+        for tok in to_cancel {
+            tok.cancel();
+        }
+    }
+
+    fn cancel_all_sessions(&self) {
+        let mut to_cancel: Vec<CancellationToken> = Vec::new();
+        for entry in self.active_sessions.iter() {
+            for (_, tok) in entry.value() {
+                to_cancel.push(tok.clone());
+            }
+        }
+        for tok in to_cancel {
+            tok.cancel();
+        }
     }
 
     /// Validates `spec` against `dial_guard` and registers a live `ALPN_STREAM` service.
@@ -662,6 +843,7 @@ impl StreamHostRegistry {
             source: StreamRegistrationSource::Ephemeral,
             service: service.clone(),
             target,
+            proto: spec.proto,
             allowed_peers: spec.allowed_peers,
             direct_only: spec.direct_only,
             http_identity: spec.http_identity,
@@ -707,10 +889,10 @@ impl StreamHostRegistry {
     /// - Fails closed if any desired persistent slug collides with an active
     ///   [`StreamRegistrationSource::Ephemeral`] listener.
     /// - Leaves unchanged persistent listeners running without dropping active streams.
-    /// - Cancels and replaces modified persistent listeners (immediately tearing down active
-    ///   streams, e.g. from peers removed from `allowed_peers`).
-    /// - Cancels and removes persistent listeners omitted from `desired` (never touching
-    ///   ephemeral listeners).
+    /// - When only `allowed_peers` changes (`backend_unchanged`), cancels ONLY peers removed
+    ///   from `allowed_peers` immediately (`RT-1`) while keeping still-allowed peers live.
+    /// - When backend parameters (`target`, `proto`, `direct_only`, `http_identity`, bounds)
+    ///   change, or when a persistent listener is removed, cancels all active sessions on it.
     pub fn reconcile_persistent(
         &self,
         desired: Vec<StreamServiceSpec>,
@@ -742,8 +924,7 @@ impl StreamHostRegistry {
             ..Default::default()
         };
         let mut to_cancel: Vec<Arc<LiveStreamService>> = Vec::new();
-
-        {
+        let (prev_snapshot, next_snapshot) = {
             let mut guard = self.services.write().expect("poisoned");
 
             // Check ephemeral collisions BEFORE mutating any entry (fail-closed atomic reconcile).
@@ -756,6 +937,8 @@ impl StreamHostRegistry {
                     )));
                 }
             }
+
+            let prev_snapshot = guard.clone();
 
             let desired_names: HashSet<&str> =
                 validated.iter().map(|(s, _, _)| s.as_str()).collect();
@@ -777,10 +960,38 @@ impl StreamHostRegistry {
             for (service, target, spec) in validated {
                 if let Some(existing) = guard.get(&service)
                     && existing.source == StreamRegistrationSource::Persistent
-                    && existing.matches_spec(&target, &spec)
                 {
-                    outcome.unchanged += 1;
-                    continue;
+                    if existing.matches_spec(&target, &spec) {
+                        outcome.unchanged += 1;
+                        continue;
+                    }
+                    let registration_id = self.next_reg_id.fetch_add(1, Ordering::Relaxed);
+                    if existing.backend_unchanged(&target, &spec) {
+                        // Only `allowed_peers` changed: preserve `cancel` & semaphores so
+                        // still-allowed peers stay live while `cancel_invalidated_sessions`
+                        // disconnects removed peers immediately (`RT-1`).
+                        let live = Arc::new(LiveStreamService {
+                            registration_id,
+                            source: StreamRegistrationSource::Persistent,
+                            service: service.clone(),
+                            target,
+                            proto: spec.proto,
+                            allowed_peers: spec.allowed_peers,
+                            direct_only: spec.direct_only,
+                            http_identity: spec.http_identity,
+                            max_concurrent_streams: spec.max_concurrent_streams,
+                            max_streams_per_peer: spec.max_streams_per_peer,
+                            idle_timeout: spec.idle_timeout,
+                            max_body_bytes: spec.max_body_bytes,
+                            upstream_response_header_timeout: spec.upstream_response_header_timeout,
+                            cancel: existing.cancel.clone(),
+                            total_sem: Arc::clone(&existing.total_sem),
+                            peer_sems: Arc::clone(&existing.peer_sems),
+                        });
+                        guard.insert(service, live);
+                        outcome.updated += 1;
+                        continue;
+                    }
                 }
                 let registration_id = self.next_reg_id.fetch_add(1, Ordering::Relaxed);
                 let live = Arc::new(LiveStreamService {
@@ -788,6 +999,7 @@ impl StreamHostRegistry {
                     source: StreamRegistrationSource::Persistent,
                     service: service.clone(),
                     target,
+                    proto: spec.proto,
                     allowed_peers: spec.allowed_peers,
                     direct_only: spec.direct_only,
                     http_identity: spec.http_identity,
@@ -807,11 +1019,15 @@ impl StreamHostRegistry {
                     outcome.added += 1;
                 }
             }
-        }
+
+            let next_snapshot = guard.clone();
+            (prev_snapshot, next_snapshot)
+        };
 
         for old in to_cancel {
             old.cancel.cancel();
         }
+        self.cancel_invalidated_sessions(&prev_snapshot, &next_snapshot);
         if outcome.added > 0 || outcome.updated > 0 || outcome.removed > 0 {
             self.notify_changed();
         }
@@ -827,8 +1043,8 @@ impl StreamHostRegistry {
             .is_some_and(|s| s.source == StreamRegistrationSource::Ephemeral)
     }
 
-    /// Unregisters `service` by name, immediately cancelling its [`CancellationToken`] and
-    /// notifying endpoint ALPN watchers.
+    /// Unregisters `service` by name, immediately cancelling its [`CancellationToken`],
+    /// cancelling all active `(service, peer)` sessions, and notifying endpoint ALPN watchers.
     pub fn unregister(&self, service: &str) -> bool {
         let removed = {
             let mut guard = self.services.write().expect("poisoned");
@@ -836,6 +1052,7 @@ impl StreamHostRegistry {
         };
         if let Some(live) = removed {
             live.cancel.cancel();
+            self.cancel_sessions_for_service(service);
             self.notify_changed();
             true
         } else {
@@ -855,6 +1072,7 @@ impl StreamHostRegistry {
         };
         if let Some(live) = removed {
             live.cancel.cancel();
+            self.cancel_sessions_for_service(service);
             self.notify_changed();
             true
         } else {
@@ -874,6 +1092,7 @@ impl StreamHostRegistry {
         for live in drained {
             live.cancel.cancel();
         }
+        self.cancel_all_sessions();
         self.notify_changed();
     }
 
@@ -919,6 +1138,16 @@ impl StreamHostRegistry {
             .any(|live| !live.direct_only)
     }
 
+    /// Returns `true` iff at least one currently registered `ALPN_STREAM` service allows
+    /// framed UDP datagrams (`StreamProto::Udp | StreamProto::TcpUdp`).
+    pub fn any_allows_udp(&self) -> bool {
+        self.services
+            .read()
+            .expect("poisoned")
+            .values()
+            .any(|live| live.proto.allows_udp())
+    }
+
     /// Subscribes to monotonic change notifications emitted on every register/unregister.
     pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
         self.change_tx.subscribe()
@@ -929,20 +1158,34 @@ impl StreamHostRegistry {
     }
 }
 
-/// Per-connection direct-only policy tracker preventing pooling a `direct_only` service
-/// and an `allow_relay` service onto the same QUIC connection.
+struct ConnPolicyInner {
+    bound_allow_relay: Option<bool>,
+    udp_bound_service: Option<String>,
+    tcp_bound_services: HashSet<String>,
+    tcp_window_promoted: bool,
+}
+
+/// Per-connection direct-only, UDP single-bridge, cross-service isolation, and delayed TCP
+/// receive-window promotion tracker.
 struct ConnectionPolicyState {
-    bound_allow_relay: tokio::sync::Mutex<Option<bool>>,
+    inner: tokio::sync::Mutex<ConnPolicyInner>,
     direct_loss_cancel: CancellationToken,
     direct_watch_abort: std::sync::Mutex<Option<AbortHandle>>,
+    tcp_window_adjuster_abort: std::sync::Mutex<Option<AbortHandle>>,
 }
 
 impl ConnectionPolicyState {
     fn new() -> Self {
         Self {
-            bound_allow_relay: tokio::sync::Mutex::new(None),
+            inner: tokio::sync::Mutex::new(ConnPolicyInner {
+                bound_allow_relay: None,
+                udp_bound_service: None,
+                tcp_bound_services: HashSet::new(),
+                tcp_window_promoted: false,
+            }),
             direct_loss_cancel: CancellationToken::new(),
             direct_watch_abort: std::sync::Mutex::new(None),
+            tcp_window_adjuster_abort: std::sync::Mutex::new(None),
         }
     }
 }
@@ -950,6 +1193,11 @@ impl ConnectionPolicyState {
 impl Drop for ConnectionPolicyState {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.direct_watch_abort.lock()
+            && let Some(abort) = guard.take()
+        {
+            abort.abort();
+        }
+        if let Ok(mut guard) = self.tcp_window_adjuster_abort.lock()
             && let Some(abort) = guard.take()
         {
             abort.abort();
@@ -1053,10 +1301,9 @@ impl StreamHostServer {
             .register_and_authorize_connection(peer, Arc::new(conn.clone()))
             .await?;
 
-        // Dynamically adjust connection receive window: 256 KiB when Relay, 8 MiB when DirectIp.
-        let _window_guard =
-            AbortHandleOnDrop(spawn_stream_path_window_adjuster(conn.inner().clone()));
-
+        // Connection starts fail-closed at `256 KiB` receive_window; `16 MiB` DirectIp promotion
+        // is armed strictly on the FIRST authorized `TcpStream` bind for a `StreamProto::Tcp`
+        // service (`Udp`/`TcpUdp` stay clamped at `256 KiB`).
         let policy_state = Arc::new(ConnectionPolicyState::new());
         let conn_cancel = host_cancel.child_token();
         let inflight_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_STREAMS_PER_CONNECTION));
@@ -1165,7 +1412,8 @@ impl StreamHostServer {
         };
         let acl_cancel = session_guard.token();
 
-        // 4. Service lookup + explicit allowed_peers default-deny check.
+        // 4. Service lookup + explicit allowed_peers default-deny + race-free `(service, peer)`
+        //    active session registration (`RT-1`).
         let Some(service) = self.registry.get(&preamble.service) else {
             send_denied_and_close(&mut send, &mut recv).await;
             return;
@@ -1179,15 +1427,58 @@ impl StreamHostServer {
             send_denied_and_close(&mut send, &mut recv).await;
             return;
         }
+        let peer_session_guard = self.registry.register_active_session(
+            service.service().to_owned(),
+            peer,
+            &service_cancel,
+        );
+        let peer_session_cancel = peer_session_guard.token();
+        // Re-verify live route AFTER inserting into `active_sessions` so a concurrent
+        // `reconcile_persistent` / `unregister` cannot race past session registration.
+        let still_authorized = self
+            .registry
+            .get(&preamble.service)
+            .is_some_and(|live| {
+                live.backend_unchanged_from(&service) && live.allowed_peers().permits(&peer)
+            });
+        if !still_authorized || peer_session_cancel.is_cancelled() {
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        }
 
-        // 5. Enforce single relay policy per QUIC connection and direct-only gate BEFORE ack!
+        match preamble.mode {
+            StreamBindMode::UdpDatagram => {
+                self.handle_udp_datagram_bind(
+                    conn,
+                    peer,
+                    service,
+                    send,
+                    recv,
+                    policy_state,
+                    host_cancel,
+                    peer_session_cancel,
+                    acl_cancel,
+                )
+                .await;
+                return;
+            }
+            StreamBindMode::TcpStream => {
+                if !service.proto().allows_tcp() {
+                    send_denied_and_close(&mut send, &mut recv).await;
+                    return;
+                }
+            }
+        }
+
+        // 5. Enforce per-connection relay policy, UDP cross-service isolation, direct-only gate,
+        //    and delayed `16 MiB` TCP-only window promotion BEFORE ack!
         if !self
-            .enforce_connection_relay_policy(
+            .enforce_connection_policy_for_tcp(
                 &conn,
-                service.allow_relay(),
+                &service,
                 &policy_state,
                 &host_cancel,
-                &service_cancel,
+                &peer_session_cancel,
                 &acl_cancel,
             )
             .await
@@ -1222,13 +1513,13 @@ impl StreamHostServer {
         //    - `http_identity == false` (default): preserve 100% byte-identical raw byte splicing.
         let direct_loss_cancel = policy_state.direct_loss_cancel.clone();
         if service.http_identity() {
-            if service.allowed_peers().is_all() {
+            if service.allowed_peers().is_all() || service.proto().allows_udp() {
                 send_denied_and_close(&mut send, &mut recv).await;
                 return;
             }
             match service.target() {
-                StreamTarget::LoopbackTcp(addr) => {
-                    if let Err(err) = validate_stream_tcp_target(
+                StreamTarget::LoopbackAddr(addr) => {
+                    if let Err(err) = validate_stream_loopback_target(
                         service.service(),
                         *addr,
                         service.allowed_peers(),
@@ -1258,7 +1549,7 @@ impl StreamHostServer {
             }
 
             if host_cancel.is_cancelled()
-                || service_cancel.is_cancelled()
+                || peer_session_cancel.is_cancelled()
                 || acl_cancel.is_cancelled()
                 || direct_loss_cancel.is_cancelled()
             {
@@ -1284,7 +1575,7 @@ impl StreamHostServer {
                 self.upstream_dial_timeout,
                 service.upstream_response_header_timeout(),
                 host_cancel,
-                service_cancel,
+                peer_session_cancel,
                 acl_cancel,
                 direct_loss_cancel,
             )
@@ -1295,8 +1586,8 @@ impl StreamHostServer {
         // Raw byte-splicing mode (`http_identity == false`): re-verify DialGuard and pre-dial
         // local target IMMEDIATELY before sending StreamBindAck::ok().
         match service.target().clone() {
-            StreamTarget::LoopbackTcp(addr) => {
-                if let Err(err) = validate_stream_tcp_target(
+            StreamTarget::LoopbackAddr(addr) => {
+                if let Err(err) = validate_stream_loopback_target(
                     service.service(),
                     addr,
                     service.allowed_peers(),
@@ -1310,7 +1601,7 @@ impl StreamHostServer {
                 let dial_res = tokio::select! {
                     biased;
                     _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
-                    _ = service_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
+                    _ = peer_session_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
                     _ = acl_cancel.cancelled() => Err(HostdError::Forbidden("peer revoked".to_owned())),
                     _ = direct_loss_cancel.cancelled() => Err(HostdError::Net(hogman_net::NetError::DirectPathRequired)),
                     res = tokio::time::timeout(self.upstream_dial_timeout, TcpStream::connect(addr)) => {
@@ -1334,7 +1625,7 @@ impl StreamHostServer {
                 };
 
                 if host_cancel.is_cancelled()
-                    || service_cancel.is_cancelled()
+                    || peer_session_cancel.is_cancelled()
                     || acl_cancel.is_cancelled()
                     || direct_loss_cancel.is_cancelled()
                 {
@@ -1357,7 +1648,7 @@ impl StreamHostServer {
                     local_tcp,
                     service.idle_timeout(),
                     host_cancel,
-                    service_cancel,
+                    peer_session_cancel,
                     acl_cancel,
                     direct_loss_cancel,
                 )
@@ -1388,7 +1679,7 @@ impl StreamHostServer {
                     let dial_res = tokio::select! {
                         biased;
                         _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
-                        _ = service_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
+                        _ = peer_session_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
                         _ = acl_cancel.cancelled() => Err(HostdError::Forbidden("peer revoked".to_owned())),
                         _ = direct_loss_cancel.cancelled() => Err(HostdError::Net(hogman_net::NetError::DirectPathRequired)),
                         res = tokio::time::timeout(
@@ -1412,7 +1703,7 @@ impl StreamHostServer {
                     };
 
                     if host_cancel.is_cancelled()
-                        || service_cancel.is_cancelled()
+                        || peer_session_cancel.is_cancelled()
                         || acl_cancel.is_cancelled()
                         || direct_loss_cancel.is_cancelled()
                     {
@@ -1433,7 +1724,7 @@ impl StreamHostServer {
                         local_unix,
                         service.idle_timeout(),
                         host_cancel,
-                        service_cancel,
+                        peer_session_cancel,
                         acl_cancel,
                         direct_loss_cancel,
                     )
@@ -1448,17 +1739,347 @@ impl StreamHostServer {
         }
     }
 
-    async fn enforce_connection_relay_policy(
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_udp_datagram_bind(
+        self: &Arc<Self>,
+        conn: IrohPeerConnection,
+        peer: Ed25519PublicKey,
+        service: Arc<LiveStreamService>,
+        mut send: NetSendStream,
+        mut recv: NetRecvStream,
+        policy_state: Arc<ConnectionPolicyState>,
+        host_cancel: CancellationToken,
+        peer_session_cancel: CancellationToken,
+        acl_cancel: CancellationToken,
+    ) {
+        // Step 3 defense-in-depth invariants: UDP requires allows_udp, direct_only,
+        // !http_identity, and a LoopbackAddr target.
+        let target_addr = match service.target() {
+            StreamTarget::LoopbackAddr(addr)
+                if service.proto().allows_udp()
+                    && service.direct_only()
+                    && !service.http_identity() =>
+            {
+                *addr
+            }
+            _ => {
+                send_denied_and_close(&mut send, &mut recv).await;
+                return;
+            }
+        };
+
+        // Step 5: Lock ConnectionPolicyState (reject relayed, reject 2nd UDP bridge, reject
+        // cross-service mix, enforce direct-only barrier + watch_direct_only, assert datagrams).
+        if !self
+            .enforce_connection_policy_for_udp(
+                &conn,
+                &service,
+                &policy_state,
+                &host_cancel,
+                &peer_session_cancel,
+                &acl_cancel,
+            )
+            .await
+        {
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        }
+
+        // Step 6: Acquire per-peer (8) AND per-service (32) permits held for full UDP lifetime.
+        let Some(_peer_permit) = service.acquire_peer_permit(peer) else {
+            debug!(
+                service = %service.service(),
+                limit = service.max_streams_per_peer(),
+                "ALPN_STREAM UDP per-peer concurrent cap reached"
+            );
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        };
+        let Ok(_service_permit) = Arc::clone(&service.total_sem).try_acquire_owned() else {
+            debug!(
+                service = %service.service(),
+                limit = service.max_concurrent_streams(),
+                "ALPN_STREAM UDP per-service concurrent cap reached"
+            );
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        };
+
+        // Step 7: Re-check DialGuard, bind + connect loopback UdpSocket, and drain pre-ack datagrams.
+        let validated_target = match validate_stream_loopback_target(
+            service.service(),
+            target_addr,
+            service.allowed_peers(),
+            &self.dial_guard,
+        ) {
+            Ok(addr) => addr,
+            Err(err) => {
+                warn!(%err, service = %service.service(), target = %target_addr, "ALPN_STREAM UDP target rejected by live DialGuard");
+                send_denied_and_close(&mut send, &mut recv).await;
+                return;
+            }
+        };
+
+        let bind_addr = match validated_target.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+        };
+        let udp = match UdpSocket::bind(bind_addr).await {
+            Ok(sock) => sock,
+            Err(err) => {
+                debug!(%err, service = %service.service(), "ALPN_STREAM loopback UDP bind failed");
+                send_denied_and_close(&mut send, &mut recv).await;
+                return;
+            }
+        };
+        if let Err(err) = udp.connect(validated_target).await {
+            debug!(%err, service = %service.service(), target = %validated_target, "ALPN_STREAM loopback UDP connect failed");
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        }
+
+        // Bounded non-blocking drain of any pre-ack queued QUIC datagrams (<= 512 frames).
+        for _ in 0..MAX_PRE_ACK_DATAGRAM_DRAIN {
+            match conn.read_datagram().now_or_never() {
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            }
+        }
+
+        let direct_loss_cancel = policy_state.direct_loss_cancel.clone();
+        if host_cancel.is_cancelled()
+            || peer_session_cancel.is_cancelled()
+            || acl_cancel.is_cancelled()
+            || direct_loss_cancel.is_cancelled()
+            || !is_direct_selected(conn.inner())
+        {
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        }
+
+        // Step 8: Write StreamBindAck::ok(), finish control bi-stream, and run framed UDP bridge.
+        if let Err(err) = StreamBindAck::ok().write_to(&mut send).await {
+            debug!(%err, service = %service.service(), "failed writing ALPN_STREAM UDP ok ack");
+            let _ = send.reset(HOSTD_CLOSE_CODE_REVOKED);
+            let _ = recv.stop(HOSTD_CLOSE_CODE_REVOKED);
+            return;
+        }
+        let _ = send.finish();
+
+        debug!(
+            peer = %hex::encode(peer.as_bytes()),
+            service = %service.service(),
+            proto = %service.proto(),
+            target = %validated_target,
+            "ALPN_STREAM direct-only UDP datagram session authorized"
+        );
+
+        self.bridge_udp_datagrams(
+            conn,
+            udp,
+            validated_target,
+            service.idle_timeout(),
+            host_cancel,
+            peer_session_cancel,
+            acl_cancel,
+            direct_loss_cancel,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bridge_udp_datagrams(
+        &self,
+        conn: IrohPeerConnection,
+        udp: UdpSocket,
+        target_addr: SocketAddr,
+        idle_timeout: Duration,
+        host_cancel: CancellationToken,
+        peer_session_cancel: CancellationToken,
+        acl_cancel: CancellationToken,
+        direct_loss_cancel: CancellationToken,
+    ) {
+        let started = tokio::time::Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let mut reassembler = UdpReassembler::new();
+        let mut fragmenter = UdpFragmenter::new();
+        let mut local_buf = vec![0u8; UDP_FRAME_MAX_PAYLOAD + 64];
+        let mut reap_interval = tokio::time::interval(REASSEMBLER_EXPIRY);
+        reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let idle_fut = wait_for_idle_timeout(started, Arc::clone(&last_activity_ms), idle_timeout);
+        tokio::pin!(idle_fut);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = peer_session_cancel.cancelled() => {
+                    conn.close(HOSTD_CLOSE_CODE_REVOKED, b"listener updated or peer removed");
+                    return;
+                }
+                _ = acl_cancel.cancelled() => {
+                    let (close_code, reason): (u32, &[u8]) = if self.acl.is_stopped() {
+                        (HOSTD_CLOSE_CODE_REVOKED, b"host stopped")
+                    } else if self.acl.is_unverified_fail_closed() {
+                        (HOSTD_CLOSE_CODE_REVOKED, b"unverified authority state")
+                    } else if self.acl.is_self_revoked() {
+                        (HOSTD_CLOSE_CODE_REVOKED, b"stream session revoked")
+                    } else if self.acl.is_frozen().await {
+                        (HOSTD_CLOSE_CODE_FROZEN, b"pen frozen due to equivocation")
+                    } else if self.acl.is_pending_delete().await {
+                        (HOSTD_CLOSE_CODE_PENDING_DELETE, b"pen pending deletion")
+                    } else {
+                        (HOSTD_CLOSE_CODE_REVOKED, b"stream session revoked")
+                    };
+                    conn.close(close_code, reason);
+                    return;
+                }
+                _ = direct_loss_cancel.cancelled() => {
+                    conn.close(DIRECT_CLOSE_CODE_RELAY_FALLBACK, b"direct path lost");
+                    return;
+                }
+                _ = host_cancel.cancelled() => {
+                    conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                    return;
+                }
+                _ = &mut idle_fut => {
+                    conn.close(HOSTD_CLOSE_CODE_REVOKED, b"udp stream idle timeout");
+                    return;
+                }
+                _ = reap_interval.tick() => {
+                    reassembler.reap_expired(Instant::now());
+                }
+                dgram_res = conn.read_datagram() => {
+                    let frame = match dgram_res {
+                        Ok(b) => b,
+                        Err(err) => {
+                            debug!(%err, "ALPN_STREAM read_datagram ended");
+                            return;
+                        }
+                    };
+                    record_activity(started, &last_activity_ms);
+                    match reassembler.push_now(frame) {
+                        Ok(Some(payload)) => {
+                            if self.dial_guard.is_forbidden_loopback_port(target_addr.port()) {
+                                warn!(
+                                    target = %target_addr,
+                                    "stopping ALPN_STREAM UDP bridge: target port entered forbidden local daemon/proxy set"
+                                );
+                                conn.close(HOSTD_CLOSE_CODE_REVOKED, b"upstream blocked by SSRF policy");
+                                return;
+                            }
+                            if let Err(err) = udp.send(&payload).await {
+                                debug!(%err, target = %target_addr, "local ALPN_STREAM UDP send failed");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(%err, "dropped malformed 6-byte UDP fragment");
+                        }
+                    }
+                }
+                recv_res = udp.recv(&mut local_buf) => {
+                    let n = match recv_res {
+                        Ok(n) => n,
+                        Err(err) => {
+                            debug!(%err, "local ALPN_STREAM UDP recv error");
+                            continue;
+                        }
+                    };
+                    record_activity(started, &last_activity_ms);
+                    if n > UDP_FRAME_MAX_PAYLOAD {
+                        warn!(bytes = n, max = UDP_FRAME_MAX_PAYLOAD, "dropping oversized local ALPN_STREAM UDP datagram");
+                        continue;
+                    }
+                    let Some(mds) = conn.max_datagram_size() else {
+                        warn!("ALPN_STREAM UDP connection reports no QUIC datagram support");
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"datagrams unavailable");
+                        return;
+                    };
+                    match fragmenter.fragment(&local_buf[..n], mds) {
+                        Ok(frames) => {
+                            for frame in frames {
+                                if let Err(err) = conn.send_datagram(frame) {
+                                    debug!(%err, "ALPN_STREAM send_datagram failed");
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(%err, mds, bytes = n, "failed to fragment local ALPN_STREAM UDP datagram");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn arm_direct_only_if_needed(
         &self,
         conn: &IrohPeerConnection,
-        service_allow_relay: bool,
         policy_state: &Arc<ConnectionPolicyState>,
         host_cancel: &CancellationToken,
         service_cancel: &CancellationToken,
         acl_cancel: &CancellationToken,
     ) -> bool {
-        let mut bound_guard = policy_state.bound_allow_relay.lock().await;
-        if let Some(existing_allow_relay) = *bound_guard {
+        let direct_res = tokio::select! {
+            biased;
+            _ = host_cancel.cancelled() => return false,
+            _ = service_cancel.cancelled() => return false,
+            _ = acl_cancel.cancelled() => return false,
+            res = enforce_stream_direct_only(conn.inner(), self.direct_barrier_timeout) => res,
+        };
+        if let Err(err) = direct_res {
+            debug!(%err, "ALPN_STREAM direct-only barrier rejected relayed/non-direct connection");
+            return false;
+        }
+
+        let direct_guard = watch_direct_only(conn.inner().clone());
+        let (loss_rx, watch_abort) = direct_guard.into_parts();
+        let loss_cancel = policy_state.direct_loss_cancel.clone();
+        let relay_watch_task = tokio::spawn(async move {
+            let _inner_abort = AbortHandleOnDrop(watch_abort);
+            if let Ok(
+                DirectLossReason::DirectPathClosed
+                | DirectLossReason::SelectedRelay
+                | DirectLossReason::ConnectionClosed,
+            ) = loss_rx.await
+            {
+                loss_cancel.cancel();
+            } else {
+                loss_cancel.cancel();
+            }
+        });
+        *policy_state.direct_watch_abort.lock().expect("poisoned") =
+            Some(relay_watch_task.abort_handle());
+
+        !policy_state.direct_loss_cancel.is_cancelled() && is_direct_selected(conn.inner())
+    }
+
+    async fn enforce_connection_policy_for_tcp(
+        &self,
+        conn: &IrohPeerConnection,
+        service: &LiveStreamService,
+        policy_state: &Arc<ConnectionPolicyState>,
+        host_cancel: &CancellationToken,
+        service_cancel: &CancellationToken,
+        acl_cancel: &CancellationToken,
+    ) -> bool {
+        let service_allow_relay = service.allow_relay();
+        let mut inner = policy_state.inner.lock().await;
+
+        if let Some(ref udp_svc) = inner.udp_bound_service
+            && udp_svc != service.service()
+        {
+            warn!(
+                udp_service = %udp_svc,
+                tcp_service = %service.service(),
+                "rejecting cross-service TCP bind on a UDP-bound ALPN_STREAM connection"
+            );
+            return false;
+        }
+
+        if let Some(existing_allow_relay) = inner.bound_allow_relay {
             if existing_allow_relay != service_allow_relay {
                 warn!(
                     existing_allow_relay,
@@ -1473,47 +2094,115 @@ impl StreamHostServer {
             {
                 return false;
             }
-            return true;
-        }
-
-        if !service_allow_relay {
-            let direct_res = tokio::select! {
-                biased;
-                _ = host_cancel.cancelled() => return false,
-                _ = service_cancel.cancelled() => return false,
-                _ = acl_cancel.cancelled() => return false,
-                res = enforce_stream_direct_only(conn.inner(), self.direct_barrier_timeout) => res,
-            };
-            if let Err(err) = direct_res {
-                debug!(%err, "ALPN_STREAM direct-only barrier rejected relayed/non-direct connection");
+        } else {
+            if !service_allow_relay
+                && !self
+                    .arm_direct_only_if_needed(
+                        conn,
+                        policy_state,
+                        host_cancel,
+                        service_cancel,
+                        acl_cancel,
+                    )
+                    .await
+            {
                 return false;
             }
-
-            let direct_guard = watch_direct_only(conn.inner().clone());
-            let (loss_rx, watch_abort) = direct_guard.into_parts();
-            let loss_cancel = policy_state.direct_loss_cancel.clone();
-            let relay_watch_task = tokio::spawn(async move {
-                let _inner_abort = AbortHandleOnDrop(watch_abort);
-                if let Ok(
-                    DirectLossReason::DirectPathClosed
-                    | DirectLossReason::SelectedRelay
-                    | DirectLossReason::ConnectionClosed,
-                ) = loss_rx.await
-                {
-                    loss_cancel.cancel();
-                } else {
-                    loss_cancel.cancel();
-                }
-            });
-            *policy_state.direct_watch_abort.lock().expect("poisoned") =
-                Some(relay_watch_task.abort_handle());
-
-            if policy_state.direct_loss_cancel.is_cancelled() || !is_direct_selected(conn.inner()) {
-                return false;
-            }
+            inner.bound_allow_relay = Some(service_allow_relay);
         }
 
-        *bound_guard = Some(service_allow_relay);
+        inner.tcp_bound_services.insert(service.service().to_owned());
+
+        // Delay `16 MiB` DirectIp receive-window promotion strictly until the FIRST authorized
+        // `TcpStream` bind for a TCP-only service (`proto == StreamProto::Tcp`). `Udp` / `TcpUdp`
+        // connections stay clamped at `256 KiB` (`RUN-023` C5).
+        if service.proto() == StreamProto::Tcp
+            && !inner.tcp_window_promoted
+            && inner.udp_bound_service.is_none()
+        {
+            let adjuster = spawn_stream_path_window_adjuster(conn.inner().clone());
+            *policy_state
+                .tcp_window_adjuster_abort
+                .lock()
+                .expect("poisoned") = Some(adjuster);
+            inner.tcp_window_promoted = true;
+        }
+
+        true
+    }
+
+    async fn enforce_connection_policy_for_udp(
+        &self,
+        conn: &IrohPeerConnection,
+        service: &LiveStreamService,
+        policy_state: &Arc<ConnectionPolicyState>,
+        host_cancel: &CancellationToken,
+        service_cancel: &CancellationToken,
+        acl_cancel: &CancellationToken,
+    ) -> bool {
+        let mut inner = policy_state.inner.lock().await;
+
+        if inner.bound_allow_relay == Some(true) {
+            warn!(
+                service = %service.service(),
+                "rejecting UDP bind on a relay-permitted ALPN_STREAM connection"
+            );
+            return false;
+        }
+        if inner.udp_bound_service.is_some() {
+            warn!(
+                service = %service.service(),
+                "rejecting second UDP bind on an ALPN_STREAM connection (max 1 UDP bridge per connection)"
+            );
+            return false;
+        }
+        if inner
+            .tcp_bound_services
+            .iter()
+            .any(|bound| bound != service.service())
+        {
+            warn!(
+                service = %service.service(),
+                "rejecting UDP bind on ALPN_STREAM connection already bound to another TCP service"
+            );
+            return false;
+        }
+        if inner.tcp_window_promoted {
+            warn!(
+                service = %service.service(),
+                "rejecting UDP bind on a 16 MiB TCP-promoted ALPN_STREAM connection"
+            );
+            return false;
+        }
+
+        if inner.bound_allow_relay.is_none() {
+            if !self
+                .arm_direct_only_if_needed(
+                    conn,
+                    policy_state,
+                    host_cancel,
+                    service_cancel,
+                    acl_cancel,
+                )
+                .await
+            {
+                return false;
+            }
+        } else if policy_state.direct_loss_cancel.is_cancelled() || !is_direct_selected(conn.inner())
+        {
+            return false;
+        }
+
+        if conn.max_datagram_size().is_none() {
+            warn!(
+                service = %service.service(),
+                "rejecting UDP bind on ALPN_STREAM connection without negotiated QUIC datagrams"
+            );
+            return false;
+        }
+
+        inner.bound_allow_relay = Some(false);
+        inner.udp_bound_service = Some(service.service().to_owned());
         true
     }
 }
@@ -1714,21 +2403,150 @@ mod tests {
     fn tcp_spec(service: &str, port: u16, peers: &[Ed25519PublicKey]) -> StreamServiceSpec {
         StreamServiceSpec::new(
             service,
-            StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], port))),
+            StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], port))),
             AllowedPeers::Explicit(peers.iter().copied().collect()),
         )
     }
 
+    fn udp_spec(
+        service: &str,
+        proto: StreamProto,
+        port: u16,
+        allowed: AllowedPeers,
+    ) -> StreamServiceSpec {
+        StreamServiceSpec::new(
+            service,
+            StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], port))),
+            allowed,
+        )
+        .with_proto(proto)
+    }
+
     #[test]
-    fn reconcile_persistent_preserves_unchanged_cancels_modified_and_blocks_ephemeral_collisions() {
+    fn register_udp_and_tcp_udp_enforces_d92_ports_loopback_direct_only_and_no_http_identity() {
+        let dg = DialGuard::new();
+        let reg = StreamHostRegistry::new();
+        let peer_a = sample_peer();
+
+        // Privileged ports (< 1024) MUST fail closed with AllowedPeers::AllPenMembers.
+        for port in [0u16, 22, 80, 443, 1023] {
+            let spec = udp_spec("mcsrv", StreamProto::TcpUdp, port, AllowedPeers::AllPenMembers);
+            assert!(
+                reg.register(spec, &dg).is_err(),
+                "privileged port {port} with allow=all must be rejected by StreamHostRegistry"
+            );
+        }
+
+        // D-92 denylisted administrative/database ports MUST fail closed with AllowedPeers::AllPenMembers.
+        for port in [2375u16, 2376, 3306, 5432, 6379, 6443, 27017] {
+            let spec = udp_spec("mcsrv", StreamProto::TcpUdp, port, AllowedPeers::AllPenMembers);
+            let err = reg
+                .register(spec, &dg)
+                .expect_err("D-92 port with allow=all must fail");
+            assert!(
+                err.to_string().contains("allow = \"all\" is forbidden"),
+                "expected actionable allow=all error, got: {err}"
+            );
+        }
+
+        // Port 0 ALWAYS fails even with explicit peers.
+        assert!(
+            reg.register(
+                udp_spec(
+                    "zero",
+                    StreamProto::Udp,
+                    0,
+                    AllowedPeers::Explicit(HashSet::from([peer_a])),
+                ),
+                &dg,
+            )
+            .is_err()
+        );
+
+        // Explicit peers on a sensitive port succeed at hostd layer (elevation enforced by hogman apply E1).
+        let dns_guard = reg
+            .register(
+                udp_spec(
+                    "dns-priv",
+                    StreamProto::Udp,
+                    53,
+                    AllowedPeers::Explicit(HashSet::from([peer_a])),
+                ),
+                &dg,
+            )
+            .expect("explicit peers on sensitive port allowed at hostd layer");
+        assert!(reg.any_allows_udp());
+        drop(dns_guard);
+        assert!(!reg.any_allows_udp());
+
+        // Non-loopback LAN target rejected fail-closed!
+        let lan_spec = StreamServiceSpec::new(
+            "lan-udp",
+            StreamTarget::LoopbackAddr(SocketAddr::from(([192, 168, 1, 42], 25565))),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_proto(StreamProto::TcpUdp);
+        assert!(
+            reg.register(lan_spec, &dg).is_err(),
+            "non-loopback target must be rejected by StreamHostRegistry"
+        );
+
+        // UDP / TcpUdp forbids direct_only=false, http_identity=true, and UnixSocket!
+        for proto in [StreamProto::Udp, StreamProto::TcpUdp] {
+            let mut relayed = udp_spec("rel", proto, 25565, AllowedPeers::AllPenMembers);
+            relayed.direct_only = false;
+            assert!(reg.register(relayed, &dg).is_err());
+
+            let mut http_id = udp_spec(
+                "hid",
+                proto,
+                25565,
+                AllowedPeers::Explicit(HashSet::from([peer_a])),
+            );
+            http_id.http_identity = true;
+            assert!(reg.register(http_id, &dg).is_err());
+
+            let unix_udp = StreamServiceSpec::new(
+                "uds",
+                StreamTarget::UnixSocket(PathBuf::from("/tmp/udp.sock")),
+                AllowedPeers::Explicit(HashSet::from([peer_a])),
+            )
+            .with_proto(proto);
+            assert!(reg.register(unix_udp, &dg).is_err());
+        }
+
+        // Legitimate loopback unprivileged game port registers cleanly.
+        let ok_guard = reg
+            .register(
+                udp_spec("mcsrv", StreamProto::TcpUdp, 25565, AllowedPeers::AllPenMembers),
+                &dg,
+            )
+            .expect("valid loopback TcpUdp port must register cleanly");
+        assert_eq!(reg.len(), 1);
+        assert!(reg.any_allows_udp());
+        drop(ok_guard);
+        assert!(reg.is_empty());
+        assert!(!reg.any_allows_udp());
+    }
+
+    #[test]
+    fn reconcile_persistent_preserves_unchanged_cancels_removed_peers_only_and_blocks_ephemeral_collisions() {
         let dg = DialGuard::new();
         let reg = StreamHostRegistry::new();
         let peer_a = sample_peer();
         let peer_b = sample_peer();
 
-        // Register an ephemeral listener first.
+        // Register an ephemeral listener first (UDP).
         let eph_guard = reg
-            .register(tcp_spec("eph-svc", 18080, &[peer_a]), &dg)
+            .register(
+                udp_spec(
+                    "eph-svc",
+                    StreamProto::Udp,
+                    18080,
+                    AllowedPeers::Explicit(HashSet::from([peer_a])),
+                ),
+                &dg,
+            )
             .expect("register ephemeral");
         let eph_cancel = eph_guard.cancel_token();
 
@@ -1744,12 +2562,17 @@ mod tests {
         assert!(reg.get("pers-a").is_none());
         assert!(!eph_cancel.is_cancelled());
 
-        // Reconcile two valid persistent listeners.
+        // Reconcile two valid persistent listeners (1 TCP + 1 UDP).
         let out1 = reg
             .reconcile_persistent(
                 vec![
                     tcp_spec("pers-a", 18081, &[peer_a, peer_b]),
-                    tcp_spec("pers-b", 18082, &[peer_a]),
+                    udp_spec(
+                        "pers-b",
+                        StreamProto::Udp,
+                        18082,
+                        AllowedPeers::Explicit(HashSet::from([peer_a, peer_b])),
+                    ),
                 ],
                 &dg,
             )
@@ -1765,31 +2588,49 @@ mod tests {
         assert!(reg.get("pers-a").unwrap().is_persistent());
         assert!(!reg.get("eph-svc").unwrap().is_persistent());
 
+        // Simulate active `(service, peer)` sessions for peer_a and peer_b on BOTH pers-a and pers-b!
+        let sess_a_tcp = reg.register_active_session("pers-a".to_owned(), peer_a, &a_cancel_1);
+        let sess_b_tcp = reg.register_active_session("pers-a".to_owned(), peer_b, &a_cancel_1);
+        let sess_a_udp = reg.register_active_session("pers-b".to_owned(), peer_a, &b_cancel_1);
+        let sess_b_udp = reg.register_active_session("pers-b".to_owned(), peer_b, &b_cancel_1);
+        let tok_a_tcp = sess_a_tcp.token();
+        let tok_b_tcp = sess_b_tcp.token();
+        let tok_a_udp = sess_a_udp.token();
+        let tok_b_udp = sess_b_udp.token();
+
         // Ephemeral register colliding with persistent fails closed!
         let eph_collide = reg.register(tcp_spec("pers-a", 18090, &[peer_a]), &dg);
         assert!(eph_collide.is_err());
         assert!(!a_cancel_1.is_cancelled());
 
-        // Reconcile with pers-a modified (peer_b removed!), pers-b unchanged, pers-c added:
-        // - pers-a old cancel token fires immediately (tearing down peer_b streams!)
-        // - pers-b keeps exact same live registration & cancel token (zero dropped streams!)
+        // Reconcile removing peer_b from BOTH pers-a (TCP) and pers-b (UDP) while keeping backend
+        // unchanged, and adding pers-c:
+        // - peer_b's active sessions MUST cancel immediately (`RT-1`)!
+        // - peer_a's active sessions MUST stay alive!
         // - eph-svc stays completely untouched!
         let out2 = reg
             .reconcile_persistent(
                 vec![
                     tcp_spec("pers-a", 18081, &[peer_a]),
-                    tcp_spec("pers-b", 18082, &[peer_a]),
+                    udp_spec(
+                        "pers-b",
+                        StreamProto::Udp,
+                        18082,
+                        AllowedPeers::Explicit(HashSet::from([peer_a])),
+                    ),
                     tcp_spec("pers-c", 18083, &[peer_b]),
                 ],
                 &dg,
             )
             .expect("reconcile update");
         assert_eq!(out2.added, 1);
-        assert_eq!(out2.updated, 1);
+        assert_eq!(out2.updated, 2);
         assert_eq!(out2.removed, 0);
-        assert_eq!(out2.unchanged, 1);
-        assert!(a_cancel_1.is_cancelled(), "modified persistent service must cancel old token");
-        assert!(!b_cancel_1.is_cancelled(), "unchanged persistent service must stay alive");
+        assert_eq!(out2.unchanged, 0);
+        assert!(tok_b_tcp.is_cancelled(), "removed peer_b TCP session must cancel immediately");
+        assert!(tok_b_udp.is_cancelled(), "removed peer_b UDP session must cancel immediately");
+        assert!(!tok_a_tcp.is_cancelled(), "still-allowed peer_a TCP session must stay alive");
+        assert!(!tok_a_udp.is_cancelled(), "still-allowed peer_a UDP session must stay alive");
         assert!(!eph_cancel.is_cancelled(), "ephemeral service must stay untouched");
 
         let a_live_2 = reg.get("pers-a").unwrap();
@@ -1797,12 +2638,43 @@ mod tests {
         assert!(a_live_2.allowed_peers().permits(&peer_a));
         assert!(!a_live_2.allowed_peers().permits(&peer_b));
 
-        // Verify list_services exposes persistent flag accurately.
+        // Changing target port on pers-a cancels even peer_a AND old service cancel token!
+        let out2b = reg
+            .reconcile_persistent(
+                vec![
+                    tcp_spec("pers-a", 18099, &[peer_a]),
+                    udp_spec(
+                        "pers-b",
+                        StreamProto::Udp,
+                        18082,
+                        AllowedPeers::Explicit(HashSet::from([peer_a])),
+                    ),
+                    tcp_spec("pers-c", 18083, &[peer_b]),
+                ],
+                &dg,
+            )
+            .expect("reconcile retarget");
+        assert_eq!(out2b.updated, 1);
+        assert_eq!(out2b.unchanged, 2);
+        assert!(a_cancel_1.is_cancelled(), "retargeted persistent service must cancel old token");
+        assert!(tok_a_tcp.is_cancelled(), "retargeted route must cancel peer_a session");
+        assert!(!b_cancel_1.is_cancelled(), "unchanged persistent service must stay alive");
+        assert!(!tok_a_udp.is_cancelled(), "unchanged UDP service keeps peer_a alive");
+
+        // Verify list_services exposes persistent & proto flags accurately.
         let list = reg.list_services();
         assert_eq!(list.len(), 4);
         assert!(!list.iter().find(|s| s.service == "eph-svc").unwrap().persistent);
+        assert_eq!(
+            list.iter().find(|s| s.service == "eph-svc").unwrap().proto,
+            StreamProto::Udp
+        );
         assert!(list.iter().find(|s| s.service == "pers-a").unwrap().persistent);
         assert!(list.iter().find(|s| s.service == "pers-b").unwrap().persistent);
+        assert_eq!(
+            list.iter().find(|s| s.service == "pers-b").unwrap().proto,
+            StreamProto::Udp
+        );
         assert!(list.iter().find(|s| s.service == "pers-c").unwrap().persistent);
 
         // Invalid batch (empty allowlist) fails closed without dropping existing persistent listeners.
@@ -1816,8 +2688,13 @@ mod tests {
         assert_eq!(out3.removed, 3);
         assert_eq!(out3.total_persistent, 0);
         assert!(b_cancel_1.is_cancelled());
+        assert!(tok_a_udp.is_cancelled());
         assert!(!eph_cancel.is_cancelled());
         assert_eq!(reg.len(), 1);
+        drop(sess_a_tcp);
+        drop(sess_b_tcp);
+        drop(sess_a_udp);
+        drop(sess_b_udp);
         drop(eph_guard);
         assert!(reg.is_empty());
     }

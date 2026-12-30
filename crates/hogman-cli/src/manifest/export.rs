@@ -179,7 +179,7 @@ fn export_listener_entry(
     directory: Option<&DirectorySnapshot>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<ListenerManifestEntry> {
-    let target = match (&spec.target_tcp, &spec.target_unix) {
+    let target = match (&spec.target_addr, &spec.target_unix) {
         (Some(addr), None) => addr.to_string(),
         (None, Some(unix)) => unix.clone(),
         _ => bail!(
@@ -210,9 +210,9 @@ fn export_listener_entry(
     };
 
     let proto = match spec.proto {
-        hogman_hostd::config::GameProtocol::Tcp => None,
-        hogman_hostd::config::GameProtocol::Udp => Some("udp".to_owned()),
-        hogman_hostd::config::GameProtocol::TcpUdp => Some("tcp_udp".to_owned()),
+        hogman_dag::StreamProto::Tcp => None,
+        hogman_dag::StreamProto::Udp => Some("udp".to_owned()),
+        hogman_dag::StreamProto::TcpUdp => Some("tcp_udp".to_owned()),
     };
 
     Ok(ListenerManifestEntry {

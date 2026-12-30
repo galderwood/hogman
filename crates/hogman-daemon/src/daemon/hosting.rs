@@ -30,7 +30,6 @@ use hogman_hostd::config::{
     LocalSharesFile, LocalStreamSpec, LocalStreamsFile, MAX_PERSISTENT_STREAMS_PER_PEN,
     TargetValidationPolicy,
 };
-use hogman_hostd::game_host::GameListenerSpec;
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy, unmap_ip};
 use hogman_hostd::stream_host::StreamServiceSpec;
@@ -319,26 +318,19 @@ fn has_local_opt_in_shares(state_dir: &Path, group_id: &GroupId) -> anyhow::Resu
     Ok(ops::load_local_shares_file_optional(&shares_path)?.is_some_and(|f| !f.shares.is_empty()))
 }
 
-/// Loads and validates `<state_dir>/pens/<gid>/streams.json` v2 against `dial_guard`,
-/// partitioning TCP (`StreamServiceSpec`) and UDP/TCP+UDP (`GameListenerSpec`) listeners,
-/// returning empty vectors when absent or empty, or `Err` fail-closed on unsafe/invalid files (`RT-3`).
+/// Loads and validates `<state_dir>/pens/<gid>/streams.json` v2 against `dial_guard` into
+/// unified `ALPN_STREAM` [`StreamServiceSpec`] entries (TCP, UDP, and TCP+UDP), returning an
+/// empty vector when absent or empty, or `Err` fail-closed on unsafe/invalid files (`RT-3`).
 fn load_local_opt_in_streams(
     state_dir: &Path,
     group_id: &GroupId,
-    pen_slug: Option<&str>,
-    pen_apex: &str,
     dial_guard: &DialGuard,
-) -> anyhow::Result<(Vec<StreamServiceSpec>, Vec<GameListenerSpec>)> {
+) -> anyhow::Result<Vec<StreamServiceSpec>> {
     let streams_path = ops::default_streams_file_path(state_dir, group_id);
     let Some(file) = ops::LocalStreamsFile::load_from_file_optional(&streams_path)? else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     };
-    Ok(file.to_listener_specs(
-        pen_slug,
-        pen_apex,
-        UpstreamPolicy::default(),
-        dial_guard,
-    )?)
+    Ok(file.to_stream_service_specs(dial_guard)?)
 }
 
 /// Augments `resolved` with locally hosted shares from `<state_dir>/pens/<gid>/shares.json`
@@ -750,8 +742,8 @@ impl DaemonInner {
         }
     }
 
-    /// Reloads `<state_dir>/pens/<gid>/streams.json` immediately into `group_id`'s
-    /// `StreamHostRegistry` (TCP), `GameHostRegistry` (UDP/TCP+UDP), and embedded `HostdServer`
+    /// Reloads `<state_dir>/pens/<gid>/streams.json` immediately into `group_id`'s unified
+    /// `StreamHostRegistry` (TCP, UDP, and TCP+UDP) and embedded `HostdServer`
     /// (`RT-3`, `RT-7`), returning an error fail-closed if `streams.json` fails validation,
     /// collides with a live ephemeral listener, or violates `DialGuard`.
     ///
@@ -778,16 +770,13 @@ impl DaemonInner {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        let (pen_slug, pen_apex, stream_registry, game_registry, inbound_router, hostd_opt) = {
+        let (stream_registry, inbound_router, hostd_opt) = {
             let pens = self.active_pens.lock().await;
             let Some(running) = pens.get(group_id) else {
                 anyhow::bail!("pen {} is not active in hogman daemon", group_id.to_hex());
             };
             (
-                running.pen_slug.clone(),
-                running.pen_apex.clone(),
                 Arc::clone(&running.stream_registry),
-                Arc::clone(&running.game_registry),
                 Arc::clone(&running.inbound_router),
                 running
                     .embedded_host
@@ -800,42 +789,15 @@ impl DaemonInner {
         let state_dir = self.config.state_dir.clone();
         let gid = *group_id;
         let dg = self.dial_guard.clone();
-        let slug_clone = pen_slug.clone();
-        let apex_clone = pen_apex.clone();
-        let (stream_specs, game_specs) = tokio::task::spawn_blocking(move || {
-            load_local_opt_in_streams(&state_dir, &gid, Some(&slug_clone), &apex_clone, &dg)
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("streams.json reload task panicked: {err}"))??;
+        let stream_specs =
+            tokio::task::spawn_blocking(move || load_local_opt_in_streams(&state_dir, &gid, &dg))
+                .await
+                .map_err(|err| anyhow::anyhow!("streams.json reload task panicked: {err}"))??;
 
         if let Some(hostd) = hostd_opt {
-            // Reconcile both registries; validate ephemeral collisions before committing.
-            for gspec in &game_specs {
-                if game_registry.has_ephemeral_service(&gspec.service)
-                    || stream_registry.has_ephemeral_service(&gspec.service)
-                {
-                    anyhow::bail!(
-                        "persistent UDP/TCP+UDP listener {:?} collides with an active ephemeral `hogman listen` session",
-                        gspec.service
-                    );
-                }
-            }
-            for sspec in &stream_specs {
-                if game_registry.has_ephemeral_service(&sspec.service) {
-                    anyhow::bail!(
-                        "persistent TCP listener {:?} collides with an active ephemeral `hogman listen` session",
-                        sspec.service
-                    );
-                }
-            }
             hostd.reload_streams(stream_specs)?;
-            hostd.game_host().reconcile_persistent(game_specs)?;
-            let _ = hostd.recompute_alpns();
             inbound_router.sync_hosting_alpns_now();
-            if hostd.active_shares().is_empty()
-                && hostd.stream_registry().is_empty()
-                && hostd.game_host().is_empty()
-            {
+            if hostd.active_shares().is_empty() && hostd.stream_registry().is_empty() {
                 info!(
                     group_id = %group_id.to_hex(),
                     "both shares.json and streams.json/ephemeral listeners are empty; stopping embedded HostdServer"
@@ -848,13 +810,8 @@ impl DaemonInner {
         // Embedded HostdServer is not currently running: reconcile persistent specs first
         // (failing closed on any ephemeral collision or validation error), then start
         // HostdServer if non-empty and `is_host_active`.
-        let is_non_empty = !stream_specs.is_empty() || !game_specs.is_empty();
+        let is_non_empty = !stream_specs.is_empty();
         stream_registry.reconcile_persistent(stream_specs, &self.dial_guard)?;
-        game_registry.reconcile_persistent(
-            game_specs,
-            UpstreamPolicy::default(),
-            &self.dial_guard,
-        )?;
         if is_non_empty {
             self.reconcile_stream_host_for_pen(group_id).await;
         }
@@ -863,8 +820,8 @@ impl DaemonInner {
 
     /// Read-only validation of candidate `connects`, `shares`, and `streams` for one active pen
     /// against live daemon state (`DialGuard`, live ephemeral connects, `BlindConnectProxy`,
-    /// `GameClientTunnel`, endpoint ports, OTHER pens' persistent connects, live ephemeral
-    /// TCP & UDP `StreamListen` slugs, and `TargetValidationPolicy`) WITHOUT mutating disk or
+    /// `StreamUdpTunnel`, endpoint ports, OTHER pens' persistent connects, live ephemeral
+    /// `StreamListen` slugs, and `TargetValidationPolicy`) WITHOUT mutating disk or
     /// runtime state (`@swinherd` `#6204` #2 / `#6211`).
     ///
     /// Shared identically by both `DaemonIpcRequest::ValidatePenConfig` (Phase 1 pre-publish)
@@ -907,7 +864,6 @@ impl DaemonInner {
             local_device_pubkey,
             endpoint,
             stream_registry,
-            game_registry,
             connect_supervisor,
             other_persistent_connects,
         ) = {
@@ -926,7 +882,6 @@ impl DaemonInner {
                 running.local_device_pubkey,
                 Arc::clone(&running.endpoint),
                 Arc::clone(&running.stream_registry),
-                Arc::clone(&running.game_registry),
                 Arc::clone(&running.connect_supervisor),
                 other_connects,
             )
@@ -942,7 +897,7 @@ impl DaemonInner {
 
         // Subtract ONLY this pen's own currently-managed persistent connects when computing the
         // effective baseline `DialGuard` and `claimed_connect_tcp_binds`, keeping ALL live
-        // ephemeral binds, `BlindConnectProxy`, `GameClientTunnel`, endpoint ports, and OTHER
+        // ephemeral binds, `BlindConnectProxy`, `StreamUdpTunnel`, endpoint ports, and OTHER
         // pens' persistent connects protected!
         let (own_tcp_binds, own_unix_binds) =
             connect_supervisor.current_persistent_bind_snapshot().await;
@@ -1033,33 +988,12 @@ impl DaemonInner {
             }
 
             // 2. Validate candidate listeners (`streams`) against augmented `DialGuard` AND
-            //    live ephemeral TCP (`StreamHostRegistry`) + UDP (`GameHostRegistry`) listeners.
-            let mut streams_file = LocalStreamsFile::new(streams_owned);
-            streams_file.pen_slug = Some(pen_slug.clone());
-            let (validated_streams, validated_games) = streams_file.to_listener_specs(
-                Some(&pen_slug),
-                &pen_apex,
-                UpstreamPolicy::default(),
-                &candidate_dial_guard,
-            )?;
-            let mut listener_slugs = std::collections::HashSet::with_capacity(
-                validated_streams.len() + validated_games.len(),
-            );
+            //    live ephemeral `StreamHostRegistry` listeners.
+            let streams_file = LocalStreamsFile::new(streams_owned);
+            let validated_streams = streams_file.to_stream_service_specs(&candidate_dial_guard)?;
+            let mut listener_slugs = std::collections::HashSet::with_capacity(validated_streams.len());
             for spec in &validated_streams {
-                if stream_registry.has_ephemeral_service(&spec.service)
-                    || game_registry.has_ephemeral_service(&spec.service)
-                {
-                    anyhow::bail!(
-                        "persistent listener {:?} collides with an active ephemeral `hogman listen` session",
-                        spec.service
-                    );
-                }
-                listener_slugs.insert(spec.service.clone());
-            }
-            for spec in &validated_games {
-                if stream_registry.has_ephemeral_service(&spec.service)
-                    || game_registry.has_ephemeral_service(&spec.service)
-                {
+                if stream_registry.has_ephemeral_service(&spec.service) {
                     anyhow::bail!(
                         "persistent listener {:?} collides with an active ephemeral `hogman listen` session",
                         spec.service
@@ -1300,7 +1234,6 @@ impl DaemonInner {
                 Arc::clone(&running.self_dial_slot),
                 Arc::clone(&running.inbound_router),
                 Arc::clone(&running.stream_registry),
-                Arc::clone(&running.game_registry),
                 running.cancel.clone(),
                 existing_server,
                 finished_host,
@@ -1313,7 +1246,6 @@ impl DaemonInner {
             self_dial_slot,
             inbound_router,
             stream_registry,
-            game_registry,
             pen_cancel,
             existing_server,
             finished_host,
@@ -1395,29 +1327,21 @@ impl DaemonInner {
             st.is_host_active(&rec.device_pubkey) && !st.is_frozen() && !st.is_pending_delete()
         });
 
-        // Reconcile persistent `<state_dir>/pens/<gid>/streams.json` v2 into BOTH
-        // `stream_registry` (TCP) and `game_registry` (UDP/TCP+UDP) BEFORE checking
-        // `is_empty()` so listener-only hosts with 0 `shares.json` start embedded `HostdServer`
-        // cleanly (with zero ACME/ALPN_WEB) and removed listeners tear down cleanly (`RT-3`, `RT-7`).
+        // Reconcile persistent `<state_dir>/pens/<gid>/streams.json` v2 into unified
+        // `stream_registry` (TCP, UDP, and TCP+UDP) BEFORE checking `is_empty()` so
+        // listener-only hosts with 0 `shares.json` start embedded `HostdServer` cleanly
+        // (with zero ACME/ALPN_WEB) and removed listeners tear down cleanly (`RT-3`, `RT-7`).
         let mut streams_file_error = false;
         if state_allows_hosting {
             let state_dir = self.config.state_dir.clone();
             let dg = self.dial_guard.clone();
-            let pen_slug_for_load = rec.pen_slug.clone();
-            let pen_apex_for_load = rec.pen_apex.clone();
             let streams_res = tokio::task::spawn_blocking(move || {
-                load_local_opt_in_streams(
-                    &state_dir,
-                    &gid,
-                    Some(&pen_slug_for_load),
-                    &pen_apex_for_load,
-                    &dg,
-                )
+                load_local_opt_in_streams(&state_dir, &gid, &dg)
             })
             .await
             .unwrap_or_else(|err| Err(anyhow::anyhow!("streams.json check task panicked: {err}")));
             match streams_res {
-                Ok((stream_specs, game_specs)) => {
+                Ok(stream_specs) => {
                     if let Err(err) =
                         stream_registry.reconcile_persistent(stream_specs, &self.dial_guard)
                     {
@@ -1426,20 +1350,7 @@ impl DaemonInner {
                             group_id = %gid.to_hex(),
                             pen = %rec.pen_slug,
                             %err,
-                            "failed reconciling persistent TCP streams.json into StreamHostRegistry (fail-closed)"
-                        );
-                    }
-                    if let Err(err) = game_registry.reconcile_persistent(
-                        game_specs,
-                        UpstreamPolicy::default(),
-                        &self.dial_guard,
-                    ) {
-                        streams_file_error = true;
-                        warn!(
-                            group_id = %gid.to_hex(),
-                            pen = %rec.pen_slug,
-                            %err,
-                            "failed reconciling persistent UDP/TCP+UDP streams.json into GameHostRegistry (fail-closed)"
+                            "failed reconciling persistent streams.json into StreamHostRegistry (fail-closed)"
                         );
                     }
                 }
@@ -1455,7 +1366,7 @@ impl DaemonInner {
             }
         }
 
-        let has_active_stream_listeners = !stream_registry.is_empty() || !game_registry.is_empty();
+        let has_active_stream_listeners = !stream_registry.is_empty();
         let should_run = match (&existing_server, &shares_res) {
             (_, Ok(true)) => state_allows_hosting,
             (_, Ok(false)) => {
@@ -1479,7 +1390,6 @@ impl DaemonInner {
             // (`P1-3`, `RT-7`).
             if host_demoted_or_revoked {
                 stream_registry.cancel_all();
-                game_registry.cancel_all();
                 clear_pen_acme_certs_on_disk(&self.config.state_dir, &gid).await;
                 clear_pen_streams_file_on_demotion(&self.config.state_dir, &gid).await;
             }
@@ -1587,7 +1497,6 @@ impl DaemonInner {
         opts.dial_guard = self.dial_guard.clone();
         opts.inbound_runtime = self.inbound_runtime_handle();
         opts.stream_registry = Some(Arc::clone(&stream_registry));
-        opts.game_registry = Some(Arc::clone(&game_registry));
         opts.external_inbound_router = true;
         opts.initial_peer_identities =
             Some(build_peer_identity_map(&state, rec.directory.as_ref()));
@@ -1944,7 +1853,7 @@ impl DaemonInner {
                             if let Some(hostd) = hostd_opt {
                                 // `RT-7` lifecycle fix: ALWAYS reconcile `reload_shares()`
                                 // FIRST, then stop `HostdServer` ONLY when both shares AND
-                                // `stream_registry.is_empty()` AND `game_host.is_empty()`.
+                                // `stream_registry.is_empty()`.
                                 if let Err(err) = hostd.reload_shares().await {
                                     warn!(
                                         group_id = %gid.to_hex(),
@@ -1961,9 +1870,7 @@ impl DaemonInner {
                                 {
                                     router.sync_hosting_alpns_now();
                                 }
-                                if hostd.stream_registry().is_empty()
-                                    && hostd.game_host().is_empty()
-                                {
+                                if hostd.stream_registry().is_empty() {
                                     info!(
                                         group_id = %gid.to_hex(),
                                         "shares.json became empty or was removed with zero active listeners; stopping embedded HostdServer"
@@ -1972,7 +1879,7 @@ impl DaemonInner {
                                 } else {
                                     info!(
                                         group_id = %gid.to_hex(),
-                                        "shares.json became empty or was removed while stream/game listeners remain active; cleared share routes and kept embedded HostdServer running"
+                                        "shares.json became empty or was removed while stream listeners remain active; cleared share routes and kept embedded HostdServer running"
                                     );
                                 }
                                 needs_store_refresh = true;
@@ -2702,56 +2609,57 @@ pub fn prod_after_inline_mod() {
             .expect("status web share merged");
         assert_eq!(web.kind, HostShareKind::Web);
 
-        // 2. streams.json v2 partitions UDP and TCP+UDP listeners cleanly into GameListenerSpecs!
+        // 2. streams.json v2 loads TCP, UDP, and TCP+UDP listeners into unified StreamServiceSpecs!
         let streams_path = default_streams_file_path(&tmp_dir, &group_id);
-        let mut streams_file = LocalStreamsFile::new(vec![
+        let streams_file = LocalStreamsFile::new(vec![
             LocalStreamSpec {
                 service: "minecraft".to_owned(),
-                target_tcp: Some("127.0.0.1:25565".parse().unwrap()),
+                target_addr: Some("127.0.0.1:25565".parse().unwrap()),
                 target_unix: None,
-                proto: hogman_hostd::config::GameProtocol::TcpUdp,
+                proto: hogman_dag::StreamProto::TcpUdp,
                 allowed_peers: LocalAllowedPeers::All,
                 direct_only: true,
                 http_identity: false,
             },
             LocalStreamSpec {
                 service: "v6game".to_owned(),
-                target_tcp: Some("[::1]:2456".parse().unwrap()),
+                target_addr: Some("[::1]:2456".parse().unwrap()),
                 target_unix: None,
-                proto: hogman_hostd::config::GameProtocol::Udp,
+                proto: hogman_dag::StreamProto::Udp,
                 allowed_peers: LocalAllowedPeers::All,
                 direct_only: true,
                 http_identity: false,
             },
         ]);
-        streams_file.pen_slug = Some("gamepen".to_owned());
         streams_file
             .save_to_file(&streams_path)
             .expect("save streams.json v2");
 
-        let (tcp_specs, game_specs) = load_local_opt_in_streams(
-            &tmp_dir,
-            &group_id,
-            Some("gamepen"),
-            "pens.example",
-            &DialGuard::new(),
-        )
-        .expect("load streams.json v2");
-        assert!(tcp_specs.is_empty());
-        assert_eq!(game_specs.len(), 2);
-        let mc = game_specs
+        let stream_specs = load_local_opt_in_streams(&tmp_dir, &group_id, &DialGuard::new())
+            .expect("load streams.json v2");
+        assert_eq!(stream_specs.len(), 2);
+        let mc = stream_specs
             .iter()
             .find(|g| g.service == "minecraft")
-            .expect("minecraft game listener");
-        assert_eq!(mc.protocol, hogman_hostd::config::GameProtocol::TcpUdp);
-        assert_eq!(mc.target, "127.0.0.1:25565".parse().unwrap());
-        assert_eq!(mc.fqdn, "minecraft--gamepen.pens.example");
-        let v6 = game_specs
+            .expect("minecraft stream listener");
+        assert_eq!(mc.proto, hogman_dag::StreamProto::TcpUdp);
+        assert_eq!(
+            mc.target,
+            hogman_hostd::stream_host::StreamTarget::LoopbackAddr(
+                "127.0.0.1:25565".parse().unwrap()
+            )
+        );
+        let v6 = stream_specs
             .iter()
             .find(|g| g.service == "v6game")
-            .expect("v6game listener");
-        assert_eq!(v6.protocol, hogman_hostd::config::GameProtocol::Udp);
-        assert_eq!(v6.target, "[::1]:2456".parse().unwrap());
+            .expect("v6game stream listener");
+        assert_eq!(v6.proto, hogman_dag::StreamProto::Udp);
+        assert_eq!(
+            v6.target,
+            hogman_hostd::stream_host::StreamTarget::LoopbackAddr(
+                "[::1]:2456".parse().unwrap()
+            )
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2830,16 +2738,8 @@ pub fn prod_after_inline_mod() {
         // Idle desktop host (`is_host=true`, valid 90d CertGrant, 0 local shares, 0 local streams):
         // opt-in gates stay false, embedded HostdServer never starts, zero ACME certs requested!
         assert!(!has_local_opt_in_shares(&state_dir, &gid).unwrap());
-        let (tcp_specs, game_specs) = load_local_opt_in_streams(
-            &state_dir,
-            &gid,
-            Some("idlepen"),
-            "pens.example",
-            &dial_guard,
-        )
-        .unwrap();
-        assert!(tcp_specs.is_empty());
-        assert!(game_specs.is_empty());
+        let stream_specs = load_local_opt_in_streams(&state_dir, &gid, &dial_guard).unwrap();
+        assert!(stream_specs.is_empty());
         assert!(!state_dir.join("pens").join(gid.to_hex()).join("acme").exists());
 
         let _ = std::fs::remove_dir_all(&state_dir);
@@ -3019,7 +2919,7 @@ pub fn prod_after_inline_mod() {
                 derive_pen_transport_key, encrypt_directory, sign_device_pop, wrap_gmk,
             };
             use hogman_hostd::config::{
-                GameProtocol, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile,
+                LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile, StreamProto,
             };
             use url::Url;
 
@@ -3177,16 +3077,15 @@ pub fn prod_after_inline_mod() {
                 .expect("save authority log");
 
             // Seed one persistent TCP stream listener (and 0 shares) so embedded HostdServer starts.
-            let mut streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
+            let streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
                 service: "rpc".to_owned(),
-                proto: GameProtocol::Tcp,
-                target_tcp: Some("127.0.0.1:19176".parse().unwrap()),
+                proto: StreamProto::Tcp,
+                target_addr: Some("127.0.0.1:19176".parse().unwrap()),
                 target_unix: None,
                 allowed_peers: LocalAllowedPeers::Explicit(vec![peer_pk.to_hex()]),
                 http_identity: false,
                 direct_only: true,
             }]);
-            streams_file.pen_slug = Some("i176pen".to_owned());
             streams_file
                 .save_to_file(&default_streams_file_path(&state_dir, &group_id))
                 .expect("save initial streams.json");
@@ -3265,8 +3164,7 @@ pub fn prod_after_inline_mod() {
             &shares_file,
         )
         .expect("save updated shares.json");
-        let mut empty_streams = LocalStreamsFile::new(Vec::new());
-        empty_streams.pen_slug = Some("i176pen".to_owned());
+        let empty_streams = LocalStreamsFile::new(Vec::new());
         empty_streams
             .save_to_file(&default_streams_file_path(&fx.state_dir, &fx.group_id))
             .expect("save emptied streams.json");
@@ -3379,8 +3277,7 @@ pub fn prod_after_inline_mod() {
 
         // 1. Streams watcher path: empty streams.json while shares.json is absent -> watcher MUST
         //    cleanly stop embedded HostdServer when no reload_pen_config is in flight.
-        let mut empty_streams = LocalStreamsFile::new(Vec::new());
-        empty_streams.pen_slug = Some("i176pen".to_owned());
+        let empty_streams = LocalStreamsFile::new(Vec::new());
         empty_streams
             .save_to_file(&default_streams_file_path(&fx.state_dir, &gid))
             .expect("save emptied streams.json");

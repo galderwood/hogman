@@ -1355,8 +1355,8 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
     {
         use hogman_dag::{GrantId, HostShareKind, IssueCertGrantOp, sign_acme_root_grant};
         use hogman_hostd::config::{
-            GameProtocol, LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile,
-            LocalStreamSpec, LocalStreamsFile,
+            LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
+            LocalStreamsFile, StreamProto,
         };
 
         use crate::ops::{
@@ -1545,16 +1545,15 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         )
         .unwrap();
 
-        let mut streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
+        let streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
             service: "api".to_owned(),
-            proto: GameProtocol::Tcp,
-            target_tcp: Some("127.0.0.1:18080".parse().unwrap()),
+            proto: StreamProto::Tcp,
+            target_addr: Some("127.0.0.1:18080".parse().unwrap()),
             target_unix: None,
             allowed_peers: LocalAllowedPeers::Explicit(vec![peer_d_pk.to_hex()]),
             http_identity: false,
             direct_only: true,
         }]);
-        streams_file.pen_slug = Some("g5pen".to_owned());
         streams_file
             .save_to_file(&default_streams_file_path(&host_b_dir, &fx.group_id))
             .unwrap();

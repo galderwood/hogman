@@ -18,7 +18,6 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{AuthorityState, Ed25519SecretKey, GroupId, derive_pen_transport_key};
-use hogman_hostd::game_host::GameHostRegistry;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 
@@ -893,7 +892,6 @@ impl DaemonInner {
             self_dial_slot,
             inbound_router,
             stream_registry: StreamHostRegistry::new(),
-            game_registry: GameHostRegistry::new(),
             connect_supervisor,
             api_dial_pool,
             ephemeral_connects: Arc::new(DashMap::new()),
@@ -1764,7 +1762,6 @@ impl DaemonInner {
         }
         running.self_dial_slot.store(Arc::new(None));
         running.stream_registry.cancel_all();
-        running.game_registry.cancel_all();
         if let Some(embedded_host) = running.embedded_host.take() {
             stop_embedded_host(
                 embedded_host,

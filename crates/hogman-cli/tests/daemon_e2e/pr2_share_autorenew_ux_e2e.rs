@@ -24,9 +24,9 @@ use hogman_cli::daemon::{
 #[cfg(unix)]
 use hogman_cli::daemon::default_ipc_socket_path;
 use hogman_cli::doctor::{DoctorConfig, run_doctor};
-use hogman_cli::game_client::{
-    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
-    LiveHostActivityMonitor, bind_loopback_tcp_with_advisory, bind_loopback_udp_with_advisory,
+use hogman_cli::stream_forward::{
+    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, LiveHostActivityMonitor, StreamUdpTunnel,
+    StreamUdpTunnelConfig, bind_loopback_tcp_with_advisory, bind_loopback_udp_with_advisory,
 };
 #[cfg(unix)]
 use hogman_cli::ops::load_cert_status_file_optional;
@@ -35,7 +35,7 @@ use hogman_cli::ops::{
     resolve_connect_target_with_tofu,
 };
 use hogman_cli::state::{ClientStore, open_hot_keychain, open_owner_vault};
-use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
+use hogman_dag::{Ed25519PublicKey, GroupId, StreamProto, derive_pen_transport_key};
 use hogman_hostd::config::{CertStatusFile, ShareCertStatus, save_cert_status_file};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
@@ -1214,14 +1214,10 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     )
     .expect("player must resolve verified listener mcsrv");
     assert_eq!(resolved.service.host_peer_id, host_pk);
-    let resolved_fqdn = resolved.service.game_fqdn.clone().expect("game fqdn");
-    assert_eq!(
-        resolved_fqdn,
-        format!("mcsrv--gamepen.{}", hogman_cli::cli::DEFAULT_PEN_APEX)
-    );
+    assert_eq!(resolved.service.proto, StreamProto::TcpUdp);
     assert_eq!(resolved.service.default_port, Some(backend_port));
 
-    // Start `GameClientTunnel` with busy advisory_default_port (`backend_port` is already bound by
+    // Start `StreamUdpTunnel` with busy advisory_default_port (`backend_port` is already bound by
     // `backend_tcp`!) -> binds ephemeral 127.0.0.1 cleanly!
     let client_hot = open_hot_keychain(&client_dir).unwrap();
     let seed = hogman_cli::ops::load_or_init_master_seed(&client_hot).unwrap();
@@ -1236,12 +1232,13 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     }
 
     // Reject non-loopback `client_addr` fail-closed (#4420)!
-    let bad_tunnel = GameClientTunnel::start_verified(
+    let bad_tunnel = StreamUdpTunnel::start_verified(
         client_ep.clone(),
-        GameTunnelConfig {
-            share_fqdn: resolved_fqdn.clone(),
+        StreamUdpTunnelConfig {
+            service: "mcsrv".to_owned(),
+            gossip_entries_cbor: Vec::new(),
             host_addr: dial_addr.clone(),
-            protocol: GameProtocol::Tcp,
+            proto: StreamProto::TcpUdp,
             local_tcp_port: 0,
             local_udp_port: 0,
             advisory_default_port: resolved.service.default_port,
@@ -1260,12 +1257,13 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
 
     let active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let flag_mon = Arc::clone(&active_flag);
-    let tunnel = GameClientTunnel::start_verified(
+    let tunnel = StreamUdpTunnel::start_verified(
         client_ep.clone(),
-        GameTunnelConfig {
-            share_fqdn: resolved_fqdn.clone(),
+        StreamUdpTunnelConfig {
+            service: "mcsrv".to_owned(),
+            gossip_entries_cbor: Vec::new(),
             host_addr: dial_addr,
-            protocol: GameProtocol::Tcp,
+            proto: StreamProto::TcpUdp,
             local_tcp_port: 0,
             local_udp_port: 0,
             advisory_default_port: resolved.service.default_port,
@@ -1282,7 +1280,7 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
         }),
     )
     .await
-    .expect("GameClientTunnel must start and fall back cleanly when advisory port is busy");
+    .expect("StreamUdpTunnel must start and fall back cleanly when advisory port is busy");
     let bound_tcp = tunnel.local_tcp_addr().unwrap();
     assert!(
         bound_tcp.ip().is_loopback(),

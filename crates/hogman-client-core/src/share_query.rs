@@ -12,8 +12,8 @@ use tracing::warn;
 
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, GameProtocol, GroupId, HOST_SHARES_MIN_GAME_PORT,
-    HostShareKind, LogOp,
+    AuthorityState, Ed25519PublicKey, GroupId, HOST_SHARES_MIN_GAME_PORT, HostShareKind, LogOp,
+    StreamProto,
 };
 use hogman_net::target_validation::is_denied_game_port;
 
@@ -50,19 +50,9 @@ pub struct ResolvedShareRoute {
     pub has_verified_host_metadata: bool,
 }
 
-/// Transport ALPN selected for a unified `hogman connect` service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectAlpn {
-    /// TCP / HTTP-identity tunnel over `ALPN_STREAM` (`hogman-stream/1`).
-    Stream,
-    /// Direct-Only UDP / TCP+UDP tunnel over `ALPN_GAME` (`hogman-game/1`).
-    Game,
-}
-
 /// Verified unified `hogman connect` service discovered from an active host's GMK-encrypted
-/// [`hogman_dag::SignedHostShares`] (`HostShareKind::Stream` for TCP or `HostShareKind::Game`
-/// for UDP / TCP+UDP).
+/// [`hogman_dag::SignedHostShares`] (`HostShareKind::Stream`, covering TCP, UDP, and TCP+UDP
+/// uniformly over `ALPN_STREAM`).
 ///
 /// Strictly separated from [`ResolvedShareRoute`]: requires ONLY active Layer-0
 /// `state.is_host_active(&host_peer_id)` + verified `SignedHostShares` at the current `gmk_epoch`
@@ -73,18 +63,14 @@ pub struct ResolvedConnectService {
     pub host_peer_id: Ed25519PublicKey,
     pub host_handle: Option<String>,
     pub host_device_name: Option<String>,
-    pub proto: GameProtocol,
-    pub alpn: ConnectAlpn,
-    /// `<slug>--<pen_slug>.<pen_apex>` used in `GameBindPreamble` when `alpn == ConnectAlpn::Game`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_fqdn: Option<String>,
+    pub proto: StreamProto,
     /// Validated advisory local bind port (`>= 1024`, non-D-92), when advertised by host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_port: Option<u16>,
     /// Auto-detected HTTP/1.1 identity-header proxy framing (`HostShareKind::Stream` CBOR key `6`).
     pub http_identity: bool,
-    /// `true` when listener forbids relay fallback (`ALPN_GAME` is always `true`; `ALPN_STREAM`
-    /// is `!stream_allow_relay`).
+    /// `true` when listener forbids relay fallback (UDP / TCP+UDP are always `true`; TCP is
+    /// `!stream_allow_relay`).
     pub direct_only: bool,
     pub local_owned: bool,
 }
@@ -275,8 +261,8 @@ pub fn detect_share_slug_conflicts(
 /// 3. Exact host ownership matching Owner `DirectorySnapshot` (always takes precedence) OR
 ///    anti-hijack pinned `SignedHostShares` host (NEVER routing to another host that merely
 ///    holds a valid cert for that slug, failing closed on multi-host unpinned slug collisions
-///    per `#6389` #2, and strictly excluding `HostShareKind::Stream` and `HostShareKind::Game`
-///    which belong exclusively to the `hogman connect` plane).
+///    per `#6389` #2, and strictly excluding `HostShareKind::Stream` which belongs exclusively
+///    to the `hogman connect` plane).
 pub fn resolve_effective_pen_shares(
     state: &AuthorityState,
     rec: &PenClientRecord,
@@ -314,8 +300,8 @@ pub fn resolve_effective_pen_shares(
             }
 
             // Optional metadata enrichment strictly from the SAME owning host's SignedHostShares.
-            // If the owning host explicitly classifies this slug as Game or Stream, exclude it
-            // from the browser HTTPS share plane.
+            // If the owning host explicitly classifies this slug as Stream, exclude it from the
+            // browser HTTPS share plane.
             let matching_host_entry = rec
                 .cached_host_shares
                 .get(&def.host_pubkey)
@@ -409,7 +395,7 @@ pub fn resolve_effective_pen_shares(
     }
 
     // Pass 2: Verified decrypted SignedHostShares enforcing anti-hijack host pinning (#4395).
-    // Strictly skips `HostShareKind::Stream` and `HostShareKind::Game` so listeners NEVER enter
+    // Strictly skips `HostShareKind::Stream` so listeners NEVER enter
     // `LivePenRouteTable`, `BlindConnectProxy`, `NativeHostSnapshot`, or `api.sock` `shares[]`.
     for (&host_pk, entries) in &rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
@@ -484,17 +470,18 @@ pub fn resolve_effective_pen_shares(
     out
 }
 
-/// Resolves ALL advertised `hogman connect` services (`HostShareKind::Stream` for TCP and
-/// `HostShareKind::Game` for UDP / TCP+UDP) for a pen, strictly separate from
+/// Resolves ALL advertised `hogman connect` services (`HostShareKind::Stream`, covering TCP,
+/// UDP, and TCP+UDP uniformly over `ALPN_STREAM`) for a pen, strictly separate from
 /// [`resolve_effective_pen_shares`]:
 ///
 /// 1. Pen must be active (not frozen, pending delete, or quarantined).
 /// 2. Advertising host must be active in verified Layer-0 (`state.is_host_active(&host_pk)`).
 /// 3. Host's `SignedHostShares` pin must match the current `state.gmk_epoch()` (zero stale-epoch
 ///    entries survive GMK rotation).
-/// 4. **ZERO `CertGrant` requirement** (fixes the v0.2.14 `Game` `CertGrant` filter bug).
-/// 5. Validated `default_port` (`>= 1024 && !is_denied_game_port(p)`), exact `game_proto` on
-///    `Game` entries, and deterministic sorting by `(slug, host_peer_id)`.
+/// 4. **ZERO `CertGrant` requirement**.
+/// 5. Validated `default_port` (`>= 1024 && !is_denied_game_port(p)`), exact `stream_proto`
+///    (omitted => `StreamProto::Tcp`, `2 => Udp`, `3 => TcpUdp`), and deterministic sorting by
+///    `(slug, host_peer_id)`.
 pub fn resolve_effective_connect_services(
     state: &AuthorityState,
     rec: &PenClientRecord,
@@ -532,48 +519,22 @@ pub fn resolve_effective_connect_services(
             if entry.validate().is_err() {
                 continue;
             }
+            let Some(proto) = entry.effective_stream_proto() else {
+                continue;
+            };
             let valid_default_port = entry
                 .default_port
                 .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p));
-            let svc = match entry.kind {
-                HostShareKind::Stream => ResolvedConnectService {
-                    slug: entry.slug.clone(),
-                    host_peer_id: host_pk,
-                    host_handle: host_handle.clone(),
-                    host_device_name: host_device_name.clone(),
-                    proto: GameProtocol::Tcp,
-                    alpn: ConnectAlpn::Stream,
-                    game_fqdn: None,
-                    default_port: valid_default_port,
-                    http_identity: entry.stream_http_identity,
-                    direct_only: !entry.stream_allow_relay,
-                    local_owned,
-                },
-                HostShareKind::Game => {
-                    let Some(proto) = entry.game_proto else {
-                        continue;
-                    };
-                    let Ok(label) = ShareLabel::new(&entry.slug, &rec.pen_slug) else {
-                        continue;
-                    };
-                    let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
-                        continue;
-                    };
-                    ResolvedConnectService {
-                        slug: entry.slug.clone(),
-                        host_peer_id: host_pk,
-                        host_handle: host_handle.clone(),
-                        host_device_name: host_device_name.clone(),
-                        proto,
-                        alpn: ConnectAlpn::Game,
-                        game_fqdn: Some(fqdn),
-                        default_port: valid_default_port,
-                        http_identity: false,
-                        direct_only: true,
-                        local_owned,
-                    }
-                }
-                HostShareKind::Web | HostShareKind::Folder => continue,
+            let svc = ResolvedConnectService {
+                slug: entry.slug.clone(),
+                host_peer_id: host_pk,
+                host_handle: host_handle.clone(),
+                host_device_name: host_device_name.clone(),
+                proto,
+                default_port: valid_default_port,
+                http_identity: entry.stream_http_identity,
+                direct_only: !entry.stream_allow_relay,
+                local_owned,
             };
             resolved.insert((entry.slug.clone(), host_pk), svc);
         }
@@ -582,15 +543,16 @@ pub fn resolve_effective_connect_services(
     resolved.into_values().collect()
 }
 
-/// Resolves all advertised TCP `ALPN_STREAM` services (`HostShareKind::Stream = 4`) for a pen
-/// (used by `api.sock` / `dial.sock`).
+/// Resolves all advertised TCP `ALPN_STREAM` services (`HostShareKind::Stream = 4` with
+/// `proto == StreamProto::Tcp`) for a pen (used by `api.sock` / `dial.sock`, enforcing `RT-15`
+/// split custody so UDP/TCP+UDP listeners never appear as raw TCP dial endpoints).
 pub fn resolve_effective_stream_services(
     state: &AuthorityState,
     rec: &PenClientRecord,
 ) -> Vec<ResolvedStreamService> {
     resolve_effective_connect_services(state, rec)
         .into_iter()
-        .filter(|s| s.alpn == ConnectAlpn::Stream)
+        .filter(|s| s.proto == StreamProto::Tcp)
         .map(|s| ResolvedStreamService {
             slug: s.slug,
             host_peer_id: s.host_peer_id,

@@ -40,13 +40,7 @@ use super::{
     load_verified_pen_gmk, resolve_pen,
 };
 
-/// Default local `0600` `shares.json` path for a pen on this host.
-pub fn default_shares_file_path(state_dir: &Path, group_id: &GroupId) -> PathBuf {
-    state_dir
-        .join("pens")
-        .join(group_id.to_hex())
-        .join("shares.json")
-}
+pub use hogman_client_core::share_query::default_shares_file_path;
 
 /// Default local `0600` `hostd.pid` path paired with `shares_file`.
 pub fn default_hostd_pid_path(shares_file: &Path) -> PathBuf {
@@ -118,7 +112,7 @@ pub struct RemoveHostShareOutcome {
     pub hostd_signal_note: Option<String>,
 }
 
-pub(crate) fn build_merged_host_share_entries(
+pub fn build_merged_host_share_entries(
     shares_file: Option<&LocalSharesFile>,
     streams_file: Option<&LocalStreamsFile>,
 ) -> anyhow::Result<Vec<HostShareEntry>> {
@@ -210,7 +204,7 @@ pub(crate) fn build_merged_host_share_entries(
 /// Never opens `OwnerKeyVault` or touches `sk_owner` on any code path. When `require_host_active`
 /// is `false` (e.g. a client-only pen declaring only persistent `dials`), succeeds without
 /// requiring `state.is_host_active(&rec.device_pubkey)`.
-pub(crate) async fn load_verified_host_context_hot_only(
+pub async fn load_verified_host_context_hot_only(
     store: &mut ClientStore,
     keychain: &dyn HotKeychainStore,
     pen_slug: &str,
@@ -2783,4 +2777,214 @@ pub async fn auto_republish_local_host_shares_for_sync(
             commit_auto_republish_local_host_shares(store, state, &prepared)
         }
     }
+}
+
+/// Infers [`PublishShareTarget`] (Web or Folder) from positional `<target>`.
+pub fn infer_publish_target(raw_target: &str) -> anyhow::Result<PublishShareTarget> {
+    infer_publish_target_inner(raw_target, None)
+}
+
+/// Lexically resolves a folder share target against `base_dir` without calling
+/// `std::fs::canonicalize` (preserving symlink checks in `validate_folder_target`) and without
+/// creating any directories. Rejects interior NUL bytes and any `..` parent directory components
+/// fail-closed before joining.
+fn resolve_cli_folder_target(raw: &str, base_dir: &Path) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+
+    if raw.contains('\0') {
+        bail!(
+            "folder target '{}' must not contain NUL bytes",
+            hogman_client_core::sanitize_cli_display(raw)
+        );
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "folder target '{}' must not contain '..' parent directory components",
+            hogman_client_core::sanitize_cli_display(raw)
+        );
+    }
+
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base_dir.join(raw_path)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!(
+                    "folder target '{}' must not contain '..' parent directory components",
+                    hogman_client_core::sanitize_cli_display(raw)
+                );
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(comp.as_os_str());
+            }
+        }
+    }
+    if !normalized.is_absolute() {
+        bail!(
+            "folder target '{}' could not be resolved to an absolute path",
+            hogman_client_core::sanitize_cli_display(raw)
+        );
+    }
+    Ok(normalized)
+}
+
+/// Testable variant of [`infer_publish_target`] resolving relative folder paths against `base_dir`.
+pub fn infer_publish_target_with_base_dir(
+    raw_target: &str,
+    base_dir: &Path,
+) -> anyhow::Result<PublishShareTarget> {
+    infer_publish_target_inner(raw_target, Some(base_dir))
+}
+
+fn infer_publish_target_inner(
+    raw_target: &str,
+    base_dir_override: Option<&Path>,
+) -> anyhow::Result<PublishShareTarget> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        bail!("share target must not be empty");
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(PublishShareTarget::Web {
+            url: trimmed.to_owned(),
+            tls_pin: None,
+        });
+    }
+
+    // Bare `host:port` web target (e.g. `127.0.0.1:2283`, `[::1]:8080`, `localhost:3000`).
+    if is_bare_host_port(trimmed) {
+        let normalized_url = format!("http://{trimmed}");
+        return Ok(PublishShareTarget::Web {
+            url: normalized_url,
+            tls_pin: None,
+        });
+    }
+
+    // Folder share detection (excluding other URL schemes such as `ftp://` or `ws://`).
+    let is_url_like = trimmed.contains("://");
+    let has_path_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let is_dot_ref = trimmed == "." || trimmed == "..";
+    if !is_url_like {
+        let resolve_base_dir = || -> anyhow::Result<PathBuf> {
+            match base_dir_override {
+                Some(dir) => Ok(dir.to_path_buf()),
+                None => std::env::current_dir().context(
+                    "failed determining current working directory to resolve relative folder target",
+                ),
+            }
+        };
+        if Path::new(trimmed).is_absolute() || has_path_sep || is_dot_ref {
+            let base_dir = if Path::new(trimmed).is_absolute() {
+                PathBuf::new()
+            } else {
+                resolve_base_dir()?
+            };
+            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
+            if let Err(err) = std::fs::symlink_metadata(&resolved)
+                && err.kind() == std::io::ErrorKind::NotFound
+            {
+                bail!(
+                    "folder '{}' does not exist",
+                    hogman_client_core::sanitize_cli_display(trimmed)
+                );
+            }
+            return Ok(PublishShareTarget::Folder {
+                root_dir: resolved,
+            });
+        }
+
+        let base_dir = resolve_base_dir()?;
+        let candidate = base_dir.join(trimmed);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
+            return Ok(PublishShareTarget::Folder {
+                root_dir: resolved,
+            });
+        }
+    }
+
+    bail!(
+        "could not infer share type for target '{}': pass an http(s):// URL, host:port, or existing directory path (for raw TCP/UDP ports or game servers, use `hogman listen`)",
+        hogman_client_core::sanitize_cli_display(trimmed)
+    )
+}
+
+fn is_bare_host_port(s: &str) -> bool {
+    if s.parse::<std::net::SocketAddr>().is_ok() {
+        return true;
+    }
+    if let Some((host, port_str)) = s.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+        && !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+/// Exact locked one-time Certificate-Log visibility notice printed to stderr on a host's
+/// first HTTPS (`Web`/`Folder`) share in a pen (`v0.2.15` §3.6, `#6417`/`#6418`/`#6420`).
+pub fn format_ct_log_visibility_notice(fqdn: &str) -> String {
+    format!(
+        "Note: HTTPS share names like {} appear in public certificate logs. Share contents stay encrypted between viewers and your device.",
+        hogman_client_core::sanitize_cli_display(fqdn)
+    )
+}
+
+/// Checks whether a pen had zero existing local HTTPS (`Web`/`Folder`) shares BEFORE a share
+/// write and has not yet shown the one-time CT-log notice.
+pub fn should_emit_ct_log_notice_before_write(
+    store: &ClientStore,
+    state_dir: &Path,
+    group_id: &GroupId,
+) -> bool {
+    let Some(rec) = store.get_pen(group_id) else {
+        return false;
+    };
+    if rec.ct_log_notice_shown {
+        return false;
+    }
+    let shares_path = default_shares_file_path(state_dir, group_id);
+    let had_https = load_local_shares_file_optional(&shares_path)
+        .ok()
+        .flatten()
+        .is_some_and(|file| {
+            file.shares
+                .iter()
+                .any(|s| matches!(s.kind, LocalShareKind::Web | LocalShareKind::Folder))
+        });
+    !had_https
+}
+
+/// Prints the one-time CT-log notice to stderr (never in `--json` mode) and atomically marks
+/// `rec.ct_log_notice_shown = true`.
+pub fn emit_ct_log_notice_once(
+    store: &mut ClientStore,
+    group_id: &GroupId,
+    fqdn: &str,
+    json: bool,
+) {
+    if json {
+        return;
+    }
+    eprintln!("{}", format_ct_log_visibility_notice(fqdn));
+    let _ = store.mutate_pen_atomic(group_id, |rec| {
+        rec.ct_log_notice_shown = true;
+        Ok(())
+    });
 }

@@ -2275,7 +2275,7 @@ struct PoboxTuiFixture {
     ek_recovery: hogman_dag::HybridKemPublicKey,
     group_id: hogman_dag::GroupId,
     registry_url: url::Url,
-    mock: std::sync::Arc<std::sync::Mutex<crate::ops::pobox_door::tests::MockState>>,
+    mock: std::sync::Arc<std::sync::Mutex<hogman_test_support::pobox_door_mock::MockState>>,
     _server: tokio::task::JoinHandle<()>,
 }
 
@@ -2296,7 +2296,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         sign_device_pop, sign_genesis_freshness_attestation, sign_pen_slug_binding, wrap_gmk,
     };
 
-    use crate::ops::pobox_door::tests::{MockState, spawn_mock_registry};
+    use hogman_test_support::pobox_door_mock::{MockState, spawn_mock_registry};
     use crate::ops::{
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
         store_owner_secret_key, store_pen_gmk, unix_now_secs,

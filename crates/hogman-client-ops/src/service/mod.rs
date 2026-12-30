@@ -19,7 +19,7 @@ pub use hogman_client_core::windows_acl;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use windows_acl::verify_windows_staging_dir_acl;
+pub use windows_acl::verify_windows_staging_dir_acl;
 pub use windows_acl::{
     WINDOWS_FORBIDDEN_WRITE_MASK, WINDOWS_TRUSTED_INSTALLER_SID, strip_windows_verbatim_prefix,
     strip_windows_verbatim_prefix_str, verify_windows_sddl_security,
@@ -173,7 +173,7 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Formats a timeout duration cleanly for user-facing diagnostics (e.g. `30s`, `150ms`).
-pub(crate) fn format_timeout_duration(timeout: Duration) -> String {
+pub fn format_timeout_duration(timeout: Duration) -> String {
     if timeout.as_secs() > 0 && timeout.subsec_millis() == 0 {
         format!("{}s", timeout.as_secs())
     } else {
@@ -289,7 +289,7 @@ impl SystemCommandRunner {
 /// Executes a pre-configured `std::process::Command` with `Stdio::null()` stdin, bounded
 /// stdout/stderr pipe drains (`MAX_COMMAND_OUTPUT_BYTES`), and a hard wall-clock `timeout`
 /// (killing and reaping the child process if it exceeds `timeout`).
-pub(crate) fn run_std_command_bounded(
+pub fn run_std_command_bounded(
     cmd: &mut std::process::Command,
     timeout: Duration,
 ) -> io::Result<CmdOutput> {
@@ -489,7 +489,7 @@ pub struct ServiceUninstallOutcome {
 }
 
 /// Rejects NUL or any ASCII control characters (`\r`, `\n`, `< 0x20`, `0x7f`) in interpolated strings.
-pub(crate) fn validate_no_control_chars(label: &str, value: &str) -> anyhow::Result<()> {
+pub fn validate_no_control_chars(label: &str, value: &str) -> anyhow::Result<()> {
     if value.is_empty() {
         bail!("{label} must not be empty");
     }
@@ -500,7 +500,7 @@ pub(crate) fn validate_no_control_chars(label: &str, value: &str) -> anyhow::Res
 }
 
 /// Rejects NUL or ASCII control characters in a UTF-8 path and returns its string form.
-pub(crate) fn path_to_safe_utf8<'a>(label: &str, path: &'a Path) -> anyhow::Result<&'a str> {
+pub fn path_to_safe_utf8<'a>(label: &str, path: &'a Path) -> anyhow::Result<&'a str> {
     let s = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{label} path must be valid UTF-8"))?;
@@ -510,7 +510,7 @@ pub(crate) fn path_to_safe_utf8<'a>(label: &str, path: &'a Path) -> anyhow::Resu
 
 /// Resolves an arbitrary path to a clean absolute path without requiring the final component
 /// to exist yet (canonicalizing the deepest existing ancestor).
-pub(crate) fn resolve_clean_absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
+pub fn resolve_clean_absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -789,7 +789,7 @@ fn verify_executable_binary_non_unix(raw_path: &Path) -> anyhow::Result<PathBuf>
 
 /// Creates missing components of `dir` without loosening permissions on pre-existing directories,
 /// refusing symlinks or non-directories along created segments.
-pub(crate) fn create_dir_all_with_mode(dir: &Path, create_mode: u32) -> anyhow::Result<()> {
+pub fn create_dir_all_with_mode(dir: &Path, create_mode: u32) -> anyhow::Result<()> {
     if dir == Path::new(".") || dir == Path::new("/") {
         return Ok(());
     }
@@ -843,7 +843,7 @@ pub(crate) fn create_dir_all_with_mode(dir: &Path, create_mode: u32) -> anyhow::
 
 /// Atomically writes `bytes` to `target` with `O_NOFOLLOW`, owner verification, regular-file
 /// verification, explicit mode enforcement, CSPRNG temp staging, and parent directory `fsync`.
-pub(crate) fn atomic_write_verified_file(
+pub fn atomic_write_verified_file(
     target: &Path,
     bytes: &[u8],
     file_mode: u32,
@@ -1133,7 +1133,7 @@ pub fn remove_stale_sibling_hostd_binary(hogman_binary: &Path) -> anyhow::Result
 
 /// Safely removes an existing regular file owned by the current user, refusing symlinks,
 /// directories, or foreign-owned files. Returns `Ok(true)` if removed, `Ok(false)` if absent.
-pub(crate) fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool> {
+pub fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool> {
     match std::fs::symlink_metadata(target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {

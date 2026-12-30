@@ -531,7 +531,7 @@ pub fn inspect_pending_restore_for_handle(
 /// Layer-0 `state` but missing from `hydrated.snapshot.members`, inserts its profile and calls
 /// `publish_directory_with_state`, updating `hydrated` in place and returning `Ok(Some(dir_seq))`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn backfill_join_drop_directory_if_missing(
+pub async fn backfill_join_drop_directory_if_missing(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     client: &RegistryClient,
@@ -967,7 +967,7 @@ pub async fn approve_pobox_join_drop(
 /// `hydrated.snapshot.members`, inherits the owner's handle (and `member_id` if present),
 /// checks defense-in-depth against `retired_handles`, and publishes `PUT /directory`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn backfill_owner_own_device_directory_if_missing(
+pub async fn backfill_owner_own_device_directory_if_missing(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     client: &RegistryClient,

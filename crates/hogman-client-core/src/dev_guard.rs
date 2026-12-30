@@ -332,14 +332,6 @@ pub fn is_pinned_prod_signing_key_with_pins(raw: &str, pins: ReleasePinRefs<'_>)
     false
 }
 
-/// Returns `true` iff `raw` matches any registered production signing public key pin.
-pub fn is_pinned_prod_signing_key(raw: &str) -> bool {
-    match REGISTERED_RELEASE_PINS.get() {
-        Some(&pins) => is_pinned_prod_signing_key_with_pins(raw, pins),
-        None => false,
-    }
-}
-
 /// Rejects any server-provided signing key or public key that matches a production release or
 /// promotion signing key pin in `pins` (`#5781`).
 pub fn check_not_prod_signing_key_with_pins(

@@ -226,13 +226,13 @@ async fn load_latest_state_for_mutation(
 /// supplied, compares against it; otherwise uses the verified local authority log (falling back
 /// to `rec.pk_owner`) so a retired `sk_owner` post-`RotateOwner` is handled consistently before
 /// and after confirmation prompts.
-pub(crate) fn ensure_not_pen_owner_for_leave(
+pub fn ensure_not_pen_owner_for_leave(
     store: &ClientStore,
     owner_vault: &dyn crate::state::OwnerKeyVaultStore,
     rec: &PenClientRecord,
     fetched_pk_owner: Option<Ed25519PublicKey>,
 ) -> anyhow::Result<()> {
-    let slug = crate::cli::sanitize_cli_display(&rec.pen_slug);
+    let slug = hogman_client_core::sanitize_cli_display(&rec.pen_slug);
     let info = owner_vault.inspect_owner_state(rec.group_id)?;
     if let Some(ref err) = info.staged_sk_error {
         bail!("cannot verify local pending owner key for pen '{slug}': {err}");

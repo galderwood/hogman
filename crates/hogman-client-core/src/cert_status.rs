@@ -1,4 +1,4 @@
-//! Strict `0600` `O_NOFOLLOW` owner-UID validated reader and async poller for `hogman-hostd`'s
+//! Strict `0600` `O_NOFOLLOW` owner-UID validated reader and async poller for
 //! `cert_status.json` (`#4441`, `#4442`, `#4447`, `#4450`).
 //!
 //! Shared schema types and D-56 sanitizers live in [`hogman_net::cert_status`] and are
@@ -14,11 +14,11 @@ pub use hogman_net::cert_status::{
     sanitize_rate_limit_scope,
 };
 
-use super::local_shares_io::read_strict_owner_file_optional;
+use crate::state::read_strict_owner_file_optional;
 
 /// Loads and validates `cert_status.json` strictly enforcing `0600`/`0400`, `O_NOFOLLOW`,
-/// owner UID == current effective UID, size bound (`<= 256 KiB`), `version == 1`, and
-/// D-56 sanitization of every entry. Returns `Ok(None)` strictly on `ENOENT`.
+/// ancestor symlink refusal, owner UID == current effective UID, size bound (`<= 256 KiB`),
+/// `version == 1`, and D-56 sanitization of every entry. Returns `Ok(None)` strictly on `ENOENT`.
 pub fn load_cert_status_file_optional(path: &Path) -> anyhow::Result<Option<CertStatusFile>> {
     let Some(raw) = read_strict_owner_file_optional(path, MAX_CERT_STATUS_FILE_BYTES)? else {
         return Ok(None);

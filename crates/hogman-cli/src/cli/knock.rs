@@ -2615,7 +2615,7 @@ mod tests {
         owner_dir: LocalTestDir,
         sk_owner: Ed25519SecretKey,
         registry_url: Url,
-        mock: std::sync::Arc<std::sync::Mutex<crate::ops::pobox_door::tests::MockState>>,
+        mock: std::sync::Arc<std::sync::Mutex<hogman_test_support::pobox_door_mock::MockState>>,
         _server: tokio::task::JoinHandle<()>,
     }
 
@@ -2721,13 +2721,13 @@ mod tests {
         let state = hogman_dag::AuthorityState::from_genesis(genesis.clone()).unwrap();
         let signed_dir =
             SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &dir_snap).unwrap();
-        let mock = Arc::new(Mutex::new(crate::ops::pobox_door::tests::MockState {
+        let mock = Arc::new(Mutex::new(hogman_test_support::pobox_door_mock::MockState {
             entries: vec![(1, genesis)],
             directory_cbor: Some(signed_dir.to_canonical_cbor().unwrap()),
             ..Default::default()
         }));
         let (registry_url, server) =
-            crate::ops::pobox_door::tests::spawn_mock_registry(Arc::clone(&mock)).await;
+            hogman_test_support::pobox_door_mock::spawn_mock_registry(Arc::clone(&mock)).await;
 
         let mut rec = crate::state::PenClientRecord::new_active(
             group_id,
@@ -3517,7 +3517,7 @@ mod tests {
         state_dir: &std::path::Path,
         slug: &str,
     ) -> (
-        std::sync::Arc<std::sync::Mutex<crate::ops::pobox_door::tests::MockState>>,
+        std::sync::Arc<std::sync::Mutex<hogman_test_support::pobox_door_mock::MockState>>,
         tokio::task::JoinHandle<()>,
     ) {
         use hogman_dag::{
@@ -3616,13 +3616,13 @@ mod tests {
         let state = hogman_dag::AuthorityState::from_genesis(genesis.clone()).unwrap();
         let signed_dir =
             SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &dir_snap).unwrap();
-        let mock = Arc::new(Mutex::new(crate::ops::pobox_door::tests::MockState {
+        let mock = Arc::new(Mutex::new(hogman_test_support::pobox_door_mock::MockState {
             entries: vec![(1, genesis)],
             directory_cbor: Some(signed_dir.to_canonical_cbor().unwrap()),
             ..Default::default()
         }));
         let (registry_url, server) =
-            crate::ops::pobox_door::tests::spawn_mock_registry(Arc::clone(&mock)).await;
+            hogman_test_support::pobox_door_mock::spawn_mock_registry(Arc::clone(&mock)).await;
 
         let mut rec = crate::state::PenClientRecord::new_active(
             group_id,

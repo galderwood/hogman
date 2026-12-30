@@ -40,6 +40,7 @@ data-encoding.workspace = true
 hex.workspace = true
 hogman-acme.workspace = true
 hogman-client-core.workspace = true
+hogman-client-ops.workspace = true
 hogman-dag.workspace = true
 hogman-hostd = { path = "../hogman-hostd" }
 hogman-net = { workspace = true, features = ["portmapper"] }
@@ -81,4 +82,6 @@ hogman-win-proc.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+hogman-client-ops = { workspace = true, features = ["test-support"] }
+hogman-test-support.workspace = true
 rcgen.workspace = true

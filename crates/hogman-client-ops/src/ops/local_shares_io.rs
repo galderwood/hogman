@@ -37,7 +37,7 @@ pub fn save_local_shares_file(path: &Path, file_data: &LocalSharesFile) -> anyho
 /// `flock` on sibling `<pid_path>.lock`).
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StandaloneHostdStatus {
+pub enum StandaloneHostdStatus {
     NotRunning,
     Running {
         pid: u32,
@@ -52,7 +52,7 @@ pub(crate) enum StandaloneHostdStatus {
 /// Returns `Ok(StandaloneHostdStatus::NotRunning)` when either `<pid_path>` or `<pid_path>.lock`
 /// is missing or unlocked. Fails closed on symlinks, unsafe permissions, or foreign ownership.
 #[cfg(unix)]
-pub(crate) fn probe_standalone_hostd_live(pid_path: &Path) -> anyhow::Result<StandaloneHostdStatus> {
+pub fn probe_standalone_hostd_live(pid_path: &Path) -> anyhow::Result<StandaloneHostdStatus> {
     let Some(raw) = read_strict_owner_file_optional(pid_path, MAX_HOSTD_PID_FILE_BYTES)? else {
         return Ok(StandaloneHostdStatus::NotRunning);
     };
@@ -187,7 +187,7 @@ pub fn signal_hostd_sighup_with_state_dir(
 ) -> anyhow::Result<HostdSignalOutcome> {
     let Some(raw) = read_strict_owner_file_optional(pid_path, MAX_HOSTD_PID_FILE_BYTES)? else {
         if let Some(dir) = state_dir
-            && crate::daemon::is_daemon_running(dir)
+            && crate::lock_log::is_daemon_running(dir)
         {
             return Ok(HostdSignalOutcome {
                 signaled: false,

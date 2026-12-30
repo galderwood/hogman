@@ -53,19 +53,15 @@ pub use cert_status::{
     compute_retry_wait_minutes, default_cert_status_path, load_cert_status_file_optional,
     poll_share_cert_status, sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
-pub(crate) use directory::load_or_hydrate_directory;
 pub use directory::{
     AddShareOutcome, AssignShareOutcome, CancelRestoreMemberOutcome, ExistingMemberHostSummary,
-    ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome,
-    RestoreMemberOutcome, RestoreMemberPlan, SetPenPolicyOutcome, SetPenRelaysOutcome,
-    UpgradeFormatMemberGroup, UpgradePenFormatOutcome, UpgradePenFormatPlan, add_share,
-    assign_share, cancel_restore_member, generate_nonzero_member_id, generate_unique_member_id,
-    list_shares, plan_restore_member, plan_upgrade_pen_format, publish_directory,
-    reconcile_retired_handles_with_state, remove_share, rename_member, restore_member,
-    set_pen_members_can_host, set_pen_relays, upgrade_pen_format,
-};
-pub(crate) use host_shares::{
-    build_merged_host_share_entries, load_verified_host_context_hot_only,
+    HydratedDirectory, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome,
+    RenameMemberOutcome, RestoreMemberOutcome, RestoreMemberPlan, SetPenPolicyOutcome,
+    SetPenRelaysOutcome, UpgradeFormatMemberGroup, UpgradePenFormatOutcome, UpgradePenFormatPlan,
+    add_share, assign_share, cancel_restore_member, generate_nonzero_member_id,
+    generate_unique_member_id, list_shares, load_or_hydrate_directory, plan_restore_member,
+    plan_upgrade_pen_format, publish_directory, reconcile_retired_handles_with_state, remove_share,
+    rename_member, restore_member, set_pen_members_can_host, set_pen_relays, upgrade_pen_format,
 };
 pub use host_shares::{
     AutoRepublishHostSharesOutcome, AutoRepublishHostSharesPlan, PreparedAutoRepublishHostShares,
@@ -73,11 +69,13 @@ pub use host_shares::{
     PublishHostStreamRequest, PublishHostdSharesOutcome, PublishHostdSharesRequest,
     PublishShareTarget, PublishedHostdShareSummary, RemoveHostShareOutcome,
     RemoveHostStreamOutcome, auto_republish_local_host_shares_for_sync,
-    commit_auto_republish_local_host_shares, compute_host_share_entries_hash,
-    default_hostd_pid_path, default_shares_file_path, prepare_auto_republish_local_host_shares,
-    publish_host_share, publish_host_stream_service, publish_host_stream_service_with_validator,
-    publish_hostd_shares, remove_host_share, remove_host_stream_service,
-    restore_host_streams_file,
+    build_merged_host_share_entries, commit_auto_republish_local_host_shares,
+    compute_host_share_entries_hash, default_hostd_pid_path, default_shares_file_path,
+    emit_ct_log_notice_once, format_ct_log_visibility_notice, infer_publish_target,
+    infer_publish_target_with_base_dir, load_verified_host_context_hot_only,
+    prepare_auto_republish_local_host_shares, publish_host_share, publish_host_stream_service,
+    publish_host_stream_service_with_validator, publish_hostd_shares, remove_host_share,
+    remove_host_stream_service, restore_host_streams_file, should_emit_ct_log_notice_before_write,
 };
 pub use hostd_config::{
     DEFAULT_ACME_NS1_URL, InitHostdConfigOutcome, InitHostdConfigRequest,
@@ -91,7 +89,7 @@ pub use hogman_hostd::config::{
     default_streams_file_path,
 };
 #[cfg(unix)]
-pub(crate) use local_shares_io::{StandaloneHostdStatus, probe_standalone_hostd_live};
+pub use local_shares_io::{StandaloneHostdStatus, probe_standalone_hostd_live};
 pub use local_shares_io::{
     DAEMON_AUTO_RELOAD_NOTE, HostdRuntimeModeFile, HostdSignalOutcome,
     load_local_shares_file_optional, pid_lock_path, pid_mode_path, save_local_shares_file,
@@ -101,8 +99,8 @@ pub use membership::{
     KickDeviceOutcome, PreparedKickState, format_device_fingerprint, kick_device, kick_devices,
     kick_devices_checked, prepare_kick_state_with_owner_info,
 };
-pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
-pub(crate) use server::device_name_matches_query;
+pub use pen_lifecycle::ensure_not_pen_owner_for_leave;
+pub use server::device_name_matches_query;
 pub use pen_lifecycle::{
     ActiveSubscriptionBlocked, CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome,
     PenDeleteSummary, execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete,
@@ -139,15 +137,15 @@ pub use share_target_validation::{
     LocalSharesFile, TargetValidationPolicy, is_denied_game_port, validate_folder_target,
     validate_game_port, validate_game_target, validate_web_target,
 };
-pub(crate) use sync::prepare_pen_sync_with_cache;
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
     PHASE_B_IDENTITY_UPGRADE_MSG, PreparedPenSync, SyncPenOutcome, apply_pen_sync_result,
     apply_pen_sync_result_split, decrypt_latest_directory,
     fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
-    map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
-    sync_authority_state_from_registry_with_local, sync_owner_log_or_local, sync_pen_once,
+    map_canonical_cbor_upgrade_error, prepare_pen_sync, prepare_pen_sync_with_cache,
+    sync_authority_state_from_registry, sync_authority_state_from_registry_with_local,
+    sync_owner_log_or_local, sync_pen_once,
 };
 pub use wake_http::{
     InlineWakeNotice, LiveWakeHttpExecutor, WAKE_CONNECT_TIMEOUT, WAKE_RETRY_AFTER_DEFAULT_SECS,
@@ -362,7 +360,7 @@ pub fn delete_pending_owner_secret_key(
 
 /// Ensures an Owner-published [`DirectorySnapshot`] preserves or populates `owner_ek` matching
 /// Layer-0 `state.owner_ek_hash()` whenever available on an Owner device.
-pub(crate) fn ensure_owner_ek_on_directory(
+pub fn ensure_owner_ek_on_directory(
     keychain: &dyn OwnerKeyVaultStore,
     state: &AuthorityState,
     snapshot: &mut DirectorySnapshot,

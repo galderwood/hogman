@@ -330,3 +330,229 @@ pub fn extract_recent_gossip_cbor(state: &AuthorityState, max_entries: usize) ->
     selected.reverse();
     selected
 }
+
+#[cfg(test)]
+mod live_route_table_tests {
+    use super::*;
+    use crate::state::PenClientRecord;
+    use hogman_dag::{
+        DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, GrantId, HostShareEntry, HostShareKind, HostSharesPayload,
+        HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+        UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_and_sign_host_shares,
+        encrypt_directory, sign_acme_root_grant, sign_device_pop,
+        sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    fn make_test_pen_with_host(now: i64, with_grant: bool) -> (AuthorityState, PenClientRecord, Ed25519SecretKey, Gmk) {
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let host_kp = HybridKemKeyPair::generate().unwrap();
+        let host_ek = host_kp.public_key().unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let dir = DirectorySnapshot {
+            pen_name: "Test Pen".to_owned(),
+            pen_slug: "testpen".to_owned(),
+            members: BTreeMap::from([(
+                host_pk,
+                MemberProfile {
+                    handle: "alice".to_owned(),
+                    device_name: "box-a".to_owned(),
+                    member_id: None,
+                },
+            )]),
+            ..Default::default()
+        };
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery,
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek.clone(),
+                initial_device_pop: sign_device_pop(&host_sk, &group_id, &host_ek).unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &sk_owner.public_key(),
+                    &dir,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    now - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+        if with_grant {
+            let grant_id = GrantId::generate().unwrap();
+            let expires_at_unix = now + 90 * 86_400;
+            let grant = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 2,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                    grant_id,
+                    host_pubkey: host_pk,
+                    expires_at_unix,
+                    ns1_grant_sig: sign_acme_root_grant(
+                        &sk_owner,
+                        &group_id,
+                        1,
+                        &grant_id,
+                        &host_pk,
+                        expires_at_unix,
+                    ),
+                }),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(grant, None).unwrap();
+        }
+        let rec = PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            "testpen".to_owned(),
+            "pens.example".to_owned(),
+            host_pk,
+            sk_owner.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.example").unwrap(),
+            Vec::new(),
+            Some(dir),
+        );
+        (state, rec, host_sk, gmk)
+    }
+
+    #[test]
+    fn live_pen_route_table_isolates_stream_and_game_shares_from_alpn_web() {
+        let now = crate::ops::unix_now_secs();
+        let (state, mut rec, host_sk, gmk) = make_test_pen_with_host(now, true);
+        let host_pk = host_sk.public_key();
+        let signed = encrypt_and_sign_host_shares(
+            &gmk,
+            &host_sk,
+            &HostSharesPayload {
+                group_id: state.group_id(),
+                host_pubkey: host_pk,
+                gmk_epoch: state.gmk_epoch(),
+                shares_seq: 1,
+                shares: vec![
+                    HostShareEntry {
+                        slug: "app".to_owned(),
+                        kind: HostShareKind::Web,
+                        display_name: Some("App".to_owned()),
+                        game_proto: None,
+                        default_port: None,
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
+                    },
+                    HostShareEntry {
+                        slug: "minecraft".to_owned(),
+                        kind: HostShareKind::Game,
+                        display_name: None,
+                        game_proto: Some(GameProtocol::TcpUdp),
+                        default_port: Some(25565),
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
+                    },
+                    HostShareEntry {
+                        slug: "tickets".to_owned(),
+                        kind: HostShareKind::Stream,
+                        display_name: None,
+                        game_proto: None,
+                        default_port: None,
+                        stream_http_identity: true,
+                        stream_allow_relay: false,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        crate::ops::apply_fetched_host_shares_and_pins(
+            &state,
+            1,
+            1,
+            &mut rec,
+            &gmk,
+            vec![signed],
+            now,
+        )
+        .unwrap();
+
+        let live_rt = LivePenRouteTable::from_verified_state(&state, &rec, HashMap::new(), now);
+        assert!(
+            live_rt
+                .resolve_at(&ShareLabel::new("app", "testpen").unwrap(), now)
+                .is_some(),
+            "Web share must resolve over ALPN_WEB"
+        );
+        assert!(
+            live_rt
+                .resolve_at(&ShareLabel::new("tickets", "testpen").unwrap(), now)
+                .is_none(),
+            "LivePenRouteTable must NEVER resolve Stream slug"
+        );
+        assert!(
+            live_rt
+                .resolve_at(&ShareLabel::new("minecraft", "testpen").unwrap(), now)
+                .is_none(),
+            "LivePenRouteTable must NEVER resolve Game share over ALPN_WEB"
+        );
+    }
+}

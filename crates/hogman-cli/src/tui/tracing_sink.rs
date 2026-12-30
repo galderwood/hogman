@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
+
+pub use hogman_client_core::is_tui_active;
 
 use crate::daemon::RotatingDaemonLog;
 
@@ -17,7 +19,6 @@ pub const TUI_LOG_CHANNEL_CAPACITY: usize = 256;
 /// Hard per-event buffer cap (`16 KiB`) for [`TuiAwareWriter`] (`CC-08`, `D-56`).
 pub const MAX_TRACING_EVENT_BYTES: usize = 16 * 1024;
 
-static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TUI_LOG_TX: OnceLock<Mutex<Option<mpsc::Sender<String>>>> = OnceLock::new();
 static TUI_LOG_DROPPED: AtomicUsize = AtomicUsize::new(0);
 static TUI_LOG_DROPPED_DELTA: AtomicUsize = AtomicUsize::new(0);
@@ -44,11 +45,6 @@ pub fn deactivate_daemon_log_sink() {
     *slot = None;
 }
 
-/// Returns `true` while the interactive VT100 TUI owns the alternate screen.
-pub fn is_tui_active() -> bool {
-    TUI_ACTIVE.load(Ordering::Acquire)
-}
-
 /// Returns the total number of tracing events dropped due to a full TUI channel since the
 /// current TUI sink was activated.
 pub fn tui_tracing_dropped_count() -> usize {
@@ -66,12 +62,12 @@ pub fn activate_tui_tracing_sink(tx: mpsc::Sender<String>) {
     *slot = Some(tx);
     TUI_LOG_DROPPED.store(0, Ordering::Release);
     TUI_LOG_DROPPED_DELTA.store(0, Ordering::Release);
-    TUI_ACTIVE.store(true, Ordering::Release);
+    hogman_client_core::set_tui_active(true);
 }
 
 /// Restores `tracing` output back to `stderr` when leaving the alternate screen.
 pub fn deactivate_tui_tracing_sink() {
-    TUI_ACTIVE.store(false, Ordering::Release);
+    hogman_client_core::set_tui_active(false);
     let mut slot = log_tx_slot().lock().unwrap_or_else(|e| e.into_inner());
     *slot = None;
 }

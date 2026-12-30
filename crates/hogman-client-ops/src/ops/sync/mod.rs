@@ -235,7 +235,7 @@ pub fn prepare_pen_sync(
 
 /// Daemon variant of [`prepare_pen_sync`] that reuses a shared [`ValidatedAuthorityCache`]
 /// when loading `local_authority_state` for fail-closed incremental Layer-0 sync.
-pub(crate) fn prepare_pen_sync_with_cache(
+pub fn prepare_pen_sync_with_cache(
     store: &ClientStore,
     keychain: &dyn HotKeychainStore,
     authority_cache: &ValidatedAuthorityCache,

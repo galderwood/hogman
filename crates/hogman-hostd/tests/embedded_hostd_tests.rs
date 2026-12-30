@@ -1646,6 +1646,7 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
         "hogman-client-core",
         "hogman-owner-keys",
         "hogman-client-ops",
+        "hogman-test-support",
         "hogman-daemon",
         "hogman-api-server",
         "hogman-tui",

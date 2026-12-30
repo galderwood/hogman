@@ -819,3 +819,265 @@ fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
     opts.open(path)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrictAncestorCheck {
+    AllExist,
+    MissingSuffix,
+}
+
+fn validate_strict_file_path_basic(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(CliError::Config("file path must not be empty".to_owned()));
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(CliError::Config(
+            "file path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(CliError::Config(format!(
+            "file path {} must name a file",
+            path.display()
+        )));
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(CliError::Config(format!(
+                "file path {} must not contain '..' traversal components",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_strict_ancestors_no_symlinks(dir: &Path) -> Result<StrictAncestorCheck> {
+    use std::path::Component;
+
+    if dir == Path::new(".") || dir == Path::new("/") {
+        return Ok(StrictAncestorCheck::AllExist);
+    }
+
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(CliError::Config(format!(
+                    "directory path {} must not contain '..'",
+                    dir.display()
+                )));
+            }
+            Component::Normal(seg) => {
+                let parent_dir = if cur.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    cur.clone()
+                };
+                cur.push(seg);
+
+                let lmeta = match std::fs::symlink_metadata(&cur) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(StrictAncestorCheck::MissingSuffix);
+                    }
+                    Err(err) => {
+                        return Err(CliError::Config(format!(
+                            "failed to stat ancestor directory {}: {err}",
+                            cur.display()
+                        )));
+                    }
+                };
+
+                let is_symlink_or_reparse = {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                        lmeta.file_type().is_symlink()
+                            || (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        lmeta.file_type().is_symlink()
+                    }
+                };
+                if is_symlink_or_reparse {
+                    #[cfg(unix)]
+                    {
+                        if hogman_net::target_validation::verify_trusted_os_compat_symlink(
+                            &cur,
+                            &parent_dir,
+                            &lmeta,
+                        )
+                        .map_err(|err| CliError::Config(err.to_string()))?
+                        {
+                            let rmeta = std::fs::metadata(&cur).map_err(|err| {
+                                CliError::Config(format!(
+                                    "failed to resolve OS compatibility symlink {}: {err}",
+                                    cur.display()
+                                ))
+                            })?;
+                            if !rmeta.is_dir() {
+                                return Err(CliError::Config(format!(
+                                    "ancestor {} is not a directory",
+                                    cur.display()
+                                )));
+                            }
+                            continue;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = &parent_dir;
+
+                    return Err(CliError::Config(format!(
+                        "refusing symlink traversal through ancestor directory {}",
+                        cur.display()
+                    )));
+                }
+
+                if !lmeta.is_dir() {
+                    return Err(CliError::Config(format!(
+                        "ancestor path {} is not a directory",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(StrictAncestorCheck::AllExist)
+}
+
+/// Opens a strict owner-only local UTF-8 file (`cert_status.json`, etc.) verifying zero
+/// symlink traversal along ancestor directories, `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// (and reparse-point refusal on Windows), `fstat` regular file, owner UID == current `euid`
+/// and mode `0600`/`0400` (`(mode & 0o7177) == 0`) on Unix, and bounded size `<= max_bytes`.
+///
+/// Returns `Ok(None)` strictly when `path` genuinely does not exist (`ENOENT`) and no
+/// existing ancestor is a forbidden symlink. Dangling symlinks fail closed.
+pub fn read_strict_owner_file_optional(path: &Path, max_bytes: u64) -> Result<Option<String>> {
+    validate_strict_file_path_basic(path)?;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match verify_strict_ancestors_no_symlinks(parent)? {
+            StrictAncestorCheck::AllExist => {}
+            StrictAncestorCheck::MissingSuffix => return Ok(None),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink()
+                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(CliError::Config(format!(
+                        "refusing symlink or reparse point local owner-only file {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CliError::Config(format!(
+                    "failed inspecting local owner-only file {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::Config(format!(
+                "failed to open local owner-only file {} with O_NOFOLLOW: {err}",
+                path.display()
+            )));
+        }
+    };
+
+    let meta = file.metadata().map_err(|err| {
+        CliError::Config(format!(
+            "failed to fstat local owner-only file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(CliError::Config(format!(
+            "local owner-only path {} must be a regular file",
+            path.display()
+        )));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing reparse point local owner-only file {}",
+                path.display()
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        // Strict 0600 or 0400: forbid group/world (0o077), owner exec (0o100), and setuid/setgid/sticky (0o7000).
+        if (mode & 0o7177) != 0 {
+            return Err(CliError::Config(format!(
+                "local owner-only file {} has unsafe permissions {:04o}; require 0600 or 0400 ((mode & 0o177) == 0)",
+                path.display(),
+                mode
+            )));
+        }
+        let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+        let file_uid = meta.uid();
+        if file_uid != expected_uid {
+            return Err(CliError::Config(format!(
+                "local owner-only file {} is owned by UID {file_uid}, expected current UID {expected_uid}",
+                path.display()
+            )));
+        }
+    }
+
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).map_err(|err| {
+        CliError::Config(format!(
+            "failed to read local owner-only file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(CliError::Config(format!(
+            "local owner-only file {} exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+
+    String::from_utf8(bytes).map(Some).map_err(|err| {
+        CliError::Config(format!(
+            "local owner-only file {} is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
+}

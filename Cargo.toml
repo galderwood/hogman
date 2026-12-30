@@ -8,6 +8,8 @@ members = [
     "crates/hogman-acme",
     "crates/hogman-client-core",
     "crates/hogman-owner-keys",
+    "crates/hogman-client-ops",
+    "crates/hogman-test-support",
     "crates/hogman-cli",
     "crates/hogman-hostd",
     "crates/hogman-mobile",
@@ -37,6 +39,8 @@ hogman-net = { path = "crates/hogman-net" }
 hogman-acme = { path = "crates/hogman-acme" }
 hogman-client-core = { path = "crates/hogman-client-core" }
 hogman-owner-keys = { path = "crates/hogman-owner-keys" }
+hogman-client-ops = { path = "crates/hogman-client-ops" }
+hogman-test-support = { path = "crates/hogman-test-support" }
 
 # Direct-first QUIC transport & relay (aligned 1.7.0 family, single noq stack)
 # Note: `fast-apple-datapath` is enabled strictly on `target_os = "macos"` inside `hogman-net`

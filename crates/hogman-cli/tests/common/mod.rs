@@ -1,4 +1,4 @@
-pub mod mock_registry;
+pub use hogman_test_support::mock_registry;
 
 use std::path::Path;
 

@@ -20,6 +20,9 @@
 //!   `receive_window`, and `send_window` to `256 KiB` and enforce a `10 s` connect timeout.
 
 pub mod preamble;
+mod splice;
+
+pub use splice::splice_quic_and_stream;
 
 use std::time::Duration;
 

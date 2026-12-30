@@ -91,6 +91,17 @@ pub enum NativeHostError {
     Io(#[from] io::Error),
 }
 
+impl From<hogman_client_core::unix_sock::UnixSocketError> for NativeHostError {
+    fn from(err: hogman_client_core::unix_sock::UnixSocketError) -> Self {
+        match err {
+            hogman_client_core::unix_sock::UnixSocketError::InsecureDaemonSocket(msg) => {
+                Self::InsecureDaemonSocket(msg)
+            }
+            hogman_client_core::unix_sock::UnixSocketError::Io(io_err) => Self::Io(io_err),
+        }
+    }
+}
+
 fn is_absolute_manifest_path_str(path: &Path, path_str: &str) -> bool {
     if path.is_absolute() {
         return true;

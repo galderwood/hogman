@@ -1,15 +1,36 @@
 #!/usr/bin/env bash
-# Enforce S1 crate boundary: hogman-hostd must never depend on hogman-cli.
+# Enforce S1 crate boundary: hogman-hostd must never depend on any client crate.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
+match_forbidden_client_crate() {
+  awk '{print $1}' | grep -Fx \
+    -e hogman-cli \
+    -e hogman-client-core \
+    -e hogman-owner-keys \
+    -e hogman-client-ops \
+    -e hogman-daemon \
+    -e hogman-tui
+}
+
+# Negative self-test: ensure the matcher actually fires on a synthetic violation.
+if ! printf 'hogman-cli v0.0.0\n' | match_forbidden_client_crate >/dev/null; then
+  echo "S1 check self-test failed: forbidden-crate matcher did not match synthetic hogman-cli" >&2
+  exit 1
+fi
+
 cargo test -p hogman-hostd --test embedded_hostd_tests --locked s1_crate_boundary
 tree_out="$(cargo tree -p hogman-hostd --locked --edges normal,build --prefix none -f "{p}")"
 [ -n "$tree_out" ] || { echo "S1 check: cargo tree produced empty output" >&2; exit 1; }
-if awk '{print $1}' <<<"$tree_out" | grep -Fx "hogman-cli"; then
-  echo "S1 crate-boundary violation: hogman-hostd depends on hogman-cli" >&2
+rc=0
+matches="$(printf '%s\n' "$tree_out" | match_forbidden_client_crate)" || rc=$?
+if [ "$rc" -eq 0 ]; then
+  echo "S1 crate-boundary violation: hogman-hostd depends on forbidden client crate(s): $matches" >&2
+  exit 1
+elif [ "$rc" -ne 1 ]; then
+  echo "S1 check error: grep exited with status $rc" >&2
   exit 1
 fi
 echo "S1 crate boundary OK"

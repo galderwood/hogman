@@ -1,0 +1,43 @@
+[package]
+name = "hogman-api-server"
+description = "Hogman V2 opt-in local developer API (api.sock HTTP/JSON/SSE and dial.sock ALPN_STREAM) server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Strictly NO `dev-client` feature (`RT-12a` / `D-117`): reads compile-time channel flags
+# directly from `hogman_client_core::dev_guard::IS_DEV_CLIENT`.
+#
+# Hard `RT-15` Cargo boundary (`#5608`): depends ONLY on `{hogman-dag, hogman-net,
+# hogman-client-core}` among workspace crates — strictly zero `hogman-owner-keys`, zero
+# `argon2`, zero `hogman-client-ops`, zero `hogman-daemon`, zero `hogman-hostd`, zero
+# `hogman-cli`, and zero `hogman-test-support`.
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+hex.workspace = true
+hogman-client-core.workspace = true
+hogman-dag.workspace = true
+hogman-net.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+iroh.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

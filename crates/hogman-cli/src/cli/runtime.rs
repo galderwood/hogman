@@ -1,7 +1,6 @@
 //! Long-running client runtime and diagnostics command handlers:
 //! `daemon`, `native-host`, and `doctor`.
 
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -9,13 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
+use hogman_dag::{AuthorityState, Ed25519PublicKey};
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::daemon::{
@@ -27,10 +23,10 @@ use crate::doctor::{
     plan_state_dir_backup, run_doctor,
 };
 use crate::game_client::verify_game_host_active;
+pub(crate) use crate::native_host::{fetch_live_daemon_proxy_ports, spawn_native_snapshot_watcher};
 use crate::native_host::{
-    AllowedOrigins, DaemonSnapshotSource, NativeHostError, NativeHostSnapshot,
-    chrome_native_manifest_json, firefox_native_manifest_json, run_native_host_loop,
-    verify_browser_caller_origin,
+    AllowedOrigins, chrome_native_manifest_json, firefox_native_manifest_json,
+    run_native_host_loop, verify_browser_caller_origin,
 };
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
@@ -76,51 +72,6 @@ pub(crate) fn verify_pen_game_host(
         })?;
     verify_game_host_active(&state, peer_pk)?;
     Ok((rec, state))
-}
-
-/// Maps active (`up && port >= 1024`) entries from a live [`NativeHostSnapshot`] onto
-/// `ClientStore` pen [`GroupId`]s so callers reflect live running daemon proxies.
-pub(crate) fn proxy_ports_from_native_snapshot(
-    store: &ClientStore,
-    snap: &NativeHostSnapshot,
-) -> HashMap<GroupId, u16> {
-    let mut ports = HashMap::new();
-    for rec in store.list_pens() {
-        if let Some(entry) = snap
-            .pens
-            .iter()
-            .find(|e| e.up && e.port >= 1024 && e.pen == rec.pen_slug && e.apex == rec.pen_apex)
-        {
-            ports.insert(rec.group_id, entry.port);
-        }
-    }
-    ports
-}
-
-/// Queries the running daemon over `source` with a bounded timeout, returning an explicit error
-/// string when the IPC call times out or fails instead of silently discarding errors.
-pub(crate) async fn fetch_live_daemon_proxy_ports(
-    store: &ClientStore,
-    source: &dyn DaemonSnapshotSource,
-) -> Result<HashMap<GroupId, u16>, String> {
-    match tokio::time::timeout(Duration::from_secs(5), source.fetch_snapshot()).await {
-        Ok(Ok(snap)) => Ok(proxy_ports_from_native_snapshot(store, &snap)),
-        Ok(Err(err)) => Err(format_native_host_ipc_error(err)),
-        Err(_) => Err("timed out".to_owned()),
-    }
-}
-
-fn format_native_host_ipc_error(err: NativeHostError) -> String {
-    match err {
-        NativeHostError::Io(io_err) => match io_err.kind() {
-            std::io::ErrorKind::TimedOut => "timed out".to_owned(),
-            std::io::ErrorKind::ConnectionRefused => "connection refused (stale socket)".to_owned(),
-            std::io::ErrorKind::NotFound => "daemon socket not found".to_owned(),
-            _ => io_err.to_string(),
-        },
-        NativeHostError::InvalidSnapshot(msg) | NativeHostError::InsecureDaemonSocket(msg) => msg,
-        other => other.to_string(),
-    }
 }
 
 /// Returns `true` when `socket_path` has a live accepting daemon listener (or fails closed when
@@ -336,65 +287,6 @@ pub(super) async fn run_doctor_cmd(
         bail!("hogman doctor detected one or more failures");
     }
     Ok(())
-}
-
-/// Spawns a polling watcher that periodically fetches [`NativeHostSnapshot`] from `source`
-/// and forwards changed snapshots over a [`watch::Receiver`] until `cancel` fires.
-pub(crate) async fn spawn_native_snapshot_watcher(
-    source: Arc<dyn DaemonSnapshotSource>,
-    poll_interval: Duration,
-    cancel: CancellationToken,
-) -> (watch::Receiver<NativeHostSnapshot>, JoinHandle<()>) {
-    let mut last_err_msg: Option<String> = None;
-    let initial = match source.fetch_snapshot().await {
-        Ok(snap) => snap,
-        Err(err) => {
-            let msg = err.to_string();
-            tracing::warn!(
-                error = %msg,
-                "initial native-host daemon snapshot fetch failed; starting with empty snapshot"
-            );
-            last_err_msg = Some(msg);
-            NativeHostSnapshot::v2(Vec::new())
-        }
-    };
-    let (tx, rx) = watch::channel(initial);
-    let interval_dur = poll_interval.max(Duration::from_millis(50));
-
-    let handle = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval_dur);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ticker.tick().await;
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    match source.fetch_snapshot().await {
-                        Ok(next_snap) => {
-                            last_err_msg = None;
-                            if next_snap != *tx.borrow() {
-                                let _ = tx.send(next_snap);
-                            }
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            if last_err_msg.as_deref() != Some(msg.as_str()) {
-                                tracing::warn!(
-                                    error = %msg,
-                                    "native-host daemon snapshot poll failed"
-                                );
-                                last_err_msg = Some(msg);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    (rx, handle)
 }
 
 pub(super) struct NativeHostCommandArgs {

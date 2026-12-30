@@ -20,20 +20,20 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 #[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
-use hogman_cli::blind_proxy::{
+use hogman_client_core::pac::{
+    FAIL_CLOSED_PAC_PROXY, PacPenEntry, evaluate_pac_route, generate_static_pac,
+};
+use hogman_daemon::blind_proxy::{
     BlindConnectProxy, BlindProxyConfig, BlindProxyError, BoxedPenTunnelStream, DialFuture,
     PenTunnelDialer,
 };
-use hogman_cli::game_client::{
+use hogman_daemon::game_client::{
     DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
 };
 #[cfg(unix)]
-use hogman_cli::native_host::{
+use hogman_daemon::native_host::{
     NativeErrorResponse, NativeHostSnapshot, NativePenEntry, read_native_frame,
     run_native_host_loop, write_native_frame,
-};
-use hogman_cli::pac::{
-    FAIL_CLOSED_PAC_PROXY, PacPenEntry, evaluate_pac_route, generate_static_pac,
 };
 use hogman_dag::names::ShareLabel;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
@@ -485,7 +485,7 @@ async fn gate3_blind_proxy_rejects_sni_mismatch_oversized_records_bad_targets_an
 async fn gate3_read_only_native_host_u32_le_framing_and_0600_unix_socket_verification() {
     use std::os::unix::fs::PermissionsExt;
 
-    use hogman_cli::native_host::{
+    use hogman_daemon::native_host::{
         DaemonSnapshotSource, NativeHostError, UnixDaemonSnapshotServer, UnixSocketSnapshotSource,
     };
 
@@ -799,7 +799,7 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
 
 #[tokio::test]
 async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
-    use hogman_cli::registry_client::RegistryClient;
+    use hogman_client_core::registry_client::RegistryClient;
     use hogman_dag::{
         DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol as DagGameProtocol,
         GeneratedRecoveryBundle, GenesisOp, Gmk, HostShareEntry, HostShareKind, HostSharesPayload,
@@ -808,7 +808,7 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
         verify_and_decrypt_host_shares, wrap_gmk,
     };
 
-    let registry = crate::common::mock_registry::MockRegistry::start().await;
+    let registry = hogman_test_support::mock_registry::MockRegistry::start().await;
     let client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();

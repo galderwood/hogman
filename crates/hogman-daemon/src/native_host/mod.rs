@@ -46,6 +46,7 @@ pub use transport::NamedPipeSnapshotSource;
 pub(crate) use transport::bind_hardened_unix_listener;
 pub use transport::{
     DaemonSnapshotServer, MAX_DAEMON_IPC_BYTES, check_daemon_socket_status, daemon_snapshot_source,
+    fetch_live_daemon_proxy_ports, proxy_ports_from_native_snapshot, spawn_native_snapshot_watcher,
     validate_windows_pipe_name,
 };
 #[cfg(unix)]

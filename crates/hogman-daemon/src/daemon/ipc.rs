@@ -658,12 +658,12 @@ pub(crate) struct ValidatedStreamDialRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ValidatedWakeNotifyRequest {
+pub struct ValidatedWakeNotifyRequest {
     pub group_id: GroupId,
     pub recipient_devices: Vec<Ed25519PublicKey>,
 }
 
-pub(crate) fn validate_wake_notify_fields(
+pub fn validate_wake_notify_fields(
     group_id_hex: String,
     recipient_device_pubkeys_hex: Vec<String>,
 ) -> Result<ValidatedWakeNotifyRequest, String> {
@@ -3680,8 +3680,8 @@ async fn handle_send_start(
                 .map(|p| {
                     format!(
                         "@{}/{}",
-                        crate::cli::sanitize_cli_display(&p.handle),
-                        crate::cli::sanitize_cli_display(&p.device_name)
+                        crate::sanitize_cli_display(&p.handle),
+                        crate::sanitize_cli_display(&p.device_name)
                     )
                 })
                 .unwrap_or_else(|| peer_pk.to_hex()[..12].to_owned());

@@ -27,7 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use hogman_cli::daemon::{
+use hogman_daemon::daemon::{
     DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, InboundSendContext, LivePenRouteTable,
     MAX_CONCURRENT_SEND_CONNS_PER_PEER, PenInboundRouter, SendConnectionHandler,
     VerifiedAuthorityRoutes, is_send_peer_authorized_in_state,

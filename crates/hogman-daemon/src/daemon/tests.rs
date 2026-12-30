@@ -287,7 +287,7 @@ async fn native_host_polling_watcher_forwards_live_port_and_quarantine_changes()
     });
 
     let cancel = CancellationToken::new();
-    let (mut rx, task) = crate::cli::spawn_native_snapshot_watcher(
+    let (mut rx, task) = crate::native_host::spawn_native_snapshot_watcher(
         source,
         Duration::from_millis(60),
         cancel.clone(),

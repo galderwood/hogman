@@ -48,7 +48,7 @@ use super::api_dial::{
     ApiDialError, ApiDialErrorCode, ApiDialParams, ApiStreamDialer, OpenedApiStream,
     TokenBucketRateLimiter,
 };
-use super::api_pobox::ApiBoxFuture;
+use hogman_api_server::api_traits::ApiBoxFuture;
 use super::developer_api_config::DeveloperApiConfig;
 use super::resolver::LivePenRouteTable;
 use super::runtime::DaemonInner;

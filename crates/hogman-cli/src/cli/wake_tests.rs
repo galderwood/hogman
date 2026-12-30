@@ -45,12 +45,13 @@ use crate::state::{
     record_published_waker_atomic, set_local_manual_wake_atomic, trust_wake_binding_atomic,
 };
 
-use super::ipc::{MAX_WAKE_NOTIFY_DEVICES, validate_wake_notify_fields};
-use super::sync_loop::{PoboxWake, handle_pobox_wake_with_bus};
-use super::{DaemonConfig, DaemonEvent, DaemonEventBus, DaemonRuntime};
+use crate::daemon::{
+    DaemonConfig, DaemonEvent, DaemonEventBus, DaemonRuntime, MAX_WAKE_NOTIFY_DEVICES, PoboxWake,
+    handle_pobox_wake_with_bus, validate_wake_notify_fields,
+};
 
 #[cfg(unix)]
-use super::{
+use crate::daemon::{
     DeveloperApiConfig, EventsConsumer, default_api_socket_path, default_ipc_socket_path,
     developer_api_config_path, notify_wake_via_daemon_ipc, subscribe_events_via_daemon_ipc,
 };

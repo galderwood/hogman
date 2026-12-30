@@ -23,7 +23,6 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::HashMap;
-#[cfg(unix)]
 use std::fmt;
 #[cfg(unix)]
 use std::io;
@@ -33,31 +32,32 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use iroh::endpoint::VarInt;
-use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[cfg(unix)]
 use tokio::task::{JoinHandle, JoinSet};
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use tracing::debug;
 
+#[cfg(unix)]
+use hogman_client_core::unix_sock::{
+    UnixSocketError, bind_hardened_unix_listener, current_effective_uid,
+};
 use hogman_dag::names::validate_pen_slug;
-use hogman_dag::{Ed25519PublicKey, GroupId};
+use hogman_dag::Ed25519PublicKey;
+#[cfg(unix)]
+use hogman_net::stream::splice_quic_and_stream;
 use hogman_net::stream::validate_stream_service_slug;
 
 #[cfg(unix)]
-use crate::native_host::{NativeHostError, bind_hardened_unix_listener};
-#[cfg(unix)]
-use crate::stream_forward::splice_quic_and_stream;
-
-use super::api_pobox::ApiBoxFuture;
-#[cfg(unix)]
-use super::api_server::verify_api_peer_uid;
-use super::api_server::default_api_socket_dir;
-use super::developer_api_config::DeveloperApiConfig;
+use crate::api_server::verify_api_peer_uid;
+use crate::api_server::default_api_socket_dir;
+pub use crate::api_traits::{ApiDialParams, ApiStreamDialer, OpenedApiStream};
+use crate::developer_api_config::DeveloperApiConfig;
 
 /// Filename of the opt-in programmatic stream dial socket inside `<state_dir>/api/`.
 pub const API_DIAL_SOCKET_FILE_NAME: &str = "dial.sock";
@@ -128,10 +128,10 @@ pub fn resolve_api_dial_socket_path(state_dir: &Path, api_socket_path: Option<&P
 /// a real, owner-owned non-symlink parent directory (never following symlinks or deleting
 /// regular files / foreign sockets).
 #[cfg(unix)]
-pub(crate) fn unlink_owned_socket(path: &Path) {
+pub fn unlink_owned_socket(path: &Path) {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    let Ok(expected_uid) = crate::native_host::current_effective_uid() else {
+    let Ok(expected_uid) = current_effective_uid() else {
         return;
     };
     if let Some(parent) = path.parent()
@@ -317,48 +317,12 @@ struct ApiDialErrorResponse {
     retry_after_ms: Option<u64>,
 }
 
-/// Validated parameters passed to [`ApiStreamDialer::dial_stream`].
-#[derive(Debug, Clone)]
-pub(crate) struct ApiDialParams {
-    pub pen: String,
-    pub peer_id: Ed25519PublicKey,
-    pub service: String,
-    pub allow_relay: bool,
-    pub timeout: Duration,
-}
-
-/// Live opened `ALPN_STREAM` bi-stream returned by [`ApiStreamDialer::dial_stream`].
-pub(crate) struct OpenedApiStream {
-    pub pen_slug: String,
-    pub group_id: GroupId,
-    pub peer_id: Ed25519PublicKey,
-    pub service: String,
-    pub relayed: bool,
-    pub send: SendStream,
-    pub recv: RecvStream,
-    /// Fired immediately on peer revocation, host demotion, or pen teardown.
-    pub cancel: CancellationToken,
-    /// Fired immediately if a direct-only QUIC connection loses its direct path.
-    pub direct_loss_cancel: CancellationToken,
-    /// RAII guard releasing pool `active_streams` and revocation registry refcounts on drop.
-    pub _guard: Box<dyn Send + Sync>,
-}
-
-/// Narrow stream-dial interface injected into [`UnixApiDialServer`] (`#5608`).
-pub(crate) trait ApiStreamDialer: Send + Sync {
-    fn dial_stream<'a>(
-        &'a self,
-        params: ApiDialParams,
-        server_cancel: CancellationToken,
-    ) -> ApiBoxFuture<'a, Result<OpenedApiStream, ApiDialError>>;
-}
-
 fn is_lower_hex_64(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validates and normalizes an [`ApiDialRequest`] against `config`.
-pub(crate) fn validate_api_dial_request(
+pub fn validate_api_dial_request(
     req: ApiDialRequest,
     config: &DeveloperApiConfig,
 ) -> Result<ApiDialParams, ApiDialError> {
@@ -422,18 +386,18 @@ pub(crate) fn validate_api_dial_request(
 
 /// Exact integer micro-token bucket rate limiter returning `retry_after_ms >= 1` on rejection.
 #[derive(Debug)]
-pub(crate) struct TokenBucketRateLimiter {
+pub struct TokenBucketRateLimiter {
     capacity_micros: u128,
     refill_per_sec: u64,
     state: StdMutex<(u128, Instant)>,
 }
 
 impl TokenBucketRateLimiter {
-    pub(crate) fn new(burst: u64, refill_per_sec: u64) -> Self {
+    pub fn new(burst: u64, refill_per_sec: u64) -> Self {
         Self::new_at(burst, refill_per_sec, Instant::now())
     }
 
-    pub(crate) fn new_at(burst: u64, refill_per_sec: u64, now: Instant) -> Self {
+    pub fn new_at(burst: u64, refill_per_sec: u64, now: Instant) -> Self {
         let cap = (burst.max(1) as u128).saturating_mul(TOKEN_SCALE_MICROS);
         Self {
             capacity_micros: cap,
@@ -442,11 +406,11 @@ impl TokenBucketRateLimiter {
         }
     }
 
-    pub(crate) fn check_and_take(&self) -> Result<(), u64> {
+    pub fn check_and_take(&self) -> Result<(), u64> {
         self.check_and_take_at(Instant::now())
     }
 
-    pub(crate) fn check_and_take_at(&self, now: Instant) -> Result<(), u64> {
+    pub fn check_and_take_at(&self, now: Instant) -> Result<(), u64> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (tokens, last) = &mut *guard;
         let elapsed_us = now.saturating_duration_since(*last).as_micros();
@@ -470,20 +434,20 @@ impl TokenBucketRateLimiter {
 /// Per-peer active stream concurrency limiter keyed strictly by [`Ed25519PublicKey`]
 /// (NEVER by `(peer_id, service, allow_relay)` so 2 dead peers cannot exhaust global permits).
 #[derive(Debug)]
-pub(crate) struct PerPeerSemaphoreMap {
+pub struct PerPeerSemaphoreMap {
     max_per_peer: usize,
     peers: Arc<StdMutex<HashMap<Ed25519PublicKey, Arc<Semaphore>>>>,
 }
 
 impl PerPeerSemaphoreMap {
-    pub(crate) fn new(max_per_peer: usize) -> Self {
+    pub fn new(max_per_peer: usize) -> Self {
         Self {
             max_per_peer: max_per_peer.max(1),
             peers: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
-    pub(crate) fn try_acquire(&self, peer_id: Ed25519PublicKey) -> Option<PerPeerStreamPermit> {
+    pub fn try_acquire(&self, peer_id: Ed25519PublicKey) -> Option<PerPeerStreamPermit> {
         let sem = {
             let mut map = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -507,11 +471,20 @@ impl PerPeerSemaphoreMap {
 }
 
 /// RAII permit releasing the per-peer concurrency slot and pruning empty map entries.
-pub(crate) struct PerPeerStreamPermit {
+pub struct PerPeerStreamPermit {
     peer_id: Ed25519PublicKey,
     max_per_peer: usize,
     permit: Option<OwnedSemaphorePermit>,
     peers: Arc<StdMutex<HashMap<Ed25519PublicKey, Arc<Semaphore>>>>,
+}
+
+impl fmt::Debug for PerPeerStreamPermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PerPeerStreamPermit")
+            .field("peer_id", &self.peer_id)
+            .field("max_per_peer", &self.max_per_peer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for PerPeerStreamPermit {
@@ -637,7 +610,7 @@ async fn send_dial_error_and_drain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 /// Shared state for `<state_dir>/api/dial.sock` handlers (`#5608`: zero keychain or `DaemonInner`
 /// handles).
 #[cfg(unix)]
-pub(crate) struct ApiDialServerState {
+pub struct ApiDialServerState {
     pub(crate) config: DeveloperApiConfig,
     pub(crate) dialer: Arc<dyn ApiStreamDialer>,
     pub(crate) handshake_sem: Arc<Semaphore>,
@@ -650,7 +623,7 @@ pub(crate) struct ApiDialServerState {
 
 #[cfg(unix)]
 impl ApiDialServerState {
-    pub(crate) fn new(
+    pub fn new(
         config: DeveloperApiConfig,
         dialer: Arc<dyn ApiStreamDialer>,
         limits: ApiDialServerLimits,
@@ -689,7 +662,8 @@ impl fmt::Debug for ApiDialServerState {
 /// Pre-bound `0600` Unix listener for `<state_dir>/api/dial.sock` inside a verified `0700`
 /// owner-only directory, atomically renamed into place for Linux `:ro` container bind-mounts.
 #[cfg(unix)]
-pub(crate) struct BoundApiDialSocket {
+#[derive(Debug)]
+pub struct BoundApiDialSocket {
     socket_path: PathBuf,
     listener: Option<tokio::net::UnixListener>,
     expected_uid: u32,
@@ -697,7 +671,7 @@ pub(crate) struct BoundApiDialSocket {
 
 #[cfg(unix)]
 impl BoundApiDialSocket {
-    pub(crate) fn bind(socket_path: PathBuf) -> Result<Self, NativeHostError> {
+    pub fn bind(socket_path: PathBuf) -> Result<Self, UnixSocketError> {
         let (listener, expected_uid) = bind_hardened_unix_listener(&socket_path)?;
         Ok(Self {
             socket_path,
@@ -718,7 +692,7 @@ impl Drop for BoundApiDialSocket {
 
 /// Opt-in local `<state_dir>/api/dial.sock` programmatic stream dial server.
 #[cfg(unix)]
-pub(crate) struct UnixApiDialServer {
+pub struct UnixApiDialServer {
     socket_path: PathBuf,
     cancel: CancellationToken,
     accept_task: Option<JoinHandle<()>>,
@@ -970,7 +944,7 @@ async fn handle_api_dial_connection(
 
 #[cfg(unix)]
 impl UnixApiDialServer {
-    pub(crate) fn start(mut bound: BoundApiDialSocket, state: Arc<ApiDialServerState>) -> Self {
+    pub fn start(mut bound: BoundApiDialSocket, state: Arc<ApiDialServerState>) -> Self {
         let socket_path = bound.socket_path.clone();
         let listener = bound
             .listener
@@ -1049,7 +1023,7 @@ impl UnixApiDialServer {
         }
     }
 
-    pub(crate) async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) {
         self.cancel.cancel();
         if let Some(task) = self.accept_task.take() {
             let _ = task.await;
@@ -1247,6 +1221,7 @@ mod tests {
     async fn dial_sock_rejects_pipelining_oversize_unknown_fields_and_rate_limits() {
         use std::os::unix::fs::PermissionsExt;
         use tokio::net::UnixStream;
+        use crate::api_traits::ApiBoxFuture;
 
         struct RejectDialer;
         impl ApiStreamDialer for RejectDialer {

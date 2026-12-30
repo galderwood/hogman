@@ -1097,3 +1097,344 @@ pub const RECEIVE_LONG_ABOUT: &str = "Receive direct peer-to-peer files or folde
 const _ASSERT_PRIVACY_NOTE_USED: &str = SEND_DIRECT_IP_PRIVACY_NOTE;
 #[allow(dead_code)]
 const _ASSERT_DEFAULT_TIMEOUT_USED: u64 = DEFAULT_OFFER_TIMEOUT_SECS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::format_daemon_event_plain;
+    use crate::daemon::DaemonEvent;
+    use crate::send::unix_now_secs;
+    use hogman_dag::{
+        AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp, MemberProfile,
+        PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    struct MockPromptIo {
+        tty: bool,
+        answers: Vec<String>,
+        stderr: String,
+    }
+
+    impl MockPromptIo {
+        fn tty_with_answers(answers: impl IntoIterator<Item = &'static str>) -> Self {
+            let mut collected: Vec<String> = answers.into_iter().map(ToOwned::to_owned).collect();
+            collected.reverse();
+            Self {
+                tty: true,
+                answers: collected,
+                stderr: String::new(),
+            }
+        }
+
+        fn non_tty() -> Self {
+            Self {
+                tty: false,
+                answers: Vec::new(),
+                stderr: String::new(),
+            }
+        }
+    }
+
+    impl SendPromptIo for MockPromptIo {
+        fn is_tty(&self) -> bool {
+            self.tty
+        }
+
+        fn write_stderr(&mut self, text: &str) -> anyhow::Result<()> {
+            self.stderr.push_str(text);
+            Ok(())
+        }
+
+        fn read_line(&mut self) -> anyhow::Result<String> {
+            Ok(self.answers.pop().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn transfer_daemon_events_are_strictly_host_only_and_format_safely() {
+        let events = [
+            DaemonEvent::TransferOfferReceived {
+                pen: "family".to_owned(),
+                group_id: "11".repeat(32),
+                transfer_id: "aa".repeat(16),
+                sender_peer_id: "bb".repeat(32),
+                kind: "file".to_owned(),
+                root_name: "report.pdf".to_owned(),
+                file_count: 1,
+                total_bytes: 4096,
+                expires_at_unix: 1_800_000_000,
+            },
+            DaemonEvent::TransferProgress {
+                pen: "family".to_owned(),
+                group_id: "11".repeat(32),
+                transfer_id: "aa".repeat(16),
+                direction: "inbound".to_owned(),
+                files_done: 0,
+                file_count: 1,
+                bytes_done: 2048,
+                total_bytes: 4096,
+            },
+            DaemonEvent::TransferCompleted {
+                pen: "family".to_owned(),
+                group_id: "11".repeat(32),
+                transfer_id: "aa".repeat(16),
+                direction: "inbound".to_owned(),
+                files_verified: 1,
+                bytes_verified: 4096,
+            },
+            DaemonEvent::TransferFailed {
+                pen: "family".to_owned(),
+                group_id: "11".repeat(32),
+                transfer_id: "aa".repeat(16),
+                direction: "outbound".to_owned(),
+                reason: "direct_loss".to_owned(),
+            },
+            DaemonEvent::TransferDeclined {
+                pen: "family".to_owned(),
+                group_id: "11".repeat(32),
+                transfer_id: "aa".repeat(16),
+                direction: "inbound".to_owned(),
+                reason: "user_declined".to_owned(),
+            },
+        ];
+
+        for ev in &events {
+            assert!(
+                !ev.is_api_visible(),
+                "event {} MUST have is_api_visible() == false (#5608)",
+                ev.event_type()
+            );
+            let formatted = format_daemon_event_plain(ev);
+            assert!(formatted.contains(ev.event_type()));
+        }
+    }
+
+    #[test]
+    fn resolve_send_target_peer_excludes_self_handles_bare_handle_and_tty_disambiguation() {
+        let owner_signer = Ed25519SecretKey::generate().unwrap();
+        let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_signer.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let gmk = Gmk::generate().unwrap();
+
+        let specs = [
+            ("alice", "laptop", false),
+            ("alice", "desktop", false),
+            ("bob", "phone", false),
+            ("bob", "mac", false),
+        ];
+
+        let first_sk = Ed25519SecretKey::generate().unwrap();
+        let first_kem = HybridKemKeyPair::generate().unwrap();
+        let first_ek = first_kem.public_key().unwrap();
+        let mut keys = vec![first_sk.public_key()];
+        let mut dir = DirectorySnapshot::default();
+        dir.members.insert(
+            first_sk.public_key(),
+            MemberProfile {
+                handle: specs[0].0.to_owned(),
+                device_name: specs[0].1.to_owned(),
+                member_id: None,
+            },
+        );
+
+        let now = unix_now_secs();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_signer.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_signer.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: first_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: first_ek.clone(),
+                initial_device_pop: sign_device_pop(&first_sk, &gid, &first_ek).unwrap(),
+                initial_device_is_host: specs[0].2,
+                initial_device_wrap: wrap_gmk(&gmk, &first_ek, &gid, 1, 1, &first_sk.public_key())
+                    .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &gid,
+                    1,
+                    1,
+                    1,
+                    &owner_signer.public_key(),
+                    &dir,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    gid,
+                    now - 10,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_signer)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        for &(handle, dev_name, is_host) in &specs[1..] {
+            let sk = Ed25519SecretKey::generate().unwrap();
+            let kem = HybridKemKeyPair::generate().unwrap();
+            let ek = kem.public_key().unwrap();
+            let add = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: gid,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: owner_signer.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek.clone(),
+                    device_pop: sign_device_pop(&sk, &gid, &ek).unwrap(),
+                    is_host,
+                    device_wrap: wrap_gmk(&gmk, &ek, &gid, 1, 1, &sk.public_key()).unwrap(),
+                })),
+            }
+            .sign(&owner_signer)
+            .unwrap();
+            state.apply_entry(add, None).unwrap();
+            keys.push(sk.public_key());
+            dir.members.insert(
+                sk.public_key(),
+                MemberProfile {
+                    handle: handle.to_owned(),
+                    device_name: dev_name.to_owned(),
+                    member_id: None,
+                },
+            );
+        }
+
+        let [alice_laptop, alice_desktop, bob_phone, bob_mac] = [keys[0], keys[1], keys[2], keys[3]];
+
+        // 1. Bare `@alice` from `alice_laptop` excludes self and resolves directly to `alice_desktop`!
+        let mut non_tty = MockPromptIo::non_tty();
+        let resolved =
+            resolve_send_target_peer(&state, Some(&dir), "@alice", &alice_laptop, &mut non_tty)
+                .expect("bare @alice from laptop must resolve unambiguously to desktop");
+        assert_eq!(resolved.peer_id, alice_desktop);
+
+        // 2. Self-target by 64-hex or `@alice/laptop` fails closed with clear message.
+        assert!(
+            resolve_send_target_peer(
+                &state,
+                Some(&dir),
+                &alice_laptop.to_hex(),
+                &alice_laptop,
+                &mut non_tty
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("this device itself")
+        );
+        assert!(
+            resolve_send_target_peer(
+                &state,
+                Some(&dir),
+                "@alice/laptop",
+                &alice_laptop,
+                &mut non_tty
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("this device itself")
+        );
+
+        // 3. Ambiguous `@bob` in non-TTY fails closed listing every candidate `@handle/<device> [XXXX-XXXX] peer_id=<64-hex>`.
+        let ambig_err =
+            resolve_send_target_peer(&state, Some(&dir), "@bob", &alice_laptop, &mut non_tty)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            ambig_err.contains("@bob/mac"),
+            "missing @bob/mac:\n{ambig_err}"
+        );
+        assert!(
+            ambig_err.contains("@bob/phone"),
+            "missing @bob/phone:\n{ambig_err}"
+        );
+        assert!(ambig_err.contains(&bob_mac.to_hex()));
+        assert!(ambig_err.contains(&bob_phone.to_hex()));
+
+        // 4. Ambiguous `@bob` in interactive TTY picks choice 2 (`phone` after `mac` alphabetical sort).
+        let mut tty = MockPromptIo::tty_with_answers(["2"]);
+        let picked = resolve_send_target_peer(&state, Some(&dir), "@bob", &alice_laptop, &mut tty)
+            .expect("TTY picker must pick choice 2");
+        assert_eq!(picked.peer_id, bob_phone);
+    }
+
+    #[test]
+    fn hgo1_owner_vault_guard_on_receive_enable_warns_and_requires_confirmation() {
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random bytes");
+        let root = std::env::temp_dir().join(format!("hm-send-vault-guard-{}", hex::encode(rnd)));
+        let gid = GroupId([0x99u8; 32]);
+        let keys_dir = root.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+
+        // Without owner vault or owner key file -> passes immediately with zero prompt.
+        let mut non_tty = MockPromptIo::non_tty();
+        assert!(
+            confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", false, &mut non_tty)
+                .unwrap()
+        );
+
+        // Create an HGO1 owner-vault file -> non-TTY MUST fail closed!
+        std::fs::write(
+            keys_dir.join(format!("owner-vault-{}.key", gid.to_hex())),
+            b"HGO1dummy",
+        )
+        .unwrap();
+        let err =
+            confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", false, &mut non_tty)
+                .expect_err("owner-vault machine must fail closed on non-TTY receive enable");
+        assert!(err.to_string().contains("owner-vault"));
+
+        // Interactive TTY answering "n" -> returns false (aborts safely) and displays HGO1 warning!
+        let mut tty_no = MockPromptIo::tty_with_answers(["n"]);
+        assert!(
+            !confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", true, &mut tty_no)
+                .unwrap()
+        );
+        assert!(tty_no.stderr.contains("HGO1 owner vault"));
+
+        // Interactive TTY answering "y" -> returns true!
+        let mut tty_yes = MockPromptIo::tty_with_answers(["y"]);
+        assert!(
+            confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", true, &mut tty_yes)
+                .unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

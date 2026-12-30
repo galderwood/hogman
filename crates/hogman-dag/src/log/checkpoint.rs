@@ -6,16 +6,13 @@ use serde::{Deserialize, Serialize};
 use super::records::{CertGrant, DeviceRecord};
 use crate::acme_proof::{FreshnessAttestation, KeyRotationProof};
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16, cbor_u64, expect_array,
-    expect_fixed_bytes, expect_u16, expect_u64,
+    CanonicalCbor, CborMapBuilder, CborMapReader, ZeroizingCborValue, cbor_decode_array,
+    cbor_decode_sorted_map_by_key, cbor_decode_sorted_set, cbor_encode_array,
 };
 use crate::crypto::{
     Ed25519PublicKey, EntryHash, GrantId, GroupId, HybridKemPublicKey, KeyCommit, SigAlg, WrapAlg,
 };
-use crate::{
-    CHECKPOINT_BLOB_DOMAIN, DagError, ED25519_PK_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
-    PREFIX_CHAIN_DOMAIN, Result,
-};
+use crate::{CHECKPOINT_BLOB_DOMAIN, DagError, PREFIX_CHAIN_DOMAIN, Result};
 
 /// Computes the initial rolling prefix commitment at `Genesis` (`seq = 1`):
 /// `BLAKE3("hogman-v2-prefix-chain/v1" || genesis_hash)`.
@@ -113,182 +110,87 @@ impl CheckpointBlob {
 
 impl CanonicalCbor for CheckpointBlob {
     fn to_cbor_value(&self) -> Result<Value> {
-        let mut active_arr = Vec::with_capacity(self.active_devices.len());
-        for dev in self.active_devices.values() {
-            active_arr.push(dev.to_cbor_value()?);
-        }
-
-        let revoked_pks_arr: Vec<Value> = self
-            .revoked_pubkeys
-            .iter()
-            .map(|pk| cbor_bytes(pk.as_bytes().as_slice()))
-            .collect();
-
-        let mut active_grants_arr = Vec::with_capacity(self.active_grants.len());
-        for grant in self.active_grants.values() {
-            active_grants_arr.push(grant.to_cbor_value()?);
-        }
-
-        let revoked_grants_arr: Vec<Value> = self
-            .revoked_grants
-            .iter()
-            .map(|gid| cbor_bytes(gid.as_bytes().as_slice()))
-            .collect();
-
-        let mut key_rotations_arr = Vec::with_capacity(self.key_rotations.len());
-        for rot in &self.key_rotations {
-            key_rotations_arr.push(rot.to_cbor_value()?);
-        }
-
         let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(1, cbor_u64(self.seq))
-            .insert(2, cbor_bytes(self.prev_hash.as_bytes().as_slice()))
-            .insert(3, cbor_u64(self.owner_epoch))
-            .insert(4, cbor_u64(self.recovery_epoch))
-            .insert(5, cbor_bytes(self.pk_owner.as_bytes().as_slice()))
-            .insert(6, cbor_u16(self.owner_key_alg.as_u16()))
-            .insert(7, cbor_bytes(self.pk_recovery.as_bytes().as_slice()))
-            .insert(8, cbor_u16(self.recovery_key_alg.as_u16()))
-            .insert(9, self.ek_recovery.to_cbor_value()?)
-            .insert(10, cbor_u16(self.min_sig_alg.as_u16()))
-            .insert(11, cbor_u16(self.min_wrap_alg.as_u16()))
-            .insert(12, cbor_u64(self.gmk_epoch))
-            .insert(13, cbor_bytes(self.key_commit.as_bytes().as_slice()))
-            .insert(14, Value::Array(active_arr))
-            .insert(15, Value::Array(revoked_pks_arr))
-            .insert(16, Value::Array(active_grants_arr))
-            .insert(17, Value::Array(revoked_grants_arr))
-            .insert(18, cbor_bytes(self.genesis_pk_owner.as_bytes().as_slice()))
-            .insert(
-                19,
-                cbor_bytes(self.genesis_pk_recovery.as_bytes().as_slice()),
-            )
-            .insert(20, Value::Array(key_rotations_arr))
-            .insert(21, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
-            .insert(22, cbor_u64(self.last_spine_seq))
-            .insert(23, cbor_bytes(self.last_spine_hash.as_bytes().as_slice()))
-            .insert_opt(24, self.prev_checkpoint_seq.map(cbor_u64))
-            .insert_opt(
-                25,
-                self.prev_checkpoint_hash
-                    .map(|h| cbor_bytes(h.as_bytes().as_slice())),
-            )
-            .insert(26, cbor_bytes(self.prefix_chain_hash.as_bytes().as_slice()))
-            .insert(27, self.freshness_attestation.to_cbor_value()?)
-            .insert_opt(28, self.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
+        map.insert_field(0, &self.group_id)?
+            .insert_field(1, &self.seq)?
+            .insert_field(2, &self.prev_hash)?
+            .insert_field(3, &self.owner_epoch)?
+            .insert_field(4, &self.recovery_epoch)?
+            .insert_field(5, &self.pk_owner)?
+            .insert_field(6, &self.owner_key_alg)?
+            .insert_field(7, &self.pk_recovery)?
+            .insert_field(8, &self.recovery_key_alg)?
+            .insert_field(9, &self.ek_recovery)?
+            .insert_field(10, &self.min_sig_alg)?
+            .insert_field(11, &self.min_wrap_alg)?
+            .insert_field(12, &self.gmk_epoch)?
+            .insert_field(13, &self.key_commit)?
+            .insert(14, cbor_encode_array(self.active_devices.values())?)
+            .insert(15, cbor_encode_array(&self.revoked_pubkeys)?)
+            .insert(16, cbor_encode_array(self.active_grants.values())?)
+            .insert(17, cbor_encode_array(&self.revoked_grants)?)
+            .insert_field(18, &self.genesis_pk_owner)?
+            .insert_field(19, &self.genesis_pk_recovery)?
+            .insert(20, cbor_encode_array(&self.key_rotations)?)
+            .insert_field(21, &self.genesis_hash)?
+            .insert_field(22, &self.last_spine_seq)?
+            .insert_field(23, &self.last_spine_hash)?
+            .insert_opt_field(24, self.prev_checkpoint_seq.as_ref())?
+            .insert_opt_field(25, self.prev_checkpoint_hash.as_ref())?
+            .insert_field(26, &self.prefix_chain_hash)?
+            .insert_field(27, &self.freshness_attestation)?
+            .insert_opt_field(28, self.owner_ek_hash.as_ref())?;
         Ok(map.build())
     }
 
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
-        let seq = expect_u64(r.take_required(1)?)?;
-        let prev_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(2)?)?);
-        let owner_epoch = expect_u64(r.take_required(3)?)?;
-        let recovery_epoch = expect_u64(r.take_required(4)?)?;
-        let pk_owner = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(5)?)?);
-        let owner_key_alg = SigAlg::from_u16(expect_u16(r.take_required(6)?)?)?;
-        let pk_recovery =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(7)?)?);
-        let recovery_key_alg = SigAlg::from_u16(expect_u16(r.take_required(8)?)?)?;
-        let ek_recovery = HybridKemPublicKey::from_cbor_value(r.take_required(9)?)?;
-        let min_sig_alg = SigAlg::from_u16(expect_u16(r.take_required(10)?)?)?;
-        let min_wrap_alg = WrapAlg::from_u16(expect_u16(r.take_required(11)?)?)?;
-        let gmk_epoch = expect_u64(r.take_required(12)?)?;
-        let key_commit = KeyCommit(expect_fixed_bytes::<32>(r.take_required(13)?)?);
-
-        let mut active_devices = BTreeMap::new();
-        let mut prev_dev: Option<Ed25519PublicKey> = None;
-        for item in expect_array(r.take_required(14)?)? {
-            let rec = DeviceRecord::from_cbor_value(item)?;
-            if let Some(prev) = prev_dev
-                && rec.device_pubkey <= prev
-            {
-                return Err(DagError::CanonicalCbor(
-                    "CheckpointBlob active_devices must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_dev = Some(rec.device_pubkey);
-            active_devices.insert(rec.device_pubkey, rec);
-        }
-
-        let mut revoked_pubkeys = BTreeSet::new();
-        let mut prev_rev_pk: Option<Ed25519PublicKey> = None;
-        for item in expect_array(r.take_required(15)?)? {
-            let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(item)?);
-            if let Some(prev) = prev_rev_pk
-                && pk <= prev
-            {
-                return Err(DagError::CanonicalCbor(
-                    "CheckpointBlob revoked_pubkeys must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_rev_pk = Some(pk);
-            revoked_pubkeys.insert(pk);
-        }
-
-        let mut active_grants = BTreeMap::new();
-        let mut prev_grant: Option<GrantId> = None;
-        for item in expect_array(r.take_required(16)?)? {
-            let g = CertGrant::from_cbor_value(item)?;
-            if let Some(prev) = prev_grant
-                && g.grant_id <= prev
-            {
-                return Err(DagError::CanonicalCbor(
-                    "CheckpointBlob active_grants must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_grant = Some(g.grant_id);
-            active_grants.insert(g.grant_id, g);
-        }
-
-        let mut revoked_grants = BTreeSet::new();
-        let mut prev_rev_grant: Option<GrantId> = None;
-        for item in expect_array(r.take_required(17)?)? {
-            let gid = GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(item)?);
-            if let Some(prev) = prev_rev_grant
-                && gid <= prev
-            {
-                return Err(DagError::CanonicalCbor(
-                    "CheckpointBlob revoked_grants must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_rev_grant = Some(gid);
-            revoked_grants.insert(gid);
-        }
-
-        let genesis_pk_owner =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(18)?)?);
-        let genesis_pk_recovery =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(19)?)?);
-        let mut key_rotations = Vec::new();
-        for item in expect_array(r.take_required(20)?)? {
-            key_rotations.push(KeyRotationProof::from_cbor_value(item)?);
-        }
-        let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(21)?)?);
-        let last_spine_seq = expect_u64(r.take_required(22)?)?;
-        let last_spine_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(23)?)?);
-        let prev_checkpoint_seq = match r.take_optional(24) {
-            Some(v) => Some(expect_u64(v)?),
-            None => None,
-        };
-        let prev_checkpoint_hash = match r.take_optional(25) {
-            Some(v) => Some(EntryHash(expect_fixed_bytes::<32>(v)?)),
-            None => None,
-        };
+        let group_id = r.take_field(0)?;
+        let seq = r.take_field(1)?;
+        let prev_hash = r.take_field(2)?;
+        let owner_epoch = r.take_field(3)?;
+        let recovery_epoch = r.take_field(4)?;
+        let pk_owner = r.take_field(5)?;
+        let owner_key_alg = r.take_field(6)?;
+        let pk_recovery = r.take_field(7)?;
+        let recovery_key_alg = r.take_field(8)?;
+        let ek_recovery = r.take_field(9)?;
+        let min_sig_alg = r.take_field(10)?;
+        let min_wrap_alg = r.take_field(11)?;
+        let gmk_epoch = r.take_field(12)?;
+        let key_commit = r.take_field(13)?;
+        let active_devices = cbor_decode_sorted_map_by_key(
+            r.take_required(14)?,
+            "CheckpointBlob active_devices",
+            |rec: &DeviceRecord| rec.device_pubkey,
+        )?;
+        let revoked_pubkeys =
+            cbor_decode_sorted_set(r.take_required(15)?, "CheckpointBlob revoked_pubkeys")?;
+        let active_grants = cbor_decode_sorted_map_by_key(
+            r.take_required(16)?,
+            "CheckpointBlob active_grants",
+            |g: &CertGrant| g.grant_id,
+        )?;
+        let revoked_grants =
+            cbor_decode_sorted_set(r.take_required(17)?, "CheckpointBlob revoked_grants")?;
+        let genesis_pk_owner = r.take_field(18)?;
+        let genesis_pk_recovery = r.take_field(19)?;
+        let key_rotations =
+            cbor_decode_array(r.take_required(20)?, None, "CheckpointBlob", "key_rotations")?;
+        let genesis_hash = r.take_field(21)?;
+        let last_spine_seq = r.take_field(22)?;
+        let last_spine_hash = r.take_field(23)?;
+        let prev_checkpoint_seq: Option<u64> = r.take_opt_field(24)?;
+        let prev_checkpoint_hash: Option<EntryHash> = r.take_opt_field(25)?;
         if prev_checkpoint_seq.is_some() != prev_checkpoint_hash.is_some() {
             return Err(DagError::CanonicalCbor(
                 "CheckpointBlob prev_checkpoint_seq and prev_checkpoint_hash must both be present or both absent"
                     .to_owned(),
             ));
         }
-        let prefix_chain_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(26)?)?);
-        let freshness_attestation = FreshnessAttestation::from_cbor_value(r.take_required(27)?)?;
-        let owner_ek_hash = match r.take_optional(28) {
-            Some(v) => Some(expect_fixed_bytes::<32>(v)?),
-            None => None,
-        };
+        let prefix_chain_hash = r.take_field(26)?;
+        let freshness_attestation = r.take_field(27)?;
+        let owner_ek_hash = r.take_opt_field(28)?;
 
         r.finish()?;
         Ok(Self {
@@ -325,7 +227,7 @@ impl CanonicalCbor for CheckpointBlob {
     }
 
     fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        let value = crate::cbor::decode_canonical_value_int_keys(bytes)?;
+        let value = ZeroizingCborValue::new(crate::cbor::decode_canonical_value_int_keys(bytes)?);
         let decoded = Self::from_cbor_value(&value)?;
         let reencoded = decoded.to_canonical_cbor()?;
         if reencoded.as_slice() != bytes {

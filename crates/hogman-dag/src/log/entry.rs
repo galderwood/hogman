@@ -1,15 +1,11 @@
-use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::ops::LogOp;
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16, cbor_u64, entry_hash,
-    expect_fixed_bytes, expect_u16, expect_u64,
-};
+use crate::cbor::{CanonicalCbor, entry_hash};
 use crate::crypto::{
     Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId, SigAlg, WrapAlg,
 };
-use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, PROTOCOL_VERSION, Result};
+use crate::{DagError, PROTOCOL_VERSION, Result};
 
 /// Unsigned Layer-0 linear authority log entry body.
 ///
@@ -92,62 +88,19 @@ impl UnsignedLogEntry {
     }
 }
 
-impl CanonicalCbor for UnsignedLogEntry {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_u16(self.protocol_version))
-            .insert(1, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(2, cbor_u64(self.seq))
-            .insert(3, cbor_bytes(self.prev_hash.as_bytes().as_slice()))
-            .insert(4, cbor_u64(self.owner_epoch))
-            .insert(5, cbor_u64(self.recovery_epoch))
-            .insert(6, cbor_bytes(self.author.as_bytes().as_slice()))
-            .insert_opt(
-                7,
-                self.co_signer
-                    .map(|pk| cbor_bytes(pk.as_bytes().as_slice())),
-            )
-            .insert(8, cbor_u16(self.sig_alg.as_u16()))
-            .insert_opt(9, self.wrap_alg.map(|wa| cbor_u16(wa.as_u16())))
-            .insert(10, self.op.to_cbor_value()?);
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let protocol_version = expect_u16(r.take_required(0)?)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(1)?)?);
-        let seq = expect_u64(r.take_required(2)?)?;
-        let prev_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(3)?)?);
-        let owner_epoch = expect_u64(r.take_required(4)?)?;
-        let recovery_epoch = expect_u64(r.take_required(5)?)?;
-        let author = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(6)?)?);
-        let co_signer = match r.take_optional(7) {
-            Some(v) => Some(Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(v)?)),
-            None => None,
-        };
-        let sig_alg = SigAlg::from_u16(expect_u16(r.take_required(8)?)?)?;
-        let wrap_alg = match r.take_optional(9) {
-            Some(v) => Some(WrapAlg::from_u16(expect_u16(v)?)?),
-            None => None,
-        };
-        let op = LogOp::from_cbor_value(r.take_required(10)?)?;
-        r.finish()?;
-        Ok(Self {
-            protocol_version,
-            group_id,
-            seq,
-            prev_hash,
-            owner_epoch,
-            recovery_epoch,
-            author,
-            co_signer,
-            sig_alg,
-            wrap_alg,
-            op,
-        })
-    }
-}
+crate::cbor_map!(UnsignedLogEntry {
+    0 => protocol_version,
+    1 => group_id,
+    2 => seq,
+    3 => prev_hash,
+    4 => owner_epoch,
+    5 => recovery_epoch,
+    6 => author,
+    7 => opt co_signer,
+    8 => sig_alg,
+    9 => opt wrap_alg,
+    10 => op,
+});
 
 /// Signed Layer-0 authority log entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,33 +175,8 @@ impl SignedLogEntry {
     }
 }
 
-impl CanonicalCbor for SignedLogEntry {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, self.body.to_cbor_value()?)
-            .insert(1, cbor_bytes(self.signature.as_bytes().as_slice()))
-            .insert_opt(
-                2,
-                self.co_signature
-                    .map(|s| cbor_bytes(s.as_bytes().as_slice())),
-            );
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let body = UnsignedLogEntry::from_cbor_value(r.take_required(0)?)?;
-        let signature =
-            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(1)?)?);
-        let co_signature = match r.take_optional(2) {
-            Some(v) => Some(Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(v)?)),
-            None => None,
-        };
-        r.finish()?;
-        Ok(Self {
-            body,
-            signature,
-            co_signature,
-        })
-    }
-}
+crate::cbor_map!(SignedLogEntry {
+    0 => body,
+    1 => signature,
+    2 => opt co_signature,
+});

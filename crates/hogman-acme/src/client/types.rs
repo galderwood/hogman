@@ -10,7 +10,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use super::build_certified_key;
 use crate::Result;
 use crate::ns1::ClockFn;
-use crate::storage::{CertMetadata, LockMode, STALE_LOCK_TIMEOUT};
+use crate::storage::CertMetadata;
 
 /// Default Google Trust Services ACME production directory URL.
 pub const DEFAULT_GTS_DIRECTORY_URL: &str = "https://dv.acme-v02.api.pki.goog/directory";
@@ -38,10 +38,6 @@ pub struct AcmeConfig {
     pub order_retry_policy: RetryPolicy,
     /// Delay after `present_txt` before notifying the CA (`challenge.set_ready()`).
     pub propagation_delay: Duration,
-    /// Storage lock mode (default `LockMode::Auto`, or `ForceExclusiveFallback` for testing).
-    pub lock_mode: LockMode,
-    /// Stale lock takeover threshold for the NFS/SMB `O_CREAT | O_EXCL` fallback (default 5 min).
-    pub stale_lock_timeout: Duration,
     /// Optional clock override for deterministic tests.
     pub clock: Option<ClockFn>,
     /// Permits plaintext `http://` CA / ARI URLs strictly for local test/dev harnesses (default `false`).
@@ -59,8 +55,6 @@ impl fmt::Debug for AcmeConfig {
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .field("custom_root_pem_path", &self.custom_root_pem_path)
             .field("propagation_delay", &self.propagation_delay)
-            .field("lock_mode", &self.lock_mode)
-            .field("stale_lock_timeout", &self.stale_lock_timeout)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
@@ -83,8 +77,6 @@ impl AcmeConfig {
                 .backoff(1.5)
                 .timeout(Duration::from_secs(120)),
             propagation_delay: Duration::from_secs(2),
-            lock_mode: LockMode::Auto,
-            stale_lock_timeout: STALE_LOCK_TIMEOUT,
             clock: None,
             allow_insecure_http: false,
         }

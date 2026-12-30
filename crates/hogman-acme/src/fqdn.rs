@@ -19,26 +19,14 @@
 
 use std::fmt;
 
+use hogman_dag::names::ShareLabel;
 use thiserror::Error;
 
-/// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
-pub use hogman_dag::DEFAULT_PEN_APEX;
-
-/// Minimum length of a share slug (guarantees positions 3–4 are never `--`).
-pub const MIN_SHARE_LEN: usize = 3;
-/// Maximum length of a share slug.
-pub const MAX_SHARE_LEN: usize = 20;
-/// Minimum length of a pen slug.
-pub const MIN_PEN_LEN: usize = 3;
-/// Maximum length of a pen slug.
-pub const MAX_PEN_LEN: usize = 20;
-/// Maximum DNS label length per RFC 1035.
-pub const MAX_DNS_LABEL_LEN: usize = 63;
-/// Maximum FQDN length (without trailing dot) per RFC 1035.
-pub const MAX_FQDN_LEN: usize = 253;
-
-/// Exact reserved share slugs that must never be issued as user shares.
-const RESERVED_EXACT_SHARE_SLUGS: &[&str] = &["home", "admin", "console", "_psl", "_dmarc"];
+/// Canonical Hogman V2 naming constants & slug predicates shared with `hogman-dag`.
+pub use hogman_dag::names::{
+    DEFAULT_PEN_APEX, MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, MAX_PEN_LEN, MAX_SHARE_LEN, MIN_PEN_LEN,
+    MIN_SHARE_LEN, is_reserved_share_slug,
+};
 
 /// Validation errors for V2 share FQDNs, pen apexes, and SAN checks.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -86,8 +74,7 @@ pub enum FqdnError {
 pub struct ShareFqdn {
     fqdn: String,
     label: String,
-    share: String,
-    pen: String,
+    parsed: ShareLabel,
     pen_apex: String,
 }
 
@@ -112,43 +99,35 @@ impl ShareFqdn {
             return Err(FqdnError::FqdnTooLong(fqdn.to_owned()));
         }
 
-        let suffix = format!(".{pen_apex}");
-        let Some(label) = fqdn.strip_suffix(&suffix) else {
+        let Some(label) = fqdn
+            .strip_suffix(pen_apex)
+            .and_then(|s| s.strip_suffix('.'))
+        else {
             return Err(FqdnError::ApexMismatch(
                 fqdn.to_owned(),
                 pen_apex.to_owned(),
             ));
         };
-
-        if label.is_empty() {
+        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
             return Err(FqdnError::InvalidLabelLength(label.to_owned()));
         }
         if label.contains('.') {
             return Err(FqdnError::MultiLabelForbidden(label.to_owned()));
         }
-        if label.len() > MAX_DNS_LABEL_LEN {
-            return Err(FqdnError::InvalidLabelLength(label.to_owned()));
-        }
 
-        let parts: Vec<&str> = label.split("--").collect();
-        let (share, pen) = match parts.as_slice() {
-            [share, pen] => (*share, *pen),
-            _ => return Err(FqdnError::InvalidPartCount(label.to_owned())),
+        let mut parts = label.split("--");
+        let (Some(share), Some(pen), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(FqdnError::InvalidPartCount(label.to_owned()));
         };
-
         validate_share_slug(share)?;
         validate_pen_slug(pen)?;
-
-        debug_assert!(
-            label.as_bytes().get(2..4) != Some(b"--"),
-            "V2 share grammar mathematically forbids R-LDH `--` at positions 3-4"
-        );
+        let parsed = ShareLabel::new(share, pen)
+            .map_err(|_| FqdnError::InvalidLabelLength(label.to_owned()))?;
 
         Ok(Self {
             fqdn: fqdn.to_owned(),
             label: label.to_owned(),
-            share: share.to_owned(),
-            pen: pen.to_owned(),
+            parsed,
             pen_apex: pen_apex.to_owned(),
         })
     }
@@ -159,16 +138,17 @@ impl ShareFqdn {
         validate_share_slug(share)?;
         validate_pen_slug(pen)?;
 
-        let label = format!("{share}--{pen}");
-        if label.len() > MAX_DNS_LABEL_LEN {
-            return Err(FqdnError::InvalidLabelLength(label));
-        }
-        let fqdn = format!("{label}.{pen_apex}");
-        if fqdn.len() > MAX_FQDN_LEN {
-            return Err(FqdnError::FqdnTooLong(fqdn));
-        }
-
-        Self::parse(&fqdn, pen_apex)
+        let parsed = ShareLabel::new(share, pen)
+            .map_err(|_| FqdnError::InvalidLabelLength(format!("{share}--{pen}")))?;
+        let fqdn = parsed
+            .to_fqdn(pen_apex)
+            .map_err(|_| FqdnError::FqdnTooLong(format!("{parsed}.{pen_apex}")))?;
+        Ok(Self {
+            label: parsed.as_label(),
+            fqdn,
+            parsed,
+            pen_apex: pen_apex.to_owned(),
+        })
     }
 
     /// Parses an ACME DNS-01 challenge name `_acme-challenge.<share-fqdn>`
@@ -192,12 +172,12 @@ impl ShareFqdn {
 
     /// Returns the share slug.
     pub fn share(&self) -> &str {
-        &self.share
+        self.parsed.share()
     }
 
     /// Returns the pen slug.
     pub fn pen(&self) -> &str {
-        &self.pen
+        self.parsed.pen()
     }
 
     /// Returns the validated pen apex domain.
@@ -220,47 +200,12 @@ impl fmt::Display for ShareFqdn {
 /// Validates that `pen_apex` is a canonical lowercase multi-label DNS zone
 /// (at least 2 valid RFC 1123 labels, no leading/trailing dot, <= 253 bytes).
 pub fn validate_pen_apex(pen_apex: &str) -> Result<(), FqdnError> {
-    if pen_apex.is_empty()
-        || pen_apex.len() > MAX_FQDN_LEN
-        || pen_apex.starts_with('.')
-        || pen_apex.ends_with('.')
-    {
-        return Err(FqdnError::InvalidPenApex(
+    hogman_dag::names::validate_pen_apex(pen_apex).map_err(|_| {
+        FqdnError::InvalidPenApex(
             pen_apex.to_owned(),
-            "must be non-empty, <= 253 bytes, with no leading/trailing dot",
-        ));
-    }
-
-    let labels: Vec<&str> = pen_apex.split('.').collect();
-    if labels.len() < 2 {
-        return Err(FqdnError::InvalidPenApex(
-            pen_apex.to_owned(),
-            "must contain at least two DNS labels",
-        ));
-    }
-
-    for label in labels {
-        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
-            return Err(FqdnError::InvalidPenApex(
-                pen_apex.to_owned(),
-                "each label must be 1..=63 bytes",
-            ));
-        }
-        if !is_rfc1123_lower_label(label) {
-            return Err(FqdnError::InvalidPenApex(
-                pen_apex.to_owned(),
-                "each label must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-/// Returns `true` if `slug` is a reserved share slug (`home`, `admin`, `console`,
-/// `ns*`, `_psl`, `_dmarc`).
-pub fn is_reserved_share_slug(slug: &str) -> bool {
-    RESERVED_EXACT_SHARE_SLUGS.contains(&slug) || slug.starts_with("ns")
+            "must be a canonical lowercase multi-label DNS zone (<= 253 bytes)",
+        )
+    })
 }
 
 /// Validates a share slug.
@@ -268,61 +213,20 @@ pub fn validate_share_slug(slug: &str) -> Result<(), FqdnError> {
     if is_reserved_share_slug(slug) {
         return Err(FqdnError::ReservedShareSlug(slug.to_owned()));
     }
-    validate_slug_common("share", slug, MIN_SHARE_LEN, MAX_SHARE_LEN)
+    hogman_dag::names::validate_share_slug(slug).map_err(|_| FqdnError::InvalidSlug {
+        kind: "share",
+        slug: slug.to_owned(),
+        reason: "must be 3-20 lowercase RFC 1123 characters with no `--`",
+    })
 }
 
 /// Validates a pen slug.
 pub fn validate_pen_slug(slug: &str) -> Result<(), FqdnError> {
-    validate_slug_common("pen", slug, MIN_PEN_LEN, MAX_PEN_LEN)
-}
-
-fn validate_slug_common(
-    kind: &'static str,
-    slug: &str,
-    min_len: usize,
-    max_len: usize,
-) -> Result<(), FqdnError> {
-    if slug.len() < min_len {
-        return Err(FqdnError::InvalidSlug {
-            kind,
-            slug: slug.to_owned(),
-            reason: "slug is shorter than minimum length",
-        });
-    }
-    if slug.len() > max_len {
-        return Err(FqdnError::InvalidSlug {
-            kind,
-            slug: slug.to_owned(),
-            reason: "slug exceeds maximum length",
-        });
-    }
-    if slug.contains("--") {
-        return Err(FqdnError::InvalidSlug {
-            kind,
-            slug: slug.to_owned(),
-            reason: "slug must not contain `--`",
-        });
-    }
-    if !is_rfc1123_lower_label(slug) {
-        return Err(FqdnError::InvalidSlug {
-            kind,
-            slug: slug.to_owned(),
-            reason: "slug must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
-        });
-    }
-    Ok(())
-}
-
-fn is_rfc1123_lower_label(label: &str) -> bool {
-    let bytes = label.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
-        return false;
-    }
-    bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+    hogman_dag::names::validate_pen_slug(slug).map_err(|_| FqdnError::InvalidSlug {
+        kind: "pen",
+        slug: slug.to_owned(),
+        reason: "must be 3-20 lowercase RFC 1123 characters with no `--`",
+    })
 }
 
 /// Enforces the Hogman V2 single-SAN policy on extracted DNS SANs from a CSR
@@ -336,30 +240,28 @@ pub fn validate_single_san(
     dns_sans: &[String],
     has_non_dns_san: bool,
 ) -> Result<(), FqdnError> {
+    let violation = |reason: String| FqdnError::SingleSanViolation {
+        expected: expected.as_str().to_owned(),
+        reason,
+    };
     if has_non_dns_san {
-        return Err(FqdnError::SingleSanViolation {
-            expected: expected.as_str().to_owned(),
-            reason: "non-DNS SubjectAltName entries are forbidden".to_owned(),
-        });
+        return Err(violation(
+            "non-DNS SubjectAltName entries are forbidden".to_owned(),
+        ));
     }
-    if dns_sans.len() != 1 {
-        return Err(FqdnError::SingleSanViolation {
-            expected: expected.as_str().to_owned(),
-            reason: format!("expected exactly 1 DNS SAN, found {}", dns_sans.len()),
-        });
-    }
-    let san = &dns_sans[0];
+    let [san] = dns_sans else {
+        return Err(violation(format!(
+            "expected exactly 1 DNS SAN, found {}",
+            dns_sans.len()
+        )));
+    };
     if san.contains('*') {
-        return Err(FqdnError::SingleSanViolation {
-            expected: expected.as_str().to_owned(),
-            reason: format!("wildcard SAN {san:?} is forbidden"),
-        });
+        return Err(violation(format!("wildcard SAN {san:?} is forbidden")));
     }
     if san != expected.as_str() {
-        return Err(FqdnError::SingleSanViolation {
-            expected: expected.as_str().to_owned(),
-            reason: format!("SAN {san:?} does not match expected FQDN"),
-        });
+        return Err(violation(format!(
+            "SAN {san:?} does not match expected FQDN"
+        )));
     }
     Ok(())
 }

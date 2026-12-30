@@ -101,6 +101,20 @@ pub struct DeviceKeyPop {
     pub signature: Ed25519Signature,
 }
 
+impl crate::cbor::CborField for DeviceKeyPop {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<ciborium::Value> {
+        self.signature.to_cbor_field()
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &ciborium::Value) -> Result<Self> {
+        Ok(Self {
+            signature: Ed25519Signature::from_cbor_field(value)?,
+        })
+    }
+}
+
 fn device_pop_digest(
     group_id: &GroupId,
     device_pubkey: &Ed25519PublicKey,

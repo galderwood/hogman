@@ -16,16 +16,16 @@ use super::{
 };
 use crate::acme_proof::PenSlugBinding;
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, expect_bool,
-    expect_bytes, expect_fixed_bytes, expect_i64, expect_text,
+    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_decode_array, cbor_decode_sorted_pair_map,
+    cbor_encode_array, cbor_encode_sorted_pair_map, expect_bool,
 };
 use crate::names::{
     MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, normalize_member_handle,
     validate_pen_slug,
 };
 use crate::{
-    DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
-    Result, XCHACHA20_NONCE_LEN,
+    DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result,
+    XCHACHA20_NONCE_LEN,
 };
 
 /// Domain separator for out-of-log owner-signed [`SignedDirectorySnapshot`] payloads.
@@ -486,50 +486,22 @@ pub struct MemberProfile {
     pub member_id: Option<[u8; MEMBER_ID_LEN]>,
 }
 
-impl CanonicalCbor for MemberProfile {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let member_id_val = match self.member_id {
-            Some(id) => {
-                if id == [0u8; MEMBER_ID_LEN] {
-                    return Err(DagError::CanonicalCbor(
-                        "MemberProfile.member_id must not be all-zero".to_owned(),
-                    ));
-                }
-                Some(cbor_bytes(id.as_slice()))
-            }
-            None => None,
-        };
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_text(&self.handle))
-            .insert(1, cbor_text(&self.device_name))
-            .insert_opt(2, member_id_val);
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let handle = expect_text(r.take_required(0)?)?.to_owned();
-        let device_name = expect_text(r.take_required(1)?)?.to_owned();
-        let member_id = match r.take_optional(2) {
-            Some(v) => {
-                let id = expect_fixed_bytes::<MEMBER_ID_LEN>(v)?;
-                if id == [0u8; MEMBER_ID_LEN] {
-                    return Err(DagError::CanonicalCbor(
-                        "MemberProfile.member_id must not be all-zero".to_owned(),
-                    ));
-                }
-                Some(id)
-            }
-            None => None,
-        };
-        r.finish()?;
-        Ok(Self {
-            handle,
-            device_name,
-            member_id,
-        })
+impl MemberProfile {
+    fn validate_member_id(&self) -> Result<()> {
+        if self.member_id == Some([0u8; MEMBER_ID_LEN]) {
+            return Err(DagError::CanonicalCbor(
+                "MemberProfile.member_id must not be all-zero".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
+
+crate::cbor_map!(MemberProfile, validate = Self::validate_member_id {
+    0 => handle,
+    1 => device_name,
+    2 => opt member_id,
+});
 
 /// Layer-1 share definition (encrypted under `GMK`, never in Layer-0).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,38 +512,12 @@ pub struct ShareDefinition {
     pub grant_id: Option<GrantId>,
 }
 
-impl CanonicalCbor for ShareDefinition {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_text(&self.share_slug))
-            .insert(1, cbor_text(&self.display_name))
-            .insert(3, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
-            .insert_opt(
-                4,
-                self.grant_id.map(|id| cbor_bytes(id.as_bytes().as_slice())),
-            );
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let share_slug = expect_text(r.take_required(0)?)?.to_owned();
-        let display_name = expect_text(r.take_required(1)?)?.to_owned();
-        let host_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(3)?)?);
-        let grant_id = match r.take_optional(4) {
-            Some(v) => Some(GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(v)?)),
-            None => None,
-        };
-        r.finish()?;
-        Ok(Self {
-            share_slug,
-            display_name,
-            host_pubkey,
-            grant_id,
-        })
-    }
-}
+crate::cbor_map!(ShareDefinition {
+    0 => share_slug,
+    1 => display_name,
+    3 => host_pubkey,
+    4 => opt grant_id,
+});
 
 fn default_true() -> bool {
     true
@@ -911,179 +857,78 @@ impl DirectorySnapshot {
 impl CanonicalCbor for DirectorySnapshot {
     fn to_cbor_value(&self) -> Result<Value> {
         self.validate_identity_invariants()?;
-
-        let mut members_arr = Vec::with_capacity(self.members.len());
-        for (pk, profile) in &self.members {
-            let mut item = CborMapBuilder::new();
-            item.insert(0, cbor_bytes(pk.as_bytes().as_slice()))
-                .insert(1, profile.to_cbor_value()?);
-            members_arr.push(item.build());
+        if let Some(ref ek) = self.owner_ek {
+            validate_x25519_public_key(&ek.ek_x25519)?;
+            validate_mlkem_ek(&ek.ek_mlkem)?;
         }
-
-        let mut shares_arr = Vec::with_capacity(self.shares.len());
-        for (key, share) in &self.shares {
-            let mut item = CborMapBuilder::new();
-            item.insert(0, cbor_text(key))
-                .insert(1, share.to_cbor_value()?);
-            shares_arr.push(item.build());
-        }
-
-        let binding_val = match &self.pen_slug_binding {
-            Some(b) => Some(b.to_cbor_value()?),
-            None => None,
-        };
-        let relays_val = if self.allowed_relay_urls.is_empty() {
-            None
-        } else {
-            Some(Value::Array(
-                self.allowed_relay_urls.iter().map(cbor_text).collect(),
-            ))
-        };
-        let owner_ek_val = match &self.owner_ek {
-            Some(ek) => {
-                validate_x25519_public_key(&ek.ek_x25519)?;
-                validate_mlkem_ek(&ek.ek_mlkem)?;
-                Some(ek.to_cbor_value()?)
-            }
-            None => None,
-        };
-        let retired_val = if self.retired_handles.is_empty() {
-            None
-        } else {
-            let mut arr = Vec::with_capacity(self.retired_handles.len());
-            for (handle, member_id) in &self.retired_handles {
-                let mut item = CborMapBuilder::new();
-                item.insert(0, cbor_text(handle))
-                    .insert(1, cbor_bytes(member_id.as_slice()));
-                arr.push(item.build());
-            }
-            Some(Value::Array(arr))
-        };
-        let exhausted_val = self.handles_exhausted_at_unix.map(cbor_i64);
 
         let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_text(&self.pen_name))
-            .insert(1, cbor_text(&self.pen_slug))
-            .insert(2, Value::Array(members_arr))
-            .insert(4, Value::Array(shares_arr))
-            .insert_opt(5, binding_val)
-            .insert_opt(6, relays_val)
-            .insert_opt(7, owner_ek_val)
-            .insert_opt(8, retired_val)
-            .insert_opt(9, exhausted_val)
+        map.insert_field(0, &self.pen_name)?
+            .insert_field(1, &self.pen_slug)?
+            .insert(2, cbor_encode_sorted_pair_map(&self.members)?)
+            .insert(4, cbor_encode_sorted_pair_map(&self.shares)?)
+            .insert_opt_field(5, self.pen_slug_binding.as_ref())?
+            .insert_opt(
+                6,
+                (!self.allowed_relay_urls.is_empty())
+                    .then(|| cbor_encode_array(&self.allowed_relay_urls))
+                    .transpose()?,
+            )
+            .insert_opt_field(7, self.owner_ek.as_ref())?
+            .insert_opt(
+                8,
+                (!self.retired_handles.is_empty())
+                    .then(|| cbor_encode_sorted_pair_map(&self.retired_handles))
+                    .transpose()?,
+            )
+            .insert_opt_field(9, self.handles_exhausted_at_unix.as_ref())?
             .insert_opt(10, (!self.members_can_host).then_some(Value::Bool(false)));
         Ok(map.build())
     }
 
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
-        let pen_name = expect_text(r.take_required(0)?)?.to_owned();
-        let pen_slug = expect_text(r.take_required(1)?)?.to_owned();
-
-        let mut members = BTreeMap::new();
-        let mut prev_member: Option<Ed25519PublicKey> = None;
-        for item in crate::cbor::expect_array(r.take_required(2)?)? {
-            let mut ir = CborMapReader::new(item)?;
-            let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(ir.take_required(0)?)?);
-            let prof = MemberProfile::from_cbor_value(ir.take_required(1)?)?;
-            ir.finish()?;
-            if let Some(prev) = prev_member
-                && pk <= prev
-            {
-                return Err(DagError::CanonicalCbor(
-                    "DirectorySnapshot members must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_member = Some(pk);
-            members.insert(pk, prof);
-        }
-
-        let mut shares = BTreeMap::new();
-        let mut prev_share: Option<String> = None;
-        for item in crate::cbor::expect_array(r.take_required(4)?)? {
-            let mut ir = CborMapReader::new(item)?;
-            let key = expect_text(ir.take_required(0)?)?.to_owned();
-            let def = ShareDefinition::from_cbor_value(ir.take_required(1)?)?;
-            ir.finish()?;
-            if let Some(ref prev) = prev_share
-                && key.as_str() <= prev.as_str()
-            {
-                return Err(DagError::CanonicalCbor(
-                    "DirectorySnapshot shares must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_share = Some(key.clone());
-            shares.insert(key, def);
-        }
-
-        let pen_slug_binding = match r.take_optional(5) {
-            Some(v) => Some(PenSlugBinding::from_cbor_value(v)?),
-            None => None,
+        let pen_name = r.take_field(0)?;
+        let pen_slug = r.take_field(1)?;
+        let members = cbor_decode_sorted_pair_map(
+            r.take_required(2)?,
+            "DirectorySnapshot members",
+            None,
+            false,
+        )?;
+        let shares = cbor_decode_sorted_pair_map(
+            r.take_required(4)?,
+            "DirectorySnapshot shares",
+            None,
+            false,
+        )?;
+        let pen_slug_binding = r.take_opt_field(5)?;
+        let allowed_relay_urls = match r.take_optional(6) {
+            Some(v) => cbor_decode_array(v, None, "DirectorySnapshot", "allowed_relay_urls")?,
+            None => Vec::new(),
         };
-
-        let mut allowed_relay_urls = Vec::new();
-        if let Some(relays_val) = r.take_optional(6) {
-            for item in crate::cbor::expect_array(relays_val)? {
-                allowed_relay_urls.push(expect_text(item)?.to_owned());
-            }
+        let owner_ek: Option<HybridKemPublicKey> = r.take_opt_field(7)?;
+        if let Some(ref ek) = owner_ek {
+            validate_x25519_public_key(&ek.ek_x25519)?;
+            validate_mlkem_ek(&ek.ek_mlkem)?;
         }
-
-        let owner_ek = match r.take_optional(7) {
-            Some(v) => {
-                let ek = HybridKemPublicKey::from_cbor_value(v)?;
-                validate_x25519_public_key(&ek.ek_x25519)?;
-                validate_mlkem_ek(&ek.ek_mlkem)?;
-                Some(ek)
-            }
-            None => None,
+        let retired_handles = match r.take_optional(8) {
+            Some(v) => cbor_decode_sorted_pair_map(
+                v,
+                "DirectorySnapshot.retired_handles",
+                Some(MAX_RETIRED_HANDLES),
+                true,
+            )?,
+            None => BTreeMap::new(),
         };
-
-        let mut retired_handles = BTreeMap::new();
-        if let Some(retired_val) = r.take_optional(8) {
-            let items = crate::cbor::expect_array(retired_val)?;
-            if items.is_empty() {
-                return Err(DagError::CanonicalCbor(
-                    "DirectorySnapshot.retired_handles must be omitted when empty".to_owned(),
-                ));
-            }
-            if items.len() > MAX_RETIRED_HANDLES {
-                return Err(DagError::CanonicalCbor(format!(
-                    "DirectorySnapshot.retired_handles exceeds maximum of {MAX_RETIRED_HANDLES} entries (got {})",
-                    items.len()
-                )));
-            }
-            let mut prev_retired: Option<String> = None;
-            for item in items {
-                let mut ir = CborMapReader::new(item)?;
-                let handle = expect_text(ir.take_required(0)?)?.to_owned();
-                let member_id = expect_fixed_bytes::<MEMBER_ID_LEN>(ir.take_required(1)?)?;
-                ir.finish()?;
-                if let Some(ref prev) = prev_retired
-                    && handle.as_str() <= prev.as_str()
-                {
-                    return Err(DagError::CanonicalCbor(
-                        "DirectorySnapshot.retired_handles must be strictly sorted and unique"
-                            .to_owned(),
-                    ));
-                }
-                prev_retired = Some(handle.clone());
-                retired_handles.insert(handle, member_id);
-            }
+        let handles_exhausted_at_unix: Option<i64> = r.take_opt_field(9)?;
+        if let Some(ts) = handles_exhausted_at_unix
+            && ts <= 0
+        {
+            return Err(DagError::CanonicalCbor(format!(
+                "DirectorySnapshot.handles_exhausted_at_unix must be > 0, got {ts}"
+            )));
         }
-
-        let handles_exhausted_at_unix = match r.take_optional(9) {
-            Some(v) => {
-                let ts = expect_i64(v)?;
-                if ts <= 0 {
-                    return Err(DagError::CanonicalCbor(format!(
-                        "DirectorySnapshot.handles_exhausted_at_unix must be > 0, got {ts}"
-                    )));
-                }
-                Some(ts)
-            }
-            None => None,
-        };
-
         let members_can_host = match r.take_optional(10) {
             Some(v) => {
                 if expect_bool(v)? {
@@ -1115,7 +960,9 @@ impl CanonicalCbor for DirectorySnapshot {
     }
 
     fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        let value = crate::cbor::decode_canonical_value_int_keys(bytes)?;
+        let value = crate::cbor::ZeroizingCborValue::new(
+            crate::cbor::decode_canonical_value_int_keys(bytes)?,
+        );
         let decoded = Self::from_cbor_value(&value)?;
         let reencoded = decoded.to_canonical_cbor()?;
         if reencoded.as_slice() != bytes {
@@ -1162,27 +1009,10 @@ fn validate_directory_ciphertext_len(len: usize) -> Result<()> {
     Ok(())
 }
 
-impl CanonicalCbor for EncryptedDirectory {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.nonce.as_slice()))
-            .insert(1, cbor_bytes(self.ciphertext.as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let nonce = expect_fixed_bytes::<XCHACHA20_NONCE_LEN>(r.take_required(0)?)?;
-        let ct = expect_bytes(r.take_required(1)?)?;
-        r.finish()?;
-        validate_directory_ciphertext_len(ct.len())?;
-        Ok(Self {
-            nonce,
-            ciphertext: ct.to_vec(),
-        })
-    }
-}
+crate::cbor_map!(EncryptedDirectory, validate = Self::validate {
+    0 => nonce,
+    1 => ciphertext,
+});
 
 fn directory_aad(
     group_id: &GroupId,

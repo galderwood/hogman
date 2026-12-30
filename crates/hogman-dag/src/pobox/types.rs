@@ -9,18 +9,15 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
-    cbor_u64, decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array,
-    expect_bool, expect_bytes, expect_fixed_bytes, expect_i64, expect_text, expect_u16, expect_u64,
-    zeroize_cbor_value,
+    CanonicalCbor, CborField, CborMapBuilder, CborMapReader, cbor_u16, expect_u16,
 };
 use crate::crypto::{
     AEAD_TAG_LEN, DeviceKeyPop, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash,
-    GroupId, HybridKemPublicKey, HybridSealedBox, SigAlg, normalize_and_validate_device_name,
-    validate_relay_url, verify_device_pop,
+    GroupId, HybridKemPublicKey, HybridSealedBox, SigAlg, define_secret_bytes,
+    normalize_and_validate_device_name, validate_relay_url, verify_device_pop,
 };
 use crate::names::{normalize_member_handle, validate_pen_apex, validate_pen_slug};
-use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
+use crate::{DagError, Result, XCHACHA20_NONCE_LEN};
 
 /// PO Box wire schema version.
 pub const POBOX_VERSION: u16 = 1;
@@ -132,48 +129,19 @@ pub(super) fn ensure_bounded_cbor(bytes: &[u8], max_bytes: usize, label: &str) -
     Ok(())
 }
 
-/// 16-byte registry-invisible secret bound into door-drop AAD, zeroized automatically on drop.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct DoorSecret([u8; POBOX_ID_LEN]);
-
-impl DoorSecret {
-    /// Generates a fresh random 16-byte door secret using the OS CSPRNG.
-    pub fn generate() -> Result<Self> {
-        Ok(Self(crate::crypto::random_bytes()?))
-    }
-
-    /// Wraps a raw 16-byte door secret.
-    #[inline]
-    pub const fn from_bytes(bytes: [u8; POBOX_ID_LEN]) -> Self {
-        Self(bytes)
-    }
-
-    /// Returns the raw 16-byte door secret material.
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8; POBOX_ID_LEN] {
-        &self.0
-    }
+fn prefixed_signing_bytes(domain: &[u8], unsigned_cbor: Vec<u8>) -> Zeroizing<Vec<u8>> {
+    let body = Zeroizing::new(unsigned_cbor);
+    let mut msg = Zeroizing::new(Vec::with_capacity(domain.len() + body.len()));
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(&body);
+    msg
 }
 
-impl ConstantTimeEq for DoorSecret {
-    fn ct_eq(&self, other: &Self) -> subtle::Choice {
-        self.0.ct_eq(&other.0)
-    }
-}
-
-impl PartialEq for DoorSecret {
-    fn eq(&self, other: &Self) -> bool {
-        bool::from(self.ct_eq(other))
-    }
-}
-
-impl Eq for DoorSecret {}
-
-impl std::fmt::Debug for DoorSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DoorSecret").finish_non_exhaustive()
-    }
-}
+define_secret_bytes!(
+    /// 16-byte registry-invisible secret bound into door-drop AAD, zeroized automatically on drop.
+    DoorSecret,
+    POBOX_ID_LEN
+);
 
 pub(crate) fn check_pobox_ciphertext_bucket(ciphertext_len: usize, label: &str) -> Result<()> {
     check_ciphertext_in_buckets(
@@ -237,6 +205,18 @@ impl DoorKind {
     }
 }
 
+impl CborField for DoorKind {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u16(self.as_u16()))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        Self::from_u16(expect_u16(value)?)
+    }
+}
+
 /// Signed metadata describing a temporary Public Drop Slot, pinned inside `hgd1.<door_id>.<payload_pin>.<door_secret>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoorOpenPayload {
@@ -261,55 +241,11 @@ pub struct DoorOpenPayload {
 }
 
 impl DoorOpenPayload {
-    fn encode_body_map(&self, include_sig: bool) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(1, cbor_u16(self.version))
-            .insert(2, cbor_bytes(self.door_id.as_slice()))
-            .insert(3, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(4, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
-            .insert(5, cbor_u64(self.owner_epoch))
-            .insert(6, cbor_bytes(self.pk_owner.as_bytes().as_slice()))
-            .insert_opt(
-                7,
-                self.genesis_pk_owner
-                    .map(|pk| cbor_bytes(pk.as_bytes().as_slice())),
-            )
-            .insert_opt(8, self.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())))
-            .insert(9, cbor_text(self.pen_slug.clone()))
-            .insert(10, cbor_text(self.pen_apex.clone()))
-            .insert(
-                11,
-                Value::Array(
-                    self.relay_urls
-                        .iter()
-                        .cloned()
-                        .map(cbor_text)
-                        .collect::<Vec<_>>(),
-                ),
-            )
-            .insert(12, cbor_u16(self.door_kind.as_u16()))
-            .insert(13, cbor_bytes(self.opener_pubkey.as_bytes().as_slice()))
-            .insert(14, self.door_ek.to_cbor_value()?)
-            .insert(15, cbor_i64(self.opened_at_unix))
-            .insert(16, cbor_i64(self.expires_at_unix))
-            .insert(17, cbor_u16(u16::from(self.max_drops)));
-        if include_sig {
-            map.insert(18, cbor_bytes(self.sig.as_bytes().as_slice()));
-        }
-        Ok(map.build())
-    }
-
     fn signing_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let mut body_map = self.encode_body_map(false)?;
-        let body_res = encode_canonical_value_int_keys(&body_map);
-        zeroize_cbor_value(&mut body_map);
-        let body = Zeroizing::new(body_res?);
-        let mut msg = Zeroizing::new(Vec::with_capacity(
-            POBOX_DOOR_OPEN_DOMAIN.len() + body.len(),
-        ));
-        msg.extend_from_slice(POBOX_DOOR_OPEN_DOMAIN);
-        msg.extend_from_slice(&body);
-        Ok(msg)
+        Ok(prefixed_signing_bytes(
+            POBOX_DOOR_OPEN_DOMAIN,
+            self.encode_unsigned_cbor()?,
+        ))
     }
 
     /// Validates all structural, range, URL, timestamp, epoch, and key invariants (without verifying `sig`).
@@ -461,91 +397,30 @@ impl DoorOpenPayload {
     }
 }
 
-impl CanonicalCbor for DoorOpenPayload {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        self.encode_body_map(true)
+crate::cbor_map!(
+    DoorOpenPayload,
+    validate = Self::validate,
+    max_bytes = MAX_DOOR_DROP_BYTES,
+    unsigned_sig_key = 18 => sig {
+        1 => version,
+        2 => door_id,
+        3 => group_id,
+        4 => genesis_hash,
+        5 => owner_epoch,
+        6 => pk_owner,
+        7 => opt genesis_pk_owner,
+        8 => opt owner_ek_hash,
+        9 => pen_slug,
+        10 => pen_apex,
+        11 => vec(max = POBOX_MAX_RELAY_URLS) relay_urls,
+        12 => door_kind,
+        13 => opener_pubkey,
+        14 => door_ek,
+        15 => opened_at_unix,
+        16 => expires_at_unix,
+        17 => max_drops,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let version = expect_u16(r.take_required(1)?)?;
-        let door_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(2)?)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(3)?)?);
-        let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(4)?)?);
-        let owner_epoch = expect_u64(r.take_required(5)?)?;
-        let pk_owner = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(6)?)?);
-        let genesis_pk_owner = match r.take_optional(7) {
-            Some(v) => Some(Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(v)?)),
-            None => None,
-        };
-        let owner_ek_hash = match r.take_optional(8) {
-            Some(v) => Some(expect_fixed_bytes::<32>(v)?),
-            None => None,
-        };
-        let pen_slug = expect_text(r.take_required(9)?)?.to_owned();
-        let pen_apex = expect_text(r.take_required(10)?)?.to_owned();
-        let relay_items = expect_array(r.take_required(11)?)?;
-        if relay_items.len() > POBOX_MAX_RELAY_URLS {
-            return Err(DagError::InvalidInvite(format!(
-                "DoorOpenPayload relay_urls count {} exceeds maximum {POBOX_MAX_RELAY_URLS}",
-                relay_items.len()
-            )));
-        }
-        let mut relay_urls = Vec::with_capacity(relay_items.len());
-        for item in relay_items {
-            relay_urls.push(expect_text(item)?.to_owned());
-        }
-        let door_kind = DoorKind::from_u16(expect_u16(r.take_required(12)?)?)?;
-        let opener_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(13)?)?);
-        let door_ek = HybridKemPublicKey::from_cbor_value(r.take_required(14)?)?;
-        let opened_at_unix = expect_i64(r.take_required(15)?)?;
-        let expires_at_unix = expect_i64(r.take_required(16)?)?;
-        let max_drops_u16 = expect_u16(r.take_required(17)?)?;
-        let max_drops = u8::try_from(max_drops_u16).map_err(|_| {
-            DagError::CanonicalCbor(format!("max_drops {max_drops_u16} out of u8 range"))
-        })?;
-        let sig = Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(18)?)?);
-        r.finish()?;
-
-        let payload = Self {
-            version,
-            door_id,
-            group_id,
-            genesis_hash,
-            owner_epoch,
-            pk_owner,
-            genesis_pk_owner,
-            owner_ek_hash,
-            pen_slug,
-            pen_apex,
-            relay_urls,
-            door_kind,
-            opener_pubkey,
-            door_ek,
-            opened_at_unix,
-            expires_at_unix,
-            max_drops,
-            sig,
-        };
-        payload.validate()?;
-        Ok(payload)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let bytes = encode_canonical_value_int_keys(&value)?;
-        ensure_bounded_cbor(&bytes, MAX_DOOR_DROP_BYTES, "DoorOpenPayload")?;
-        Ok(bytes)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        ensure_bounded_cbor(bytes, MAX_DOOR_DROP_BYTES, "DoorOpenPayload")?;
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
-    }
-}
+);
 
 /// Parses a pasteable `hgd1.<door_id>.<payload_pin>.<door_secret>` door key into
 /// `(door_id, payload_pin, door_secret)`. Rejects unknown versions, non-canonical base64url,
@@ -651,46 +526,16 @@ pub struct KnockPayload {
 }
 
 impl KnockPayload {
-    fn encode_body_map(&self, include_sig: bool) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(1, cbor_u16(self.version))
-            .insert(2, cbor_bytes(self.door_id.as_slice()))
-            .insert(3, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(4, cbor_bytes(self.opener_pubkey.as_bytes().as_slice()))
-            .insert(5, cbor_bytes(self.pk_device.as_bytes().as_slice()))
-            .insert(6, cbor_u16(self.device_key_alg.as_u16()))
-            .insert(7, self.ek_device.to_cbor_value()?)
-            .insert(
-                8,
-                cbor_bytes(self.device_pop.signature.as_bytes().as_slice()),
-            )
-            .insert(9, cbor_text(self.handle.clone()))
-            .insert(10, cbor_text(self.device_name.clone()))
-            .insert(11, Value::Bool(self.wants_host))
-            .insert(12, cbor_i64(self.sent_at_unix));
-        if include_sig {
-            map.insert(13, cbor_bytes(self.sig.as_bytes().as_slice()));
-        }
-        Ok(map.build())
-    }
-
     /// Canonical CBOR bytes of `self` excluding `sig` (used for signing and full-transcript SAS).
     pub fn canonical_cbor_without_sig(&self) -> Result<Vec<u8>> {
-        let mut body_map = self.encode_body_map(false)?;
-        let res = encode_canonical_value_int_keys(&body_map);
-        zeroize_cbor_value(&mut body_map);
-        res
+        self.encode_unsigned_cbor()
     }
 
     fn signing_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let mut body_map = self.encode_body_map(false)?;
-        let body_res = encode_canonical_value_int_keys(&body_map);
-        zeroize_cbor_value(&mut body_map);
-        let body = Zeroizing::new(body_res?);
-        let mut msg = Zeroizing::new(Vec::with_capacity(POBOX_KNOCK_DOMAIN.len() + body.len()));
-        msg.extend_from_slice(POBOX_KNOCK_DOMAIN);
-        msg.extend_from_slice(&body);
-        Ok(msg)
+        Ok(prefixed_signing_bytes(
+            POBOX_KNOCK_DOMAIN,
+            self.encode_unsigned_cbor()?,
+        ))
     }
 
     /// Validates structural, algorithm-tier, key, timestamp, handle, device-name, and `device_pop` invariants.
@@ -796,67 +641,25 @@ impl KnockPayload {
     }
 }
 
-impl CanonicalCbor for KnockPayload {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        self.encode_body_map(true)
+crate::cbor_map!(
+    KnockPayload,
+    validate = Self::validate,
+    max_bytes = MAX_DOOR_DROP_BYTES,
+    unsigned_sig_key = 13 => sig {
+        1 => version,
+        2 => door_id,
+        3 => group_id,
+        4 => opener_pubkey,
+        5 => pk_device,
+        6 => device_key_alg,
+        7 => ek_device,
+        8 => device_pop,
+        9 => handle,
+        10 => device_name,
+        11 => wants_host,
+        12 => sent_at_unix,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let version = expect_u16(r.take_required(1)?)?;
-        let door_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(2)?)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(3)?)?);
-        let opener_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(4)?)?);
-        let pk_device =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(5)?)?);
-        let device_key_alg = SigAlg::from_u16(expect_u16(r.take_required(6)?)?)?;
-        let ek_device = HybridKemPublicKey::from_cbor_value(r.take_required(7)?)?;
-        let device_pop = DeviceKeyPop {
-            signature: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                r.take_required(8)?,
-            )?),
-        };
-        let handle = expect_text(r.take_required(9)?)?.to_owned();
-        let device_name = expect_text(r.take_required(10)?)?.to_owned();
-        let wants_host = expect_bool(r.take_required(11)?)?;
-        let sent_at_unix = expect_i64(r.take_required(12)?)?;
-        let sig = Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(13)?)?);
-        r.finish()?;
-
-        let payload = Self {
-            version,
-            door_id,
-            group_id,
-            opener_pubkey,
-            pk_device,
-            device_key_alg,
-            ek_device,
-            device_pop,
-            handle,
-            device_name,
-            wants_host,
-            sent_at_unix,
-            sig,
-        };
-        payload.validate()?;
-        Ok(payload)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let bytes = encode_canonical_value_int_keys(&value)?;
-        ensure_bounded_cbor(&bytes, MAX_DOOR_DROP_BYTES, "KnockPayload")?;
-        Ok(bytes)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        ensure_bounded_cbor(bytes, MAX_DOOR_DROP_BYTES, "KnockPayload")?;
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
-    }
-}
+);
 
 /// Computes the un-grindable full-transcript 6-digit door SAS (`"XXX-XXX"`):
 /// `BLAKE3("hogman-door-sas-v1" || BLAKE3(door_open_payload_cbor) || BLAKE3(knock_without_sig_cbor))`.
@@ -945,23 +748,9 @@ impl DeviceAddBody {
     }
 }
 
-impl CanonicalCbor for DeviceAddBody {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(1, self.knock_payload.to_cbor_value()?);
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let knock_payload = KnockPayload::from_cbor_value(r.take_required(1)?)?;
-        r.finish()?;
-        let body = Self { knock_payload };
-        body.validate()?;
-        Ok(body)
-    }
-}
+crate::cbor_map!(DeviceAddBody, validate = Self::validate {
+    1 => knock_payload,
+});
 
 /// Addressing scope for an authenticated `SignedMailPayload`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -986,7 +775,7 @@ impl CanonicalCbor for MailScope {
                 recipient_device_pubkey,
             } => {
                 map.insert(0, cbor_u16(1))
-                    .insert(1, cbor_bytes(recipient_device_pubkey.as_bytes().as_slice()));
+                    .insert_field(1, recipient_device_pubkey)?;
             }
             Self::Owner { owner_epoch } => {
                 if *owner_epoch == 0 {
@@ -994,7 +783,7 @@ impl CanonicalCbor for MailScope {
                         "Owner scope owner_epoch must be >= 1".to_owned(),
                     ));
                 }
-                map.insert(0, cbor_u16(2)).insert(1, cbor_u64(*owner_epoch));
+                map.insert(0, cbor_u16(2)).insert_field(1, owner_epoch)?;
             }
             Self::Shout { gmk_epoch, pinned } => {
                 if *gmk_epoch == 0 {
@@ -1003,8 +792,8 @@ impl CanonicalCbor for MailScope {
                     ));
                 }
                 map.insert(0, cbor_u16(3))
-                    .insert(1, cbor_u64(*gmk_epoch))
-                    .insert(2, Value::Bool(*pinned));
+                    .insert_field(1, gmk_epoch)?
+                    .insert_field(2, pinned)?;
             }
         }
         Ok(map.build())
@@ -1012,17 +801,12 @@ impl CanonicalCbor for MailScope {
 
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
-        let tag = expect_u16(r.take_required(0)?)?;
-        let scope = match tag {
-            1 => {
-                let recipient_device_pubkey =
-                    Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(1)?)?);
-                Self::Direct {
-                    recipient_device_pubkey,
-                }
-            }
+        let scope = match expect_u16(r.take_required(0)?)? {
+            1 => Self::Direct {
+                recipient_device_pubkey: r.take_field(1)?,
+            },
             2 => {
-                let owner_epoch = expect_u64(r.take_required(1)?)?;
+                let owner_epoch: u64 = r.take_field(1)?;
                 if owner_epoch == 0 {
                     return Err(DagError::Crypto(
                         "Owner scope owner_epoch must be >= 1".to_owned(),
@@ -1031,14 +815,16 @@ impl CanonicalCbor for MailScope {
                 Self::Owner { owner_epoch }
             }
             3 => {
-                let gmk_epoch = expect_u64(r.take_required(1)?)?;
+                let gmk_epoch: u64 = r.take_field(1)?;
                 if gmk_epoch == 0 {
                     return Err(DagError::Crypto(
                         "Shout scope gmk_epoch must be >= 1".to_owned(),
                     ));
                 }
-                let pinned = expect_bool(r.take_required(2)?)?;
-                Self::Shout { gmk_epoch, pinned }
+                Self::Shout {
+                    gmk_epoch,
+                    pinned: r.take_field(2)?,
+                }
             }
             other => {
                 return Err(DagError::CanonicalCbor(format!(
@@ -1162,27 +948,23 @@ impl CanonicalCbor for MailBody {
         let mut map = CborMapBuilder::new();
         match self {
             Self::TextMessage(s) => {
-                map.insert(0, cbor_u16(1)).insert(1, cbor_text(s.clone()));
+                map.insert(0, cbor_u16(1)).insert_field(1, s)?;
             }
             Self::SecretDrop(b) => {
-                map.insert(0, cbor_u16(2))
-                    .insert(1, cbor_bytes(b.as_slice()));
+                map.insert(0, cbor_u16(2)).insert_field(1, b)?;
             }
             Self::AgentResult(b) => {
-                map.insert(0, cbor_u16(3))
-                    .insert(1, cbor_bytes(b.as_slice()));
+                map.insert(0, cbor_u16(3)).insert_field(1, b)?;
             }
             Self::DeviceAddRequest(body) => {
-                map.insert(0, cbor_u16(4)).insert(1, body.to_cbor_value()?);
+                map.insert(0, cbor_u16(4)).insert_field(1, body.as_ref())?;
             }
             // Tag 5 (`MailBody::WakeConfig`) is retired and permanently reserved fail-closed.
             Self::SendOffer(b) => {
-                map.insert(0, cbor_u16(6))
-                    .insert(1, cbor_bytes(b.as_slice()));
+                map.insert(0, cbor_u16(6)).insert_field(1, b)?;
             }
             Self::SendDecision(b) => {
-                map.insert(0, cbor_u16(7))
-                    .insert(1, cbor_bytes(b.as_slice()));
+                map.insert(0, cbor_u16(7)).insert_field(1, b)?;
             }
         }
         Ok(map.build())
@@ -1190,17 +972,14 @@ impl CanonicalCbor for MailBody {
 
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
-        let tag = expect_u16(r.take_required(0)?)?;
-        let body = match tag {
-            1 => Self::TextMessage(expect_text(r.take_required(1)?)?.to_owned()),
-            2 => Self::SecretDrop(expect_bytes(r.take_required(1)?)?.to_vec()),
-            3 => Self::AgentResult(expect_bytes(r.take_required(1)?)?.to_vec()),
-            4 => Self::DeviceAddRequest(Box::new(DeviceAddBody::from_cbor_value(
-                r.take_required(1)?,
-            )?)),
+        let body = match expect_u16(r.take_required(0)?)? {
+            1 => Self::TextMessage(r.take_field(1)?),
+            2 => Self::SecretDrop(r.take_field(1)?),
+            3 => Self::AgentResult(r.take_field(1)?),
+            4 => Self::DeviceAddRequest(Box::new(r.take_field(1)?)),
             // Tag 5 was formerly `MailBody::WakeConfig`; retired and permanently reserved fail-closed.
-            6 => Self::SendOffer(expect_bytes(r.take_required(1)?)?.to_vec()),
-            7 => Self::SendDecision(expect_bytes(r.take_required(1)?)?.to_vec()),
+            6 => Self::SendOffer(r.take_field(1)?),
+            7 => Self::SendDecision(r.take_field(1)?),
             other => {
                 return Err(DagError::CanonicalCbor(format!(
                     "invalid PO Box MailBody tag {other}"
@@ -1262,30 +1041,11 @@ impl Drop for SignedMailPayload {
 impl ZeroizeOnDrop for SignedMailPayload {}
 
 impl SignedMailPayload {
-    fn encode_body_map(&self, include_sig: bool) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(1, cbor_u16(self.version))
-            .insert(2, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(3, cbor_bytes(self.msg_id.as_slice()))
-            .insert(4, cbor_i64(self.sent_at_unix))
-            .insert(5, cbor_bytes(self.sender_pubkey.as_bytes().as_slice()))
-            .insert(6, self.scope.to_cbor_value()?)
-            .insert(7, self.body.to_cbor_value()?);
-        if include_sig {
-            map.insert(8, cbor_bytes(self.sig.as_bytes().as_slice()));
-        }
-        Ok(map.build())
-    }
-
     fn signing_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let mut body_map = self.encode_body_map(false)?;
-        let body_res = encode_canonical_value_int_keys(&body_map);
-        zeroize_cbor_value(&mut body_map);
-        let body = Zeroizing::new(body_res?);
-        let mut msg = Zeroizing::new(Vec::with_capacity(POBOX_MAIL_DOMAIN.len() + body.len()));
-        msg.extend_from_slice(POBOX_MAIL_DOMAIN);
-        msg.extend_from_slice(&body);
-        Ok(msg)
+        Ok(prefixed_signing_bytes(
+            POBOX_MAIL_DOMAIN,
+            self.encode_unsigned_cbor()?,
+        ))
     }
 
     /// Validates version, timestamp, sender key, epochs, body caps, and strict scope-vs-body policy.
@@ -1415,56 +1175,20 @@ impl SignedMailPayload {
     }
 }
 
-impl CanonicalCbor for SignedMailPayload {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        self.encode_body_map(true)
+crate::cbor_map!(
+    SignedMailPayload,
+    validate = Self::validate,
+    max_bytes = MAX_POBOX_ENVELOPE_BYTES,
+    unsigned_sig_key = 8 => sig {
+        1 => version,
+        2 => group_id,
+        3 => msg_id,
+        4 => sent_at_unix,
+        5 => sender_pubkey,
+        6 => scope,
+        7 => body,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let version = expect_u16(r.take_required(1)?)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(2)?)?);
-        let msg_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(3)?)?;
-        let sent_at_unix = expect_i64(r.take_required(4)?)?;
-        let sender_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(5)?)?);
-        let scope = MailScope::from_cbor_value(r.take_required(6)?)?;
-        let body = MailBody::from_cbor_value(r.take_required(7)?)?;
-        let sig = Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(8)?)?);
-        r.finish()?;
-
-        let payload = Self {
-            version,
-            group_id,
-            msg_id,
-            sent_at_unix,
-            sender_pubkey,
-            scope,
-            body,
-            sig,
-        };
-        payload.validate()?;
-        Ok(payload)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let mut value = self.to_cbor_value()?;
-        let bytes_res = encode_canonical_value_int_keys(&value);
-        zeroize_cbor_value(&mut value);
-        let bytes = bytes_res?;
-        ensure_bounded_cbor(&bytes, MAX_POBOX_ENVELOPE_BYTES, "SignedMailPayload")?;
-        Ok(bytes)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        ensure_bounded_cbor(bytes, MAX_POBOX_ENVELOPE_BYTES, "SignedMailPayload")?;
-        let mut value = decode_canonical_value_int_keys(bytes)?;
-        let payload_res = Self::from_cbor_value(&value);
-        zeroize_cbor_value(&mut value);
-        payload_res
-    }
-}
+);
 
 /// Outer wire envelope for `POST /v2/pens/{group_id}/pobox/direct`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1486,58 +1210,17 @@ impl DirectEnvelope {
     }
 }
 
-impl CanonicalCbor for DirectEnvelope {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(1, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(2, cbor_bytes(self.msg_id.as_slice()))
-            .insert(
-                3,
-                cbor_bytes(self.sender_device_pubkey.as_bytes().as_slice()),
-            )
-            .insert(
-                4,
-                cbor_bytes(self.recipient_device_pubkey.as_bytes().as_slice()),
-            )
-            .insert(5, self.sealed.to_cbor_value()?);
-        Ok(map.build())
+crate::cbor_map!(
+    DirectEnvelope,
+    validate = Self::validate,
+    max_bytes = MAX_POBOX_ENVELOPE_BYTES {
+        1 => group_id,
+        2 => msg_id,
+        3 => sender_device_pubkey,
+        4 => recipient_device_pubkey,
+        5 => sealed,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(1)?)?);
-        let msg_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(2)?)?;
-        let sender_device_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(3)?)?);
-        let recipient_device_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(4)?)?);
-        let sealed = HybridSealedBox::from_cbor_value(r.take_required(5)?)?;
-        r.finish()?;
-        let env = Self {
-            group_id,
-            msg_id,
-            sender_device_pubkey,
-            recipient_device_pubkey,
-            sealed,
-        };
-        env.validate()?;
-        Ok(env)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let bytes = encode_canonical_value_int_keys(&value)?;
-        ensure_bounded_cbor(&bytes, MAX_POBOX_ENVELOPE_BYTES, "DirectEnvelope")?;
-        Ok(bytes)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        ensure_bounded_cbor(bytes, MAX_POBOX_ENVELOPE_BYTES, "DirectEnvelope")?;
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
-    }
-}
+);
 
 /// Outer wire envelope for `POST /v2/pens/{group_id}/pobox/owner`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1563,54 +1246,17 @@ impl OwnerEnvelope {
     }
 }
 
-impl CanonicalCbor for OwnerEnvelope {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(1, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(2, cbor_u64(self.owner_epoch))
-            .insert(3, cbor_bytes(self.msg_id.as_slice()))
-            .insert(
-                4,
-                cbor_bytes(self.sender_device_pubkey.as_bytes().as_slice()),
-            )
-            .insert(5, self.sealed.to_cbor_value()?);
-        Ok(map.build())
+crate::cbor_map!(
+    OwnerEnvelope,
+    validate = Self::validate,
+    max_bytes = MAX_POBOX_ENVELOPE_BYTES {
+        1 => group_id,
+        2 => owner_epoch,
+        3 => msg_id,
+        4 => sender_device_pubkey,
+        5 => sealed,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(1)?)?);
-        let owner_epoch = expect_u64(r.take_required(2)?)?;
-        let msg_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(3)?)?;
-        let sender_device_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(4)?)?);
-        let sealed = HybridSealedBox::from_cbor_value(r.take_required(5)?)?;
-        r.finish()?;
-        let env = Self {
-            group_id,
-            owner_epoch,
-            msg_id,
-            sender_device_pubkey,
-            sealed,
-        };
-        env.validate()?;
-        Ok(env)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let bytes = encode_canonical_value_int_keys(&value)?;
-        ensure_bounded_cbor(&bytes, MAX_POBOX_ENVELOPE_BYTES, "OwnerEnvelope")?;
-        Ok(bytes)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        ensure_bounded_cbor(bytes, MAX_POBOX_ENVELOPE_BYTES, "OwnerEnvelope")?;
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
-    }
-}
+);
 
 /// Outer wire envelope for `POST /v2/pens/{group_id}/pobox/shouts`.
 #[derive(Clone, PartialEq, Eq)]
@@ -1649,61 +1295,24 @@ impl std::fmt::Debug for ShoutEnvelope {
     }
 }
 
-impl CanonicalCbor for ShoutEnvelope {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(1, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(2, cbor_u64(self.gmk_epoch))
-            .insert(3, Value::Bool(self.pinned))
-            .insert(4, cbor_bytes(self.msg_id.as_slice()))
-            .insert(5, cbor_bytes(self.sender_pubkey.as_bytes().as_slice()))
-            .insert(6, cbor_bytes(self.nonce.as_slice()))
-            .insert(7, cbor_bytes(self.ciphertext.as_slice()));
-        Ok(map.build())
+crate::cbor_map!(
+    ShoutEnvelope,
+    validate = Self::validate,
+    max_bytes = MAX_POBOX_ENVELOPE_BYTES {
+        1 => group_id,
+        2 => gmk_epoch,
+        3 => pinned,
+        4 => msg_id,
+        5 => sender_pubkey,
+        6 => nonce,
+        7 => ciphertext,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(1)?)?);
-        let gmk_epoch = expect_u64(r.take_required(2)?)?;
-        let pinned = expect_bool(r.take_required(3)?)?;
-        let msg_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(4)?)?;
-        let sender_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(5)?)?);
-        let nonce = expect_fixed_bytes::<XCHACHA20_NONCE_LEN>(r.take_required(6)?)?;
-        let ciphertext = expect_bytes(r.take_required(7)?)?.to_vec();
-        r.finish()?;
-        let env = Self {
-            group_id,
-            gmk_epoch,
-            pinned,
-            msg_id,
-            sender_pubkey,
-            nonce,
-            ciphertext,
-        };
-        env.validate()?;
-        Ok(env)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let bytes = encode_canonical_value_int_keys(&value)?;
-        ensure_bounded_cbor(&bytes, MAX_POBOX_ENVELOPE_BYTES, "ShoutEnvelope")?;
-        Ok(bytes)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        ensure_bounded_cbor(bytes, MAX_POBOX_ENVELOPE_BYTES, "ShoutEnvelope")?;
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
-    }
-}
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cbor::cbor_bytes;
 
     fn assert_send_sync_clone_zeroize_on_drop<T: Send + Sync + Clone + ZeroizeOnDrop>() {}
 

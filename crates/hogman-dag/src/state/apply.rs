@@ -1,19 +1,16 @@
 use std::sync::Arc;
 
+use super::rotate_owner::{SpineGmkRule, verify_and_apply_rotate_recovery_spine};
 use super::{
     ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
     checked_next, revoke_all_grants_for_device,
 };
-use crate::acme_proof::{
-    KeyRotationProof, verify_acme_recovery_rotate, verify_acme_root_grant,
-    verify_embedded_freshness_attestation,
-};
+use crate::acme_proof::verify_acme_root_grant;
 use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop_with_validated_ek};
 use crate::log::{
     CertGrant, CheckpointBlob, DeviceRecord, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, SignedLogEntry,
     next_prefix_chain_hash,
 };
-use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, Result};
 
 impl AuthorityState {
@@ -487,128 +484,20 @@ impl AuthorityState {
         let LogOp::RotateRecoveryKey(ref op) = entry.body.op else {
             unreachable!();
         };
-        // Strictly requires BOTH pk_owner (author) AND pk_recovery (co_signer).
-        // Cryptographic co-signature was already strictly verified by `verifier`.
-        if entry.body.owner_epoch != self.owner_epoch {
-            return Err(DagError::InvalidLog(format!(
-                "RotateRecoveryKey owner_epoch mismatch: expected {}, got {}",
-                self.owner_epoch, entry.body.owner_epoch
-            )));
-        }
-        let expected_rec_epoch = checked_next(self.recovery_epoch, "recovery_epoch")?;
-        if entry.body.recovery_epoch != expected_rec_epoch
-            || op.new_recovery_epoch != expected_rec_epoch
-        {
-            return Err(DagError::InvalidLog(format!(
-                "RotateRecoveryKey recovery_epoch must be {expected_rec_epoch}"
-            )));
-        }
-        self.require_owner(&entry)?;
-        if entry.body.co_signer != Some(self.pk_recovery) {
-            return Err(DagError::Unauthorized(
-                "RotateRecoveryKey must be co-signed by active pk_recovery".to_owned(),
-            ));
-        }
-
         let wa = self.require_wrap_alg(&entry)?;
-        verifier.check_sig_alg_supported(op.pk_recovery_new_alg)?;
-        verifier.check_wrap_alg_supported(op.ek_recovery_new.wrap_alg)?;
-        verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
-        if op.pk_recovery_new_alg < self.min_sig_alg
-            || op.ek_recovery_new.wrap_alg < self.min_wrap_alg
-            || op.recovery_wrap.wrap_alg != op.ek_recovery_new.wrap_alg
-            || wa != op.recovery_wrap.wrap_alg
         {
-            return Err(DagError::AlgFloorViolation(
-                "RotateRecoveryKey new recovery key/wrap violates pen floor".to_owned(),
-            ));
+            let (mut spine, active_devices) = self.split_spine_view_mut();
+            verify_and_apply_rotate_recovery_spine(
+                &mut spine,
+                &entry,
+                op,
+                wa,
+                SpineGmkRule::ExactNext,
+                Some(active_devices),
+                verifier,
+            )?;
         }
-
-        if op.pk_recovery_new == self.pk_recovery
-            || op.pk_recovery_new == self.pk_owner
-            || self.retired_rec_pks.contains(&op.pk_recovery_new)
-            || self.retired_owner_pks.contains(&op.pk_recovery_new)
-        {
-            return Err(DagError::InvalidKey(
-                "RotateRecoveryKey pk_recovery_new must be fresh and distinct".to_owned(),
-            ));
-        }
-        if op.ek_recovery_new == self.ek_recovery
-            || self.retired_rec_eks.contains(&op.ek_recovery_new)
-        {
-            return Err(DagError::InvalidKey(
-                "RotateRecoveryKey ek_recovery_new must be fresh".to_owned(),
-            ));
-        }
-        op.pk_recovery_new.validate()?;
-        op.ek_recovery_new.validate()?;
-        self.ensure_unique_device_ek(&op.ek_recovery_new, None)?;
-        if op.enc_dk_recovery_new.ciphertext.len() != RECOVERY_DK_CIPHERTEXT_LEN {
-            return Err(DagError::InvalidRecovery(
-                "RotateRecoveryKey enc_dk_recovery_new has invalid length".to_owned(),
-            ));
-        }
-        op.directory.validate()?;
-        op.recovery_wrap.eph_x25519_pk.validate()?;
-
-        let expected_gmk_epoch = checked_next(self.gmk_epoch, "gmk_epoch")?;
-        if op.gmk_epoch != expected_gmk_epoch {
-            return Err(DagError::InvalidLog(format!(
-                "RotateRecoveryKey gmk_epoch must be {expected_gmk_epoch}, got {}",
-                op.gmk_epoch
-            )));
-        }
-        verify_acme_recovery_rotate(
-            &self.pk_owner,
-            &self.pk_recovery,
-            &self.group_id,
-            self.owner_epoch,
-            op.new_recovery_epoch,
-            &op.pk_recovery_new,
-            &op.ns1_recovery_rotate_owner_sig,
-            &op.ns1_recovery_rotate_old_sig,
-        )?;
-        verify_embedded_freshness_attestation(
-            &op.pk_recovery_new,
-            &self.group_id,
-            self.owner_epoch,
-            op.new_recovery_epoch,
-            self.head_seq,
-            entry.body.prev_hash.as_bytes(),
-            &op.freshness_attestation,
-        )?;
-
-        let new_rec_epoch = op.new_recovery_epoch;
-        let new_pk_rec = op.pk_recovery_new;
-        let new_pk_rec_alg = op.pk_recovery_new_alg;
-        let new_ek_rec = op.ek_recovery_new.clone();
-        let new_enc_dk = op.enc_dk_recovery_new.clone();
-        let new_gmk_epoch = op.gmk_epoch;
-        let new_key_commit = op.key_commit;
-        let new_owner_sig = op.ns1_recovery_rotate_owner_sig;
-        let new_old_rec_sig = op.ns1_recovery_rotate_old_sig;
-        let new_freshness_att = op.freshness_attestation.clone();
-        let new_seq = entry.body.seq;
-
-        self.retired_rec_pks.insert(self.pk_recovery);
-        self.retired_rec_eks.insert(self.ek_recovery.clone());
-        self.recovery_epoch = new_rec_epoch;
-        self.pk_recovery = new_pk_rec;
-        self.recovery_key_alg = new_pk_rec_alg;
-        self.ek_recovery = new_ek_rec;
-        self.enc_dk_recovery = new_enc_dk;
-        self.key_rotations.push(KeyRotationProof::Recovery {
-            owner_epoch: self.owner_epoch,
-            recovery_epoch: new_rec_epoch,
-            new_pk_recovery: new_pk_rec,
-            owner_sig: new_owner_sig,
-            old_recovery_sig: new_old_rec_sig,
-        });
-        self.last_rec_rot_seq = new_seq;
-        self.latest_freshness_attestation = new_freshness_att;
-        self.gmk_epoch = new_gmk_epoch;
-        self.key_commit = new_key_commit;
-
+        self.key_commit = op.key_commit;
         self.commit_append(entry, hash, floor_at_write);
         Ok(())
     }

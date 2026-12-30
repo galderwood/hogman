@@ -715,6 +715,61 @@ impl HostdServer {
         self.dispatch_connection(conn, cancel).await;
     }
 
+    /// Dispatches an accepted `ALPN_STREAM` connection whose first bidirectional stream and
+    /// [`hogman_net::stream::StreamBindPreamble`] were already peeked by an external
+    /// daemon-owned inbound router (`PenInboundRouter`), preserving `S1` crate isolation.
+    pub async fn dispatch_routed_stream_with_first_preamble(
+        self: &Arc<Self>,
+        conn: IrohPeerConnection,
+        first_send: hogman_net::transport::NetSendStream,
+        first_recv: hogman_net::transport::NetRecvStream,
+        first_preamble: hogman_net::stream::StreamBindPreamble,
+        cancel: CancellationToken,
+    ) {
+        if cancel.is_cancelled()
+            || self.acl.is_stopped()
+            || self.acl.is_self_revoked()
+            || self.acl.is_unverified_fail_closed()
+        {
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+            return;
+        }
+        let alpn = conn.alpn();
+        let alpn_allowed = alpn == ALPN_STREAM
+            && if self.external_inbound_router {
+                self.desired_hosting_alpns()
+                    .iter()
+                    .any(|allowed| allowed.as_slice() == ALPN_STREAM)
+                    && self
+                        .endpoint
+                        .alpns()
+                        .iter()
+                        .any(|allowed| allowed.as_slice() == ALPN_STREAM)
+            } else {
+                self.endpoint
+                    .alpns()
+                    .iter()
+                    .any(|allowed| allowed.as_slice() == ALPN_STREAM)
+            };
+        if !alpn_allowed {
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"alpn disabled");
+            return;
+        }
+        if let Err(err) = self
+            .stream_host
+            .handle_connection_with_first_preamble(
+                conn.clone(),
+                first_send,
+                first_recv,
+                first_preamble,
+                cancel,
+            )
+            .await
+        {
+            debug!(%err, "routed ALPN_STREAM connection finished with error");
+        }
+    }
+
     /// Returns a snapshot of the currently active verified local share table.
     pub fn active_shares(&self) -> Vec<ShareConfig> {
         self.shares_tx.borrow().clone()

@@ -1655,6 +1655,7 @@ dependencies = [
  "cap-std",
  "ciborium",
  "dashmap",
+ "data-encoding",
  "futures-util",
  "hex",
  "hogman-api-server",
@@ -1679,6 +1680,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -1757,6 +1759,7 @@ name = "hogman-net"
 version = "0.2.14"
 dependencies = [
  "arc-swap",
+ "aws-lc-rs",
  "blake3",
  "bytes",
  "ciborium",
@@ -1777,6 +1780,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "socket2",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

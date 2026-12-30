@@ -157,7 +157,17 @@ pub async fn splice_quic_and_stream<R, W>(
             };
             match read_res {
                 Ok(0) => {
-                    let _ = send_guard.send.finish();
+                    if send_guard.send.finish().is_ok() {
+                        // Wait until the peer's QUIC transport acknowledges all transmitted bytes
+                        // and the FIN (or sends STOP_SENDING / closes) so callers that close a
+                        // single-stream connection right after splicing cannot truncate in-flight
+                        // STREAM frames with an early CONNECTION_CLOSE.
+                        let _ = tokio::select! {
+                            biased;
+                            _ = io_err_b.cancelled() => Ok(None),
+                            res = &mut stopped => res,
+                        };
+                    }
                     return;
                 }
                 Ok(n) => {

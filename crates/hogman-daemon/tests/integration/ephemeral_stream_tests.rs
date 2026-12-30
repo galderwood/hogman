@@ -1,0 +1,1192 @@
+//! Integration tests for Wave 4B-1 (Core Primitive #3 — Ephemeral Peer-Authenticated
+//! `ALPN_STREAM` + Cross-Platform IPC Upgrade + `app_msg_send` + Opt-In Unix `api/{dial,listen}.sock`):
+//! 1. Non-host (`is_host = false`) ephemeral listen & dial end-to-end, idle `active_alpns == []`
+//!    before listen and after RAII drop, and `app_msg_send` IPC delivery via hot-key-only sender.
+//! 2. Mixed persistent host + ephemeral `ALPN_STREAM` on the same pen: named service routes via
+//!    `HostdServer::dispatch_routed_stream_with_first_preamble`, named conn rejects subsequent
+//!    `Ephemeral` preamble with `StreamBindAck::denied()`, ephemeral listener succeeds, and
+//!    `server disable` (`is_host: true -> false`) preserves active ephemeral streams.
+//! 3. Security & revocation: single-use replay rejected, cross-peer token rejected, expired TTL
+//!    rejected, and live `kick` (`RevokeDevice`) & `RotateOwner` immediately tear down active
+//!    ephemeral streams.
+//! 4. Opt-in Unix `api/{dial,listen}.sock`: `allow_ephemeral_streams == false` rejects
+//!    `ephemeral_token` on `dial.sock` and never binds `listen.sock`; `allow_ephemeral_streams == true`
+//!    binds both and completes full end-to-end stream handoff.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+
+use hogman_client_core::app_msg::{AppMsgSendParams, send_app_msg_via_ipc};
+use hogman_client_core::ephemeral_stream::{
+    EphemeralDialParams, EphemeralListenParams, EphemeralStreamClientError, ephemeral_stream_dial,
+    ephemeral_stream_listen_once,
+};
+use hogman_client_core::ipc_transport::default_ipc_socket_path;
+use hogman_client_core::registry_client::RegistryClient;
+use hogman_client_core::state::{
+    ClientStore, HotKeySlot, HotKeychainStore, KeySyncPolicy, PenClientRecord, open_hot_keychain,
+};
+use hogman_client_ops::ops::{
+    default_streams_file_path, store_device_hybrid_kem, store_pen_gmk,
+};
+use hogman_daemon::daemon::{DaemonConfig, DaemonRuntime};
+use hogman_dag::{
+    ALPN_STREAM, AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId,
+    HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RevokeDeviceOp, RotateOwnerOp,
+    SetDeviceHostOp, SigAlg, StreamProto, UnsignedLogEntry, WrapAlg, compute_key_commit,
+    derive_pen_transport_key, encrypt_directory, sign_acme_owner_rotate, sign_device_pop,
+    sign_genesis_freshness_attestation, wrap_gmk,
+};
+use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
+use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile};
+#[cfg(unix)]
+use hogman_net::stream::EphemeralStreamToken;
+use hogman_net::stream::{
+    StreamBindAck, StreamBindPreamble, connect_stream_direct, exchange_stream_bind,
+};
+use hogman_test_support::mock_registry::MockRegistry;
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new(label: &str) -> Self {
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("rng");
+        let dir = std::env::temp_dir().join(format!("hm-eph-{label}-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct PeerFixture {
+    state_dir: PathBuf,
+    ipc_path: PathBuf,
+    sk: Ed25519SecretKey,
+    pk: Ed25519PublicKey,
+}
+
+struct PenMeshFixture {
+    _root: TempRoot,
+    group_id: GroupId,
+    sk_owner: Ed25519SecretKey,
+    rec_bundle: GeneratedRecoveryBundle,
+    gmk: Gmk,
+    state: AuthorityState,
+    dir: DirectorySnapshot,
+    registry_url: Url,
+    alice: PeerFixture,
+    bob: PeerFixture,
+    carol: PeerFixture,
+}
+
+impl PenMeshFixture {
+    fn new(label: &str, alice_is_host: bool, registry_url: Url) -> Self {
+        hogman_net::ensure_crypto_provider();
+        let root = TempRoot::new(label);
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let owner_pk = sk_owner.public_key();
+        let (group_id, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
+
+        let mk_peer = |name: &str| -> (PathBuf, PathBuf, Ed25519SecretKey, HybridKemKeyPair) {
+            let state_dir = root.path().join(name);
+            std::fs::create_dir_all(&state_dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let kc = open_hot_keychain(&state_dir).unwrap();
+            let mut seed = [0u8; 32];
+            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed)
+                .unwrap();
+            kc.store_hot_secret(
+                &HotKeySlot::DeviceTransportMasterSeed,
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                &seed,
+            )
+            .unwrap();
+            let sk = derive_pen_transport_key(&seed, &group_id);
+            let kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+            store_device_hybrid_kem(&kc, group_id, &kp).unwrap();
+            let ipc_path = default_ipc_socket_path(&state_dir);
+            (state_dir, ipc_path, sk, kp)
+        };
+
+        let (alice_dir, alice_ipc, alice_sk, alice_kp) = mk_peer("alice");
+        let (bob_dir, bob_ipc, bob_sk, bob_kp) = mk_peer("bob");
+        let (carol_dir, carol_ipc, carol_sk, carol_kp) = mk_peer("carol");
+
+        let alice_pk = alice_sk.public_key();
+        let bob_pk = bob_sk.public_key();
+        let carol_pk = carol_sk.public_key();
+        let alice_ek = alice_kp.public_key().unwrap();
+        let bob_ek = bob_kp.public_key().unwrap();
+        let carol_ek = carol_kp.public_key().unwrap();
+
+        let gmk = Gmk::generate().unwrap();
+        let mut dir = DirectorySnapshot {
+            pen_name: "Ephemeral Test Pen".to_owned(),
+            pen_slug: "ephlab".to_owned(),
+            ..Default::default()
+        };
+        dir.members = BTreeMap::from([
+            (
+                alice_pk,
+                MemberProfile {
+                    handle: "alice".to_owned(),
+                    device_name: "alice-dev".to_owned(),
+                    member_id: Some([0x11u8; 16]),
+                },
+            ),
+            (
+                bob_pk,
+                MemberProfile {
+                    handle: "bob".to_owned(),
+                    device_name: "bob-dev".to_owned(),
+                    member_id: Some([0x22u8; 16]),
+                },
+            ),
+            (
+                carol_pk,
+                MemberProfile {
+                    handle: "carol".to_owned(),
+                    device_name: "carol-dev".to_owned(),
+                    member_id: Some([0x33u8; 16]),
+                },
+            ),
+        ]);
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_pk,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: alice_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: alice_ek.clone(),
+                initial_device_pop: sign_device_pop(&alice_sk, &group_id, &alice_ek).unwrap(),
+                initial_device_is_host: alice_is_host,
+                initial_device_wrap: wrap_gmk(&gmk, &alice_ek, &group_id, 1, 1, &alice_pk).unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_pk, &dir).unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        for (sk, ek) in [(&bob_sk, &bob_ek), (&carol_sk, &carol_ek)] {
+            let pk = sk.public_key();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: owner_pk,
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: pk,
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek.clone(),
+                    device_pop: sign_device_pop(sk, &group_id, ek).unwrap(),
+                    is_host: false,
+                    device_wrap: wrap_gmk(
+                        &gmk,
+                        ek,
+                        &group_id,
+                        state.owner_epoch(),
+                        state.gmk_epoch(),
+                        &pk,
+                    )
+                    .unwrap(),
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(entry, None).unwrap();
+        }
+
+        for (state_dir, pk) in [
+            (&alice_dir, alice_pk),
+            (&bob_dir, bob_pk),
+            (&carol_dir, carol_pk),
+        ] {
+            let kc = open_hot_keychain(state_dir).unwrap();
+            store_pen_gmk(&kc, group_id, &gmk).unwrap();
+            let mut store = ClientStore::open(state_dir.clone()).unwrap();
+            let rec = PenClientRecord::new_active(
+                group_id,
+                state.genesis_hash(),
+                "ephlab".to_owned(),
+                "p.example".to_owned(),
+                pk,
+                owner_pk,
+                rec_bundle.pk_recovery,
+                state.owner_epoch(),
+                state.recovery_epoch(),
+                state.gmk_epoch(),
+                state.head_seq(),
+                state.head_hash(),
+                registry_url.clone(),
+                Vec::new(),
+                Some(dir.clone()),
+            );
+            store.upsert_pen(rec).unwrap();
+            store.save_pen_authority_log(&state).unwrap();
+        }
+
+        Self {
+            _root: root,
+            group_id,
+            sk_owner,
+            rec_bundle,
+            gmk,
+            state,
+            dir,
+            registry_url,
+            alice: PeerFixture {
+                state_dir: alice_dir,
+                ipc_path: alice_ipc,
+                sk: alice_sk,
+                pk: alice_pk,
+            },
+            bob: PeerFixture {
+                state_dir: bob_dir,
+                ipc_path: bob_ipc,
+                sk: bob_sk,
+                pk: bob_pk,
+            },
+            carol: PeerFixture {
+                state_dir: carol_dir,
+                ipc_path: carol_ipc,
+                sk: carol_sk,
+                pk: carol_pk,
+            },
+        }
+    }
+
+    async fn start_daemon(&self, peer: &PeerFixture) -> DaemonRuntime {
+        let mut cfg = DaemonConfig::new(peer.state_dir.clone());
+        cfg.ipc_socket_path = Some(peer.ipc_path.clone());
+        cfg.allow_insecure_http = true;
+        cfg.allow_relay_disabled = true;
+        cfg.sync_interval = Duration::from_secs(300);
+        cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+        DaemonRuntime::start(cfg).await.expect("start daemon")
+    }
+
+    fn sign_set_device_host(&mut self, target_pk: Ed25519PublicKey, is_host: bool) -> hogman_dag::SignedLogEntry {
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.group_id,
+            seq: self.state.head_seq() + 1,
+            prev_hash: self.state.head_hash(),
+            owner_epoch: self.state.owner_epoch(),
+            recovery_epoch: self.state.recovery_epoch(),
+            author: self.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SetDeviceHost(SetDeviceHostOp {
+                device_pubkey: target_pk,
+                is_host,
+            }),
+        }
+        .sign(&self.sk_owner)
+        .unwrap();
+        self.state.apply_entry(entry.clone(), None).unwrap();
+        entry
+    }
+
+    fn sign_revoke_device(&mut self, target_pk: Ed25519PublicKey) -> hogman_dag::SignedLogEntry {
+        let next_gmk = Gmk::generate().unwrap();
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
+        let owner_epoch = self.state.owner_epoch();
+        let rec_wrap = wrap_gmk(
+            &next_gmk,
+            &self.rec_bundle.ek_recovery,
+            &self.group_id,
+            owner_epoch,
+            next_gmk_epoch,
+            &self.rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let enc_dir = encrypt_directory(
+            &next_gmk,
+            &self.group_id,
+            owner_epoch,
+            next_gmk_epoch,
+            self.state.head_seq() + 1,
+            &self.sk_owner.public_key(),
+            &self.dir,
+        )
+        .unwrap();
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.group_id,
+            seq: self.state.head_seq() + 1,
+            prev_hash: self.state.head_hash(),
+            owner_epoch,
+            recovery_epoch: self.state.recovery_epoch(),
+            author: self.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: target_pk,
+                gmk_epoch: next_gmk_epoch,
+                key_commit: compute_key_commit(&self.group_id, owner_epoch, next_gmk_epoch, &next_gmk),
+                recovery_wrap: rec_wrap,
+                directory: enc_dir,
+                additional_device_pubkeys: BTreeSet::new(),
+            })),
+        }
+        .sign(&self.sk_owner)
+        .unwrap();
+        self.state.apply_entry(entry.clone(), None).unwrap();
+        self.gmk = next_gmk;
+        entry
+    }
+
+    fn sign_rotate_owner(&mut self) -> hogman_dag::SignedLogEntry {
+        let new_owner_sk = Ed25519SecretKey::generate().unwrap();
+        let new_owner_pk = new_owner_sk.public_key();
+        let next_owner_epoch = self.state.owner_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
+        let next_gmk = Gmk::generate().unwrap();
+        let rec_wrap = wrap_gmk(
+            &next_gmk,
+            &self.rec_bundle.ek_recovery,
+            &self.group_id,
+            next_owner_epoch,
+            next_gmk_epoch,
+            &self.rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let enc_dir = encrypt_directory(
+            &next_gmk,
+            &self.group_id,
+            next_owner_epoch,
+            next_gmk_epoch,
+            self.state.head_seq() + 1,
+            &new_owner_pk,
+            &self.dir,
+        )
+        .unwrap();
+        let prev_seq = self.state.head_seq();
+        let prev_hash = self.state.head_hash();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.group_id,
+            seq: prev_seq + 1,
+            prev_hash,
+            owner_epoch: next_owner_epoch,
+            recovery_epoch: self.state.recovery_epoch(),
+            author: self.rec_bundle.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: next_owner_epoch,
+                pk_owner_new: new_owner_pk,
+                pk_owner_new_alg: SigAlg::Ed25519,
+                revoked_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: next_gmk_epoch,
+                key_commit: compute_key_commit(
+                    &self.group_id,
+                    next_owner_epoch,
+                    next_gmk_epoch,
+                    &next_gmk,
+                ),
+                recovery_wrap: rec_wrap,
+                directory: enc_dir,
+                ns1_rotate_sig: sign_acme_owner_rotate(
+                    &self.rec_bundle.sk_recovery,
+                    &self.group_id,
+                    next_owner_epoch,
+                    &new_owner_pk,
+                ),
+                freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                    &self.rec_bundle.sk_recovery,
+                    self.group_id,
+                    next_owner_epoch,
+                    self.state.recovery_epoch(),
+                    prev_seq,
+                    prev_hash.0,
+                    now_unix - 10,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&self.rec_bundle.sk_recovery)
+        .unwrap();
+        self.state.apply_entry(entry.clone(), None).unwrap();
+        self.sk_owner = new_owner_sk;
+        self.gmk = next_gmk;
+        entry
+    }
+
+    async fn seed_mock_registry(&self) {
+        let client = RegistryClient::new(self.registry_url.clone(), true).unwrap();
+        let genesis = self.state.entry(1).expect("genesis entry");
+        client
+            .create_pen(&self.sk_owner, genesis, &[], None)
+            .await
+            .expect("create pen on mock registry");
+        for seq in 2..=self.state.head_seq() {
+            let entry = self.state.entry(seq).expect("log entry");
+            client
+                .append_entry(&self.sk_owner, &self.group_id, entry, None, &[])
+                .await
+                .expect("append entry to mock registry");
+        }
+    }
+}
+
+async fn wait_alpns_eq(daemon: &DaemonRuntime, gid: &GroupId, expected: &[&[u8]]) -> bool {
+    let want: Vec<Vec<u8>> = expected.iter().map(|a| a.to_vec()).collect();
+    for _ in 0..80 {
+        if daemon.pen_endpoint_alpns(gid).await.as_deref() == Some(want.as_slice()) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+/// Integration Test 1: Non-host (`is_host = false`) ephemeral listen & dial end-to-end,
+/// idle `active_alpns == []` before listen and after RAII drop, plus `app_msg_send` IPC helper.
+#[tokio::test]
+async fn non_host_ephemeral_listen_dial_idle_alpns_raii_drop_and_app_msg_send() {
+    let mock_reg = MockRegistry::start().await;
+    let reg_url = mock_reg.public_url().clone();
+    let f = PenMeshFixture::new("nonhost", false, reg_url);
+    f.seed_mock_registry().await;
+
+    let alice_d = f.start_daemon(&f.alice).await;
+    let bob_d = f.start_daemon(&f.bob).await;
+
+    let alice_addrs = alice_d.pen_local_addr(&f.group_id).await.unwrap().direct_addrs;
+    bob_d
+        .set_host_direct_addrs(f.group_id, f.alice.pk, alice_addrs)
+        .await;
+
+    // 1. Idle non-host devices MUST advertise zero ALPNs (`active_alpns == []`).
+    assert!(!alice_d.is_pen_hosting(&f.group_id).await);
+    assert!(!bob_d.is_pen_hosting(&f.group_id).await);
+    assert_eq!(
+        alice_d.pen_endpoint_alpns(&f.group_id).await.unwrap(),
+        Vec::<Vec<u8>>::new()
+    );
+
+    // 2. RAII drop of unaccepted listener immediately restores `active_alpns == []`.
+    {
+        let l = ephemeral_stream_listen_once(
+            &f.alice.ipc_path,
+            EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+        )
+        .await
+        .expect("listen once");
+        assert!(wait_alpns_eq(&alice_d, &f.group_id, &[ALPN_STREAM]).await);
+        drop(l);
+    }
+    assert!(
+        wait_alpns_eq(&alice_d, &f.group_id, &[]).await,
+        "RAII drop must immediately restore empty ALPNs on idle non-host"
+    );
+
+    // 3. Non-host Alice listens, non-host Bob dials -> VerifiedRemotePeer + full-duplex bytes.
+    let listener = ephemeral_stream_listen_once(
+        &f.alice.ipc_path,
+        EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+    )
+    .await
+    .expect("alice listen");
+    let token = listener.info().token.clone();
+    assert!(wait_alpns_eq(&alice_d, &f.group_id, &[ALPN_STREAM]).await);
+
+    let accept_task = tokio::spawn(async move {
+        let (peer, mut io) = listener.accept().await.expect("accept bob");
+        assert_eq!(peer.peer_id, f.bob.pk);
+        assert_eq!(peer.handle.as_deref(), Some("bob"));
+        assert_eq!(peer.device_name.as_deref(), Some("bob-dev"));
+        assert_eq!(peer.member_id, Some([0x22u8; 16]));
+        assert!(!peer.relayed);
+
+        let mut buf = Vec::new();
+        io.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"hello-from-nonhost-bob");
+        io.write_all(b"ack-from-nonhost-alice").await.unwrap();
+        io.shutdown().await.unwrap();
+    });
+
+    let (dial_info, mut bob_io) = ephemeral_stream_dial(
+        &f.bob.ipc_path,
+        EphemeralDialParams {
+            group_id: f.group_id,
+            target_peer: f.alice.pk,
+            token,
+            allow_relay: false,
+            timeout_secs: Some(5),
+        },
+    )
+    .await
+    .expect("bob dial alice");
+    assert_eq!(dial_info.peer_id, f.alice.pk);
+    assert!(!dial_info.relayed);
+    bob_io.write_all(b"hello-from-nonhost-bob").await.unwrap();
+    bob_io.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    bob_io.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, b"ack-from-nonhost-alice");
+    accept_task.await.unwrap();
+
+    // After single-use accept, idle non-host returns immediately to `active_alpns == []`.
+    assert!(wait_alpns_eq(&alice_d, &f.group_id, &[]).await);
+
+    // 4. `app_msg_send` thin IPC helper sends signed E2EE app message through daemon hot-key sender.
+    let offer_json = br#"{"v":1,"type":"offer","transfer_id":"0123456789abcdef0123456789abcdef"}"#;
+    let send_res = send_app_msg_via_ipc(
+        &f.alice.ipc_path,
+        &AppMsgSendParams::json(f.group_id, f.bob.pk, "hogman.send", offer_json.to_vec()),
+    )
+    .await
+    .expect("app_msg_send via daemon IPC");
+    assert_eq!(send_res.sent_count, 1);
+    assert_eq!(send_res.msg_id.len(), 32);
+
+    alice_d.shutdown().await;
+    bob_d.shutdown().await;
+    mock_reg.shutdown().await;
+}
+
+/// Integration Test 2: Mixed persistent host + ephemeral `ALPN_STREAM` on the same pen:
+/// - Named service works alongside ephemeral listener.
+/// - Named-host QUIC connection rejects a subsequent `Ephemeral` preamble with `StreamBindAck::denied()`.
+/// - Ephemeral listener succeeds.
+/// - `server disable` (`SetDeviceHost(false)`) clears hosting ALPNs while keeping active
+///   ephemeral streams alive!
+#[tokio::test]
+async fn mixed_host_and_ephemeral_alpn_stream_isolation_and_server_disable_continuity() {
+    let mut f = PenMeshFixture::new("mixed", true, Url::parse("http://127.0.0.1:1").unwrap());
+
+    // Start a tiny local TCP echo backend for Alice's persistent named service `"echo-svc"`.
+    let echo_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_tcp.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = echo_tcp.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Persist `streams.json` on Alice BEFORE starting daemon so embedded HostdServer starts.
+    let streams_path = default_streams_file_path(&f.alice.state_dir, &f.group_id);
+    let streams_file = LocalStreamsFile {
+        version: hogman_hostd::config::LOCAL_STREAMS_FILE_VERSION,
+        streams: vec![LocalStreamSpec {
+            service: "echo-svc".to_owned(),
+            target_addr: Some(echo_addr),
+            target_unix: None,
+            proto: StreamProto::Tcp,
+            allowed_peers: LocalAllowedPeers::Explicit(vec![f.bob.pk.to_hex()]),
+            direct_only: true,
+            http_identity: false,
+        }],
+    };
+    streams_file.save_to_file(&streams_path).unwrap();
+
+    let alice_d = f.start_daemon(&f.alice).await;
+    let bob_d = f.start_daemon(&f.bob).await;
+
+    assert!(alice_d.is_pen_hosting(&f.group_id).await);
+    assert!(wait_alpns_eq(&alice_d, &f.group_id, &[ALPN_STREAM, ALPN_REVOCATION_PUSH]).await);
+
+    let alice_addrs = alice_d.pen_local_addr(&f.group_id).await.unwrap().direct_addrs;
+    bob_d
+        .set_host_direct_addrs(f.group_id, f.alice.pk, alice_addrs.clone())
+        .await;
+
+    // Register an ephemeral listener on Alice while persistent `echo-svc` is ALSO active!
+    let eph_listener = ephemeral_stream_listen_once(
+        &f.alice.ipc_path,
+        EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+    )
+    .await
+    .expect("register ephemeral alongside hostd");
+    let eph_token = eph_listener.info().token.clone();
+
+    // A. Open a raw QUIC connection as Bob to Alice's ALPN_STREAM:
+    //    1st bi-stream = Named("echo-svc") -> routed to HostdServer -> succeeds!
+    //    2nd bi-stream on SAME conn = Ephemeral(valid_token) -> HostdServer MUST deny!
+    let mut bob_raw_cfg = hogman_net::endpoint::PenEndpointConfig::new(
+        *f.group_id.as_bytes(),
+        *f.bob.sk.as_bytes(),
+        Vec::new(),
+    );
+    bob_raw_cfg.allow_relay_disabled = true;
+    bob_raw_cfg.https_probes = false;
+    bob_raw_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let bob_raw_ep = hogman_net::endpoint::ManagedPenEndpoint::bind(bob_raw_cfg)
+        .await
+        .unwrap();
+    let mut alice_peer_addr = hogman_net::transport::PeerEndpointAddr::new(*f.alice.pk.as_bytes());
+    for a in &alice_addrs {
+        alice_peer_addr = alice_peer_addr.with_direct_addr(*a);
+    }
+    let (named_conn, _direct_guard) = connect_stream_direct(
+        bob_raw_ep.endpoint(),
+        alice_peer_addr.to_iroh_addr().unwrap(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("connect mixed ALPN_STREAM");
+
+    // 1st bi-stream: Named("echo-svc") -> HostdServer echoes!
+    let (mut ns1, mut nr1) = named_conn.open_bi().await.unwrap();
+    let ack1 = exchange_stream_bind(
+        &mut ns1,
+        &mut nr1,
+        &StreamBindPreamble::new("echo-svc").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack1, StreamBindAck::ok(), "named service must work in mixed mode");
+    ns1.write_all(b"named-ping").await.unwrap();
+    let mut echo_buf = [0u8; 10];
+    nr1.read_exact(&mut echo_buf).await.unwrap();
+    assert_eq!(&echo_buf, b"named-ping");
+
+    // 2nd bi-stream on SAME named connection: Ephemeral(eph_token) MUST be denied by HostdServer!
+    let (mut ns2, mut nr2) = named_conn.open_bi().await.unwrap();
+    let ack2 = exchange_stream_bind(
+        &mut ns2,
+        &mut nr2,
+        &StreamBindPreamble::new_ephemeral(eph_token.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ack2,
+        StreamBindAck::denied(),
+        "HostdServer MUST reject Ephemeral preamble on a named-host connection (and must not consume token!)"
+    );
+    named_conn.close(iroh::endpoint::VarInt::from_u32(0), b"done");
+    bob_raw_ep.shutdown().await;
+
+    // B. Ephemeral token was NOT consumed by the rejected named-conn probe; Bob dials ephemeral
+    //    cleanly and keeps it open across `hogman server disable` (`SetDeviceHost(false)`)!
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+    let eph_srv_task = tokio::spawn(async move {
+        let (_peer, mut io) = eph_listener.accept().await.expect("accept ephemeral");
+        let mut first = [0u8; 6];
+        io.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"before");
+        let _ = ready_tx.send(());
+        let _ = go_rx.await;
+        io.write_all(b"still-alive-after-server-disable")
+            .await
+            .unwrap();
+        io.shutdown().await.unwrap();
+    });
+
+    let (_info, mut bob_io) = ephemeral_stream_dial(
+        &f.bob.ipc_path,
+        EphemeralDialParams {
+            group_id: f.group_id,
+            target_peer: f.alice.pk,
+            token: eph_token,
+            allow_relay: false,
+            timeout_secs: Some(5),
+        },
+    )
+    .await
+    .expect("bob dials ephemeral while hostd active");
+    bob_io.write_all(b"before").await.unwrap();
+    bob_io.flush().await.unwrap();
+    ready_rx.await.unwrap();
+
+    // Open a second ephemeral listener BEFORE `server disable` so we also verify ALPN_STREAM
+    // stays advertised after `ALPN_REVOCATION_PUSH` (hosting) is removed!
+    let second_eph = ephemeral_stream_listen_once(
+        &f.alice.ipc_path,
+        EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+    )
+    .await
+    .expect("second ephemeral listener");
+
+    // Simulate `hogman server disable` (`SetDeviceHost(false)`) ingested into Alice's daemon!
+    let demote_entry = f.sign_set_device_host(f.alice.pk, false);
+    alice_d
+        .ingest_verified_layer0_entries(&f.group_id, vec![(demote_entry, None)])
+        .await
+        .expect("ingest SetDeviceHost(false)");
+
+    assert!(
+        !alice_d.is_pen_hosting(&f.group_id).await,
+        "HostdServer must stop after SetDeviceHost(false)"
+    );
+    assert!(
+        wait_alpns_eq(&alice_d, &f.group_id, &[ALPN_STREAM]).await,
+        "server disable must clear hosting ALPNs while keeping ALPN_STREAM for active ephemeral listener"
+    );
+
+    // Active ephemeral stream MUST survive `server disable` completely uninterrupted!
+    let _ = go_tx.send(());
+    let mut after_buf = Vec::new();
+    bob_io.read_to_end(&mut after_buf).await.unwrap();
+    assert_eq!(after_buf, b"still-alive-after-server-disable");
+    eph_srv_task.await.unwrap();
+
+    drop(second_eph);
+    assert!(wait_alpns_eq(&alice_d, &f.group_id, &[]).await);
+
+    echo_task.abort();
+    alice_d.shutdown().await;
+    bob_d.shutdown().await;
+}
+
+/// Integration Test 3: Security & revocation invariants:
+/// - Cross-peer token rejected (Carol != Bob).
+/// - Expired TTL rejected & drops `ALPN_STREAM`.
+/// - Live `kick` (`RevokeDevice(bob)`) immediately tears down active ephemeral stream.
+/// - Live `RotateOwner` immediately tears down active ephemeral stream AND cancels listeners.
+#[tokio::test]
+async fn ephemeral_stream_security_replay_cross_peer_expiry_kick_and_rotate_owner() {
+    let mut f = PenMeshFixture::new("sec", false, Url::parse("http://127.0.0.1:1").unwrap());
+    let alice_d = f.start_daemon(&f.alice).await;
+    let bob_d = f.start_daemon(&f.bob).await;
+    let carol_d = f.start_daemon(&f.carol).await;
+
+    let alice_addrs = alice_d.pen_local_addr(&f.group_id).await.unwrap().direct_addrs;
+    bob_d
+        .set_host_direct_addrs(f.group_id, f.alice.pk, alice_addrs.clone())
+        .await;
+    carol_d
+        .set_host_direct_addrs(f.group_id, f.alice.pk, alice_addrs.clone())
+        .await;
+
+    // 1. Cross-peer token rejected (Alice allows ONLY Bob -> Carol fails closed with Denied,
+    //    AND Bob's single-use token remains unconsumed!).
+    let listener = ephemeral_stream_listen_once(
+        &f.alice.ipc_path,
+        EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+    )
+    .await
+    .expect("alice listen for bob");
+    let token = listener.info().token.clone();
+
+    let carol_err = ephemeral_stream_dial(
+        &f.carol.ipc_path,
+        EphemeralDialParams {
+            group_id: f.group_id,
+            target_peer: f.alice.pk,
+            token: token.clone(),
+            allow_relay: false,
+            timeout_secs: Some(5),
+        },
+    )
+    .await
+    .expect_err("carol must be denied bob-only ephemeral token");
+    assert!(
+        matches!(carol_err, EphemeralStreamClientError::Denied(_)),
+        "expected Denied for cross-peer Carol, got {carol_err:?}"
+    );
+
+    // 2. Bob connects cleanly, then live `kick` (`RevokeDevice(bob)`) tears down the active
+    //    in-flight stream immediately!
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let srv_task = tokio::spawn(async move {
+        let (_peer, mut io) = listener.accept().await.expect("accept bob");
+        let _ = accepted_tx.send(());
+        let mut buf = [0u8; 64];
+        // Should observe clean EOF / error quickly once Bob is kicked!
+        loop {
+            match io.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let (_info, mut bob_io) = ephemeral_stream_dial(
+        &f.bob.ipc_path,
+        EphemeralDialParams {
+            group_id: f.group_id,
+            target_peer: f.alice.pk,
+            token,
+            allow_relay: false,
+            timeout_secs: Some(5),
+        },
+    )
+    .await
+    .expect("bob dials after carol rejection");
+    accepted_rx.await.unwrap();
+
+    let kick_bob = f.sign_revoke_device(f.bob.pk);
+    alice_d
+        .ingest_verified_layer0_entries(&f.group_id, vec![(kick_bob, None)])
+        .await
+        .expect("alice ingests RevokeDevice(bob)");
+
+    tokio::time::timeout(Duration::from_secs(3), srv_task)
+        .await
+        .expect("kicking Bob must tear down Alice's active ephemeral stream immediately")
+        .unwrap();
+    let mut bob_buf = [0u8; 32];
+    let bob_end = tokio::time::timeout(Duration::from_secs(3), bob_io.read(&mut bob_buf))
+        .await
+        .expect("Bob's side must observe stream teardown on kick");
+    assert!(matches!(bob_end, Ok(0) | Err(_)));
+
+    // 3. TTL expiry (`5 s` minimum TTL): listener expires cleanly and ALPN drops back to `[]`.
+    let expiring = ephemeral_stream_listen_once(
+        &f.alice.ipc_path,
+        EphemeralListenParams {
+            group_id: f.group_id,
+            allowed_peers: vec![f.carol.pk],
+            direct_only: true,
+            ttl_secs: 5,
+            max_connections: 1,
+        },
+    )
+    .await
+    .expect("register 5s expiring listener");
+    let expired_token = expiring.info().token.clone();
+    assert!(wait_alpns_eq(&alice_d, &f.group_id, &[ALPN_STREAM]).await);
+    let exp_res = tokio::time::timeout(Duration::from_secs(8), expiring.accept())
+        .await
+        .expect("5s TTL listener must expire within 8s");
+    assert!(
+        matches!(exp_res, Err(EphemeralStreamClientError::Timeout(_))),
+        "expected Timeout on TTL expiry, got {exp_res:?}"
+    );
+    assert!(wait_alpns_eq(&alice_d, &f.group_id, &[]).await);
+
+    // Dialing expired token fails closed.
+    let exp_dial = ephemeral_stream_dial(
+        &f.carol.ipc_path,
+        EphemeralDialParams {
+            group_id: f.group_id,
+            target_peer: f.alice.pk,
+            token: expired_token,
+            allow_relay: false,
+            timeout_secs: Some(3),
+        },
+    )
+    .await;
+    assert!(exp_dial.is_err(), "expired token dial must fail closed");
+
+    // 4. `RotateOwner` immediately tears down BOTH an active ephemeral stream (Carol) AND
+    //    any pending ephemeral listener!
+    let l_active = ephemeral_stream_listen_once(
+        &f.alice.ipc_path,
+        EphemeralListenParams::single_peer(f.group_id, f.carol.pk),
+    )
+    .await
+    .expect("listen for carol");
+    let tok_carol = l_active.info().token.clone();
+    let l_pending = ephemeral_stream_listen_once(
+        &f.alice.ipc_path,
+        EphemeralListenParams::single_peer(f.group_id, f.carol.pk),
+    )
+    .await
+    .expect("second pending listener for carol");
+
+    let (carol_acc_tx, carol_acc_rx) = tokio::sync::oneshot::channel();
+    let carol_srv = tokio::spawn(async move {
+        let (_peer, mut io) = l_active.accept().await.expect("accept carol");
+        let _ = carol_acc_tx.send(());
+        let mut buf = [0u8; 32];
+        loop {
+            match io.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+    let (_ci, mut carol_io) = ephemeral_stream_dial(
+        &f.carol.ipc_path,
+        EphemeralDialParams {
+            group_id: f.group_id,
+            target_peer: f.alice.pk,
+            token: tok_carol,
+            allow_relay: false,
+            timeout_secs: Some(5),
+        },
+    )
+    .await
+    .expect("carol dial alice");
+    carol_acc_rx.await.unwrap();
+
+    let rotate_entry = f.sign_rotate_owner();
+    alice_d
+        .ingest_verified_layer0_entries(&f.group_id, vec![(rotate_entry, None)])
+        .await
+        .expect("alice ingests RotateOwner");
+
+    tokio::time::timeout(Duration::from_secs(3), carol_srv)
+        .await
+        .expect("RotateOwner must tear down active ephemeral stream immediately")
+        .unwrap();
+    let pending_res = tokio::time::timeout(Duration::from_secs(3), l_pending.accept())
+        .await
+        .expect("RotateOwner must cancel pending ephemeral listener immediately");
+    assert!(pending_res.is_err());
+    let mut cbuf = [0u8; 32];
+    let c_end = tokio::time::timeout(Duration::from_secs(3), carol_io.read(&mut cbuf))
+        .await
+        .expect("Carol side must observe stream teardown on RotateOwner");
+    assert!(matches!(c_end, Ok(0) | Err(_)));
+    assert!(wait_alpns_eq(&alice_d, &f.group_id, &[]).await);
+
+    alice_d.shutdown().await;
+    bob_d.shutdown().await;
+    carol_d.shutdown().await;
+}
+
+/// Integration Test 4 (Unix): Opt-in `api/{dial,listen}.sock` gated strictly on
+/// `DeveloperApiConfig.allow_ephemeral_streams` (`false` by default).
+#[cfg(unix)]
+#[tokio::test]
+async fn api_sockets_allow_ephemeral_streams_gate_dial_and_listen_sock() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::UnixStream;
+
+    use hogman_daemon::daemon::{
+        default_api_dial_socket_path, default_api_listen_socket_path, developer_api_config_path,
+    };
+
+    let write_dev_api = |state_dir: &Path, json: serde_json::Value| {
+        let p = developer_api_config_path(state_dir);
+        std::fs::write(&p, serde_json::to_vec(&json).unwrap()).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    // Phase A: `allow_ephemeral_streams: false` (default) -> `listen.sock` NEVER binds AND
+    // `dial.sock` rejects `ephemeral_token` with `code: "forbidden"`.
+    {
+        let f = PenMeshFixture::new("api-off", false, Url::parse("http://127.0.0.1:1").unwrap());
+        write_dev_api(
+            &f.bob.state_dir,
+            serde_json::json!({
+                "enabled": true,
+                "allowed_pens": ["*"],
+                "allowed_dial_services": ["echo-svc"],
+                "allow_ephemeral_streams": false
+            }),
+        );
+        let bob_d = f.start_daemon(&f.bob).await;
+        assert!(bob_d.is_api_dial_server_running().await);
+        assert!(
+            !bob_d.is_api_listen_server_running().await,
+            "listen.sock MUST NOT bind when allow_ephemeral_streams == false"
+        );
+        assert!(
+            !default_api_listen_socket_path(&f.bob.state_dir).exists(),
+            "listen.sock file must not exist when allow_ephemeral_streams == false"
+        );
+
+        let dial_sock = default_api_dial_socket_path(&f.bob.state_dir);
+        let mut s = UnixStream::connect(&dial_sock).await.unwrap();
+        let req = serde_json::json!({
+            "pen": "ephlab",
+            "peer_id": f.alice.pk.to_hex(),
+            "ephemeral_token": EphemeralStreamToken::generate().unwrap().to_hex().as_str(),
+        });
+        let mut line = serde_json::to_vec(&req).unwrap();
+        line.push(b'\n');
+        s.write_all(&line).await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp_bytes = Vec::new();
+        s.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp: serde_json::Value =
+            serde_json::from_slice(resp_bytes.trim_ascii_end()).unwrap();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["code"], "forbidden");
+
+        bob_d.shutdown().await;
+    }
+
+    // Phase B: `allow_ephemeral_streams: true` -> BOTH `listen.sock` and `dial.sock` bind and
+    // complete an end-to-end peer-authenticated ephemeral stream across two non-host daemons!
+    {
+        let f = PenMeshFixture::new("api-on", false, Url::parse("http://127.0.0.1:1").unwrap());
+        let dev_cfg = serde_json::json!({
+            "enabled": true,
+            "allowed_pens": ["ephlab"],
+            "allow_ephemeral_streams": true
+        });
+        write_dev_api(&f.alice.state_dir, dev_cfg.clone());
+        write_dev_api(&f.bob.state_dir, dev_cfg);
+
+        let alice_d = f.start_daemon(&f.alice).await;
+        let bob_d = f.start_daemon(&f.bob).await;
+        assert!(alice_d.is_api_listen_server_running().await);
+        assert!(alice_d.is_api_dial_server_running().await);
+        assert!(bob_d.is_api_listen_server_running().await);
+        assert!(bob_d.is_api_dial_server_running().await);
+
+        let alice_addrs = alice_d.pen_local_addr(&f.group_id).await.unwrap().direct_addrs;
+        bob_d
+            .set_host_direct_addrs(f.group_id, f.alice.pk, alice_addrs)
+            .await;
+
+        // 1. Alice registers ephemeral listener via `<state_dir>/api/listen.sock`.
+        let alice_listen_sock = default_api_listen_socket_path(&f.alice.state_dir);
+        let listen_stream = UnixStream::connect(&alice_listen_sock).await.unwrap();
+        let (lr, mut lw) = listen_stream.into_split();
+        let mut lreader = BufReader::new(lr);
+        let listen_req = serde_json::json!({
+            "pen": "ephlab",
+            "allowed_peers": [f.bob.pk.to_hex()],
+            "direct_only": true,
+            "ttl_secs": 60
+        });
+        let mut lwire = serde_json::to_vec(&listen_req).unwrap();
+        lwire.push(b'\n');
+        lw.write_all(&lwire).await.unwrap();
+        lw.flush().await.unwrap();
+
+        let mut line1 = String::new();
+        lreader.read_line(&mut line1).await.unwrap();
+        let v1: serde_json::Value = serde_json::from_str(line1.trim()).unwrap();
+        assert_eq!(v1["ok"], true);
+        assert_eq!(v1["event"], "listening");
+        let token_hex = v1["token_hex"].as_str().unwrap().to_owned();
+        assert_eq!(token_hex.len(), 64);
+
+        // 2. Bob dials Alice via `<state_dir>/api/dial.sock` using `ephemeral_token`.
+        let bob_dial_sock = default_api_dial_socket_path(&f.bob.state_dir);
+        let dial_stream = UnixStream::connect(&bob_dial_sock).await.unwrap();
+        let (dr, mut dw) = dial_stream.into_split();
+        let mut dreader = BufReader::new(dr);
+        let dial_req = serde_json::json!({
+            "pen": "ephlab",
+            "peer_id": f.alice.pk.to_hex(),
+            "ephemeral_token": token_hex
+        });
+        let mut dwire = serde_json::to_vec(&dial_req).unwrap();
+        dwire.push(b'\n');
+        dw.write_all(&dwire).await.unwrap();
+        dw.flush().await.unwrap();
+
+        let mut dline = String::new();
+        dreader.read_line(&mut dline).await.unwrap();
+        let dv: serde_json::Value = serde_json::from_str(dline.trim()).unwrap();
+        assert_eq!(dv["ok"], true);
+        assert_eq!(dv["ephemeral"], true);
+        assert_eq!(dv["relayed"], false);
+
+        // 3. Alice receives Line 2 (`accepted`) on `listen.sock` and exchanges raw bytes!
+        let mut line2 = String::new();
+        lreader.read_line(&mut line2).await.unwrap();
+        let v2: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+        assert_eq!(v2["ok"], true);
+        assert_eq!(v2["event"], "accepted");
+        assert_eq!(v2["peer_id"], f.bob.pk.to_hex());
+        assert_eq!(v2["handle"], "bob");
+        assert_eq!(v2["relayed"], false);
+
+        dw.write_all(b"container-to-container-ping").await.unwrap();
+        dw.shutdown().await.unwrap();
+        let mut got_on_alice = Vec::new();
+        lreader.read_to_end(&mut got_on_alice).await.unwrap();
+        assert_eq!(got_on_alice, b"container-to-container-ping");
+
+        lw.write_all(b"container-to-container-pong").await.unwrap();
+        lw.shutdown().await.unwrap();
+        let mut got_on_bob = Vec::new();
+        dreader.read_to_end(&mut got_on_bob).await.unwrap();
+        assert_eq!(got_on_bob, b"container-to-container-pong");
+
+        alice_d.shutdown().await;
+        bob_d.shutdown().await;
+    }
+}

@@ -55,12 +55,14 @@ use crate::direct::{
 use crate::{ALPN_STREAM, NetError, Result};
 
 pub use preamble::{
-    DEFAULT_PREAMBLE_READ_TIMEOUT, MAX_STREAM_ACK_BYTES, MAX_STREAM_ACK_CBOR_BYTES,
-    MAX_STREAM_PREAMBLE_BYTES, MAX_STREAM_PREAMBLE_CBOR_BYTES, MAX_STREAM_PREAMBLE_GOSSIP_COUNT,
-    MAX_STREAM_SERVICE_SLUG_LEN, MIN_STREAM_SERVICE_SLUG_LEN, STREAM_BIND_ACK_MAGIC,
-    STREAM_BIND_MAGIC, StreamBindAck, StreamBindMode, StreamBindPreamble, StreamBindStatus,
-    exchange_stream_bind, exchange_stream_bind_with_timeout, send_stream_udp_bind_control,
-    send_stream_udp_bind_control_with_timeout, validate_stream_service_slug,
+    DEFAULT_PREAMBLE_READ_TIMEOUT, EPHEMERAL_STREAM_TOKEN_LEN,
+    EPHEMERAL_STREAM_TOKEN_LOOKUP_CONTEXT, EphemeralStreamToken, MAX_STREAM_ACK_BYTES,
+    MAX_STREAM_ACK_CBOR_BYTES, MAX_STREAM_PREAMBLE_BYTES, MAX_STREAM_PREAMBLE_CBOR_BYTES,
+    MAX_STREAM_PREAMBLE_GOSSIP_COUNT, MAX_STREAM_SERVICE_SLUG_LEN, MIN_STREAM_SERVICE_SLUG_LEN,
+    STREAM_BIND_ACK_MAGIC, STREAM_BIND_MAGIC, StreamBindAck, StreamBindMode, StreamBindPreamble,
+    StreamBindStatus, StreamBindTarget, exchange_stream_bind, exchange_stream_bind_with_timeout,
+    send_stream_udp_bind_control, send_stream_udp_bind_control_with_timeout,
+    validate_stream_service_slug,
 };
 
 /// Fail-closed initial connection-level receive window on [`ManagedPenEndpoint`] (`256 KiB`).
@@ -542,7 +544,7 @@ mod tests {
             let preamble = StreamBindPreamble::read_from(&mut recv)
                 .await
                 .expect("read preamble");
-            assert_eq!(preamble.service, "echo-svc");
+            assert_eq!(preamble.service(), Some("echo-svc"));
             StreamBindAck::ok()
                 .write_to(&mut send)
                 .await

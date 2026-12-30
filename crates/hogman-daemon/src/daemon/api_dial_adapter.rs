@@ -45,10 +45,14 @@ use crate::stream_forward::{
 
 use super::api_dial::{
     API_DIAL_DEFAULT_DIRECT_TIMEOUT_MS, API_DIAL_DEFAULT_RELAY_TIMEOUT_MS, API_DIAL_MAX_TIMEOUT_MS,
-    ApiDialError, ApiDialErrorCode, ApiDialParams, ApiStreamDialer, OpenedApiStream,
+    ApiDialError, ApiDialErrorCode, ApiDialParams, ApiDialTarget, ApiStreamDialer, OpenedApiStream,
     TokenBucketRateLimiter,
 };
-use hogman_api_server::api_traits::ApiBoxFuture;
+use super::ephemeral_stream::{EphemeralDialError, EphemeralListenerReceiver, EphemeralRegisterError};
+use hogman_api_server::api_traits::{
+    AcceptedApiEphemeralStream, ApiBoxFuture, ApiEphemeralStreamHost, ApiListenParams,
+    ApiRegisteredEphemeralListener,
+};
 use super::developer_api_config::DeveloperApiConfig;
 use super::resolver::LivePenRouteTable;
 use super::runtime::DaemonInner;
@@ -1108,7 +1112,7 @@ impl ApiDialPool {
                         pen_slug: self.pen_slug.clone(),
                         group_id: self.group_id,
                         peer_id,
-                        service,
+                        service: Some(service),
                         relayed,
                         send,
                         recv,
@@ -1195,7 +1199,7 @@ impl ApiDialPool {
                     pen_slug: self.pen_slug.clone(),
                     group_id: self.group_id,
                     peer_id,
-                    service,
+                    service: Some(service),
                     relayed,
                     send,
                     recv,
@@ -1246,6 +1250,17 @@ impl DaemonApiStreamDialer {
     }
 }
 
+fn map_ephemeral_dial_err(err: EphemeralDialError) -> ApiDialError {
+    match err {
+        EphemeralDialError::DirectRequired(m) => ApiDialError::direct_required(m),
+        EphemeralDialError::Timeout(m) => ApiDialError::timeout(m),
+        EphemeralDialError::Denied(_) => ApiDialError::remote_denied(),
+        EphemeralDialError::Revoked(m) => ApiDialError::denied(m),
+        EphemeralDialError::Unavailable(m) => ApiDialError::unavailable(m),
+        EphemeralDialError::BadRequest(m) => ApiDialError::bad_request(m),
+    }
+}
+
 impl ApiStreamDialer for DaemonApiStreamDialer {
     fn dial_stream<'a>(
         &'a self,
@@ -1256,18 +1271,132 @@ impl ApiStreamDialer for DaemonApiStreamDialer {
             let Some(inner) = self.inner.upgrade() else {
                 return Err(ApiDialError::unavailable("daemon is shutting down"));
             };
-            let (pool, extra_direct_hints) = inner
-                .resolve_api_dial_target(&params.pen, params.peer_id, &self.config)
+            match params.target {
+                ApiDialTarget::Service(service) => {
+                    let (pool, extra_direct_hints) = inner
+                        .resolve_api_dial_target(&params.pen, params.peer_id, &self.config)
+                        .await?;
+                    pool.open_stream(
+                        params.peer_id,
+                        service,
+                        params.allow_relay,
+                        params.timeout,
+                        extra_direct_hints,
+                        server_cancel,
+                    )
+                    .await
+                }
+                ApiDialTarget::Ephemeral(token) => {
+                    let (gid, _slug, _router) = inner
+                        .resolve_api_ephemeral_pen(&params.pen, &self.config)
+                        .await?;
+                    let opened = inner
+                        .dial_ephemeral_stream(
+                            gid,
+                            params.peer_id,
+                            token,
+                            params.allow_relay,
+                            params.timeout,
+                            server_cancel,
+                        )
+                        .await
+                        .map_err(map_ephemeral_dial_err)?;
+                    Ok(OpenedApiStream {
+                        pen_slug: opened.pen_slug,
+                        group_id: opened.group_id,
+                        peer_id: opened.peer_id,
+                        service: None,
+                        relayed: opened.relayed,
+                        send: opened.send,
+                        recv: opened.recv,
+                        cancel: opened.cancel,
+                        direct_loss_cancel: opened.direct_loss_cancel,
+                        _guard: Box::new(opened._conn_guard),
+                    })
+                }
+            }
+        })
+    }
+}
+
+/// Narrow production [`ApiEphemeralStreamHost`] holding only `Weak<DaemonInner>` (zero
+/// `ClientStore`, zero `store_lock`, zero keychain; preserves `#5608` and `RT-15`).
+pub(crate) struct DaemonApiEphemeralStreamHost {
+    inner: Weak<DaemonInner>,
+    config: DeveloperApiConfig,
+}
+
+impl DaemonApiEphemeralStreamHost {
+    pub(crate) fn new(inner: Weak<DaemonInner>, config: DeveloperApiConfig) -> Self {
+        Self { inner, config }
+    }
+}
+
+impl ApiEphemeralStreamHost for DaemonApiEphemeralStreamHost {
+    fn register_ephemeral_listener<'a>(
+        &'a self,
+        params: ApiListenParams,
+        server_cancel: CancellationToken,
+    ) -> ApiBoxFuture<'a, Result<ApiRegisteredEphemeralListener, ApiDialError>> {
+        Box::pin(async move {
+            let Some(inner) = self.inner.upgrade() else {
+                return Err(ApiDialError::unavailable("daemon is shutting down"));
+            };
+            let (gid, pen_slug, router) = inner
+                .resolve_api_ephemeral_pen(&params.pen, &self.config)
                 .await?;
-            pool.open_stream(
-                params.peer_id,
-                params.service,
-                params.allow_relay,
-                params.timeout,
-                extra_direct_hints,
-                server_cancel,
-            )
-            .await
+            let allowed_set: HashSet<Ed25519PublicKey> = params.allowed_peers.into_iter().collect();
+            let reg = router
+                .register_ephemeral_listener(allowed_set, params.direct_only, params.ttl, 1)
+                .map_err(|err| match err {
+                    EphemeralRegisterError::InvalidParams(m) => ApiDialError::bad_request(m),
+                    EphemeralRegisterError::PenCapReached
+                    | EphemeralRegisterError::GlobalCapReached => {
+                        ApiDialError::rate_limited(err.to_string(), 100)
+                    }
+                    EphemeralRegisterError::PenUnavailable(m) => ApiDialError::denied(m),
+                    EphemeralRegisterError::Internal(m) => ApiDialError::unavailable(m),
+                })?;
+
+            let EphemeralListenerReceiver::Single(raw_rx) = reg.receiver else {
+                return Err(ApiDialError::unavailable(
+                    "unexpected listener receiver mode",
+                ));
+            };
+            let (api_tx, api_rx) = tokio::sync::oneshot::channel();
+            let listener_cancel = reg.cancel.clone();
+            tokio::spawn(async move {
+                let res = tokio::select! {
+                    biased;
+                    _ = server_cancel.cancelled() => Err(ApiDialError::unavailable("daemon shutting down")),
+                    _ = listener_cancel.cancelled() => Err(ApiDialError::timeout("ephemeral listener expired or cancelled")),
+                    got = raw_rx => match got {
+                        Ok(acc) => Ok(AcceptedApiEphemeralStream {
+                            peer_id: acc.remote_peer.peer_id,
+                            handle: acc.remote_peer.handle,
+                            device_name: acc.remote_peer.device_name,
+                            member_id: acc.remote_peer.member_id,
+                            relayed: acc.remote_peer.relayed,
+                            send: acc.send,
+                            recv: acc.recv,
+                            cancel: acc.cancel,
+                            _guard: Box::new((acc.window_adjuster, acc._active_guard, acc.conn)),
+                        }),
+                        Err(_) => Err(ApiDialError::timeout("ephemeral listener expired or closed")),
+                    },
+                };
+                let _ = api_tx.send(res);
+            });
+
+            Ok(ApiRegisteredEphemeralListener {
+                pen_slug,
+                group_id: gid,
+                listener_id: hex::encode(reg.listener_id),
+                token: reg.token,
+                expires_at_unix: reg.expires_at_unix,
+                accept_rx: api_rx,
+                _guard: Box::new(reg.guard),
+            })
         })
     }
 }

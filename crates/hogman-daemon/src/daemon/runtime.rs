@@ -37,7 +37,12 @@ use super::api_dial::{
 use super::api_dial::{ApiDialError, default_api_dial_socket_path, resolve_api_dial_socket_path};
 use super::api_dial_adapter::ApiDialPool;
 #[cfg(unix)]
-use super::api_dial_adapter::DaemonApiStreamDialer;
+use super::api_dial_adapter::{DaemonApiEphemeralStreamHost, DaemonApiStreamDialer};
+#[cfg(unix)]
+use super::api_listen::{
+    ApiListenServerLimits, ApiListenServerState, BoundApiListenSocket, UnixApiListenServer,
+};
+use super::api_listen::{default_api_listen_socket_path, resolve_api_listen_socket_path};
 #[cfg(unix)]
 use super::api_pobox::{DaemonApiPoboxSender, DaemonApiProxyPorts};
 #[cfg(unix)]
@@ -47,6 +52,7 @@ use super::api_server::{
 use super::api_server::{default_api_socket_dir, default_api_socket_path};
 use super::developer_api_config::{DeveloperApiConfig, PenAllowMatch, load_developer_api_config};
 use super::connects::{ConnectSupervisor, EphemeralConnectEntry, MAX_PERSISTENT_CONNECTS_TOTAL};
+use super::ephemeral_stream::{EphemeralDialError, MAX_EPHEMERAL_LISTENERS_GLOBAL};
 use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
@@ -129,6 +135,7 @@ pub(crate) struct DaemonInner {
     pub(super) port_refcounts: std::sync::Mutex<HashMap<u16, usize>>,
     pub(super) claimed_connect_tcp_binds: std::sync::Mutex<HashSet<SocketAddr>>,
     pub(super) persistent_connect_slots: Arc<Semaphore>,
+    pub(super) global_ephemeral_budget: Arc<Semaphore>,
     pub(super) inbound_runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
     pub(super) active_pens: Mutex<HashMap<GroupId, RunningPen>>,
     /// Monotonic per-pen teardown generation fence serializing `start_pen_runtime` against
@@ -152,6 +159,8 @@ pub(crate) struct DaemonInner {
     api_server: Mutex<Option<UnixDeveloperApiServer>>,
     #[cfg(unix)]
     api_dial_server: Mutex<Option<UnixApiDialServer>>,
+    #[cfg(unix)]
+    api_listen_server: Mutex<Option<UnixApiListenServer>>,
     daemon_lock: std::sync::Mutex<Option<DaemonLockGuard>>,
     pub(super) cancel: CancellationToken,
 }
@@ -222,6 +231,7 @@ impl DaemonInner {
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
             claimed_connect_tcp_binds: std::sync::Mutex::new(HashSet::new()),
             persistent_connect_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_CONNECTS_TOTAL)),
+            global_ephemeral_budget: Arc::new(Semaphore::new(MAX_EPHEMERAL_LISTENERS_GLOBAL)),
             inbound_runtime: std::sync::Mutex::new(None),
             active_pens: Mutex::new(HashMap::new()),
             pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
@@ -235,6 +245,8 @@ impl DaemonInner {
             api_server: Mutex::new(None),
             #[cfg(unix)]
             api_dial_server: Mutex::new(None),
+            #[cfg(unix)]
+            api_listen_server: Mutex::new(None),
             daemon_lock: std::sync::Mutex::new(None),
             cancel,
         })
@@ -303,13 +315,18 @@ impl DaemonRuntime {
                 let default_api_dir = default_api_socket_dir(&state_dir_for_prep);
                 let default_api_sock = default_api_socket_path(&state_dir_for_prep);
                 let default_dial_sock = default_api_dial_socket_path(&state_dir_for_prep);
+                let default_listen_sock = default_api_listen_socket_path(&state_dir_for_prep);
                 let resolved_dial_sock =
                     resolve_api_dial_socket_path(&state_dir_for_prep, api_sock_path.as_deref());
+                let resolved_listen_sock =
+                    resolve_api_listen_socket_path(&state_dir_for_prep, api_sock_path.as_deref());
                 for p in [
                     default_api_dir,
                     default_api_sock,
                     default_dial_sock,
+                    default_listen_sock,
                     resolved_dial_sock.clone(),
+                    resolved_listen_sock.clone(),
                 ] {
                     if !unix_prefixes.contains(&p) {
                         unix_prefixes.push(p);
@@ -356,6 +373,9 @@ impl DaemonRuntime {
                     }
                     if !dev_api_cfg.is_dial_enabled() {
                         unlink_owned_socket(&resolved_dial_sock);
+                    }
+                    if !dev_api_cfg.is_ephemeral_streams_enabled() {
+                        unlink_owned_socket(&resolved_listen_sock);
                     }
                 }
 
@@ -416,6 +436,7 @@ impl DaemonRuntime {
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
             claimed_connect_tcp_binds: std::sync::Mutex::new(HashSet::new()),
             persistent_connect_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_CONNECTS_TOTAL)),
+            global_ephemeral_budget: Arc::new(Semaphore::new(MAX_EPHEMERAL_LISTENERS_GLOBAL)),
             inbound_runtime: std::sync::Mutex::new(Some(inbound_runtime)),
             active_pens: Mutex::new(HashMap::new()),
             pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
@@ -429,6 +450,8 @@ impl DaemonRuntime {
             api_server: Mutex::new(None),
             #[cfg(unix)]
             api_dial_server: Mutex::new(None),
+            #[cfg(unix)]
+            api_listen_server: Mutex::new(None),
             daemon_lock: std::sync::Mutex::new(Some(daemon_lock)),
             cancel,
         });
@@ -582,6 +605,42 @@ impl DaemonRuntime {
                         socket = %dial_sock_path.display(),
                         %err,
                         "failed binding opt-in developer dial.sock; continuing with dial.sock disabled"
+                    );
+                }
+            }
+        }
+
+        // Opt-in `<state_dir>/api/listen.sock` ephemeral stream listener server (Wave 4B-1):
+        // Strictly OFF unless `enabled && !allowed_pens.is_empty() && allow_ephemeral_streams`.
+        #[cfg(unix)]
+        if dev_api_cfg.is_ephemeral_streams_enabled() {
+            let listen_sock_path = resolve_api_listen_socket_path(
+                &runtime.inner.config.state_dir,
+                runtime.inner.config.api_socket_path.as_deref(),
+            );
+            match BoundApiListenSocket::bind(listen_sock_path.clone()) {
+                Ok(bound) => {
+                    let listen_state = Arc::new(ApiListenServerState::new(
+                        dev_api_cfg.clone(),
+                        Arc::new(DaemonApiEphemeralStreamHost::new(
+                            Arc::downgrade(&runtime.inner),
+                            dev_api_cfg.clone(),
+                        )),
+                        ApiListenServerLimits::default(),
+                        runtime.inner.cancel.child_token(),
+                    ));
+                    let srv = UnixApiListenServer::start(bound, listen_state);
+                    *runtime.inner.api_listen_server.lock().await = Some(srv);
+                    info!(
+                        socket = %listen_sock_path.display(),
+                        "started opt-in ephemeral stream listen Unix socket server"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        socket = %listen_sock_path.display(),
+                        %err,
+                        "failed binding opt-in developer listen.sock; continuing with listen.sock disabled"
                     );
                 }
             }
@@ -804,6 +863,12 @@ impl DaemonRuntime {
     #[cfg(unix)]
     pub async fn is_api_dial_server_running(&self) -> bool {
         self.inner.api_dial_server.lock().await.is_some()
+    }
+
+    /// Returns `true` iff the opt-in `<state_dir>/api/listen.sock` server is running.
+    #[cfg(unix)]
+    pub async fn is_api_listen_server_running(&self) -> bool {
+        self.inner.api_listen_server.lock().await.is_some()
     }
 
     /// Returns a map of currently active running pen `GroupId -> proxy_port`.
@@ -1097,6 +1162,413 @@ impl DaemonInner {
         Ok((pool, extra_direct_hints))
     }
 
+    /// Resolves `raw_pen` strictly from in-memory `active_pens` for opt-in `api/{dial,listen}.sock`
+    /// ephemeral stream operations (zero `ClientStore`, zero `store_lock`, zero keychain).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) async fn resolve_api_ephemeral_pen(
+        &self,
+        raw_pen: &str,
+        cfg: &DeveloperApiConfig,
+    ) -> Result<(GroupId, String, Arc<PenInboundRouter>), ApiDialError> {
+        if !cfg.is_ephemeral_streams_enabled() {
+            return Err(ApiDialError::forbidden(
+                "ephemeral streams are disabled in developer_api.json",
+            ));
+        }
+
+        let is_gid = raw_pen.len() == 64
+            && raw_pen
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let parsed_gid = if is_gid {
+            Some(
+                GroupId::from_hex(raw_pen)
+                    .map_err(|_| ApiDialError::bad_request("invalid 64-hex group_id"))?,
+            )
+        } else {
+            None
+        };
+
+        let pens = self.active_pens.lock().await;
+        let mut active_slug_counts: HashMap<&str, usize> = HashMap::new();
+        for running in pens.values() {
+            if !running.cancel.is_cancelled() {
+                *active_slug_counts
+                    .entry(running.pen_slug.as_str())
+                    .or_insert(0) += 1;
+            }
+        }
+
+        if let Some(gid) = parsed_gid {
+            match pens.get(&gid).filter(|r| !r.cancel.is_cancelled()) {
+                Some(running) => match cfg.pen_allow_match(&gid, &running.pen_slug) {
+                    PenAllowMatch::Denied => Err(ApiDialError::forbidden(
+                        "pen is not permitted by developer_api.json allowed_pens",
+                    )),
+                    PenAllowMatch::SlugOnly
+                        if active_slug_counts
+                            .get(running.pen_slug.as_str())
+                            .copied()
+                            .unwrap_or(0)
+                            > 1 =>
+                    {
+                        Err(ApiDialError::conflict(format!(
+                            "multiple active pens share slug '{}'; pin the 64-hex group_id in developer_api.json allowed_pens",
+                            running.pen_slug
+                        )))
+                    }
+                    PenAllowMatch::Explicit | PenAllowMatch::SlugOnly => Ok((
+                        gid,
+                        running.pen_slug.clone(),
+                        Arc::clone(&running.inbound_router),
+                    )),
+                },
+                None => {
+                    if !cfg.is_pen_allowed(&gid, "") {
+                        return Err(ApiDialError::forbidden(
+                            "pen is not permitted by developer_api.json allowed_pens",
+                        ));
+                    }
+                    Err(ApiDialError::not_found("pen is not active"))
+                }
+            }
+        } else {
+            let matching: Vec<(GroupId, &RunningPen)> = pens
+                .iter()
+                .filter(|(_, r)| !r.cancel.is_cancelled() && r.pen_slug == raw_pen)
+                .map(|(g, r)| (*g, r))
+                .collect();
+            if matching.len() > 1 {
+                let any_allowed = matching
+                    .iter()
+                    .any(|(g, r)| cfg.is_pen_allowed(g, &r.pen_slug));
+                if !any_allowed {
+                    return Err(ApiDialError::forbidden(
+                        "pen is not permitted by developer_api.json allowed_pens",
+                    ));
+                }
+                return Err(ApiDialError::conflict(format!(
+                    "multiple active pens share slug '{raw_pen}'; specify the 64-hex group_id"
+                )));
+            }
+            if let Some(&(gid, running)) = matching.first() {
+                if !cfg.is_pen_allowed(&gid, &running.pen_slug) {
+                    return Err(ApiDialError::forbidden(
+                        "pen is not permitted by developer_api.json allowed_pens",
+                    ));
+                }
+                Ok((
+                    gid,
+                    running.pen_slug.clone(),
+                    Arc::clone(&running.inbound_router),
+                ))
+            } else {
+                let dummy_gid = GroupId([0u8; 32]);
+                if !cfg.is_pen_allowed(&dummy_gid, raw_pen) {
+                    return Err(ApiDialError::forbidden(
+                        "pen is not permitted by developer_api.json allowed_pens",
+                    ));
+                }
+                Err(ApiDialError::not_found("pen is not active"))
+            }
+        }
+    }
+
+    /// Dedicated outbound ephemeral `ALPN_STREAM` dial (Wave 4B-1 §3.2):
+    /// - NEVER pooled into `ApiDialPool` or `ConnectSupervisor`.
+    /// - NEVER checks `is_host` — authorizes strictly on Layer-0 `active_members` (both local
+    ///   and target peer active, `target != self`).
+    /// - Subscribes to `routes_version` BEFORE `connect_typed_with_timeout`, cancelling
+    ///   immediately on peer revocation, `RotateOwner`, pen teardown, or direct-path loss.
+    pub(super) async fn dial_ephemeral_stream(
+        &self,
+        group_id: GroupId,
+        target_peer: Ed25519PublicKey,
+        token: hogman_net::stream::EphemeralStreamToken,
+        allow_relay: bool,
+        timeout: Duration,
+        caller_cancel: CancellationToken,
+    ) -> Result<OpenedEphemeralDial, EphemeralDialError> {
+        use crate::state::validate_control_plane_url;
+        use crate::stream_forward::{
+            StreamClientConnection, StreamConnectError, StreamOpenError,
+        };
+        use hogman_net::stream::{MAX_STREAM_PREAMBLE_BYTES, StreamBindPreamble};
+
+        let (
+            pen_slug,
+            local_device_pubkey,
+            endpoint,
+            pen_cancel,
+            routes,
+            mut routes_rx,
+            running_relays,
+        ) = {
+            let pens = self.active_pens.lock().await;
+            let Some(running) = pens.get(&group_id).filter(|r| !r.cancel.is_cancelled()) else {
+                return Err(EphemeralDialError::Unavailable(format!(
+                    "pen {} is not active in hogman daemon",
+                    group_id.to_hex()
+                )));
+            };
+            let endpoint_pk = Ed25519PublicKey(running.endpoint.local_peer_id());
+            if target_peer == running.local_device_pubkey || target_peer == endpoint_pk {
+                return Err(EphemeralDialError::BadRequest(
+                    "refusing self-dial to local device".to_owned(),
+                ));
+            }
+            (
+                running.pen_slug.clone(),
+                running.local_device_pubkey,
+                Arc::clone(&running.endpoint),
+                running.cancel.clone(),
+                Arc::clone(&running.routes),
+                running.routes_version.subscribe(),
+                running.allowed_relays.clone(),
+            )
+        };
+
+        let hint_direct_addrs = self
+            .direct_hints
+            .read()
+            .expect("direct_hints lock poisoned")
+            .get(&group_id)
+            .and_then(|m| m.get(&target_peer))
+            .cloned()
+            .unwrap_or_default();
+
+        let (initial_owner_epoch, route_direct, route_relays, route_gossip) = {
+            let tbl = routes.read().expect("route table lock poisoned");
+            if !tbl.active_members.contains(&local_device_pubkey) {
+                return Err(EphemeralDialError::Revoked(
+                    "local device is not an active member of this pen".to_owned(),
+                ));
+            }
+            if !tbl.active_members.contains(&target_peer) {
+                return Err(EphemeralDialError::Revoked(
+                    "target peer is not an active member of this pen".to_owned(),
+                ));
+            }
+            (
+                tbl.owner_epoch,
+                tbl.direct_addrs.get(&target_peer).cloned().unwrap_or_default(),
+                tbl.allowed_relay_urls.clone(),
+                tbl.recent_gossip_cbor.clone(),
+            )
+        };
+
+        let mut peer_addr = PeerEndpointAddr::new(*target_peer.as_bytes());
+        let mut seen_addrs = Vec::new();
+        for addr in route_direct.into_iter().chain(hint_direct_addrs) {
+            if !seen_addrs.contains(&addr) {
+                seen_addrs.push(addr);
+                peer_addr = peer_addr.with_direct_addr(addr);
+            }
+        }
+        let mut seen_relays = Vec::new();
+        for relay in route_relays.into_iter().chain(running_relays) {
+            if validate_control_plane_url("relay", &relay, self.config.allow_insecure_http).is_ok()
+                && !seen_relays.contains(&relay)
+            {
+                seen_relays.push(relay.clone());
+                peer_addr = peer_addr.with_relay_url(relay);
+            }
+        }
+
+        // Build ephemeral preamble (Key 3 only, bounded <= 8 KiB with newest gossip).
+        let preamble = {
+            let mut chosen = None;
+            if !route_gossip.is_empty() {
+                for start in 0..route_gossip.len() {
+                    if let Ok(cand) = StreamBindPreamble::new_ephemeral_with_gossip(
+                        token.clone(),
+                        route_gossip[start..].to_vec(),
+                    ) && cand
+                        .to_wire_bytes()
+                        .is_ok_and(|w| w.len() <= MAX_STREAM_PREAMBLE_BYTES)
+                    {
+                        chosen = Some(cand);
+                        break;
+                    }
+                }
+            }
+            chosen.unwrap_or_else(|| StreamBindPreamble::new_ephemeral(token))
+        };
+
+        // Arm revocation watcher BEFORE `connect_typed_with_timeout`!
+        let revocation_cancel = CancellationToken::new();
+        let watch_cancel = revocation_cancel.clone();
+        let watch_pen_cancel = pen_cancel.clone();
+        let watch_routes = Arc::clone(&routes);
+        let watch_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = watch_cancel.cancelled() => break,
+                    _ = watch_pen_cancel.cancelled() => {
+                        watch_cancel.cancel();
+                        break;
+                    }
+                    changed = routes_rx.changed() => {
+                        if changed.is_err() {
+                            watch_cancel.cancel();
+                            break;
+                        }
+                        let still_valid = {
+                            let tbl = watch_routes.read().expect("route table lock poisoned");
+                            tbl.active_members.contains(&local_device_pubkey)
+                                && tbl.active_members.contains(&target_peer)
+                                && (initial_owner_epoch == 0 || tbl.owner_epoch == initial_owner_epoch)
+                        };
+                        if !still_valid {
+                            watch_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let watch_abort =
+            super::ephemeral_stream::EphemeralAbortOnDrop(watch_task.abort_handle());
+
+        // Re-verify routes immediately after arming watcher (eliminates registration TOCTOU).
+        let still_valid_pre = {
+            let tbl = routes.read().expect("route table lock poisoned");
+            tbl.active_members.contains(&local_device_pubkey)
+                && tbl.active_members.contains(&target_peer)
+                && (initial_owner_epoch == 0 || tbl.owner_epoch == initial_owner_epoch)
+        };
+        if !still_valid_pre || revocation_cancel.is_cancelled() {
+            return Err(EphemeralDialError::Revoked(
+                "peer or local device revoked before connect".to_owned(),
+            ));
+        }
+
+        let caller_deadline = tokio::time::Instant::now() + timeout;
+
+        // Connect dedicated QUIC connection (never pooled).
+        let stream_conn = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                return Err(EphemeralDialError::Unavailable("daemon is shutting down".to_owned()));
+            }
+            _ = caller_cancel.cancelled() => {
+                return Err(EphemeralDialError::Unavailable("dial cancelled".to_owned()));
+            }
+            _ = revocation_cancel.cancelled() => {
+                return Err(EphemeralDialError::Revoked("peer or pen revoked".to_owned()));
+            }
+            res = StreamClientConnection::connect_typed_with_timeout(
+                &endpoint,
+                &peer_addr,
+                allow_relay,
+                timeout,
+            ) => match res {
+                Ok(c) => Arc::new(c),
+                Err(StreamConnectError::DirectRequired(msg)) => {
+                    return Err(EphemeralDialError::DirectRequired(msg));
+                }
+                Err(StreamConnectError::Timeout(msg)) => {
+                    return Err(EphemeralDialError::Timeout(msg));
+                }
+                Err(StreamConnectError::Transport(msg)) => {
+                    if crate::stream_forward::is_unadvertised_or_denied_listener_error(&msg) {
+                        return Err(EphemeralDialError::Denied(
+                            "remote peer has no active ephemeral listener or denied bind"
+                                .to_owned(),
+                        ));
+                    }
+                    return Err(EphemeralDialError::Unavailable(msg));
+                }
+            },
+        };
+
+        let direct_loss = stream_conn.direct_loss_token();
+
+        // Open single bound bi-stream with ephemeral token preamble.
+        let open_res = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                stream_conn.close(b"daemon shutting down");
+                return Err(EphemeralDialError::Unavailable("daemon is shutting down".to_owned()));
+            }
+            _ = caller_cancel.cancelled() => {
+                stream_conn.close(b"dial cancelled");
+                return Err(EphemeralDialError::Unavailable("dial cancelled".to_owned()));
+            }
+            _ = revocation_cancel.cancelled() => {
+                stream_conn.close(b"peer revoked");
+                return Err(EphemeralDialError::Revoked("peer or pen revoked".to_owned()));
+            }
+            _ = direct_loss.cancelled() => {
+                stream_conn.close(b"direct path lost");
+                return Err(EphemeralDialError::DirectRequired("direct P2P path lost".to_owned()));
+            }
+            res = tokio::time::timeout_at(
+                caller_deadline,
+                stream_conn.open_bound_stream_typed(&preamble),
+            ) => match res {
+                Ok(r) => r,
+                Err(_) => {
+                    stream_conn.close(b"bind timeout");
+                    return Err(EphemeralDialError::Timeout(
+                        "timed out waiting for ephemeral stream bind ack".to_owned(),
+                    ));
+                }
+            },
+        };
+
+        let (mut send, mut recv) = match open_res {
+            Ok(pair) => pair,
+            Err(StreamOpenError::Denied(_)) => {
+                stream_conn.close(b"stream denied");
+                return Err(EphemeralDialError::Denied(
+                    "remote peer denied ephemeral stream bind".to_owned(),
+                ));
+            }
+            Err(StreamOpenError::DirectLoss(msg)) => {
+                stream_conn.close(b"direct path lost");
+                return Err(EphemeralDialError::DirectRequired(msg));
+            }
+            Err(StreamOpenError::Transport(msg)) => {
+                stream_conn.close(b"transport error");
+                return Err(EphemeralDialError::Unavailable(msg));
+            }
+        };
+
+        // Final post-bind authorization check.
+        let still_valid_post = {
+            let tbl = routes.read().expect("route table lock poisoned");
+            tbl.active_members.contains(&local_device_pubkey)
+                && tbl.active_members.contains(&target_peer)
+                && (initial_owner_epoch == 0 || tbl.owner_epoch == initial_owner_epoch)
+        };
+        if !still_valid_post || revocation_cancel.is_cancelled() {
+            let _ = send.reset(iroh::endpoint::VarInt::from_u32(1));
+            let _ = recv.stop(iroh::endpoint::VarInt::from_u32(1));
+            stream_conn.close(b"peer revoked");
+            return Err(EphemeralDialError::Revoked(
+                "peer or pen revoked during handshake".to_owned(),
+            ));
+        }
+
+        let relayed = stream_conn.is_relayed();
+        Ok(OpenedEphemeralDial {
+            pen_slug,
+            group_id,
+            peer_id: target_peer,
+            relayed,
+            send,
+            recv,
+            cancel: revocation_cancel,
+            direct_loss_cancel: direct_loss,
+            _conn_guard: DedicatedEphemeralConnGuard {
+                conn: stream_conn,
+                _watch_abort: watch_abort,
+            },
+        })
+    }
+
     async fn build_current_admin_snapshot(&self) -> AdminDashboardSnapshot {
         let ports = self.active_ports_map().await;
         let _guard = self.store_lock.lock().await;
@@ -1200,6 +1672,10 @@ impl DaemonInner {
 
         #[cfg(unix)]
         {
+            let api_listen = self.api_listen_server.lock().await.take();
+            if let Some(srv) = api_listen {
+                srv.shutdown().await;
+            }
             let api_dial = self.api_dial_server.lock().await.take();
             if let Some(srv) = api_dial {
                 srv.shutdown().await;
@@ -1328,6 +1804,31 @@ impl DaemonInner {
                 *count -= 1;
             }
         }
+    }
+}
+
+/// Dedicated unpooled outbound ephemeral `ALPN_STREAM` handle returned by
+/// [`DaemonInner::dial_ephemeral_stream`].
+pub(super) struct OpenedEphemeralDial {
+    pub(super) pen_slug: String,
+    pub(super) group_id: GroupId,
+    pub(super) peer_id: Ed25519PublicKey,
+    pub(super) relayed: bool,
+    pub(super) send: iroh::endpoint::SendStream,
+    pub(super) recv: iroh::endpoint::RecvStream,
+    pub(super) cancel: CancellationToken,
+    pub(super) direct_loss_cancel: CancellationToken,
+    pub(super) _conn_guard: DedicatedEphemeralConnGuard,
+}
+
+pub(super) struct DedicatedEphemeralConnGuard {
+    conn: Arc<crate::stream_forward::StreamClientConnection>,
+    _watch_abort: super::ephemeral_stream::EphemeralAbortOnDrop,
+}
+
+impl Drop for DedicatedEphemeralConnGuard {
+    fn drop(&mut self) {
+        self.conn.close(b"ephemeral_dial_done");
     }
 }
 

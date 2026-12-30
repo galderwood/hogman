@@ -56,6 +56,7 @@ pub use args::{
     ConnectCommand, ExportArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
     ListenArgs, ListenCommand, MemberCommand, MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs,
     ReceiveCommand, RecoverArgs, SendArgs, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
+    StreamArgs, StreamCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -550,6 +551,7 @@ fn dispatch_cli_command(
         }
         Commands::Listen(args) => Box::pin(async move { stream::run_listen(&ctx, args).await }),
         Commands::Connect(args) => Box::pin(async move { stream::run_connect(&ctx, args).await }),
+        Commands::Stream(args) => Box::pin(async move { stream::run_stream(&ctx, args).await }),
         Commands::Recover(args) => Box::pin(async move {
             let a = *args;
             let _ = a.revoke_all_others;

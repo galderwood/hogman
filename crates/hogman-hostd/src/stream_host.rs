@@ -50,8 +50,9 @@ use hogman_net::direct::{
 };
 use hogman_net::stream::{
     DEFAULT_PREAMBLE_READ_TIMEOUT, REASSEMBLER_EXPIRY, STREAM_DIRECT_BARRIER_TIMEOUT,
-    StreamBindAck, StreamBindMode, StreamBindPreamble, UdpFragmenter, UdpReassembler,
-    enforce_stream_direct_only, spawn_stream_path_window_adjuster, validate_stream_service_slug,
+    StreamBindAck, StreamBindMode, StreamBindPreamble, StreamBindTarget, UdpFragmenter,
+    UdpReassembler, enforce_stream_direct_only, spawn_stream_path_window_adjuster,
+    validate_stream_service_slug,
 };
 use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream};
@@ -1285,7 +1286,46 @@ impl StreamHostServer {
         conn: IrohPeerConnection,
         host_cancel: CancellationToken,
     ) -> Result<()> {
+        self.handle_connection_inner(conn, None, host_cancel).await
+    }
+
+    /// Handles one inbound `ALPN_STREAM` QUIC connection whose first bi-stream and
+    /// [`StreamBindPreamble`] were already peeked by an external inbound router
+    /// (`PenInboundRouter`).
+    ///
+    /// Rejects any [`StreamBindTarget::Ephemeral`] preamble (first or subsequent bi-stream)
+    /// fail-closed with uniform [`StreamBindAck::denied`].
+    pub async fn handle_connection_with_first_preamble(
+        self: &Arc<Self>,
+        conn: IrohPeerConnection,
+        mut first_send: NetSendStream,
+        mut first_recv: NetRecvStream,
+        first_preamble: StreamBindPreamble,
+        host_cancel: CancellationToken,
+    ) -> Result<()> {
+        if matches!(first_preamble.target, StreamBindTarget::Ephemeral(_)) {
+            send_denied_and_close(&mut first_send, &mut first_recv).await;
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"ephemeral target rejected");
+            return Ok(());
+        }
+        self.handle_connection_inner(
+            conn,
+            Some((first_send, first_recv, first_preamble)),
+            host_cancel,
+        )
+        .await
+    }
+
+    async fn handle_connection_inner(
+        self: &Arc<Self>,
+        conn: IrohPeerConnection,
+        first_stream: Option<(NetSendStream, NetRecvStream, StreamBindPreamble)>,
+        host_cancel: CancellationToken,
+    ) -> Result<()> {
         if conn.alpn() != ALPN_STREAM {
+            if let Some((mut s, mut r, _)) = first_stream {
+                send_denied_and_close(&mut s, &mut r).await;
+            }
             conn.close(HOSTD_CLOSE_CODE_REVOKED, b"expected ALPN_STREAM");
             return Err(HostdError::Protocol(format!(
                 "expected ALPN_STREAM, got {:?}",
@@ -1296,10 +1336,19 @@ impl StreamHostServer {
         let peer = Ed25519PublicKey(conn.remote_peer_id());
 
         // Pre-ACL Root-Pen + is_host_active authorization and instant-kick connection guard.
-        let _conn_guard = self
+        let _conn_guard = match self
             .acl
             .register_and_authorize_connection(peer, Arc::new(conn.clone()))
-            .await?;
+            .await
+        {
+            Ok(g) => g,
+            Err(err) => {
+                if let Some((mut s, mut r, _)) = first_stream {
+                    send_denied_and_close(&mut s, &mut r).await;
+                }
+                return Err(err);
+            }
+        };
 
         // Connection starts fail-closed at `256 KiB` receive_window; `16 MiB` DirectIp promotion
         // is armed strictly on the FIRST authorized `TcpStream` bind for a `StreamProto::Tcp`
@@ -1307,6 +1356,34 @@ impl StreamHostServer {
         let policy_state = Arc::new(ConnectionPolicyState::new());
         let conn_cancel = host_cancel.child_token();
         let inflight_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_STREAMS_PER_CONNECTION));
+
+        if let Some((first_send, first_recv, first_preamble)) = first_stream {
+            let Ok(inflight_permit) = Arc::clone(&inflight_sem).try_acquire_owned() else {
+                let mut s = first_send;
+                let mut r = first_recv;
+                send_denied_and_close(&mut s, &mut r).await;
+                conn_cancel.cancel();
+                return Ok(());
+            };
+            let server = Arc::clone(self);
+            let stream_conn = conn.clone();
+            let stream_policy = Arc::clone(&policy_state);
+            let stream_host_cancel = conn_cancel.child_token();
+            tokio::spawn(async move {
+                let _inflight_permit = inflight_permit;
+                server
+                    .handle_parsed_bi_stream(
+                        stream_conn,
+                        peer,
+                        first_send,
+                        first_recv,
+                        first_preamble,
+                        stream_policy,
+                        stream_host_cancel,
+                    )
+                    .await;
+            });
+        }
 
         loop {
             let accepted = tokio::select! {
@@ -1386,6 +1463,40 @@ impl StreamHostServer {
             }
         };
 
+        self.handle_parsed_bi_stream(
+            conn,
+            peer,
+            send,
+            recv,
+            preamble,
+            policy_state,
+            host_cancel,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_parsed_bi_stream(
+        self: &Arc<Self>,
+        conn: IrohPeerConnection,
+        peer: Ed25519PublicKey,
+        mut send: NetSendStream,
+        mut recv: NetRecvStream,
+        preamble: StreamBindPreamble,
+        policy_state: Arc<ConnectionPolicyState>,
+        host_cancel: CancellationToken,
+    ) {
+        // 1b. HostdServer handles named services ONLY; reject any Ephemeral target on any
+        //     bi-stream with uniform StreamBindAck::denied() (zero oracle).
+        let service_name = match preamble.target {
+            StreamBindTarget::Named(name) => name,
+            StreamBindTarget::Ephemeral(_) => {
+                debug!("ALPN_STREAM hostd rejected ephemeral target on named-host connection");
+                send_denied_and_close(&mut send, &mut recv).await;
+                return;
+            }
+        };
+
         // 2. Local-first automatic Layer-0 peer gossip ingestion BEFORE ACL check (parity with ALPN_WEB).
         if !preamble.gossip_entries_cbor.is_empty()
             && let Err(err) = self
@@ -1414,7 +1525,7 @@ impl StreamHostServer {
 
         // 4. Service lookup + explicit allowed_peers default-deny + race-free `(service, peer)`
         //    active session registration (`RT-1`).
-        let Some(service) = self.registry.get(&preamble.service) else {
+        let Some(service) = self.registry.get(&service_name) else {
             send_denied_and_close(&mut send, &mut recv).await;
             return;
         };
@@ -1437,7 +1548,7 @@ impl StreamHostServer {
         // `reconcile_persistent` / `unregister` cannot race past session registration.
         let still_authorized = self
             .registry
-            .get(&preamble.service)
+            .get(&service_name)
             .is_some_and(|live| {
                 live.backend_unchanged_from(&service) && live.allowed_peers().permits(&peer)
             });

@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api_dial;
+pub mod api_listen;
 pub mod api_server;
 pub mod api_traits;
 pub mod developer_api_config;
@@ -30,6 +31,15 @@ pub use api_dial::{
 };
 #[cfg(unix)]
 pub use api_dial::{ApiDialServerState, BoundApiDialSocket, UnixApiDialServer, unlink_owned_socket};
+pub use api_listen::{
+    API_LISTEN_DEFAULT_TTL_SECS, API_LISTEN_MAX_TTL_SECS, API_LISTEN_MIN_TTL_SECS,
+    API_LISTEN_SOCKET_FILE_NAME, ApiListenRequest, ApiListenServerLimits,
+    MAX_API_LISTEN_ALLOWED_PEERS, MAX_API_LISTEN_CONCURRENT, MAX_API_LISTEN_HANDSHAKES,
+    MAX_API_LISTEN_REQUEST_BYTES, default_api_listen_socket_path, resolve_api_listen_socket_path,
+    validate_api_listen_request,
+};
+#[cfg(unix)]
+pub use api_listen::{ApiListenServerState, BoundApiListenSocket, UnixApiListenServer};
 pub use api_server::{
     API_HEADER_READ_TIMEOUT, API_POST_RATE_LIMIT_PER_MIN, API_READ_RATE_LIMIT_PER_MIN,
     API_SOCKET_DIR_NAME, API_SOCKET_FILE_NAME, ApiServerLimits, ApiServerState,
@@ -40,8 +50,9 @@ pub use api_server::{
 #[cfg(unix)]
 pub use api_server::{BoundApiSocket, UnixDeveloperApiServer};
 pub use api_traits::{
-    ApiBoxFuture, ApiDialParams, ApiPoboxSender, ApiProxyPortLookup, ApiStreamDialer,
-    OpenedApiStream,
+    AcceptedApiEphemeralStream, ApiBoxFuture, ApiDialParams, ApiDialTarget,
+    ApiEphemeralStreamHost, ApiListenParams, ApiPoboxSender, ApiProxyPortLookup,
+    ApiRegisteredEphemeralListener, ApiStreamDialer, OpenedApiStream,
 };
 pub use developer_api_config::{
     DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_DIAL_SERVICES, MAX_ALLOWED_PENS,

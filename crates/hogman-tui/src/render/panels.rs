@@ -14,7 +14,6 @@ use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::sanitize_single_line;
 use super::super::state::{
     DoorPanelRow, FocusPanel, MemberPanelRow, PendingRequestItem, TuiState,
-    format_send_peer_label, format_transfer_bytes,
 };
 use super::super::theme::Theme;
 use super::{
@@ -492,21 +491,6 @@ pub(super) fn render_single_left_panel(
                                         sanitize_single_line(new_device_name),
                                     ),
                                 ),
-                                PendingRequestItem::IncomingSend {
-                                    sender_handle,
-                                    sender_device,
-                                    root_name,
-                                    total_bytes,
-                                    ..
-                                } => (
-                                    "[SND]",
-                                    format!(
-                                        "{} · {} ({})",
-                                        format_send_peer_label(sender_handle, sender_device),
-                                        sanitize_single_line(root_name),
-                                        format_transfer_bytes(*total_bytes),
-                                    ),
-                                ),
                             };
                             let prefix = format!("{marker} {tag} ");
                             let rem = inner_w.saturating_sub(display_width(&prefix));
@@ -515,32 +499,6 @@ pub(super) fn render_single_left_panel(
                             let pad = inner_w.saturating_sub(used);
                             let tag_style =
                                 cell_style_on_row(theme.warn(), is_sel, focused, row_style, theme);
-                            let mut spans = vec![
-                                Span::styled(format!("{marker} "), row_style),
-                                Span::styled(tag, tag_style),
-                                Span::styled(format!(" {fit}"), row_style),
-                            ];
-                            if pad > 0 {
-                                spans.push(Span::styled(" ".repeat(pad), row_style));
-                            }
-                            lines.push(Line::from(spans).style(row_style));
-                        }
-                        DoorPanelRow::ActiveTransfer(xfr) => {
-                            let tag = "[XFR]";
-                            let pct = xfr.percent();
-                            let label = format!(
-                                "{pct}% · {} ({}/{})",
-                                sanitize_single_line(&xfr.root_name),
-                                format_transfer_bytes(xfr.bytes_done),
-                                format_transfer_bytes(xfr.total_bytes),
-                            );
-                            let prefix = format!("{marker} {tag} ");
-                            let rem = inner_w.saturating_sub(display_width(&prefix));
-                            let fit = truncate_to_width(&label, rem);
-                            let used = display_width(&prefix) + display_width(&fit);
-                            let pad = inner_w.saturating_sub(used);
-                            let tag_style =
-                                cell_style_on_row(theme.ok(), is_sel, focused, row_style, theme);
                             let mut spans = vec![
                                 Span::styled(format!("{marker} "), row_style),
                                 Span::styled(tag, tag_style),

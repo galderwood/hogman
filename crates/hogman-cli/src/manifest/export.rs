@@ -86,9 +86,6 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
         let connects_file = LocalConnectsFile::load_from_file_optional(&connects_path)?;
 
         let mut pen_manifest = PenManifest::default();
-        if rec.accept_incoming_sends {
-            pen_manifest.accept_incoming_sends = Some(true);
-        }
 
         if let Some(sf) = shares_file {
             let mut sorted = sf.shares;

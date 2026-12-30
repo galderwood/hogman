@@ -110,69 +110,6 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Host-only notification when a direct P2P file/folder transfer offer arrives (`#6178`).
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferOfferReceived {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        sender_peer_id: String,
-        /// `"file" | "folder"`
-        kind: String,
-        root_name: String,
-        file_count: u32,
-        total_bytes: u64,
-        expires_at_unix: i64,
-    },
-    /// Host-only throttled progress update (`>= 250 ms` or file boundaries) for an active transfer.
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferProgress {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        files_done: u32,
-        file_count: u32,
-        bytes_done: u64,
-        total_bytes: u64,
-    },
-    /// Host-only completion notice for a verified direct P2P transfer (never carries host paths).
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferCompleted {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        files_verified: u32,
-        bytes_verified: u64,
-    },
-    /// Host-only failure notice for a direct P2P transfer carrying strictly fixed reason tokens.
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferFailed {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        reason: String,
-    },
-    /// Host-only decline notice for a direct P2P transfer offer carrying strictly fixed reason tokens.
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferDeclined {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        reason: String,
-    },
 }
 
 impl DaemonEvent {
@@ -187,12 +124,7 @@ impl DaemonEvent {
             | Self::MessageReceived { pen, .. }
             | Self::ShoutReceived { pen, .. }
             | Self::PenRevoked { pen, .. }
-            | Self::DialStateChanged { pen, .. }
-            | Self::TransferOfferReceived { pen, .. }
-            | Self::TransferProgress { pen, .. }
-            | Self::TransferCompleted { pen, .. }
-            | Self::TransferFailed { pen, .. }
-            | Self::TransferDeclined { pen, .. } => pen,
+            | Self::DialStateChanged { pen, .. } => pen,
         }
     }
 
@@ -207,12 +139,7 @@ impl DaemonEvent {
             | Self::MessageReceived { group_id, .. }
             | Self::ShoutReceived { group_id, .. }
             | Self::PenRevoked { group_id, .. }
-            | Self::DialStateChanged { group_id, .. }
-            | Self::TransferOfferReceived { group_id, .. }
-            | Self::TransferProgress { group_id, .. }
-            | Self::TransferCompleted { group_id, .. }
-            | Self::TransferFailed { group_id, .. }
-            | Self::TransferDeclined { group_id, .. } => group_id,
+            | Self::DialStateChanged { group_id, .. } => group_id,
         }
     }
 
@@ -228,11 +155,6 @@ impl DaemonEvent {
             Self::ShoutReceived { .. } => "shout_received",
             Self::PenRevoked { .. } => "pen_revoked",
             Self::DialStateChanged { .. } => "dial_state_changed",
-            Self::TransferOfferReceived { .. } => "transfer_offer_received",
-            Self::TransferProgress { .. } => "transfer_progress",
-            Self::TransferCompleted { .. } => "transfer_completed",
-            Self::TransferFailed { .. } => "transfer_failed",
-            Self::TransferDeclined { .. } => "transfer_declined",
         }
     }
 
@@ -244,8 +166,8 @@ impl DaemonEvent {
     /// Returns `true` iff this event is safe to emit over opt-in `api.sock` `/v1/events`.
     ///
     /// Uses an exhaustive `match` so any future host-only daemon event must make an explicit
-    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] and transfer
-    /// lifecycle events return `false` to preserve `#5608` host isolation.
+    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] returns `false` to
+    /// preserve `#5608` host isolation.
     pub const fn is_api_visible(&self) -> bool {
         match self {
             Self::MemberJoined { .. }
@@ -256,12 +178,7 @@ impl DaemonEvent {
             | Self::MessageReceived { .. }
             | Self::ShoutReceived { .. }
             | Self::PenRevoked { .. } => true,
-            Self::DialStateChanged { .. }
-            | Self::TransferOfferReceived { .. }
-            | Self::TransferProgress { .. }
-            | Self::TransferCompleted { .. }
-            | Self::TransferFailed { .. }
-            | Self::TransferDeclined { .. } => false,
+            Self::DialStateChanged { .. } => false,
         }
     }
 }

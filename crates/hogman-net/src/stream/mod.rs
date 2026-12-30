@@ -692,14 +692,6 @@ mod tests {
                 "stream_relayed_transport_config",
                 stream_relayed_transport_config(),
             ),
-            (
-                "send_client_transport_config",
-                crate::send::send_client_transport_config(),
-            ),
-            (
-                "send_server_transport_config",
-                crate::send::send_server_transport_config(),
-            ),
         ];
         for (name, cfg) in non_udp_builders {
             let dbg = format!("{cfg:?}");

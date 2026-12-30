@@ -25,7 +25,6 @@ hogman-client-core.workspace = true
 hogman-client-ops.workspace = true
 hogman-daemon.workspace = true
 hogman-dag.workspace = true
-hogman-net.workspace = true
 hogman-owner-keys.workspace = true
 jiff.workspace = true
 ratatui.workspace = true

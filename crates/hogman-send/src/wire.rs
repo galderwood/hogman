@@ -1,16 +1,18 @@
-//! Canonical RFC 8949 CBOR control messages and 48-byte binary chunk framing for
-//! `ALPN_SEND = b"hogman-send/1"`.
+//! Canonical RFC 8949 CBOR control messages and single full-duplex bi-stream binary chunk
+//! framing for `hogman-send` over Core Primitive #3 (`EphemeralStreamIo`).
 //!
-//! Wire framing invariants:
-//! - Every control message on the control bi-stream is framed as
-//!   `[u32 big-endian payload_len][canonical integer-keyed RFC 8949 CBOR map]`.
-//! - Frame length is checked against the message's hard ceiling BEFORE allocating or reading
-//!   payload bytes (`D-56`).
-//! - Every CBOR map enforces `decode_canonical_value_int_keys` (round-trip canonical byte check)
-//!   plus strict `CborMapReader` with `reader.finish()?` (rejecting any unknown keys), and
-//!   requires `version == SEND_WIRE_VERSION (1)`.
-//! - Every data chunk on the data uni-stream carries a fixed 48-byte big-endian [`ChunkHeader`]
-//!   followed by `chunk_len` (`<= 256 KiB`) raw payload bytes verified against `chunk_blake3`.
+//! Single Full-Duplex Bi-Stream Protocol:
+//! - S -> R: `[u32_be len][TransferManifest CBOR <= 2 MiB]` (verified against `offer.manifest_blake3`,
+//!   exact counts/bytes, and Unicode-17 casefold/NFC)
+//! - R -> S: `[u32_be len][ResumePlan CBOR <= 1 MiB]` (or `0x03 || [u32_be len][TransferAbort]`)
+//! - S -> R: `0x01 || ChunkHeader(48 B) || payload(<= 256 KiB)` ... `0x02` (`END_OF_DATA`),
+//!   or `0x03 || [u32_be len][TransferAbort]`
+//! - R -> S (async full-duplex): `0x03 || [u32_be len][TransferAbort]` on error/cancel, OR
+//!   `[u32_be len][TransferDone CBOR <= 1 KiB]` after quarantine/MOTW stamping & atomic commit.
+//!
+//! Notice that `MAX_RESUME_PLAN_BYTES = 1 MiB (0x0010_0000)` and `MAX_DONE_BYTES = 1 KiB (0x0000_0400)`
+//! both have leading big-endian length byte `0x00`, so `0x03` (`FRAME_TAG_ABORT`) is strictly
+//! disjoint on the R -> S wire half!
 
 use std::time::Duration;
 
@@ -22,17 +24,14 @@ use hogman_dag::cbor::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::path::{validate_manifest_entries, validate_send_root_name};
-use crate::{NetError, Result};
+use crate::path::{validate_manifest_entries, validate_send_root_name};
+use crate::{Result, SendError};
 
-/// Current wire protocol version for `hogman-send/1`.
+/// Current wire protocol version for `hogman-send`.
 pub const SEND_WIRE_VERSION: u16 = 1;
 
-/// Hard pre-consent wire cap for [`TransferOffer`] (`16 KiB`).
+/// Hard wire cap for [`TransferOffer`] summary (`16 KiB`).
 pub const MAX_OFFER_BYTES: usize = 16 * 1024;
-
-/// Hard wire cap for [`OfferDecision`] (`1 KiB`).
-pub const MAX_DECISION_BYTES: usize = 1024;
 
 /// Hard wire cap for [`TransferManifest`] (`2 MiB`).
 pub const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
@@ -61,19 +60,28 @@ pub const CHUNK_HEADER_LEN: usize = 48;
 /// BLAKE3 `derive_key` context string for deterministic receiver staging directory keys.
 pub const SEND_RESUME_KEY_CONTEXT: &str = "hogman-send-v1-resume-key";
 
+/// S -> R data frame tag: followed by `ChunkHeader(48 B) || payload(chunk_len)`.
+pub const FRAME_TAG_CHUNK: u8 = 0x01;
+
+/// S -> R terminal data tag: signals clean end of all manifest chunks.
+pub const FRAME_TAG_END_OF_DATA: u8 = 0x02;
+
+/// Bidirectional out-of-band abort tag: followed by `[u32_be len][TransferAbort CBOR]`.
+pub const FRAME_TAG_ABORT: u8 = 0x03;
+
 const FRAME_LEN_PREFIX_BYTES: usize = 4;
 const INITIAL_READ_ALLOC_CAP: usize = 64 * 1024;
 
-/// Derives the deterministic 16-byte resume staging key for `(group_id, sender_peer_id, manifest_blake3)`.
+/// Derives the deterministic 16-byte resume staging key for `(group_id, sender_peer_id, content_digest)`.
 pub fn derive_send_resume_key(
     group_id: &[u8; 32],
     sender_peer_id: &[u8; 32],
-    manifest_blake3: &[u8; 32],
+    content_digest: &[u8; 32],
 ) -> [u8; 16] {
     let mut input = [0u8; 96];
     input[..32].copy_from_slice(group_id);
     input[32..64].copy_from_slice(sender_peer_id);
-    input[64..96].copy_from_slice(manifest_blake3);
+    input[64..96].copy_from_slice(content_digest);
     let derived = blake3::derive_key(SEND_RESUME_KEY_CONTEXT, &input);
     let mut out = [0u8; 16];
     out.copy_from_slice(&derived[..16]);
@@ -84,12 +92,12 @@ pub fn derive_send_resume_key(
 /// with `verified_chunks` verified chunks (`>= 1`), failing closed if out of bounds.
 pub fn verified_prefix_len_bytes(file_size: u64, verified_chunks: u32) -> Result<u64> {
     if verified_chunks == 0 {
-        return Err(NetError::Framing(
+        return Err(SendError::Framing(
             "resume cursor verified_chunks must be >= 1".to_owned(),
         ));
     }
     if file_size == 0 {
-        return Err(NetError::Framing(
+        return Err(SendError::Framing(
             "resume cursor cannot reference a 0-byte file".to_owned(),
         ));
     }
@@ -97,13 +105,13 @@ pub fn verified_prefix_len_bytes(file_size: u64, verified_chunks: u32) -> Result
     let total_chunks = file_size.div_ceil(chunk_size);
     let chunks_u64 = u64::from(verified_chunks);
     if chunks_u64 > total_chunks {
-        return Err(NetError::Framing(format!(
+        return Err(SendError::Framing(format!(
             "resume cursor verified_chunks {verified_chunks} exceeds file chunk count {total_chunks}"
         )));
     }
     let byte_end = chunks_u64
         .checked_mul(chunk_size)
-        .ok_or_else(|| NetError::Framing("resume cursor byte offset overflow".to_owned()))?;
+        .ok_or_else(|| SendError::Framing("resume cursor byte offset overflow".to_owned()))?;
     Ok(byte_end.min(file_size))
 }
 
@@ -115,30 +123,30 @@ pub async fn write_cbor_frame<W: AsyncWrite + Unpin>(
     max_bytes: usize,
 ) -> Result<()> {
     if payload.is_empty() || payload.len() > max_bytes {
-        return Err(NetError::Framing(format!(
+        return Err(SendError::Framing(format!(
             "CBOR frame length {} out of bounds (1..={max_bytes})",
             payload.len()
         )));
     }
     let len_u32 = u32::try_from(payload.len())
-        .map_err(|_| NetError::Framing("CBOR frame length exceeds u32".to_owned()))?;
+        .map_err(|_| SendError::Framing("CBOR frame length exceeds u32".to_owned()))?;
     writer.write_all(&len_u32.to_be_bytes()).await?;
     writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
 }
 
-/// Reads one length-prefixed CBOR frame (`[u32_be len][payload]`), validating `1 <= len <= max_bytes`
-/// strictly BEFORE allocating or reading any payload bytes (`D-56`).
-pub async fn read_cbor_frame<R: AsyncRead + Unpin>(
+/// Reads the body of a length-prefixed CBOR frame after the caller has already consumed `first_len_byte`.
+async fn read_cbor_frame_with_first_len_byte<R: AsyncRead + Unpin>(
     reader: &mut R,
+    first_len_byte: u8,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    let mut len_buf = [0u8; FRAME_LEN_PREFIX_BYTES];
-    reader.read_exact(&mut len_buf).await?;
-    let declared_len = u32::from_be_bytes(len_buf) as usize;
+    let mut rest = [0u8; FRAME_LEN_PREFIX_BYTES - 1];
+    reader.read_exact(&mut rest).await?;
+    let declared_len = u32::from_be_bytes([first_len_byte, rest[0], rest[1], rest[2]]) as usize;
     if declared_len == 0 || declared_len > max_bytes {
-        return Err(NetError::Framing(format!(
+        return Err(SendError::Framing(format!(
             "CBOR frame length {declared_len} out of bounds (1..={max_bytes})"
         )));
     }
@@ -149,12 +157,23 @@ pub async fn read_cbor_frame<R: AsyncRead + Unpin>(
         .read_to_end(&mut payload)
         .await?;
     if n != declared_len {
-        return Err(NetError::Io(std::io::Error::new(
+        return Err(SendError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             format!("truncated CBOR frame: expected {declared_len} bytes, got {n}"),
         )));
     }
     Ok(payload)
+}
+
+/// Reads one length-prefixed CBOR frame (`[u32_be len][payload]`), validating `1 <= len <= max_bytes`
+/// strictly BEFORE allocating or reading any payload bytes (`D-56`).
+pub async fn read_cbor_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).await?;
+    read_cbor_frame_with_first_len_byte(reader, first[0], max_bytes).await
 }
 
 /// Reads one length-prefixed CBOR frame bounded by an explicit `timeout`.
@@ -166,11 +185,143 @@ pub async fn read_cbor_frame_with_timeout<R: AsyncRead + Unpin>(
     tokio::time::timeout(timeout, read_cbor_frame(reader, max_bytes))
         .await
         .map_err(|_| {
-            NetError::Io(std::io::Error::new(
+            SendError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "hogman-send/1 CBOR frame read timed out",
+                "hogman-send CBOR frame read timed out",
             ))
         })?
+}
+
+/// Writes `0x03 || [u32_be len][TransferAbort CBOR]` onto either stream half.
+pub async fn write_tagged_abort<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    abort: TransferAbort,
+) -> Result<()> {
+    let payload = abort.to_canonical_cbor()?;
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| SendError::Framing("TransferAbort length exceeds u32".to_owned()))?;
+    writer.write_all(&[FRAME_TAG_ABORT]).await?;
+    writer.write_all(&len_u32.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Writes `0x01 || ChunkHeader(48 B) || payload` onto the S -> R stream half.
+pub async fn write_tagged_chunk<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    hdr: &ChunkHeader,
+    payload: &[u8],
+) -> Result<()> {
+    if payload.len() != hdr.chunk_len as usize {
+        return Err(SendError::Framing(format!(
+            "ChunkHeader chunk_len {} does not match payload len {}",
+            hdr.chunk_len,
+            payload.len()
+        )));
+    }
+    let hdr_bytes = hdr.encode()?;
+    let mut prefix = [0u8; 1 + CHUNK_HEADER_LEN];
+    prefix[0] = FRAME_TAG_CHUNK;
+    prefix[1..].copy_from_slice(&hdr_bytes);
+    writer.write_all(&prefix).await?;
+    if !payload.is_empty() {
+        writer.write_all(payload).await?;
+    }
+    Ok(())
+}
+
+/// Writes `0x02` (`END_OF_DATA`) onto the S -> R stream half and flushes.
+pub async fn write_end_of_data<W: AsyncWrite + Unpin>(writer: &mut W) -> Result<()> {
+    writer.write_all(&[FRAME_TAG_END_OF_DATA]).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Decoded tag byte on the S -> R data stream phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderDataFrameTag {
+    Chunk,
+    EndOfData,
+    Abort,
+}
+
+/// Reads the next 1-byte S -> R data frame tag (`0x01` Chunk, `0x02` EndOfData, `0x03` Abort).
+pub async fn read_sender_data_tag<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<SenderDataFrameTag> {
+    let mut tag = [0u8; 1];
+    reader.read_exact(&mut tag).await?;
+    match tag[0] {
+        FRAME_TAG_CHUNK => Ok(SenderDataFrameTag::Chunk),
+        FRAME_TAG_END_OF_DATA => Ok(SenderDataFrameTag::EndOfData),
+        FRAME_TAG_ABORT => Ok(SenderDataFrameTag::Abort),
+        other => Err(SendError::Framing(format!(
+            "unexpected sender data frame tag 0x{other:02x}"
+        ))),
+    }
+}
+
+/// First R -> S response after `TransferManifest`: either [`ResumePlan`] or out-of-band [`TransferAbort`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiverResumeOrAbort {
+    Resume(ResumePlan),
+    Abort(TransferAbort),
+}
+
+/// Reads either `[u32_be len][ResumePlan]` (`b0 == 0x00`) or `0x03 || [u32_be len][TransferAbort]`.
+pub async fn read_resume_or_abort<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<ReceiverResumeOrAbort> {
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).await?;
+    match first[0] {
+        FRAME_TAG_ABORT => Ok(ReceiverResumeOrAbort::Abort(
+            TransferAbort::read_from(reader).await?,
+        )),
+        0x00 => {
+            let bytes =
+                read_cbor_frame_with_first_len_byte(reader, first[0], MAX_RESUME_PLAN_BYTES)
+                    .await?;
+            Ok(ReceiverResumeOrAbort::Resume(
+                ResumePlan::from_canonical_cbor(&bytes)?,
+            ))
+        }
+        other => Err(SendError::Framing(format!(
+            "unexpected leading byte 0x{other:02x} reading ResumePlan/TransferAbort"
+        ))),
+    }
+}
+
+/// Post-ResumePlan R -> S message: either out-of-band [`TransferAbort`] (`0x03`) or terminal
+/// `[u32_be len][TransferDone]` (`b0 == 0x00`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiverDoneOrAbort {
+    Done(TransferDone),
+    Abort(TransferAbort),
+}
+
+/// Reads either `[u32_be len][TransferDone]` (`b0 == 0x00`) or `0x03 || [u32_be len][TransferAbort]`.
+pub async fn read_done_or_abort<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<ReceiverDoneOrAbort> {
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).await?;
+    match first[0] {
+        FRAME_TAG_ABORT => Ok(ReceiverDoneOrAbort::Abort(
+            TransferAbort::read_from(reader).await?,
+        )),
+        0x00 => {
+            let bytes =
+                read_cbor_frame_with_first_len_byte(reader, first[0], MAX_DONE_BYTES).await?;
+            Ok(ReceiverDoneOrAbort::Done(
+                TransferDone::from_canonical_cbor(&bytes)?,
+            ))
+        }
+        other => Err(SendError::Framing(format!(
+            "unexpected leading byte 0x{other:02x} reading TransferDone/TransferAbort"
+        ))),
+    }
 }
 
 /// Whether a transfer carries a single file or a folder tree.
@@ -193,13 +344,25 @@ impl TransferKind {
             _ => None,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "file" => Some(Self::File),
+            "folder" => Some(Self::Folder),
+            _ => None,
+        }
+    }
 }
 
-/// Pre-consent summary sent by the sender on the control bi-stream (`<= 16 KiB`).
-///
-/// Cryptographically binds the full [`TransferManifest`] via `manifest_blake3` and
-/// `manifest_bytes` so the receiver never stores or parses a large file list before
-/// explicit recipient approval.
+/// Pre-consent transfer summary binding the full [`TransferManifest`] via `manifest_blake3`
+/// and `manifest_bytes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferOffer {
     pub version: u16,
@@ -214,22 +377,11 @@ pub struct TransferOffer {
     pub manifest_blake3: [u8; 32],
 }
 
-const OFFER_KEY_VERSION: u64 = 1;
-const OFFER_KEY_TRANSFER_ID: u64 = 2;
-const OFFER_KEY_KIND: u64 = 3;
-const OFFER_KEY_ROOT_NAME: u64 = 4;
-const OFFER_KEY_FILE_COUNT: u64 = 5;
-const OFFER_KEY_EMPTY_DIR_COUNT: u64 = 6;
-const OFFER_KEY_TOTAL_BYTES: u64 = 7;
-const OFFER_KEY_CHUNK_SIZE: u64 = 8;
-const OFFER_KEY_MANIFEST_BYTES: u64 = 9;
-const OFFER_KEY_MANIFEST_BLAKE3: u64 = 10;
-
 impl TransferOffer {
     /// Validates all structural and protocol bounds on this offer.
     pub fn validate(&self) -> Result<()> {
         if self.version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "unsupported TransferOffer version {} (expected {SEND_WIRE_VERSION})",
                 self.version
             )));
@@ -238,256 +390,41 @@ impl TransferOffer {
         let total_items = self
             .file_count
             .checked_add(self.empty_dir_count)
-            .ok_or_else(|| NetError::Framing("TransferOffer item count overflow".to_owned()))?;
+            .ok_or_else(|| SendError::Framing("TransferOffer item count overflow".to_owned()))?;
         if total_items == 0 || total_items > MAX_FILES_PER_TRANSFER {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferOffer total item count {total_items} out of bounds (1..={MAX_FILES_PER_TRANSFER})"
             )));
         }
         if self.kind == TransferKind::File && (self.file_count != 1 || self.empty_dir_count != 0) {
-            return Err(NetError::Framing(
+            return Err(SendError::Framing(
                 "File TransferOffer must have file_count == 1 and empty_dir_count == 0".to_owned(),
             ));
         }
         if self.total_bytes > MAX_TOTAL_TRANSFER_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferOffer total_bytes {} exceeds maximum {MAX_TOTAL_TRANSFER_BYTES}",
                 self.total_bytes
             )));
         }
         if self.file_count == 0 && self.total_bytes != 0 {
-            return Err(NetError::Framing(
+            return Err(SendError::Framing(
                 "TransferOffer with 0 files must have total_bytes == 0".to_owned(),
             ));
         }
         if self.chunk_size != SEND_CHUNK_BYTES as u32 {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferOffer chunk_size {} must equal {SEND_CHUNK_BYTES}",
                 self.chunk_size
             )));
         }
         if self.manifest_bytes == 0 || (self.manifest_bytes as usize) > MAX_MANIFEST_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferOffer manifest_bytes {} out of bounds (1..={MAX_MANIFEST_BYTES})",
                 self.manifest_bytes
             )));
         }
         Ok(())
-    }
-
-    /// Encodes this offer into canonical integer-keyed RFC 8949 CBOR (`<= MAX_OFFER_BYTES`).
-    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(OFFER_KEY_VERSION, cbor_u16(self.version));
-        map.insert(OFFER_KEY_TRANSFER_ID, cbor_bytes(self.transfer_id));
-        map.insert(OFFER_KEY_KIND, cbor_u64(self.kind.as_u64()));
-        map.insert(OFFER_KEY_ROOT_NAME, cbor_text(self.root_name.clone()));
-        map.insert(OFFER_KEY_FILE_COUNT, cbor_u32(self.file_count));
-        if self.empty_dir_count > 0 {
-            map.insert(OFFER_KEY_EMPTY_DIR_COUNT, cbor_u32(self.empty_dir_count));
-        }
-        map.insert(OFFER_KEY_TOTAL_BYTES, cbor_u64(self.total_bytes));
-        map.insert(OFFER_KEY_CHUNK_SIZE, cbor_u32(self.chunk_size));
-        map.insert(OFFER_KEY_MANIFEST_BYTES, cbor_u32(self.manifest_bytes));
-        map.insert(OFFER_KEY_MANIFEST_BLAKE3, cbor_bytes(self.manifest_blake3));
-
-        let cbor = encode_canonical_value_int_keys(&map.build())?;
-        if cbor.len() > MAX_OFFER_BYTES {
-            return Err(NetError::Framing(format!(
-                "TransferOffer canonical CBOR size {} exceeds {MAX_OFFER_BYTES} bytes",
-                cbor.len()
-            )));
-        }
-        Ok(cbor)
-    }
-
-    /// Decodes and strictly validates a canonical CBOR [`TransferOffer`] (`<= MAX_OFFER_BYTES`).
-    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_OFFER_BYTES {
-            return Err(NetError::Framing(format!(
-                "TransferOffer size {} out of bounds (1..={MAX_OFFER_BYTES})",
-                bytes.len()
-            )));
-        }
-        let value = decode_canonical_value_int_keys(bytes)?;
-        let mut r = CborMapReader::new(&value)?;
-        let version = expect_u16(r.take_required(OFFER_KEY_VERSION)?)?;
-        let transfer_id = expect_fixed_bytes::<16>(r.take_required(OFFER_KEY_TRANSFER_ID)?)?;
-        let kind_raw = expect_u64(r.take_required(OFFER_KEY_KIND)?)?;
-        let kind = TransferKind::from_u64(kind_raw).ok_or_else(|| {
-            NetError::Framing(format!("invalid TransferOffer kind {kind_raw}"))
-        })?;
-        let root_name = expect_text(r.take_required(OFFER_KEY_ROOT_NAME)?)?.to_owned();
-        let file_count = expect_u32(r.take_required(OFFER_KEY_FILE_COUNT)?)?;
-        let empty_dir_count = match r.take_optional(OFFER_KEY_EMPTY_DIR_COUNT) {
-            Some(v) => {
-                let c = expect_u32(v)?;
-                if c == 0 {
-                    return Err(NetError::Framing(
-                        "TransferOffer must omit empty_dir_count when 0".to_owned(),
-                    ));
-                }
-                c
-            }
-            None => 0,
-        };
-        let total_bytes = expect_u64(r.take_required(OFFER_KEY_TOTAL_BYTES)?)?;
-        let chunk_size = expect_u32(r.take_required(OFFER_KEY_CHUNK_SIZE)?)?;
-        let manifest_bytes = expect_u32(r.take_required(OFFER_KEY_MANIFEST_BYTES)?)?;
-        let manifest_blake3 =
-            expect_fixed_bytes::<32>(r.take_required(OFFER_KEY_MANIFEST_BLAKE3)?)?;
-        r.finish()?;
-
-        let offer = Self {
-            version,
-            transfer_id,
-            kind,
-            root_name,
-            file_count,
-            empty_dir_count,
-            total_bytes,
-            chunk_size,
-            manifest_bytes,
-            manifest_blake3,
-        };
-        offer.validate()?;
-        Ok(offer)
-    }
-
-    /// Writes this offer as a bounded length-prefixed CBOR frame.
-    pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
-        let bytes = self.to_canonical_cbor()?;
-        write_cbor_frame(writer, &bytes, MAX_OFFER_BYTES).await
-    }
-
-    /// Reads and validates a bounded length-prefixed [`TransferOffer`].
-    pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-        let bytes = read_cbor_frame(reader, MAX_OFFER_BYTES).await?;
-        Self::from_canonical_cbor(&bytes)
-    }
-}
-
-/// Fixed wire reason codes for [`OfferDecision::Decline`] (zero arbitrary strings).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DeclineReason {
-    UserDeclined = 1,
-    Expired = 2,
-    QueueFull = 3,
-    PeerLimit = 4,
-    RateLimited = 5,
-    InvalidOffer = 6,
-}
-
-impl DeclineReason {
-    pub const fn as_u64(self) -> u64 {
-        self as u64
-    }
-
-    pub const fn from_u64(v: u64) -> Option<Self> {
-        match v {
-            1 => Some(Self::UserDeclined),
-            2 => Some(Self::Expired),
-            3 => Some(Self::QueueFull),
-            4 => Some(Self::PeerLimit),
-            5 => Some(Self::RateLimited),
-            6 => Some(Self::InvalidOffer),
-            _ => None,
-        }
-    }
-}
-
-/// Receiver's decision in response to a [`TransferOffer`] (`<= 1 KiB`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OfferDecision {
-    Accept,
-    Decline { reason: DeclineReason },
-}
-
-const DECISION_KEY_VERSION: u64 = 1;
-const DECISION_KEY_KIND: u64 = 2;
-const DECISION_KEY_REASON: u64 = 3;
-const DECISION_KIND_ACCEPT: u64 = 1;
-const DECISION_KIND_DECLINE: u64 = 2;
-
-impl OfferDecision {
-    /// Encodes this decision into canonical integer-keyed RFC 8949 CBOR (`<= MAX_DECISION_BYTES`).
-    pub fn to_canonical_cbor(self) -> Result<Vec<u8>> {
-        let mut map = CborMapBuilder::new();
-        map.insert(DECISION_KEY_VERSION, cbor_u16(SEND_WIRE_VERSION));
-        match self {
-            Self::Accept => {
-                map.insert(DECISION_KEY_KIND, cbor_u64(DECISION_KIND_ACCEPT));
-            }
-            Self::Decline { reason } => {
-                map.insert(DECISION_KEY_KIND, cbor_u64(DECISION_KIND_DECLINE));
-                map.insert(DECISION_KEY_REASON, cbor_u64(reason.as_u64()));
-            }
-        }
-        let cbor = encode_canonical_value_int_keys(&map.build())?;
-        if cbor.len() > MAX_DECISION_BYTES {
-            return Err(NetError::Framing(format!(
-                "OfferDecision size {} exceeds {MAX_DECISION_BYTES} bytes",
-                cbor.len()
-            )));
-        }
-        Ok(cbor)
-    }
-
-    /// Decodes and strictly validates a canonical CBOR [`OfferDecision`].
-    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_DECISION_BYTES {
-            return Err(NetError::Framing(format!(
-                "OfferDecision size {} out of bounds (1..={MAX_DECISION_BYTES})",
-                bytes.len()
-            )));
-        }
-        let value = decode_canonical_value_int_keys(bytes)?;
-        let mut r = CborMapReader::new(&value)?;
-        let version = expect_u16(r.take_required(DECISION_KEY_VERSION)?)?;
-        if version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
-                "unsupported OfferDecision version {version} (expected {SEND_WIRE_VERSION})"
-            )));
-        }
-        let kind = expect_u64(r.take_required(DECISION_KEY_KIND)?)?;
-        let decision = match kind {
-            DECISION_KIND_ACCEPT => {
-                if r.take_optional(DECISION_KEY_REASON).is_some() {
-                    return Err(NetError::Framing(
-                        "OfferDecision::Accept must not include a decline reason".to_owned(),
-                    ));
-                }
-                Self::Accept
-            }
-            DECISION_KIND_DECLINE => {
-                let raw_reason = expect_u64(r.take_required(DECISION_KEY_REASON)?)?;
-                let reason = DeclineReason::from_u64(raw_reason).ok_or_else(|| {
-                    NetError::Framing(format!("invalid OfferDecision decline reason {raw_reason}"))
-                })?;
-                Self::Decline { reason }
-            }
-            other => {
-                return Err(NetError::Framing(format!(
-                    "invalid OfferDecision kind {other}"
-                )));
-            }
-        };
-        r.finish()?;
-        Ok(decision)
-    }
-
-    /// Writes this decision as a bounded length-prefixed CBOR frame.
-    pub async fn write_to<W: AsyncWrite + Unpin>(self, writer: &mut W) -> Result<()> {
-        let bytes = self.to_canonical_cbor()?;
-        write_cbor_frame(writer, &bytes, MAX_DECISION_BYTES).await
-    }
-
-    /// Reads and validates a bounded length-prefixed [`OfferDecision`].
-    pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-        let bytes = read_cbor_frame(reader, MAX_DECISION_BYTES).await?;
-        Self::from_canonical_cbor(&bytes)
     }
 }
 
@@ -503,7 +440,7 @@ const ENTRY_KEY_REL_PATH: u64 = 1;
 const ENTRY_KEY_SIZE_BYTES: u64 = 2;
 const ENTRY_KEY_FILE_BLAKE3: u64 = 3;
 
-/// Full post-consent transfer manifest sent strictly AFTER [`OfferDecision::Accept`] (`<= 2 MiB`).
+/// Full post-consent transfer manifest (`<= 2 MiB`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferManifest {
     pub version: u16,
@@ -523,11 +460,11 @@ impl TransferManifest {
     pub fn total_bytes_checked(&self) -> Result<u64> {
         let mut total = 0u64;
         for entry in &self.entries {
-            total = total
-                .checked_add(entry.size_bytes)
-                .ok_or_else(|| NetError::Framing("TransferManifest total_bytes overflow".to_owned()))?;
+            total = total.checked_add(entry.size_bytes).ok_or_else(|| {
+                SendError::Framing("TransferManifest total_bytes overflow".to_owned())
+            })?;
             if total > MAX_TOTAL_TRANSFER_BYTES {
-                return Err(NetError::Framing(format!(
+                return Err(SendError::Framing(format!(
                     "TransferManifest total_bytes {total} exceeds maximum {MAX_TOTAL_TRANSFER_BYTES}"
                 )));
             }
@@ -538,7 +475,7 @@ impl TransferManifest {
     /// Encodes this manifest into canonical integer-keyed RFC 8949 CBOR (`<= MAX_MANIFEST_BYTES`).
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
         if self.version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "unsupported TransferManifest version {} (expected {SEND_WIRE_VERSION})",
                 self.version
             )));
@@ -547,9 +484,11 @@ impl TransferManifest {
             .entries
             .len()
             .checked_add(self.empty_dirs.len())
-            .ok_or_else(|| NetError::Framing("TransferManifest item count overflow".to_owned()))?;
+            .ok_or_else(|| {
+                SendError::Framing("TransferManifest item count overflow".to_owned())
+            })?;
         if total_items == 0 || total_items > MAX_FILES_PER_TRANSFER as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest total item count {total_items} out of bounds (1..={MAX_FILES_PER_TRANSFER})"
             )));
         }
@@ -580,7 +519,7 @@ impl TransferManifest {
 
         let cbor = encode_canonical_value_int_keys(&map.build())?;
         if cbor.len() > MAX_MANIFEST_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest canonical CBOR size {} exceeds {MAX_MANIFEST_BYTES} bytes",
                 cbor.len()
             )));
@@ -592,7 +531,7 @@ impl TransferManifest {
     /// [`Self::from_canonical_cbor_verified`] on the receiver!).
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_MANIFEST_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest size {} out of bounds (1..={MAX_MANIFEST_BYTES})",
                 bytes.len()
             )));
@@ -601,14 +540,14 @@ impl TransferManifest {
         let mut r = CborMapReader::new(&value)?;
         let version = expect_u16(r.take_required(MANIFEST_KEY_VERSION)?)?;
         if version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "unsupported TransferManifest version {version} (expected {SEND_WIRE_VERSION})"
             )));
         }
         let transfer_id = expect_fixed_bytes::<16>(r.take_required(MANIFEST_KEY_TRANSFER_ID)?)?;
         let raw_entries = expect_array(r.take_required(MANIFEST_KEY_ENTRIES)?)?;
         if raw_entries.len() > MAX_FILES_PER_TRANSFER as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest entries count {} exceeds {MAX_FILES_PER_TRANSFER}",
                 raw_entries.len()
             )));
@@ -632,12 +571,12 @@ impl TransferManifest {
             Some(raw_dirs) => {
                 let arr = expect_array(raw_dirs)?;
                 if arr.is_empty() {
-                    return Err(NetError::Framing(
+                    return Err(SendError::Framing(
                         "TransferManifest must omit empty_dirs when empty".to_owned(),
                     ));
                 }
                 if arr.len() > MAX_FILES_PER_TRANSFER as usize {
-                    return Err(NetError::Framing(format!(
+                    return Err(SendError::Framing(format!(
                         "TransferManifest empty_dirs count {} exceeds {MAX_FILES_PER_TRANSFER}",
                         arr.len()
                     )));
@@ -654,9 +593,11 @@ impl TransferManifest {
         let total_items = entries
             .len()
             .checked_add(empty_dirs.len())
-            .ok_or_else(|| NetError::Framing("TransferManifest item count overflow".to_owned()))?;
+            .ok_or_else(|| {
+                SendError::Framing("TransferManifest item count overflow".to_owned())
+            })?;
         if total_items == 0 || total_items > MAX_FILES_PER_TRANSFER as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest total item count {total_items} out of bounds (1..={MAX_FILES_PER_TRANSFER})"
             )));
         }
@@ -681,7 +622,7 @@ impl TransferManifest {
     pub fn from_canonical_cbor_verified(raw_bytes: &[u8], offer: &TransferOffer) -> Result<Self> {
         offer.validate()?;
         if raw_bytes.len() != offer.manifest_bytes as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest byte length {} does not match offer.manifest_bytes {}",
                 raw_bytes.len(),
                 offer.manifest_bytes
@@ -689,26 +630,26 @@ impl TransferManifest {
         }
         let digest = blake3::hash(raw_bytes);
         if digest.as_bytes() != &offer.manifest_blake3 {
-            return Err(NetError::Framing(
+            return Err(SendError::Framing(
                 "TransferManifest BLAKE3 digest does not match offer.manifest_blake3".to_owned(),
             ));
         }
 
         let manifest = Self::from_canonical_cbor(raw_bytes)?;
         if manifest.transfer_id != offer.transfer_id {
-            return Err(NetError::Framing(
+            return Err(SendError::Framing(
                 "TransferManifest transfer_id does not match TransferOffer".to_owned(),
             ));
         }
         if manifest.entries.len() != offer.file_count as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest file_count {} does not match offer.file_count {}",
                 manifest.entries.len(),
                 offer.file_count
             )));
         }
         if manifest.empty_dirs.len() != offer.empty_dir_count as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest empty_dir_count {} does not match offer.empty_dir_count {}",
                 manifest.empty_dirs.len(),
                 offer.empty_dir_count
@@ -716,7 +657,7 @@ impl TransferManifest {
         }
         let sum_bytes = manifest.total_bytes_checked()?;
         if sum_bytes != offer.total_bytes {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferManifest summed bytes {sum_bytes} does not match offer.total_bytes {}",
                 offer.total_bytes
             )));
@@ -779,13 +720,13 @@ impl ResumePlan {
     /// Validates structural bounds and strict ascending `file_index` ordering.
     pub fn validate(&self) -> Result<()> {
         if self.version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "unsupported ResumePlan version {} (expected {SEND_WIRE_VERSION})",
                 self.version
             )));
         }
         if self.cursors.len() > MAX_FILES_PER_TRANSFER as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "ResumePlan cursor count {} exceeds {MAX_FILES_PER_TRANSFER}",
                 self.cursors.len()
             )));
@@ -793,14 +734,14 @@ impl ResumePlan {
         let mut prev_idx: Option<u32> = None;
         for c in &self.cursors {
             if c.verified_chunks == 0 {
-                return Err(NetError::Framing(
+                return Err(SendError::Framing(
                     "ResumePlan cursor verified_chunks must be >= 1".to_owned(),
                 ));
             }
             if let Some(prev) = prev_idx
                 && c.file_index <= prev
             {
-                return Err(NetError::Framing(
+                return Err(SendError::Framing(
                     "ResumePlan cursors must have strictly ascending file_index".to_owned(),
                 ));
             }
@@ -813,13 +754,13 @@ impl ResumePlan {
     pub fn validate_against_manifest(&self, manifest: &TransferManifest) -> Result<()> {
         self.validate()?;
         if self.transfer_id != manifest.transfer_id {
-            return Err(NetError::Framing(
+            return Err(SendError::Framing(
                 "ResumePlan transfer_id does not match TransferManifest".to_owned(),
             ));
         }
         for c in &self.cursors {
             let entry = manifest.entries.get(c.file_index as usize).ok_or_else(|| {
-                NetError::Framing(format!(
+                SendError::Framing(format!(
                     "ResumePlan cursor file_index {} out of range (entries={})",
                     c.file_index,
                     manifest.entries.len()
@@ -848,7 +789,7 @@ impl ResumePlan {
 
         let cbor = encode_canonical_value_int_keys(&map.build())?;
         if cbor.len() > MAX_RESUME_PLAN_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "ResumePlan size {} exceeds {MAX_RESUME_PLAN_BYTES} bytes",
                 cbor.len()
             )));
@@ -859,7 +800,7 @@ impl ResumePlan {
     /// Decodes and strictly validates a canonical CBOR [`ResumePlan`].
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_RESUME_PLAN_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "ResumePlan size {} out of bounds (1..={MAX_RESUME_PLAN_BYTES})",
                 bytes.len()
             )));
@@ -870,7 +811,7 @@ impl ResumePlan {
         let transfer_id = expect_fixed_bytes::<16>(r.take_required(RESUME_KEY_TRANSFER_ID)?)?;
         let raw_cursors = expect_array(r.take_required(RESUME_KEY_CURSORS)?)?;
         if raw_cursors.len() > MAX_FILES_PER_TRANSFER as usize {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "ResumePlan cursor count {} exceeds {MAX_FILES_PER_TRANSFER}",
                 raw_cursors.len()
             )));
@@ -963,9 +904,20 @@ impl AbortReason {
             _ => None,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::HashMismatch => "hash_mismatch",
+            Self::ManifestMismatch => "manifest_invalid",
+            Self::DiskFull => "disk_full",
+            Self::Revoked => "peer_revoked",
+            Self::IoError => "io_error",
+        }
+    }
 }
 
-/// Terminal completion message sent by the receiver on the control bi-stream (`<= 1 KiB`).
+/// Terminal completion message sent by the receiver (`<= 1 KiB`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferDone {
     pub version: u16,
@@ -987,29 +939,29 @@ impl TransferDone {
     /// Validates structural invariants on [`TransferDone`].
     pub fn validate(&self) -> Result<()> {
         if self.version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "unsupported TransferDone version {} (expected {SEND_WIRE_VERSION})",
                 self.version
             )));
         }
         if self.verified_files > MAX_FILES_PER_TRANSFER {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferDone verified_files {} exceeds {MAX_FILES_PER_TRANSFER}",
                 self.verified_files
             )));
         }
         if self.verified_bytes > MAX_TOTAL_TRANSFER_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferDone verified_bytes {} exceeds {MAX_TOTAL_TRANSFER_BYTES}",
                 self.verified_bytes
             )));
         }
         match (self.status, self.abort_reason) {
             (DoneStatus::Verified, None) | (DoneStatus::Aborted, Some(_)) => Ok(()),
-            (DoneStatus::Verified, Some(_)) => Err(NetError::Framing(
+            (DoneStatus::Verified, Some(_)) => Err(SendError::Framing(
                 "TransferDone::Verified must not include abort_reason".to_owned(),
             )),
-            (DoneStatus::Aborted, None) => Err(NetError::Framing(
+            (DoneStatus::Aborted, None) => Err(SendError::Framing(
                 "TransferDone::Aborted must include abort_reason".to_owned(),
             )),
         }
@@ -1029,7 +981,7 @@ impl TransferDone {
         }
         let cbor = encode_canonical_value_int_keys(&map.build())?;
         if cbor.len() > MAX_DONE_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferDone size {} exceeds {MAX_DONE_BYTES} bytes",
                 cbor.len()
             )));
@@ -1040,7 +992,7 @@ impl TransferDone {
     /// Decodes and strictly validates a canonical CBOR [`TransferDone`].
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_DONE_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferDone size {} out of bounds (1..={MAX_DONE_BYTES})",
                 bytes.len()
             )));
@@ -1051,7 +1003,7 @@ impl TransferDone {
         let transfer_id = expect_fixed_bytes::<16>(r.take_required(DONE_KEY_TRANSFER_ID)?)?;
         let raw_status = expect_u64(r.take_required(DONE_KEY_STATUS)?)?;
         let status = DoneStatus::from_u64(raw_status).ok_or_else(|| {
-            NetError::Framing(format!("invalid TransferDone status {raw_status}"))
+            SendError::Framing(format!("invalid TransferDone status {raw_status}"))
         })?;
         let verified_files = expect_u32(r.take_required(DONE_KEY_VERIFIED_FILES)?)?;
         let verified_bytes = expect_u64(r.take_required(DONE_KEY_VERIFIED_BYTES)?)?;
@@ -1060,7 +1012,7 @@ impl TransferDone {
             Some(v) => {
                 let raw = expect_u64(v)?;
                 Some(AbortReason::from_u64(raw).ok_or_else(|| {
-                    NetError::Framing(format!("invalid TransferDone abort_reason {raw}"))
+                    SendError::Framing(format!("invalid TransferDone abort_reason {raw}"))
                 })?)
             }
         };
@@ -1091,7 +1043,7 @@ impl TransferDone {
     }
 }
 
-/// Out-of-band abort frame sendable by either peer on the control bi-stream (`<= 1 KiB`).
+/// Out-of-band abort frame sendable by either peer (`<= 1 KiB`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferAbort {
     pub version: u16,
@@ -1107,7 +1059,7 @@ impl TransferAbort {
     /// Encodes this abort frame into canonical integer-keyed RFC 8949 CBOR (`<= MAX_ABORT_BYTES`).
     pub fn to_canonical_cbor(self) -> Result<Vec<u8>> {
         if self.version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "unsupported TransferAbort version {} (expected {SEND_WIRE_VERSION})",
                 self.version
             )));
@@ -1118,7 +1070,7 @@ impl TransferAbort {
         map.insert(ABORT_KEY_REASON, cbor_u64(self.reason.as_u64()));
         let cbor = encode_canonical_value_int_keys(&map.build())?;
         if cbor.len() > MAX_ABORT_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferAbort size {} exceeds {MAX_ABORT_BYTES} bytes",
                 cbor.len()
             )));
@@ -1129,7 +1081,7 @@ impl TransferAbort {
     /// Decodes and strictly validates a canonical CBOR [`TransferAbort`].
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_ABORT_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "TransferAbort size {} out of bounds (1..={MAX_ABORT_BYTES})",
                 bytes.len()
             )));
@@ -1138,14 +1090,14 @@ impl TransferAbort {
         let mut r = CborMapReader::new(&value)?;
         let version = expect_u16(r.take_required(ABORT_KEY_VERSION)?)?;
         if version != SEND_WIRE_VERSION {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "unsupported TransferAbort version {version} (expected {SEND_WIRE_VERSION})"
             )));
         }
         let transfer_id = expect_fixed_bytes::<16>(r.take_required(ABORT_KEY_TRANSFER_ID)?)?;
         let raw_reason = expect_u64(r.take_required(ABORT_KEY_REASON)?)?;
         let reason = AbortReason::from_u64(raw_reason).ok_or_else(|| {
-            NetError::Framing(format!("invalid TransferAbort reason {raw_reason}"))
+            SendError::Framing(format!("invalid TransferAbort reason {raw_reason}"))
         })?;
         r.finish()?;
         Ok(Self {
@@ -1168,8 +1120,7 @@ impl TransferAbort {
     }
 }
 
-/// Fixed 48-byte big-endian binary chunk header preceding every chunk payload on the data
-/// uni-stream:
+/// Fixed 48-byte big-endian binary chunk header preceding every chunk payload:
 /// - `[0..4]`   `file_index: u32` (BE)
 /// - `[4..8]`   `chunk_index: u32` (BE)
 /// - `[8..12]`  `chunk_len: u32` (BE, `<= SEND_CHUNK_BYTES = 262_144`)
@@ -1188,14 +1139,14 @@ impl ChunkHeader {
     /// Validates strict v1 header invariants (`chunk_len <= SEND_CHUNK_BYTES`, `flags == 0`).
     pub fn validate(&self) -> Result<()> {
         if (self.chunk_len as usize) > SEND_CHUNK_BYTES {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "ChunkHeader chunk_len {} exceeds SEND_CHUNK_BYTES ({SEND_CHUNK_BYTES})",
                 self.chunk_len
             )));
         }
         if self.flags != 0 {
-            return Err(NetError::Framing(format!(
-                "ChunkHeader flags 0x{:08x} must be 0 in hogman-send/1",
+            return Err(SendError::Framing(format!(
+                "ChunkHeader flags 0x{:08x} must be 0 in hogman-send",
                 self.flags
             )));
         }
@@ -1232,7 +1183,7 @@ impl ChunkHeader {
     /// Decodes from a byte slice, rejecting any slice whose length != [`CHUNK_HEADER_LEN`].
     pub fn decode_slice(bytes: &[u8]) -> Result<Self> {
         let arr: &[u8; CHUNK_HEADER_LEN] = bytes.try_into().map_err(|_| {
-            NetError::Framing(format!(
+            SendError::Framing(format!(
                 "ChunkHeader requires exactly {CHUNK_HEADER_LEN} bytes, got {}",
                 bytes.len()
             ))

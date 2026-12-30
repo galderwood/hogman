@@ -446,10 +446,6 @@ pub struct PenClientRecord {
     /// `hogman key unlock-to-file --i-understand-same-uid-risk` or `hogman recover --no-lock`.
     #[serde(default)]
     pub owner_vault_sealed: bool,
-    /// Persistent opt-in for background `ALPN_SEND` direct P2P file receive (`hogman receive enable`
-    /// or `hogman.toml` `accept_incoming_sends = true`). Strictly `false` by default.
-    #[serde(default)]
-    pub accept_incoming_sends: bool,
     /// Whether the one-time public certificate-log visibility notice has already been shown for
     /// this pen on its first HTTPS (`Web` / `Folder`) share creation (`#6417`/`#6418`/`#6420`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -586,7 +582,6 @@ impl fmt::Debug for PenClientRecord {
                 &self.notified_member_devices_seeded,
             )
             .field("owner_vault_sealed", &self.owner_vault_sealed)
-            .field("accept_incoming_sends", &self.accept_incoming_sends)
             .field("ct_log_notice_shown", &self.ct_log_notice_shown)
             .field(
                 "pending_restored_member_ids_count",
@@ -666,7 +661,6 @@ impl PenClientRecord {
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
-            accept_incoming_sends: false,
             ct_log_notice_shown: false,
             pending_restored_member_ids: BTreeMap::new(),
             gmk: None,
@@ -731,7 +725,6 @@ impl PenClientRecord {
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
-            accept_incoming_sends: false,
             ct_log_notice_shown: false,
             pending_restored_member_ids: BTreeMap::new(),
             gmk: None,

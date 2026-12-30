@@ -39,13 +39,6 @@ pub const MAX_SECRET_DROP_BYTES: usize = 44 * 1024;
 /// Maximum raw byte length for `MailBody::AgentResult`.
 pub const MAX_AGENT_RESULT_BYTES: usize = 44 * 1024;
 
-/// Maximum opaque CBOR byte length for `MailBody::SendOffer` (tag `6`, v0.2.16 async send).
-/// Matches `hogman-net`'s 16 KiB `TransferOffer` wire cap and fits cleanly inside `POBOX_PAD_BUCKETS`.
-pub const MAX_SEND_OFFER_BYTES: usize = 16 * 1024;
-
-/// Maximum opaque CBOR byte length for `MailBody::SendDecision` (tag `7`, v0.2.16 async send).
-pub const MAX_SEND_DECISION_BYTES: usize = 4 * 1024;
-
 /// Maximum canonical CBOR byte length for a single `DirectEnvelope` / `OwnerEnvelope` / `ShoutEnvelope` / `SignedMailPayload`.
 pub const MAX_POBOX_ENVELOPE_BYTES: usize = 56 * 1024;
 
@@ -837,8 +830,7 @@ impl CanonicalCbor for MailScope {
     }
 }
 
-/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, agent, and async
-/// send buffers on drop.
+/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, and agent buffers on drop.
 ///
 /// `Debug` is manually redacted to emit only the variant name and byte length (or `pk_device`
 /// for `DeviceAddRequest`).
@@ -848,8 +840,6 @@ pub enum MailBody {
     SecretDrop(Vec<u8>),
     AgentResult(Vec<u8>),
     DeviceAddRequest(Box<DeviceAddBody>),
-    SendOffer(Vec<u8>),
-    SendDecision(Vec<u8>),
 }
 
 impl std::fmt::Debug for MailBody {
@@ -862,8 +852,6 @@ impl std::fmt::Debug for MailBody {
                 .debug_struct("DeviceAddRequest")
                 .field("pk_device", &body.knock_payload.pk_device)
                 .finish_non_exhaustive(),
-            Self::SendOffer(b) => write!(f, "SendOffer(len={})", b.len()),
-            Self::SendDecision(b) => write!(f, "SendDecision(len={})", b.len()),
         }
     }
 }
@@ -872,10 +860,7 @@ impl Zeroize for MailBody {
     fn zeroize(&mut self) {
         match self {
             Self::TextMessage(s) => s.zeroize(),
-            Self::SecretDrop(b)
-            | Self::AgentResult(b)
-            | Self::SendOffer(b)
-            | Self::SendDecision(b) => b.zeroize(),
+            Self::SecretDrop(b) | Self::AgentResult(b) => b.zeroize(),
             Self::DeviceAddRequest(_) => {}
         }
     }
@@ -920,24 +905,6 @@ impl MailBody {
                 Ok(())
             }
             Self::DeviceAddRequest(body) => body.validate(),
-            Self::SendOffer(b) => {
-                if b.is_empty() || b.len() > MAX_SEND_OFFER_BYTES {
-                    return Err(DagError::Crypto(format!(
-                        "SendOffer length {} must be in 1..={MAX_SEND_OFFER_BYTES}",
-                        b.len()
-                    )));
-                }
-                Ok(())
-            }
-            Self::SendDecision(b) => {
-                if b.is_empty() || b.len() > MAX_SEND_DECISION_BYTES {
-                    return Err(DagError::Crypto(format!(
-                        "SendDecision length {} must be in 1..={MAX_SEND_DECISION_BYTES}",
-                        b.len()
-                    )));
-                }
-                Ok(())
-            }
         }
     }
 }
@@ -960,12 +927,9 @@ impl CanonicalCbor for MailBody {
                 map.insert(0, cbor_u16(4)).insert_field(1, body.as_ref())?;
             }
             // Tag 5 (`MailBody::WakeConfig`) is retired and permanently reserved fail-closed.
-            Self::SendOffer(b) => {
-                map.insert(0, cbor_u16(6)).insert_field(1, b)?;
-            }
-            Self::SendDecision(b) => {
-                map.insert(0, cbor_u16(7)).insert_field(1, b)?;
-            }
+            // Tags 6 (`MailBody::SendOffer`) and 7 (`MailBody::SendDecision`) are retired
+            // and permanently reserved fail-closed (`hogman-send` uses `AgentResult` with
+            // `app = "hogman.send"` over Core Primitive #4).
         }
         Ok(map.build())
     }
@@ -977,9 +941,8 @@ impl CanonicalCbor for MailBody {
             2 => Self::SecretDrop(r.take_field(1)?),
             3 => Self::AgentResult(r.take_field(1)?),
             4 => Self::DeviceAddRequest(Box::new(r.take_field(1)?)),
-            // Tag 5 was formerly `MailBody::WakeConfig`; retired and permanently reserved fail-closed.
-            6 => Self::SendOffer(r.take_field(1)?),
-            7 => Self::SendDecision(r.take_field(1)?),
+            // Tag 5 (`WakeConfig`), tag 6 (`SendOffer`), and tag 7 (`SendDecision`) are
+            // retired and permanently reserved fail-closed.
             other => {
                 return Err(DagError::CanonicalCbor(format!(
                     "invalid PO Box MailBody tag {other}"
@@ -1081,18 +1044,6 @@ impl SignedMailPayload {
                     recipient_device_pubkey,
                 },
                 MailBody::AgentResult(_),
-            )
-            | (
-                MailScope::Direct {
-                    recipient_device_pubkey,
-                },
-                MailBody::SendOffer(_),
-            )
-            | (
-                MailScope::Direct {
-                    recipient_device_pubkey,
-                },
-                MailBody::SendDecision(_),
             ) => {
                 recipient_device_pubkey.validate()?;
             }
@@ -1102,12 +1053,6 @@ impl SignedMailPayload {
                         "Owner scope owner_epoch must be >= 1".to_owned(),
                     ));
                 }
-            }
-            (MailScope::Owner { .. }, MailBody::SendOffer(_) | MailBody::SendDecision(_)) => {
-                return Err(DagError::Unauthorized(
-                    "SendOffer/SendDecision is forbidden on the owner lane (Direct only)"
-                        .to_owned(),
-                ));
             }
             (MailScope::Shout { gmk_epoch, .. }, MailBody::TextMessage(_)) => {
                 if *gmk_epoch == 0 {
@@ -1124,11 +1069,6 @@ impl SignedMailPayload {
             (MailScope::Shout { .. }, MailBody::AgentResult(_)) => {
                 return Err(DagError::Unauthorized(
                     "AgentResult is forbidden in #pen shouts (Direct only)".to_owned(),
-                ));
-            }
-            (MailScope::Shout { .. }, MailBody::SendOffer(_) | MailBody::SendDecision(_)) => {
-                return Err(DagError::Unauthorized(
-                    "SendOffer/SendDecision is forbidden in #pen shouts (Direct only)".to_owned(),
                 ));
             }
             (scope, body) => {
@@ -1325,30 +1265,21 @@ mod tests {
         body.zeroize();
         assert!(matches!(&body, MailBody::SecretDrop(b) if b.is_empty()));
 
-        // Retired wire tag 5 (former WakeConfig) must remain reserved fail-closed.
-        let mut retired_tag5 = CborMapBuilder::new();
-        retired_tag5
-            .insert(0, cbor_u16(5))
-            .insert(1, cbor_bytes(b"retired-tag5-payload"));
-        let err = MailBody::from_cbor_value(&retired_tag5.build())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("invalid PO Box MailBody tag 5"),
-            "retired tag 5 must fail closed, got: {err}"
-        );
-
-        let mut offer_body = MailBody::SendOffer(b"send-offer-secret-cbor".to_vec());
-        assert_eq!(format!("{offer_body:?}"), "SendOffer(len=22)");
-        assert!(!format!("{offer_body:?}").contains("send-offer-secret-cbor"));
-        offer_body.zeroize();
-        assert!(matches!(&offer_body, MailBody::SendOffer(b) if b.is_empty()));
-
-        let mut decision_body = MailBody::SendDecision(b"send-decision-cbor".to_vec());
-        assert_eq!(format!("{decision_body:?}"), "SendDecision(len=18)");
-        assert!(!format!("{decision_body:?}").contains("send-decision-cbor"));
-        decision_body.zeroize();
-        assert!(matches!(&decision_body, MailBody::SendDecision(b) if b.is_empty()));
+        // Retired wire tags 5 (WakeConfig), 6 (SendOffer), and 7 (SendDecision) must remain
+        // permanently reserved fail-closed.
+        for retired_tag in [5u16, 6u16, 7u16] {
+            let mut retired_map = CborMapBuilder::new();
+            retired_map
+                .insert(0, cbor_u16(retired_tag))
+                .insert(1, cbor_bytes(b"retired-tag-payload"));
+            let err = MailBody::from_cbor_value(&retired_map.build())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("invalid PO Box MailBody tag {retired_tag}")),
+                "retired tag {retired_tag} must fail closed, got: {err}"
+            );
+        }
 
         let sk = Ed25519SecretKey::generate().unwrap();
         let payload = SignedMailPayload {

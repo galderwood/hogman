@@ -32,7 +32,7 @@ use crate::ops::{
     build_merged_host_share_entries, default_cert_status_path, default_shares_file_path,
     default_streams_file_path, load_local_shares_file_optional,
 };
-use crate::state::{PenClientRecord, pen_has_local_owner_custody};
+use crate::state::PenClientRecord;
 
 use super::schema::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
@@ -43,7 +43,7 @@ use super::schema::{
 ///
 /// Exposed with an explicit `is_windows` parameter so both Unix unit tests and native
 /// Windows tests exercise the exact same fail-closed logic:
-/// - Loopback TCP/UDP listeners, loopback connects, folder shares, and `accept_incoming_sends`
+/// - Loopback TCP/UDP listeners, loopback connects, and folder shares
 ///   are supported on Windows (`I-156`).
 /// - Unix-socket targets/binds (`/abs/path.sock`, `unix://`, `.sock` share targets) remain
 ///   strictly rejected on Windows.
@@ -108,15 +108,13 @@ pub struct PlanDiffItem {
     pub newly_added_folder_or_lan: Option<String>,
 }
 
-/// Trust-boundary flag triggering the 3-trigger `hogman apply` elevation gate (`E1`–`E3`).
+/// Trust-boundary flag triggering the 2-trigger `hogman apply` elevation gate (`E1`–`E2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ElevationFlag {
     /// E1: Listener targeting a sensitive port (`< 1024` or 29-port D-92 denylist).
     SensitivePortListener,
     /// E2: Listener with `http_identity = true` targeting loopback TCP (UDS exempt).
     LoopbackHttpIdentity,
-    /// E3: Pen-level `accept_incoming_sends = true` on a machine holding owner vault custody.
-    AcceptIncomingSendsOnOwnerVault,
 }
 
 impl ElevationFlag {
@@ -124,7 +122,6 @@ impl ElevationFlag {
         match self {
             Self::SensitivePortListener => "sensitive_port",
             Self::LoopbackHttpIdentity => "http_identity",
-            Self::AcceptIncomingSendsOnOwnerVault => "accept_incoming_sends",
         }
     }
 }
@@ -150,8 +147,6 @@ pub struct PenPlan {
     pub desired_streams_file: LocalStreamsFile,
     pub desired_connects_file: LocalConnectsFile,
     pub desired_host_entries: Vec<HostShareEntry>,
-    pub desired_accept_incoming_sends: Option<bool>,
-    pub accept_incoming_sends_changed: bool,
     pub shares_changed: bool,
     pub streams_changed: bool,
     pub connects_changed: bool,
@@ -164,8 +159,7 @@ pub struct PenPlan {
 
 impl PenPlan {
     pub fn has_any_change(&self) -> bool {
-        self.accept_incoming_sends_changed
-            || self.shares_changed
+        self.shares_changed
             || self.streams_changed
             || self.connects_changed
             || self.published_metadata_changed
@@ -724,48 +718,6 @@ pub(crate) fn build_and_validate_pen_plan(
         }
     }
 
-    // E3: Persistent `accept_incoming_sends` diff & owner-vault elevation gate.
-    let desired_accept_incoming_sends = match pen_manifest.accept_incoming_sends {
-        Some(v) => Some(v),
-        None if prune => Some(false),
-        None => None,
-    };
-    let accept_incoming_sends_changed = desired_accept_incoming_sends
-        .is_some_and(|desired| desired != rec.accept_incoming_sends);
-    if let Some(desired) = desired_accept_incoming_sends {
-        if accept_incoming_sends_changed {
-            diff_items.push(PlanDiffItem {
-                op: PlanDiffOp::Update,
-                category: "send",
-                name: "accept_incoming_sends".to_owned(),
-                detail: format!("{} -> {desired}", rec.accept_incoming_sends),
-                target_badge: None,
-                newly_added_folder_or_lan: None,
-            });
-            if !rec.accept_incoming_sends
-                && desired
-                && (rec.owner_vault_sealed || pen_has_local_owner_custody(state_dir, &group_id))
-            {
-                elevations.push(ElevationItem {
-                    pen_slug: pen_slug.clone(),
-                    resource: "pen:accept_incoming_sends".to_owned(),
-                    flag: ElevationFlag::AcceptIncomingSendsOnOwnerVault,
-                    reason: "enabling persistent ALPN_SEND (false -> true) on a device holding an HGO1 owner vault exposes an always-on inbound QUIC listener".to_owned(),
-                    effective_target: "accept_incoming_sends = true".to_owned(),
-                });
-            }
-        } else if pen_manifest.accept_incoming_sends.is_some() {
-            diff_items.push(PlanDiffItem {
-                op: PlanDiffOp::Unchanged,
-                category: "send",
-                name: "accept_incoming_sends".to_owned(),
-                detail: format!("{desired}"),
-                target_badge: None,
-                newly_added_folder_or_lan: None,
-            });
-        }
-    }
-
     // 8. Check whether published SignedHostShares metadata differs from cached published state.
     let current_gmk_epoch = authority_state.gmk_epoch();
     let cached_entries = rec.cached_host_shares.get(&device_pubkey);
@@ -793,8 +745,6 @@ pub(crate) fn build_and_validate_pen_plan(
         desired_streams_file,
         desired_connects_file,
         desired_host_entries,
-        desired_accept_incoming_sends,
-        accept_incoming_sends_changed,
         shares_changed,
         streams_changed,
         connects_changed,

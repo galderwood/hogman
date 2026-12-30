@@ -43,7 +43,6 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-unicode-normalization.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true

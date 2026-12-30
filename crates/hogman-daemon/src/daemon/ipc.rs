@@ -1,12 +1,12 @@
 //! Dedicated host-only local IPC server and client (`<state_dir>/ipc.sock` on Unix;
 //! deterministic owner-only `\\.\pipe\hogman-ipc-<32-hex>` on Windows) coordinating
-//! process-tethered `ALPN_STREAM` (TCP, UDP, TCP+UDP), events, and `ALPN_SEND` sessions with
-//! `hogman daemon`.
+//! process-tethered `ALPN_STREAM` (TCP, UDP, TCP+UDP), events, ephemeral streams, and app messages
+//! with `hogman daemon`.
 //!
 //! Security & transport contracts:
 //! - Keeps `daemon.sock` / `hogman-daemon-*` (`DaemonSnapshotServer`) 100% read-only (`G8`);
-//!   all tunnel, listener, reload, and transfer coordination happens exclusively on the control
-//!   IPC endpoint.
+//!   all tunnel, listener, reload, and ephemeral-stream coordination happens exclusively on the
+//!   control IPC endpoint.
 //! - Unix: binds `ipc.sock` using the hardened `0700` staging-dir -> `bind` -> `chmod 0o600` ->
 //!   atomic `rename` primitive (`bind_hardened_unix_listener`) and verifies `peer_cred().uid()`.
 //! - Windows: binds `WindowsNamedPipeListener` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
@@ -16,8 +16,9 @@
 //! - Tagged JSON schema (`#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]`)
 //!   with partitioned concurrency semaphores (`stream_listen: 16`,
 //!   `stream_dial: 64`, `events_inbox_watch: 16`, `events_cli: 16`, `events_tui: 4`,
-//!   `send_outbound: 8`, `send_receive: 4`) so active listeners, `ProxyCommand` sessions,
-//!   `hogman inbox --watch`, `hogman events`, `hogman vt100`, and transfers never starve each other.
+//!   `ephemeral_stream_listen`, `ephemeral_stream_accept`, `ephemeral_stream_dial`,
+//!   `app_msg_send`) so active listeners, `ProxyCommand` sessions, `hogman inbox --watch`,
+//!   `hogman events`, `hogman vt100`, and ephemeral apps never starve each other.
 //! - Reuses each pen's existing [`hogman_net::endpoint::ManagedPenEndpoint`] (ZERO duplicate
 //!   `NodeId`s or relay evictions), re-verifies Genesis-pinned Layer-0 authority state inside
 //!   the daemon, refuses self-dial, registers every bound loopback TCP/UDP port in
@@ -45,7 +46,7 @@ use tokio::io::ReadBuf;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -76,11 +77,6 @@ use crate::native_host::NativeHostError;
 use crate::native_host::{bind_hardened_unix_listener, verify_unix_socket_ownership};
 #[cfg(windows)]
 use crate::native_host::map_win_proc_pipe_bind_error;
-use crate::send::sender::{OutboundSendParams, run_outbound_send};
-use crate::send::{
-    DEFAULT_OFFER_TIMEOUT_SECS, MAX_CONCURRENT_SEND_OUTBOUND, MAX_CONCURRENT_SEND_RECEIVE,
-    PendingOfferSummary, ResumablePartialSummary, TransferIpcStreamEvent,
-};
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, validate_control_plane_url};
 #[cfg(unix)]
 use crate::stream_forward::{splice_quic_and_stream, splice_unix_and_stdio};
@@ -98,7 +94,6 @@ use super::ephemeral_stream::{
     EphemeralListenerReceiver, EphemeralRegisterError, MAX_EPHEMERAL_LISTENERS_GLOBAL,
 };
 use super::events::DaemonEvent;
-use super::inbound_router::{EphemeralReceiveGuard, is_send_peer_authorized_in_state};
 #[cfg(windows)]
 use super::ipc_win_frame::{splice_framed_pipe_and_stdio, splice_quic_and_framed_pipe};
 use super::resolver::{LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES, extract_recent_gossip_cbor};
@@ -122,12 +117,6 @@ pub const MAX_CONCURRENT_EVENTS_CLI_STREAMS: usize = 16;
 /// Hard upper bound on simultaneous `hogman vt100` `ipc.sock` event subscribers (`#6178`).
 pub const MAX_CONCURRENT_TUI_EVENT_STREAMS: usize = 4;
 
-/// Hard upper bound on simultaneous daemon-coordinated outbound `hogman send` transfers (`8`).
-pub const MAX_CONCURRENT_DAEMON_SEND_OUTBOUND: usize = MAX_CONCURRENT_SEND_OUTBOUND;
-
-/// Hard upper bound on simultaneous daemon-coordinated accepted incoming `hogman receive` transfers (`4`).
-pub const MAX_CONCURRENT_DAEMON_SEND_RECEIVE: usize = MAX_CONCURRENT_SEND_RECEIVE;
-
 /// Maximum serialized byte size (including trailing newline) of a single streamed `DaemonEvent`
 /// frame over the local daemon IPC channel.
 pub const MAX_IPC_EVENT_BYTES: usize = 16 * 1024;
@@ -148,9 +137,6 @@ pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of explicit `allowed_peer_ids_hex` accepted in a `stream_listen` request.
 pub const MAX_STREAM_LISTEN_ALLOWED_PEERS: usize = 128;
-
-/// Maximum number of `direct_addrs` hints accepted in a `send_start` IPC request.
-const MAX_SEND_IPC_DIRECT_ADDRS: usize = 16;
 
 /// Server-side timeout for reading a single newline-delimited [`DaemonIpcRequest`].
 pub const IPC_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -348,52 +334,6 @@ pub enum DaemonIpcRequest {
         pen_slug: Option<String>,
         consumer: EventsConsumer,
     },
-    /// Starts an outbound direct-only P2P file/folder transfer (`hogman send`).
-    SendStart {
-        group_id_hex: String,
-        peer_pubkey_hex: String,
-        #[serde(default)]
-        direct_addrs: Vec<SocketAddr>,
-        path: PathBuf,
-        #[serde(default)]
-        timeout_secs: Option<u64>,
-    },
-    /// Holds an ephemeral `ALPN_SEND` registration on `PenInboundRouter` strictly for the
-    /// lifetime of a foreground `hogman receive` connection, streaming incoming offers.
-    ReceiveListen {
-        #[serde(default)]
-        group_id_hex: Option<String>,
-    },
-    /// Lists live pending incoming transfer offers and resumable `.hogman-part-*` partials.
-    ReceiveList {
-        #[serde(default)]
-        group_id_hex: Option<String>,
-        #[serde(default)]
-        dest_dir: Option<PathBuf>,
-    },
-    /// Explicitly accepts a pending transfer offer into `dest_dir` and streams progress/result.
-    ReceiveAccept {
-        group_id_hex: String,
-        transfer_id_hex: String,
-        dest_dir: PathBuf,
-    },
-    /// Explicitly declines a pending transfer offer, deletes any staging dir, and starts 30s cooldown.
-    ReceiveDecline {
-        group_id_hex: String,
-        transfer_id_hex: String,
-    },
-    /// Persists `accept_incoming_sends` for a pen and updates `PenInboundRouter` live.
-    ReceiveSetEnabled {
-        group_id_hex: String,
-        enabled: bool,
-    },
-    /// Safely removes `.hogman-part-*` partial directories via `cap-std` confinement.
-    ReceiveClean {
-        #[serde(default)]
-        group_id_hex: Option<String>,
-        #[serde(default)]
-        dest_dir: Option<PathBuf>,
-    },
     /// Registers an ephemeral peer-authenticated `ALPN_STREAM` listener (Core Primitive #3).
     ///
     /// When `max_connections == 1` (default), Line 1 emits `listening` and Line 2 emits `accepted`
@@ -461,16 +401,6 @@ pub struct DaemonIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connects: Option<Vec<ConnectListEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offers: Option<Vec<PendingOfferSummary>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partials: Option<Vec<ResumablePartialSummary>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleaned_count: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transfer_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -485,11 +415,6 @@ impl DaemonIpcResponse {
             relayed: None,
             services: None,
             connects: None,
-            offers: None,
-            partials: None,
-            cleaned_count: None,
-            enabled: None,
-            transfer_id: None,
             error: None,
         }
     }
@@ -537,47 +462,6 @@ impl DaemonIpcResponse {
             local_udp_addr,
             local_unix_path,
             relayed: Some(relayed),
-            ..Self::ok_empty()
-        }
-    }
-
-    /// Constructs a successful streaming transfer ack (`send_start`, `receive_listen`, `receive_accept`).
-    pub fn ok_transfer_stream() -> Self {
-        Self::ok_empty()
-    }
-
-    /// Constructs a successful `receive_list` response.
-    pub fn ok_receive_list(
-        offers: Vec<PendingOfferSummary>,
-        partials: Vec<ResumablePartialSummary>,
-    ) -> Self {
-        Self {
-            offers: Some(offers),
-            partials: Some(partials),
-            ..Self::ok_empty()
-        }
-    }
-
-    /// Constructs a successful `receive_decline` response.
-    pub fn ok_receive_declined(transfer_id: String) -> Self {
-        Self {
-            transfer_id: Some(transfer_id),
-            ..Self::ok_empty()
-        }
-    }
-
-    /// Constructs a successful `receive_set_enabled` response.
-    pub fn ok_receive_set_enabled(enabled: bool) -> Self {
-        Self {
-            enabled: Some(enabled),
-            ..Self::ok_empty()
-        }
-    }
-
-    /// Constructs a successful `receive_clean` response.
-    pub fn ok_receive_clean(cleaned_count: usize) -> Self {
-        Self {
-            cleaned_count: Some(cleaned_count),
             ..Self::ok_empty()
         }
     }
@@ -1266,8 +1150,6 @@ struct IpcConcurrencyPools {
     events_inbox_watch: Arc<Semaphore>,
     events_cli: Arc<Semaphore>,
     events_tui: Arc<Semaphore>,
-    send_outbound: Arc<Semaphore>,
-    send_receive: Arc<Semaphore>,
     ephemeral_stream_listen: Arc<Semaphore>,
     ephemeral_stream_accept: Arc<Semaphore>,
     ephemeral_stream_dial: Arc<Semaphore>,
@@ -1283,8 +1165,6 @@ impl IpcConcurrencyPools {
             events_inbox_watch: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOX_WATCH_STREAMS)),
             events_cli: Arc::new(Semaphore::new(MAX_CONCURRENT_EVENTS_CLI_STREAMS)),
             events_tui: Arc::new(Semaphore::new(MAX_CONCURRENT_TUI_EVENT_STREAMS)),
-            send_outbound: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_SEND_OUTBOUND)),
-            send_receive: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_SEND_RECEIVE)),
             ephemeral_stream_listen: Arc::new(Semaphore::new(MAX_EPHEMERAL_LISTENERS_GLOBAL * 2)),
             ephemeral_stream_accept: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_DIALS)),
             ephemeral_stream_dial: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_DIALS)),
@@ -1294,7 +1174,7 @@ impl IpcConcurrencyPools {
 }
 
 /// Daemon-side owner-verified local IPC server (`ipc.sock` on Unix; `\\.\pipe\hogman-ipc-*` on
-/// Windows) handling all 18 local daemon control operations.
+/// Windows) handling all local daemon control operations.
 pub(super) struct DaemonIpcServer {
     socket_path: PathBuf,
     cancel: CancellationToken,
@@ -1738,94 +1618,6 @@ async fn handle_ipc_connection(
                 }
             };
             handle_events(filter, reader, write_half, inner, server_cancel, op_permit).await;
-        }
-        DaemonIpcRequest::SendStart {
-            group_id_hex,
-            peer_pubkey_hex,
-            direct_addrs,
-            path,
-            timeout_secs,
-        } => {
-            let Ok(op_permit) = Arc::clone(&pools.send_outbound).try_acquire_owned() else {
-                drop(handshake_permit);
-                let msg = format!(
-                    "maximum concurrent outbound transfers reached ({MAX_CONCURRENT_DAEMON_SEND_OUTBOUND})"
-                );
-                send_error_and_drain(&mut write_half, &mut reader, &msg).await;
-                return;
-            };
-            drop(handshake_permit);
-            handle_send_start(
-                group_id_hex,
-                peer_pubkey_hex,
-                direct_addrs,
-                path,
-                timeout_secs.unwrap_or(DEFAULT_OFFER_TIMEOUT_SECS),
-                reader,
-                write_half,
-                inner,
-                server_cancel,
-                op_permit,
-            )
-            .await;
-        }
-        DaemonIpcRequest::ReceiveListen { group_id_hex } => {
-            drop(handshake_permit);
-            handle_receive_listen(group_id_hex, reader, write_half, inner, server_cancel).await;
-        }
-        DaemonIpcRequest::ReceiveList {
-            group_id_hex,
-            dest_dir,
-        } => {
-            handle_receive_list(group_id_hex, dest_dir, reader, write_half, inner).await;
-            drop(handshake_permit);
-        }
-        DaemonIpcRequest::ReceiveAccept {
-            group_id_hex,
-            transfer_id_hex,
-            dest_dir,
-        } => {
-            let Ok(op_permit) = Arc::clone(&pools.send_receive).try_acquire_owned() else {
-                drop(handshake_permit);
-                let msg = format!(
-                    "maximum concurrent incoming transfers reached ({MAX_CONCURRENT_DAEMON_SEND_RECEIVE})"
-                );
-                send_error_and_drain(&mut write_half, &mut reader, &msg).await;
-                return;
-            };
-            drop(handshake_permit);
-            handle_receive_accept(
-                group_id_hex,
-                transfer_id_hex,
-                dest_dir,
-                reader,
-                write_half,
-                inner,
-                server_cancel,
-                op_permit,
-            )
-            .await;
-        }
-        DaemonIpcRequest::ReceiveDecline {
-            group_id_hex,
-            transfer_id_hex,
-        } => {
-            handle_receive_decline(group_id_hex, transfer_id_hex, reader, write_half, inner).await;
-            drop(handshake_permit);
-        }
-        DaemonIpcRequest::ReceiveSetEnabled {
-            group_id_hex,
-            enabled,
-        } => {
-            handle_receive_set_enabled(group_id_hex, enabled, reader, write_half, inner).await;
-            drop(handshake_permit);
-        }
-        DaemonIpcRequest::ReceiveClean {
-            group_id_hex,
-            dest_dir,
-        } => {
-            handle_receive_clean(group_id_hex, dest_dir, reader, write_half, inner).await;
-            drop(handshake_permit);
         }
         DaemonIpcRequest::EphemeralStreamListen {
             group_id_hex,
@@ -3317,788 +3109,6 @@ async fn handle_events(
     let _ = write_half.shutdown().await;
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_send_start(
-    group_id_hex: String,
-    peer_pubkey_hex: String,
-    direct_addrs: Vec<SocketAddr>,
-    path: PathBuf,
-    timeout_secs: u64,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-    server_cancel: CancellationToken,
-    permit: OwnedSemaphorePermit,
-) {
-    let daemon_cancel = inner.cancel.clone();
-    let gid = match GroupId::from_hex(&group_id_hex) {
-        Ok(g) => g,
-        Err(err) => {
-            drop(permit);
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!("invalid group_id_hex: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
-    let peer_pk = match Ed25519PublicKey::from_hex(&peer_pubkey_hex) {
-        Ok(pk) => pk,
-        Err(err) => {
-            drop(permit);
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!("invalid peer_pubkey_hex: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
-    if direct_addrs.len() > MAX_SEND_IPC_DIRECT_ADDRS {
-        drop(permit);
-        send_error_and_drain(
-            &mut write_half,
-            &mut reader,
-            &format!("too many direct_addrs (max {MAX_SEND_IPC_DIRECT_ADDRS})"),
-        )
-        .await;
-        return;
-    }
-
-    // Verify Layer-0 authority state (ZERO `is_host` check; rejects self-send and revoked peers).
-    let (pen_slug, target_label) = {
-        let _store_guard = inner.store_lock.lock().await;
-        let state_dir = inner.config.state_dir.clone();
-        let verify_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
-            let mut store = ClientStore::open(state_dir)?;
-            let (rec, state) = verify_active_pen_authority_by_group_id(&mut store, &gid)?;
-            if !is_send_peer_authorized_in_state(&state, &rec.device_pubkey, &peer_pk) {
-                if peer_pk == rec.device_pubkey {
-                    bail!("cannot send a file to this device itself");
-                }
-                bail!(
-                    "peer {} is not an active non-revoked member of pen '{}'",
-                    peer_pk.to_hex(),
-                    rec.pen_slug
-                );
-            }
-            let label = rec
-                .directory
-                .as_ref()
-                .and_then(|d| d.members.get(&peer_pk))
-                .map(|p| {
-                    format!(
-                        "@{}/{}",
-                        crate::sanitize_cli_display(&p.handle),
-                        crate::sanitize_cli_display(&p.device_name)
-                    )
-                })
-                .unwrap_or_else(|| peer_pk.to_hex()[..12].to_owned());
-            Ok((rec.pen_slug, label))
-        })
-        .await;
-        match verify_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                drop(permit);
-                send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-                return;
-            }
-            Err(err) => {
-                drop(permit);
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!("send verification task failed: {err}"),
-                )
-                .await;
-                return;
-            }
-        }
-    };
-
-    let (endpoint, pen_cancel, target_addr) = {
-        let pens = inner.active_pens.lock().await;
-        let Some(running) = pens.get(&gid) else {
-            drop(pens);
-            drop(permit);
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!("pen {} is not active in hogman daemon", gid.to_hex()),
-            )
-            .await;
-            return;
-        };
-        let mut combined_direct = direct_addrs;
-        if let Ok(rguard) = running.routes.read()
-            && let Some(hint_addrs) = rguard.direct_addrs.get(&peer_pk)
-        {
-            for &a in hint_addrs {
-                if !combined_direct.contains(&a) {
-                    combined_direct.push(a);
-                }
-            }
-        }
-        let peer_addr = PeerEndpointAddr {
-            peer_id: *peer_pk.as_bytes(),
-            relay_urls: running.allowed_relays.clone(),
-            direct_addrs: combined_direct,
-        };
-        let iroh_addr = match peer_addr.to_iroh_addr() {
-            Ok(a) => a,
-            Err(err) => {
-                drop(pens);
-                drop(permit);
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!("invalid target peer address: {err}"),
-                )
-                .await;
-                return;
-            }
-        };
-        (
-            Arc::clone(&running.endpoint),
-            running.cancel.clone(),
-            iroh_addr,
-        )
-    };
-
-    if let Err(err) = write_json_line(
-        &mut write_half,
-        &DaemonIpcResponse::ok_transfer_stream(),
-        IPC_CONNECT_TIMEOUT,
-    )
-    .await
-    {
-        debug!(%err, "failed writing send_start ack");
-        return;
-    }
-
-    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<TransferIpcStreamEvent>();
-    let send_cancel = CancellationToken::new();
-    let task_cancel = send_cancel.clone();
-    let event_bus = inner.event_bus.clone();
-    let params = OutboundSendParams::new(
-        pen_slug,
-        gid,
-        target_label,
-        target_addr,
-        path,
-        timeout_secs,
-    );
-    let mut send_task = tokio::spawn(async move {
-        run_outbound_send(
-            &endpoint,
-            params,
-            Some(&event_bus),
-            Some(progress_tx),
-            task_cancel,
-        )
-        .await
-    });
-
-    let mut terminal_emitted = false;
-    let mut progress_open = true;
-    let mut send_task_finished = false;
-    loop {
-        tokio::select! {
-            biased;
-            _ = daemon_cancel.cancelled() => {
-                send_cancel.cancel();
-                break;
-            }
-            _ = server_cancel.cancelled() => {
-                send_cancel.cancel();
-                break;
-            }
-            _ = pen_cancel.cancelled() => {
-                send_cancel.cancel();
-                break;
-            }
-            _ = wait_for_client_disconnect(&mut reader) => {
-                send_cancel.cancel();
-                break;
-            }
-            maybe_ev = progress_rx.recv(), if progress_open => {
-                let Some(ev) = maybe_ev else {
-                    progress_open = false;
-                    continue;
-                };
-                if matches!(
-                    ev,
-                    TransferIpcStreamEvent::Completed { .. }
-                        | TransferIpcStreamEvent::Declined { .. }
-                        | TransferIpcStreamEvent::Failed { .. }
-                ) {
-                    terminal_emitted = true;
-                }
-                if write_json_line(&mut write_half, &ev, Duration::from_secs(5))
-                    .await
-                    .is_err()
-                {
-                    send_cancel.cancel();
-                    break;
-                }
-            }
-            res = &mut send_task => {
-                send_task_finished = true;
-                // Drain any queued progress/terminal events first.
-                let mut write_failed = false;
-                while let Ok(ev) = progress_rx.try_recv() {
-                    if matches!(
-                        ev,
-                        TransferIpcStreamEvent::Completed { .. }
-                            | TransferIpcStreamEvent::Declined { .. }
-                            | TransferIpcStreamEvent::Failed { .. }
-                    ) {
-                        terminal_emitted = true;
-                    }
-                    if write_json_line(&mut write_half, &ev, Duration::from_secs(2))
-                        .await
-                        .is_err()
-                    {
-                        write_failed = true;
-                        break;
-                    }
-                }
-                if !write_failed && !terminal_emitted {
-                    match res {
-                        Ok(Ok(outcome)) => {
-                            let _ = write_json_line(
-                                &mut write_half,
-                                &TransferIpcStreamEvent::Completed {
-                                    transfer_id: outcome.transfer_id_hex,
-                                    files_verified: outcome.files_verified,
-                                    bytes_verified: outcome.bytes_verified,
-                                    saved_path: None,
-                                    collided: false,
-                                },
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                        }
-                        Ok(Err(err)) => {
-                            let _ = write_json_line(
-                                &mut write_half,
-                                &TransferIpcStreamEvent::Failed {
-                                    transfer_id: String::new(),
-                                    reason: "send_failed".to_owned(),
-                                    message: err.to_string(),
-                                },
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            let _ = write_json_line(
-                                &mut write_half,
-                                &TransferIpcStreamEvent::Failed {
-                                    transfer_id: String::new(),
-                                    reason: "io_error".to_owned(),
-                                    message: format!("outbound transfer task panicked: {err}"),
-                                },
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-    send_cancel.cancel();
-    if !send_task_finished {
-        let _ = tokio::time::timeout(Duration::from_secs(2), send_task).await;
-    }
-    drop(permit);
-    let _ = write_half.shutdown().await;
-}
-
-async fn handle_receive_listen(
-    group_id_hex: Option<String>,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-    server_cancel: CancellationToken,
-) {
-    let daemon_cancel = inner.cancel.clone();
-    let filter_gid = match group_id_hex {
-        Some(raw) => match GroupId::from_hex(&raw) {
-            Ok(g) => Some(g),
-            Err(err) => {
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!("invalid group_id_hex: {err}"),
-                )
-                .await;
-                return;
-            }
-        },
-        None => None,
-    };
-
-    // Subscribe to DaemonEventBus BEFORE acquiring ephemeral ALPN_SEND guards so zero
-    // incoming offers arriving immediately after ALPN_SEND is advertised can be missed.
-    let mut rx = inner.event_bus.subscribe();
-
-    let guards: Vec<EphemeralReceiveGuard> = {
-        let pens = inner.active_pens.lock().await;
-        if let Some(ref gid) = filter_gid {
-            let Some(running) = pens.get(gid) else {
-                drop(pens);
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!("pen {} is not active in hogman daemon", gid.to_hex()),
-                )
-                .await;
-                return;
-            };
-            vec![running.inbound_router.acquire_ephemeral_receive()]
-        } else {
-            if pens.is_empty() {
-                drop(pens);
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    "no active pens running in hogman daemon",
-                )
-                .await;
-                return;
-            }
-            pens.values()
-                .map(|r| r.inbound_router.acquire_ephemeral_receive())
-                .collect()
-        }
-    };
-
-    if let Err(err) = write_json_line(
-        &mut write_half,
-        &DaemonIpcResponse::ok_transfer_stream(),
-        IPC_CONNECT_TIMEOUT,
-    )
-    .await
-    {
-        drop(guards);
-        debug!(%err, "failed writing receive_listen ack");
-        return;
-    }
-
-    // Flush any already-pending offers first.
-    let (existing_offers, _) = inner
-        .transfer_manager
-        .list_offers_and_partials(filter_gid.as_ref(), None);
-    for offer in existing_offers {
-        if write_json_line(
-            &mut write_half,
-            &TransferIpcStreamEvent::OfferReceived { offer },
-            Duration::from_secs(5),
-        )
-        .await
-        .is_err()
-        {
-            drop(guards);
-            return;
-        }
-    }
-
-    let filter_gid_hex = filter_gid.map(|g| g.to_hex());
-    loop {
-        tokio::select! {
-            biased;
-            _ = daemon_cancel.cancelled() => break,
-            _ = server_cancel.cancelled() => break,
-            _ = wait_for_client_disconnect(&mut reader) => break,
-            recv = rx.recv() => {
-                match recv {
-                    Ok(DaemonEvent::TransferOfferReceived { group_id, transfer_id, .. }) => {
-                        if let Some(ref want) = filter_gid_hex
-                            && group_id != *want
-                        {
-                            continue;
-                        }
-                        let (offers, _) = inner
-                            .transfer_manager
-                            .list_offers_and_partials(filter_gid.as_ref(), None);
-                        if let Some(offer) = offers.into_iter().find(|o| o.transfer_id == transfer_id)
-                            && write_json_line(
-                                &mut write_half,
-                                &TransferIpcStreamEvent::OfferReceived { offer },
-                                Duration::from_secs(5),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-                    | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    }
-
-    // Dropping `guards` immediately removes ephemeral ALPN_SEND from PenInboundRouter!
-    drop(guards);
-    let _ = write_half.shutdown().await;
-}
-
-async fn handle_receive_list(
-    group_id_hex: Option<String>,
-    dest_dir: Option<PathBuf>,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-) {
-    let filter_gid = match group_id_hex {
-        Some(raw) => match GroupId::from_hex(&raw) {
-            Ok(g) => Some(g),
-            Err(err) => {
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!("invalid group_id_hex: {err}"),
-                )
-                .await;
-                return;
-            }
-        },
-        None => None,
-    };
-    let (offers, partials) = inner
-        .transfer_manager
-        .list_offers_and_partials(filter_gid.as_ref(), dest_dir.as_deref());
-    let _ = write_json_line(
-        &mut write_half,
-        &DaemonIpcResponse::ok_receive_list(offers, partials),
-        IPC_CONNECT_TIMEOUT,
-    )
-    .await;
-    let _ = write_half.shutdown().await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_receive_accept(
-    group_id_hex: String,
-    transfer_id_hex: String,
-    dest_dir: PathBuf,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-    server_cancel: CancellationToken,
-    permit: OwnedSemaphorePermit,
-) {
-    let daemon_cancel = inner.cancel.clone();
-    let gid = match GroupId::from_hex(&group_id_hex) {
-        Ok(g) => g,
-        Err(err) => {
-            drop(permit);
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!("invalid group_id_hex: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
-    if let Err(err) = inner
-        .transfer_manager
-        .resolve_pending_transfer_id(Some(&gid), &transfer_id_hex)
-    {
-        drop(permit);
-        send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-        return;
-    }
-
-    if let Err(err) = write_json_line(
-        &mut write_half,
-        &DaemonIpcResponse::ok_transfer_stream(),
-        IPC_CONNECT_TIMEOUT,
-    )
-    .await
-    {
-        debug!(%err, "failed writing receive_accept ack");
-        return;
-    }
-
-    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<TransferIpcStreamEvent>();
-    let mgr = Arc::clone(&inner.transfer_manager);
-    let tid_clone = transfer_id_hex.clone();
-    let mut accept_task = tokio::spawn(async move {
-        mgr.accept_offer(gid, &tid_clone, dest_dir, progress_tx)
-            .await
-    });
-
-    let mut terminal_emitted = false;
-    let mut progress_open = true;
-    loop {
-        tokio::select! {
-            biased;
-            _ = daemon_cancel.cancelled() => break,
-            _ = server_cancel.cancelled() => break,
-            _ = wait_for_client_disconnect(&mut reader) => break,
-            maybe_ev = progress_rx.recv(), if progress_open => {
-                let Some(ev) = maybe_ev else {
-                    progress_open = false;
-                    continue;
-                };
-                if matches!(
-                    ev,
-                    TransferIpcStreamEvent::Completed { .. }
-                        | TransferIpcStreamEvent::Failed { .. }
-                ) {
-                    terminal_emitted = true;
-                }
-                if write_json_line(&mut write_half, &ev, Duration::from_secs(5))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            res = &mut accept_task => {
-                let mut write_failed = false;
-                while let Ok(ev) = progress_rx.try_recv() {
-                    if matches!(
-                        ev,
-                        TransferIpcStreamEvent::Completed { .. }
-                            | TransferIpcStreamEvent::Failed { .. }
-                    ) {
-                        terminal_emitted = true;
-                    }
-                    if write_json_line(&mut write_half, &ev, Duration::from_secs(2))
-                        .await
-                        .is_err()
-                    {
-                        write_failed = true;
-                        break;
-                    }
-                }
-                if !write_failed && !terminal_emitted {
-                    match res {
-                        Ok(Ok(outcome)) => {
-                            let _ = write_json_line(
-                                &mut write_half,
-                                &TransferIpcStreamEvent::Completed {
-                                    transfer_id: outcome.transfer_id_hex,
-                                    files_verified: outcome.files_verified,
-                                    bytes_verified: outcome.bytes_verified,
-                                    saved_path: Some(outcome.saved_path),
-                                    collided: outcome.collided,
-                                },
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                        }
-                        Ok(Err(err)) => {
-                            let _ = write_json_line(
-                                &mut write_half,
-                                &TransferIpcStreamEvent::Failed {
-                                    transfer_id: transfer_id_hex.clone(),
-                                    reason: "receive_failed".to_owned(),
-                                    message: err.to_string(),
-                                },
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            let _ = write_json_line(
-                                &mut write_half,
-                                &TransferIpcStreamEvent::Failed {
-                                    transfer_id: transfer_id_hex.clone(),
-                                    reason: "io_error".to_owned(),
-                                    message: format!("receive accept task panicked: {err}"),
-                                },
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-    drop(permit);
-    let _ = write_half.shutdown().await;
-}
-
-async fn handle_receive_decline(
-    group_id_hex: String,
-    transfer_id_hex: String,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-) {
-    let gid = match GroupId::from_hex(&group_id_hex) {
-        Ok(g) => g,
-        Err(err) => {
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!("invalid group_id_hex: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
-    match inner
-        .transfer_manager
-        .decline_offer(gid, &transfer_id_hex)
-    {
-        Ok(full_tid) => {
-            let _ = write_json_line(
-                &mut write_half,
-                &DaemonIpcResponse::ok_receive_declined(full_tid),
-                IPC_CONNECT_TIMEOUT,
-            )
-            .await;
-            let _ = write_half.shutdown().await;
-        }
-        Err(err) => {
-            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-        }
-    }
-}
-
-async fn handle_receive_set_enabled(
-    group_id_hex: String,
-    enabled: bool,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-) {
-    let gid = match GroupId::from_hex(&group_id_hex) {
-        Ok(g) => g,
-        Err(err) => {
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!("invalid group_id_hex: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
-
-    // Persist `accept_incoming_sends` in ClientStore under `store_lock`.
-    let persist_res = {
-        let _store_guard = inner.store_lock.lock().await;
-        let state_dir = inner.config.state_dir.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut store = ClientStore::open(state_dir)?;
-            let mut rec = store
-                .get_pen(&gid)
-                .ok_or_else(|| anyhow::anyhow!("pen {} not found", gid.to_hex()))?
-                .clone();
-            if !matches!(rec.status, PenLifecycleStatus::Active) {
-                bail!("pen '{}' is not active", rec.pen_slug);
-            }
-            rec.accept_incoming_sends = enabled;
-            store.upsert_pen(rec)?;
-            Ok(())
-        })
-        .await
-    };
-    match persist_res {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-            return;
-        }
-        Err(err) => {
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!("persist receive enabled task failed: {err}"),
-            )
-            .await;
-            return;
-        }
-    }
-
-    // Update live PenInboundRouter and purge pending offers when disabling.
-    let router_opt = {
-        let pens = inner.active_pens.lock().await;
-        pens.get(&gid).map(|p| Arc::clone(&p.inbound_router))
-    };
-    if let Some(router) = router_opt
-        && let Err(err) = router.set_send_persistent_enabled(enabled)
-    {
-        send_error_and_drain(
-            &mut write_half,
-            &mut reader,
-            &format!("failed updating endpoint ALPNs: {err}"),
-        )
-        .await;
-        return;
-    }
-    if !enabled {
-        inner.transfer_manager.clear_pending_offers_for_pen(&gid);
-    }
-
-    let _ = write_json_line(
-        &mut write_half,
-        &DaemonIpcResponse::ok_receive_set_enabled(enabled),
-        IPC_CONNECT_TIMEOUT,
-    )
-    .await;
-    let _ = write_half.shutdown().await;
-}
-
-async fn handle_receive_clean(
-    group_id_hex: Option<String>,
-    dest_dir: Option<PathBuf>,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-) {
-    let filter_gid = match group_id_hex {
-        Some(raw) => match GroupId::from_hex(&raw) {
-            Ok(g) => Some(g),
-            Err(err) => {
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!("invalid group_id_hex: {err}"),
-                )
-                .await;
-                return;
-            }
-        },
-        None => None,
-    };
-    match inner
-        .transfer_manager
-        .clean_partials(filter_gid.as_ref(), dest_dir.as_deref())
-    {
-        Ok(count) => {
-            let _ = write_json_line(
-                &mut write_half,
-                &DaemonIpcResponse::ok_receive_clean(count),
-                IPC_CONNECT_TIMEOUT,
-            )
-            .await;
-            let _ = write_half.shutdown().await;
-        }
-        Err(err) => {
-            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-        }
-    }
-}
-
 #[derive(Serialize)]
 struct EphemeralListeningIpcLine {
     ok: bool,
@@ -5442,183 +4452,6 @@ pub async fn subscribe_events_via_daemon_ipc(
     })
 }
 
-/// Live streaming handle for `send_start`, `receive_listen`, and `receive_accept` over `ipc.sock`.
-pub struct DaemonTransferIpcStream {
-    reader: BufReader<IpcReadHalf>,
-    _write_half: IpcWriteHalf,
-}
-
-impl fmt::Debug for DaemonTransferIpcStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DaemonTransferIpcStream")
-            .finish_non_exhaustive()
-    }
-}
-
-impl DaemonTransferIpcStream {
-    /// Reads the next streamed [`TransferIpcStreamEvent`], returning `Ok(None)` on clean EOF.
-    pub async fn next_event(&mut self) -> anyhow::Result<Option<TransferIpcStreamEvent>> {
-        let mut line = Vec::new();
-        let mut total_bytes: usize = 0;
-
-        loop {
-            let avail = self.reader.fill_buf().await?;
-            if avail.is_empty() {
-                if !line.is_empty() {
-                    bail!("daemon transfer IPC stream closed mid-frame");
-                }
-                return Ok(None);
-            }
-            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-                let chunk_with_nl = pos + 1;
-                if total_bytes.saturating_add(chunk_with_nl) > MAX_IPC_RESPONSE_BYTES {
-                    self.reader.consume(chunk_with_nl);
-                    bail!("daemon transfer IPC frame exceeded {MAX_IPC_RESPONSE_BYTES} bytes");
-                }
-                line.extend_from_slice(&avail[..pos]);
-                self.reader.consume(chunk_with_nl);
-                if line.ends_with(b"\r") {
-                    line.pop();
-                }
-                let ev: TransferIpcStreamEvent = serde_json::from_slice(&line).map_err(|err| {
-                    anyhow::anyhow!("invalid transfer IPC event JSON from ipc.sock: {err}")
-                })?;
-                return Ok(Some(ev));
-            }
-            let avail_len = avail.len();
-            if total_bytes.saturating_add(avail_len) > MAX_IPC_RESPONSE_BYTES {
-                self.reader.consume(avail_len);
-                bail!("daemon transfer IPC frame exceeded {MAX_IPC_RESPONSE_BYTES} bytes");
-            }
-            line.extend_from_slice(avail);
-            total_bytes += avail_len;
-            self.reader.consume(avail_len);
-        }
-    }
-}
-
-/// Starts an outbound direct-only P2P file/folder transfer over host-only `ipc.sock`.
-pub async fn start_send_via_daemon_ipc(
-    socket_path: &Path,
-    group_id_hex: String,
-    peer_pubkey_hex: String,
-    direct_addrs: Vec<SocketAddr>,
-    path: PathBuf,
-    timeout_secs: Option<u64>,
-) -> Result<DaemonTransferIpcStream, DaemonIpcError> {
-    let req = DaemonIpcRequest::SendStart {
-        group_id_hex,
-        peer_pubkey_hex,
-        direct_addrs,
-        path,
-        timeout_secs,
-    };
-    let (_resp, reader, write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(DaemonTransferIpcStream {
-        reader,
-        _write_half: write_half,
-    })
-}
-
-/// Opens a foreground ephemeral `ALPN_SEND` listener over host-only `ipc.sock`
-/// (dropping the returned stream immediately drops the ephemeral `ALPN_SEND` registration).
-pub async fn receive_listen_via_daemon_ipc(
-    socket_path: &Path,
-    group_id_hex: Option<String>,
-) -> Result<DaemonTransferIpcStream, DaemonIpcError> {
-    let req = DaemonIpcRequest::ReceiveListen { group_id_hex };
-    let (_resp, reader, write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(DaemonTransferIpcStream {
-        reader,
-        _write_half: write_half,
-    })
-}
-
-/// Lists pending incoming transfer offers and resumable `.hogman-part-*` partials.
-pub async fn receive_list_via_daemon_ipc(
-    socket_path: &Path,
-    group_id_hex: Option<String>,
-    dest_dir: Option<PathBuf>,
-) -> Result<(Vec<PendingOfferSummary>, Vec<ResumablePartialSummary>), DaemonIpcError> {
-    let req = DaemonIpcRequest::ReceiveList {
-        group_id_hex,
-        dest_dir,
-    };
-    let (resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok((
-        resp.offers.unwrap_or_default(),
-        resp.partials.unwrap_or_default(),
-    ))
-}
-
-/// Accepts a pending incoming transfer offer and streams progress & final saved path back.
-pub async fn receive_accept_via_daemon_ipc(
-    socket_path: &Path,
-    group_id_hex: String,
-    transfer_id_hex: String,
-    dest_dir: PathBuf,
-) -> Result<DaemonTransferIpcStream, DaemonIpcError> {
-    let req = DaemonIpcRequest::ReceiveAccept {
-        group_id_hex,
-        transfer_id_hex,
-        dest_dir,
-    };
-    let (_resp, reader, write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(DaemonTransferIpcStream {
-        reader,
-        _write_half: write_half,
-    })
-}
-
-/// Declines a pending incoming transfer offer.
-pub async fn receive_decline_via_daemon_ipc(
-    socket_path: &Path,
-    group_id_hex: String,
-    transfer_id_hex: String,
-) -> Result<String, DaemonIpcError> {
-    let req = DaemonIpcRequest::ReceiveDecline {
-        group_id_hex,
-        transfer_id_hex,
-    };
-    let (resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(resp.transfer_id.unwrap_or_default())
-}
-
-/// Enables or disables persistent background `ALPN_SEND` receiving for a pen.
-pub async fn receive_set_enabled_via_daemon_ipc(
-    socket_path: &Path,
-    group_id_hex: String,
-    enabled: bool,
-) -> Result<bool, DaemonIpcError> {
-    let req = DaemonIpcRequest::ReceiveSetEnabled {
-        group_id_hex,
-        enabled,
-    };
-    let (resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(resp.enabled.unwrap_or(enabled))
-}
-
-/// Cleans `.hogman-part-*` partial directories via `hogman daemon`.
-pub async fn receive_clean_via_daemon_ipc(
-    socket_path: &Path,
-    group_id_hex: Option<String>,
-    dest_dir: Option<PathBuf>,
-) -> Result<usize, DaemonIpcError> {
-    let req = DaemonIpcRequest::ReceiveClean {
-        group_id_hex,
-        dest_dir,
-    };
-    let (resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(resp.cleaned_count.unwrap_or(0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6222,20 +5055,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    struct SendIpcPairHarness {
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_bound_ipc_listener_reports_clear_pipe_already_held_diagnostic_and_live_frame_half_close()
+    {
+        use super::super::ipc_win_frame::{
+            WinStdioFrame, WinStdioFrameDecoder, splice_framed_pipe_and_stdio, write_data_frame,
+            write_eof_frame,
+        };
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-win-ipc-sq-{}", hex::encode(rnd)));
+        let pipe_path = default_ipc_socket_path(&state_dir);
+
+        // 1. First bind succeeds; second bind fails closed with explicit squatting message.
+        let _first = BoundIpcListener::bind(pipe_path.clone()).expect("first IPC pipe bind");
+        let squat_err = BoundIpcListener::bind(pipe_path.clone())
+            .err()
+            .expect("second bind on held pipe must fail closed");
+        assert!(
+            squat_err
+                .to_string()
+                .contains("pipe name already held by another user or process"),
+            "unexpected squatting diagnostic: {squat_err}"
+        );
+        drop(_first);
+
+        // 2. Live Windows named-pipe bidirectional half-close via `ipc_win_frame`:
+        //    client sends stdin + WRITE_EOF -> server waits for WRITE_EOF -> echoes remaining
+        //    stdout + WRITE_EOF -> drops pipe -> client drains cleanly without hanging!
+        let live_pipe = default_ipc_socket_path(&state_dir.join("frame"));
+        let live_pipe_str = live_pipe.to_string_lossy().into_owned();
+        let mut listener = hogman_win_proc::WindowsNamedPipeListener::bind(&live_pipe_str)
+            .expect("bind live Windows named pipe");
+
+        let srv_task = tokio::spawn(async move {
+            let srv = listener.accept().await.expect("accept Windows pipe client");
+            let (mut srv_r, mut srv_w) = IpcStream::WindowsServer(srv).into_split();
+            let mut dec = WinStdioFrameDecoder::new();
+            let mut got = Vec::new();
+            loop {
+                match dec.read_next(&mut srv_r).await.expect("decode client frame") {
+                    Some(WinStdioFrame::Data(chunk)) => got.extend_from_slice(&chunk),
+                    Some(WinStdioFrame::WriteEof) => break,
+                    None => panic!("expected WRITE_EOF before pipe close"),
+                }
+            }
+            assert_eq!(got, b"win-pipe-half-close\n");
+            write_data_frame(&mut srv_w, b"REPLY:").await.unwrap();
+            write_data_frame(&mut srv_w, &got).await.unwrap();
+            write_eof_frame(&mut srv_w).await.unwrap();
+            drop(srv_w);
+            drop(srv_r);
+        });
+
+        let client = hogman_win_proc::AuthenticatedNamedPipeClient::connect(
+            &live_pipe_str,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("connect authenticated Windows pipe client");
+        let (cli_r, cli_w) = IpcStream::WindowsClient(client).into_split();
+        let stdin = io::Cursor::new(b"win-pipe-half-close\n".to_vec());
+        let mut stdout = Vec::new();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            splice_framed_pipe_and_stdio(
+                cli_r,
+                cli_w,
+                Vec::new(),
+                stdin,
+                &mut stdout,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("live Windows named-pipe half-close must not hang")
+        .expect("live Windows named-pipe half-close succeeds");
+        srv_task.await.unwrap();
+        assert_eq!(stdout, b"REPLY:win-pipe-half-close\n");
+    }
+
+    struct EphemeralIpcPairHarness {
         root: PathBuf,
-        bob_state_dir: PathBuf,
-        bob_dest_dir: PathBuf,
         alice_ipc: PathBuf,
         bob_ipc: PathBuf,
         group_id: GroupId,
         bob_pk: Ed25519PublicKey,
-        bob_direct_addrs: Vec<SocketAddr>,
         alice_daemon: super::super::DaemonRuntime,
         bob_daemon: super::super::DaemonRuntime,
     }
 
-    impl SendIpcPairHarness {
+    impl EphemeralIpcPairHarness {
         async fn start(label: &str) -> Self {
             use std::net::Ipv4Addr;
 
@@ -6255,11 +5169,9 @@ mod tests {
             let mut rnd = [0u8; 6];
             aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
                 .unwrap();
-            let root = std::env::temp_dir().join(format!("hm-isnd-{label}-{}", hex::encode(rnd)));
+            let root = std::env::temp_dir().join(format!("hm-ieph-{label}-{}", hex::encode(rnd)));
             let alice_state_dir = root.join("a");
             let bob_state_dir = root.join("b");
-            let bob_dest_dir = root.join("dl");
-            std::fs::create_dir_all(&bob_dest_dir).unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -6300,8 +5212,8 @@ mod tests {
             let gmk = Gmk::generate().unwrap();
 
             let mut dir = DirectorySnapshot {
-                pen_name: "Send IPC Test".to_owned(),
-                pen_slug: "sendipc".to_owned(),
+                pen_name: "Ephemeral IPC Test".to_owned(),
+                pen_slug: "ephipc".to_owned(),
                 ..Default::default()
             };
             dir.members.insert(
@@ -6425,7 +5337,7 @@ mod tests {
                 PenClientRecord::new_active(
                     group_id,
                     state.genesis_hash(),
-                    "sendipc".to_owned(),
+                    "ephipc".to_owned(),
                     "p.example".to_owned(),
                     dev_pk,
                     sk_owner.public_key(),
@@ -6459,36 +5371,20 @@ mod tests {
                 cfg
             };
 
-            let alice_daemon = DaemonRuntime::start(make_cfg(
-                alice_state_dir.clone(),
-                alice_ipc.clone(),
-            ))
-            .await
-            .expect("start alice daemon");
-            let bob_daemon =
-                DaemonRuntime::start(make_cfg(bob_state_dir.clone(), bob_ipc.clone()))
+            let alice_daemon =
+                DaemonRuntime::start(make_cfg(alice_state_dir, alice_ipc.clone()))
                     .await
-                    .expect("start bob daemon");
-
-            let bob_direct_addrs = {
-                let pens = bob_daemon.inner.active_pens.lock().await;
-                let running = pens.get(&group_id).expect("bob pen running");
-                running.endpoint.local_addr().direct_addrs
-            };
-            assert!(
-                !bob_direct_addrs.is_empty(),
-                "bob daemon endpoint must bind a local direct address"
-            );
+                    .expect("start alice daemon");
+            let bob_daemon = DaemonRuntime::start(make_cfg(bob_state_dir, bob_ipc.clone()))
+                .await
+                .expect("start bob daemon");
 
             Self {
                 root,
-                bob_state_dir,
-                bob_dest_dir,
                 alice_ipc,
                 bob_ipc,
                 group_id,
                 bob_pk,
-                bob_direct_addrs,
                 alice_daemon,
                 bob_daemon,
             }
@@ -6501,452 +5397,6 @@ mod tests {
         }
     }
 
-    async fn drain_transfer_ipc_stream(
-        stream: &mut DaemonTransferIpcStream,
-    ) -> Vec<TransferIpcStreamEvent> {
-        let mut events = Vec::new();
-        while let Some(ev) = stream.next_event().await.expect("read transfer IPC event") {
-            events.push(ev);
-        }
-        events
-    }
-
-    #[tokio::test]
-    async fn ipc_send_start_fast_error_emits_terminal_failure_and_releases_permit() {
-        let h = SendIpcPairHarness::start("sfast").await;
-        let payload_path = h.root.join("note.txt");
-        std::fs::write(&payload_path, b"hello default-off peer").unwrap();
-
-        // 1. Bob has ALPN_SEND default-OFF: `run_outbound_send` drops `progress_tx` and returns
-        //    `Err` immediately without emitting progress. `handle_send_start` MUST emit terminal
-        //    `Failed` and close cleanly with EOF in < 1 s (no biased select! livelock or panic!).
-        let events = tokio::time::timeout(Duration::from_secs(1), async {
-            let mut stream = start_send_via_daemon_ipc(
-                &h.alice_ipc,
-                h.group_id.to_hex(),
-                h.bob_pk.to_hex(),
-                h.bob_direct_addrs.clone(),
-                payload_path.clone(),
-                Some(10),
-            )
-            .await
-            .expect("send_start ack");
-            drain_transfer_ipc_stream(&mut stream).await
-        })
-        .await
-        .expect("SendStart dialing default-OFF peer must complete cleanly within 1 s");
-
-        assert!(
-            events.iter().any(|ev| matches!(
-                ev,
-                TransferIpcStreamEvent::Failed { reason, message, .. }
-                    if reason == "send_failed" && message.contains("isn't accepting files right now")
-            )),
-            "expected terminal send_failed event for default-OFF peer, got: {events:?}"
-        );
-
-        // 2. Exceed `MAX_CONCURRENT_DAEMON_SEND_OUTBOUND` sequentially via immediate fast errors
-        //    (missing source path -> `send_task` exits immediately dropping `progress_tx`): every
-        //    call MUST return terminal `Failed` + clean EOF in < 1 s and release its semaphore
-        //    permit so none ever hits the concurrency cap.
-        let missing_path = h.root.join("does-not-exist.bin");
-        for attempt in 0..(MAX_CONCURRENT_DAEMON_SEND_OUTBOUND + 2) {
-            let evs = tokio::time::timeout(Duration::from_secs(1), async {
-                let mut stream = start_send_via_daemon_ipc(
-                    &h.alice_ipc,
-                    h.group_id.to_hex(),
-                    h.bob_pk.to_hex(),
-                    h.bob_direct_addrs.clone(),
-                    missing_path.clone(),
-                    Some(10),
-                )
-                .await
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "send_outbound permit leaked before attempt {attempt} (cap {}): {err:?}",
-                        MAX_CONCURRENT_DAEMON_SEND_OUTBOUND
-                    )
-                });
-                drain_transfer_ipc_stream(&mut stream).await
-            })
-            .await
-            .unwrap_or_else(|_| panic!("SendStart fast-error attempt {attempt} hung past 1 s"));
-
-            assert!(
-                evs.iter().any(|ev| matches!(
-                    ev,
-                    TransferIpcStreamEvent::Failed { reason, .. } if reason == "send_failed"
-                )),
-                "attempt {attempt}: expected terminal Failed event, got: {evs:?}"
-            );
-        }
-
-        h.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn ipc_send_start_normal_completion_streams_progress_completed_and_eof() {
-        let h = SendIpcPairHarness::start("snorm").await;
-        let payload: Vec<u8> = (0..(160 * 1024)).map(|i| (i % 251) as u8).collect();
-        let src_path = h.root.join("report.bin");
-        std::fs::write(&src_path, &payload).unwrap();
-
-        let mut listen_stream =
-            receive_listen_via_daemon_ipc(&h.bob_ipc, Some(h.group_id.to_hex()))
-                .await
-                .expect("bob receive_listen");
-
-        let mut send_stream = start_send_via_daemon_ipc(
-            &h.alice_ipc,
-            h.group_id.to_hex(),
-            h.bob_pk.to_hex(),
-            h.bob_direct_addrs.clone(),
-            src_path,
-            Some(15),
-        )
-        .await
-        .expect("alice send_start ack");
-
-        let offer = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match listen_stream.next_event().await.expect("listen event") {
-                    Some(TransferIpcStreamEvent::OfferReceived { offer }) => break offer,
-                    Some(_) => continue,
-                    None => panic!("receive_listen closed before OfferReceived"),
-                }
-            }
-        })
-        .await
-        .expect("bob receives OfferReceived within 1 s");
-
-        let bob_ipc = h.bob_ipc.clone();
-        let gid_hex = h.group_id.to_hex();
-        let tid = offer.transfer_id.clone();
-        let dest_dir = h.bob_dest_dir.clone();
-        let accept_handle = tokio::spawn(async move {
-            let mut accept_stream = receive_accept_via_daemon_ipc(&bob_ipc, gid_hex, tid, dest_dir)
-                .await
-                .expect("bob receive_accept ack");
-            drain_transfer_ipc_stream(&mut accept_stream).await
-        });
-
-        let send_events =
-            tokio::time::timeout(Duration::from_secs(1), drain_transfer_ipc_stream(&mut send_stream))
-                .await
-                .expect("SendStart normal completion must emit progress, Completed, and EOF within 1 s");
-        let _accept_events = tokio::time::timeout(Duration::from_secs(1), accept_handle)
-            .await
-            .expect("receiver completes within 1 s")
-            .expect("receiver task join");
-
-        assert!(
-            send_events
-                .iter()
-                .any(|ev| matches!(ev, TransferIpcStreamEvent::OfferSent { .. })),
-            "expected OfferSent on SendStart stream, got: {send_events:?}"
-        );
-        assert!(
-            send_events
-                .iter()
-                .any(|ev| matches!(ev, TransferIpcStreamEvent::Progress { .. })),
-            "expected Progress on SendStart stream, got: {send_events:?}"
-        );
-        assert!(
-            send_events.iter().any(|ev| matches!(
-                ev,
-                TransferIpcStreamEvent::Completed {
-                    files_verified: 1,
-                    bytes_verified,
-                    ..
-                } if *bytes_verified == payload.len() as u64
-            )),
-            "expected terminal Completed event on SendStart stream, got: {send_events:?}"
-        );
-
-        drop(listen_stream);
-        h.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn ipc_receive_accept_fast_error_emits_terminal_failure_and_releases_permit() {
-        let h = SendIpcPairHarness::start("rfast").await;
-
-        // 1. Nonexistent transfer_id: rejected cleanly before stream ack and releases permit.
-        for attempt in 0..(MAX_CONCURRENT_DAEMON_SEND_RECEIVE + 2) {
-            let res = tokio::time::timeout(
-                Duration::from_secs(1),
-                receive_accept_via_daemon_ipc(
-                    &h.bob_ipc,
-                    h.group_id.to_hex(),
-                    "deadbeef".to_owned(),
-                    h.bob_dest_dir.clone(),
-                ),
-            )
-            .await
-            .expect("ReceiveAccept unknown transfer_id must finish within 1 s");
-            assert!(
-                matches!(res, Err(DaemonIpcError::DaemonRejected(_))),
-                "attempt {attempt}: expected DaemonRejected for unknown transfer_id, got: {res:?}"
-            );
-        }
-
-        // 2. Real pending offer + failed confinement (`dest_dir == state_dir`): passes
-        //    `resolve_pending_transfer_id`, writes `ok_transfer_stream()`, spawns `accept_task`
-        //    into the `tokio::select! { biased; ... }` loop, and immediately errors dropping
-        //    `progress_tx`. Repeating > `MAX_CONCURRENT_DAEMON_SEND_RECEIVE` times proves ZERO
-        //    livelock AND deterministic `send_receive` permit release!
-        let src_path = h.root.join("payload.bin");
-        std::fs::write(&src_path, b"confinement check payload").unwrap();
-
-        let mut listen_stream =
-            receive_listen_via_daemon_ipc(&h.bob_ipc, Some(h.group_id.to_hex()))
-                .await
-                .expect("bob receive_listen");
-        let _send_stream = start_send_via_daemon_ipc(
-            &h.alice_ipc,
-            h.group_id.to_hex(),
-            h.bob_pk.to_hex(),
-            h.bob_direct_addrs.clone(),
-            src_path,
-            Some(15),
-        )
-        .await
-        .expect("alice send_start ack");
-
-        let offer = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match listen_stream.next_event().await.expect("listen event") {
-                    Some(TransferIpcStreamEvent::OfferReceived { offer }) => break offer,
-                    Some(_) => continue,
-                    None => panic!("receive_listen closed before OfferReceived"),
-                }
-            }
-        })
-        .await
-        .expect("bob receives OfferReceived within 1 s");
-
-        for attempt in 0..(MAX_CONCURRENT_DAEMON_SEND_RECEIVE + 2) {
-            let evs = tokio::time::timeout(Duration::from_secs(1), async {
-                let mut accept_stream = receive_accept_via_daemon_ipc(
-                    &h.bob_ipc,
-                    h.group_id.to_hex(),
-                    offer.transfer_id.clone(),
-                    h.bob_state_dir.clone(),
-                )
-                .await
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "send_receive permit leaked before attempt {attempt} (cap {}): {err:?}",
-                        MAX_CONCURRENT_DAEMON_SEND_RECEIVE
-                    )
-                });
-                drain_transfer_ipc_stream(&mut accept_stream).await
-            })
-            .await
-            .unwrap_or_else(|_| panic!("ReceiveAccept fast-error attempt {attempt} hung past 1 s"));
-
-            assert!(
-                evs.iter().any(|ev| matches!(
-                    ev,
-                    TransferIpcStreamEvent::Failed { reason, .. } if reason == "receive_failed"
-                )),
-                "attempt {attempt}: expected terminal receive_failed event, got: {evs:?}"
-            );
-        }
-
-        drop(_send_stream);
-        drop(listen_stream);
-        h.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn ipc_receive_accept_normal_completion_streams_progress_completed_and_eof() {
-        let h = SendIpcPairHarness::start("rnorm").await;
-        let payload: Vec<u8> = (0..(160 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
-        let src_path = h.root.join("archive.bin");
-        std::fs::write(&src_path, &payload).unwrap();
-
-        let mut listen_stream =
-            receive_listen_via_daemon_ipc(&h.bob_ipc, Some(h.group_id.to_hex()))
-                .await
-                .expect("bob receive_listen");
-
-        let mut send_stream = start_send_via_daemon_ipc(
-            &h.alice_ipc,
-            h.group_id.to_hex(),
-            h.bob_pk.to_hex(),
-            h.bob_direct_addrs.clone(),
-            src_path,
-            Some(15),
-        )
-        .await
-        .expect("alice send_start ack");
-
-        let offer = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match listen_stream.next_event().await.expect("listen event") {
-                    Some(TransferIpcStreamEvent::OfferReceived { offer }) => break offer,
-                    Some(_) => continue,
-                    None => panic!("receive_listen closed before OfferReceived"),
-                }
-            }
-        })
-        .await
-        .expect("bob receives OfferReceived within 1 s");
-
-        let send_drain = tokio::spawn(async move { drain_transfer_ipc_stream(&mut send_stream).await });
-
-        let accept_events = tokio::time::timeout(Duration::from_secs(1), async {
-            let mut accept_stream = receive_accept_via_daemon_ipc(
-                &h.bob_ipc,
-                h.group_id.to_hex(),
-                offer.transfer_id.clone(),
-                h.bob_dest_dir.clone(),
-            )
-            .await
-            .expect("bob receive_accept ack");
-            drain_transfer_ipc_stream(&mut accept_stream).await
-        })
-        .await
-        .expect("ReceiveAccept normal completion must emit progress, Completed, and EOF within 1 s");
-
-        let _send_events = tokio::time::timeout(Duration::from_secs(1), send_drain)
-            .await
-            .expect("sender completes within 1 s")
-            .expect("sender task join");
-
-        assert!(
-            accept_events
-                .iter()
-                .any(|ev| matches!(ev, TransferIpcStreamEvent::Progress { .. })),
-            "expected Progress on ReceiveAccept stream, got: {accept_events:?}"
-        );
-        let saved_path = accept_events
-            .iter()
-            .find_map(|ev| match ev {
-                TransferIpcStreamEvent::Completed {
-                    files_verified: 1,
-                    bytes_verified,
-                    saved_path: Some(p),
-                    collided: false,
-                    ..
-                } if *bytes_verified == payload.len() as u64 => Some(p.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                panic!("expected terminal Completed with saved_path on ReceiveAccept stream, got: {accept_events:?}")
-            });
-        assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
-        #[cfg(windows)]
-        {
-            let ads_path = format!("{}:Zone.Identifier", saved_path.display());
-            assert_eq!(
-                std::fs::read(&ads_path).expect("Zone.Identifier MOTW must exist on received file"),
-                hogman_win_proc::MOTW_ZONE_IDENTIFIER_PAYLOAD
-            );
-            let leftover_partials: Vec<_> = std::fs::read_dir(&h.bob_dest_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with(crate::send::STAGING_DIR_PREFIX)
-                })
-                .collect();
-            assert!(
-                leftover_partials.is_empty(),
-                "zero .hogman-part-* dirs may remain on NTFS after commit: {leftover_partials:?}"
-            );
-        }
-
-        drop(listen_stream);
-        h.shutdown().await;
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_bound_ipc_listener_reports_clear_pipe_already_held_diagnostic_and_live_frame_half_close()
-    {
-        use super::super::ipc_win_frame::{
-            WinStdioFrame, WinStdioFrameDecoder, splice_framed_pipe_and_stdio, write_data_frame,
-            write_eof_frame,
-        };
-
-        let mut rnd = [0u8; 8];
-        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
-            .unwrap();
-        let state_dir = std::env::temp_dir().join(format!("hm-win-ipc-sq-{}", hex::encode(rnd)));
-        let pipe_path = default_ipc_socket_path(&state_dir);
-
-        // 1. First bind succeeds; second bind fails closed with explicit squatting message.
-        let _first = BoundIpcListener::bind(pipe_path.clone()).expect("first IPC pipe bind");
-        let squat_err = BoundIpcListener::bind(pipe_path.clone())
-            .err()
-            .expect("second bind on held pipe must fail closed");
-        assert!(
-            squat_err
-                .to_string()
-                .contains("pipe name already held by another user or process"),
-            "unexpected squatting diagnostic: {squat_err}"
-        );
-        drop(_first);
-
-        // 2. Live Windows named-pipe bidirectional half-close via `ipc_win_frame`:
-        //    client sends stdin + WRITE_EOF -> server waits for WRITE_EOF -> echoes remaining
-        //    stdout + WRITE_EOF -> drops pipe -> client drains cleanly without hanging!
-        let live_pipe = default_ipc_socket_path(&state_dir.join("frame"));
-        let live_pipe_str = live_pipe.to_string_lossy().into_owned();
-        let mut listener = hogman_win_proc::WindowsNamedPipeListener::bind(&live_pipe_str)
-            .expect("bind live Windows named pipe");
-
-        let srv_task = tokio::spawn(async move {
-            let srv = listener.accept().await.expect("accept Windows pipe client");
-            let (mut srv_r, mut srv_w) = IpcStream::WindowsServer(srv).into_split();
-            let mut dec = WinStdioFrameDecoder::new();
-            let mut got = Vec::new();
-            loop {
-                match dec.read_next(&mut srv_r).await.expect("decode client frame") {
-                    Some(WinStdioFrame::Data(chunk)) => got.extend_from_slice(&chunk),
-                    Some(WinStdioFrame::WriteEof) => break,
-                    None => panic!("expected WRITE_EOF before pipe close"),
-                }
-            }
-            assert_eq!(got, b"win-pipe-half-close\n");
-            write_data_frame(&mut srv_w, b"REPLY:").await.unwrap();
-            write_data_frame(&mut srv_w, &got).await.unwrap();
-            write_eof_frame(&mut srv_w).await.unwrap();
-            drop(srv_w);
-            drop(srv_r);
-        });
-
-        let client = hogman_win_proc::AuthenticatedNamedPipeClient::connect(
-            &live_pipe_str,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect("connect authenticated Windows pipe client");
-        let (cli_r, cli_w) = IpcStream::WindowsClient(client).into_split();
-        let stdin = io::Cursor::new(b"win-pipe-half-close\n".to_vec());
-        let mut stdout = Vec::new();
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            splice_framed_pipe_and_stdio(
-                cli_r,
-                cli_w,
-                Vec::new(),
-                stdin,
-                &mut stdout,
-                CancellationToken::new(),
-            ),
-        )
-        .await
-        .expect("live Windows named-pipe half-close must not hang")
-        .expect("live Windows named-pipe half-close succeeds");
-        srv_task.await.unwrap();
-        assert_eq!(stdout, b"REPLY:win-pipe-half-close\n");
-    }
-
     #[tokio::test]
     async fn ipc_ephemeral_stream_non_host_listen_dial_multi_and_raii_drop() {
         use hogman_client_core::ephemeral_stream::{
@@ -6956,7 +5406,7 @@ mod tests {
         };
         use hogman_dag::ALPN_STREAM;
 
-        let h = SendIpcPairHarness::start("eph").await;
+        let h = EphemeralIpcPairHarness::start("eph").await;
         let alice_pk = {
             let pens = h.alice_daemon.inner.active_pens.lock().await;
             pens.get(&h.group_id).unwrap().local_device_pubkey

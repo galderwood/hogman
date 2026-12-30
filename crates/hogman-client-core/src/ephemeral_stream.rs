@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use zeroize::Zeroizing;
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
-use hogman_net::stream::EphemeralStreamToken;
+pub use hogman_net::stream::EphemeralStreamToken;
 
 use crate::ipc_transport::{
     LOCAL_IPC_CONNECT_TIMEOUT, LOCAL_IPC_RESPONSE_TIMEOUT, LocalIpcClientError, LocalIpcStream,
@@ -689,6 +689,10 @@ impl EphemeralSingleListener {
 
 /// Registers a single-connection (`max_connections == 1`) ephemeral `ALPN_STREAM` listener
 /// over `ipc_path` and returns the process-tethered [`EphemeralSingleListener`].
+///
+/// Note (`#6656`): because the single-use slot is claimed before the direct-path barrier
+/// (preventing replay), a relayed first dial attempt consumes the single-use token when
+/// `direct_only = true`.
 pub async fn ephemeral_stream_listen_once(
     ipc_path: &Path,
     mut params: EphemeralListenParams,

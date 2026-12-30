@@ -1,5 +1,5 @@
-//! Generic Direct-Path Barrier and direct-only path monitors shared by `ALPN_STREAM`,
-//! `ALPN_WEB`, and `ALPN_SEND`.
+//! Generic Direct-Path Barrier and direct-only path monitors shared by `ALPN_STREAM`
+//! and `ALPN_WEB`.
 //!
 //! Contracts implemented:
 //! - Authoritative `>= 5 s` Direct-Path Barrier (single connection gets the full QNT window,
@@ -25,8 +25,7 @@ use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
-use crate::send::{SEND_CLOSE_CODE_BARRIER_TIMEOUT, SEND_CLOSE_CODE_DISABLED};
-use crate::{ALPN_SEND, NetError, Result};
+use crate::{NetError, Result};
 
 pub use monitor::{
     DirectOnlyDenied, DirectOnlyGuard, DirectPathMonitor, WEB_DIRECT_ONLY_STOP_CODE,
@@ -219,7 +218,7 @@ pub(crate) async fn wait_for_direct_path_with_close_code(
 }
 
 /// Shared direct-only connection + Direct-Path Barrier helper used by direct-only
-/// `ALPN_STREAM` and `ALPN_SEND`.
+/// `ALPN_STREAM`.
 ///
 /// Design (`FRIC-024`):
 /// - Phase 1 (pre-QNT bootstrap/handshake): establishes one QUIC connection via
@@ -238,23 +237,9 @@ pub(crate) fn classify_connecting_connection_error(
     match err {
         ConnectionError::TimedOut => (NetError::HandshakeTimeout, "quic_handshake"),
         ConnectionError::ApplicationClosed(close)
-            if close.error_code == VarInt::from_u32(DIRECT_CLOSE_CODE_BARRIER_TIMEOUT)
-                || close.error_code == VarInt::from_u32(SEND_CLOSE_CODE_BARRIER_TIMEOUT) =>
+            if close.error_code == VarInt::from_u32(DIRECT_CLOSE_CODE_BARRIER_TIMEOUT) =>
         {
             (NetError::DirectPathRequired, "direct_barrier")
-        }
-        ConnectionError::ApplicationClosed(close)
-            if alpn == ALPN_SEND
-                && close.error_code == VarInt::from_u32(SEND_CLOSE_CODE_DISABLED) =>
-        {
-            (NetError::SendDisabledByPeer, "alpn_send_disabled")
-        }
-        ConnectionError::ConnectionClosed(frame)
-            if alpn == ALPN_SEND
-                && (frame.error_code == noq::TransportErrorCode::CONNECTION_REFUSED
-                    || frame.error_code == noq::TransportErrorCode::crypto(120)) =>
-        {
-            (NetError::SendDisabledByPeer, "alpn_send_refused")
         }
         other => (
             NetError::Connection(format!(
@@ -294,18 +279,13 @@ pub(crate) async fn connect_direct_only_with_alpn<F>(
 where
     F: Fn() -> ConnectOptions,
 {
-    let barrier_close_code = if alpn == ALPN_SEND {
-        SEND_CLOSE_CODE_BARRIER_TIMEOUT
-    } else {
-        DIRECT_CLOSE_CODE_BARRIER_TIMEOUT
-    };
     connect_direct_only_with_alpn_and_close_code(
         endpoint,
         addr,
         alpn,
         build_opts,
         total_timeout,
-        barrier_close_code,
+        DIRECT_CLOSE_CODE_BARRIER_TIMEOUT,
     )
     .await
 }
@@ -330,12 +310,7 @@ where
     let conn =
         match try_handshake_before_qnt(endpoint, addr.clone(), alpn, build_opts(), deadline).await {
             Ok(conn) => conn,
-            Err((
-                err @ (NetError::HandshakeTimeout
-                | NetError::DirectPathRequired
-                | NetError::SendDisabledByPeer),
-                stage,
-            )) => {
+            Err((err @ (NetError::HandshakeTimeout | NetError::DirectPathRequired), stage)) => {
                 warn!(
                     alpn = %String::from_utf8_lossy(alpn),
                     relay_count,

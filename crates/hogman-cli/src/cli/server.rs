@@ -328,3 +328,142 @@ fn pick_server_device_with_io<IO: ApprovePromptIo>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hogman_dag::Ed25519SecretKey;
+
+    use crate::cli::ScriptedIo;
+    use crate::ops::{ServerDeviceCandidate, ServerTargetResolution, format_short_device_fingerprint};
+
+    use super::pick_server_device_with_io;
+
+    fn mk_cand(device_name: &str, is_host: bool) -> ServerDeviceCandidate {
+        let pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let short_fp = format_short_device_fingerprint(&pk);
+        ServerDeviceCandidate {
+            device_pubkey: pk,
+            handle: "alice".to_owned(),
+            device_name: device_name.to_owned(),
+            is_host,
+            short_fingerprint: short_fp.clone(),
+            fingerprint: short_fp,
+        }
+    }
+
+    #[test]
+    fn pick_server_device_tty_picker_and_non_tty_disambiguation() {
+        let c1 = mk_cand("alice-laptop", false);
+        let c2 = mk_cand("alice-phone", false);
+
+        // 1. Interactive TTY picker displays `[N] <name> (<XXXX-XXXX>) [personal|SERVER]` and selects #2.
+        let mut io_pick = ScriptedIo::interactive(["2\n"]);
+        let picked = pick_server_device_with_io(
+            "v22pen",
+            "enable",
+            ServerTargetResolution::Multiple {
+                handle: "alice".to_owned(),
+                device_filter: None,
+                candidates: vec![c1.clone(), c2.clone()],
+            },
+            true,
+            &mut io_pick,
+        )
+        .expect("interactive server enable picker must succeed");
+        assert_eq!(picked.device_pubkey, c2.device_pubkey);
+        assert!(
+            io_pick.prompts().contains(&format!(
+                "[1] alice-laptop ({}) [personal]",
+                c1.short_fingerprint
+            )) && io_pick.prompts().contains(&format!(
+                "[2] alice-phone ({}) [personal]",
+                c2.short_fingerprint
+            )),
+            "unexpected picker prompt:\n{}",
+            io_pick.prompts()
+        );
+
+        // 2. Empty Enter cancels and out-of-range fails closed.
+        let mut io_cancel = ScriptedIo::interactive(["\n"]);
+        assert!(
+            pick_server_device_with_io(
+                "v22pen",
+                "enable",
+                ServerTargetResolution::Multiple {
+                    handle: "alice".to_owned(),
+                    device_filter: None,
+                    candidates: vec![c1.clone(), c2.clone()],
+                },
+                true,
+                &mut io_cancel,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("canceled")
+        );
+        let mut io_oob = ScriptedIo::interactive(["3\n"]);
+        assert!(
+            pick_server_device_with_io(
+                "v22pen",
+                "enable",
+                ServerTargetResolution::Multiple {
+                    handle: "alice".to_owned(),
+                    device_filter: None,
+                    candidates: vec![c1.clone(), c2.clone()],
+                },
+                true,
+                &mut io_oob,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("out of range")
+        );
+
+        // 3. Non-TTY multi-device without `[device]` fails closed listing all short fingerprints.
+        let mut io_non_tty = ScriptedIo::non_interactive::<[&str; 0], &str>([]);
+        let err_multi = pick_server_device_with_io(
+            "v22pen",
+            "enable",
+            ServerTargetResolution::Multiple {
+                handle: "alice".to_owned(),
+                device_filter: None,
+                candidates: vec![c1.clone(), c2.clone()],
+            },
+            false,
+            &mut io_non_tty,
+        )
+        .expect_err("non-TTY multi-device must fail closed")
+        .to_string();
+        assert!(
+            err_multi.contains(&c1.short_fingerprint) && err_multi.contains(&c2.short_fingerprint),
+            "non-TTY multi-device error must include short fingerprints: {err_multi}"
+        );
+
+        // 4. Non-TTY colliding legacy device names (`workstation`) fails closed listing BOTH
+        //    short fingerprints AND exact 64-hex pubkeys (`#4675`).
+        let w1 = mk_cand("workstation", false);
+        let w2 = mk_cand("workstation", true);
+        let mut io_coll = ScriptedIo::non_interactive::<[&str; 0], &str>([]);
+        let err_coll = pick_server_device_with_io(
+            "edgepen",
+            "enable",
+            ServerTargetResolution::Multiple {
+                handle: "alice".to_owned(),
+                device_filter: Some("workstation".to_owned()),
+                candidates: vec![w1.clone(), w2.clone()],
+            },
+            false,
+            &mut io_coll,
+        )
+        .expect_err("colliding device names in non-TTY server enable must fail closed")
+        .to_string();
+        assert!(
+            err_coll.contains(&w1.short_fingerprint)
+                && err_coll.contains(&w2.short_fingerprint)
+                && err_coll.contains(&w1.device_pubkey.to_hex())
+                && err_coll.contains(&w2.device_pubkey.to_hex())
+                && err_coll.contains("<64-hex-pubkey>"),
+            "colliding device name error must list fingerprints and 64-hex pubkeys: {err_coll}"
+        );
+    }
+}

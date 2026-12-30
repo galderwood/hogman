@@ -28,6 +28,7 @@ impl TempStateDir {
                     '-'
                 }
             })
+            .take(10)
             .collect();
         let tag = if sanitized.is_empty() {
             "tmp"
@@ -36,11 +37,14 @@ impl TempStateDir {
         };
         let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let nanos = SystemTime::now()
+        let salt = (SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("hm-{tag}-{pid}-{nanos}-{seq}"));
+            .unwrap_or(0)
+            & 0xffff) as u16;
+        // Keep the directory name compact so nested Unix domain sockets stay well under macOS's
+        // 104-byte `SUN_LEN` limit even beneath `/var/folders/.../T/`.
+        let path = std::env::temp_dir().join(format!("hm-{tag}-{pid:x}-{seq:x}-{salt:04x}"));
         fs::create_dir_all(&path)
             .unwrap_or_else(|e| panic!("failed creating TempStateDir {}: {e}", path.display()));
         #[cfg(unix)]

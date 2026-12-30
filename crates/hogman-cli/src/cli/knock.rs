@@ -2416,63 +2416,341 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::io;
+    use std::sync::{Arc, Mutex};
 
     use hogman_dag::pobox::{DoorOpenPayload, KnockPayload, POBOX_VERSION};
+    use hogman_dag::test_support::{DagFixture, TempStateDir};
     use hogman_dag::{
-        Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId, HybridKemKeyPair, SigAlg,
-        sign_device_pop,
+        AddDeviceOp, AuthorityState, DeviceKeyPop, DirectorySnapshot, Ed25519PublicKey,
+        Ed25519SecretKey, Ed25519Signature, EntryHash, Gmk, GroupId, HybridKemKeyPair,
+        HybridKemPublicKey, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+        SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry, sign_device_pop,
+        sign_pen_slug_binding, wrap_gmk,
     };
+    use hogman_test_support::pobox_door_mock::{MockState, spawn_mock_registry};
 
     use super::*;
-    use crate::ops::pobox_door::submit_pobox_knock;
-    use crate::state::open_device_keychains;
+    use crate::cli::ScriptedIo;
+    use crate::ops::pobox_door::{SubmittedKnock, submit_pobox_knock};
+    use crate::state::{DeviceKeychains, open_device_keychains};
 
-    struct ScriptedIo {
-        prompts: String,
-        output: String,
-        replies: VecDeque<String>,
-        interactive: bool,
+    fn io_non_int(replies: &[&str]) -> ScriptedIo {
+        ScriptedIo::non_interactive(replies.iter().copied())
     }
 
-    impl ScriptedIo {
-        fn new(replies: &[&str]) -> Self {
-            Self {
-                prompts: String::new(),
-                output: String::new(),
-                replies: replies.iter().map(|s| (*s).to_owned()).collect(),
-                interactive: false,
-            }
-        }
+    fn io_int(replies: &[&str]) -> ScriptedIo {
+        ScriptedIo::interactive(replies.iter().copied())
+    }
 
-        fn new_interactive(replies: &[&str]) -> Self {
-            Self {
-                prompts: String::new(),
-                output: String::new(),
-                replies: replies.iter().map(|s| (*s).to_owned()).collect(),
-                interactive: true,
-            }
+    #[derive(Default)]
+    struct KnockArgs<'a> {
+        json: bool,
+        positional: Option<&'a str>,
+        from_stdin: bool,
+        handle: Option<&'a str>,
+        device_name: Option<&'a str>,
+        wants_host: bool,
+    }
+
+    struct LocalPenFixture {
+        owner_dir: TempStateDir,
+        sk_owner: Ed25519SecretKey,
+        registry_url: Url,
+        mock: Arc<Mutex<MockState>>,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn seed_pen_in_dir(
+        state_dir: &Path,
+        slug: &str,
+    ) -> (Ed25519SecretKey, Url, Arc<Mutex<MockState>>, tokio::task::JoinHandle<()>) {
+        let mut store = ClientStore::open(state_dir.to_path_buf()).unwrap();
+        let kc = open_device_keychains(state_dir).unwrap();
+        let master_seed = load_or_init_master_seed(&kc).unwrap();
+
+        let mut dag = DagFixture::new_pen_with_builder(
+            slug,
+            false,
+            true,
+            |gid| derive_pen_transport_key(&master_seed, gid),
+            |dir, owner_sk, gid, dev_pk| {
+                dir.allowed_relay_urls = vec!["https://relay.example".to_owned()];
+                dir.pen_slug_binding =
+                    Some(sign_pen_slug_binding(owner_sk, *gid, 1, slug).unwrap());
+                dir.members.insert(
+                    *dev_pk,
+                    MemberProfile {
+                        handle: "owner".to_owned(),
+                        device_name: "owner-box".to_owned(),
+                        member_id: None,
+                    },
+                );
+            },
+        );
+        let signed_dir = dag.signed_directory();
+        let mock = Arc::new(Mutex::new(MockState {
+            entries: vec![(1, dag.genesis_entry().clone())],
+            directory_cbor: Some(signed_dir.to_canonical_cbor().unwrap()),
+            ..Default::default()
+        }));
+        let (registry_url, server) = spawn_mock_registry(Arc::clone(&mock)).await;
+
+        let relay = Url::parse("https://relay.example").unwrap();
+        let mut rec = crate::state::PenClientRecord::new_active(
+            dag.group_id,
+            dag.genesis_hash(),
+            slug.to_owned(),
+            crate::cli::DEFAULT_PEN_APEX.to_owned(),
+            dag.initial_device_pk,
+            dag.owner_pk,
+            dag.rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            dag.state.head_seq(),
+            dag.state.head_hash(),
+            registry_url.clone(),
+            vec![relay.clone()],
+            Some(dag.directory.clone()),
+        );
+        rec.owner_signed_relay_urls = vec![relay];
+        rec.directory_seq = 1;
+        rec.record_verified_authority_head(&dag.state);
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&dag.state).unwrap();
+        crate::ops::store_owner_secret_key(&kc, dag.group_id, &dag.owner_sk).unwrap();
+        crate::ops::store_owner_kem_keypair(&kc, dag.group_id, dag.owner_kem.as_ref().unwrap())
+            .unwrap();
+        crate::ops::store_pen_gmk(&kc, dag.group_id, &dag.gmk).unwrap();
+        crate::ops::store_device_hybrid_kem(&kc, dag.group_id, &dag.initial_device_kem).unwrap();
+
+        (dag.owner_sk, registry_url, mock, server)
+    }
+
+    async fn setup_local_pen_fixture() -> LocalPenFixture {
+        let owner_dir = TempStateDir::new("knock-own");
+        let (sk_owner, registry_url, mock, server) = seed_pen_in_dir(owner_dir.path(), "farm").await;
+        LocalPenFixture {
+            owner_dir,
+            sk_owner,
+            registry_url,
+            mock,
+            _server: server,
         }
     }
 
-    impl ApprovePromptIo for ScriptedIo {
-        fn is_interactive(&self) -> bool {
-            self.interactive
+    fn sign_add_device_entry(
+        state: &AuthorityState,
+        sk_owner: &Ed25519SecretKey,
+        gmk: &Gmk,
+        device_pubkey: Ed25519PublicKey,
+        device_ek: HybridKemPublicKey,
+        device_pop: DeviceKeyPop,
+        is_host: bool,
+    ) -> SignedLogEntry {
+        let gid = state.group_id();
+        let wrap = wrap_gmk(
+            gmk,
+            &device_ek,
+            &gid,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            &device_pubkey,
+        )
+        .unwrap();
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(wrap.wrap_alg),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek,
+                device_pop,
+                is_host,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(sk_owner)
+        .unwrap()
+    }
+
+    async fn open_on(
+        dir: &Path,
+        json: bool,
+        pen: Option<&str>,
+        ttl: Option<&str>,
+        max_drops: Option<u8>,
+        own_device: bool,
+    ) -> anyhow::Result<(OpenedPoboxDoor, ScriptedIo)> {
+        let mut io = io_non_int(&[]);
+        let opened =
+            Box::pin(run_pobox_open(dir, true, json, pen, ttl, max_drops, own_device, &mut io))
+                .await?;
+        Ok((opened, io))
+    }
+
+    async fn approve_on(
+        dir: &Path,
+        json: bool,
+        no_auto_renew: bool,
+        replies: &[&str],
+    ) -> anyhow::Result<(usize, ScriptedIo)> {
+        let mut io = io_non_int(replies);
+        let n =
+            Box::pin(run_pobox_approve(dir, true, json, Some("farm"), None, no_auto_renew, &mut io))
+                .await?;
+        Ok((n, io))
+    }
+
+    async fn knock_submit(
+        dir: &Path,
+        client: &RegistryClient,
+        door_key: &str,
+        handle: &str,
+        dev_name: &str,
+        wants_host: bool,
+    ) -> SubmittedKnock {
+        let mut store = ClientStore::open(dir.to_path_buf()).unwrap();
+        let kc = open_device_keychains(dir).unwrap();
+        Box::pin(submit_pobox_knock(
+            &mut store, &kc, client, door_key, handle, dev_name, wants_host, true,
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn run_knock_test(
+        dir: &Path,
+        reg_url: &Url,
+        args: KnockArgs<'_>,
+        io: &mut ScriptedIo,
+    ) -> anyhow::Result<(SubmittedKnock, KnockWaitOutcome)> {
+        Box::pin(run_pobox_knock(
+            dir,
+            true,
+            args.json,
+            args.positional,
+            args.from_stdin,
+            args.handle,
+            args.device_name,
+            args.wants_host,
+            true,  // --no-wait
+            false, // auto_service_enabled
+            Some(reg_url.clone()),
+            None,
+            None,
+            io,
+        ))
+        .await
+    }
+
+    impl LocalPenFixture {
+        fn client(&self) -> RegistryClient {
+            RegistryClient::new(self.registry_url.clone(), true).unwrap()
         }
 
-        fn write_prompt(&mut self, text: &str) -> io::Result<()> {
-            self.prompts.push_str(text);
-            Ok(())
+        fn store(&self) -> ClientStore {
+            ClientStore::open(self.owner_dir.path().to_path_buf()).unwrap()
         }
 
-        fn read_line(&mut self) -> io::Result<Option<String>> {
-            Ok(self.replies.pop_front())
+        fn kc(&self) -> DeviceKeychains {
+            open_device_keychains(self.owner_dir.path()).unwrap()
         }
 
-        fn write_output(&mut self, text: &str) -> io::Result<()> {
-            self.output.push_str(text);
-            Ok(())
+        fn gid(&self) -> GroupId {
+            self.store().find_by_slug("farm").unwrap().group_id
+        }
+
+        async fn open_join(&self, max_drops: u8) -> OpenedPoboxDoor {
+            Box::pin(open_on(
+                self.owner_dir.path(),
+                true,
+                Some("farm"),
+                Some("10m"),
+                Some(max_drops),
+                false,
+            ))
+            .await
+            .unwrap()
+            .0
+        }
+
+        async fn open_own(&self) -> (OpenedPoboxDoor, ScriptedIo) {
+            Box::pin(open_on(
+                self.owner_dir.path(),
+                false,
+                Some("farm"),
+                None,
+                None,
+                true,
+            ))
+            .await
+            .unwrap()
+        }
+
+        async fn approve(&self, json: bool, replies: &[&str]) -> anyhow::Result<(usize, ScriptedIo)> {
+            Box::pin(approve_on(self.owner_dir.path(), json, false, replies)).await
+        }
+
+        async fn enroll_member_on_door(
+            &self,
+            label: &str,
+            door_key: &str,
+            handle: &str,
+            dev_name: &str,
+        ) -> (TempStateDir, SubmittedKnock) {
+            let dir = TempStateDir::new(label);
+            let client = self.client();
+            let sub =
+                Box::pin(knock_submit(dir.path(), &client, door_key, handle, dev_name, false)).await;
+            let (n, _) = Box::pin(self.approve(false, &["y\n"])).await.unwrap();
+            assert_eq!(n, 1);
+            let mut store = ClientStore::open(dir.path().to_path_buf()).unwrap();
+            let kc = open_device_keychains(dir.path()).unwrap();
+            Box::pin(crate::ops::sync_pen_once(&mut store, &kc, "farm", None, false, true))
+                .await
+                .unwrap();
+            (dir, sub)
+        }
+
+        async fn put_signed_dir(
+            &self,
+            store: &mut ClientStore,
+            st: &AuthorityState,
+            gmk: &Gmk,
+            dir: DirectorySnapshot,
+        ) {
+            let gid = st.group_id();
+            let seq = store.get_pen(&gid).unwrap().directory_seq + 1;
+            let signed = SignedDirectorySnapshot::sign(
+                &self.sk_owner,
+                gid,
+                st.owner_epoch(),
+                st.gmk_epoch(),
+                seq,
+                gmk,
+                &dir,
+            )
+            .unwrap();
+            self.client()
+                .put_directory(&gid, &self.sk_owner, &signed.to_canonical_cbor().unwrap())
+                .await
+                .unwrap();
+            store
+                .mutate_pen_atomic(&gid, |r| {
+                    r.directory = Some(dir);
+                    r.directory_seq = seq;
+                    Ok(())
+                })
+                .unwrap();
         }
     }
 
@@ -2501,17 +2779,10 @@ mod tests {
 
     #[test]
     fn prompt_sas_confirm_and_confirm_server_enforce_strict_checks() {
-        let mut io_ok = ScriptedIo::new(&["y\n"]);
-        assert!(prompt_sas_confirm(&mut io_ok).is_ok());
-
-        let mut io_yes = ScriptedIo::new(&["YES\n"]);
-        assert!(prompt_sas_confirm(&mut io_yes).is_ok());
-
-        let mut io_bad = ScriptedIo::new(&["n\n"]);
-        assert!(prompt_sas_confirm(&mut io_bad).is_err());
-
-        let mut io_empty = ScriptedIo::new(&["\n"]);
-        assert!(prompt_sas_confirm(&mut io_empty).is_err());
+        assert!(prompt_sas_confirm(&mut io_non_int(&["y\n"])).is_ok());
+        assert!(prompt_sas_confirm(&mut io_non_int(&["YES\n"])).is_ok());
+        assert!(prompt_sas_confirm(&mut io_non_int(&["n\n"])).is_err());
+        assert!(prompt_sas_confirm(&mut io_non_int(&["\n"])).is_err());
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let sk_dev = Ed25519SecretKey::generate().unwrap();
@@ -2574,324 +2845,44 @@ mod tests {
         assert!(summary.contains("\\u{1b}"));
         assert!(summary.contains("Verify code: 123-456"));
 
-        let mut io_srv_bad = ScriptedIo::new(&["server\n"]);
-        assert!(prompt_confirm_server(&mut io_srv_bad, &drop).is_err());
-
-        let mut io_srv_ok = ScriptedIo::new(&["SERVER\n"]);
+        assert!(prompt_confirm_server(&mut io_non_int(&["server\n"]), &drop).is_err());
         assert_eq!(
-            prompt_confirm_server(&mut io_srv_ok, &drop).unwrap(),
+            prompt_confirm_server(&mut io_non_int(&["SERVER\n"]), &drop).unwrap(),
             "SERVER"
         );
-    }
-
-    struct LocalTestDir(std::path::PathBuf);
-
-    impl LocalTestDir {
-        fn new(label: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "hogman-cli-knock-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for LocalTestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct LocalPenFixture {
-        owner_dir: LocalTestDir,
-        sk_owner: Ed25519SecretKey,
-        registry_url: Url,
-        mock: std::sync::Arc<std::sync::Mutex<hogman_test_support::pobox_door_mock::MockState>>,
-        _server: tokio::task::JoinHandle<()>,
-    }
-
-    async fn setup_local_pen_fixture() -> LocalPenFixture {
-        use hogman_dag::{
-            DirectorySnapshot, GeneratedRecoveryBundle, Gmk, LogOp, MemberProfile,
-            PROTOCOL_VERSION, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
-            compute_key_commit, compute_owner_ek_hash, encrypt_directory,
-            sign_genesis_freshness_attestation, sign_pen_slug_binding, wrap_gmk,
-        };
-        use std::sync::{Arc, Mutex};
-
-        let owner_dir = LocalTestDir::new("owner");
-        let mut store = ClientStore::open(owner_dir.path().to_path_buf()).unwrap();
-        let kc = open_device_keychains(owner_dir.path()).unwrap();
-
-        let sk_owner = Ed25519SecretKey::generate().unwrap();
-        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
-            &sk_owner.public_key(),
-            WrapAlg::X25519MlKem768,
-        )
-        .unwrap();
-        let owner_kp = HybridKemKeyPair::generate().unwrap();
-        let owner_ek = owner_kp.public_key().unwrap();
-        let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
-        let gmk = Gmk::generate().unwrap();
-
-        let master_seed = load_or_init_master_seed(&kc).unwrap();
-        let sk_owner_dev = derive_pen_transport_key(&master_seed, &group_id);
-        let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
-        let owner_dev_ek = owner_dev_kem.public_key().unwrap();
-        let owner_dev_pop = sign_device_pop(&sk_owner_dev, &group_id, &owner_dev_ek).unwrap();
-        let owner_wrap = wrap_gmk(
-            &gmk,
-            &owner_dev_ek,
-            &group_id,
-            1,
-            1,
-            &sk_owner_dev.public_key(),
-        )
-        .unwrap();
-        let rec_wrap = wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery).unwrap();
-
-        let mut dir_snap = DirectorySnapshot {
-            pen_name: "farm".to_owned(),
-            pen_slug: "farm".to_owned(),
-            owner_ek: Some(owner_ek),
-            allowed_relay_urls: vec!["https://relay.example".to_owned()],
-            pen_slug_binding: Some(sign_pen_slug_binding(&sk_owner, group_id, 1, "farm").unwrap()),
-            ..Default::default()
-        };
-        dir_snap.members.insert(
-            sk_owner_dev.public_key(),
-            MemberProfile {
-                handle: "owner".to_owned(),
-                device_name: "owner-box".to_owned(),
-                member_id: None,
-            },
-        );
-        let enc_dir =
-            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap).unwrap();
-
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(owner_wrap.wrap_alg),
-            op: LogOp::Genesis(Box::new(hogman_dag::GenesisOp {
-                pk_owner: sk_owner.public_key(),
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rb.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rb.ek_recovery,
-                enc_dk_recovery: rb.enc_dk_recovery,
-                initial_device_pubkey: sk_owner_dev.public_key(),
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: owner_dev_ek,
-                initial_device_pop: owner_dev_pop,
-                initial_device_is_host: false,
-                initial_device_wrap: owner_wrap,
-                recovery_wrap: rec_wrap,
-                key_commit: hogman_dag::compute_key_commit(&group_id, 1, 1, &gmk),
-                directory: enc_dir,
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: sign_genesis_freshness_attestation(
-                    &rb.sk_recovery,
-                    group_id,
-                    crate::ops::unix_now_secs() - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: Some(owner_ek_hash),
-            })),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-        let state = hogman_dag::AuthorityState::from_genesis(genesis.clone()).unwrap();
-        let signed_dir =
-            SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &dir_snap).unwrap();
-        let mock = Arc::new(Mutex::new(hogman_test_support::pobox_door_mock::MockState {
-            entries: vec![(1, genesis)],
-            directory_cbor: Some(signed_dir.to_canonical_cbor().unwrap()),
-            ..Default::default()
-        }));
-        let (registry_url, server) =
-            hogman_test_support::pobox_door_mock::spawn_mock_registry(Arc::clone(&mock)).await;
-
-        let mut rec = crate::state::PenClientRecord::new_active(
-            group_id,
-            state.genesis_hash(),
-            "farm".to_owned(),
-            crate::cli::DEFAULT_PEN_APEX.to_owned(),
-            sk_owner_dev.public_key(),
-            sk_owner.public_key(),
-            rb.pk_recovery,
-            1,
-            1,
-            1,
-            state.head_seq(),
-            state.head_hash(),
-            registry_url.clone(),
-            vec![Url::parse("https://relay.example").unwrap()],
-            Some(dir_snap),
-        );
-        rec.owner_signed_relay_urls = vec![Url::parse("https://relay.example").unwrap()];
-        rec.directory_seq = 1;
-        rec.record_verified_authority_head(&state);
-        store.upsert_pen(rec).unwrap();
-        store.save_pen_authority_log(&state).unwrap();
-        crate::ops::store_owner_secret_key(&kc, group_id, &sk_owner).unwrap();
-        crate::ops::store_owner_kem_keypair(&kc, group_id, &owner_kp).unwrap();
-        crate::ops::store_pen_gmk(&kc, group_id, &gmk).unwrap();
-        crate::ops::store_device_hybrid_kem(&kc, group_id, &owner_dev_kem).unwrap();
-
-        let _ = compute_key_commit;
-        LocalPenFixture {
-            owner_dir,
-            sk_owner,
-            registry_url,
-            mock,
-            _server: server,
-        }
     }
 
     #[tokio::test]
     async fn approve_streams_past_max_drops_without_closing_and_acks_stale_or_invalid_drops() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(2),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let client = fx.client();
+        let opened = fx.open_join(2).await;
         let door_hex = hex::encode(opened.door_id);
 
-        let j1_dir = LocalTestDir::new("j1");
-        let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
-        let j1_kc = open_device_keychains(j1_dir.path()).unwrap();
-        let k1 = submit_pobox_knock(
-            &mut j1_store,
-            &j1_kc,
-            &client,
-            &opened.door_key,
-            "bob",
-            "bob-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-
-        let j2_dir = LocalTestDir::new("j2");
-        let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
-        let j2_kc = open_device_keychains(j2_dir.path()).unwrap();
-        let _k2 = submit_pobox_knock(
-            &mut j2_store,
-            &j2_kc,
-            &client,
-            &opened.door_key,
-            "mallory",
-            "mal-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let j1_dir = TempStateDir::new("k-j1");
+        let k1 = knock_submit(j1_dir.path(), &client, &opened.door_key, "bob", "bob-box", false).await;
+        let j2_dir = TempStateDir::new("k-j2");
+        let _k2 = knock_submit(j2_dir.path(), &client, &opened.door_key, "mallory", "mal-box", false).await;
 
         // Buffer is full (2/2): first run approves bob (`y`), skips mallory (`n`).
-        // Bob's drop is acked so buffer drops to 1/2, and the door stays open.
-        let mut app_io1 = ScriptedIo::new(&["y", "n"]);
-        let count1 = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut app_io1,
-        )
-        .await
-        .unwrap();
+        let (count1, app_io1) = fx.approve(false, &["y", "n"]).await.unwrap();
         assert_eq!(count1, 1);
-        assert!(
-            app_io1
-                .prompts
-                .contains(&format!("Verify code: {}", k1.sas))
-        );
-        assert!(app_io1.output.contains("Approved 'bob'"));
-        assert!(app_io1.prompts.contains("Skipped join request"));
-        let kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+        assert!(app_io1.prompts().contains(&format!("Verify code: {}", k1.sas)));
+        assert!(app_io1.outputs().contains("Approved 'bob'"));
+        assert!(app_io1.prompts().contains("Skipped join request"));
+        let kc = fx.kc();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
-        assert_eq!(
-            fx.mock
-                .lock()
-                .unwrap()
-                .doors
-                .get(&door_hex)
-                .unwrap()
-                .1
-                .len(),
-            1
-        );
+        assert_eq!(fx.mock.lock().unwrap().doors[&door_hex].1.len(), 1);
 
         // Submit 3rd drop (carol) into the freed slot (2/2 pending).
-        let j3_dir = LocalTestDir::new("j3");
-        let mut j3_store = ClientStore::open(j3_dir.path().to_path_buf()).unwrap();
-        let j3_kc = open_device_keychains(j3_dir.path()).unwrap();
-        let k3 = submit_pobox_knock(
-            &mut j3_store,
-            &j3_kc,
-            &client,
-            &opened.door_key,
-            "carol",
-            "carol-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let j3_dir = TempStateDir::new("k-j3");
+        let k3 = knock_submit(j3_dir.path(), &client, &opened.door_key, "carol", "carol-box", false).await;
 
-        // Re-run: mallory skipped (`n`), carol approved (`yes`) -> carol acked, multi-drop door
-        // MUST NOT auto-close!
-        let mut app_io2 = ScriptedIo::new(&["n", "yes"]);
-        let count2 = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut app_io2,
-        )
-        .await
-        .unwrap();
+        let (count2, app_io2) = fx.approve(false, &["n", "yes"]).await.unwrap();
         assert_eq!(count2, 1);
-        assert!(
-            app_io2
-                .prompts
-                .contains(&format!("Verify code: {}", k3.sas))
-        );
-        assert!(app_io2.output.contains("Approved 'carol'"));
-        assert!(!app_io2.output.contains("Approved 'bob'"));
+        assert!(app_io2.prompts().contains(&format!("Verify code: {}", k3.sas)));
+        assert!(app_io2.outputs().contains("Approved 'carol'"));
+        assert!(!app_io2.outputs().contains("Approved 'bob'"));
         assert!(
             load_door_secret(&kc, &opened.door_id).unwrap().is_some(),
             "multi-device door (max_drops=2) must NOT auto-close"
@@ -2899,138 +2890,46 @@ mod tests {
         assert!(fx.mock.lock().unwrap().close_calls.is_empty());
 
         // Submit 4th drop (dave) proving > max_drops (2) can stream through the same door!
-        let j4_dir = LocalTestDir::new("j4");
-        let mut j4_store = ClientStore::open(j4_dir.path().to_path_buf()).unwrap();
-        let j4_kc = open_device_keychains(j4_dir.path()).unwrap();
-        let _k4 = submit_pobox_knock(
-            &mut j4_store,
-            &j4_kc,
-            &client,
-            &opened.door_key,
-            "dave",
-            "dave-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let mut app_io3 = ScriptedIo::new(&["n", "y"]);
-        let count3 = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut app_io3,
-        )
-        .await
-        .unwrap();
+        let j4_dir = TempStateDir::new("k-j4");
+        let _k4 = knock_submit(j4_dir.path(), &client, &opened.door_key, "dave", "dave-box", false).await;
+        let (count3, app_io3) = fx.approve(false, &["n", "y"]).await.unwrap();
         assert_eq!(count3, 1);
-        assert!(app_io3.output.contains("Approved 'dave'"));
+        assert!(app_io3.outputs().contains("Approved 'dave'"));
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
 
         // Inject an invalid raw drop alongside mallory -> run_pobox_approve acks the invalid drop.
         let invalid_raw = b"corrupt-drop-payload".to_vec();
         let invalid_id = hogman_dag::pobox::compute_door_drop_id(&invalid_raw);
-        fx.mock
-            .lock()
-            .unwrap()
-            .doors
-            .get_mut(&door_hex)
-            .unwrap()
-            .1
-            .push(invalid_raw);
-        let mut app_io4 = ScriptedIo::new(&["n"]);
-        let count4 = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut app_io4,
-        )
-        .await
-        .unwrap();
+        fx.mock.lock().unwrap().doors.get_mut(&door_hex).unwrap().1.push(invalid_raw);
+        let (count4, _) = fx.approve(false, &["n"]).await.unwrap();
         assert_eq!(count4, 0);
-        assert!(
-            fx.mock
-                .lock()
-                .unwrap()
-                .acked_door_drops
-                .contains(&invalid_id)
-        );
-        assert_eq!(
-            fx.mock
-                .lock()
-                .unwrap()
-                .doors
-                .get(&door_hex)
-                .unwrap()
-                .1
-                .len(),
-            1
-        );
+        assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&invalid_id));
+        assert_eq!(fx.mock.lock().unwrap().doors[&door_hex].1.len(), 1);
     }
 
     #[tokio::test]
     async fn single_use_door_prints_single_use_and_auto_closes_on_approval() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(1),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let client = fx.client();
+        let (opened, open_io) =
+            open_on(fx.owner_dir.path(), false, Some("farm"), Some("10m"), Some(1), false)
+                .await
+                .unwrap();
         assert_eq!(opened.max_drops, 1);
         assert!(
-            open_io.output.contains("auto-closes in 10m, single-use"),
+            open_io.outputs().contains("auto-closes in 10m, single-use"),
             "unexpected open output: {}",
-            open_io.output
+            open_io.outputs()
         );
 
-        let j_dir = LocalTestDir::new("single-use-j");
-        let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
-        let j_kc = open_device_keychains(j_dir.path()).unwrap();
-        let _k = submit_pobox_knock(
-            &mut j_store,
-            &j_kc,
-            &client,
-            &opened.door_key,
-            "erin",
-            "erin-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let j_dir = TempStateDir::new("k-single");
+        let _k = knock_submit(j_dir.path(), &client, &opened.door_key, "erin", "erin-box", false).await;
 
         fx.mock.lock().unwrap().event_log.clear();
         fx.mock.lock().unwrap().acked_door_drops.clear();
-        let mut app_io = ScriptedIo::new(&["y"]);
-        let count = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut app_io,
-        )
-        .await
-        .unwrap();
+        let (count, _) = fx.approve(false, &["y"]).await.unwrap();
         assert_eq!(count, 1);
-        let kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-        assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_none());
+        assert!(load_door_secret(&fx.kc(), &opened.door_id).unwrap().is_none());
         let st = fx.mock.lock().unwrap();
         assert_eq!(st.close_calls, vec![hex::encode(opened.door_id)]);
         assert!(
@@ -3038,81 +2937,31 @@ mod tests {
             "single-use max_drops=1 approval must close door directly without calling POST /drops/ack first: {:?}",
             st.event_log
         );
-        assert_eq!(
-            st.event_log,
-            vec!["append_entry", "put_directory", "close_door"]
-        );
+        assert_eq!(st.event_log, vec!["append_entry", "put_directory", "close_door"]);
     }
 
     #[tokio::test]
     async fn approve_owner_handle_collision_warns_requires_confirm_and_forces_non_host() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let client = fx.client();
+        let opened = fx.open_join(5).await;
 
-        let j_dir = LocalTestDir::new("owner-collision");
-        let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
-        let j_kc = open_device_keychains(j_dir.path()).unwrap();
-        let k = submit_pobox_knock(
-            &mut j_store,
-            &j_kc,
-            &client,
-            &opened.door_key,
-            "owner",
-            "owner-laptop",
-            true, // requests SERVER role!
-            true,
-        )
-        .await
-        .unwrap();
+        let j_dir = TempStateDir::new("k-owncol");
+        let k = knock_submit(j_dir.path(), &client, &opened.door_key, "owner", "owner-laptop", true).await;
 
         // Wrong OWNER-HANDLE confirmation skips drop.
-        let mut io_skip = ScriptedIo::new(&["y", "nope"]);
-        let skipped = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            None,
-            false,
-            &mut io_skip,
-        )
-        .await
-        .unwrap();
+        let (skipped, io_skip) = fx.approve(true, &["y", "nope"]).await.unwrap();
         assert_eq!(skipped, 0);
-        assert!(io_skip.prompts.contains(&format!("Verify code: {}", k.sas)));
-        assert!(io_skip.prompts.contains("WARNING"));
-        assert!(io_skip.prompts.contains("OWNER-HANDLE"));
-        assert!(!io_skip.prompts.contains("Type SERVER"));
+        assert!(io_skip.prompts().contains(&format!("Verify code: {}", k.sas)));
+        assert!(io_skip.prompts().contains("WARNING"));
+        assert!(io_skip.prompts().contains("OWNER-HANDLE"));
+        assert!(!io_skip.prompts().contains("Type SERVER"));
 
         // Exact OWNER-HANDLE approves with is_host == false (SERVER prompt never shown).
-        let mut io_ok = ScriptedIo::new(&["y", "OWNER-HANDLE"]);
-        let ok = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            None,
-            false,
-            &mut io_ok,
-        )
-        .await
-        .unwrap();
+        let (ok, io_ok) = fx.approve(true, &["y", "OWNER-HANDLE"]).await.unwrap();
         assert_eq!(ok, 1);
-        assert!(!io_ok.prompts.contains("Type SERVER"));
-        let approved: serde_json::Value = serde_json::from_str(&io_ok.output).unwrap();
+        assert!(!io_ok.prompts().contains("Type SERVER"));
+        let approved: serde_json::Value = serde_json::from_str(io_ok.outputs()).unwrap();
         assert_eq!(approved["is_host"], false);
         assert_eq!(approved["handle"], "owner");
         assert_eq!(approved["sas"], k.sas);
@@ -3121,24 +2970,12 @@ mod tests {
     #[tokio::test]
     async fn close_pobox_door_wipes_local_secret_and_closes_remote() {
         let fx = setup_local_pen_fixture().await;
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let opened = fx.open_join(5).await;
         let door_hex = hex::encode(opened.door_id);
-        let kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+        let kc = fx.kc();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
 
-        let mut close_io = ScriptedIo::new(&[]);
+        let mut close_io = io_non_int(&[]);
         let closed = run_pobox_close(
             fx.owner_dir.path(),
             true,
@@ -3153,193 +2990,99 @@ mod tests {
         assert!(closed);
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_none());
         assert!(fx.mock.lock().unwrap().close_calls.contains(&door_hex));
-        let v: serde_json::Value = serde_json::from_str(&close_io.output).unwrap();
+        let v: serde_json::Value = serde_json::from_str(close_io.outputs()).unwrap();
         assert_eq!(v["closed"], true);
         assert_eq!(v["door_id"], door_hex);
-
-        // Sanity: sk_owner still untouched.
         assert_eq!(fx.sk_owner.public_key(), fx.sk_owner.public_key());
     }
 
     #[tokio::test]
     async fn knock_json_emits_sas_to_stderr_before_polling_and_supports_no_wait() {
         let fx = setup_local_pen_fixture().await;
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let opened = fx.open_join(5).await;
 
         fx.mock.lock().unwrap().probe_calls = 0;
-        let joiner_dir = LocalTestDir::new("json-nowait");
-        let mut knock_io = ScriptedIo::new(&[&format!("  {}  \n", &*opened.door_key)]);
-        let (submitted, outcome) = run_pobox_knock(
+        let joiner_dir = TempStateDir::new("k-nowait");
+        let mut knock_io = io_non_int(&[&format!("  {}  \n", &*opened.door_key)]);
+        let (submitted, outcome) = run_knock_test(
             joiner_dir.path(),
-            true,
-            true,
-            None,
-            true, // --stdin
-            Some("dave"),
-            Some("dave-box"),
-            false,
-            true,  // --no-wait
-            false, // auto_service_enabled
-            Some(fx.registry_url.clone()),
-            None,
-            None,
+            &fx.registry_url,
+            KnockArgs {
+                json: true,
+                from_stdin: true,
+                handle: Some("dave"),
+                device_name: Some("dave-box"),
+                ..Default::default()
+            },
             &mut knock_io,
         )
         .await
         .unwrap();
         assert_eq!(outcome, KnockWaitOutcome::TimedOut);
-        assert!(
-            knock_io
-                .prompts
-                .contains(&format!("Verification code: {}\n", submitted.sas))
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&knock_io.output).unwrap();
+        assert!(knock_io.prompts().contains(&format!("Verification code: {}\n", submitted.sas)));
+        let parsed: serde_json::Value = serde_json::from_str(knock_io.outputs()).unwrap();
         assert_eq!(parsed["outcome"], "waiting_for_approval");
         assert_eq!(parsed["sas"], submitted.sas);
         assert_eq!(parsed["device_pubkey"], submitted.device_pubkey.to_hex());
-        // With --no-wait, probe_pen_exists must never have been called.
         assert_eq!(fx.mock.lock().unwrap().probe_calls, 0);
     }
 
     #[tokio::test]
     async fn approve_backfill_refusal_skips_instead_of_aborting_remaining_drops() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let client = fx.client();
+        let opened = fx.open_join(5).await;
 
-        // First joiner ("alice") knocks, then gets added to Layer-0 ONLY (with a colliding
-        // handle already owned by another active device) so backfill fails closed.
-        let j1_dir = LocalTestDir::new("bf-j1");
-        let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
-        let j1_kc = open_device_keychains(j1_dir.path()).unwrap();
-        let k1 = submit_pobox_knock(
-            &mut j1_store,
-            &j1_kc,
-            &client,
-            &opened.door_key,
-            "alice",
-            "alice-bad",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let j1_dir = TempStateDir::new("k-bf1");
+        let k1 = knock_submit(j1_dir.path(), &client, &opened.door_key, "alice", "alice-bad", false).await;
 
-        // Add k1's device to Layer-0 without adding it to directory snapshot, and add a
-        // separate active member claiming "alice" so backfill hits handle collision refusal.
-        let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-        let gid = owner_store.list_pens()[0].group_id;
+        let mut owner_store = fx.store();
+        let owner_kc = fx.kc();
+        let gid = fx.gid();
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
         let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
 
-        let alice_real_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
-        let alice_real_kp = hogman_dag::HybridKemKeyPair::generate().unwrap();
-        let alice_real_ek = alice_real_kp.public_key().unwrap();
-        let alice_real_pop =
-            hogman_dag::sign_device_pop(&alice_real_sk, &gid, &alice_real_ek).unwrap();
-        let alice_real_wrap = hogman_dag::wrap_gmk(
+        let alice_real_sk = Ed25519SecretKey::generate().unwrap();
+        let alice_real_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let alice_real_pop = sign_device_pop(&alice_real_sk, &gid, &alice_real_ek).unwrap();
+        let add_real = sign_add_device_entry(
+            &state,
+            &fx.sk_owner,
             &gmk,
-            &alice_real_ek,
-            &gid,
-            1,
-            1,
-            &alice_real_sk.public_key(),
-        )
-        .unwrap();
-        let add_real = hogman_dag::UnsignedLogEntry {
-            protocol_version: hogman_dag::PROTOCOL_VERSION,
-            group_id: gid,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: fx.sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: hogman_dag::SigAlg::Ed25519,
-            wrap_alg: Some(alice_real_wrap.wrap_alg),
-            op: hogman_dag::LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
-                device_pubkey: alice_real_sk.public_key(),
-                device_key_alg: hogman_dag::SigAlg::Ed25519,
-                device_ek: alice_real_ek,
-                device_pop: alice_real_pop,
-                is_host: false,
-                device_wrap: alice_real_wrap,
-            })),
-        }
-        .sign(&fx.sk_owner)
-        .unwrap();
+            alice_real_sk.public_key(),
+            alice_real_ek,
+            alice_real_pop,
+            false,
+        );
         state.apply_entry(add_real.clone(), None).unwrap();
 
-        // Add k1's device to Layer-0 ONLY (missing from directory).
         let batch = fetch_and_verify_door_drops(&owner_kc, &client, &fx.sk_owner, &opened.door_id)
             .await
             .unwrap();
         let drop1 = &batch.drops[0];
-        let k1_wrap =
-            hogman_dag::wrap_gmk(&gmk, &drop1.knock.ek_device, &gid, 1, 1, &k1.device_pubkey)
-                .unwrap();
-        let add_k1 = hogman_dag::UnsignedLogEntry {
-            protocol_version: hogman_dag::PROTOCOL_VERSION,
-            group_id: gid,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: fx.sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: hogman_dag::SigAlg::Ed25519,
-            wrap_alg: Some(k1_wrap.wrap_alg),
-            op: hogman_dag::LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
-                device_pubkey: k1.device_pubkey,
-                device_key_alg: hogman_dag::SigAlg::Ed25519,
-                device_ek: drop1.knock.ek_device.clone(),
-                device_pop: drop1.knock.device_pop,
-                is_host: false,
-                device_wrap: k1_wrap,
-            })),
-        }
-        .sign(&fx.sk_owner)
-        .unwrap();
+        let add_k1 = sign_add_device_entry(
+            &state,
+            &fx.sk_owner,
+            &gmk,
+            k1.device_pubkey,
+            drop1.knock.ek_device.clone(),
+            drop1.knock.device_pop,
+            false,
+        );
         state.apply_entry(add_k1.clone(), None).unwrap();
         owner_store.save_pen_authority_log(&state).unwrap();
 
         let mut dir_snap = owner_store.list_pens()[0].directory.clone().unwrap();
         dir_snap.members.insert(
             alice_real_sk.public_key(),
-            hogman_dag::MemberProfile {
+            MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "alice-real".to_owned(),
                 member_id: None,
             },
         );
         let signed_dir =
-            hogman_dag::SignedDirectorySnapshot::sign(&fx.sk_owner, gid, 1, 1, 2, &gmk, &dir_snap)
-                .unwrap();
+            SignedDirectorySnapshot::sign(&fx.sk_owner, gid, 1, 1, 2, &gmk, &dir_snap).unwrap();
         {
             let mut m = fx.mock.lock().unwrap();
             m.entries.push((add_real.body.seq, add_real));
@@ -3347,506 +3090,147 @@ mod tests {
             m.directory_cbor = Some(signed_dir.to_canonical_cbor().unwrap());
         }
 
-        // Second joiner ("carol") knocks behind the broken drop.
-        let j2_dir = LocalTestDir::new("bf-j2");
-        let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
-        let j2_kc = open_device_keychains(j2_dir.path()).unwrap();
-        let k2 = submit_pobox_knock(
-            &mut j2_store,
-            &j2_kc,
-            &client,
-            &opened.door_key,
-            "carol",
-            "carol-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let j2_dir = TempStateDir::new("k-bf2");
+        let k2 = knock_submit(j2_dir.path(), &client, &opened.door_key, "carol", "carol-box", false).await;
 
-        let mut app_io = ScriptedIo::new(&["y"]);
-        let approved = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut app_io,
-        )
-        .await
-        .unwrap();
-        assert!(app_io.prompts.contains(&format!("Verify code: {}", k2.sas)));
+        let (approved, app_io) = fx.approve(false, &["y"]).await.unwrap();
+        assert!(app_io.prompts().contains(&format!("Verify code: {}", k2.sas)));
         assert_eq!(approved, 1);
-        assert!(app_io.prompts.contains("skipping directory backfill"));
-        assert!(app_io.output.contains("Approved 'carol'"));
+        assert!(app_io.prompts().contains("skipping directory backfill"));
+        assert!(app_io.outputs().contains("Approved 'carol'"));
     }
 
     #[tokio::test]
     async fn approve_owner_handle_crash_backfill_recovers_after_fresh_confirmation() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let client = fx.client();
+        let opened = fx.open_join(5).await;
 
-        // Owner's new laptop knocks under handle "owner" (wants_host=false).
-        let j_dir = LocalTestDir::new("owner-crash-bf");
-        let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
-        let j_kc = open_device_keychains(j_dir.path()).unwrap();
-        let k = submit_pobox_knock(
-            &mut j_store,
-            &j_kc,
-            &client,
-            &opened.door_key,
-            "owner",
-            "owner-laptop",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
+        let j_dir = TempStateDir::new("k-ownbf");
+        let k = knock_submit(j_dir.path(), &client, &opened.door_key, "owner", "owner-laptop", false).await;
 
-        // Simulate crash between AddDevice and PUT /directory.
-        let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-        let gid = owner_store.list_pens()[0].group_id;
+        let mut owner_store = fx.store();
+        let owner_kc = fx.kc();
+        let gid = fx.gid();
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
         let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
         let batch = fetch_and_verify_door_drops(&owner_kc, &client, &fx.sk_owner, &opened.door_id)
             .await
             .unwrap();
         let drop = &batch.drops[0];
-        let wrap = hogman_dag::wrap_gmk(&gmk, &drop.knock.ek_device, &gid, 1, 1, &k.device_pubkey)
-            .unwrap();
-        let add_entry = hogman_dag::UnsignedLogEntry {
-            protocol_version: hogman_dag::PROTOCOL_VERSION,
-            group_id: gid,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: fx.sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: hogman_dag::SigAlg::Ed25519,
-            wrap_alg: Some(wrap.wrap_alg),
-            op: hogman_dag::LogOp::AddDevice(Box::new(hogman_dag::AddDeviceOp {
-                device_pubkey: k.device_pubkey,
-                device_key_alg: hogman_dag::SigAlg::Ed25519,
-                device_ek: drop.knock.ek_device.clone(),
-                device_pop: drop.knock.device_pop,
-                is_host: false,
-                device_wrap: wrap,
-            })),
-        }
-        .sign(&fx.sk_owner)
-        .unwrap();
+        let add_entry = sign_add_device_entry(
+            &state,
+            &fx.sk_owner,
+            &gmk,
+            k.device_pubkey,
+            drop.knock.ek_device.clone(),
+            drop.knock.device_pop,
+            false,
+        );
         state.apply_entry(add_entry.clone(), None).unwrap();
         owner_store.save_pen_authority_log(&state).unwrap();
-        fx.mock
-            .lock()
-            .unwrap()
-            .entries
-            .push((add_entry.body.seq, add_entry));
+        fx.mock.lock().unwrap().entries.push((add_entry.body.seq, add_entry));
 
-        // Mismatched confirmation skips without inserting.
-        let mut io_skip = ScriptedIo::new(&["nope"]);
-        let count_skip = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut io_skip,
-        )
-        .await
-        .unwrap();
+        let (count_skip, io_skip) = fx.approve(false, &["nope"]).await.unwrap();
         assert_eq!(count_skip, 0);
-        assert!(io_skip.prompts.contains("OWNER-HANDLE"));
-        assert!(io_skip.prompts.contains("skipping backfill"));
+        assert!(io_skip.prompts().contains("OWNER-HANDLE"));
+        assert!(io_skip.prompts().contains("skipping backfill"));
 
-        // Fresh OWNER-HANDLE confirmation completes backfill cleanly.
-        let mut io_ok = ScriptedIo::new(&["OWNER-HANDLE"]);
-        let count_ok = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut io_ok,
-        )
-        .await
-        .unwrap();
+        let (count_ok, io_ok) = fx.approve(false, &["OWNER-HANDLE"]).await.unwrap();
         assert_eq!(count_ok, 0);
-        assert!(
-            io_ok
-                .output
-                .contains("Backfilled directory entry for 'owner'")
-        );
+        assert!(io_ok.outputs().contains("Backfilled directory entry for 'owner'"));
 
-        // Verify directory now contains the device.
-        let mut owner_store2 = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        let mut owner_store2 = fx.store();
         let state2 = owner_store2.load_pen_authority_log(&gid).unwrap().unwrap();
-        let hydrated = load_or_hydrate_directory(
-            &owner_store2,
-            &owner_kc,
-            &state2,
-            Some(&client),
-            &fx.sk_owner,
-        )
-        .await
-        .unwrap();
+        let hydrated =
+            load_or_hydrate_directory(&owner_store2, &owner_kc, &state2, Some(&client), &fx.sk_owner)
+                .await
+                .unwrap();
         let profile = hydrated.snapshot.members.get(&k.device_pubkey).unwrap();
         assert_eq!(profile.handle, "owner");
         assert_eq!(profile.device_name, "owner-laptop");
-    }
-
-    async fn add_extra_pen_to_fixture(
-        state_dir: &std::path::Path,
-        slug: &str,
-    ) -> (
-        std::sync::Arc<std::sync::Mutex<hogman_test_support::pobox_door_mock::MockState>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use hogman_dag::{
-            CanonicalCbor, DirectorySnapshot, GeneratedRecoveryBundle, Gmk, LogOp, MemberProfile,
-            PROTOCOL_VERSION, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
-            compute_owner_ek_hash, encrypt_directory, sign_genesis_freshness_attestation,
-            sign_pen_slug_binding, wrap_gmk,
-        };
-        use std::sync::{Arc, Mutex};
-
-        let mut store = ClientStore::open(state_dir.to_path_buf()).unwrap();
-        let kc = open_device_keychains(state_dir).unwrap();
-        let sk_owner = Ed25519SecretKey::generate().unwrap();
-        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
-            &sk_owner.public_key(),
-            WrapAlg::X25519MlKem768,
-        )
-        .unwrap();
-        let owner_kp = HybridKemKeyPair::generate().unwrap();
-        let owner_ek = owner_kp.public_key().unwrap();
-        let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
-        let gmk = Gmk::generate().unwrap();
-        let master = load_or_init_master_seed(&kc).unwrap();
-        let sk_owner_dev = derive_pen_transport_key(&master, &group_id);
-        let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
-        let owner_dev_ek = owner_dev_kem.public_key().unwrap();
-        let owner_dev_pop = sign_device_pop(&sk_owner_dev, &group_id, &owner_dev_ek).unwrap();
-        let owner_wrap = wrap_gmk(
-            &gmk,
-            &owner_dev_ek,
-            &group_id,
-            1,
-            1,
-            &sk_owner_dev.public_key(),
-        )
-        .unwrap();
-        let rec_wrap = wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery).unwrap();
-        let mut dir_snap = DirectorySnapshot {
-            pen_name: slug.to_owned(),
-            pen_slug: slug.to_owned(),
-            owner_ek: Some(owner_ek),
-            allowed_relay_urls: vec!["https://relay.example".to_owned()],
-            pen_slug_binding: Some(sign_pen_slug_binding(&sk_owner, group_id, 1, slug).unwrap()),
-            ..Default::default()
-        };
-        dir_snap.members.insert(
-            sk_owner_dev.public_key(),
-            MemberProfile {
-                handle: "owner".to_owned(),
-                device_name: "owner-box".to_owned(),
-                member_id: None,
-            },
-        );
-        let enc_dir =
-            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap).unwrap();
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(owner_wrap.wrap_alg),
-            op: LogOp::Genesis(Box::new(hogman_dag::GenesisOp {
-                pk_owner: sk_owner.public_key(),
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rb.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rb.ek_recovery,
-                enc_dk_recovery: rb.enc_dk_recovery,
-                initial_device_pubkey: sk_owner_dev.public_key(),
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: owner_dev_ek,
-                initial_device_pop: owner_dev_pop,
-                initial_device_is_host: false,
-                initial_device_wrap: owner_wrap,
-                recovery_wrap: rec_wrap,
-                key_commit: hogman_dag::compute_key_commit(&group_id, 1, 1, &gmk),
-                directory: enc_dir,
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: sign_genesis_freshness_attestation(
-                    &rb.sk_recovery,
-                    group_id,
-                    unix_now_secs() - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: Some(owner_ek_hash),
-            })),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-        let state = hogman_dag::AuthorityState::from_genesis(genesis.clone()).unwrap();
-        let signed_dir =
-            SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &dir_snap).unwrap();
-        let mock = Arc::new(Mutex::new(hogman_test_support::pobox_door_mock::MockState {
-            entries: vec![(1, genesis)],
-            directory_cbor: Some(signed_dir.to_canonical_cbor().unwrap()),
-            ..Default::default()
-        }));
-        let (registry_url, server) =
-            hogman_test_support::pobox_door_mock::spawn_mock_registry(Arc::clone(&mock)).await;
-
-        let mut rec = crate::state::PenClientRecord::new_active(
-            group_id,
-            state.genesis_hash(),
-            slug.to_owned(),
-            crate::cli::DEFAULT_PEN_APEX.to_owned(),
-            sk_owner_dev.public_key(),
-            sk_owner.public_key(),
-            rb.pk_recovery,
-            1,
-            1,
-            1,
-            state.head_seq(),
-            state.head_hash(),
-            registry_url,
-            vec![Url::parse("https://relay.example").unwrap()],
-            Some(dir_snap),
-        );
-        rec.owner_signed_relay_urls = vec![Url::parse("https://relay.example").unwrap()];
-        rec.directory_seq = 1;
-        rec.record_verified_authority_head(&state);
-        store.upsert_pen(rec).unwrap();
-        store.save_pen_authority_log(&state).unwrap();
-        crate::ops::store_owner_secret_key(&kc, group_id, &sk_owner).unwrap();
-        crate::ops::store_owner_kem_keypair(&kc, group_id, &owner_kp).unwrap();
-        crate::ops::store_pen_gmk(&kc, group_id, &gmk).unwrap();
-        crate::ops::store_device_hybrid_kem(&kc, group_id, &owner_dev_kem).unwrap();
-        (mock, server)
     }
 
     #[tokio::test]
     async fn open_defaults_to_1h_enforces_single_door_per_pen_and_reopens_after_close_or_expiry() {
         let fx = setup_local_pen_fixture().await;
         let before = unix_now_secs();
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let (opened, open_io) =
+            open_on(fx.owner_dir.path(), false, Some("farm"), None, None, false).await.unwrap();
         assert!(
             opened.expires_at_unix >= before + 3_590 && opened.expires_at_unix <= before + 3_620,
             "default TTL must be 1h (3600s)"
         );
         assert_eq!(opened.max_drops, 100);
-        assert!(
-            open_io
-                .output
-                .contains("auto-closes in 1h, up to 100 pending")
-        );
-        assert!(open_io.output.contains("hogman close"));
+        assert!(open_io.outputs().contains("auto-closes in 1h, up to 100 pending"));
+        assert!(open_io.outputs().contains("hogman close"));
 
-        // Second open on same pen while first door is live MUST fail cleanly.
-        let mut dup_io = ScriptedIo::new(&[]);
-        let err = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            false,
-            &mut dup_io,
-        )
-        .await
-        .expect_err("duplicate open must be rejected while door is live");
+        let err = open_on(fx.owner_dir.path(), false, Some("farm"), None, None, false)
+            .await
+            .expect_err("duplicate open must be rejected while door is live");
         assert!(err.to_string().contains("already has an open door"));
 
-        // If the remote door vanished (expired/closed remotely), open sweeps stale local secret
-        // and opens a fresh door cleanly.
         fx.mock.lock().unwrap().doors.clear();
-        let mut reopen_io = ScriptedIo::new(&[]);
-        let reopened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            false,
-            &mut reopen_io,
-        )
-        .await
-        .unwrap();
+        let (reopened, _) =
+            open_on(fx.owner_dir.path(), false, Some("farm"), None, None, false).await.unwrap();
         assert_ne!(reopened.door_id, opened.door_id);
 
-        // Bare `hogman close` with 1 open pen closes it with zero args.
-        let mut bare_close_io = ScriptedIo::new(&[]);
-        let closed = run_pobox_close(
-            fx.owner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            &mut bare_close_io,
-        )
-        .await
-        .unwrap();
+        let mut bare_close_io = io_non_int(&[]);
+        let closed = run_pobox_close(fx.owner_dir.path(), true, false, None, false, None, &mut bare_close_io)
+            .await
+            .unwrap();
         assert!(closed);
-        assert!(bare_close_io.output.contains("Closed door for pen 'farm'"));
+        assert!(bare_close_io.outputs().contains("Closed door for pen 'farm'"));
         assert!(fx.mock.lock().unwrap().doors.is_empty());
     }
 
     #[tokio::test]
     async fn bare_close_with_multiple_open_pens_prompts_interactively_and_fails_closed_otherwise() {
         let fx = setup_local_pen_fixture().await;
-        let (mock_alpha, srv_alpha) = add_extra_pen_to_fixture(fx.owner_dir.path(), "alpha").await;
-        let (mock_zebra, srv_zebra) = add_extra_pen_to_fixture(fx.owner_dir.path(), "zebra").await;
+        let (_, _, mock_alpha, srv_alpha) = seed_pen_in_dir(fx.owner_dir.path(), "alpha").await;
+        let (_, _, mock_zebra, srv_zebra) = seed_pen_in_dir(fx.owner_dir.path(), "zebra").await;
 
-        // Open a door on all 3 pens: alpha, farm, zebra.
         for slug in ["alpha", "farm", "zebra"] {
-            let mut io = ScriptedIo::new(&[]);
-            run_pobox_open(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some(slug),
-                Some("1h"),
-                None,
-                false,
-                &mut io,
-            )
-            .await
-            .unwrap();
+            open_on(fx.owner_dir.path(), false, Some(slug), Some("1h"), None, false).await.unwrap();
         }
 
         // 1. Non-interactive bare `hogman close` fails closed listing all 3 pens.
-        let mut non_int = ScriptedIo::new(&[]);
-        let err = run_pobox_close(
-            fx.owner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            &mut non_int,
-        )
-        .await
-        .expect_err("non-interactive bare close with 3 open pens must fail");
+        let err = run_pobox_close(fx.owner_dir.path(), true, false, None, false, None, &mut io_non_int(&[]))
+            .await
+            .expect_err("non-interactive bare close with 3 open pens must fail");
         let msg = err.to_string();
         assert!(msg.contains("alpha") && msg.contains("farm") && msg.contains("zebra"));
         assert!(msg.contains("--pen") && msg.contains("--all"));
 
         // 2. Interactive Enter cancels cleanly without closing any door.
-        let mut cancel_io = ScriptedIo::new_interactive(&["\n"]);
-        let closed = run_pobox_close(
-            fx.owner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            &mut cancel_io,
-        )
-        .await
-        .unwrap();
-        assert!(!closed);
-        assert!(cancel_io.prompts.contains("1) alpha"));
-        assert!(cancel_io.prompts.contains("2) farm"));
-        assert!(cancel_io.prompts.contains("3) zebra"));
-        assert!(cancel_io.output.contains("Canceled."));
+        let mut cancel_io = io_int(&["\n"]);
+        assert!(!run_pobox_close(fx.owner_dir.path(), true, false, None, false, None, &mut cancel_io).await.unwrap());
+        assert!(cancel_io.prompts().contains("1) alpha"));
+        assert!(cancel_io.prompts().contains("2) farm"));
+        assert!(cancel_io.prompts().contains("3) zebra"));
+        assert!(cancel_io.outputs().contains("Canceled."));
         assert_eq!(mock_alpha.lock().unwrap().doors.len(), 1);
         assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
         assert_eq!(mock_zebra.lock().unwrap().doors.len(), 1);
 
-        // 3. Interactive choice "2" closes ONLY `farm`, leaving `alpha` and `zebra` open.
-        let mut pick2_io = ScriptedIo::new_interactive(&["2\n"]);
-        let closed = run_pobox_close(
-            fx.owner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            &mut pick2_io,
-        )
-        .await
-        .unwrap();
-        assert!(closed);
-        assert!(pick2_io.output.contains("Closed door for pen 'farm'"));
+        // 3. Interactive choice "2" closes ONLY `farm`.
+        let mut pick2_io = io_int(&["2\n"]);
+        assert!(run_pobox_close(fx.owner_dir.path(), true, false, None, false, None, &mut pick2_io).await.unwrap());
+        assert!(pick2_io.outputs().contains("Closed door for pen 'farm'"));
         assert_eq!(mock_alpha.lock().unwrap().doors.len(), 1);
         assert!(fx.mock.lock().unwrap().doors.is_empty());
         assert_eq!(mock_zebra.lock().unwrap().doors.len(), 1);
 
         // 4. Interactive choice "a" closes BOTH remaining pens (`alpha` and `zebra`).
-        let mut all_io = ScriptedIo::new_interactive(&["a\n"]);
-        let closed = run_pobox_close(
-            fx.owner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            &mut all_io,
-        )
-        .await
-        .unwrap();
-        assert!(closed);
+        let mut all_io = io_int(&["a\n"]);
+        assert!(run_pobox_close(fx.owner_dir.path(), true, false, None, false, None, &mut all_io).await.unwrap());
         assert!(mock_alpha.lock().unwrap().doors.is_empty());
         assert!(mock_zebra.lock().unwrap().doors.is_empty());
 
         // 5. Bare `hogman close` with 0 open doors prints "No open doors.".
-        let mut empty_io = ScriptedIo::new_interactive(&[]);
-        let closed = run_pobox_close(
-            fx.owner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            &mut empty_io,
-        )
-        .await
-        .unwrap();
-        assert!(!closed);
-        assert!(empty_io.output.contains("No open doors."));
+        let mut empty_io = io_int(&[]);
+        assert!(!run_pobox_close(fx.owner_dir.path(), true, false, None, false, None, &mut empty_io).await.unwrap());
+        assert!(empty_io.outputs().contains("No open doors."));
 
         srv_alpha.abort();
         srv_zebra.abort();
@@ -3857,20 +3241,16 @@ mod tests {
         use hogman_dag::pobox::{
             compute_door_drop_id, parse_door_key, seal_door_drop, verify_door_payload_bytes,
         };
-        use hogman_dag::{
-            AddDeviceOp, LogOp, MemberProfile, PROTOCOL_VERSION, SignedDirectorySnapshot,
-            UnsignedLogEntry, wrap_gmk,
-        };
 
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let client = fx.client();
 
         // Provision an active non-owner member (`alice`) on the same pen.
-        let member_dir = LocalTestDir::new("member-dev-add");
+        let member_dir = TempStateDir::new("k-memadd");
         let mut member_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
         let member_kc = open_device_keychains(member_dir.path()).unwrap();
-        let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+        let mut owner_store = fx.store();
+        let owner_kc = fx.kc();
         let owner_rec = owner_store.list_pens()[0].clone();
         let gid = owner_rec.group_id;
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
@@ -3881,29 +3261,15 @@ mod tests {
         let alice_kem = HybridKemKeyPair::generate().unwrap();
         let alice_ek = alice_kem.public_key().unwrap();
         let alice_pop = sign_device_pop(&sk_alice, &gid, &alice_ek).unwrap();
-        let alice_wrap = wrap_gmk(&gmk, &alice_ek, &gid, 1, 1, &sk_alice.public_key()).unwrap();
-        let add_alice = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: gid,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: fx.sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(alice_wrap.wrap_alg),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: sk_alice.public_key(),
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: alice_ek,
-                device_pop: alice_pop,
-                is_host: false,
-                device_wrap: alice_wrap,
-            })),
-        }
-        .sign(&fx.sk_owner)
-        .unwrap();
+        let add_alice = sign_add_device_entry(
+            &state,
+            &fx.sk_owner,
+            &gmk,
+            sk_alice.public_key(),
+            alice_ek,
+            alice_pop,
+            false,
+        );
         state.apply_entry(add_alice.clone(), None).unwrap();
 
         let mut dir_snap = owner_rec.directory.clone().unwrap();
@@ -3934,116 +3300,47 @@ mod tests {
         crate::ops::store_device_hybrid_kem(&member_kc, gid, &alice_kem).unwrap();
 
         // 1. Bare `hogman open` (without `--own-device`) on non-owner MUST fail closed with hint.
-        let mut bare_open_io = ScriptedIo::new(&[]);
-        let bare_err = run_pobox_open(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            None,
-            false,
-            &mut bare_open_io,
-        )
-        .await
-        .expect_err("bare open on non-owner must fail closed");
+        let bare_err = open_on(member_dir.path(), false, Some("farm"), Some("10m"), None, false)
+            .await
+            .expect_err("bare open on non-owner must fail closed");
         assert_eq!(
             bare_err.to_string(),
             "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen farm"
         );
 
         // 2. Explicit `--max-drops 5` with `--own-device` MUST fail closed.
-        let mut bad_open_io = ScriptedIo::new(&[]);
-        let err = run_pobox_open(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            true,
-            &mut bad_open_io,
-        )
-        .await
-        .expect_err("non-owner explicit --max-drops 5 on --own-device must fail closed");
-        assert!(
-            err.to_string()
-                .contains("AddOwnDevice doors only support max_drops = 1")
-        );
+        let err = open_on(member_dir.path(), false, Some("farm"), Some("10m"), Some(5), true)
+            .await
+            .expect_err("non-owner explicit --max-drops 5 on --own-device must fail closed");
+        assert!(err.to_string().contains("AddOwnDevice doors only support max_drops = 1"));
 
         // 3. Omitting `--max-drops` (`None`) with `--own-device` resolves `AddOwnDevice` with `max_drops = 1`!
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            None,
-            true,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let (opened, open_io) =
+            open_on(member_dir.path(), false, Some("farm"), Some("10m"), None, true).await.unwrap();
         assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
         assert_eq!(opened.max_drops, 1);
-        assert!(open_io.output.contains("single-use"));
+        assert!(open_io.outputs().contains("single-use"));
         let door_hex = hex::encode(opened.door_id);
 
         // 4. Inject corrupt drop wedging the 1/1 slot -> non-owner `run_pobox_approve` acks it cleanly!
         let junk = b"tampered-add-own-drop".to_vec();
         let junk_id = compute_door_drop_id(&junk);
-        fx.mock
-            .lock()
-            .unwrap()
-            .doors
-            .get_mut(&door_hex)
-            .unwrap()
-            .1
-            .push(junk);
+        fx.mock.lock().unwrap().doors.get_mut(&door_hex).unwrap().1.push(junk);
 
-        let mut dev_add_io1 = ScriptedIo::new(&[]);
-        let fwd1 = run_pobox_approve(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut dev_add_io1,
-        )
-        .await
-        .unwrap();
+        let (fwd1, _) = approve_on(member_dir.path(), false, false, &[]).await.unwrap();
         assert_eq!(fwd1, 0);
         assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&junk_id));
         assert!(
-            fx.mock
-                .lock()
-                .unwrap()
-                .doors
-                .get(&door_hex)
-                .unwrap()
-                .1
-                .is_empty(),
+            fx.mock.lock().unwrap().doors[&door_hex].1.is_empty(),
             "corrupt drop on 1/1 AddOwnDevice door must be acked to un-wedge the slot"
         );
 
-        // 5. Inject a validly sealed drop from an already-active device (`sk_alice`) wedging the
-        //    1/1 slot -> non-owner `run_pobox_approve` skips & acks it, un-wedging the slot!
+        // 5. Inject a validly sealed drop from an already-active device (`sk_alice`) -> acked & un-wedged!
         let (parsed_door_id, payload_pin, door_secret) = parse_door_key(&opened.door_key).unwrap();
-        let door_cbor = fx
-            .mock
-            .lock()
-            .unwrap()
-            .doors
-            .get(&door_hex)
-            .unwrap()
-            .0
-            .clone();
+        let door_cbor = fx.mock.lock().unwrap().doors[&door_hex].0.clone();
         let door_payload =
             verify_door_payload_bytes(&door_cbor, &parsed_door_id, &payload_pin).unwrap();
-        let active_kem = HybridKemKeyPair::generate().unwrap();
-        let active_ek = active_kem.public_key().unwrap();
+        let active_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
         let mut active_knock = KnockPayload {
             version: POBOX_VERSION,
             door_id: opened.door_id,
@@ -4065,109 +3362,47 @@ mod tests {
             .to_canonical_cbor()
             .unwrap();
         let active_id = compute_door_drop_id(&sealed_active);
-        fx.mock
-            .lock()
-            .unwrap()
-            .doors
-            .get_mut(&door_hex)
-            .unwrap()
-            .1
-            .push(sealed_active);
+        fx.mock.lock().unwrap().doors.get_mut(&door_hex).unwrap().1.push(sealed_active);
 
-        let mut dev_add_io2 = ScriptedIo::new(&[]);
-        let fwd2 = run_pobox_approve(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut dev_add_io2,
-        )
-        .await
-        .unwrap();
+        let (fwd2, dev_add_io2) = approve_on(member_dir.path(), false, false, &[]).await.unwrap();
         assert_eq!(fwd2, 0);
+        assert!(dev_add_io2.prompts().contains("Skipping already-active device"));
+        assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&active_id));
         assert!(
-            dev_add_io2
-                .prompts
-                .contains("Skipping already-active device")
-        );
-        assert!(
-            fx.mock
-                .lock()
-                .unwrap()
-                .acked_door_drops
-                .contains(&active_id)
-        );
-        assert!(
-            fx.mock
-                .lock()
-                .unwrap()
-                .doors
-                .get(&door_hex)
-                .unwrap()
-                .1
-                .is_empty(),
+            fx.mock.lock().unwrap().doors[&door_hex].1.is_empty(),
             "already-active drop on 1/1 AddOwnDevice door must be acked to un-wedge the slot"
         );
 
         // 6. Real device now knocks cleanly on the un-wedged 1/1 slot and forwards to owner via `hogman approve`!
-        let phone_dir = LocalTestDir::new("alice-phone");
-        let mut phone_store = ClientStore::open(phone_dir.path().to_path_buf()).unwrap();
-        let phone_kc = open_device_keychains(phone_dir.path()).unwrap();
-        let phone = submit_pobox_knock(
-            &mut phone_store,
-            &phone_kc,
+        let phone_dir = TempStateDir::new("k-phone");
+        let phone = knock_submit(
+            phone_dir.path(),
             &client,
             &opened.door_key,
             RESERVED_OWN_DEVICE_HANDLE,
             "alice-phone",
             false,
-            true,
         )
-        .await
-        .unwrap();
+        .await;
 
-        // Bare `y` MUST NOT forward on member-side `hogman approve` (requires exact typed 6-digit SAS).
-        let mut dev_add_io_bare_y = ScriptedIo::new(&["y"]);
-        let fwd_y = run_pobox_approve(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut dev_add_io_bare_y,
-        )
-        .await
-        .unwrap();
+        let (fwd_y, dev_add_io_bare_y) = approve_on(member_dir.path(), false, false, &["y"]).await.unwrap();
         assert_eq!(fwd_y, 0);
         assert!(
             dev_add_io_bare_y
-                .prompts
+                .prompts()
                 .contains("Verification code mismatch; skipping own-device request.")
         );
         assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
 
-        let mut dev_add_io3 = ScriptedIo::new(&[phone.sas.as_str()]);
-        let fwd3 = run_pobox_approve(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut dev_add_io3,
-        )
-        .await
-        .unwrap();
+        let (fwd3, dev_add_io3) =
+            approve_on(member_dir.path(), false, false, &[phone.sas.as_str()]).await.unwrap();
         assert_eq!(fwd3, 1);
-        assert!(dev_add_io3.prompts.contains(&phone.sas));
-        assert!(dev_add_io3.prompts.contains("Handle:      alice"));
-        assert!(!dev_add_io3.prompts.contains("Handle:      own-device"));
+        assert!(dev_add_io3.prompts().contains(&phone.sas));
+        assert!(dev_add_io3.prompts().contains("Handle:      alice"));
+        assert!(!dev_add_io3.prompts().contains("Handle:      own-device"));
         assert!(
             dev_add_io3
-                .output
+                .outputs()
                 .contains("Forwarded device-add request for 'alice-phone' to the pen owner for approval in pen 'farm'.")
         );
         assert_eq!(fx.mock.lock().unwrap().owner_envelopes.len(), 1);
@@ -4177,85 +3412,39 @@ mod tests {
     async fn open_show_prints_existing_door_key_human_and_json_without_creating_second_door() {
         let fx = setup_local_pen_fixture().await;
 
-        // 1. `--show` fails cleanly when no door is open.
-        let mut empty_io = ScriptedIo::new(&[]);
-        let err = run_pobox_open_show(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            &mut empty_io,
-        )
-        .await
-        .expect_err("open --show must fail when no door is open");
+        let err = run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut io_non_int(&[]))
+            .await
+            .expect_err("open --show must fail when no door is open");
         assert!(err.to_string().contains("no open door for pen 'farm'"));
 
-        // 2. Open a door once; duplicate `hogman open` fails and suggests `--show` and `close`.
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let (opened, _) =
+            open_on(fx.owner_dir.path(), false, Some("farm"), None, None, false).await.unwrap();
         assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
 
-        let mut dup_io = ScriptedIo::new(&[]);
-        let dup_err = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            false,
-            &mut dup_io,
-        )
-        .await
-        .expect_err("duplicate open must fail");
-        assert!(
-            dup_err
-                .to_string()
-                .contains("hogman open --show --pen farm")
-        );
+        let dup_err = open_on(fx.owner_dir.path(), false, Some("farm"), None, None, false)
+            .await
+            .expect_err("duplicate open must fail");
+        assert!(dup_err.to_string().contains("hogman open --show --pen farm"));
         assert!(dup_err.to_string().contains("hogman close --pen farm"));
 
-        // 3. `hogman open --show` (human mode) prints exact `hgd1.` key without opening a second door.
-        let mut show_human_io = ScriptedIo::new(&[]);
-        let shown_human = run_pobox_open_show(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            &mut show_human_io,
-        )
-        .await
-        .unwrap();
+        let mut show_human_io = io_non_int(&[]);
+        let shown_human =
+            run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut show_human_io)
+                .await
+                .unwrap();
         assert_eq!(shown_human.door_id, opened.door_id);
         assert_eq!(*shown_human.door_key, *opened.door_key);
-        assert!(show_human_io.output.contains(&*opened.door_key));
-        assert!(show_human_io.output.contains("has an open door"));
+        assert!(show_human_io.outputs().contains(&*opened.door_key));
+        assert!(show_human_io.outputs().contains("has an open door"));
         assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
 
-        // 4. `hogman open --show --json` emits matching JSON without creating a second door.
-        let mut show_json_io = ScriptedIo::new(&[]);
-        let shown_json = run_pobox_open_show(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            &mut show_json_io,
-        )
-        .await
-        .unwrap();
+        let mut show_json_io = io_non_int(&[]);
+        let shown_json =
+            run_pobox_open_show(fx.owner_dir.path(), true, true, Some("farm"), &mut show_json_io)
+                .await
+                .unwrap();
         assert_eq!(shown_json.door_id, opened.door_id);
-        let parsed: serde_json::Value = serde_json::from_str(&show_json_io.output).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(show_json_io.outputs()).unwrap();
         assert_eq!(parsed["door_id"], hex::encode(opened.door_id));
         assert_eq!(parsed["door_key"], opened.door_key.as_str());
         assert_eq!(parsed["qr_text"], opened.qr_text.as_str());
@@ -4264,65 +3453,35 @@ mod tests {
         assert_eq!(parsed["max_drops"], 100);
         assert_eq!(fx.mock.lock().unwrap().doors.len(), 1);
 
-        // 5. When the remote door vanished, `--show` wipes stale local secret and fails cleanly.
         fx.mock.lock().unwrap().doors.clear();
-        let mut gone_io = ScriptedIo::new(&[]);
-        let gone_err =
-            run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut gone_io)
-                .await
-                .expect_err("remotely closed door must fail cleanly");
+        let gone_err = run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut io_non_int(&[]))
+            .await
+            .expect_err("remotely closed door must fail cleanly");
         assert!(gone_err.to_string().contains("already closed or expired"));
-        let store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        assert!(list_door_index(&store).unwrap().is_empty());
+        assert!(list_door_index(&fx.store()).unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn step2a_knock_stdin_requires_handle_and_falls_back_to_default_device_name() {
         let fx = setup_local_pen_fixture().await;
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let opened = fx.open_join(5).await;
 
-        // 1. `--stdin` without `--handle` fails fast with the exact clear error (never "canceled (EOF)").
-        let joiner_err_dir = LocalTestDir::new("stdin-no-handle");
-        let mut err_io = ScriptedIo::new(&[opened.door_key.as_str()]);
-        let err = run_pobox_knock(
+        let joiner_err_dir = TempStateDir::new("k-nohdl");
+        let err = run_knock_test(
             joiner_err_dir.path(),
-            true,
-            true,
-            None,
-            true, // --stdin
-            None, // missing --handle
-            None,
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
-            &mut err_io,
+            &fx.registry_url,
+            KnockArgs {
+                json: true,
+                from_stdin: true,
+                ..Default::default()
+            },
+            &mut io_non_int(&[opened.door_key.as_str()]),
         )
         .await
         .expect_err("knock --stdin without --handle must fail fast");
-        assert!(
-            err.to_string()
-                .contains("--handle is required when using --stdin"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("--handle is required when using --stdin"), "unexpected: {err}");
 
-        // 2. `--stdin` with `--handle` and omitted `--device-name` falls back to
-        //    config.device_name (non-interactive default) without prompting for device name!
-        let joiner_ok_dir = LocalTestDir::new("stdin-default-dn");
+        let joiner_ok_dir = TempStateDir::new("k-defdn");
         let _init_store = ClientStore::open(joiner_ok_dir.path().to_path_buf()).unwrap();
         let cfg = crate::config::HogmanConfig {
             device_name: Some("ci-worker-01".to_owned()),
@@ -4330,36 +3489,28 @@ mod tests {
         };
         crate::config::save_config(joiner_ok_dir.path(), &cfg, true).unwrap();
 
-        let mut ok_io = ScriptedIo::new(&[opened.door_key.as_str()]);
-        let (submitted, outcome) = run_pobox_knock(
+        let mut ok_io = io_non_int(&[opened.door_key.as_str()]);
+        let (submitted, outcome) = run_knock_test(
             joiner_ok_dir.path(),
-            true,
-            true,
-            None,
-            true,           // --stdin
-            Some("ci-bot"), // --handle
-            None,           // --device-name omitted -> falls back to config.device_name!
-            false,
-            true, // --no-wait
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
+            &fx.registry_url,
+            KnockArgs {
+                json: true,
+                from_stdin: true,
+                handle: Some("ci-bot"),
+                ..Default::default()
+            },
             &mut ok_io,
         )
         .await
         .unwrap();
         assert_eq!(outcome, KnockWaitOutcome::TimedOut);
         assert!(
-            !ok_io.prompts.contains("Device name"),
+            !ok_io.prompts().contains("Device name"),
             "non-interactive knock --stdin must not prompt for device name: {}",
-            ok_io.prompts
+            ok_io.prompts()
         );
 
-        // Verify the submitted drop actually carries device_name == "ci-worker-01".
-        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let batch = fetch_and_verify_door_drops(&owner_kc, &client, &fx.sk_owner, &opened.door_id)
+        let batch = fetch_and_verify_door_drops(&fx.kc(), &fx.client(), &fx.sk_owner, &opened.door_id)
             .await
             .unwrap();
         assert_eq!(batch.drops.len(), 1);
@@ -4370,175 +3521,64 @@ mod tests {
     #[tokio::test]
     async fn step2a_approve_non_tty_eof_fails_closed_for_join_pen_and_device_add_requests() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let client = fx.client();
 
-        // 0. With NO pending items, non-TTY EOF succeeds cleanly with Ok(0).
-        let mut empty_io = ScriptedIo::new(&[]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut empty_io,
-            )
+        assert_eq!(fx.approve(false, &[]).await.unwrap().0, 0);
+
+        let opened = fx.open_join(5).await;
+        let alice_dir = TempStateDir::new("k-eof-a");
+        let _k1 = knock_submit(alice_dir.path(), &client, &opened.door_key, "alice", "alice-laptop", false).await;
+
+        let loop1_err = fx
+            .approve(false, &[])
             .await
-            .unwrap(),
-            0
-        );
-
-        // 1. Loop 1 (`JoinPen` door drop): non-TTY EOF MUST exit non-zero with a clear hint!
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
-
-        let alice_dir = LocalTestDir::new("eof-alice");
-        let mut alice_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
-        let alice_kc = open_device_keychains(alice_dir.path()).unwrap();
-        let _k1 = submit_pobox_knock(
-            &mut alice_store,
-            &alice_kc,
-            &client,
-            &opened.door_key,
-            "alice",
-            "alice-laptop",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-
-        let mut eof_loop1_io = ScriptedIo::new(&[]);
-        let loop1_err = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut eof_loop1_io,
-        )
-        .await
-        .expect_err("approve on non-TTY EOF with pending JoinPen drop must return Err");
+            .expect_err("approve on non-TTY EOF with pending JoinPen drop must return Err");
         assert!(
-            loop1_err.to_string().contains("EOF")
-                && loop1_err.to_string().contains("hogman approve"),
+            loop1_err.to_string().contains("EOF") && loop1_err.to_string().contains("hogman approve"),
             "unexpected Loop 1 EOF error: {loop1_err}"
         );
 
-        // Approve alice cleanly so she can open an AddOwnDevice door and forward a DeviceAddRequest.
-        let mut approve_alice_io = ScriptedIo::new(&["y"]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut approve_alice_io,
-            )
-            .await
-            .unwrap(),
-            1
-        );
-
-        // Sync alice's state so she can open an AddOwnDevice door.
+        assert_eq!(fx.approve(false, &["y"]).await.unwrap().0, 1);
         let mut alice_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
         let alice_kc = open_device_keychains(alice_dir.path()).unwrap();
         crate::ops::sync_pen_once(&mut alice_store, &alice_kc, "farm", None, false, true)
             .await
             .unwrap();
-        let mut alice_open_io = ScriptedIo::new(&[]);
-        let own_door = run_pobox_open(
-            alice_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            None,
-            true,
-            &mut alice_open_io,
-        )
-        .await
-        .unwrap();
+        let (own_door, _) =
+            open_on(alice_dir.path(), false, Some("farm"), Some("10m"), None, true).await.unwrap();
 
-        let phone_dir = LocalTestDir::new("eof-alice-phone");
-        let mut phone_store = ClientStore::open(phone_dir.path().to_path_buf()).unwrap();
-        let phone_kc = open_device_keychains(phone_dir.path()).unwrap();
-        let phone_knock = submit_pobox_knock(
-            &mut phone_store,
-            &phone_kc,
+        let phone_dir = TempStateDir::new("k-eof-p");
+        let phone_knock = knock_submit(
+            phone_dir.path(),
             &client,
             &own_door.door_key,
             RESERVED_OWN_DEVICE_HANDLE,
             "alice-phone",
             false,
-            true,
         )
-        .await
-        .unwrap();
+        .await;
 
-        // Member non-TTY EOF with pending AddOwnDevice drop MUST fail closed!
-        let mut eof_member_io = ScriptedIo::new(&[]);
-        let member_eof_err = run_pobox_approve(
-            alice_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut eof_member_io,
-        )
-        .await
-        .expect_err("non-owner approve on non-TTY EOF with pending AddOwnDevice drop must fail closed");
+        let member_eof_err = approve_on(alice_dir.path(), false, false, &[])
+            .await
+            .expect_err("non-owner approve on non-TTY EOF with pending AddOwnDevice drop must fail closed");
         assert!(
             member_eof_err.to_string().contains("EOF")
                 && member_eof_err.to_string().contains("hogman approve"),
             "unexpected member EOF error: {member_eof_err}"
         );
 
-        let mut dev_add_io = ScriptedIo::new(&[phone_knock.sas.as_str()]);
         assert_eq!(
-            run_pobox_approve(
-                alice_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut dev_add_io,
-            )
-            .await
-            .unwrap(),
+            approve_on(alice_dir.path(), false, false, &[phone_knock.sas.as_str()])
+                .await
+                .unwrap()
+                .0,
             1
         );
 
-        // 2. Loop 2 (`DeviceAddRequest`): non-TTY EOF MUST exit non-zero with a clear hint!
-        let mut eof_loop2_io = ScriptedIo::new(&[]);
-        let loop2_err = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut eof_loop2_io,
-        )
-        .await
-        .expect_err("approve on non-TTY EOF with pending DeviceAddRequest must return Err");
+        let loop2_err = fx
+            .approve(false, &[])
+            .await
+            .expect_err("approve on non-TTY EOF with pending DeviceAddRequest must return Err");
         assert!(
             loop2_err.to_string().contains("EOF")
                 && loop2_err.to_string().contains("device-add")
@@ -4550,267 +3590,91 @@ mod tests {
     #[tokio::test]
     async fn open_and_open_show_emit_role_accurate_handoff_for_join_pen_and_add_own_device() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
-        // 1. Owner (`DoorKind::JoinPen`): `open` and `open --show` print explicit handoff with `hogman approve`.
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
-        assert!(
-            open_io
-                .output
-                .contains("Pen 'farm' is now open to join requests (auto-closes in 10m, up to 5 pending)."),
-            "open output:\n{}",
-            open_io.output
-        );
-        assert!(
-            open_io
-                .output
-                .contains("Send this door key to the person/device joining:\n\n  "),
-            "open output:\n{}",
-            open_io.output
-        );
-        assert!(open_io.output.contains(&*opened.door_key));
-        assert!(
-            open_io.output.contains(
-                "They run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)"
-            ),
-            "open output:\n{}",
-            open_io.output
-        );
-        assert!(
-            open_io.output.contains(
-                "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
-            ),
-            "open output:\n{}",
-            open_io.output
-        );
-        assert!(open_io.output.contains("Close:    hogman close"));
+        let (opened, open_io) =
+            open_on(fx.owner_dir.path(), false, Some("farm"), Some("10m"), Some(5), false)
+                .await
+                .unwrap();
+        assert!(open_io.outputs().contains(
+            "Pen 'farm' is now open to join requests (auto-closes in 10m, up to 5 pending)."
+        ));
+        assert!(open_io.outputs().contains("Send this door key to the person/device joining:\n\n  "));
+        assert!(open_io.outputs().contains(&*opened.door_key));
+        assert!(open_io.outputs().contains(
+            "They run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)"
+        ));
+        assert!(open_io.outputs().contains(
+            "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
+        ));
+        assert!(open_io.outputs().contains("Close:    hogman close"));
 
-        let mut show_io = ScriptedIo::new(&[]);
+        let mut show_io = io_non_int(&[]);
         run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut show_io)
             .await
             .unwrap();
-        assert!(
-            show_io
-                .output
-                .contains("Pen 'farm' has an open door for join requests"),
-            "open --show output:\n{}",
-            show_io.output
-        );
-        assert!(
-            show_io.output.contains(
-                "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
-            ),
-            "open --show output:\n{}",
-            show_io.output
-        );
+        assert!(show_io.outputs().contains("Pen 'farm' has an open door for join requests"));
+        assert!(show_io.outputs().contains(
+            "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
+        ));
 
-        // 2. Non-owner member (`hogman open --own-device`): emits uniform own-device handoff
-        //    directing to `hogman knock --stdin` and `hogman approve --pen farm`.
-        let member_dir = LocalTestDir::new("handoff-member");
-        let mut m_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
-        let m_kc = open_device_keychains(member_dir.path()).unwrap();
-        submit_pobox_knock(
-            &mut m_store,
-            &m_kc,
-            &client,
-            &opened.door_key,
-            "alice",
-            "alice-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let mut approve_io = ScriptedIo::new(&["y"]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut approve_io,
-            )
-            .await
-            .unwrap(),
-            1
-        );
-        crate::ops::sync_pen_once(&mut m_store, &m_kc, "farm", None, false, true)
-            .await
-            .unwrap();
+        let (member_dir, _) = fx
+            .enroll_member_on_door("k-handoff", &opened.door_key, "alice", "alice-box")
+            .await;
 
-        let mut m_open_io = ScriptedIo::new(&[]);
-        let m_opened = run_pobox_open(
-            member_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            None,
-            true,
-            &mut m_open_io,
-        )
-        .await
-        .unwrap();
+        let (m_opened, m_open_io) =
+            open_on(member_dir.path(), false, Some("farm"), Some("10m"), None, true).await.unwrap();
         assert_eq!(m_opened.door_kind, DoorKind::AddOwnDevice);
-        assert!(
-            m_open_io
-                .output
-                .contains("Own-device door opened for pen 'farm' (single-use, auto-closes in 10m)."),
-            "member open output:\n{}",
-            m_open_io.output
-        );
-        assert!(
-            m_open_io.output.contains(
-                "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
-            ),
-            "member open output:\n{}",
-            m_open_io.output
-        );
-        assert!(
-            m_open_io.output.contains(
-                "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
-            ),
-            "member open output:\n{}",
-            m_open_io.output
-        );
-        assert!(!m_open_io.output.contains("hogman device add"));
-        assert!(!m_open_io.output.contains("hogman server enable"));
+        assert!(m_open_io.outputs().contains(
+            "Own-device door opened for pen 'farm' (single-use, auto-closes in 10m)."
+        ));
+        assert!(m_open_io.outputs().contains(
+            "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
+        ));
+        assert!(m_open_io.outputs().contains(
+            "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
+        ));
+        assert!(!m_open_io.outputs().contains("hogman device add"));
+        assert!(!m_open_io.outputs().contains("hogman server enable"));
 
-        let mut m_show_io = ScriptedIo::new(&[]);
+        let mut m_show_io = io_non_int(&[]);
         run_pobox_open_show(member_dir.path(), true, false, Some("farm"), &mut m_show_io)
             .await
             .unwrap();
-        assert!(
-            m_show_io
-                .output
-                .contains("Own-device door open for pen 'farm' (single-use,"),
-            "member open --show output:\n{}",
-            m_show_io.output
-        );
-        assert!(
-            m_show_io.output.contains(
-                "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
-            ),
-            "member open --show output:\n{}",
-            m_show_io.output
-        );
-        assert!(!m_show_io.output.contains("hogman device add"));
-        assert!(!m_show_io.output.contains("hogman server enable"));
+        assert!(m_show_io.outputs().contains("Own-device door open for pen 'farm' (single-use,"));
+        assert!(m_show_io.outputs().contains(
+            "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
+        ));
+        assert!(!m_show_io.outputs().contains("hogman device add"));
+        assert!(!m_show_io.outputs().contains("hogman server enable"));
     }
 
     #[tokio::test]
     async fn approve_zero_pending_prints_contextual_hint_and_keeps_json_clean() {
         let fx = setup_local_pen_fixture().await;
 
-        // 1. No open join door, human mode: suggests `hogman open`.
-        let mut no_door_io = ScriptedIo::new(&[]);
+        let (n1, no_door_io) = fx.approve(false, &[]).await.unwrap();
+        assert_eq!(n1, 0);
         assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut no_door_io,
-            )
-            .await
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            no_door_io.output,
+            no_door_io.outputs(),
             "No pending join requests for pen 'farm'.\nRun 'hogman open' to open a door.\n"
         );
 
-        // 2. No open join door, `--json`: emits zero non-JSON prose.
-        let mut no_door_json_io = ScriptedIo::new(&[]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                true,
-                Some("farm"),
-                None,
-                false,
-                &mut no_door_json_io,
-            )
-            .await
-            .unwrap(),
-            0
-        );
-        assert!(
-            no_door_json_io.output.is_empty(),
-            "approve --json with 0 pending must emit no prose: {:?}",
-            no_door_json_io.output
-        );
+        let (n2, no_door_json_io) = fx.approve(true, &[]).await.unwrap();
+        assert_eq!(n2, 0);
+        assert!(no_door_json_io.outputs().is_empty());
 
-        // 3. Open join door with 0 drops, human mode: suggests `hogman open --show`.
-        let mut open_io = ScriptedIo::new(&[]);
-        let _opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let _opened = fx.open_join(5).await;
 
-        let mut with_door_io = ScriptedIo::new(&[]);
+        let (n3, with_door_io) = fx.approve(false, &[]).await.unwrap();
+        assert_eq!(n3, 0);
         assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut with_door_io,
-            )
-            .await
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            with_door_io.output,
+            with_door_io.outputs(),
             "No pending join requests for pen 'farm'.\nRun 'hogman open --show' to view your active door key.\n"
         );
 
-        // 4. Open join door with 0 drops, `--json`: stays clean.
-        let mut with_door_json_io = ScriptedIo::new(&[]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                true,
-                Some("farm"),
-                None,
-                false,
-                &mut with_door_json_io,
-            )
-            .await
-            .unwrap(),
-            0
-        );
-        assert!(with_door_json_io.output.is_empty());
+        let (n4, with_door_json_io) = fx.approve(true, &[]).await.unwrap();
+        assert_eq!(n4, 0);
+        assert!(with_door_json_io.outputs().is_empty());
     }
 
     #[test]
@@ -4836,48 +3700,31 @@ mod tests {
     #[tokio::test]
     async fn knock_positional_door_key_prints_compact_tip_without_proc_jargon() {
         let fx = setup_local_pen_fixture().await;
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let opened = fx.open_join(5).await;
 
-        let joiner_dir = LocalTestDir::new("argv-tip");
-        let mut knock_io = ScriptedIo::new(&[]);
-        let _ = run_pobox_knock(
+        let joiner_dir = TempStateDir::new("k-argv");
+        let mut knock_io = io_non_int(&[]);
+        let _ = run_knock_test(
             joiner_dir.path(),
-            true,
-            false,
-            Some(&opened.door_key),
-            false,
-            Some("alice"),
-            Some("alice-laptop"),
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
+            &fx.registry_url,
+            KnockArgs {
+                positional: Some(&opened.door_key),
+                handle: Some("alice"),
+                device_name: Some("alice-laptop"),
+                ..Default::default()
+            },
             &mut knock_io,
         )
         .await
         .unwrap();
 
         assert_eq!(
-            knock_io.prompts,
+            knock_io.prompts(),
             "Tip: run 'hogman knock' without the key (or --stdin) to avoid shell history.\n"
         );
-        assert!(!knock_io.prompts.contains("/proc"));
-        assert!(!knock_io.prompts.contains("cmdline"));
-        assert!(!knock_io.prompts.contains("Warning:"));
+        assert!(!knock_io.prompts().contains("/proc"));
+        assert!(!knock_io.prompts().contains("cmdline"));
+        assert!(!knock_io.prompts().contains("Warning:"));
     }
 
     #[tokio::test]
@@ -4885,102 +3732,31 @@ mod tests {
     {
         let fx1 = setup_local_pen_fixture().await;
         let fx2 = setup_local_pen_fixture().await;
+        let door1 = fx1.open_join(5).await;
+        let door2 = fx2.open_join(5).await;
 
-        let mut o1 = ScriptedIo::new(&[]);
-        let door1 = run_pobox_open(
-            fx1.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut o1,
-        )
-        .await
-        .unwrap();
+        let joiner_dir = TempStateDir::new("k-reuse");
 
-        let mut o2 = ScriptedIo::new(&[]);
-        let door2 = run_pobox_open(
-            fx2.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut o2,
-        )
-        .await
-        .unwrap();
-
-        let joiner_dir = LocalTestDir::new("reuse-identity");
-
-        // Pen #1: interactive knock typing custom handle + non-hostname device name.
-        let mut k1_io = ScriptedIo::new_interactive(&[
-            &door1.door_key,
-            "externaldev\n",
-            "workstation-99\n",
-        ]);
-        run_pobox_knock(
-            joiner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            None,
-            false,
-            true,
-            false,
-            Some(fx1.registry_url.clone()),
-            None,
-            None,
-            &mut k1_io,
-        )
-        .await
-        .unwrap();
+        let mut k1_io = io_int(&[&door1.door_key, "externaldev\n", "workstation-99\n"]);
+        run_knock_test(joiner_dir.path(), &fx1.registry_url, KnockArgs::default(), &mut k1_io)
+            .await
+            .unwrap();
 
         let saved_cfg = load_config(joiner_dir.path(), true).unwrap();
         assert_eq!(saved_cfg.default_handle.as_deref(), Some("externaldev"));
         assert_eq!(saved_cfg.device_name.as_deref(), Some("workstation-99"));
 
-        // Pen #2: pressing Enter at handle & device-name prompts reuses pen #1 choices!
-        let mut k2_io = ScriptedIo::new_interactive(&[&door2.door_key, "\n", "\n"]);
-        let (submitted2, _) = run_pobox_knock(
-            joiner_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            None,
-            false,
-            true,
-            false,
-            Some(fx2.registry_url.clone()),
-            None,
-            None,
-            &mut k2_io,
-        )
-        .await
-        .unwrap();
+        let mut k2_io = io_int(&[&door2.door_key, "\n", "\n"]);
+        let (submitted2, _) =
+            run_knock_test(joiner_dir.path(), &fx2.registry_url, KnockArgs::default(), &mut k2_io)
+                .await
+                .unwrap();
 
-        assert!(
-            k2_io.prompts.contains("Your handle [externaldev]: "),
-            "prompts={}",
-            k2_io.prompts
-        );
-        assert!(
-            k2_io.prompts.contains("Device name [workstation-99]: "),
-            "prompts={}",
-            k2_io.prompts
-        );
+        assert!(k2_io.prompts().contains("Your handle [externaldev]: "), "prompts={}", k2_io.prompts());
+        assert!(k2_io.prompts().contains("Device name [workstation-99]: "), "prompts={}", k2_io.prompts());
 
-        let owner2_kc = open_device_keychains(fx2.owner_dir.path()).unwrap();
-        let client2 = RegistryClient::new(fx2.registry_url.clone(), true).unwrap();
         let batch2 =
-            fetch_and_verify_door_drops(&owner2_kc, &client2, &fx2.sk_owner, &door2.door_id)
+            fetch_and_verify_door_drops(&fx2.kc(), &fx2.client(), &fx2.sk_owner, &door2.door_id)
                 .await
                 .unwrap();
         assert_eq!(batch2.drops.len(), 1);
@@ -4988,7 +3764,6 @@ mod tests {
         assert_eq!(batch2.drops[0].knock.device_name, "workstation-99");
         assert_eq!(batch2.drops[0].knock.pk_device, submitted2.device_pubkey);
 
-        // Read-only `0400` config.json MUST NOT fail an already-committed `knock`.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4996,43 +3771,11 @@ mod tests {
             std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o400)).unwrap();
 
             let fx3 = setup_local_pen_fixture().await;
-            let mut o3 = ScriptedIo::new(&[]);
-            let door3 = run_pobox_open(
-                fx3.owner_dir.path(),
-                true,
-                true,
-                Some("farm"),
-                Some("10m"),
-                Some(5),
-                false,
-                &mut o3,
-            )
-            .await
-            .unwrap();
-
-            let mut k3_io = ScriptedIo::new_interactive(&[
-                &door3.door_key,
-                "otherdev\n",
-                "other-box\n",
-            ]);
-            run_pobox_knock(
-                joiner_dir.path(),
-                true,
-                false,
-                None,
-                false,
-                None,
-                None,
-                false,
-                true,
-                false,
-                Some(fx3.registry_url.clone()),
-                None,
-                None,
-                &mut k3_io,
-            )
-            .await
-            .expect("read-only 0400 config.json must not fail knock");
+            let door3 = fx3.open_join(5).await;
+            let mut k3_io = io_int(&[&door3.door_key, "otherdev\n", "other-box\n"]);
+            run_knock_test(joiner_dir.path(), &fx3.registry_url, KnockArgs::default(), &mut k3_io)
+                .await
+                .expect("read-only 0400 config.json must not fail knock");
 
             let reloaded = load_config(joiner_dir.path(), true).unwrap();
             assert_eq!(reloaded.default_handle.as_deref(), Some("externaldev"));
@@ -5043,141 +3786,57 @@ mod tests {
     #[tokio::test]
     async fn knock_interactive_confirms_valid_door_key_and_fails_closed_before_handle_on_invalid() {
         let fx = setup_local_pen_fixture().await;
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        let opened = fx.open_join(5).await;
 
-        // 1. Valid interactive knock emits secret-free format confirmation right after key prompt.
-        let joiner_ok = LocalTestDir::new("confirm-valid-door-key");
-        let mut ok_io = ScriptedIo::new_interactive(&[&opened.door_key, "alice\n", "alice-box\n"]);
-        let _ = run_pobox_knock(
-            joiner_ok.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            None,
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
-            &mut ok_io,
-        )
-        .await
-        .unwrap();
-        assert!(
-            ok_io
-                .prompts
-                .contains("Door key (hgd1....): ✓ Door key received (hgd1 format OK)\n"),
-            "expected immediate format confirmation after interactive door key prompt: {:?}",
-            ok_io.prompts
-        );
-        assert!(
-            !ok_io.prompts.contains(opened.door_key.as_str()),
-            "confirmation line must never echo any part of the door key"
-        );
+        let joiner_ok = TempStateDir::new("k-okkey");
+        let mut ok_io = io_int(&[&opened.door_key, "alice\n", "alice-box\n"]);
+        let _ = run_knock_test(joiner_ok.path(), &fx.registry_url, KnockArgs::default(), &mut ok_io)
+            .await
+            .unwrap();
+        assert!(ok_io
+            .prompts()
+            .contains("Door key (hgd1....): ✓ Door key received (hgd1 format OK)\n"));
+        assert!(!ok_io.prompts().contains(opened.door_key.as_str()));
 
-        // 2. Interactive `--json` mode suppresses the human confirmation line.
-        let joiner_json = LocalTestDir::new("confirm-json-silent");
-        let mut json_io = ScriptedIo::new_interactive(&[&opened.door_key]);
-        let _ = run_pobox_knock(
+        let joiner_json = TempStateDir::new("k-jkey");
+        let mut json_io = io_int(&[&opened.door_key]);
+        let _ = run_knock_test(
             joiner_json.path(),
-            true,
-            true,
-            None,
-            false,
-            Some("bob"),
-            Some("bob-box"),
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
+            &fx.registry_url,
+            KnockArgs {
+                json: true,
+                handle: Some("bob"),
+                device_name: Some("bob-box"),
+                ..Default::default()
+            },
             &mut json_io,
         )
         .await
         .unwrap();
-        assert!(
-            !json_io.prompts.contains("Door key received"),
-            "--json mode must not print human confirmation line: {:?}",
-            json_io.prompts
-        );
+        assert!(!json_io.prompts().contains("Door key received"));
 
-        // 3. Invalid door key fails closed IMMEDIATELY before prompting for handle or device name,
-        //    and never echoes the malformed input.
-        let joiner_bad = LocalTestDir::new("confirm-invalid-door-key");
+        let joiner_bad = TempStateDir::new("k-badkey");
         let bogus_secret = "not-a-valid-door-key-super-secret-value";
-        let mut bad_io = ScriptedIo::new_interactive(&[bogus_secret, "carol\n", "carol-box\n"]);
-        let err = run_pobox_knock(
-            joiner_bad.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            None,
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
-            &mut bad_io,
-        )
-        .await
-        .expect_err("malformed door key must fail immediately");
-        assert!(
-            err.to_string().contains("hgd1."),
-            "expected format error mentioning hgd1., got: {err}"
-        );
-        assert!(
-            !err.to_string().contains(bogus_secret),
-            "error must never echo the invalid secret input: {err}"
-        );
-        assert!(
-            !bad_io.prompts.contains("Your handle"),
-            "invalid door key must fail BEFORE handle prompt: {:?}",
-            bad_io.prompts
-        );
-        assert!(
-            !bad_io.prompts.contains("Device name"),
-            "invalid door key must fail BEFORE device name prompt: {:?}",
-            bad_io.prompts
-        );
-        assert!(
-            !bad_io.prompts.contains("Door key received"),
-            "invalid door key must not print confirmation: {:?}",
-            bad_io.prompts
-        );
+        let mut bad_io = io_int(&[bogus_secret, "carol\n", "carol-box\n"]);
+        let err = run_knock_test(joiner_bad.path(), &fx.registry_url, KnockArgs::default(), &mut bad_io)
+            .await
+            .expect_err("malformed door key must fail immediately");
+        assert!(err.to_string().contains("hgd1."));
+        assert!(!err.to_string().contains(bogus_secret));
+        assert!(!bad_io.prompts().contains("Your handle"));
+        assert!(!bad_io.prompts().contains("Device name"));
+        assert!(!bad_io.prompts().contains("Door key received"));
     }
 
     #[tokio::test]
     async fn owner_open_own_device_full_flow_with_locked_vault_knock_and_single_step_approve() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let gid = ClientStore::open(fx.owner_dir.path().to_path_buf())
-            .unwrap()
-            .find_by_slug("farm")
-            .unwrap()
-            .group_id;
+        let client = fx.client();
+        let gid = fx.gid();
 
         // Seal the owner's `HGO1` vault with a password so it is strictly LOCKED on disk!
         let vault_pw = zeroize::Zeroizing::new("correct-horse-battery-staple".to_owned());
-        let pw_file = fx.owner_dir.path().join("owner.pw");
+        let pw_file = fx.owner_dir.child("owner.pw");
         std::fs::write(&pw_file, format!("{}\n", &*vault_pw)).unwrap();
         #[cfg(unix)]
         {
@@ -5185,25 +3844,16 @@ mod tests {
             std::fs::set_permissions(&pw_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         {
-            let mut store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-            let kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+            let mut store = fx.store();
+            let kc = fx.kc();
             let sk_owner = crate::ops::load_owner_secret_key(&kc, gid).unwrap();
             let owner_kem = crate::ops::load_owner_kem_keypair(&kc, gid).unwrap();
-            let sealed = crate::state::seal_active_hgo1_bundle(
-                gid,
-                &sk_owner,
-                Some(&owner_kem),
-                &vault_pw,
-            )
-            .unwrap();
-            crate::state::OwnerKeyVault::open(fx.owner_dir.path())
-                .unwrap()
-                .write_sealed_active_vault(gid, &sealed)
-                .unwrap();
-            crate::state::OwnerKeyVault::open(fx.owner_dir.path())
-                .unwrap()
-                .wipe_legacy_plaintext_active_owner_files(gid)
-                .unwrap();
+            let sealed =
+                crate::state::seal_active_hgo1_bundle(gid, &sk_owner, Some(&owner_kem), &vault_pw)
+                    .unwrap();
+            let vault = crate::state::OwnerKeyVault::open(fx.owner_dir.path()).unwrap();
+            vault.write_sealed_active_vault(gid, &sealed).unwrap();
+            vault.wipe_legacy_plaintext_active_owner_files(gid).unwrap();
             store
                 .mutate_pen_atomic(&gid, |rec| {
                     rec.owner_vault_sealed = true;
@@ -5213,175 +3863,94 @@ mod tests {
         }
 
         // 1. `hogman open --own-device` with LOCKED HGO1 vault & NO password_file MUST SUCCEED!
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            true,
-            &mut open_io,
-        )
-        .await
-        .expect("open --own-device must succeed without unlocking HGO1 vault");
+        let (opened, open_io) = fx.open_own().await;
         assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
         assert_eq!(opened.max_drops, 1);
-        assert!(
-            open_io.output.contains(
-                "Own-device door opened for pen 'farm' (single-use, auto-closes in 1h)."
-            ),
-            "unexpected open --own-device header:\n{}",
-            open_io.output
-        );
-        assert!(
-            open_io.output.contains("Door key: hgd1."),
-            "missing Door key line:\n{}",
-            open_io.output
-        );
-        assert!(
-            open_io.output.contains(
-                "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
-            ),
-            "missing knock handoff line:\n{}",
-            open_io.output
-        );
-        assert!(
-            open_io
-                .output
-                .contains("Back on this device:   hogman approve --pen farm"),
-            "missing approve handoff line:\n{}",
-            open_io.output
-        );
-        assert!(
-            open_io.output.contains(
-                "To host on that box:   hogman server enable <handle> <device-name>  (after approval)"
-            ),
-            "missing server enable hint:\n{}",
-            open_io.output
-        );
+        assert!(open_io.outputs().contains(
+            "Own-device door opened for pen 'farm' (single-use, auto-closes in 1h)."
+        ));
+        assert!(open_io.outputs().contains("Door key: hgd1."));
+        assert!(open_io.outputs().contains(
+            "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
+        ));
+        assert!(open_io.outputs().contains("Back on this device:   hogman approve --pen farm"));
+        assert!(open_io.outputs().contains(
+            "To host on that box:   hogman server enable <handle> <device-name>  (after approval)"
+        ));
 
-        // `open --show` human & `--json` also work while vault is locked.
-        let mut show_io = ScriptedIo::new(&[]);
+        let mut show_io = io_non_int(&[]);
         run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut show_io)
             .await
             .unwrap();
-        assert!(
-            show_io
-                .output
-                .contains("Back on this device:   hogman approve --pen farm"),
-            "show output:\n{}",
-            show_io.output
-        );
-        let mut show_json_io = ScriptedIo::new(&[]);
-        run_pobox_open_show(
-            fx.owner_dir.path(),
-            true,
-            true,
-            Some("farm"),
-            &mut show_json_io,
-        )
-        .await
-        .unwrap();
-        let show_json: serde_json::Value = serde_json::from_str(&show_json_io.output).unwrap();
+        assert!(show_io.outputs().contains("Back on this device:   hogman approve --pen farm"));
+        let mut show_json_io = io_non_int(&[]);
+        run_pobox_open_show(fx.owner_dir.path(), true, true, Some("farm"), &mut show_json_io)
+            .await
+            .unwrap();
+        let show_json: serde_json::Value = serde_json::from_str(show_json_io.outputs()).unwrap();
         assert_eq!(show_json["own_device"], true);
         assert_eq!(show_json["door_kind"], "add_own_device");
 
-        // 2. Second device knocks:
-        //    - `--server` rejected with exact `@marketing` plain-English hint
-        //    - `--handle` rejected with exact error
-        //    - `--stdin` WITHOUT `--handle` succeeds, uses wire placeholder `"own-device"`,
-        //      and does NOT clobber existing `config.json` `default_handle`!
-        let second_dir = LocalTestDir::new("owner-second-device");
+        // 2. Second device knocks: --server and --handle rejected; interactive skips handle prompt.
+        let second_dir = TempStateDir::new("k-own2");
         let _ = ClientStore::open(second_dir.path().to_path_buf()).unwrap();
-        let pre_cfg = crate::config::HogmanConfig {
-            default_handle: Some("existing-user".to_owned()),
-            ..Default::default()
-        };
-        crate::config::save_config(second_dir.path(), &pre_cfg, true).unwrap();
-
-        let mut srv_io = ScriptedIo::new(&[opened.door_key.as_str()]);
-        let srv_err = run_pobox_knock(
+        crate::config::save_config(
             second_dir.path(),
+            &crate::config::HogmanConfig {
+                default_handle: Some("existing-user".to_owned()),
+                ..Default::default()
+            },
             true,
-            false,
-            None,
-            true,
-            None,
-            Some("owner-laptop"),
-            true, // --server
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
-            &mut srv_io,
+        )
+        .unwrap();
+
+        let srv_err = run_knock_test(
+            second_dir.path(),
+            &fx.registry_url,
+            KnockArgs {
+                from_stdin: true,
+                device_name: Some("owner-laptop"),
+                wants_host: true,
+                ..Default::default()
+            },
+            &mut io_non_int(&[opened.door_key.as_str()]),
         )
         .await
         .expect_err("knock --server on AddOwnDevice door must fail fast");
         assert_eq!(srv_err.to_string(), OWN_DEVICE_SERVER_FLAG_ERR);
 
-        let mut handle_io = ScriptedIo::new(&[opened.door_key.as_str()]);
-        let handle_err = run_pobox_knock(
+        let handle_err = run_knock_test(
             second_dir.path(),
-            true,
-            false,
-            None,
-            true,
-            Some("alice"), // explicit --handle
-            Some("owner-laptop"),
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
-            &mut handle_io,
+            &fx.registry_url,
+            KnockArgs {
+                from_stdin: true,
+                handle: Some("alice"),
+                device_name: Some("owner-laptop"),
+                ..Default::default()
+            },
+            &mut io_non_int(&[opened.door_key.as_str()]),
         )
         .await
         .expect_err("knock --handle on AddOwnDevice door must fail fast");
         assert_eq!(handle_err.to_string(), OWN_DEVICE_HANDLE_FLAG_ERR);
 
-        // Interactive knock skips handle prompt completely and prompts ONLY for device name.
-        let mut knock_io = ScriptedIo::new_interactive(&[&opened.door_key, "owner-laptop\n"]);
-        let (submitted, outcome) = run_pobox_knock(
-            second_dir.path(),
-            true,
-            false,
-            None,
-            false,
-            None,
-            None,
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
-            &mut knock_io,
-        )
-        .await
-        .expect("interactive knock on own-device door must succeed without handle prompt");
+        let mut knock_io = io_int(&[&opened.door_key, "owner-laptop\n"]);
+        let (submitted, outcome) =
+            run_knock_test(second_dir.path(), &fx.registry_url, KnockArgs::default(), &mut knock_io)
+                .await
+                .expect("interactive knock on own-device door must succeed without handle prompt");
         assert_eq!(outcome, KnockWaitOutcome::TimedOut);
         assert_eq!(submitted.door_kind, DoorKind::AddOwnDevice);
         assert_eq!(submitted.handle, RESERVED_OWN_DEVICE_HANDLE);
         assert_eq!(submitted.device_name, "owner-laptop");
-        assert!(
-            !knock_io.prompts.contains("Your handle"),
-            "own-device knock MUST NOT prompt for handle: {:?}",
-            knock_io.prompts
-        );
-        assert!(
-            knock_io.prompts.contains("Device name"),
-            "own-device knock should still prompt for device name: {:?}",
-            knock_io.prompts
-        );
-        let post_cfg = crate::config::load_config(second_dir.path(), true).unwrap();
+        assert!(!knock_io.prompts().contains("Your handle"));
+        assert!(knock_io.prompts().contains("Device name"));
         assert_eq!(
-            post_cfg.default_handle.as_deref(),
-            Some("existing-user"),
-            "own-device knock MUST NOT clobber config.json default_handle with 'own-device'"
+            crate::config::load_config(second_dir.path(), true)
+                .unwrap()
+                .default_handle
+                .as_deref(),
+            Some("existing-user")
         );
 
         // 3. Removed `hogman device add` subcommand is rejected cleanly by clap.
@@ -5389,15 +3958,11 @@ mod tests {
             <super::super::Cli as clap::Parser>::try_parse_from([
                 "hogman", "device", "add", "--pen", "farm"
             ])
-            .is_err(),
-            "`hogman device add` must be rejected cleanly by clap"
+            .is_err()
         );
 
-        // 4. `hogman approve --pen farm`: single-step owner approval with SAS ONLY (zero
-        //    OWNER-HANDLE prompt!), authenticates GET/DELETE with sk_transport, unlocks sk_owner
-        //    at commit time via password_file, inherits owner handle, enables desktop hosting by
-        //    default, and preserves pre-upgrade Phase-A DirectorySnapshot format when pen is pre-Phase-B!
-        let mut approve_io = ScriptedIo::new(&["y\n"]);
+        // 4. `hogman approve --pen farm`: single-step owner approval with SAS ONLY + password_file.
+        let mut approve_io = io_non_int(&["y\n"]);
         let approved = run_pobox_approve_with_password_file(
             fx.owner_dir.path(),
             true,
@@ -5412,117 +3977,55 @@ mod tests {
         .await
         .expect("single-step owner own-device approve must succeed");
         assert_eq!(approved, 1);
+        assert!(!approve_io.prompts().contains("OWNER-HANDLE"));
+        assert!(approve_io.prompts().contains("Handle:      owner"));
+        assert!(!approve_io.prompts().contains("Handle:      own-device"));
         assert!(
-            !approve_io.prompts.contains("OWNER-HANDLE"),
-            "own-device approve MUST skip OWNER-HANDLE collision prompt:\n{}",
-            approve_io.prompts
-        );
-        assert!(
-            approve_io.prompts.contains("Handle:      owner"),
-            "approve prompt should display inherited owner handle:\n{}",
-            approve_io.prompts
-        );
-        assert!(
-            !approve_io.prompts.contains("Handle:      own-device"),
-            "approve prompt must display inherited handle, not wire placeholder 'own-device':\n{}",
-            approve_io.prompts
-        );
-        assert!(
-            approve_io
-                .output
-                .contains("desktop hosting enabled")
+            approve_io.outputs().contains("desktop hosting enabled")
                 && approve_io
-                    .output
-                    .contains("To disable hosting on that device: hogman server disable owner owner-laptop"),
-            "approve success output must print desktop hosting confirmation:\n{}",
-            approve_io.output
+                    .outputs()
+                    .contains("To disable hosting on that device: hogman server disable owner owner-laptop")
         );
-        // Single-use door closed and local secret wiped; zero `pobox/owner` envelopes used.
-        assert!(
-            client
-                .pobox_get_door_payload(&opened.door_id)
-                .await
-                .unwrap()
-                .is_none(),
-            "single-use own-device door must be closed remotely"
-        );
-        assert!(
-            fx.mock.lock().unwrap().owner_envelopes.is_empty(),
-            "owner own-device direct approve must NOT bounce through pobox/owner"
-        );
+        assert!(client.pobox_get_door_payload(&opened.door_id).await.unwrap().is_none());
+        assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
 
-        // 5. Sync second device: active, non-host, inherits owner handle, ZERO sk_owner on second device!
+        // 5. Sync second device: active, inherits owner handle, ZERO sk_owner, Phase-A preserved.
         let mut s_store = ClientStore::open(second_dir.path().to_path_buf()).unwrap();
         let s_kc = open_device_keychains(second_dir.path()).unwrap();
         crate::ops::sync_pen_once(&mut s_store, &s_kc, "farm", None, false, true)
             .await
             .unwrap();
-        assert!(
-            load_owner_secret_key_opt(&s_kc, gid)
-                .unwrap()
-                .is_none(),
-            "second device MUST hold zero sk_owner"
-        );
-        let s_rec = s_store.get_pen(&gid).unwrap();
-        let s_dir = s_rec.directory.as_ref().expect("synced directory");
-        let prof = s_dir
-            .members
-            .get(&submitted.device_pubkey)
-            .expect("second device in directory");
+        assert!(load_owner_secret_key_opt(&s_kc, gid).unwrap().is_none());
+        let s_dir = s_store.get_pen(&gid).unwrap().directory.as_ref().expect("synced directory");
+        let prof = s_dir.members.get(&submitted.device_pubkey).expect("second device in directory");
         assert_eq!(prof.handle, "owner");
         assert_eq!(prof.device_name, "owner-laptop");
         assert_eq!(prof.member_id, None, "Phase A must emit member_id = None");
-        assert!(
-            s_dir.retired_handles.is_empty(),
-            "Phase A must emit empty retired_handles"
-        );
-        assert_eq!(
-            s_dir.handles_exhausted_at_unix, None,
-            "Phase A must emit handles_exhausted_at_unix = None"
-        );
+        assert!(s_dir.retired_handles.is_empty());
+        assert_eq!(s_dir.handles_exhausted_at_unix, None);
     }
 
     #[tokio::test]
     async fn owner_own_device_approve_defense_in_depth_rejects_retired_inherited_handle() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let client = fx.client();
+        let (opened, _) = fx.open_own().await;
 
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            true,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
-
-        let second_dir = LocalTestDir::new("retired-guard-second");
-        let mut s_store = ClientStore::open(second_dir.path().to_path_buf()).unwrap();
-        let s_kc = open_device_keychains(second_dir.path()).unwrap();
-        submit_pobox_knock(
-            &mut s_store,
-            &s_kc,
+        let second_dir = TempStateDir::new("k-retgrd");
+        knock_submit(
+            second_dir.path(),
             &client,
             &opened.door_key,
             RESERVED_OWN_DEVICE_HANDLE,
             "second-box",
             false,
-            true,
         )
-        .await
-        .unwrap();
+        .await;
 
-        // Simulate an inconsistent cached directory where the owner's handle appears in
-        // `retired_handles` while the remote out-of-log directory is unavailable (404).
         fx.mock.lock().unwrap().directory_cbor = None;
-        let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let gid = o_store.find_by_slug("farm").unwrap().group_id;
-        let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+        let mut o_store = fx.store();
+        let gid = fx.gid();
+        let o_kc = fx.kc();
         o_store
             .mutate_pen_atomic(&gid, |rec| {
                 rec.directory
@@ -5539,7 +4042,6 @@ mod tests {
         let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &opened.door_id)
             .await
             .unwrap();
-        let drop = &batch.drops[0];
 
         let err = approve_pobox_owner_own_device_drop(
             &mut o_store,
@@ -5547,102 +4049,57 @@ mod tests {
             &client,
             &sk_owner,
             &sk_opener,
-            drop,
+            &batch.drops[0],
             true,
             false,
             false,
         )
         .await
         .expect_err("defense-in-depth retired_handles check must reject retired inherited handle");
-        assert!(
-            err.to_string().contains("marked retired"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("marked retired"), "unexpected error: {err}");
     }
 
     #[tokio::test]
     async fn join_pen_init_and_rename_reject_reserved_own_device_handle_and_preserve_owner_guard() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let client = fx.client();
 
         // 1. `hogman member rename` rejects targeting `"own-device"`.
         {
-            let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-            let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-            let err = crate::ops::rename_member(
-                &mut o_store,
-                &o_kc,
-                "farm",
-                "owner",
-                "own-device",
-                true,
-                true,
-            )
-            .await
-            .expect_err("member rename to 'own-device' must fail closed");
-            assert!(
-                err.to_string().contains("reserved"),
-                "unexpected rename error: {err}"
-            );
+            let mut o_store = fx.store();
+            let err =
+                crate::ops::rename_member(&mut o_store, &fx.kc(), "farm", "owner", "own-device", true, true)
+                    .await
+                    .expect_err("member rename to 'own-device' must fail closed");
+            assert!(err.to_string().contains("reserved"), "unexpected rename error: {err}");
         }
 
-        // 2. `JoinPen` door: `knock` with `--handle own-device` fails closed; raw hostile
-        //    `KnockPayload` carrying `handle = "own-device"` is skipped/acked by `approve`
-        //    AND rejected by `approve_pobox_join_drop`; `JoinPen` knock with owner's handle
-        //    still enforces `OWNER-HANDLE` confirmation!
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
+        // 2. `JoinPen` door rejects reserved `"own-device"` handle in knock, approve_pobox_join_drop, and run_pobox_approve.
+        let opened = fx.open_join(5).await;
         assert_eq!(opened.door_kind, DoorKind::JoinPen);
 
-        let j1_dir = LocalTestDir::new("join-reserved-handle");
-        let mut j1_io = ScriptedIo::new(&[opened.door_key.as_str()]);
-        let err = run_pobox_knock(
+        let j1_dir = TempStateDir::new("k-reshdl");
+        let err = run_knock_test(
             j1_dir.path(),
-            true,
-            false,
-            None,
-            true,
-            Some("own-device"),
-            Some("j1-box"),
-            false,
-            true,
-            false,
-            Some(fx.registry_url.clone()),
-            None,
-            None,
-            &mut j1_io,
+            &fx.registry_url,
+            KnockArgs {
+                from_stdin: true,
+                handle: Some("own-device"),
+                device_name: Some("j1-box"),
+                ..Default::default()
+            },
+            &mut io_non_int(&[opened.door_key.as_str()]),
         )
         .await
         .expect_err("JoinPen knock with handle 'own-device' must fail closed");
-        assert!(
-            err.to_string().contains("reserved"),
-            "unexpected JoinPen knock error: {err}"
-        );
+        assert!(err.to_string().contains("reserved"));
 
-        // Craft raw KnockPayload directly (simulating a <= v0.2.13 client knocking on JoinPen
-        // with handle = "own-device") and submit it to the JoinPen door.
-        let (door_id, pin, door_secret) =
-            hogman_dag::pobox::parse_door_key(&opened.door_key).unwrap();
-        let door_cbor = client
-            .pobox_get_door_payload(&door_id)
-            .await
-            .unwrap()
-            .unwrap();
+        // Craft raw hostile KnockPayload carrying handle = "own-device".
+        let (door_id, pin, door_secret) = hogman_dag::pobox::parse_door_key(&opened.door_key).unwrap();
+        let door_cbor = client.pobox_get_door_payload(&door_id).await.unwrap().unwrap();
         let door = hogman_dag::pobox::verify_door_payload_bytes(&door_cbor, &door_id, &pin).unwrap();
         let sk_rogue = Ed25519SecretKey::generate().unwrap();
-        let kem_rogue = HybridKemKeyPair::generate().unwrap();
-        let ek_rogue = kem_rogue.public_key().unwrap();
+        let ek_rogue = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
         let pop_rogue = sign_device_pop(&sk_rogue, &door.group_id, &ek_rogue).unwrap();
         let mut rogue_knock = KnockPayload {
             version: POBOX_VERSION,
@@ -5656,27 +4113,18 @@ mod tests {
             handle: RESERVED_OWN_DEVICE_HANDLE.to_owned(),
             device_name: "rogue-box".to_owned(),
             wants_host: false,
-            sent_at_unix: crate::ops::unix_now_secs(),
+            sent_at_unix: unix_now_secs(),
             sig: Ed25519Signature([0u8; 64]),
         };
         rogue_knock.sign(&sk_rogue).unwrap();
         let sealed = hogman_dag::pobox::seal_door_drop(&door, &door_secret, &rogue_knock).unwrap();
-        assert!(
-            client
-                .pobox_submit_door_drop(&door_id, &sealed.to_canonical_cbor().unwrap())
-                .await
-                .unwrap()
-        );
+        assert!(client.pobox_submit_door_drop(&door_id, &sealed.to_canonical_cbor().unwrap()).await.unwrap());
 
-        // Direct `approve_pobox_join_drop` rejects the hostile "own-device" handle.
         {
-            let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-            let gid = o_store.find_by_slug("farm").unwrap().group_id;
-            let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-            let sk_owner = load_owner_secret_key_opt(&o_kc, gid).unwrap().unwrap();
-            let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_owner, &door_id)
-                .await
-                .unwrap();
+            let mut o_store = fx.store();
+            let o_kc = fx.kc();
+            let sk_owner = load_owner_secret_key_opt(&o_kc, fx.gid()).unwrap().unwrap();
+            let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_owner, &door_id).await.unwrap();
             let err = approve_pobox_join_drop(
                 &mut o_store,
                 &o_kc,
@@ -5696,149 +4144,47 @@ mod tests {
             assert!(err.to_string().contains("reserved"));
         }
 
-        // `run_pobox_approve` skips and acks the hostile "own-device" JoinPen drop cleanly.
-        let mut skip_io = ScriptedIo::new(&[]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut skip_io,
-            )
-            .await
-            .unwrap(),
-            0
-        );
-        assert!(
-            skip_io.prompts.contains("Skipping drop with invalid handle 'own-device'"),
-            "expected invalid-handle skip message:\n{}",
-            skip_io.prompts
-        );
+        let (n_skip, skip_io) = fx.approve(false, &[]).await.unwrap();
+        assert_eq!(n_skip, 0);
+        assert!(skip_io.prompts().contains("Skipping drop with invalid handle 'own-device'"));
 
         // 3. Non-owner `--own-device` still opens `AddOwnDevice` (1/1) cleanly.
-        let j2_dir = LocalTestDir::new("non-owner-own-device");
-        let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
-        let j2_kc = open_device_keychains(j2_dir.path()).unwrap();
-        submit_pobox_knock(
-            &mut j2_store,
-            &j2_kc,
-            &client,
-            &opened.door_key,
-            "alice",
-            "alice-box",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let mut approve_alice_io = ScriptedIo::new(&["y\n"]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut approve_alice_io,
-            )
-            .await
-            .unwrap(),
-            1
-        );
-        crate::ops::sync_pen_once(&mut j2_store, &j2_kc, "farm", None, false, true)
-            .await
-            .unwrap();
-        let mut alice_open_io = ScriptedIo::new(&[]);
-        let alice_door = run_pobox_open(
-            j2_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            None,
-            true, // non-owner explicitly passes --own-device
-            &mut alice_open_io,
-        )
-        .await
-        .expect("non-owner --own-device must succeed");
+        let (j2_dir, _) = fx
+            .enroll_member_on_door("k-noown", &opened.door_key, "alice", "alice-box")
+            .await;
+        let (alice_door, alice_open_io) =
+            open_on(j2_dir.path(), false, Some("farm"), Some("10m"), None, true)
+                .await
+                .expect("non-owner --own-device must succeed");
         assert_eq!(alice_door.door_kind, DoorKind::AddOwnDevice);
         assert_eq!(alice_door.max_drops, 1);
-        assert!(alice_open_io.output.contains(
+        assert!(alice_open_io.outputs().contains(
             "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
         ));
     }
 
     #[tokio::test]
     async fn phase_b_fixture_guards_join_rename_and_allows_own_device_and_owner_lane() {
-        use crate::ops::{load_verified_pen_gmk, rename_member, sync_pen_once};
-        use hogman_dag::{MEMBER_ID_LEN, SignedDirectorySnapshot};
+        use crate::ops::{load_verified_pen_gmk, rename_member};
+        use hogman_dag::MEMBER_ID_LEN;
 
-        // Heap-allocate the async state machine so debug builds stay well under Windows' 1 MiB
-        // test thread stack.
         Box::pin(async {
             let fx = setup_local_pen_fixture().await;
-            let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+            let client = fx.client();
 
-            // Enroll alice while still Phase-A.
-            let mut open_io = ScriptedIo::new(&[]);
-            let join_door = Box::pin(run_pobox_open(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                Some(10),
-                false,
-                &mut open_io,
-            ))
-            .await
-            .unwrap();
+            let join_door = fx.open_join(10).await;
+            let (alice1_dir, a1_knock) = fx
+                .enroll_member_on_door("k-pba1", &join_door.door_key, "alice", "alice-laptop")
+                .await;
 
-            let alice1_dir = LocalTestDir::new("pb-alice1");
-            let mut a1_store = ClientStore::open(alice1_dir.path().to_path_buf()).unwrap();
-            let a1_kc = open_device_keychains(alice1_dir.path()).unwrap();
-            let a1_knock = Box::pin(submit_pobox_knock(
-                &mut a1_store,
-                &a1_kc,
-                &client,
-                &join_door.door_key,
-                "alice",
-                "alice-laptop",
-                false,
-                true,
-            ))
-            .await
-            .unwrap();
-
-            let mut app_io = ScriptedIo::new(&["y\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut app_io,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
-
-            // Upgrade directory to a valid Phase-B fixture with member_ids, retired_handles,
-            // and handles_exhausted_at_unix = Some(1_775_000_000).
+            // Upgrade directory to Phase-B with member_ids, retired_handles, and exhaustion latch.
             let mid_owner = [0x11u8; MEMBER_ID_LEN];
             let mid_alice = [0x22u8; MEMBER_ID_LEN];
             let mid_legacy = [0x55u8; MEMBER_ID_LEN];
 
-            let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-            let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-            let gid = o_store.find_by_slug("farm").unwrap().group_id;
+            let mut o_store = fx.store();
+            let o_kc = fx.kc();
+            let gid = fx.gid();
             let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
             let (st, _) =
                 sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
@@ -5847,56 +4193,16 @@ mod tests {
             let gmk1 = load_verified_pen_gmk(&o_kc, &st).unwrap();
             let mut pb_dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
             pb_dir.members.get_mut(&owner_dev_pk).unwrap().member_id = Some(mid_owner);
-            pb_dir
-                .members
-                .get_mut(&a1_knock.device_pubkey)
-                .unwrap()
-                .member_id = Some(mid_alice);
-            pb_dir
-                .retired_handles
-                .insert("legacy-retired".to_owned(), mid_legacy);
+            pb_dir.members.get_mut(&a1_knock.device_pubkey).unwrap().member_id = Some(mid_alice);
+            pb_dir.retired_handles.insert("legacy-retired".to_owned(), mid_legacy);
             pb_dir.handles_exhausted_at_unix = Some(1_775_000_000);
             pb_dir.validate_display_fields().unwrap();
+            fx.put_signed_dir(&mut o_store, &st, &gmk1, pb_dir).await;
 
-            let next_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
-            let signed_pb = SignedDirectorySnapshot::sign(
-                &fx.sk_owner,
-                gid,
-                st.owner_epoch(),
-                st.gmk_epoch(),
-                next_seq,
-                &gmk1,
-                &pb_dir,
-            )
-            .unwrap();
-            client
-                .put_directory(&gid, &fx.sk_owner, &signed_pb.to_canonical_cbor().unwrap())
-                .await
-                .unwrap();
-            o_store
-                .mutate_pen_atomic(&gid, |r| {
-                    r.directory = Some(pb_dir.clone());
-                    r.directory_seq = next_seq;
-                    Ok(())
-                })
-                .unwrap();
-
-            // 1. JoinPen approve against handles-exhausted Phase-B DirectorySnapshot MUST fail closed.
-            let dave_dir = LocalTestDir::new("pb-dave");
-            let mut dave_store = ClientStore::open(dave_dir.path().to_path_buf()).unwrap();
-            let dave_kc = open_device_keychains(dave_dir.path()).unwrap();
-            let _dave_knock = Box::pin(submit_pobox_knock(
-                &mut dave_store,
-                &dave_kc,
-                &client,
-                &join_door.door_key,
-                "dave",
-                "dave-box",
-                false,
-                true,
-            ))
-            .await
-            .unwrap();
+            // 1. JoinPen approve against handles-exhausted Phase-B MUST fail closed.
+            let dave_dir = TempStateDir::new("k-pbdave");
+            let _dave_knock =
+                knock_submit(dave_dir.path(), &client, &join_door.door_key, "dave", "dave-box", false).await;
             let join_batch =
                 fetch_and_verify_door_drops(&o_kc, &client, &fx.sk_owner, &join_door.door_id)
                     .await
@@ -5919,162 +4225,75 @@ mod tests {
             .expect_err("JoinPen approve on exhausted Phase-B pen must fail closed");
             assert!(
                 join_err.to_string().contains("exhausted")
-                    && join_err.to_string().contains("--clear-retired-handles"),
-                "unexpected exhausted JoinPen error: {join_err}"
+                    && join_err.to_string().contains("--clear-retired-handles")
             );
-            close_pobox_door(&mut o_store, &o_kc, &client, &fx.sk_owner, &gid, &join_door.door_id)
-                .await
-                .unwrap();
+            Box::pin(close_pobox_door(
+                &mut o_store,
+                &o_kc,
+                &client,
+                &fx.sk_owner,
+                &gid,
+                &join_door.door_id,
+            ))
+            .await
+            .unwrap();
 
-            // 2. member rename against handles-exhausted Phase-B DirectorySnapshot MUST fail closed.
+            // 2. member rename against handles-exhausted Phase-B MUST fail closed.
             let rename_err =
                 Box::pin(rename_member(&mut o_store, &o_kc, "farm", "alice", "alicia", false, true))
                     .await
                     .expect_err("member rename on exhausted Phase-B pen must fail closed");
             assert!(
                 rename_err.to_string().contains("exhausted")
-                    && rename_err.to_string().contains("--clear-retired-handles"),
-                "unexpected exhausted rename error: {rename_err}"
+                    && rename_err.to_string().contains("--clear-retired-handles")
             );
 
-            // 3. --own-device approve against Phase-B pen MUST succeed, inherit owner's member_id,
-            //    and preserve retired_handles + handles_exhausted_at_unix!
-            let mut own_open_io = ScriptedIo::new(&[]);
-            let own_door = Box::pin(run_pobox_open(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                None,
-                true,
-                &mut own_open_io,
-            ))
-            .await
-            .unwrap();
-            let own2_dir = LocalTestDir::new("pb-owner2");
-            let mut own2_store = ClientStore::open(own2_dir.path().to_path_buf()).unwrap();
-            let own2_kc = open_device_keychains(own2_dir.path()).unwrap();
-            let own2_knock = Box::pin(submit_pobox_knock(
-                &mut own2_store,
-                &own2_kc,
+            // 3. --own-device approve against Phase-B MUST succeed, inherit mid_owner, preserve latch!
+            let (own_door, _) = fx.open_own().await;
+            let own2_dir = TempStateDir::new("k-pbo2");
+            let own2_knock = knock_submit(
+                own2_dir.path(),
                 &client,
                 &own_door.door_key,
                 RESERVED_OWN_DEVICE_HANDLE,
                 "owner-laptop",
                 false,
-                true,
-            ))
-            .await
-            .unwrap();
-            let mut own_app_io = ScriptedIo::new(&["y\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut own_app_io,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
+            )
+            .await;
+            assert_eq!(fx.approve(false, &["y\n"]).await.unwrap().0, 1);
             o_store.reload().unwrap();
             let dir_after_own = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
-            assert_eq!(
-                dir_after_own.members[&own2_knock.device_pubkey].handle,
-                "owner"
-            );
-            assert_eq!(
-                dir_after_own.members[&own2_knock.device_pubkey].member_id,
-                Some(mid_owner)
-            );
-            assert_eq!(
-                dir_after_own.retired_handles.get("legacy-retired"),
-                Some(&mid_legacy)
-            );
+            assert_eq!(dir_after_own.members[&own2_knock.device_pubkey].handle, "owner");
+            assert_eq!(dir_after_own.members[&own2_knock.device_pubkey].member_id, Some(mid_owner));
+            assert_eq!(dir_after_own.retired_handles.get("legacy-retired"), Some(&mid_legacy));
             assert_eq!(dir_after_own.handles_exhausted_at_unix, Some(1_775_000_000));
 
-            // 4. Owner-lane DeviceAddRequest from alice-laptop adding alice-tablet against Phase-B
-            //    MUST succeed, inherit mid_alice, and preserve retired_handles + exhaustion latch!
-            Box::pin(sync_pen_once(&mut a1_store, &a1_kc, "farm", None, false, true))
-                .await
-                .unwrap();
-            let mut a1_open_io = ScriptedIo::new(&[]);
-            let a1_own_door = Box::pin(run_pobox_open(
-                alice1_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                None,
-                true,
-                &mut a1_open_io,
-            ))
-            .await
-            .unwrap();
-            let alice2_dir = LocalTestDir::new("pb-alice2");
-            let mut a2_store = ClientStore::open(alice2_dir.path().to_path_buf()).unwrap();
-            let a2_kc = open_device_keychains(alice2_dir.path()).unwrap();
-            let a2_knock = Box::pin(submit_pobox_knock(
-                &mut a2_store,
-                &a2_kc,
+            // 4. Owner-lane DeviceAddRequest from alice-laptop adding alice-tablet against Phase-B!
+            let (a1_own_door, _) =
+                open_on(alice1_dir.path(), false, Some("farm"), None, None, true).await.unwrap();
+            let alice2_dir = TempStateDir::new("k-pba2");
+            let a2_knock = knock_submit(
+                alice2_dir.path(),
                 &client,
                 &a1_own_door.door_key,
                 RESERVED_OWN_DEVICE_HANDLE,
                 "alice-tablet",
                 false,
-                true,
-            ))
-            .await
-            .unwrap();
-            let mut a1_fwd_io = ScriptedIo::new(&[a2_knock.sas.as_str()]);
+            )
+            .await;
             assert_eq!(
-                Box::pin(run_pobox_approve(
-                    alice1_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut a1_fwd_io,
-                ))
-                .await
-                .unwrap(),
+                approve_on(alice1_dir.path(), false, false, &[a2_knock.sas.as_str()])
+                    .await
+                    .unwrap()
+                    .0,
                 1
             );
-            let mut app_a2_io = ScriptedIo::new(&["y\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut app_a2_io,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
+            assert_eq!(fx.approve(false, &["y\n"]).await.unwrap().0, 1);
             o_store.reload().unwrap();
             let dir_after_a2 = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
-            assert_eq!(
-                dir_after_a2.members[&a2_knock.device_pubkey].handle,
-                "alice"
-            );
-            assert_eq!(
-                dir_after_a2.members[&a2_knock.device_pubkey].member_id,
-                Some(mid_alice)
-            );
-            assert_eq!(
-                dir_after_a2.retired_handles.get("legacy-retired"),
-                Some(&mid_legacy)
-            );
+            assert_eq!(dir_after_a2.members[&a2_knock.device_pubkey].handle, "alice");
+            assert_eq!(dir_after_a2.members[&a2_knock.device_pubkey].member_id, Some(mid_alice));
+            assert_eq!(dir_after_a2.retired_handles.get("legacy-retired"), Some(&mid_legacy));
             assert_eq!(dir_after_a2.handles_exhausted_at_unix, Some(1_775_000_000));
             dir_after_a2.validate_display_fields().unwrap();
         })
@@ -6084,17 +4303,13 @@ mod tests {
     #[tokio::test]
     async fn phase_b_fixture_kick_and_self_revoke_retire_handles_and_handle_512_cap() {
         use crate::ops::{kick_devices, load_verified_pen_gmk};
-        use hogman_dag::{
-            AddDeviceOp, LogOp, MAX_RETIRED_HANDLES, MEMBER_ID_LEN, MemberProfile,
-            PROTOCOL_VERSION, SelfRevokeDeviceOp, SignedDirectorySnapshot, UnsignedLogEntry,
-            wrap_gmk,
-        };
+        use hogman_dag::{MAX_RETIRED_HANDLES, MEMBER_ID_LEN, SelfRevokeDeviceOp};
 
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-        let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-        let gid = o_store.find_by_slug("farm").unwrap().group_id;
+        let client = fx.client();
+        let mut o_store = fx.store();
+        let o_kc = fx.kc();
+        let gid = fx.gid();
         let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
         let (mut st, _) =
             sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
@@ -6110,40 +4325,9 @@ mod tests {
 
         let mut add_dev = |handle: &str, dev_name: &str, mid: [u8; MEMBER_ID_LEN]| {
             let sk = Ed25519SecretKey::generate().unwrap();
-            let kem = HybridKemKeyPair::generate().unwrap();
-            let ek = kem.public_key().unwrap();
+            let ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
             let pop = sign_device_pop(&sk, &gid, &ek).unwrap();
-            let wrap = wrap_gmk(
-                &gmk1,
-                &ek,
-                &gid,
-                st.owner_epoch(),
-                st.gmk_epoch(),
-                &sk.public_key(),
-            )
-            .unwrap();
-            let entry = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id: gid,
-                seq: st.head_seq() + 1,
-                prev_hash: st.head_hash(),
-                owner_epoch: st.owner_epoch(),
-                recovery_epoch: st.recovery_epoch(),
-                author: fx.sk_owner.public_key(),
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: Some(wrap.wrap_alg),
-                op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                    device_pubkey: sk.public_key(),
-                    device_key_alg: SigAlg::Ed25519,
-                    device_ek: ek,
-                    device_pop: pop,
-                    is_host: false,
-                    device_wrap: wrap,
-                })),
-            }
-            .sign(&fx.sk_owner)
-            .unwrap();
+            let entry = sign_add_device_entry(&st, &fx.sk_owner, &gmk1, sk.public_key(), ek, pop, false);
             st.apply_entry(entry.clone(), None).unwrap();
             (
                 sk,
@@ -6170,42 +4354,22 @@ mod tests {
         pb_dir.members.insert(a2_sk.public_key(), a2_prof);
         pb_dir.members.insert(bob_sk.public_key(), bob_prof);
         pb_dir.members.insert(carol_sk.public_key(), carol_prof);
-        pb_dir
-            .retired_handles
-            .insert("legacy-retired".to_owned(), mid_legacy);
+        pb_dir.retired_handles.insert("legacy-retired".to_owned(), mid_legacy);
         pb_dir.validate_display_fields().unwrap();
 
-        let dir_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
-        let signed_pb = SignedDirectorySnapshot::sign(
-            &fx.sk_owner,
-            gid,
-            st.owner_epoch(),
-            st.gmk_epoch(),
-            dir_seq,
-            &gmk1,
-            &pb_dir,
-        )
-        .unwrap();
-        client
-            .put_directory(&gid, &fx.sk_owner, &signed_pb.to_canonical_cbor().unwrap())
-            .await
-            .unwrap();
         o_store.save_pen_authority_log(&st).unwrap();
         o_store
             .mutate_pen_atomic(&gid, |r| {
                 r.record_verified_authority_head(&st);
-                r.directory = Some(pb_dir);
-                r.directory_seq = dir_seq;
                 Ok(())
             })
             .unwrap();
+        fx.put_signed_dir(&mut o_store, &st, &gmk1, pb_dir).await;
 
-        // 1. Kick 1 of 2 devices for @alice (`alice-laptop`): @alice stays active (NOT retired)!
+        // 1. Kick 1 of 2 devices for @alice: @alice stays active (NOT retired)!
         kick_devices(&mut o_store, &o_kc, "farm", &[a1_sk.public_key()], true)
             .await
             .expect("kick 1 of 2 alice devices must succeed");
-        // Lightweight pobox MockState does not auto-clear previous-epoch out-of-log directory on
-        // GMK-rotating append_entry (real registry clears stale gmk_epoch directory on RevokeDevice).
         fx.mock.lock().unwrap().directory_cbor = None;
         o_store.reload().unwrap();
         let dir1 = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
@@ -6214,8 +4378,7 @@ mod tests {
         assert!(!dir1.retired_handles.contains_key("alice"));
         assert_eq!(dir1.retired_handles.get("legacy-retired"), Some(&mid_legacy));
 
-        // 2. Bob self-revokes (`SelfRevokeDevice`), then owner kicks alice's last device:
-        //    BOTH ("alice", mid_alice) AND self-revoked ("bob", mid_bob) are retired cleanly!
+        // 2. Bob self-revokes, then owner kicks alice's last device -> BOTH retired cleanly!
         let (st_pre_sr, _) =
             sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
                 .await
@@ -6237,10 +4400,7 @@ mod tests {
         }
         .sign(&bob_sk)
         .unwrap();
-        client
-            .append_entry(&bob_sk, &gid, &sr_entry, None, &[])
-            .await
-            .unwrap();
+        client.append_entry(&bob_sk, &gid, &sr_entry, None, &[]).await.unwrap();
 
         kick_devices(&mut o_store, &o_kc, "farm", &[a2_sk.public_key()], true)
             .await
@@ -6252,9 +4412,7 @@ mod tests {
         assert_eq!(dir2.retired_handles.get("legacy-retired"), Some(&mid_legacy));
         assert_eq!(dir2.handles_exhausted_at_unix, None);
 
-        // 3. Fill retired_handles to exact 512 cap, then kick carol's sole device:
-        //    revocation MUST STILL SUCCEED, keep all 512 entries, and set
-        //    handles_exhausted_at_unix = Some(ts) (> 0)!
+        // 3. Fill retired_handles to exact 512 cap, then kick carol -> revocation succeeds & latches!
         let (st_pre_cap, _) =
             sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
                 .await
@@ -6267,33 +4425,10 @@ mod tests {
             id[0] = ((idx + 1) & 0xff) as u8;
             id[1] = (((idx + 1) >> 8) & 0xff) as u8;
             id[15] = 0x88;
-            cap_dir
-                .retired_handles
-                .insert(format!("cap-filler-{idx:04}"), id);
+            cap_dir.retired_handles.insert(format!("cap-filler-{idx:04}"), id);
             idx += 1;
         }
-        let cap_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
-        let signed_cap = SignedDirectorySnapshot::sign(
-            &fx.sk_owner,
-            gid,
-            st_pre_cap.owner_epoch(),
-            st_pre_cap.gmk_epoch(),
-            cap_seq,
-            &gmk_cur,
-            &cap_dir,
-        )
-        .unwrap();
-        client
-            .put_directory(&gid, &fx.sk_owner, &signed_cap.to_canonical_cbor().unwrap())
-            .await
-            .unwrap();
-        o_store
-            .mutate_pen_atomic(&gid, |r| {
-                r.directory = Some(cap_dir);
-                r.directory_seq = cap_seq;
-                Ok(())
-            })
-            .unwrap();
+        fx.put_signed_dir(&mut o_store, &st_pre_cap, &gmk_cur, cap_dir).await;
 
         kick_devices(&mut o_store, &o_kc, "farm", &[carol_sk.public_key()], true)
             .await
@@ -6303,10 +4438,7 @@ mod tests {
         assert!(!dir3.members.contains_key(&carol_sk.public_key()));
         assert_eq!(dir3.retired_handles.len(), MAX_RETIRED_HANDLES);
         assert!(!dir3.retired_handles.contains_key("carol"));
-        assert!(
-            dir3.handles_exhausted_at_unix.is_some_and(|ts| ts > 0),
-            "512-cap overflow on kick must latch handles_exhausted_at_unix > 0"
-        );
+        assert!(dir3.handles_exhausted_at_unix.is_some_and(|ts| ts > 0));
         dir3.validate_display_fields().unwrap();
     }
 
@@ -6314,20 +4446,16 @@ mod tests {
     async fn cli_own_device_backfill_requires_matching_typed_6_digit_sas_and_inherits_phase_b_member_id()
     {
         use crate::ops::load_verified_pen_gmk;
-        use hogman_dag::{
-            AddDeviceOp, LogOp, MEMBER_ID_LEN, PROTOCOL_VERSION, SignedDirectorySnapshot,
-            UnsignedLogEntry, wrap_gmk,
-        };
+        use hogman_dag::MEMBER_ID_LEN;
 
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let client = fx.client();
 
-        // Upgrade pen directory to Phase-B (`owner` has mid_owner + existing retired handle).
         let mid_owner = [0xA5u8; MEMBER_ID_LEN];
         let mid_former = [0x5Au8; MEMBER_ID_LEN];
-        let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-        let gid = o_store.find_by_slug("farm").unwrap().group_id;
+        let mut o_store = fx.store();
+        let o_kc = fx.kc();
+        let gid = fx.gid();
         let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
         let (mut st, _) =
             sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
@@ -6337,105 +4465,38 @@ mod tests {
 
         let mut pb_dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
         pb_dir.members.get_mut(&owner_dev_pk).unwrap().member_id = Some(mid_owner);
-        pb_dir
-            .retired_handles
-            .insert("former".to_owned(), mid_former);
-        let dir_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
-        let signed_pb = SignedDirectorySnapshot::sign(
-            &fx.sk_owner,
-            gid,
-            st.owner_epoch(),
-            st.gmk_epoch(),
-            dir_seq,
-            &gmk,
-            &pb_dir,
-        )
-        .unwrap();
-        client
-            .put_directory(&gid, &fx.sk_owner, &signed_pb.to_canonical_cbor().unwrap())
-            .await
-            .unwrap();
-        o_store
-            .mutate_pen_atomic(&gid, |r| {
-                r.directory = Some(pb_dir);
-                r.directory_seq = dir_seq;
-                Ok(())
-            })
-            .unwrap();
+        pb_dir.retired_handles.insert("former".to_owned(), mid_former);
+        fx.put_signed_dir(&mut o_store, &st, &gmk, pb_dir).await;
 
-        // Owner opens single-use --own-device door, second device knocks.
-        let mut open_io = ScriptedIo::new(&[]);
-        let opened = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            true,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
-        let second_dir = LocalTestDir::new("cli-bf-second");
-        let mut s_store = ClientStore::open(second_dir.path().to_path_buf()).unwrap();
-        let s_kc = open_device_keychains(second_dir.path()).unwrap();
-        let knocked = submit_pobox_knock(
-            &mut s_store,
-            &s_kc,
+        let (opened, _) = fx.open_own().await;
+        let second_dir = TempStateDir::new("k-clio2");
+        let knocked = knock_submit(
+            second_dir.path(),
             &client,
             &opened.door_key,
             RESERVED_OWN_DEVICE_HANDLE,
             "owner-backup",
             false,
-            true,
         )
-        .await
-        .unwrap();
+        .await;
 
-        // Simulate crash between Layer-0 AddDevice and PUT /directory: device is active in
-        // Layer-0 but absent from DirectorySnapshot.members, while drop remains on the door.
+        // Simulate crash between Layer-0 AddDevice and PUT /directory.
         let sk_opener = resolve_door_opener_key(&o_kc, gid, &opened.door_id).unwrap();
         let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &opened.door_id)
             .await
             .unwrap();
         let drop = &batch.drops[0];
-        let device_wrap = wrap_gmk(
+        let add_entry = sign_add_device_entry(
+            &st,
+            &fx.sk_owner,
             &gmk,
-            &drop.knock.ek_device,
-            &gid,
-            st.owner_epoch(),
-            st.gmk_epoch(),
-            &drop.knock.pk_device,
-        )
-        .unwrap();
-        let add_entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: gid,
-            seq: st.head_seq() + 1,
-            prev_hash: st.head_hash(),
-            owner_epoch: st.owner_epoch(),
-            recovery_epoch: st.recovery_epoch(),
-            author: fx.sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(device_wrap.wrap_alg),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: drop.knock.pk_device,
-                device_key_alg: drop.knock.device_key_alg,
-                device_ek: drop.knock.ek_device.clone(),
-                device_pop: drop.knock.device_pop,
-                is_host: false,
-                device_wrap,
-            })),
-        }
-        .sign(&fx.sk_owner)
-        .unwrap();
+            drop.knock.pk_device,
+            drop.knock.ek_device.clone(),
+            drop.knock.device_pop,
+            false,
+        );
         st.apply_entry(add_entry.clone(), None).unwrap();
-        client
-            .append_entry(&fx.sk_owner, &gid, &add_entry, None, &[])
-            .await
-            .unwrap();
+        client.append_entry(&fx.sk_owner, &gid, &add_entry, None, &[]).await.unwrap();
 
         // 1. Direct backfill helper with sas_confirmed = false MUST fail closed.
         let mut hydrated =
@@ -6458,126 +4519,38 @@ mod tests {
         .expect_err("backfill with sas_confirmed=false must fail closed");
         assert!(unconfirmed_err.to_string().contains("verification code"));
 
-        // 2. CLI with empty stdin (missing SAS / EOF) MUST fail closed.
-        let mut eof_io = ScriptedIo::new(&[]);
-        let eof_err = run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut eof_io,
-        )
-        .await
-        .expect_err("missing SAS (EOF) must fail closed on own-device backfill");
+        // 2. CLI with empty stdin (EOF) MUST fail closed.
+        let mut eof_io = io_non_int(&[]);
+        let eof_err =
+            run_pobox_approve(fx.owner_dir.path(), true, false, Some("farm"), None, false, &mut eof_io)
+                .await
+                .expect_err("missing SAS (EOF) must fail closed on own-device backfill");
         assert!(eof_err.to_string().contains("EOF"));
-        assert!(
-            eof_io.prompts.contains(&format!("Verify code: {}", knocked.sas)),
-            "backfill prompt must display exact 6-digit SAS:\n{}",
-            eof_io.prompts
-        );
+        assert!(eof_io.prompts().contains(&format!("Verify code: {}", knocked.sas)));
         o_store.reload().unwrap();
-        assert!(
-            !o_store
-                .get_pen(&gid)
-                .unwrap()
-                .directory
-                .as_ref()
-                .unwrap()
-                .members
-                .contains_key(&knocked.device_pubkey),
-            "EOF must not backfill directory"
-        );
+        assert!(!o_store.get_pen(&gid).unwrap().directory.as_ref().unwrap().members.contains_key(&knocked.device_pubkey));
 
-        // 3. CLI with bare "y" (not 6-digit SAS) MUST NOT backfill!
-        let mut yes_io = ScriptedIo::new(&["y\n"]);
-        run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut yes_io,
-        )
-        .await
-        .unwrap();
-        assert!(yes_io.prompts.contains("Verification code mismatch"));
+        // 3. CLI with bare "y" MUST NOT backfill!
+        let (_, yes_io) = fx.approve(false, &["y\n"]).await.unwrap();
+        assert!(yes_io.prompts().contains("Verification code mismatch"));
         o_store.reload().unwrap();
-        assert!(
-            !o_store
-                .get_pen(&gid)
-                .unwrap()
-                .directory
-                .as_ref()
-                .unwrap()
-                .members
-                .contains_key(&knocked.device_pubkey),
-            "plain 'y' must not bypass typed 6-digit SAS on own-device backfill"
-        );
+        assert!(!o_store.get_pen(&gid).unwrap().directory.as_ref().unwrap().members.contains_key(&knocked.device_pubkey));
 
         // 4. CLI with wrong 6-digit SAS MUST NOT backfill!
-        let wrong_sas = if knocked.sas == "000-000" {
-            "999-999\n"
-        } else {
-            "000-000\n"
-        };
-        let mut wrong_io = ScriptedIo::new(&[wrong_sas]);
-        run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut wrong_io,
-        )
-        .await
-        .unwrap();
-        assert!(wrong_io.prompts.contains("Verification code mismatch"));
+        let wrong_sas = if knocked.sas == "000-000" { "999-999\n" } else { "000-000\n" };
+        let (_, wrong_io) = fx.approve(false, &[wrong_sas]).await.unwrap();
+        assert!(wrong_io.prompts().contains("Verification code mismatch"));
         o_store.reload().unwrap();
-        assert!(
-            !o_store
-                .get_pen(&gid)
-                .unwrap()
-                .directory
-                .as_ref()
-                .unwrap()
-                .members
-                .contains_key(&knocked.device_pubkey),
-            "wrong 6-digit SAS must not backfill directory"
-        );
+        assert!(!o_store.get_pen(&gid).unwrap().directory.as_ref().unwrap().members.contains_key(&knocked.device_pubkey));
 
-        // 5. CLI with exact matching 6-digit SAS MUST backfill, inherit owner's Phase-B
-        //    member_id, preserve retired_handles, and ack the drop!
+        // 5. CLI with exact matching 6-digit SAS MUST backfill & inherit Phase-B member_id!
         let good_line = format!("{}\n", knocked.sas);
-        let mut ok_io = ScriptedIo::new(&[good_line.as_str()]);
-        run_pobox_approve(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            false,
-            &mut ok_io,
-        )
-        .await
-        .expect("matching 6-digit SAS backfill must succeed");
-        assert!(
-            ok_io
-                .output
-                .contains("Backfilled directory entry for 'owner' (owner-backup)."),
-            "unexpected backfill output:\n{}",
-            ok_io.output
-        );
+        let (_, ok_io) = fx.approve(false, &[good_line.as_str()]).await.unwrap();
+        assert!(ok_io.outputs().contains("Backfilled directory entry for 'owner' (owner-backup)."));
 
         o_store.reload().unwrap();
         let dir_after = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
-        let prof = dir_after
-            .members
-            .get(&knocked.device_pubkey)
-            .expect("backfilled device must be present in directory");
+        let prof = dir_after.members.get(&knocked.device_pubkey).expect("backfilled device present");
         assert_eq!(prof.handle, "owner");
         assert_eq!(prof.device_name, "owner-backup");
         assert_eq!(prof.member_id, Some(mid_owner));
@@ -6588,68 +4561,21 @@ mod tests {
     #[tokio::test]
     async fn bare_open_on_non_owner_fails_closed_with_own_device_hint() {
         let fx = setup_local_pen_fixture().await;
-        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let join_door = fx.open_join(5).await;
+        let (alice_dir, _) = fx
+            .enroll_member_on_door("k-bareno", &join_door.door_key, "alice", "alice-laptop")
+            .await;
 
-        let mut open_io = ScriptedIo::new(&[]);
-        let join_door = run_pobox_open(
-            fx.owner_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            Some("10m"),
-            Some(5),
-            false,
-            &mut open_io,
-        )
-        .await
-        .unwrap();
-
-        let alice_dir = LocalTestDir::new("bare-open-non-owner");
-        let mut a_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
-        let a_kc = open_device_keychains(alice_dir.path()).unwrap();
-        submit_pobox_knock(
-            &mut a_store,
-            &a_kc,
-            &client,
-            &join_door.door_key,
-            "alice",
-            "alice-laptop",
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let mut app_io = ScriptedIo::new(&["y\n"]);
-        assert_eq!(
-            run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut app_io,
-            )
-            .await
-            .unwrap(),
-            1
-        );
-        crate::ops::sync_pen_once(&mut a_store, &a_kc, "farm", None, false, true)
-            .await
-            .unwrap();
-
-        // Bare `hogman open` on non-owner MUST fail closed BEFORE any network call!
-        // Point Alice's `registry_url` at a counting TCP listener (and also test a dead port)
-        // AND even with a locally tracked open door in `pobox_doors.json`, assert ZERO connections!
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let counting_addr = listener.local_addr().unwrap();
-        let hits_bg = std::sync::Arc::clone(&hits);
+        let hits_bg = Arc::clone(&hits);
         let counting_srv = tokio::spawn(async move {
             while let Ok((_sock, _)) = listener.accept().await {
                 hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
+        let mut a_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
         let gid = a_store.find_by_slug("farm").unwrap().group_id;
         let orig_url = a_store.get_pen(&gid).unwrap().registry_url.clone();
         a_store
@@ -6659,336 +4585,140 @@ mod tests {
             })
             .unwrap();
 
-        let mut bare_io = ScriptedIo::new(&[]);
-        let err = run_pobox_open(
-            alice_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            false,
-            &mut bare_io,
-        )
-        .await
-        .expect_err("bare hogman open on non-owner must fail closed before network");
+        let err = open_on(alice_dir.path(), false, Some("farm"), None, None, false)
+            .await
+            .expect_err("bare hogman open on non-owner must fail closed before network");
         assert_eq!(
             err.to_string(),
             "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen farm"
         );
-        assert_eq!(
-            hits.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "bare hogman open on a non-owner MUST NOT touch the network"
-        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         counting_srv.abort();
 
-        // Also verify against an unreachable dead registry URL (`http://127.0.0.1:1`).
         a_store
             .mutate_pen_atomic(&gid, |r| {
                 r.registry_url = Url::parse("http://127.0.0.1:1").unwrap();
                 Ok(())
             })
             .unwrap();
-        let mut dead_io = ScriptedIo::new(&[]);
-        let dead_err = run_pobox_open(
-            alice_dir.path(),
-            true,
-            false,
-            Some("farm"),
-            None,
-            None,
-            false,
-            &mut dead_io,
-        )
-        .await
-        .expect_err("bare hogman open on non-owner with dead registry must still fail pre-network");
+        let dead_err = open_on(alice_dir.path(), false, Some("farm"), None, None, false)
+            .await
+            .expect_err("bare hogman open on non-owner with dead registry must still fail pre-network");
         assert_eq!(
             dead_err.to_string(),
             "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen farm"
         );
 
-        // Restore live registry URL and verify `hogman open --show` with no open door hints `--own-device`.
         a_store
             .mutate_pen_atomic(&gid, |r| {
                 r.registry_url = orig_url;
                 Ok(())
             })
             .unwrap();
-        let mut show_io = ScriptedIo::new(&[]);
         let show_err =
-            run_pobox_open_show(alice_dir.path(), true, false, Some("farm"), &mut show_io)
+            run_pobox_open_show(alice_dir.path(), true, false, Some("farm"), &mut io_non_int(&[]))
                 .await
                 .expect_err("open --show with no open door must fail");
-        assert!(
-            show_err
-                .to_string()
-                .contains("hogman open --own-device --pen farm"),
-            "unexpected non-owner open --show error: {show_err}"
-        );
+        assert!(show_err.to_string().contains("hogman open --own-device --pen farm"));
     }
 
     #[tokio::test]
     async fn unified_own_device_enrollment_e2e_for_both_owner_and_non_owner_member() {
         Box::pin(async {
             let fx = setup_local_pen_fixture().await;
-            let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+            let join_door = fx.open_join(5).await;
+            let (alice1_dir, _) = fx
+                .enroll_member_on_door("k-unia1", &join_door.door_key, "alice", "alice-laptop")
+                .await;
 
-            // Enroll member `alice` first via owner `JoinPen`.
-            let mut join_open_io = ScriptedIo::new(&[]);
-            let join_door = Box::pin(run_pobox_open(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                Some("10m"),
-                Some(5),
-                false,
-                &mut join_open_io,
-            ))
-            .await
-            .unwrap();
-            let alice1_dir = LocalTestDir::new("unified-alice1");
-            let mut a1_store = ClientStore::open(alice1_dir.path().to_path_buf()).unwrap();
-            let a1_kc = open_device_keychains(alice1_dir.path()).unwrap();
-            Box::pin(submit_pobox_knock(
-                &mut a1_store,
-                &a1_kc,
-                &client,
-                &join_door.door_key,
-                "alice",
-                "alice-laptop",
-                false,
-                true,
-            ))
-            .await
-            .unwrap();
-            let mut app_alice_io = ScriptedIo::new(&["y\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut app_alice_io,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
-            Box::pin(crate::ops::sync_pen_once(
-                &mut a1_store,
-                &a1_kc,
-                "farm",
-                None,
-                false,
-                true,
-            ))
-            .await
-            .unwrap();
-
-            // Close the owner's JoinPen door so owner can open an `--own-device` door.
-            let mut close_io = ScriptedIo::new(&[]);
-            Box::pin(run_pobox_close(
+            run_pobox_close(
                 fx.owner_dir.path(),
                 true,
                 false,
                 Some("farm"),
                 false,
                 None,
-                &mut close_io,
-            ))
+                &mut io_non_int(&[]),
+            )
             .await
             .unwrap();
 
             // Part A: Owner `open --own-device` -> `knock --stdin` -> `approve` (1-step direct commit).
-            let mut owner_open_io = ScriptedIo::new(&[]);
-            let owner_own_door = Box::pin(run_pobox_open(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                None,
-                true,
-                &mut owner_open_io,
-            ))
-            .await
-            .unwrap();
+            let (owner_own_door, owner_open_io) = fx.open_own().await;
             assert_eq!(owner_own_door.door_kind, DoorKind::AddOwnDevice);
-            assert!(
-                owner_open_io.output.contains(
-                    "Own-device door opened for pen 'farm' (single-use, auto-closes in 1h)."
-                )
-            );
-            assert!(
-                owner_open_io
-                    .output
-                    .contains("Back on this device:   hogman approve --pen farm\n")
-            );
-            assert!(owner_open_io.output.contains(
+            assert!(owner_open_io.outputs().contains(
+                "Own-device door opened for pen 'farm' (single-use, auto-closes in 1h)."
+            ));
+            assert!(owner_open_io.outputs().contains("Back on this device:   hogman approve --pen farm\n"));
+            assert!(owner_open_io.outputs().contains(
                 "To host on that box:   hogman server enable <handle> <device-name>  (after approval)"
             ));
 
-            let owner2_dir = LocalTestDir::new("unified-owner2");
-            let mut o2_knock_io = ScriptedIo::new(&[owner_own_door.door_key.as_str()]);
-            let (o2_sub, _) = Box::pin(run_pobox_knock(
+            let owner2_dir = TempStateDir::new("k-unio2");
+            let (o2_sub, _) = run_knock_test(
                 owner2_dir.path(),
-                true,
-                false,
-                None,
-                true,
-                None,
-                Some("owner-desktop"),
-                false,
-                true,
-                false,
-                Some(fx.registry_url.clone()),
-                None,
-                None,
-                &mut o2_knock_io,
-            ))
+                &fx.registry_url,
+                KnockArgs {
+                    from_stdin: true,
+                    device_name: Some("owner-desktop"),
+                    ..Default::default()
+                },
+                &mut io_non_int(&[owner_own_door.door_key.as_str()]),
+            )
             .await
             .unwrap();
             assert_eq!(o2_sub.handle, RESERVED_OWN_DEVICE_HANDLE);
 
-            let mut owner_app_io = ScriptedIo::new(&["y\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut owner_app_io,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
+            assert_eq!(fx.approve(false, &["y\n"]).await.unwrap().0, 1);
             assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
 
             // Part B: Non-owner member `approve` with 0 open doors (human + --json).
-            let mut empty_mem_io = ScriptedIo::new(&[]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    alice1_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    true, // --no-auto-renew must not break non-owner approve
-                    &mut empty_mem_io,
-                ))
-                .await
-                .unwrap(),
-                0
-            );
+            let (n_em, empty_mem_io) = approve_on(alice1_dir.path(), false, true, &[]).await.unwrap();
+            assert_eq!(n_em, 0);
             assert!(
-                empty_mem_io
-                    .output
-                    .contains("No pending own-device requests for pen 'farm'.")
-                    && empty_mem_io
-                        .output
-                        .contains("hogman open --own-device --pen farm"),
-                "unexpected empty non-owner approve output:\n{}",
-                empty_mem_io.output
+                empty_mem_io.outputs().contains("No pending own-device requests for pen 'farm'.")
+                    && empty_mem_io.outputs().contains("hogman open --own-device --pen farm")
             );
-            let mut empty_mem_json_io = ScriptedIo::new(&[]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    alice1_dir.path(),
-                    true,
-                    true,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut empty_mem_json_io,
-                ))
-                .await
-                .unwrap(),
-                0
-            );
-            assert!(empty_mem_json_io.output.is_empty());
+            let (n_emj, empty_mem_json_io) = approve_on(alice1_dir.path(), true, false, &[]).await.unwrap();
+            assert_eq!(n_emj, 0);
+            assert!(empty_mem_json_io.outputs().is_empty());
 
-            // Part C: Non-owner `open --own-device` -> `knock --stdin` -> `approve --json` (forwards)
-            //         -> owner `approve` (commits).
-            let mut a1_open_io = ScriptedIo::new(&[]);
-            let a1_door = Box::pin(run_pobox_open(
-                alice1_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                None,
-                true,
-                &mut a1_open_io,
-            ))
-            .await
-            .unwrap();
+            // Part C: Non-owner `open --own-device` -> `knock --stdin` -> `approve --json` -> owner `approve`.
+            let (a1_door, a1_open_io) =
+                open_on(alice1_dir.path(), false, Some("farm"), None, None, true).await.unwrap();
             assert_eq!(a1_door.door_kind, DoorKind::AddOwnDevice);
-            assert!(a1_open_io.output.contains(
+            assert!(a1_open_io.outputs().contains(
                 "Own-device door opened for pen 'farm' (single-use, auto-closes in 1h)."
             ));
-            assert!(a1_open_io.output.contains(
+            assert!(a1_open_io.outputs().contains(
                 "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
             ));
-            assert!(!a1_open_io.output.contains("hogman server enable"));
+            assert!(!a1_open_io.outputs().contains("hogman server enable"));
 
-            // With an open door and 0 drops, human `approve` suggests `hogman open --show`.
-            let mut a1_zero_drop_io = ScriptedIo::new(&[]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    alice1_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut a1_zero_drop_io,
-                ))
-                .await
-                .unwrap(),
-                0
-            );
-            assert!(
-                a1_zero_drop_io
-                    .output
-                    .contains("Run 'hogman open --show' to view your active door key."),
-                "unexpected open-door 0-drop output:\n{}",
-                a1_zero_drop_io.output
-            );
+            let (n_zd, a1_zero_drop_io) = approve_on(alice1_dir.path(), false, false, &[]).await.unwrap();
+            assert_eq!(n_zd, 0);
+            assert!(a1_zero_drop_io
+                .outputs()
+                .contains("Run 'hogman open --show' to view your active door key."));
 
-            // Second device knocks via `--stdin` without `--handle`.
-            let alice2_dir = LocalTestDir::new("unified-alice2");
-            let mut a2_knock_io = ScriptedIo::new(&[a1_door.door_key.as_str()]);
-            let (a2_sub, _) = Box::pin(run_pobox_knock(
+            let alice2_dir = TempStateDir::new("k-unia2");
+            let (a2_sub, _) = run_knock_test(
                 alice2_dir.path(),
-                true,
-                false,
-                None,
-                true,
-                None,
-                Some("alice-phone"),
-                false,
-                true,
-                false,
-                Some(fx.registry_url.clone()),
-                None,
-                None,
-                &mut a2_knock_io,
-            ))
+                &fx.registry_url,
+                KnockArgs {
+                    from_stdin: true,
+                    device_name: Some("alice-phone"),
+                    ..Default::default()
+                },
+                &mut io_non_int(&[a1_door.door_key.as_str()]),
+            )
             .await
             .unwrap();
             assert_eq!(a2_sub.handle, RESERVED_OWN_DEVICE_HANDLE);
 
-            // Non-owner `hogman approve` MUST reject bare `y` and wrong 6-digit SAS (requiring exact
-            // typed 6-digit SAS before forwarding!).
-            let fake_pw_file = alice1_dir.path().join("never-opened.pw");
-            let mut a1_bare_y_io = ScriptedIo::new(&["y\n"]);
+            // Non-owner `hogman approve` rejects bare `y` and wrong 6-digit SAS (and never touches HGO1).
+            let fake_pw_file = alice1_dir.child("never-opened.pw");
+            let mut a1_bare_y_io = io_non_int(&["y\n"]);
             assert_eq!(
                 Box::pin(run_pobox_approve_with_password_file(
                     alice1_dir.path(),
@@ -7005,21 +4735,13 @@ mod tests {
                 .unwrap(),
                 0
             );
-            assert!(
-                a1_bare_y_io
-                    .prompts
-                    .contains("Verification code mismatch; skipping own-device request."),
-                "bare `y` must be rejected on member approve:\n{}",
-                a1_bare_y_io.prompts
-            );
+            assert!(a1_bare_y_io
+                .prompts()
+                .contains("Verification code mismatch; skipping own-device request."));
             assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
 
-            let wrong_sas = if a2_sub.sas == "000-000" {
-                "999-999"
-            } else {
-                "000-000"
-            };
-            let mut a1_wrong_sas_io = ScriptedIo::new(&[wrong_sas]);
+            let wrong_sas = if a2_sub.sas == "000-000" { "999-999" } else { "000-000" };
+            let mut a1_wrong_sas_io = io_non_int(&[wrong_sas]);
             assert_eq!(
                 Box::pin(run_pobox_approve_with_password_file(
                     alice1_dir.path(),
@@ -7038,10 +4760,9 @@ mod tests {
             );
             assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
 
-            // Exact typed 6-digit SAS (even without dash, and with `--no-auto-renew` + nonexistent
-            // `--password-file` proving HGO1 is NEVER touched on non-owner devices!) forwards cleanly!
+            // Exact typed 6-digit SAS (compact without dash) forwards cleanly!
             let compact_sas = a2_sub.sas.replace('-', "");
-            let mut a1_fwd_json_io = ScriptedIo::new(&[compact_sas.as_str()]);
+            let mut a1_fwd_json_io = io_non_int(&[compact_sas.as_str()]);
             assert_eq!(
                 Box::pin(run_pobox_approve_with_password_file(
                     alice1_dir.path(),
@@ -7058,93 +4779,47 @@ mod tests {
                 .unwrap(),
                 1
             );
-            assert!(
-                a1_fwd_json_io.prompts.contains("Handle:      alice"),
-                "member approve must show inherited handle, not wire placeholder:\n{}",
-                a1_fwd_json_io.prompts
-            );
-            assert!(!a1_fwd_json_io.prompts.contains("Handle:      own-device"));
+            assert!(a1_fwd_json_io.prompts().contains("Handle:      alice"));
+            assert!(!a1_fwd_json_io.prompts().contains("Handle:      own-device"));
             let fwd_json: serde_json::Value =
-                serde_json::from_str(&a1_fwd_json_io.output).expect("valid JSON output");
+                serde_json::from_str(a1_fwd_json_io.outputs()).expect("valid JSON output");
             assert_eq!(fwd_json["action"], "forwarded_to_owner");
             assert_eq!(fwd_json["pen_slug"], "farm");
             assert_eq!(fwd_json["device_name"], "alice-phone");
             assert_eq!(fwd_json["device_pubkey"], a2_sub.device_pubkey.to_hex());
             assert_eq!(fwd_json["door_closed"], true);
-            assert!(fwd_json["msg_id"].as_str().unwrap().len() == 32);
+            assert_eq!(fwd_json["msg_id"].as_str().unwrap().len(), 32);
 
-            // Owner NEVER auto-commits a forwarded request: declining (`n`) leaves it pending and
-            // displays `@alice/alice-laptop` and `alice-phone [<fingerprint>]`!
-            let mut owner_decline_io = ScriptedIo::new(&["n\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut owner_decline_io,
-                ))
-                .await
-                .unwrap(),
-                0
-            );
+            // Owner declines (`n`) -> stays pending, displays @alice/alice-laptop and [fingerprint].
+            let (n_dec, owner_decline_io) = fx.approve(false, &["n\n"]).await.unwrap();
+            assert_eq!(n_dec, 0);
             let a2_fp = crate::ops::format_device_fingerprint(&a2_sub.device_pubkey);
             assert!(
                 owner_decline_io
-                    .prompts
+                    .prompts()
                     .contains("Requested by: @alice/alice-laptop (from directory)")
                     && owner_decline_io
-                        .prompts
-                        .contains(&format!("New device:   alice-phone [{a2_fp}]")),
-                "owner approve prompt must show @handle/device and [fingerprint]:\n{}",
-                owner_decline_io.prompts
+                        .prompts()
+                        .contains(&format!("New device:   alice-phone [{a2_fp}]"))
             );
             assert_eq!(fx.mock.lock().unwrap().owner_envelopes.len(), 1);
 
-            // Explicit owner `hogman approve` (`y`) commits Alice's second device to Layer-0 + directory!
-            let mut owner_final_io = ScriptedIo::new(&["y\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut owner_final_io,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
-            assert!(
-                owner_final_io
-                    .output
-                    .contains("Approved device 'alice-phone' for 'alice' in pen 'farm'.")
-            );
+            // Explicit owner `hogman approve` (`y`) commits Alice's second device!
+            let (n_fin, owner_final_io) = fx.approve(false, &["y\n"]).await.unwrap();
+            assert_eq!(n_fin, 1);
+            assert!(owner_final_io
+                .outputs()
+                .contains("Approved device 'alice-phone' for 'alice' in pen 'farm'."));
 
-            // Alice's second device syncs cleanly with inherited handle `alice`.
             let mut a2_store = ClientStore::open(alice2_dir.path().to_path_buf()).unwrap();
             let a2_kc = open_device_keychains(alice2_dir.path()).unwrap();
-            Box::pin(crate::ops::sync_pen_once(
-                &mut a2_store,
-                &a2_kc,
-                "farm",
-                None,
-                false,
-                true,
-            ))
-            .await
-            .unwrap();
+            crate::ops::sync_pen_once(&mut a2_store, &a2_kc, "farm", None, false, true)
+                .await
+                .unwrap();
             let gid = a2_store.find_by_slug("farm").unwrap().group_id;
             let a2_dir = a2_store.get_pen(&gid).unwrap().directory.as_ref().unwrap();
             assert_eq!(a2_dir.members[&a2_sub.device_pubkey].handle, "alice");
-            assert_eq!(
-                a2_dir.members[&a2_sub.device_pubkey].device_name,
-                "alice-phone"
-            );
+            assert_eq!(a2_dir.members[&a2_sub.device_pubkey].device_name, "alice-phone");
         })
         .await;
     }
@@ -7159,80 +4834,36 @@ mod tests {
             use hogman_dag::MAX_RETIRED_HANDLES;
 
             let fx = setup_local_pen_fixture().await;
-            let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+            let client = fx.client();
 
-            // Enable Phase-B identity on the fixture pen's initial owner profile.
             {
-                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-                let gid = o_store.find_by_slug("farm").unwrap().group_id;
+                let mut o_store = fx.store();
+                let gid = fx.gid();
                 let mut dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
                 for profile in dir.members.values_mut() {
                     profile.member_id = Some([0x01; 16]);
                 }
-                publish_directory(&mut o_store, &o_kc, "farm", dir, false, true)
+                publish_directory(&mut o_store, &fx.kc(), "farm", dir, false, true)
                     .await
                     .unwrap();
             }
 
-            // Open multi-drop JoinPen door.
-            let mut open_io = ScriptedIo::new(&[]);
-            let opened = Box::pin(run_pobox_open(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                Some("1h"),
-                Some(20),
-                false,
-                &mut open_io,
-            ))
-            .await
-            .unwrap();
+            let opened = open_on(fx.owner_dir.path(), false, Some("farm"), Some("1h"), Some(20), false)
+                .await
+                .unwrap()
+                .0;
 
             // 1. Enroll `carol`, record `carol_mid`, then kick her -> retires `("carol", carol_mid)`.
-            let c1_dir = LocalTestDir::new("rest-c1");
-            let mut c1_store = ClientStore::open(c1_dir.path().to_path_buf()).unwrap();
-            let c1_kc = open_device_keychains(c1_dir.path()).unwrap();
-            let c1_sub = Box::pin(crate::ops::pobox_door::submit_pobox_knock(
-                &mut c1_store,
-                &c1_kc,
-                &client,
-                &opened.door_key,
-                "carol",
-                "carol-old",
-                true,
-                true,
-            ))
-            .await
-            .unwrap();
-            let mut io_c1 = ScriptedIo::new(&["y\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut io_c1,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
+            let c1_dir = TempStateDir::new("k-rc1");
+            let c1_sub = knock_submit(c1_dir.path(), &client, &opened.door_key, "carol", "carol-old", true).await;
+            assert_eq!(fx.approve(false, &["y\n"]).await.unwrap().0, 1);
 
             let carol_mid = {
-                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-                let gid = o_store.find_by_slug("farm").unwrap().group_id;
-                let mid = o_store
-                    .get_pen(&gid)
-                    .unwrap()
-                    .directory
-                    .as_ref()
-                    .unwrap()
-                    .members[&c1_sub.device_pubkey]
+                let mut o_store = fx.store();
+                let o_kc = fx.kc();
+                let gid = fx.gid();
+                let mid = o_store.get_pen(&gid).unwrap().directory.as_ref().unwrap().members
+                    [&c1_sub.device_pubkey]
                     .member_id
                     .expect("carol Phase-B member_id");
                 kick_devices(&mut o_store, &o_kc, "farm", &[c1_sub.device_pubkey], true)
@@ -7242,16 +4873,8 @@ mod tests {
                 restore_member(&mut o_store, &o_kc, "farm", "carol", false, true)
                     .await
                     .unwrap();
-                // Handle MUST remain inside `dir.retired_handles` while restore is pending!
                 assert_eq!(
-                    o_store
-                        .get_pen(&gid)
-                        .unwrap()
-                        .directory
-                        .as_ref()
-                        .unwrap()
-                        .retired_handles
-                        .get("carol"),
+                    o_store.get_pen(&gid).unwrap().directory.as_ref().unwrap().retired_handles.get("carol"),
                     Some(&mid)
                 );
                 mid
@@ -7259,104 +4882,34 @@ mod tests {
             let carol_mid_hex = hex::encode(carol_mid);
 
             // 2. Returning `carol` knocks!
-            let c2_dir = LocalTestDir::new("rest-c2");
-            let mut c2_store = ClientStore::open(c2_dir.path().to_path_buf()).unwrap();
-            let c2_kc = open_device_keychains(c2_dir.path()).unwrap();
-            let c2_sub = Box::pin(crate::ops::pobox_door::submit_pobox_knock(
-                &mut c2_store,
-                &c2_kc,
-                &client,
-                &opened.door_key,
-                "carol",
-                "carol-new",
-                true,
-                true,
-            ))
-            .await
-            .unwrap();
+            let c2_dir = TempStateDir::new("k-rc2");
+            let c2_sub = knock_submit(c2_dir.path(), &client, &opened.door_key, "carol", "carol-new", true).await;
 
             // 2a. Wrong handle confirmation after SAS (`y`, then `"wrong"`) MUST fail closed (skip)!
-            let mut io_wrong = ScriptedIo::new(&["y\n", "wrong\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut io_wrong,
-                ))
-                .await
-                .unwrap(),
-                0
-            );
+            let (n_wrong, io_wrong) = fx.approve(false, &["y\n", "wrong\n"]).await.unwrap();
+            assert_eq!(n_wrong, 0);
             let expected_warn = format!(
                 "WARNING: This approval RESTORES @carol's original identity (member_id {carol_mid_hex}): they will inherit all app accounts keyed to @carol."
             );
             let warn_pos = io_wrong
-                .prompts
+                .prompts()
                 .find(&expected_warn)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "expected restore warning in prompts:\n{}",
-                        io_wrong.prompts
-                    )
-                });
-            let sas_pos = io_wrong
-                .prompts
-                .find("[y/N]")
-                .expect("SAS prompt must appear");
-            assert!(
-                warn_pos < sas_pos,
-                "restore warning MUST appear BEFORE SAS confirmation prompt:\n{}",
-                io_wrong.prompts
-            );
-            assert!(
-                io_wrong
-                    .prompts
-                    .contains("Restore handle confirmation mismatch"),
-                "expected mismatch message:\n{}",
-                io_wrong.prompts
-            );
+                .unwrap_or_else(|| panic!("expected restore warning in prompts:\n{}", io_wrong.prompts()));
+            let sas_pos = io_wrong.prompts().find("[y/N]").expect("SAS prompt must appear");
+            assert!(warn_pos < sas_pos, "restore warning MUST appear BEFORE SAS confirmation prompt");
+            assert!(io_wrong.prompts().contains("Restore handle confirmation mismatch"));
 
             // 2b. EOF at handle confirmation prompt MUST fail closed with an error!
-            let mut io_eof = ScriptedIo::new(&["y\n"]);
-            let eof_err = Box::pin(run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut io_eof,
-            ))
-            .await
-            .expect_err("EOF at restore handle confirmation must fail closed");
-            assert!(
-                eof_err.to_string().contains("EOF"),
-                "expected EOF error, got: {eof_err}"
-            );
-
-            // 2c. Valid confirmation (`y` + exact `"carol"`) succeeds -> atomically removes `"carol"`
-            //     from `dir.retired_handles`, binds `carol_mid`, and deletes pending entry!
-            let mut io_ok = ScriptedIo::new(&["y\n", "carol\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut io_ok,
-                ))
+            let eof_err = fx
+                .approve(false, &["y\n"])
                 .await
-                .unwrap(),
-                1
-            );
+                .expect_err("EOF at restore handle confirmation must fail closed");
+            assert!(eof_err.to_string().contains("EOF"));
+
+            // 2c. Valid confirmation (`y` + exact `"carol"`) succeeds!
+            assert_eq!(fx.approve(false, &["y\n", "carol\n"]).await.unwrap().0, 1);
             {
-                let o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                let o_store = fx.store();
                 let rec = o_store.find_by_slug("farm").unwrap();
                 let dir = rec.directory.as_ref().unwrap();
                 assert_eq!(dir.members[&c2_sub.device_pubkey].member_id, Some(carol_mid));
@@ -7365,10 +4918,9 @@ mod tests {
             }
 
             // 3. Kick `carol` again -> authorize restore -> `--cancel` (`cancel_restore_member`)!
-            //    Second `--cancel` errors cleanly; subsequent knock is refused as a retired handle!
             {
-                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+                let mut o_store = fx.store();
+                let o_kc = fx.kc();
                 kick_devices(&mut o_store, &o_kc, "farm", &[c2_sub.device_pubkey], true)
                     .await
                     .unwrap();
@@ -7384,42 +4936,19 @@ mod tests {
                 assert!(second_cancel.to_string().contains("no pending restore"));
             }
 
-            let c3_dir = LocalTestDir::new("rest-c3");
-            let mut c3_store = ClientStore::open(c3_dir.path().to_path_buf()).unwrap();
-            let c3_kc = open_device_keychains(c3_dir.path()).unwrap();
-            let _c3_sub = Box::pin(crate::ops::pobox_door::submit_pobox_knock(
-                &mut c3_store,
-                &c3_kc,
-                &client,
-                &opened.door_key,
-                "carol",
-                "carol-after-cancel",
-                true,
-                true,
-            ))
-            .await
-            .unwrap();
-            let mut io_cancelled = ScriptedIo::new(&["y\n", "carol\n"]);
-            let cancelled_err = Box::pin(run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut io_cancelled,
-            ))
-            .await
-            .expect_err("knock after --cancel must be refused as retired handle");
-            assert!(
-                cancelled_err.to_string().contains("previously retired"),
-                "unexpected cancelled knock error: {cancelled_err}"
-            );
+            let c3_dir = TempStateDir::new("k-rc3");
+            let _c3_sub =
+                knock_submit(c3_dir.path(), &client, &opened.door_key, "carol", "carol-after-cancel", true).await;
+            let cancelled_err = fx
+                .approve(false, &["y\n", "carol\n"])
+                .await
+                .expect_err("knock after --cancel must be refused as retired handle");
+            assert!(cancelled_err.to_string().contains("previously retired"));
 
-            // 4. Expired pending restore (`now_unix >= expires_at_unix`) -> pruned & fails closed!
+            // 4. Expired pending restore -> pruned & fails closed!
             {
-                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-                let gid = o_store.find_by_slug("farm").unwrap().group_id;
+                let mut o_store = fx.store();
+                let gid = fx.gid();
                 let now = unix_now_secs();
                 o_store
                     .mutate_pen_atomic(&gid, |r| {
@@ -7435,41 +4964,21 @@ mod tests {
                     })
                     .unwrap();
             }
-            let mut io_expired = ScriptedIo::new(&["y\n", "carol\n"]);
-            let expired_err = Box::pin(run_pobox_approve(
-                fx.owner_dir.path(),
-                true,
-                false,
-                Some("farm"),
-                None,
-                false,
-                &mut io_expired,
-            ))
-            .await
-            .expect_err("expired pending restore must fail closed");
+            let expired_err = fx
+                .approve(false, &["y\n", "carol\n"])
+                .await
+                .expect_err("expired pending restore must fail closed");
             assert!(
                 expired_err.to_string().contains("expired")
-                    && expired_err.to_string().contains("previously retired"),
-                "unexpected expired restore error: {expired_err}"
+                    && expired_err.to_string().contains("previously retired")
             );
-            {
-                let o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-                assert!(
-                    !o_store
-                        .find_by_slug("farm")
-                        .unwrap()
-                        .pending_restored_member_ids
-                        .contains_key("carol"),
-                    "expired pending restore must be pruned"
-                );
-            }
+            assert!(!fx.store().find_by_slug("farm").unwrap().pending_restored_member_ids.contains_key("carol"));
 
-            // 5. Active restore works even when `dir.handles_exhausted() == true` (512 retired handles + latch)!
+            // 5. Active restore works even when `dir.handles_exhausted() == true`!
             {
-                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-                let rec = o_store.find_by_slug("farm").unwrap().clone();
-                let mut dir = rec.directory.clone().unwrap();
+                let mut o_store = fx.store();
+                let o_kc = fx.kc();
+                let mut dir = o_store.find_by_slug("farm").unwrap().directory.clone().unwrap();
                 let mut idx = 0u16;
                 while dir.retired_handles.len() < MAX_RETIRED_HANDLES {
                     idx += 1;
@@ -7479,35 +4988,12 @@ mod tests {
                     dir.retired_handles.insert(format!("fill{idx:04}"), mid);
                 }
                 dir.handles_exhausted_at_unix = Some(1_780_000_000);
-                crate::ops::publish_directory(&mut o_store, &o_kc, "farm", dir, false, true)
-                    .await
-                    .unwrap();
-                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true)
-                    .await
-                    .unwrap();
+                publish_directory(&mut o_store, &o_kc, "farm", dir, false, true).await.unwrap();
+                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true).await.unwrap();
             }
-            let mut io_exhausted = ScriptedIo::new(&["y\n", "carol\n"]);
-            assert_eq!(
-                Box::pin(run_pobox_approve(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    Some("farm"),
-                    None,
-                    false,
-                    &mut io_exhausted,
-                ))
-                .await
-                .unwrap(),
-                1
-            );
-            let o_store_final = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-            let dir_final = o_store_final
-                .find_by_slug("farm")
-                .unwrap()
-                .directory
-                .as_ref()
-                .unwrap();
+            assert_eq!(fx.approve(false, &["y\n", "carol\n"]).await.unwrap().0, 1);
+            let o_store_final = fx.store();
+            let dir_final = o_store_final.find_by_slug("farm").unwrap().directory.as_ref().unwrap();
             assert_eq!(dir_final.retired_handles.len(), MAX_RETIRED_HANDLES - 1);
             assert_eq!(dir_final.handles_exhausted_at_unix, Some(1_780_000_000));
             assert!(!dir_final.retired_handles.contains_key("carol"));

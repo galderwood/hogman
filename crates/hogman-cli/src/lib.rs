@@ -22,7 +22,7 @@ pub use hogman_client_core::{
 };
 pub use hogman_client_ops::{ops, service};
 pub use hogman_daemon::{
-    blind_proxy, browser_setup, daemon, native_host, send, stream_forward,
+    blind_proxy, browser_setup, daemon, native_host, stream_forward,
 };
 
 // Compile-time RT-2 / RT-12 invariant: `hogman-cli`'s `dev-client` feature must always match

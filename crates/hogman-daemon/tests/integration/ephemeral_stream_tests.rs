@@ -13,13 +13,17 @@
 //!    `ephemeral_token` on `dial.sock` and never binds `listen.sock`; `allow_ephemeral_streams == true`
 //!    binds both and completes full end-to-end stream handoff.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use hogman_client_core::app_msg::{AppMsgSendParams, send_app_msg_via_ipc};
@@ -35,17 +39,26 @@ use hogman_client_core::state::{
 use hogman_client_ops::ops::{
     default_streams_file_path, store_device_hybrid_kem, store_pen_gmk,
 };
-use hogman_daemon::daemon::{DaemonConfig, DaemonRuntime};
+use hogman_daemon::daemon::{
+    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DaemonConfig, DaemonRuntime, EphemeralListenerReceiver,
+    LivePenRouteTable, PenInboundRouter, VerifiedAuthorityRoutes,
+};
 use hogman_dag::{
-    ALPN_STREAM, AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519PublicKey,
+    ALPN_STREAM, ALPN_WEB, AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519PublicKey,
     Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId,
     HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RevokeDeviceOp, RotateOwnerOp,
     SetDeviceHostOp, SigAlg, StreamProto, UnsignedLogEntry, WrapAlg, compute_key_commit,
     derive_pen_transport_key, encrypt_directory, sign_acme_owner_rotate, sign_device_pop,
     sign_genesis_freshness_attestation, wrap_gmk,
 };
-use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
-use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile};
+use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, LogPushItem, send_direct_log_push};
+use hogman_hostd::config::{
+    HostdConfig, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile, ShareConfig, UpstreamTarget,
+};
+use hogman_hostd::http_proxy::ShareCertResolver;
+use hogman_hostd::ssrf::UpstreamPolicy;
+use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
+use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 #[cfg(unix)]
 use hogman_net::stream::EphemeralStreamToken;
 use hogman_net::stream::{
@@ -1189,4 +1202,351 @@ async fn api_sockets_allow_ephemeral_streams_gate_dial_and_listen_sock() {
         alice_d.shutdown().await;
         bob_d.shutdown().await;
     }
+}
+
+async fn bind_router_loopback_ep(
+    gid: GroupId,
+    sk: &Ed25519SecretKey,
+) -> Arc<ManagedPenEndpoint> {
+    let mut cfg = PenEndpointConfig::new(*gid.as_bytes(), *sk.as_bytes(), Vec::new());
+    cfg.allow_relay_disabled = true;
+    cfg.https_probes = false;
+    cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    ManagedPenEndpoint::bind(cfg).await.expect("bind loopback ep")
+}
+
+/// Core `PenInboundRouter` invariant (preserved from retired `send_inbound_router_tests`):
+/// `VerifiedAuthorityRoutes` tracks active members/hosts, excludes revoked devices, and tracks
+/// `owner_epoch` advances across `RevokeDevice` and `RotateOwner`.
+#[test]
+fn verified_authority_routes_excludes_revoked_and_frozen_and_tracks_owner_epoch() {
+    let mut f = PenMeshFixture::new("auth-routes", false, Url::parse("http://127.0.0.1:1").unwrap());
+
+    let auth1 = VerifiedAuthorityRoutes::from_authority_state(&f.state);
+    assert_eq!(auth1.owner_epoch, 1);
+    assert!(auth1.active_members.contains(&f.alice.pk));
+    assert!(auth1.active_members.contains(&f.bob.pk));
+    assert!(auth1.active_hosts.is_empty());
+
+    let _ = f.sign_revoke_device(f.bob.pk);
+    let auth2 = VerifiedAuthorityRoutes::from_authority_state(&f.state);
+    assert!(
+        !auth2.active_members.contains(&f.bob.pk),
+        "revoked peer must be excluded from VerifiedAuthorityRoutes::active_members"
+    );
+    assert!(auth2.active_members.contains(&f.alice.pk));
+
+    let _ = f.sign_rotate_owner();
+    let auth3 = VerifiedAuthorityRoutes::from_authority_state(&f.state);
+    assert_eq!(
+        auth3.owner_epoch, 2,
+        "RotateOwner must advance VerifiedAuthorityRoutes::owner_epoch"
+    );
+}
+
+/// Core `PenInboundRouter` invariant (preserved from retired `send_inbound_router_tests`):
+/// Idle non-host refuses unsolicited `ALPN_WEB`, AND global `inbound_conn_sem = 1` refuses a
+/// second concurrent inbound connection fail-closed until the first permit is released.
+#[tokio::test]
+async fn pen_inbound_router_refuses_idle_alpn_web_and_enforces_global_inbound_conn_sem() {
+    let f = PenMeshFixture::new("sem-cap", false, Url::parse("http://127.0.0.1:1").unwrap());
+    let recv_ep = bind_router_loopback_ep(f.group_id, &f.alice.sk).await;
+    let peer_a_ep = bind_router_loopback_ep(f.group_id, &f.bob.sk).await;
+    let peer_b_ep = bind_router_loopback_ep(f.group_id, &f.carol.sk).await;
+
+    let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
+        Vec::new(),
+        Vec::new(),
+        VerifiedAuthorityRoutes::from_authority_state(&f.state),
+        HashMap::new(),
+    )));
+    let (_routes_tx, routes_rx) = watch::channel(0u64);
+    let host_slot = Arc::new(ArcSwap::from_pointee(None));
+
+    // Global inbound_conn_sem = 1 -> 2nd concurrent connection MUST be refused!
+    let router = PenInboundRouter::start(
+        f.group_id,
+        f.alice.pk,
+        Arc::clone(&recv_ep),
+        Arc::clone(&routes),
+        routes_rx,
+        host_slot,
+        None,
+        CancellationToken::new(),
+        1,
+    );
+
+    // Idle non-host advertises empty ALPNs and refuses unsolicited ALPN_WEB immediately.
+    assert!(recv_ep.alpns().is_empty());
+    assert!(router.active_alpns().is_empty());
+    let web_err = tokio::time::timeout(
+        Duration::from_secs(3),
+        peer_a_ep.connect(recv_ep.local_addr(), ALPN_WEB),
+    )
+    .await
+    .expect("idle ALPN_WEB refuse must not hang");
+    assert!(
+        web_err.is_err(),
+        "unsolicited ALPN_WEB must be refused on idle non-host PenInboundRouter"
+    );
+
+    // Register a 2-connection ephemeral listener allowing Bob and Carol while global cap = 1.
+    let allowed = HashSet::from([f.bob.pk, f.carol.pk]);
+    let reg = router
+        .register_ephemeral_listener(allowed, true, Duration::from_secs(30), 2)
+        .expect("register 2-conn ephemeral listener");
+    let token = reg.token.clone();
+    let EphemeralListenerReceiver::Multi(mut incoming_rx) = reg.receiver else {
+        panic!("expected Multi receiver for max_connections=2");
+    };
+
+    let recv_addr = recv_ep.local_addr().to_iroh_addr().unwrap();
+    let (conn1, _g1) =
+        connect_stream_direct(peer_a_ep.endpoint(), recv_addr.clone(), Duration::from_secs(3))
+            .await
+            .expect("peer A connects within global cap");
+    let (mut s1, mut r1) = conn1.open_bi().await.unwrap();
+    let ack1 = exchange_stream_bind(
+        &mut s1,
+        &mut r1,
+        &StreamBindPreamble::new_ephemeral(token.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack1, StreamBindAck::ok());
+    let _note1 = tokio::time::timeout(Duration::from_secs(3), incoming_rx.recv())
+        .await
+        .expect("receive incoming notification 1")
+        .expect("notification 1 present");
+
+    // 2nd concurrent connection while global inbound_conn_sem = 1 is exhausted MUST fail closed.
+    let second_res =
+        connect_stream_direct(peer_b_ep.endpoint(), recv_addr, Duration::from_secs(2)).await;
+    assert!(
+        second_res.is_err(),
+        "2nd concurrent inbound connection must be refused when inbound_conn_sem is exhausted"
+    );
+
+    conn1.close(iroh::endpoint::VarInt::from_u32(0), b"done");
+    drop(reg.guard);
+    router.shutdown().await;
+    peer_a_ep.shutdown().await;
+    peer_b_ep.shutdown().await;
+    recv_ep.shutdown().await;
+}
+
+/// Core `PenInboundRouter` invariant (preserved from retired `send_inbound_router_tests`):
+/// `ALPN_REVOCATION_PUSH` routes identically through `PenInboundRouter -> HostdServer` and
+/// updates `HostdServer`'s Layer-0 ACL with a signed `RevocationAck`.
+#[tokio::test]
+async fn pen_inbound_router_routes_alpn_revocation_push_through_embedded_hostd() {
+    let mut f = PenMeshFixture::new("rev-push", true, Url::parse("http://127.0.0.1:1").unwrap());
+    let host_ep = bind_router_loopback_ep(f.group_id, &f.alice.sk).await;
+    let peer_a_ep = bind_router_loopback_ep(f.group_id, &f.bob.sk).await;
+
+    let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
+        Vec::new(),
+        Vec::new(),
+        VerifiedAuthorityRoutes::from_authority_state(&f.state),
+        HashMap::new(),
+    )));
+    let (_routes_tx, routes_rx) = watch::channel(0u64);
+    let host_slot = Arc::new(ArcSwap::from_pointee(None));
+
+    let router = PenInboundRouter::start(
+        f.group_id,
+        f.alice.pk,
+        Arc::clone(&host_ep),
+        Arc::clone(&routes),
+        routes_rx,
+        Arc::clone(&host_slot),
+        None,
+        CancellationToken::new(),
+        DEFAULT_PEN_MAX_INBOUND_CONNECTIONS,
+    );
+
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*f.alice.sk.as_bytes()),
+    );
+    opts.external_inbound_router = true;
+    let hostd_cfg = HostdConfig {
+        group_id: f.group_id,
+        pen_apex: "p.example".to_owned(),
+        pinned_genesis_hash: Some(f.state.genesis_hash()),
+        pinned_pk_owner: Some(f.sk_owner.public_key()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        acme_storage_dir: None,
+        acme: None,
+        pen_slug_binding: None,
+        admission_voucher: None,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: vec![ShareConfig {
+            fqdn: "app--ephlab.p.example".to_owned(),
+            target: UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:18080").unwrap(),
+            },
+            direct_only: false,
+        }],
+        shares_file: None,
+        cert_status_file: None,
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+    let hostd = HostdServer::start_embedded(
+        hostd_cfg,
+        f.state.clone(),
+        ShareCertResolver::new(),
+        opts,
+    )
+    .await
+    .expect("start_embedded");
+    let host_cancel = CancellationToken::new();
+    let hostd_run = Arc::clone(&hostd);
+    let host_cancel_run = host_cancel.clone();
+    let host_task = tokio::spawn(async move {
+        let _ = hostd_run.run(host_cancel_run).await;
+    });
+    router.attach_embedded_host(Arc::clone(&hostd), host_cancel.clone());
+
+    let revoke_carol = f.sign_revoke_device(f.carol.pk);
+    let push_conn = peer_a_ep
+        .connect(host_ep.local_addr(), ALPN_REVOCATION_PUSH)
+        .await
+        .expect("connect ALPN_REVOCATION_PUSH through PenInboundRouter");
+    let (push_send, push_recv) = push_conn.open_bi().await.unwrap();
+    let push_stream = tokio::io::join(push_recv, push_send);
+    let (resp, ack_opt) = send_direct_log_push(
+        push_stream,
+        vec![LogPushItem::from_entry(&revoke_carol, None).unwrap()],
+    )
+    .await
+    .expect("direct revocation push must succeed through PenInboundRouter");
+    assert_eq!(resp.applied_count, 1);
+    let ack = ack_opt.expect("signed RevocationAck must be returned");
+    assert_eq!(ack.body.acked_seq, revoke_carol.body.seq);
+    assert_eq!(
+        hostd.acl().head_seq_and_hash().await.0,
+        revoke_carol.body.seq
+    );
+    assert!(
+        !hostd.acl().is_known_push_peer(&f.carol.pk).await,
+        "HostdServer ACL must reflect pushed RevokeDevice through PenInboundRouter"
+    );
+
+    host_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    router.shutdown().await;
+    peer_a_ep.shutdown().await;
+    host_ep.shutdown().await;
+}
+
+/// Core `PenInboundRouter` invariant (preserved from retired `send_inbound_router_tests`):
+/// Dropping the route-table watch sender fails closed immediately — closing active ephemeral
+/// connections, clearing advertised ALPNs, cancelling the router permanently, and rejecting
+/// subsequent listener registrations.
+#[tokio::test]
+async fn route_table_sender_drop_fails_closed_clears_alpns_and_closes_ephemeral() {
+    let f = PenMeshFixture::new("drop-tx", false, Url::parse("http://127.0.0.1:1").unwrap());
+    let recv_ep = bind_router_loopback_ep(f.group_id, &f.alice.sk).await;
+    let peer_ep = bind_router_loopback_ep(f.group_id, &f.bob.sk).await;
+
+    let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
+        Vec::new(),
+        Vec::new(),
+        VerifiedAuthorityRoutes::from_authority_state(&f.state),
+        HashMap::new(),
+    )));
+    let (routes_tx, routes_rx) = watch::channel(0u64);
+    let host_slot = Arc::new(ArcSwap::from_pointee(None));
+    let cancel = CancellationToken::new();
+    let cancel_watch = cancel.clone();
+
+    let router = PenInboundRouter::start(
+        f.group_id,
+        f.alice.pk,
+        Arc::clone(&recv_ep),
+        Arc::clone(&routes),
+        routes_rx,
+        host_slot,
+        None,
+        cancel,
+        DEFAULT_PEN_MAX_INBOUND_CONNECTIONS,
+    );
+
+    let reg = router
+        .register_ephemeral_listener(HashSet::from([f.bob.pk]), true, Duration::from_secs(30), 1)
+        .expect("register ephemeral listener");
+    assert_eq!(recv_ep.alpns(), vec![ALPN_STREAM.to_vec()]);
+    let EphemeralListenerReceiver::Single(accept_rx) = reg.receiver else {
+        panic!("expected Single receiver");
+    };
+
+    let recv_addr = recv_ep.local_addr().to_iroh_addr().unwrap();
+    let (eph_conn, _g) =
+        connect_stream_direct(peer_ep.endpoint(), recv_addr.clone(), Duration::from_secs(3))
+            .await
+            .expect("peer connects to ephemeral listener");
+    let (mut s, mut r) = eph_conn.open_bi().await.unwrap();
+    let ack = exchange_stream_bind(
+        &mut s,
+        &mut r,
+        &StreamBindPreamble::new_ephemeral(reg.token.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack, StreamBindAck::ok());
+    let accepted = tokio::time::timeout(Duration::from_secs(3), accept_rx)
+        .await
+        .expect("accept timeout")
+        .expect("accepted stream");
+    assert_eq!(accepted.remote_peer.peer_id, f.bob.pk);
+    assert_eq!(router.active_ephemeral_connection_count(), 1);
+
+    // Drop the route-table sender -> router MUST fail closed immediately!
+    drop(routes_tx);
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), eph_conn.closed())
+        .await
+        .expect("dropping route-table sender must close active ephemeral connection immediately");
+    assert!(
+        matches!(closed, iroh::endpoint::ConnectionError::ApplicationClosed(_)),
+        "active ephemeral connection must close with ApplicationClosed on authority feed drop, got {closed:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), cancel_watch.cancelled())
+        .await
+        .expect("PenInboundRouter must cancel permanently when route-table watch closes");
+
+    assert!(
+        recv_ep.alpns().is_empty(),
+        "endpoint ALPNs must be cleared when authority feed drops"
+    );
+    assert!(
+        router.active_alpns().is_empty(),
+        "router active_alpns must be empty when authority feed drops"
+    );
+
+    // Fail-closed permanence: subsequent listener registrations must fail.
+    let re_reg = router.register_ephemeral_listener(
+        HashSet::from([f.bob.pk]),
+        true,
+        Duration::from_secs(30),
+        1,
+    );
+    assert!(
+        re_reg.is_err(),
+        "subsequent ephemeral listener registration must fail after authority feed closure"
+    );
+
+    drop(accepted);
+    drop(reg.guard);
+    router.shutdown().await;
+    peer_ep.shutdown().await;
+    recv_ep.shutdown().await;
 }

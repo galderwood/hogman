@@ -1,6 +1,6 @@
 [package]
 name = "hogman-daemon"
-description = "Hogman V2 desktop client daemon runtime, blind PQ CONNECT proxy, direct game/stream/send planes, Native Messaging host, and browser setup"
+description = "Hogman V2 desktop client daemon runtime, blind PQ CONNECT proxy, direct stream plane, Native Messaging host, and browser setup"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,7 +22,6 @@ arc-swap.workspace = true
 aws-lc-rs = { workspace = true, features = ["unstable"] }
 blake3.workspace = true
 bytes.workspace = true
-cap-std.workspace = true
 ciborium.workspace = true
 dashmap.workspace = true
 data-encoding.workspace = true
@@ -51,12 +50,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 zeroize.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-hogman-darwin-proc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 hogman-win-proc.workspace = true

@@ -96,28 +96,22 @@ pub use connects::{
 pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_directory_etag};
 pub use ipc::{
     DaemonEventsIpcStream, DaemonIpcError, DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse,
-    DaemonStreamBindSession, DaemonStreamListenSession, DaemonStreamStdioSession,
-    DaemonTransferIpcStream, EventsConsumer, IPC_SOCKET_FILE_NAME,
-    MAX_CONCURRENT_DAEMON_SEND_OUTBOUND, MAX_CONCURRENT_DAEMON_SEND_RECEIVE,
-    MAX_CONCURRENT_DAEMON_STREAM_DIALS, MAX_CONCURRENT_DAEMON_STREAM_LISTENERS,
-    MAX_CONCURRENT_EVENTS_CLI_STREAMS, MAX_CONCURRENT_INBOX_WATCH_STREAMS,
-    MAX_CONCURRENT_TUI_EVENT_STREAMS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
-    StreamServiceListEntry, connect_stream_dial_bind_via_daemon_ipc,
-    connect_stream_dial_stdio_via_daemon_ipc, connect_stream_listen_via_daemon_ipc,
-    default_ipc_socket_path, is_ipc_endpoint_present, list_connects_via_daemon_ipc,
-    list_stream_services_via_daemon_ipc, receive_accept_via_daemon_ipc,
-    receive_clean_via_daemon_ipc, receive_decline_via_daemon_ipc, receive_list_via_daemon_ipc,
-    receive_listen_via_daemon_ipc, receive_set_enabled_via_daemon_ipc,
+    DaemonStreamBindSession, DaemonStreamListenSession, DaemonStreamStdioSession, EventsConsumer,
+    IPC_SOCKET_FILE_NAME, MAX_CONCURRENT_DAEMON_STREAM_DIALS,
+    MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
+    MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_CONCURRENT_TUI_EVENT_STREAMS, MAX_IPC_REQUEST_BYTES,
+    MAX_STREAM_LISTEN_ALLOWED_PEERS, StreamServiceListEntry,
+    connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
+    connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
+    list_connects_via_daemon_ipc, list_stream_services_via_daemon_ipc,
     reload_connects_via_daemon_ipc, reload_pen_config_via_daemon_ipc,
-    reload_streams_via_daemon_ipc, start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+    reload_streams_via_daemon_ipc, subscribe_events_via_daemon_ipc,
     validate_pen_config_via_daemon_ipc,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use inbound_router::{
-    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DecliningSendHandler, EphemeralListenerGuard,
-    EphemeralReceiveGuard, InboundSendContext, MAX_CONCURRENT_SEND_CONNS_PER_PEER,
-    PenInboundRouter, RegisteredEphemeralListener, SendConnectionHandler,
-    is_send_peer_authorized_in_state,
+    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, EphemeralListenerGuard, PenInboundRouter,
+    RegisteredEphemeralListener,
 };
 pub use hogman_client_core::lock_log::{
     DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,

@@ -39,7 +39,7 @@ mod tests;
 
 pub(crate) use hogman_client_core::{CliError, config as client_config, registry_client};
 pub(crate) use hogman_client_ops::{ops, service};
-pub(crate) use hogman_daemon::{daemon, native_host, send};
+pub(crate) use hogman_daemon::{daemon, native_host};
 
 pub(crate) mod client_state {
     pub use hogman_client_core::state::*;
@@ -73,12 +73,11 @@ pub use sanitize::{
     sanitize_single_line,
 };
 pub use state::{
-    ActiveDoorView, ActiveTransferView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode,
-    DoorPanelRow, DoorTtlPreset, FocusPanel, IncomingSendOfferView, LogLevel, LogLine,
-    MAX_INPUT_BYTES, MemberGroupView, MemberPanelRow, ModalInput, ModalInputInsert, ModalState,
-    NewShareField, PanelListState, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
-    PersistedDoorBanner, RightTab, ServiceHealthSummary, TuiSnapshot, TuiState,
-    format_send_peer_label, format_transfer_bytes, load_tui_snapshot, resolve_send_dest_preview,
+    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode, DoorPanelRow,
+    DoorTtlPreset, FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, MemberGroupView,
+    MemberPanelRow, ModalInput, ModalInputInsert, ModalState, NewShareField, PanelListState,
+    PenPendingApprovals, PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab,
+    ServiceHealthSummary, TuiSnapshot, TuiState, load_tui_snapshot,
 };
 pub use theme::{
     ColorCapability, Theme, detect_color_capability, detect_color_capability_from,

@@ -1,16 +1,24 @@
-//! Confined `cap-std` receiver engine for `hogman-send/1`:
-//! - Strict `TransferManifest` verification (`manifest_blake3`, counts, sums, NFC + Unicode 17 casefold)
-//! - Deterministic `.hogman-part-<resume_key_hex>/` staging inside `<dest>` with local BLAKE3 re-hash resume
-//! - Pre-write per-chunk BLAKE3 + hard byte counter + full-file BLAKE3 verification
-//! - Zero execute/setuid bits on Unix (`0644` masked by umask for files, `0755` for dirs)
+//! Confined `cap-std` pull-only receiver engine for `hogman-send` over Core Primitives #3
+//! (`EphemeralStreamIo`) and #4 (`msg --app hogman.send` + `agent_results/`).
+//!
+//! Security & confinement invariants:
+//! - Accept-time Layer-0 TOCTOU re-verification (`is_authorized_transfer_peer`, non-expired,
+//!   non-frozen, non-pending-delete) + immediate `delete_agent_result` wipe & replay tombstone.
+//! - Cross-process OS advisory lockfile enforcement (`<= 4` concurrent receives, aggregate
+//!   `in_flight_reserved_bytes + 64 MiB` disk headroom, kernel auto-release on `SIGKILL`).
+//! - Strict `TransferManifest` verification (`manifest_blake3`, exact counts/sums, NFC + Unicode 17 casefold)
+//!   BEFORE creating any staging directory.
+//! - Deterministic `.hogman-part-<resume_key_hex>/` staging inside `<dest>` with local BLAKE3
+//!   re-hash resume.
+//! - Pre-write per-chunk BLAKE3 + hard byte counter + full-file BLAKE3 verification.
+//! - Zero execute/setuid bits on Unix (`0644` masked by umask for files, `0755` for dirs).
 //! - Platform untrusted-origin stamping BEFORE commit:
 //!   - macOS: `com.apple.quarantine` on every regular file FD AND claimed top-level directory FD
 //!   - Windows: TOCTOU-proof NTFS `:Zone.Identifier` (`ZoneId=3`) MOTW on every regular file handle
-//! - Atomic non-clobbering commit (`hard_link` + unlink for files; `O_EXCL` `create_dir` + rename for folders)
+//! - Atomic non-clobbering commit (`hard_link` + unlink for files; `O_EXCL` `create_dir` + rollback-safe
+//!   rename for folders).
 //! - Strict NTFS open-handle discipline: EVERY open file/dir handle inside staging is explicitly
 //!   dropped BEFORE calling `dest_dir.remove_dir_all(&staging_dir_name)`.
-
-#![forbid(unsafe_code)]
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -19,37 +27,38 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use hogman_dag::{Ed25519PublicKey, GroupId};
-use hogman_net::direct::DirectLossReason;
-use hogman_net::send::{
-    AbortReason, CHUNK_HEADER_LEN, ChunkHeader, DoneStatus, ResumeCursor, ResumePlan,
-    SEND_CHUNK_BYTES, SEND_CLOSE_CODE_CANCELLED, SEND_CLOSE_CODE_HASH_MISMATCH,
-    SEND_CLOSE_CODE_PROTOCOL_ERROR, SEND_CLOSE_CODE_RELAY_FALLBACK, SEND_CLOSE_CODE_REVOKED,
-    SEND_WIRE_VERSION, TransferDone, TransferKind, TransferManifest, TransferOffer,
-    derive_send_resume_key, verified_prefix_len_bytes,
+use hogman_client_core::ephemeral_stream::{
+    EphemeralDialParams, EphemeralStreamClientError, ephemeral_stream_dial,
 };
-use hogman_net::transport::IrohPeerConnection;
+use hogman_client_core::state::{ClientStore, PenLifecycleStatus};
+use hogman_dag::{Ed25519PublicKey, GroupId};
 
-use crate::daemon::{DaemonEvent, DaemonEventBus};
-
-use super::manager::DiskReservationGuard;
-use super::sender::emit_progress;
-use super::{
-    MAX_COLLISION_SUFFIX, PROGRESS_EMIT_INTERVAL, SEND_MIN_FREE_DISK_HEADROOM_BYTES,
-    STAGING_DIR_PREFIX, SendStagingIndexEntry, StagingDirMeta, TransferIpcStreamEvent,
-    available_disk_bytes_fd, collision_candidate_name, compute_manifest_content_digest,
-    is_cap_reparse_point, set_unix_dir_mode, set_unix_open_mode, set_windows_open_no_reparse,
-    stamp_received_dir_quarantine, stamp_received_file_quarantine, transfer_kind_str,
-    unix_now_secs, write_staging_dir_meta,
+use crate::lockfile::CrossProcessReceiveReservation;
+use crate::signaling::{PendingOfferRecord, is_authorized_transfer_peer, wipe_signal_blob};
+use crate::wire::{
+    AbortReason, ChunkHeader, DoneStatus, ResumeCursor, ResumePlan, SEND_CHUNK_BYTES,
+    SEND_WIRE_VERSION, SenderDataFrameTag, TransferAbort, TransferDone, TransferKind,
+    TransferManifest, TransferOffer, derive_send_resume_key, read_sender_data_tag,
+    verified_prefix_len_bytes, write_tagged_abort,
+};
+use crate::{
+    MAX_COLLISION_SUFFIX, PROGRESS_EMIT_INTERVAL, STAGING_DIR_PREFIX, SendStagingIndexEntry,
+    StagingDirMeta, TransferProgressEvent, available_disk_bytes_fd, collision_candidate_name,
+    compute_manifest_content_digest, format_direct_barrier_timeout_error,
+    format_handshake_timeout_error, is_cap_reparse_point, open_validated_receive_dir,
+    purge_stale_and_revoked_staging, remove_send_staging_index_entry, set_unix_dir_mode,
+    set_unix_open_mode, set_windows_open_no_reparse, stamp_received_dir_quarantine,
+    stamp_received_file_quarantine, sweep_expired_partials_in_dir, unix_now_secs,
+    upsert_send_staging_index_entry, write_staging_dir_meta,
 };
 
 const MANIFEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
-const DATA_STREAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
-const TRANSFER_DONE_CLOSE_GRACE: Duration = Duration::from_secs(5);
-const TRANSFER_ABORT_FLUSH_GRACE: Duration = Duration::from_secs(2);
+const TRANSFER_DONE_PEER_EOF_GRACE: Duration = Duration::from_secs(5);
+const DIAL_TIMEOUT_SECS: u64 = 15;
 
 /// Final verified outcome returned on successful receiver commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +148,6 @@ fn inspect_staged_file_for_resume(
         Err(err) => return Err(err.into()),
     };
     if !meta.is_file() || is_cap_reparse_point(&meta) {
-        // Non-regular entry or NTFS reparse point inside staging dir -> fail closed.
         bail!("unexpected non-regular staged entry '{rel_path}'");
     }
 
@@ -188,8 +196,7 @@ fn inspect_staged_file_for_resume(
 
     let prefix_blake3 = *hasher.finalize().as_bytes();
     if prefix_len == expected_size && &prefix_blake3 != expected_file_blake3 {
-        // A full-length staged file whose digest does not match `entry.file_blake3` is corrupt:
-        // truncate cleanly to 0 so the sender restarts this file from chunk 0.
+        // Corrupt full-length staged file: truncate cleanly to 0 so sender restarts from chunk 0.
         file.set_len(0)?;
         return Ok((None, None));
     }
@@ -210,31 +217,23 @@ fn inspect_staged_file_for_resume(
     Ok((Some(resume), Some(cursor)))
 }
 
-/// Context passed into [`receive_transfer_body`] strictly AFTER ACL + DirectIp + Accept +
-/// Accept-time TOCTOU re-checks + disk reservation + `promote_send_receive_window`.
-pub struct ReceiveBodyParams<'a> {
-    pub pen_slug: &'a str,
+/// Parameters for [`stream_receive_over_io`] (usable directly over `EphemeralStreamIo` in
+/// production AND over `tokio::io::duplex` in unit tests).
+pub struct ReceiveIoParams<'a> {
     pub group_id: GroupId,
     pub sender_peer_id: Ed25519PublicKey,
     pub offer: &'a TransferOffer,
     pub dest_dir: &'a Dir,
     pub dest_dir_path: &'a Path,
-    pub conn: &'a IrohPeerConnection,
-    pub ctrl_send: &'a mut iroh::endpoint::SendStream,
-    pub ctrl_recv: &'a mut iroh::endpoint::RecvStream,
-    pub direct_loss_rx: &'a mut oneshot::Receiver<DirectLossReason>,
-    pub cancel: &'a CancellationToken,
-    pub disk_reservation: &'a mut DiskReservationGuard,
-    pub event_bus: Option<&'a DaemonEventBus>,
-    pub progress_tx: Option<&'a mpsc::UnboundedSender<TransferIpcStreamEvent>>,
+    pub disk_reservation: &'a mut CrossProcessReceiveReservation,
+    pub progress_tx: Option<&'a mpsc::UnboundedSender<TransferProgressEvent>>,
     pub on_staging_update: &'a (dyn Fn(SendStagingIndexEntry) + Send + Sync),
     pub on_staging_remove: &'a (dyn Fn(&str) + Send + Sync),
 }
 
-impl std::fmt::Debug for ReceiveBodyParams<'_> {
+impl std::fmt::Debug for ReceiveIoParams<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReceiveBodyParams")
-            .field("pen_slug", &self.pen_slug)
+        f.debug_struct("ReceiveIoParams")
             .field("group_id", &self.group_id.to_hex())
             .field("sender_peer_id", &self.sender_peer_id.to_hex())
             .field("offer", &self.offer)
@@ -243,45 +242,59 @@ impl std::fmt::Debug for ReceiveBodyParams<'_> {
     }
 }
 
-/// Runs the post-Accept receiver state machine strictly inside the confined `dest_dir` FD.
-pub async fn receive_transfer_body(
-    params: ReceiveBodyParams<'_>,
-) -> std::result::Result<ReceiveCompletedOutcome, ReceiveAbortError> {
+/// Runs the single full-duplex bi-stream receiver state machine strictly inside `params.dest_dir`.
+pub async fn stream_receive_over_io<IO>(
+    io: IO,
+    params: ReceiveIoParams<'_>,
+    cancel: CancellationToken,
+) -> std::result::Result<ReceiveCompletedOutcome, ReceiveAbortError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let transfer_id_hex = hex::encode(params.offer.transfer_id);
     let group_id_hex = params.group_id.to_hex();
     let sender_peer_hex = params.sender_peer_id.to_hex();
 
-    // 1. Read and strictly verify TransferManifest against offer.manifest_blake3 (`15 s` timeout).
+    let (mut read_half, mut write_half) = tokio::io::split(io);
+
+    // 1. Read and strictly verify TransferManifest against offer.manifest_blake3 (`15 s` timeout)
+    //    BEFORE creating any staging directory.
     let manifest = tokio::select! {
         biased;
-        _ = params.cancel.cancelled() => {
-            params.conn.close(SEND_CLOSE_CODE_REVOKED, b"receive cancelled");
+        _ = cancel.cancelled() => {
+            let _ = write_tagged_abort(
+                &mut write_half,
+                TransferAbort {
+                    version: SEND_WIRE_VERSION,
+                    transfer_id: params.offer.transfer_id,
+                    reason: AbortReason::Cancelled,
+                },
+            )
+            .await;
+            let _ = write_half.shutdown().await;
             return Err(ReceiveAbortError {
                 reason_token: "cancelled",
                 message: "receive cancelled while reading manifest".to_owned(),
                 preserve_staging_for_resume: false,
             });
         }
-        loss = &mut *params.direct_loss_rx => {
-            return Err(direct_loss_abort(loss));
-        }
         res = tokio::time::timeout(
             MANIFEST_READ_TIMEOUT,
-            TransferManifest::read_verified_from(params.ctrl_recv, params.offer),
+            TransferManifest::read_verified_from(&mut read_half, params.offer),
         ) => {
             match res {
                 Ok(Ok(m)) => m,
                 Ok(Err(err)) => {
-                    let _ = send_done_aborted(
-                        params.conn,
-                        params.ctrl_send,
-                        params.cancel,
-                        params.disk_reservation,
-                        params.offer.transfer_id,
-                        AbortReason::ManifestMismatch,
+                    let _ = write_tagged_abort(
+                        &mut write_half,
+                        TransferAbort {
+                            version: SEND_WIRE_VERSION,
+                            transfer_id: params.offer.transfer_id,
+                            reason: AbortReason::ManifestMismatch,
+                        },
                     )
                     .await;
-                    params.conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"manifest invalid");
+                    let _ = write_half.shutdown().await;
                     return Err(ReceiveAbortError {
                         reason_token: "manifest_invalid",
                         message: format!("invalid TransferManifest: {err}"),
@@ -289,7 +302,7 @@ pub async fn receive_transfer_body(
                     });
                 }
                 Err(_) => {
-                    params.conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"manifest timeout");
+                    let _ = write_half.shutdown().await;
                     return Err(ReceiveAbortError {
                         reason_token: "io_error",
                         message: "timed out waiting for TransferManifest".to_owned(),
@@ -323,18 +336,16 @@ pub async fn receive_transfer_body(
         match open_or_create_staging_dir(params.dest_dir, &staging_dir_name) {
             Ok(d) => Some(d),
             Err(err) => {
-                let _ = send_done_aborted(
-                    params.conn,
-                    params.ctrl_send,
-                    params.cancel,
-                    params.disk_reservation,
-                    params.offer.transfer_id,
-                    AbortReason::IoError,
+                let _ = write_tagged_abort(
+                    &mut write_half,
+                    TransferAbort {
+                        version: SEND_WIRE_VERSION,
+                        transfer_id: params.offer.transfer_id,
+                        reason: AbortReason::IoError,
+                    },
                 )
                 .await;
-                params
-                    .conn
-                    .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging dir error");
+                let _ = write_half.shutdown().await;
                 return Err(ReceiveAbortError {
                     reason_token: "io_error",
                     message: format!("failed opening confined staging directory: {err}"),
@@ -344,7 +355,7 @@ pub async fn receive_transfer_body(
         };
 
     let now_unix = unix_now_secs();
-    let created_at_unix = super::read_staging_dir_meta(staging_dir.as_ref().expect("staging_dir"))
+    let created_at_unix = crate::read_staging_dir_meta(staging_dir.as_ref().expect("staging_dir"))
         .map(|m| m.created_at_unix)
         .unwrap_or(now_unix);
 
@@ -380,18 +391,16 @@ pub async fn receive_transfer_body(
                     params.on_staging_remove,
                     &resume_key_hex,
                 );
-                let _ = send_done_aborted(
-                    params.conn,
-                    params.ctrl_send,
-                    params.cancel,
-                    params.disk_reservation,
-                    params.offer.transfer_id,
-                    AbortReason::IoError,
+                let _ = write_tagged_abort(
+                    &mut write_half,
+                    TransferAbort {
+                        version: SEND_WIRE_VERSION,
+                        transfer_id: params.offer.transfer_id,
+                        reason: AbortReason::IoError,
+                    },
                 )
                 .await;
-                params
-                    .conn
-                    .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging corrupt");
+                let _ = write_half.shutdown().await;
                 return Err(ReceiveAbortError {
                     reason_token: "io_error",
                     message: format!("failed inspecting staged partial file: {err}"),
@@ -401,12 +410,11 @@ pub async fn receive_transfer_body(
         }
     }
 
-    // 4. Adjust aggregate disk reservation to remaining bytes after resume and re-check free disk!
+    // 4. Adjust cross-process aggregate disk reservation to remaining bytes after resume and re-check free disk!
     let remaining_bytes_needed = params
         .offer
         .total_bytes
         .saturating_sub(total_already_verified);
-    let total_aggregate_reserved = params.disk_reservation.update_reserved(remaining_bytes_needed);
     let avail_bytes = match available_disk_bytes_fd(params.dest_dir) {
         Ok(b) => b,
         Err(err) => {
@@ -424,8 +432,10 @@ pub async fn receive_transfer_body(
             });
         }
     };
-    let required_free = total_aggregate_reserved.saturating_add(SEND_MIN_FREE_DISK_HEADROOM_BYTES);
-    if avail_bytes < required_free {
+    if let Err(err) = params
+        .disk_reservation
+        .update_and_check_headroom(avail_bytes, remaining_bytes_needed)
+    {
         drop_and_remove_staging(
             params.dest_dir,
             &mut staging_dir,
@@ -433,34 +443,31 @@ pub async fn receive_transfer_body(
             params.on_staging_remove,
             &resume_key_hex,
         );
-        let _ = send_done_aborted(
-            params.conn,
-            params.ctrl_send,
-            params.cancel,
-            params.disk_reservation,
-            params.offer.transfer_id,
-            AbortReason::DiskFull,
+        let _ = write_tagged_abort(
+            &mut write_half,
+            TransferAbort {
+                version: SEND_WIRE_VERSION,
+                transfer_id: params.offer.transfer_id,
+                reason: AbortReason::DiskFull,
+            },
         )
         .await;
-        params.conn.close(SEND_CLOSE_CODE_CANCELLED, b"disk full");
+        let _ = write_half.shutdown().await;
         return Err(ReceiveAbortError {
             reason_token: "disk_full",
-            message: format!(
-                "insufficient free disk space (available {} bytes, need {} bytes including 64 MiB headroom and active receives)",
-                avail_bytes, required_free
-            ),
+            message: err.to_string(),
             preserve_staging_for_resume: false,
         });
     }
 
-    // Persist staging metadata (`0600`) and daemon staging index (`0600`).
+    // Persist staging metadata (`0600`) and staging index (`0600`).
     let mut staging_meta = StagingDirMeta {
         version: 1,
         group_id: group_id_hex.clone(),
         sender_peer_id: sender_peer_hex.clone(),
         resume_key: resume_key_hex.clone(),
         root_name: params.offer.root_name.clone(),
-        kind: transfer_kind_str(params.offer.kind).to_owned(),
+        kind: params.offer.kind.as_str().to_owned(),
         total_bytes: params.offer.total_bytes,
         verified_bytes: total_already_verified,
         created_at_unix,
@@ -488,20 +495,20 @@ pub async fn receive_transfer_body(
         resume_key: resume_key_hex.clone(),
         dest_dir: params.dest_dir_path.to_path_buf(),
         root_name: params.offer.root_name.clone(),
-        kind: transfer_kind_str(params.offer.kind).to_owned(),
+        kind: params.offer.kind.as_str().to_owned(),
         total_bytes: params.offer.total_bytes,
         verified_bytes: total_already_verified,
         created_at_unix,
         updated_at_unix: now_unix,
     });
 
-    // 5. Send ResumePlan on control bi-stream.
+    // 5. Send ResumePlan on R -> S.
     let resume_plan = ResumePlan {
         version: SEND_WIRE_VERSION,
         transfer_id: params.offer.transfer_id,
         cursors,
     };
-    if let Err(err) = resume_plan.write_to(params.ctrl_send).await {
+    if let Err(err) = resume_plan.write_to(&mut write_half).await {
         return Err(ReceiveAbortError {
             reason_token: "io_error",
             message: format!("failed sending ResumePlan: {err}"),
@@ -509,65 +516,14 @@ pub async fn receive_transfer_body(
         });
     }
 
-    // 6. Accept data uni-stream from sender.
-    let mut data_recv = tokio::select! {
-        biased;
-        _ = params.cancel.cancelled() => {
-            params.conn.close(SEND_CLOSE_CODE_REVOKED, b"receive cancelled");
-            drop_and_remove_staging(
-                params.dest_dir,
-                &mut staging_dir,
-                &staging_dir_name,
-                params.on_staging_remove,
-                &resume_key_hex,
-            );
-            return Err(ReceiveAbortError {
-                reason_token: "cancelled",
-                message: "receive cancelled before data stream".to_owned(),
-                preserve_staging_for_resume: false,
-            });
-        }
-        loss = &mut *params.direct_loss_rx => {
-            return Err(direct_loss_abort(loss));
-        }
-        res = tokio::time::timeout(DATA_STREAM_ACCEPT_TIMEOUT, params.conn.inner().accept_uni()) => {
-            match res {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
-                    let preserve = !is_hash_or_protocol_close(params.conn);
-                    if !preserve {
-                        drop_and_remove_staging(
-                            params.dest_dir,
-                            &mut staging_dir,
-                            &staging_dir_name,
-                            params.on_staging_remove,
-                            &resume_key_hex,
-                        );
-                    }
-                    return Err(ReceiveAbortError {
-                        reason_token: if is_direct_loss_close(params.conn) { "direct_loss" } else { "io_error" },
-                        message: format!("failed accepting data stream: {err}"),
-                        preserve_staging_for_resume: preserve,
-                    });
-                }
-                Err(_) => {
-                    return Err(ReceiveAbortError {
-                        reason_token: "io_error",
-                        message: "timed out waiting for sender data stream".to_owned(),
-                        preserve_staging_for_resume: true,
-                    });
-                }
-            }
-        }
-    };
-
-    // 7. Receive and verify all chunks strictly in manifest order.
+    // 6. Receive and verify all chunks strictly in manifest order on S -> R.
     let mut total_bytes_verified = total_already_verified;
     let mut files_done = 0u32;
     let total_files = params.offer.file_count;
     let total_bytes = params.offer.total_bytes;
     let mut last_progress = Instant::now() - PROGRESS_EMIT_INTERVAL;
     let mut peeked_hdr: Option<ChunkHeader> = None;
+    let mut saw_end_of_data = false;
     let mut payload_buf = vec![0u8; SEND_CHUNK_BYTES];
 
     for (idx, entry) in manifest.entries.iter().enumerate() {
@@ -599,13 +555,38 @@ pub async fn receive_transfer_body(
         {
             let next_hdr_opt = match peeked_hdr.take() {
                 Some(h) => Some(h),
-                None => read_next_chunk_header_or_eof(
-                    &mut data_recv,
-                    params.cancel,
-                    params.direct_loss_rx,
-                    params.conn,
-                )
-                .await?,
+                None => {
+                    if saw_end_of_data {
+                        None
+                    } else {
+                        match read_next_chunk_or_end(
+                            &mut read_half,
+                            &mut write_half,
+                            &cancel,
+                            params.offer.transfer_id,
+                        )
+                        .await
+                        {
+                            Ok(NextSenderItem::Chunk(h)) => Some(h),
+                            Ok(NextSenderItem::EndOfData) => {
+                                saw_end_of_data = true;
+                                None
+                            }
+                            Err(abort) => {
+                                if !abort.preserve_staging_for_resume {
+                                    drop_and_remove_staging(
+                                        params.dest_dir,
+                                        &mut staging_dir,
+                                        &staging_dir_name,
+                                        params.on_staging_remove,
+                                        &resume_key_hex,
+                                    );
+                                }
+                                return Err(abort);
+                            }
+                        }
+                    }
+                }
             };
             match next_hdr_opt {
                 Some(h) if h.file_index == file_index && h.chunk_index == 0 => {
@@ -662,18 +643,15 @@ pub async fn receive_transfer_body(
                     }
                     drop(f);
                     files_done += 1;
-                    emit_progress(
-                        params.event_bus,
-                        params.progress_tx,
-                        params.pen_slug,
-                        &group_id_hex,
-                        &transfer_id_hex,
-                        "inbound",
-                        files_done,
-                        total_files,
-                        total_bytes_verified,
-                        total_bytes,
-                    );
+                    if let Some(tx) = params.progress_tx {
+                        let _ = tx.send(TransferProgressEvent::Progress {
+                            transfer_id: transfer_id_hex.clone(),
+                            files_done,
+                            file_count: total_files,
+                            bytes_done: total_bytes_verified,
+                            total_bytes,
+                        });
+                    }
                     continue;
                 }
             }
@@ -682,13 +660,44 @@ pub async fn receive_transfer_body(
         if entry.size_bytes == 0 {
             let hdr = match peeked_hdr.take() {
                 Some(h) => h,
-                None => read_required_chunk_header(
-                    &mut data_recv,
-                    params.cancel,
-                    params.direct_loss_rx,
-                    params.conn,
-                )
-                .await?,
+                None => {
+                    if saw_end_of_data {
+                        drop_and_remove_staging(
+                            params.dest_dir,
+                            &mut staging_dir,
+                            &staging_dir_name,
+                            params.on_staging_remove,
+                            &resume_key_hex,
+                        );
+                        return Err(ReceiveAbortError {
+                            reason_token: "manifest_invalid",
+                            message: "sender sent END_OF_DATA before empty file chunk".to_owned(),
+                            preserve_staging_for_resume: false,
+                        });
+                    }
+                    match read_required_chunk(
+                        &mut read_half,
+                        &mut write_half,
+                        &cancel,
+                        params.offer.transfer_id,
+                    )
+                    .await
+                    {
+                        Ok(h) => h,
+                        Err(abort) => {
+                            if !abort.preserve_staging_for_resume {
+                                drop_and_remove_staging(
+                                    params.dest_dir,
+                                    &mut staging_dir,
+                                    &staging_dir_name,
+                                    params.on_staging_remove,
+                                    &resume_key_hex,
+                                );
+                            }
+                            return Err(abort);
+                        }
+                    }
+                }
             };
             let empty_hash = *blake3::hash(b"").as_bytes();
             if hdr.file_index != file_index
@@ -697,18 +706,16 @@ pub async fn receive_transfer_body(
                 || hdr.chunk_blake3 != empty_hash
                 || entry.file_blake3 != empty_hash
             {
-                let _ = send_done_aborted(
-                    params.conn,
-                    params.ctrl_send,
-                    params.cancel,
-                    params.disk_reservation,
-                    params.offer.transfer_id,
-                    AbortReason::HashMismatch,
+                let _ = write_tagged_abort(
+                    &mut write_half,
+                    TransferAbort {
+                        version: SEND_WIRE_VERSION,
+                        transfer_id: params.offer.transfer_id,
+                        reason: AbortReason::HashMismatch,
+                    },
                 )
                 .await;
-                params
-                    .conn
-                    .close(SEND_CLOSE_CODE_HASH_MISMATCH, b"zero-byte hash mismatch");
+                let _ = write_half.shutdown().await;
                 drop_and_remove_staging(
                     params.dest_dir,
                     &mut staging_dir,
@@ -764,18 +771,15 @@ pub async fn receive_transfer_body(
             let _ = file.sync_data();
             drop(file);
             files_done += 1;
-            emit_progress(
-                params.event_bus,
-                params.progress_tx,
-                params.pen_slug,
-                &group_id_hex,
-                &transfer_id_hex,
-                "inbound",
-                files_done,
-                total_files,
-                total_bytes_verified,
-                total_bytes,
-            );
+            if let Some(tx) = params.progress_tx {
+                let _ = tx.send(TransferProgressEvent::Progress {
+                    transfer_id: transfer_id_hex.clone(),
+                    files_done,
+                    file_count: total_files,
+                    bytes_done: total_bytes_verified,
+                    total_bytes,
+                });
+            }
             continue;
         }
 
@@ -854,51 +858,68 @@ pub async fn receive_transfer_body(
         while bytes_written < entry.size_bytes {
             let hdr = match peeked_hdr.take() {
                 Some(h) => h,
-                None => match read_required_chunk_header(
-                    &mut data_recv,
-                    params.cancel,
-                    params.direct_loss_rx,
-                    params.conn,
-                )
-                .await
-                {
-                    Ok(h) => h,
-                    Err(mut abort) => {
-                        if abort.preserve_staging_for_resume {
-                            let _ = file.sync_data();
-                            drop(file);
-                            staging_meta.verified_bytes = total_bytes_verified;
-                            staging_meta.updated_at_unix = unix_now_secs();
-                            let _ = write_staging_dir_meta(
-                                staging_dir.as_ref().expect("staging_dir"),
-                                &staging_meta,
-                            );
-                            (params.on_staging_update)(SendStagingIndexEntry {
-                                group_id: group_id_hex.clone(),
-                                sender_peer_id: sender_peer_hex.clone(),
-                                resume_key: resume_key_hex.clone(),
-                                dest_dir: params.dest_dir_path.to_path_buf(),
-                                root_name: params.offer.root_name.clone(),
-                                kind: transfer_kind_str(params.offer.kind).to_owned(),
-                                total_bytes: params.offer.total_bytes,
-                                verified_bytes: total_bytes_verified,
-                                created_at_unix,
-                                updated_at_unix: staging_meta.updated_at_unix,
-                            });
-                        } else {
-                            drop(file);
-                            drop_and_remove_staging(
-                                params.dest_dir,
-                                &mut staging_dir,
-                                &staging_dir_name,
-                                params.on_staging_remove,
-                                &resume_key_hex,
-                            );
-                            abort.preserve_staging_for_resume = false;
-                        }
-                        return Err(abort);
+                None => {
+                    if saw_end_of_data {
+                        drop(file);
+                        drop_and_remove_staging(
+                            params.dest_dir,
+                            &mut staging_dir,
+                            &staging_dir_name,
+                            params.on_staging_remove,
+                            &resume_key_hex,
+                        );
+                        return Err(ReceiveAbortError {
+                            reason_token: "manifest_invalid",
+                            message: "sender sent END_OF_DATA before completing file".to_owned(),
+                            preserve_staging_for_resume: false,
+                        });
                     }
-                },
+                    match read_required_chunk(
+                        &mut read_half,
+                        &mut write_half,
+                        &cancel,
+                        params.offer.transfer_id,
+                    )
+                    .await
+                    {
+                        Ok(h) => h,
+                        Err(mut abort) => {
+                            if abort.preserve_staging_for_resume {
+                                let _ = file.sync_data();
+                                drop(file);
+                                staging_meta.verified_bytes = total_bytes_verified;
+                                staging_meta.updated_at_unix = unix_now_secs();
+                                let _ = write_staging_dir_meta(
+                                    staging_dir.as_ref().expect("staging_dir"),
+                                    &staging_meta,
+                                );
+                                (params.on_staging_update)(SendStagingIndexEntry {
+                                    group_id: group_id_hex.clone(),
+                                    sender_peer_id: sender_peer_hex.clone(),
+                                    resume_key: resume_key_hex.clone(),
+                                    dest_dir: params.dest_dir_path.to_path_buf(),
+                                    root_name: params.offer.root_name.clone(),
+                                    kind: params.offer.kind.as_str().to_owned(),
+                                    total_bytes: params.offer.total_bytes,
+                                    verified_bytes: total_bytes_verified,
+                                    created_at_unix,
+                                    updated_at_unix: staging_meta.updated_at_unix,
+                                });
+                            } else {
+                                drop(file);
+                                drop_and_remove_staging(
+                                    params.dest_dir,
+                                    &mut staging_dir,
+                                    &staging_dir_name,
+                                    params.on_staging_remove,
+                                    &resume_key_hex,
+                                );
+                                abort.preserve_staging_for_resume = false;
+                            }
+                            return Err(abort);
+                        }
+                    }
+                }
             };
 
             // Allow clean restart from chunk 0 on first chunk if sender saw prefix_blake3 mismatch.
@@ -952,18 +973,16 @@ pub async fn receive_transfer_body(
                 || total_bytes_verified.saturating_add(u64::from(hdr.chunk_len)) > total_bytes
             {
                 drop(file);
-                let _ = send_done_aborted(
-                    params.conn,
-                    params.ctrl_send,
-                    params.cancel,
-                    params.disk_reservation,
-                    params.offer.transfer_id,
-                    AbortReason::ManifestMismatch,
+                let _ = write_tagged_abort(
+                    &mut write_half,
+                    TransferAbort {
+                        version: SEND_WIRE_VERSION,
+                        transfer_id: params.offer.transfer_id,
+                        reason: AbortReason::ManifestMismatch,
+                    },
                 )
                 .await;
-                params
-                    .conn
-                    .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"chunk bounds mismatch");
+                let _ = write_half.shutdown().await;
                 drop_and_remove_staging(
                     params.dest_dir,
                     &mut staging_dir,
@@ -975,7 +994,12 @@ pub async fn receive_transfer_body(
                     reason_token: "manifest_invalid",
                     message: format!(
                         "unexpected chunk header (got file={} chunk={} len={}, expected file={} chunk={} len={})",
-                        hdr.file_index, hdr.chunk_index, hdr.chunk_len, file_index, expected_chunk, expected_len
+                        hdr.file_index,
+                        hdr.chunk_index,
+                        hdr.chunk_len,
+                        file_index,
+                        expected_chunk,
+                        expected_len
                     ),
                     preserve_staging_for_resume: false,
                 });
@@ -983,11 +1007,11 @@ pub async fn receive_transfer_body(
 
             let slice = &mut payload_buf[..expected_len];
             if let Err(abort) = read_exact_guarded(
-                &mut data_recv,
+                &mut read_half,
+                &mut write_half,
                 slice,
-                params.cancel,
-                params.direct_loss_rx,
-                params.conn,
+                &cancel,
+                params.offer.transfer_id,
             )
             .await
             {
@@ -1006,7 +1030,7 @@ pub async fn receive_transfer_body(
                         resume_key: resume_key_hex.clone(),
                         dest_dir: params.dest_dir_path.to_path_buf(),
                         root_name: params.offer.root_name.clone(),
-                        kind: transfer_kind_str(params.offer.kind).to_owned(),
+                        kind: params.offer.kind.as_str().to_owned(),
                         total_bytes: params.offer.total_bytes,
                         verified_bytes: total_bytes_verified,
                         created_at_unix,
@@ -1029,18 +1053,16 @@ pub async fn receive_transfer_body(
             let computed_chunk_hash = *blake3::hash(slice).as_bytes();
             if computed_chunk_hash != hdr.chunk_blake3 {
                 drop(file);
-                let _ = send_done_aborted(
-                    params.conn,
-                    params.ctrl_send,
-                    params.cancel,
-                    params.disk_reservation,
-                    params.offer.transfer_id,
-                    AbortReason::HashMismatch,
+                let _ = write_tagged_abort(
+                    &mut write_half,
+                    TransferAbort {
+                        version: SEND_WIRE_VERSION,
+                        transfer_id: params.offer.transfer_id,
+                        reason: AbortReason::HashMismatch,
+                    },
                 )
                 .await;
-                params
-                    .conn
-                    .close(SEND_CLOSE_CODE_HASH_MISMATCH, b"chunk blake3 mismatch");
+                let _ = write_half.shutdown().await;
                 drop_and_remove_staging(
                     params.dest_dir,
                     &mut staging_dir,
@@ -1079,18 +1101,15 @@ pub async fn receive_transfer_body(
             total_bytes_verified = total_bytes_verified.saturating_add(expected_len as u64);
 
             if last_progress.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                emit_progress(
-                    params.event_bus,
-                    params.progress_tx,
-                    params.pen_slug,
-                    &group_id_hex,
-                    &transfer_id_hex,
-                    "inbound",
-                    files_done,
-                    total_files,
-                    total_bytes_verified,
-                    total_bytes,
-                );
+                if let Some(tx) = params.progress_tx {
+                    let _ = tx.send(TransferProgressEvent::Progress {
+                        transfer_id: transfer_id_hex.clone(),
+                        files_done,
+                        file_count: total_files,
+                        bytes_done: total_bytes_verified,
+                        total_bytes,
+                    });
+                }
                 last_progress = Instant::now();
             }
         }
@@ -1098,18 +1117,16 @@ pub async fn receive_transfer_body(
         // Verify final full-file BLAKE3 digest!
         if file_hasher.finalize().as_bytes() != &entry.file_blake3 {
             drop(file);
-            let _ = send_done_aborted(
-                params.conn,
-                params.ctrl_send,
-                params.cancel,
-                params.disk_reservation,
-                params.offer.transfer_id,
-                AbortReason::HashMismatch,
+            let _ = write_tagged_abort(
+                &mut write_half,
+                TransferAbort {
+                    version: SEND_WIRE_VERSION,
+                    transfer_id: params.offer.transfer_id,
+                    reason: AbortReason::HashMismatch,
+                },
             )
             .await;
-            params
-                .conn
-                .close(SEND_CLOSE_CODE_HASH_MISMATCH, b"file blake3 mismatch");
+            let _ = write_half.shutdown().await;
             drop_and_remove_staging(
                 params.dest_dir,
                 &mut staging_dir,
@@ -1129,18 +1146,16 @@ pub async fn receive_transfer_body(
         // strictly BEFORE commit!
         if let Err(err) = stamp_received_file_quarantine(&file, unix_now_secs().max(0) as u64) {
             drop(file);
-            let _ = send_done_aborted(
-                params.conn,
-                params.ctrl_send,
-                params.cancel,
-                params.disk_reservation,
-                params.offer.transfer_id,
-                AbortReason::IoError,
+            let _ = write_tagged_abort(
+                &mut write_half,
+                TransferAbort {
+                    version: SEND_WIRE_VERSION,
+                    transfer_id: params.offer.transfer_id,
+                    reason: AbortReason::IoError,
+                },
             )
             .await;
-            params
-                .conn
-                .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"quarantine stamp failed");
+            let _ = write_half.shutdown().await;
             drop_and_remove_staging(
                 params.dest_dir,
                 &mut staging_dir,
@@ -1176,41 +1191,62 @@ pub async fn receive_transfer_body(
         drop(file);
 
         files_done += 1;
-        emit_progress(
-            params.event_bus,
-            params.progress_tx,
-            params.pen_slug,
-            &group_id_hex,
-            &transfer_id_hex,
-            "inbound",
-            files_done,
-            total_files,
-            total_bytes_verified,
-            total_bytes,
-        );
+        if let Some(tx) = params.progress_tx {
+            let _ = tx.send(TransferProgressEvent::Progress {
+                transfer_id: transfer_id_hex.clone(),
+                files_done,
+                file_count: total_files,
+                bytes_done: total_bytes_verified,
+                total_bytes,
+            });
+        }
         last_progress = Instant::now();
     }
 
-    // 8. Ensure ZERO trailing unexpected bytes exist on the data uni-stream.
-    let trailing_byte = if peeked_hdr.is_some() {
-        true
-    } else {
-        let mut probe = [0u8; 1];
-        matches!(data_recv.read(&mut probe).await, Ok(Some(n)) if n > 0)
-    };
-    if trailing_byte {
-        let _ = send_done_aborted(
-            params.conn,
-            params.ctrl_send,
-            params.cancel,
-            params.disk_reservation,
+    // 7. Require exact `0x02 END_OF_DATA` (ZERO trailing chunks or unexpected bytes!).
+    let trailing_err = if peeked_hdr.is_some() {
+        Some("sender transmitted trailing chunk beyond declared manifest".to_owned())
+    } else if !saw_end_of_data {
+        match read_next_chunk_or_end(
+            &mut read_half,
+            &mut write_half,
+            &cancel,
             params.offer.transfer_id,
-            AbortReason::ManifestMismatch,
+        )
+        .await
+        {
+            Ok(NextSenderItem::EndOfData) => None,
+            Ok(NextSenderItem::Chunk(_)) => {
+                Some("sender transmitted trailing bytes beyond declared manifest".to_owned())
+            }
+            Err(abort) => {
+                if !abort.preserve_staging_for_resume {
+                    drop_and_remove_staging(
+                        params.dest_dir,
+                        &mut staging_dir,
+                        &staging_dir_name,
+                        params.on_staging_remove,
+                        &resume_key_hex,
+                    );
+                }
+                return Err(abort);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(msg) = trailing_err {
+        let _ = write_tagged_abort(
+            &mut write_half,
+            TransferAbort {
+                version: SEND_WIRE_VERSION,
+                transfer_id: params.offer.transfer_id,
+                reason: AbortReason::ManifestMismatch,
+            },
         )
         .await;
-        params
-            .conn
-            .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"trailing data bytes");
+        let _ = write_half.shutdown().await;
         drop_and_remove_staging(
             params.dest_dir,
             &mut staging_dir,
@@ -1220,12 +1256,12 @@ pub async fn receive_transfer_body(
         );
         return Err(ReceiveAbortError {
             reason_token: "manifest_invalid",
-            message: "sender transmitted trailing bytes beyond declared manifest".to_owned(),
+            message: msg,
             preserve_staging_for_resume: false,
         });
     }
 
-    // 9. Create declared empty directories inside staging (`0755` masked by umask on Unix).
+    // 8. Create declared empty directories inside staging (`0755` masked by umask on Unix).
     for empty_dir in &manifest.empty_dirs {
         if let Err(err) = create_dir_all_confined(
             staging_dir.as_ref().expect("staging_dir"),
@@ -1247,9 +1283,9 @@ pub async fn receive_transfer_body(
         }
     }
 
-    // 10. Atomic non-clobbering commit inside confined `dest_dir` (+ macOS directory FD quarantine!).
-    //     Pass `staging_dir` BY VALUE so `commit_staged_transfer` drops every open directory handle
-    //     strictly BEFORE calling `dest_dir.remove_dir_all(&staging_dir_name)` on NTFS!
+    // 9. Atomic non-clobbering commit inside confined `dest_dir` (+ macOS directory FD quarantine!).
+    //    Pass `staging_dir` BY VALUE so `commit_staged_transfer` drops every open directory handle
+    //    strictly BEFORE calling `dest_dir.remove_dir_all(&staging_dir_name)` on NTFS!
     let (saved_name, collided) = commit_staged_transfer(
         params.dest_dir,
         staging_dir.take().expect("staging_dir"),
@@ -1270,14 +1306,13 @@ pub async fn receive_transfer_body(
                 resume_key: resume_key_hex.clone(),
                 dest_dir: params.dest_dir_path.to_path_buf(),
                 root_name: params.offer.root_name.clone(),
-                kind: transfer_kind_str(params.offer.kind).to_owned(),
+                kind: params.offer.kind.as_str().to_owned(),
                 total_bytes: params.offer.total_bytes,
                 verified_bytes: total_bytes_verified,
                 created_at_unix,
                 updated_at_unix: staging_meta.updated_at_unix,
             });
         } else {
-            // Ensure any returned staging handle is dropped BEFORE NTFS RemoveDirectoryW.
             drop(err.staging_dir.take());
             let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
             (params.on_staging_remove)(&resume_key_hex);
@@ -1290,11 +1325,11 @@ pub async fn receive_transfer_body(
     })?;
 
     // Remove staging index entry and release in-flight disk reservation immediately after commit
-    // BEFORE waiting for the sender to acknowledge TransferDone and close the QUIC connection.
+    // BEFORE waiting for the sender to acknowledge TransferDone.
     (params.on_staging_remove)(&resume_key_hex);
-    params.disk_reservation.update_reserved(0);
+    let _ = params.disk_reservation.update_reserved(0);
 
-    // 11. Send TransferDone::Verified on control bi-stream and finish the send half.
+    // 10. Send TransferDone::Verified on R -> S and shut down write half.
     let done = TransferDone {
         version: SEND_WIRE_VERSION,
         transfer_id: params.offer.transfer_id,
@@ -1303,23 +1338,12 @@ pub async fn receive_transfer_body(
         verified_bytes: params.offer.total_bytes,
         abort_reason: None,
     };
-    let done_sent = done.write_to(params.ctrl_send).await.is_ok();
-    let _ = params.ctrl_send.finish();
+    let done_sent = done.write_to(&mut write_half).await.is_ok();
+    let _ = write_half.shutdown().await;
 
     let saved_path = params.dest_dir_path.join(&saved_name);
-
-    if let Some(bus) = params.event_bus {
-        bus.publish(DaemonEvent::TransferCompleted {
-            pen: params.pen_slug.to_owned(),
-            group_id: group_id_hex,
-            transfer_id: transfer_id_hex.clone(),
-            direction: "inbound".to_owned(),
-            files_verified: params.offer.file_count,
-            bytes_verified: params.offer.total_bytes,
-        });
-    }
     if let Some(tx) = params.progress_tx {
-        let _ = tx.send(TransferIpcStreamEvent::Completed {
+        let _ = tx.send(TransferProgressEvent::Completed {
             transfer_id: transfer_id_hex.clone(),
             files_verified: params.offer.file_count,
             bytes_verified: params.offer.total_bytes,
@@ -1328,11 +1352,24 @@ pub async fn receive_transfer_body(
         });
     }
 
-    // Wait (strictly bounded) for the sender to read TransferDone and close the QUIC connection
-    // cleanly so dropping `conn` on return never races a premature QUIC CONNECTION_CLOSE ahead
-    // of the final control STREAM frame (`I-165` / `#6327`).
+    // Wait (strictly bounded) for sender to observe TransferDone and close its write half cleanly
+    // so dropping `io` never resets the IPC/QUIC pipe ahead of the final `TransferDone` bytes.
     if done_sent {
-        wait_for_peer_close_after_done(params.conn, params.cancel, TRANSFER_DONE_CLOSE_GRACE).await;
+        let mut eof_probe = [0u8; 16];
+        let _ = tokio::time::timeout(TRANSFER_DONE_PEER_EOF_GRACE, async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = async {
+                    while let Ok(n) = read_half.read(&mut eof_probe).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                } => {}
+            }
+        })
+        .await;
     }
 
     Ok(ReceiveCompletedOutcome {
@@ -1343,6 +1380,364 @@ pub async fn receive_transfer_body(
         files_verified: params.offer.file_count,
         bytes_verified: params.offer.total_bytes,
     })
+}
+
+/// Parameters for executing a full accepted pull-only receive via Core Primitive #3 (`ephemeral_stream_dial`).
+pub struct ReceiverAcceptParams {
+    pub state_dir: PathBuf,
+    pub ipc_path: PathBuf,
+    pub offer_record: PendingOfferRecord,
+    pub dest_dir: PathBuf,
+    pub sender_label: String,
+}
+
+impl std::fmt::Debug for ReceiverAcceptParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiverAcceptParams")
+            .field("offer_record", &self.offer_record)
+            .field("dest_dir", &self.dest_dir)
+            .field("sender_label", &self.sender_label)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Accepts a pending `hogman.send` offer with full accept-time TOCTOU re-checks, immediate
+/// `delete_agent_result` wipe & replay tombstone, `cap-std` + `hard_link` pre-validation,
+/// cross-process OS advisory lockfile reservation, and direct-only ephemeral `ALPN_STREAM` dial.
+pub async fn run_receiver_accept(
+    params: ReceiverAcceptParams,
+    progress_tx: Option<mpsc::UnboundedSender<TransferProgressEvent>>,
+    cancel: CancellationToken,
+) -> anyhow::Result<ReceiveCompletedOutcome> {
+    let now = unix_now_secs();
+    let offer_rec = params.offer_record;
+    let transfer_id_hex = offer_rec.transfer_id_hex();
+
+    // 1. Startup / pre-accept staging sweep (purges expired >24h & revoked-sender staging dirs).
+    let _ = purge_stale_and_revoked_staging(&params.state_dir, now);
+
+    // 2. Accept-time TOCTOU re-check against verified Layer-0 AuthorityState.
+    {
+        let mut store = ClientStore::open_readonly(params.state_dir.clone())?;
+        let Some(rec) = store.get_pen(&offer_rec.group_id).cloned() else {
+            let _ = wipe_signal_blob(
+                &params.state_dir,
+                &offer_rec.group_id,
+                &offer_rec.sender_peer_id,
+                &offer_rec.msg_id,
+            );
+            bail!("pen '{}' is no longer present", offer_rec.pen_slug);
+        };
+        if !matches!(rec.status, PenLifecycleStatus::Active) {
+            let _ = wipe_signal_blob(
+                &params.state_dir,
+                &offer_rec.group_id,
+                &offer_rec.sender_peer_id,
+                &offer_rec.msg_id,
+            );
+            bail!("pen '{}' is not active", offer_rec.pen_slug);
+        }
+        let authority = store
+            .load_pen_authority_log(&offer_rec.group_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!("no verified authority log for pen '{}'", offer_rec.pen_slug)
+            })?;
+        if !is_authorized_transfer_peer(&authority, &rec.device_pubkey, &offer_rec.sender_peer_id) {
+            let _ = wipe_signal_blob(
+                &params.state_dir,
+                &offer_rec.group_id,
+                &offer_rec.sender_peer_id,
+                &offer_rec.msg_id,
+            );
+            bail!(
+                "refusing transfer: sender {} is no longer an active authorized device in pen '{}'",
+                params.sender_label,
+                offer_rec.pen_slug
+            );
+        }
+    }
+
+    if offer_rec.expires_at_unix <= now {
+        let _ = wipe_signal_blob(
+            &params.state_dir,
+            &offer_rec.group_id,
+            &offer_rec.sender_peer_id,
+            &offer_rec.msg_id,
+        );
+        bail!("transfer offer {transfer_id_hex} has expired");
+    }
+
+    // 3. Immediately wipe & replay-tombstone the offer blob so `stream_token` is scrubbed from disk!
+    let _ = wipe_signal_blob(
+        &params.state_dir,
+        &offer_rec.group_id,
+        &offer_rec.sender_peer_id,
+        &offer_rec.msg_id,
+    )?;
+
+    // 4. Validate & confine destination directory + probe atomic `hard_link` support.
+    let cap_dest_dir = open_validated_receive_dir(&params.dest_dir, &params.state_dir)?;
+    let _ = sweep_expired_partials_in_dir(&cap_dest_dir, now);
+
+    // 5. Acquire cross-process OS advisory lockfile reservation (`<= 4` concurrent receives +
+    //    aggregate `in_flight_reserved_bytes + 64 MiB` disk headroom).
+    let mut disk_reservation = CrossProcessReceiveReservation::acquire(
+        &params.state_dir,
+        &transfer_id_hex,
+        &cap_dest_dir,
+        offer_rec.offer.total_bytes,
+    )?;
+
+    // 6. Dial sender's ephemeral `ALPN_STREAM` direct-only (`allow_relay = false`).
+    let dial_params = EphemeralDialParams {
+        group_id: offer_rec.group_id,
+        target_peer: offer_rec.sender_peer_id,
+        token: offer_rec.stream_token,
+        allow_relay: false,
+        timeout_secs: Some(DIAL_TIMEOUT_SECS),
+    };
+    let (dial_info, io) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            bail!("receive cancelled before connecting");
+        }
+        res = ephemeral_stream_dial(&params.ipc_path, dial_params) => {
+            res.map_err(|err| match err {
+                EphemeralStreamClientError::DirectRequired(_) => {
+                    anyhow::anyhow!("{}", format_direct_barrier_timeout_error(&params.sender_label))
+                }
+                EphemeralStreamClientError::Timeout(_) => {
+                    anyhow::anyhow!("{}", format_handshake_timeout_error(&params.sender_label))
+                }
+                EphemeralStreamClientError::Denied(_) => {
+                    anyhow::anyhow!(
+                        "{} is no longer waiting to send this transfer (offer expired, cancelled, or already accepted)",
+                        params.sender_label
+                    )
+                }
+                EphemeralStreamClientError::Revoked(msg) => {
+                    anyhow::anyhow!("transfer rejected: {msg}")
+                }
+                other => anyhow::anyhow!("failed dialing sender ephemeral stream: {other}"),
+            })?
+        }
+    };
+
+    // Defense-in-depth direct-only check.
+    if dial_info.relayed {
+        bail!("{}", format_direct_barrier_timeout_error(&params.sender_label));
+    }
+
+    let state_dir_for_upd = params.state_dir.clone();
+    let on_staging_update = move |entry: SendStagingIndexEntry| {
+        upsert_send_staging_index_entry(&state_dir_for_upd, entry);
+    };
+    let state_dir_for_rem = params.state_dir.clone();
+    let on_staging_remove = move |resume_key: &str| {
+        remove_send_staging_index_entry(&state_dir_for_rem, resume_key);
+    };
+
+    // 7. Run the confined single-bi-stream receiver state machine.
+    let res = stream_receive_over_io(
+        io,
+        ReceiveIoParams {
+            group_id: offer_rec.group_id,
+            sender_peer_id: offer_rec.sender_peer_id,
+            offer: &offer_rec.offer,
+            dest_dir: &cap_dest_dir,
+            dest_dir_path: &params.dest_dir,
+            disk_reservation: &mut disk_reservation,
+            progress_tx: progress_tx.as_ref(),
+            on_staging_update: &on_staging_update,
+            on_staging_remove: &on_staging_remove,
+        },
+        cancel,
+    )
+    .await;
+
+    match res {
+        Ok(outcome) => Ok(outcome),
+        Err(abort) => {
+            if let Some(ref tx) = progress_tx {
+                let _ = tx.send(TransferProgressEvent::Failed {
+                    transfer_id: transfer_id_hex,
+                    reason: abort.reason_token.to_owned(),
+                    message: abort.message.clone(),
+                });
+            }
+            bail!("{}", abort.message);
+        }
+    }
+}
+
+enum NextSenderItem {
+    Chunk(ChunkHeader),
+    EndOfData,
+}
+
+async fn read_next_chunk_or_end<R, W>(
+    read_half: &mut R,
+    write_half: &mut W,
+    cancel: &CancellationToken,
+    transfer_id: [u8; 16],
+) -> std::result::Result<NextSenderItem, ReceiveAbortError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let tag_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = write_tagged_abort(
+                write_half,
+                TransferAbort {
+                    version: SEND_WIRE_VERSION,
+                    transfer_id,
+                    reason: AbortReason::Cancelled,
+                },
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+            return Err(ReceiveAbortError {
+                reason_token: "cancelled",
+                message: "receive cancelled".to_owned(),
+                preserve_staging_for_resume: false,
+            });
+        }
+        r = read_sender_data_tag(read_half) => r,
+    };
+
+    let tag = match tag_res {
+        Ok(t) => t,
+        Err(crate::SendError::Framing(msg)) => {
+            return Err(ReceiveAbortError {
+                reason_token: "manifest_invalid",
+                message: msg,
+                preserve_staging_for_resume: false,
+            });
+        }
+        Err(err) => {
+            return Err(ReceiveAbortError {
+                reason_token: "io_error",
+                message: format!(
+                    "transfer stream interrupted ({err}); verified progress preserved for 24h resume"
+                ),
+                preserve_staging_for_resume: true,
+            });
+        }
+    };
+
+    match tag {
+        SenderDataFrameTag::EndOfData => Ok(NextSenderItem::EndOfData),
+        SenderDataFrameTag::Abort => {
+            let abort_msg = TransferAbort::read_from(read_half).await.ok();
+            let reason = abort_msg
+                .map(|a| a.reason.as_str())
+                .unwrap_or("cancelled");
+            Err(ReceiveAbortError {
+                reason_token: reason,
+                message: format!("sender aborted transfer ({reason})"),
+                preserve_staging_for_resume: false,
+            })
+        }
+        SenderDataFrameTag::Chunk => {
+            let hdr_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = write_tagged_abort(
+                        write_half,
+                        TransferAbort {
+                            version: SEND_WIRE_VERSION,
+                            transfer_id,
+                            reason: AbortReason::Cancelled,
+                        },
+                    )
+                    .await;
+                    let _ = write_half.shutdown().await;
+                    return Err(ReceiveAbortError {
+                        reason_token: "cancelled",
+                        message: "receive cancelled".to_owned(),
+                        preserve_staging_for_resume: false,
+                    });
+                }
+                r = ChunkHeader::read_from(read_half) => r,
+            };
+            match hdr_res {
+                Ok(h) => Ok(NextSenderItem::Chunk(h)),
+                Err(crate::SendError::Framing(msg)) => Err(ReceiveAbortError {
+                    reason_token: "manifest_invalid",
+                    message: format!("malformed chunk header: {msg}"),
+                    preserve_staging_for_resume: false,
+                }),
+                Err(err) => Err(ReceiveAbortError {
+                    reason_token: "io_error",
+                    message: format!("error reading chunk header: {err}"),
+                    preserve_staging_for_resume: true,
+                }),
+            }
+        }
+    }
+}
+
+async fn read_required_chunk<R, W>(
+    read_half: &mut R,
+    write_half: &mut W,
+    cancel: &CancellationToken,
+    transfer_id: [u8; 16],
+) -> std::result::Result<ChunkHeader, ReceiveAbortError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match read_next_chunk_or_end(read_half, write_half, cancel, transfer_id).await? {
+        NextSenderItem::Chunk(h) => Ok(h),
+        NextSenderItem::EndOfData => Err(ReceiveAbortError {
+            reason_token: "manifest_invalid",
+            message: "sender sent END_OF_DATA before completing transfer".to_owned(),
+            preserve_staging_for_resume: false,
+        }),
+    }
+}
+
+async fn read_exact_guarded<R, W>(
+    read_half: &mut R,
+    write_half: &mut W,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+    transfer_id: [u8; 16],
+) -> std::result::Result<(), ReceiveAbortError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = write_tagged_abort(
+                write_half,
+                TransferAbort {
+                    version: SEND_WIRE_VERSION,
+                    transfer_id,
+                    reason: AbortReason::Cancelled,
+                },
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+            Err(ReceiveAbortError {
+                reason_token: "cancelled",
+                message: "receive cancelled".to_owned(),
+                preserve_staging_for_resume: false,
+            })
+        }
+        res = read_half.read_exact(buf) => match res {
+            Ok(_) => Ok(()),
+            Err(err) => Err(ReceiveAbortError {
+                reason_token: "io_error",
+                message: format!("data stream interrupted while reading chunk payload: {err}"),
+                preserve_staging_for_resume: true,
+            }),
+        }
+    }
 }
 
 fn open_or_create_staging_dir(dest_dir: &Dir, staging_dir_name: &str) -> anyhow::Result<Dir> {
@@ -1384,14 +1779,7 @@ impl std::fmt::Display for CommitTransferError {
 impl std::error::Error for CommitTransferError {}
 
 /// Performs atomic non-clobbering finalization inside confined `dest_dir`, consuming `staging_dir`
-/// by value so every open directory handle is strictly dropped BEFORE `remove_dir_all`:
-/// - `File`: atomic `hard_link` loop (`EEXIST` -> `stem (1).ext`, ..., `stem (999).ext`) +
-///   unlink staging file + `drop(staging_dir)` + remove staging dir.
-/// - `Folder`: atomic `create_dir` (`O_EXCL` loop -> `<name>`, `<name> (1)`, ..., `<name> (999)`)
-///   plus opening the claimed dir handle, moving staged children in via `rename` (tracking every
-///   moved child and rolling them back into `staged_root` + removing `claimed_dir` on any partial
-///   rename or quarantine failure, `@swinherd` `#6294` Nit 1), stamping platform directory
-///   quarantine, dropping `claimed_dir`, `staged_root`, and `staging_dir`, and removing staging.
+/// by value so every open directory handle is strictly dropped BEFORE `remove_dir_all`.
 fn commit_staged_transfer(
     dest_dir: &Dir,
     staging_dir: Dir,
@@ -1507,9 +1895,6 @@ where
                 }
             };
 
-            // Move every child of `staging_dir/<root_name>` into `claimed_dir`, tracking every
-            // moved child so any partial failure rolls back cleanly without leaving a
-            // half-populated `<dest>/<saved_name>` behind (`@swinherd` `#6294` Nit 1).
             let staged_root = staging_dir.open_dir(root_name).ok();
             let mut moved_children: Vec<OsString> = Vec::new();
             let rollback_claimed_folder =
@@ -1628,201 +2013,4 @@ where
             Ok((saved_name, collided))
         }
     }
-}
-
-async fn wait_for_peer_close_after_done(
-    conn: &IrohPeerConnection,
-    cancel: &CancellationToken,
-    grace: Duration,
-) {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            conn.close(SEND_CLOSE_CODE_REVOKED, b"receive cancelled");
-        }
-        _ = conn.inner().closed() => {}
-        _ = tokio::time::sleep(grace) => {
-            // Bounded cap: a stalled/malicious sender that never closes after reading
-            // TransferDone cannot pin the receiver handler or connection permits indefinitely.
-            conn.close(0, b"complete");
-        }
-    }
-}
-
-async fn send_done_aborted(
-    conn: &IrohPeerConnection,
-    ctrl_send: &mut iroh::endpoint::SendStream,
-    cancel: &CancellationToken,
-    disk_reservation: &mut DiskReservationGuard,
-    transfer_id: [u8; 16],
-    reason: AbortReason,
-) -> hogman_net::Result<()> {
-    disk_reservation.update_reserved(0);
-    let done = TransferDone {
-        version: SEND_WIRE_VERSION,
-        transfer_id,
-        status: DoneStatus::Aborted,
-        verified_files: 0,
-        verified_bytes: 0,
-        abort_reason: Some(reason),
-    };
-    done.write_to(ctrl_send).await?;
-    let _ = ctrl_send.finish();
-    // Wait briefly for the peer's QUIC stack to acknowledge the FIN (or close the connection)
-    // so the caller's immediate `conn.close(...)` never overtakes `TransferDone::Aborted`.
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {}
-        _ = conn.inner().closed() => {}
-        _ = ctrl_send.stopped() => {}
-        _ = tokio::time::sleep(TRANSFER_ABORT_FLUSH_GRACE) => {}
-    }
-    Ok(())
-}
-
-async fn read_next_chunk_header_or_eof(
-    data_recv: &mut iroh::endpoint::RecvStream,
-    cancel: &CancellationToken,
-    direct_loss_rx: &mut oneshot::Receiver<DirectLossReason>,
-    conn: &IrohPeerConnection,
-) -> std::result::Result<Option<ChunkHeader>, ReceiveAbortError> {
-    let mut buf = [0u8; CHUNK_HEADER_LEN];
-    let mut filled = 0usize;
-    while filled < CHUNK_HEADER_LEN {
-        let res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                conn.close(SEND_CLOSE_CODE_REVOKED, b"receive cancelled");
-                return Err(ReceiveAbortError {
-                    reason_token: "cancelled",
-                    message: "receive cancelled".to_owned(),
-                    preserve_staging_for_resume: false,
-                });
-            }
-            loss = &mut *direct_loss_rx => {
-                return Err(direct_loss_abort(loss));
-            }
-            r = data_recv.read(&mut buf[filled..]) => r,
-        };
-        match res {
-            Ok(Some(0)) | Ok(None) => {
-                if filled == 0 {
-                    return Ok(None);
-                }
-                return Err(ReceiveAbortError {
-                    reason_token: if is_direct_loss_close(conn) {
-                        "direct_loss"
-                    } else {
-                        "io_error"
-                    },
-                    message: "unexpected EOF reading chunk header".to_owned(),
-                    preserve_staging_for_resume: !is_hash_or_protocol_close(conn),
-                });
-            }
-            Ok(Some(n)) => filled += n,
-            Err(err) => {
-                return Err(ReceiveAbortError {
-                    reason_token: if is_direct_loss_close(conn) {
-                        "direct_loss"
-                    } else {
-                        "io_error"
-                    },
-                    message: format!("error reading chunk header: {err}"),
-                    preserve_staging_for_resume: !is_hash_or_protocol_close(conn),
-                });
-            }
-        }
-    }
-    let hdr = ChunkHeader::decode(&buf).map_err(|err| ReceiveAbortError {
-        reason_token: "manifest_invalid",
-        message: format!("malformed chunk header: {err}"),
-        preserve_staging_for_resume: false,
-    })?;
-    Ok(Some(hdr))
-}
-
-async fn read_required_chunk_header(
-    data_recv: &mut iroh::endpoint::RecvStream,
-    cancel: &CancellationToken,
-    direct_loss_rx: &mut oneshot::Receiver<DirectLossReason>,
-    conn: &IrohPeerConnection,
-) -> std::result::Result<ChunkHeader, ReceiveAbortError> {
-    match read_next_chunk_header_or_eof(data_recv, cancel, direct_loss_rx, conn).await? {
-        Some(h) => Ok(h),
-        None => Err(ReceiveAbortError {
-            reason_token: if is_direct_loss_close(conn) {
-                "direct_loss"
-            } else {
-                "io_error"
-            },
-            message: "sender closed data stream before completing transfer".to_owned(),
-            preserve_staging_for_resume: !is_hash_or_protocol_close(conn),
-        }),
-    }
-}
-
-async fn read_exact_guarded(
-    data_recv: &mut iroh::endpoint::RecvStream,
-    buf: &mut [u8],
-    cancel: &CancellationToken,
-    direct_loss_rx: &mut oneshot::Receiver<DirectLossReason>,
-    conn: &IrohPeerConnection,
-) -> std::result::Result<(), ReceiveAbortError> {
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            conn.close(SEND_CLOSE_CODE_REVOKED, b"receive cancelled");
-            Err(ReceiveAbortError {
-                reason_token: "cancelled",
-                message: "receive cancelled".to_owned(),
-                preserve_staging_for_resume: false,
-            })
-        }
-        loss = &mut *direct_loss_rx => Err(direct_loss_abort(loss)),
-        res = data_recv.read_exact(buf) => match res {
-            Ok(_) => Ok(()),
-            Err(err) => Err(ReceiveAbortError {
-                reason_token: if is_direct_loss_close(conn) { "direct_loss" } else { "io_error" },
-                message: format!("data stream interrupted while reading chunk payload: {err}"),
-                preserve_staging_for_resume: !is_hash_or_protocol_close(conn),
-            }),
-        }
-    }
-}
-
-fn direct_loss_abort(
-    loss: Result<DirectLossReason, oneshot::error::RecvError>,
-) -> ReceiveAbortError {
-    match loss {
-        Ok(DirectLossReason::SelectedRelay | DirectLossReason::DirectPathClosed) => {
-            ReceiveAbortError {
-                reason_token: "direct_loss",
-                message: "direct peer-to-peer connection dropped mid-transfer (verified progress preserved for 24h resume)".to_owned(),
-                preserve_staging_for_resume: true,
-            }
-        }
-        Ok(DirectLossReason::ConnectionClosed) | Err(_) => ReceiveAbortError {
-            reason_token: "io_error",
-            message: "sender closed connection mid-transfer".to_owned(),
-            preserve_staging_for_resume: true,
-        },
-    }
-}
-
-fn is_direct_loss_close(conn: &IrohPeerConnection) -> bool {
-    matches!(
-        conn.inner().close_reason(),
-        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
-            if close.error_code == iroh::endpoint::VarInt::from_u32(SEND_CLOSE_CODE_RELAY_FALLBACK)
-    )
-}
-
-fn is_hash_or_protocol_close(conn: &IrohPeerConnection) -> bool {
-    matches!(
-        conn.inner().close_reason(),
-        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
-            if close.error_code == iroh::endpoint::VarInt::from_u32(SEND_CLOSE_CODE_HASH_MISMATCH)
-                || close.error_code == iroh::endpoint::VarInt::from_u32(SEND_CLOSE_CODE_PROTOCOL_ERROR)
-                || close.error_code == iroh::endpoint::VarInt::from_u32(SEND_CLOSE_CODE_REVOKED)
-    )
 }

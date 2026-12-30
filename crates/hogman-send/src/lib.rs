@@ -1,35 +1,91 @@
-//! Direct-only P2P file and folder transfer engine (`hogman send` / `hogman receive`, `#6178`).
+//! Isolated direct-only P2P file and folder transfer leaf crate (`hogman-send`).
 //!
-//! Security & confinement invariants:
-//! - `#![forbid(unsafe_code)]`: macOS `com.apple.quarantine` `fsetxattr` FFI is strictly
-//!   isolated in `hogman-darwin-proc`, Windows Mark-of-the-Web (`:Zone.Identifier` `ZoneId=3`)
-//!   and `GetDiskFreeSpaceExW` FFI live strictly in `hogman-win-proc`, and POSIX `fstatvfs`
-//!   runs via safe `rustix::fs::fstatvfs`.
-//! - Zero owner key custody (`#5608`): uses only `HotKeychain` / Layer-0 `AuthorityState` caches
-//!   and NEVER touches owner vaults or owner signing keys.
-//! - Receiver writes are strictly jailed inside a no-follow validated `cap_std::fs::Dir` handle
-//!   after upfront `hard_link` probing, aggregate `in_flight_reserved_bytes` + `64 MiB` disk
-//!   headroom verification, Accept-time TOCTOU re-verification, per-chunk + full-file BLAKE3
-//!   verification, platform quarantine/MOTW stamping on every received file BEFORE atomic
-//!   non-clobbering finalization (`hard_link` for files; `O_EXCL` `create_dir` for folders).
+//! Architecture & strict crate isolation (`#![forbid(unsafe_code)]`, zero `dev-client`):
+//! - Consumes ONLY Core Primitive #3 (ephemeral peer-authenticated `ALPN_STREAM` via
+//!   `hogman_client_core::ephemeral_stream`) and Core Primitive #4 (signed E2EE app messages
+//!   via `hogman_client_core::app_msg` + `agent_results/`).
+//! - Allowed workspace dependencies (strictly 4): `hogman-dag`, `hogman-client-core`,
+//!   `hogman-darwin-proc` (`cfg(macos)` quarantine), `hogman-win-proc` (`cfg(windows)` MOTW +
+//!   disk headroom).
+//! - Zero key material, zero `HotKeychain`, zero `OwnerKeyVault`, zero `hogman-net`, zero `iroh`,
+//!   zero `hogman-daemon`, zero `hogman-hostd`.
+//! - Sender-listens pull-only model: recipient devices keep ZERO open inbound QUIC listeners.
 
 #![forbid(unsafe_code)]
 
-pub mod manager;
+mod casefold_table;
+pub mod lockfile;
+pub mod path;
 pub mod receiver;
 pub mod sender;
+pub mod signaling;
+pub mod wire;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use hogman_net::send::TransferKind;
+use hogman_client_core::state::{
+    ClientStore, PenLifecycleStatus, atomic_write_private, open_validated_folder_file,
+    read_regular_file_nofollow_bounded_optional,
+};
+use hogman_dag::{Ed25519PublicKey, GroupId};
 
-/// Default timeout (seconds) waiting for the recipient to accept/decline after the direct path is up.
+pub use lockfile::{
+    CrossProcessReceiveReservation, SEND_ACTIVE_DIR_NAME, SEND_STAGING_LOCK_FILENAME,
+};
+pub use path::{
+    MAX_PATH_DEPTH, MAX_REL_PATH_BYTES, MAX_SEGMENT_BYTES, canonical_casefold_segment,
+    validate_manifest_entries, validate_send_rel_path, validate_send_root_name,
+    validate_send_segment,
+};
+pub use receiver::{
+    ReceiveAbortError, ReceiveCompletedOutcome, ReceiveIoParams, ReceiverAcceptParams,
+    run_receiver_accept, stream_receive_over_io,
+};
+pub use sender::{
+    OutboundSendOutcome, PreparedSend, PreparedSourceHandle, SenderSessionParams,
+    prepare_send_source, run_sender_session, stream_send_over_io,
+};
+pub use signaling::{
+    PendingOfferRecord, SEND_SIGNAL_VERSION, SEND_SIGNALING_APP, SendSignalMessage,
+    consume_matching_decline, decline_and_wipe_offer, is_authorized_transfer_peer,
+    load_and_prune_pending_offers, send_cancel_best_effort, send_signal_message, wipe_signal_blob,
+};
+pub use wire::{
+    AbortReason, CHUNK_HEADER_LEN, ChunkHeader, DoneStatus, FRAME_TAG_ABORT, FRAME_TAG_CHUNK,
+    FRAME_TAG_END_OF_DATA, MAX_ABORT_BYTES, MAX_DONE_BYTES, MAX_FILES_PER_TRANSFER,
+    MAX_MANIFEST_BYTES, MAX_OFFER_BYTES, MAX_RESUME_PLAN_BYTES, MAX_TOTAL_TRANSFER_BYTES,
+    ManifestEntry, ReceiverDoneOrAbort, ReceiverResumeOrAbort, ResumeCursor, ResumePlan,
+    SEND_CHUNK_BYTES, SEND_RESUME_KEY_CONTEXT, SEND_WIRE_VERSION, SenderDataFrameTag,
+    TransferAbort, TransferDone, TransferKind, TransferManifest, TransferOffer,
+    derive_send_resume_key, read_cbor_frame, read_cbor_frame_with_timeout, read_done_or_abort,
+    read_resume_or_abort, read_sender_data_tag, verified_prefix_len_bytes, write_cbor_frame,
+    write_end_of_data, write_tagged_abort, write_tagged_chunk,
+};
+
+/// Top-level error type for `hogman-send` wire & path operations.
+#[derive(Debug, Error)]
+pub enum SendError {
+    #[error("send framing error: {0}")]
+    Framing(String),
+
+    #[error("authority/CBOR error: {0}")]
+    Dag(#[from] hogman_dag::DagError),
+
+    #[error("send I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, SendError>;
+
+/// Default timeout (seconds) waiting for the recipient to accept/decline.
 pub const DEFAULT_OFFER_TIMEOUT_SECS: u64 = 300;
 
 /// Minimum allowed `--timeout` seconds on `hogman send`.
@@ -38,23 +94,8 @@ pub const MIN_OFFER_TIMEOUT_SECS: u64 = 5;
 /// Maximum allowed `--timeout` seconds on `hogman send`.
 pub const MAX_OFFER_TIMEOUT_SECS: u64 = 600;
 
-/// Pending offer lifetime on the receiver before auto-expiry (`300 s`).
-pub const OFFER_TTL: Duration = Duration::from_secs(300);
-
-/// Per-sender cooldown on the receiver after an explicit recipient Decline (`30 s`).
-pub const POST_DECLINE_COOLDOWN: Duration = Duration::from_secs(30);
-
-/// Maximum simultaneous pending (unaccepted) offers allowed per sender peer in a pen (`1`).
-pub const MAX_PENDING_OFFERS_PER_PEER: usize = 1;
-
-/// Maximum simultaneous pending (unaccepted) offers allowed per pen (`4` -> `<= 64 KiB` pre-consent).
-pub const MAX_PENDING_OFFERS_PER_PEN: usize = 4;
-
-/// Maximum concurrent accepted incoming receives daemon-wide (`4` -> `<= 64 MiB` promoted windows).
+/// Maximum concurrent incoming receives enforced via cross-process OS advisory lockfiles (`4`).
 pub const MAX_CONCURRENT_SEND_RECEIVE: usize = 4;
-
-/// Maximum concurrent outbound sends daemon-wide (`8`).
-pub const MAX_CONCURRENT_SEND_OUTBOUND: usize = 8;
 
 /// Retention duration for interrupted `.hogman-part-*` staging directories (`24 h`).
 pub const STAGING_RETENTION_SECS: i64 = 24 * 3600;
@@ -62,7 +103,7 @@ pub const STAGING_RETENTION_SECS: i64 = 24 * 3600;
 /// Mandatory free disk headroom reserved beyond aggregate in-flight receives (`64 MiB`).
 pub const SEND_MIN_FREE_DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Throttle interval for progress updates emitted to IPC clients and `DaemonEvent::TransferProgress`.
+/// Throttle interval for progress updates emitted to CLI callers (`250 ms`).
 pub const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Directory prefix for confined same-filesystem staging directories inside `<dest>`.
@@ -71,8 +112,8 @@ pub const STAGING_DIR_PREFIX: &str = ".hogman-part-";
 /// Private metadata filename inside each `.hogman-part-<resume_key_hex>/` staging directory.
 pub const STAGING_META_FILENAME: &str = ".meta.json";
 
-/// Daemon-wide `0600` index tracking active/interrupted staging directories for `receive list`,
-/// `receive clean`, 24 h expiry sweeps, and immediate revocation purge.
+/// State-dir `0600` index tracking active/interrupted staging directories for `receive list`,
+/// `receive clean`, 24 h expiry sweeps, and revocation purge.
 pub const SEND_STAGING_INDEX_FILENAME: &str = "send_staging.json";
 
 /// Maximum collision disambiguation suffix index (`name (1)` .. `name (999)`).
@@ -81,15 +122,8 @@ pub const MAX_COLLISION_SUFFIX: u32 = 999;
 /// Direct-IP privacy disclosure displayed in `--help` and interactive prompts (`#6170` / `#6204`).
 pub const SEND_DIRECT_IP_PRIVACY_NOTE: &str = "Privacy note: Direct paths reveal each side's public IP and UDP port. `hogman send` requires a direct peer-to-peer UDP path and never falls back to a relay.";
 
-/// Formats the actionable sender hint when the peer endpoint refuses `ALPN_SEND`.
-pub fn format_send_disabled_by_peer_error(target_label: &str) -> String {
-    format!(
-        "{target_label} isn't accepting files right now; ask them to run 'hogman receive' (one-time) or 'hogman receive enable' (always-on)."
-    )
-}
-
 /// Formats `@marketing`'s verbatim 5 s direct-only barrier failure error (`#6270`, distinct from
-/// `NetError::HandshakeTimeout` per `#222`).
+/// handshake timeout per `#222`).
 pub fn format_direct_barrier_timeout_error(target_label: &str) -> String {
     format!(
         "could not establish a direct peer-to-peer UDP connection to {target_label} within 5 seconds.\n`hogman send` is direct-only and never sends file data over a relay (common behind symmetric NAT or strict UDP firewalls).\nTry again on the same LAN, use `hogman share` to host a folder over HTTPS, or `hogman msg --secret-file` for small secrets (<= 44 KiB)."
@@ -102,29 +136,12 @@ pub fn format_mid_transfer_direct_loss_error() -> String {
         .to_owned()
 }
 
-/// Formats an offline/unreachable recipient handshake timeout error (distinct from symmetric NAT
+/// Formats an offline/unreachable peer handshake timeout error (distinct from symmetric NAT
 /// direct-path failure per `#222`).
 pub fn format_handshake_timeout_error(target_label: &str) -> String {
     format!(
-        "could not reach {target_label} (QUIC handshake timed out — the recipient device may be offline or hogman daemon may not be running)."
+        "could not reach {target_label} (QUIC handshake timed out — the peer device may be offline or hogman daemon may not be running)."
     )
-}
-
-/// Serialized transfer kind wire label for IPC/CLI JSON responses and `DaemonEvent`s.
-pub const fn transfer_kind_str(kind: TransferKind) -> &'static str {
-    match kind {
-        TransferKind::File => "file",
-        TransferKind::Folder => "folder",
-    }
-}
-
-/// Parses a serialized transfer kind wire label (`"file"` or `"folder"`).
-pub fn parse_transfer_kind_str(s: &str) -> Option<TransferKind> {
-    match s {
-        "file" => Some(TransferKind::File),
-        "folder" => Some(TransferKind::Folder),
-        _ => None,
-    }
 }
 
 /// Builds the collision-disambiguated candidate filename for attempt `n` (`0` = original name,
@@ -144,12 +161,32 @@ pub fn collision_candidate_name(root_name: &str, kind: TransferKind, n: u32) -> 
     }
 }
 
+/// Formats a byte count cleanly for CLI progress and transfer summaries.
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Returns current Unix timestamp in seconds (clamped to `>= 0`).
 pub fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    hogman_client_core::unix_now_secs()
+}
+
+/// Builds the concise `[XXXX-XXXX]` short fingerprint for a peer pubkey.
+pub fn peer_short_fingerprint(pk: &Ed25519PublicKey) -> String {
+    let hex_str = pk.to_hex().to_ascii_uppercase();
+    format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
 }
 
 /// Stamps platform untrusted-origin metadata directly on an open received regular file handle
@@ -285,7 +322,7 @@ pub(crate) fn set_unix_dir_mode(db: &mut cap_std::fs::DirBuilder, mode: u32) {
     }
 }
 
-/// Summary of a live pending incoming transfer offer (returned over host-only `ipc.sock`).
+/// Token-free summary of a live pending incoming transfer offer (for `receive list` / CLI prompts).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingOfferSummary {
@@ -326,11 +363,10 @@ pub struct ResumablePartialSummary {
     pub remaining_expiry_secs: u64,
 }
 
-/// Streamed NDJSON update sent by `hogman daemon` to CLI clients during `send_start`,
-/// `receive_listen`, and `receive_accept`.
+/// Progress/lifecycle events emitted by `hogman-send` sessions to thin CLI callers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TransferIpcStreamEvent {
+pub enum TransferProgressEvent {
     OfferSent {
         transfer_id: String,
         root_name: String,
@@ -342,9 +378,6 @@ pub enum TransferIpcStreamEvent {
     },
     OfferAccepted {
         transfer_id: String,
-    },
-    OfferReceived {
-        offer: PendingOfferSummary,
     },
     Progress {
         transfer_id: String,
@@ -423,7 +456,7 @@ impl SendStagingIndexFile {
     }
 }
 
-/// Path to the daemon's `0600` staging index file (`<state_dir>/send_staging.json`).
+/// Path to `<state_dir>/send_staging.json`.
 pub fn default_send_staging_index_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SEND_STAGING_INDEX_FILENAME)
 }
@@ -431,8 +464,10 @@ pub fn default_send_staging_index_path(state_dir: &Path) -> PathBuf {
 /// Loads `<state_dir>/send_staging.json` if present (bounded `256 KiB`, `O_NOFOLLOW`).
 pub fn load_send_staging_index(state_dir: &Path) -> SendStagingIndexFile {
     let path = default_send_staging_index_path(state_dir);
-    match crate::state::read_regular_file_nofollow_bounded_optional(&path, 256 * 1024) {
-        Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|_| SendStagingIndexFile::empty()),
+    match read_regular_file_nofollow_bounded_optional(&path, 256 * 1024) {
+        Ok(Some(bytes)) => {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| SendStagingIndexFile::empty())
+        }
         _ => SendStagingIndexFile::empty(),
     }
 }
@@ -444,13 +479,30 @@ pub fn save_send_staging_index(
 ) -> anyhow::Result<()> {
     let path = default_send_staging_index_path(state_dir);
     let bytes = serde_json::to_vec_pretty(index)?;
-    crate::state::atomic_write_private(&path, &bytes)?;
+    atomic_write_private(&path, &bytes)?;
     Ok(())
 }
 
-/// Builds the `TargetValidationPolicy` forbidding `<state_dir>` (raw + canonical) and
-/// sensitive subdirectories for receive destination directory validation.
-pub fn build_receive_dir_policy(state_dir: &Path) -> hogman_hostd::config::TargetValidationPolicy {
+/// Upserts one entry in `<state_dir>/send_staging.json`.
+pub fn upsert_send_staging_index_entry(state_dir: &Path, entry: SendStagingIndexEntry) {
+    let mut index = load_send_staging_index(state_dir);
+    index.entries.retain(|e| e.resume_key != entry.resume_key);
+    index.entries.push(entry);
+    let _ = save_send_staging_index(state_dir, &index);
+}
+
+/// Removes one entry by `resume_key` from `<state_dir>/send_staging.json`.
+pub fn remove_send_staging_index_entry(state_dir: &Path, resume_key: &str) {
+    let mut index = load_send_staging_index(state_dir);
+    let before = index.entries.len();
+    index.entries.retain(|e| e.resume_key != resume_key);
+    if index.entries.len() != before {
+        let _ = save_send_staging_index(state_dir, &index);
+    }
+}
+
+/// Builds the list of forbidden folder roots (`<state_dir>` raw + canonical + sensitive subdirs).
+fn forbidden_receive_folder_roots(state_dir: &Path) -> Vec<PathBuf> {
     let mut forbidden = vec![
         state_dir.to_path_buf(),
         state_dir.join("keys"),
@@ -469,10 +521,7 @@ pub fn build_receive_dir_policy(state_dir: &Path) -> hogman_hostd::config::Targe
             }
         }
     }
-    hogman_hostd::config::TargetValidationPolicy {
-        forbidden_folder_roots: forbidden,
-        ..hogman_hostd::config::TargetValidationPolicy::default()
-    }
+    forbidden
 }
 
 /// Probes that the confined destination directory resides on a writable filesystem supporting
@@ -493,9 +542,9 @@ pub fn probe_hard_link_support(dir: &cap_std::fs::Dir) -> anyhow::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     set_unix_open_mode(&mut opts, 0o600);
-    let file = dir.open_with(&probe_a, &opts).map_err(|err| {
-        anyhow::anyhow!("destination directory is not writable: {err}")
-    })?;
+    let file = dir
+        .open_with(&probe_a, &opts)
+        .map_err(|err| anyhow::anyhow!("destination directory is not writable: {err}"))?;
     drop(file);
 
     let link_res = dir.hard_link(&probe_a, dir, &probe_b);
@@ -522,16 +571,17 @@ pub fn open_validated_receive_dir(
     } else {
         std::env::current_dir()?.join(dest_path)
     };
-    let policy = build_receive_dir_policy(state_dir);
-    let dir = hogman_hostd::config::open_validated_folder_dir(&abs, &policy)
+    let forbidden = forbidden_receive_folder_roots(state_dir);
+    let dir_file = open_validated_folder_file(&abs, forbidden)
         .map_err(|err| anyhow::anyhow!("invalid receive destination directory: {err}"))?;
+    let dir = cap_std::fs::Dir::from_std_file(dir_file);
     probe_hard_link_support(&dir)?;
     Ok(dir)
 }
 
 /// Queries available free bytes on the filesystem of an already-opened confined `cap_std::fs::Dir`
 /// via `rustix::fs::fstatvfs` on Unix or `hogman_win_proc::available_disk_bytes_on_handle` on
-/// Windows (zero path TOCTOU, zero `unsafe` in `hogman-cli`).
+/// Windows (zero path TOCTOU, zero `unsafe`).
 pub fn available_disk_bytes_fd(dir: &cap_std::fs::Dir) -> anyhow::Result<u64> {
     #[cfg(unix)]
     {
@@ -548,9 +598,7 @@ pub fn available_disk_bytes_fd(dir: &cap_std::fs::Dir) -> anyhow::Result<u64> {
     {
         use std::os::windows::io::AsHandle;
         hogman_win_proc::available_disk_bytes_on_handle(dir.as_handle()).map_err(|err| {
-            anyhow::anyhow!(
-                "available_disk_bytes_on_handle failed on destination directory: {err}"
-            )
+            anyhow::anyhow!("available_disk_bytes_on_handle failed on destination directory: {err}")
         })
     }
     #[cfg(not(any(unix, windows)))]
@@ -814,10 +862,151 @@ pub fn list_partials_in_dir(
     out
 }
 
-/// Builds the concise `[XXXX-XXXX]` short fingerprint for a peer pubkey.
-pub fn peer_short_fingerprint(pk: &hogman_dag::Ed25519PublicKey) -> String {
-    let hex_str = pk.to_hex().to_ascii_uppercase();
-    format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
+/// Startup & pre-receive staging sweep: purges any indexed `.hogman-part-*` staging directory
+/// that is expired (`> 24 h`) OR belongs to a revoked sender, frozen/pending-delete pen, or
+/// quarantined/removed pen.
+pub fn purge_stale_and_revoked_staging(state_dir: &Path, now_unix: i64) -> usize {
+    let mut index = load_send_staging_index(state_dir);
+    if index.entries.is_empty() {
+        return 0;
+    }
+
+    let mut store = match ClientStore::open_readonly(state_dir.to_path_buf()) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+
+    let mut kept = Vec::with_capacity(index.entries.len());
+    let mut purged = 0usize;
+
+    for entry in index.entries.drain(..) {
+        let anchor = entry.updated_at_unix.max(entry.created_at_unix);
+        let expired = now_unix.saturating_sub(anchor) > STAGING_RETENTION_SECS;
+
+        let sender_still_authorized = GroupId::from_hex(&entry.group_id)
+            .ok()
+            .and_then(|gid| {
+                let rec = store.get_pen(&gid)?.clone();
+                if !matches!(rec.status, PenLifecycleStatus::Active) {
+                    return Some(false);
+                }
+                let sender_pk = Ed25519PublicKey::from_hex(&entry.sender_peer_id).ok()?;
+                let auth = store.load_pen_authority_log(&gid).ok()??;
+                Some(is_authorized_transfer_peer(
+                    &auth,
+                    &rec.device_pubkey,
+                    &sender_pk,
+                ))
+            })
+            .unwrap_or(false);
+
+        if expired || !sender_still_authorized {
+            let staging_name = format!("{STAGING_DIR_PREFIX}{}", entry.resume_key);
+            if let Ok(cap_dir) = open_validated_receive_dir(&entry.dest_dir, state_dir)
+                && cap_dir.remove_dir_all(&staging_name).is_ok()
+            {
+                purged += 1;
+            }
+        } else {
+            kept.push(entry);
+        }
+    }
+
+    index.entries = kept;
+    let _ = save_send_staging_index(state_dir, &index);
+    purged
+}
+
+/// Lists all non-expired resumable partials across indexed destination directories AND an
+/// optional caller-specified `scan_dir`, after sweeping expired and revoked-sender partials.
+pub fn list_resumable_partials(
+    state_dir: &Path,
+    group_filter: Option<&str>,
+    scan_dir: Option<&Path>,
+    now_unix: i64,
+) -> Vec<ResumablePartialSummary> {
+    let _ = purge_stale_and_revoked_staging(state_dir, now_unix);
+    let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+    if let Some(dir) = scan_dir
+        && seen_dirs.insert(dir.to_path_buf())
+    {
+        dirs_to_scan.push(dir.to_path_buf());
+    }
+    for entry in load_send_staging_index(state_dir).entries {
+        if group_filter.is_none_or(|g| entry.group_id.eq_ignore_ascii_case(g))
+            && seen_dirs.insert(entry.dest_dir.clone())
+        {
+            dirs_to_scan.push(entry.dest_dir);
+        }
+    }
+
+    let mut partials = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for dir_path in dirs_to_scan {
+        if let Ok(cap_dir) = open_validated_receive_dir(&dir_path, state_dir) {
+            let _ = sweep_expired_partials_in_dir(&cap_dir, now_unix);
+            for p in list_partials_in_dir(&cap_dir, &dir_path, group_filter, now_unix) {
+                if seen_keys.insert((p.dest_dir.clone(), p.resume_key.clone())) {
+                    partials.push(p);
+                }
+            }
+        }
+    }
+    partials.sort_by(|a, b| a.resume_key.cmp(&b.resume_key));
+    partials
+}
+
+/// Cleans `.hogman-part-*` staging directories across `dir` (if provided) and indexed
+/// staging directories (if `dir` is `None`), filtered optionally by `group_filter`.
+pub fn clean_resumable_partials(
+    state_dir: &Path,
+    group_filter: Option<&str>,
+    dir: Option<&Path>,
+) -> anyhow::Result<usize> {
+    let mut removed = 0usize;
+    let mut dirs_to_clean: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+    if let Some(explicit_dir) = dir {
+        let cap_dir = open_validated_receive_dir(explicit_dir, state_dir)?;
+        removed += clean_partials_in_dir(&cap_dir, group_filter, None);
+        seen_dirs.insert(explicit_dir.to_path_buf());
+    } else {
+        if let Ok(default_dir) = resolve_default_receive_dir_path()
+            && default_dir.is_dir()
+            && seen_dirs.insert(default_dir.clone())
+        {
+            dirs_to_clean.push(default_dir);
+        }
+        for entry in load_send_staging_index(state_dir).entries {
+            if group_filter.is_none_or(|g| entry.group_id.eq_ignore_ascii_case(g))
+                && seen_dirs.insert(entry.dest_dir.clone())
+            {
+                dirs_to_clean.push(entry.dest_dir);
+            }
+        }
+        for d in dirs_to_clean {
+            if let Ok(cap_dir) = open_validated_receive_dir(&d, state_dir) {
+                removed += clean_partials_in_dir(&cap_dir, group_filter, None);
+            }
+        }
+    }
+
+    // Update staging index to drop cleaned entries.
+    let mut index = load_send_staging_index(state_dir);
+    let before = index.entries.len();
+    index.entries.retain(|e| {
+        let matches_group = group_filter.is_none_or(|g| e.group_id.eq_ignore_ascii_case(g));
+        let matches_dir = dir.is_none_or(|d| e.dest_dir == d);
+        !(matches_group && matches_dir)
+    });
+    if index.entries.len() != before {
+        let _ = save_send_staging_index(state_dir, &index);
+    }
+
+    Ok(removed)
 }
 
 /// Computes the deterministic, `transfer_id`-independent content digest of a verified
@@ -827,7 +1016,7 @@ pub fn peer_short_fingerprint(pk: &hogman_dag::Ed25519PublicKey) -> String {
 pub fn compute_manifest_content_digest(
     kind: TransferKind,
     root_name: &str,
-    entries: &[hogman_net::send::ManifestEntry],
+    entries: &[ManifestEntry],
     empty_dirs: &[String],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();

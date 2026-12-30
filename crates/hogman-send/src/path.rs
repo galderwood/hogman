@@ -1,5 +1,5 @@
 //! Cross-platform path validation, strict Unicode NFC enforcement, and full Unicode 17.0.0
-//! canonical caseless collision detection (`Unicode §3.13 D145`) for `hogman-send/1`.
+//! canonical caseless collision detection (`Unicode §3.13 D145`) for `hogman-send`.
 //!
 //! Protects against:
 //! - Path traversal (`..`, `.`, leading/trailing `/`, empty segments, `\` or `:`)
@@ -20,9 +20,9 @@ use std::collections::{HashMap, HashSet};
 use hogman_dag::is_forbidden_display_char;
 use unicode_normalization::UnicodeNormalization;
 
-use super::casefold_table::push_casefolded_char;
-use super::wire::{ManifestEntry, TransferKind};
-use crate::{NetError, Result};
+use crate::casefold_table::push_casefolded_char;
+use crate::wire::{ManifestEntry, TransferKind};
+use crate::{Result, SendError};
 
 /// Maximum total UTF-8 byte length of a relative path in `TransferManifest`.
 pub const MAX_REL_PATH_BYTES: usize = 4096;
@@ -91,26 +91,26 @@ pub fn canonical_casefold_segment(seg: &str) -> String {
 /// Strictly validates a single filename / directory path segment on the wire.
 pub fn validate_send_segment(seg: &str) -> Result<()> {
     if seg.is_empty() {
-        return Err(NetError::Framing("path segment must not be empty".to_owned()));
+        return Err(SendError::Framing("path segment must not be empty".to_owned()));
     }
     if seg.len() > MAX_SEGMENT_BYTES {
-        return Err(NetError::Framing(format!(
+        return Err(SendError::Framing(format!(
             "path segment length {} exceeds maximum {MAX_SEGMENT_BYTES} bytes",
             seg.len()
         )));
     }
     if seg == "." || seg == ".." {
-        return Err(NetError::Framing(format!(
+        return Err(SendError::Framing(format!(
             "path segment {seg:?} is forbidden"
         )));
     }
     if seg.starts_with('.') {
-        return Err(NetError::Framing(
-            "dot-prefixed path segments are forbidden on hogman-send/1".to_owned(),
+        return Err(SendError::Framing(
+            "dot-prefixed path segments are forbidden in hogman-send".to_owned(),
         ));
     }
     if seg.ends_with('.') || seg.ends_with(' ') {
-        return Err(NetError::Framing(
+        return Err(SendError::Framing(
             "path segments must not end with '.' or space".to_owned(),
         ));
     }
@@ -123,19 +123,19 @@ pub fn validate_send_segment(seg: &str) -> Result<()> {
             || ch.is_ascii_control()
             || is_forbidden_display_char(ch)
         {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "path segment contains forbidden character U+{:04X}",
                 ch as u32
             )));
         }
     }
     if is_windows_reserved_device_name(seg) {
-        return Err(NetError::Framing(
+        return Err(SendError::Framing(
             "path segment matches a Windows reserved device name".to_owned(),
         ));
     }
     if !unicode_normalization::is_nfc(seg) {
-        return Err(NetError::Framing(
+        return Err(SendError::Framing(
             "path segment is not in Unicode NFC normalization form".to_owned(),
         ));
     }
@@ -150,23 +150,23 @@ pub fn validate_send_root_name(root_name: &str) -> Result<()> {
 /// Strictly validates a relative path (`/`-separated) and returns its validated segments.
 pub fn validate_send_rel_path(rel_path: &str) -> Result<Vec<&str>> {
     if rel_path.is_empty() {
-        return Err(NetError::Framing("relative path must not be empty".to_owned()));
+        return Err(SendError::Framing("relative path must not be empty".to_owned()));
     }
     if rel_path.len() > MAX_REL_PATH_BYTES {
-        return Err(NetError::Framing(format!(
+        return Err(SendError::Framing(format!(
             "relative path length {} exceeds maximum {MAX_REL_PATH_BYTES} bytes",
             rel_path.len()
         )));
     }
     if rel_path.starts_with('/') || rel_path.ends_with('/') {
-        return Err(NetError::Framing(
+        return Err(SendError::Framing(
             "relative path must not have leading or trailing '/'".to_owned(),
         ));
     }
 
     let segments: Vec<&str> = rel_path.split('/').collect();
     if segments.is_empty() || segments.len() > MAX_PATH_DEPTH {
-        return Err(NetError::Framing(format!(
+        return Err(SendError::Framing(format!(
             "relative path depth {} out of bounds (1..={MAX_PATH_DEPTH})",
             segments.len()
         )));
@@ -194,20 +194,20 @@ pub fn validate_manifest_entries(
     match kind {
         TransferKind::File => {
             if entries.len() != 1 || !empty_dirs.is_empty() {
-                return Err(NetError::Framing(
+                return Err(SendError::Framing(
                     "File transfer manifest must contain exactly 1 entry and 0 empty dirs"
                         .to_owned(),
                 ));
             }
             if entries[0].rel_path != root_name {
-                return Err(NetError::Framing(
+                return Err(SendError::Framing(
                     "File transfer manifest entry rel_path must equal root_name".to_owned(),
                 ));
             }
         }
         TransferKind::Folder => {
             if entries.is_empty() && empty_dirs.is_empty() {
-                return Err(NetError::Framing(
+                return Err(SendError::Framing(
                     "Folder transfer manifest must contain at least one file or empty dir"
                         .to_owned(),
                 ));
@@ -226,19 +226,19 @@ pub fn validate_manifest_entries(
         let segments = validate_send_rel_path(&entry.rel_path)?;
         if kind == TransferKind::Folder {
             if segments[0] != root_name {
-                return Err(NetError::Framing(
+                return Err(SendError::Framing(
                     "Folder transfer entry must be nested under root_name".to_owned(),
                 ));
             }
             if segments.len() < 2 {
-                return Err(NetError::Framing(
+                return Err(SendError::Framing(
                     "Folder transfer file entry cannot equal root_name itself".to_owned(),
                 ));
             }
         }
 
         if !seen_exact.insert(entry.rel_path.as_str()) {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "duplicate manifest path {:?}",
                 entry.rel_path
             )));
@@ -250,13 +250,13 @@ pub fn validate_manifest_entries(
             .collect();
 
         if seen_folded_files.contains(&folded) {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "manifest path {:?} collides under Unicode case folding with another file",
                 entry.rel_path
             )));
         }
         if seen_folded_dirs.contains_key(&folded) {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "manifest file {:?} collides with a directory path",
                 entry.rel_path
             )));
@@ -266,13 +266,13 @@ pub fn validate_manifest_entries(
         for prefix_len in 1..folded.len() {
             let folded_prefix = folded[..prefix_len].to_vec();
             if seen_folded_files.contains(&folded_prefix) {
-                return Err(NetError::Framing(format!(
+                return Err(SendError::Framing(format!(
                     "manifest path {:?} has directory prefix colliding with a file",
                     entry.rel_path
                 )));
             }
             if seen_folded_empty_dirs.contains(&folded_prefix) {
-                return Err(NetError::Framing(format!(
+                return Err(SendError::Framing(format!(
                     "manifest path {:?} descends into a declared empty directory",
                     entry.rel_path
                 )));
@@ -283,7 +283,7 @@ pub fn validate_manifest_entries(
                 .collect();
             if let Some(prev_exact) = seen_folded_dirs.get(&folded_prefix) {
                 if prev_exact != &exact_prefix {
-                    return Err(NetError::Framing(format!(
+                    return Err(SendError::Framing(format!(
                         "manifest path {:?} has directory prefix colliding under Unicode case folding",
                         entry.rel_path
                     )));
@@ -299,13 +299,13 @@ pub fn validate_manifest_entries(
     for dir_path in empty_dirs {
         let segments = validate_send_rel_path(dir_path)?;
         if segments[0] != root_name {
-            return Err(NetError::Framing(
+            return Err(SendError::Framing(
                 "Folder transfer empty_dir must be nested under root_name".to_owned(),
             ));
         }
 
         if !seen_exact.insert(dir_path.as_str()) {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "duplicate manifest empty_dir {:?}",
                 dir_path
             )));
@@ -317,13 +317,13 @@ pub fn validate_manifest_entries(
             .collect();
 
         if seen_folded_files.contains(&folded) {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "manifest empty_dir {:?} collides with a file path",
                 dir_path
             )));
         }
         if seen_folded_dirs.contains_key(&folded) {
-            return Err(NetError::Framing(format!(
+            return Err(SendError::Framing(format!(
                 "manifest empty_dir {:?} collides with an existing or non-empty directory",
                 dir_path
             )));
@@ -332,13 +332,13 @@ pub fn validate_manifest_entries(
         for prefix_len in 1..folded.len() {
             let folded_prefix = folded[..prefix_len].to_vec();
             if seen_folded_files.contains(&folded_prefix) {
-                return Err(NetError::Framing(format!(
+                return Err(SendError::Framing(format!(
                     "manifest empty_dir {:?} has parent prefix colliding with a file",
                     dir_path
                 )));
             }
             if seen_folded_empty_dirs.contains(&folded_prefix) {
-                return Err(NetError::Framing(format!(
+                return Err(SendError::Framing(format!(
                     "manifest empty_dir {:?} descends into another empty directory",
                     dir_path
                 )));
@@ -349,7 +349,7 @@ pub fn validate_manifest_entries(
                 .collect();
             if let Some(prev_exact) = seen_folded_dirs.get(&folded_prefix) {
                 if prev_exact != &exact_prefix {
-                    return Err(NetError::Framing(format!(
+                    return Err(SendError::Framing(format!(
                         "manifest empty_dir {:?} has directory prefix colliding under Unicode case folding",
                         dir_path
                     )));

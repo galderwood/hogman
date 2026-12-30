@@ -1,36 +1,44 @@
-//! CLI handlers and peer resolution for direct-only P2P file/folder transfer
-//! (`hogman send` and `hogman receive`, `#6178`).
+//! Thin CLI wrapper for direct-only P2P file/folder transfer (`hogman send` / `hogman receive`)
+//! backed by the isolated [`hogman_send`] leaf crate.
 //!
-//! Security boundary (`#5608`):
+//! Security boundary:
 //! - `#![forbid(unsafe_code)]`
-//! - Zero owner key custody: NEVER accesses owner vaults or owner signing keys (uses only
-//!   non-decrypting `pen_has_local_owner_custody` to trigger the `@swinherd` `#6272`
-//!   Must-Fix #1 / `#6294` Nit 2 warning/confirmation gate on `hogman receive enable`).
-//! - Phase 1 `hogman receive` is strictly interactive TTY (ZERO `--yes` auto-accept flag).
+//! - Zero owner key custody, zero inbound QUIC ALPNs on receivers (sender-listens pull-only).
+//! - `hogman receive` is strictly interactive TTY (ZERO `--yes` auto-accept flag).
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::bail;
 use serde::Serialize;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
+use hogman_client_core::app_msg::{AppMsgStreamItem, subscribe_app_messages_via_ipc};
+use hogman_client_core::ipc_transport::default_ipc_socket_path;
 use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519PublicKey, format_device_name_for_render,
     normalize_member_handle, sanitize_device_name_for_render,
 };
+use hogman_send::{
+    DEFAULT_OFFER_TIMEOUT_SECS, MAX_OFFER_TIMEOUT_SECS, MIN_OFFER_TIMEOUT_SECS, PendingOfferRecord,
+    PendingOfferSummary, ReceiverAcceptParams, ResumablePartialSummary, SEND_DIRECT_IP_PRIVACY_NOTE,
+    SEND_SIGNALING_APP, SenderSessionParams, TransferKind, TransferProgressEvent,
+    clean_resumable_partials, decline_and_wipe_offer, format_bytes_human, list_resumable_partials,
+    load_and_prune_pending_offers, open_validated_receive_dir, peer_short_fingerprint,
+    predict_collision_free_name, prepare_send_source, resolve_default_receive_dir,
+    resolve_default_receive_dir_path, run_receiver_accept, run_sender_session,
+    sweep_expired_partials_in_dir, unix_now_secs,
+};
 
 use crate::ops::device_name_matches_query;
-use crate::send::{
-    DEFAULT_OFFER_TIMEOUT_SECS, MAX_OFFER_TIMEOUT_SECS, MIN_OFFER_TIMEOUT_SECS,
-    SEND_DIRECT_IP_PRIVACY_NOTE, peer_short_fingerprint,
-};
-use crate::state::pen_has_local_owner_custody;
+use crate::state::{ClientStore, PenLifecycleStatus};
 
+use super::CliContext;
 use super::args::{ReceiveArgs, ReceiveCommand, SendArgs};
 use super::terminal::sanitize_cli_display;
-use super::CliContext;
 
 /// Interactive prompt abstraction for `hogman send` / `hogman receive` (enables deterministic
 /// TTY and non-TTY unit testing without mutating global stdin/stderr).
@@ -93,15 +101,12 @@ impl ResolvedSendPeer {
 
 /// Resolves `hogman send <TARGET>` strictly against verified Layer-0 `AuthorityState` +
 /// decrypted `DirectorySnapshot`:
-/// - Accepts `64-hex` `Ed25519PublicKey`, `@handle/device` (or `handle/device`), OR bare
-///   `@handle` (or `handle`).
-/// - Excludes `local_device_pubkey` automatically (so `hogman send @me file.bin` between two
-///   own devices works without typing `/device`!), while returning an explicit self-target
-///   error if the user targets only this device.
+/// - Accepts `64-hex` `Ed25519PublicKey`, `@handle/device` (or `handle/device`), OR bare `@handle`.
+/// - Excludes `local_device_pubkey` automatically while rejecting explicit self-targeting.
 /// - Does NOT require `is_host`.
 /// - Enforces `!revoked`, active membership, and `key_alg >= min_sig_alg`.
-/// - On multi-device ambiguity: prompts an interactive numbered TTY picker (`1..=N`), or
-///   fails closed in non-TTY mode listing every candidate `@handle/<device> [XXXX-XXXX] peer_id=<64-hex>`.
+/// - Prompts an interactive numbered TTY picker on multi-device ambiguity, or fails closed in
+///   non-TTY mode listing every candidate `@handle/<device> [XXXX-XXXX] peer_id=<64-hex>`.
 pub fn resolve_send_target_peer(
     state: &AuthorityState,
     directory: Option<&DirectorySnapshot>,
@@ -114,7 +119,6 @@ pub fn resolve_send_target_peer(
         bail!("target peer must not be empty (expected @handle, @handle/device, or 64-hex peer_id)");
     }
 
-    // 1. Exact 64-hex Ed25519PublicKey.
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let pk = Ed25519PublicKey::from_hex(&trimmed.to_ascii_lowercase())?;
         pk.validate()?;
@@ -279,40 +283,6 @@ pub fn resolve_send_target_peer(
     }
 }
 
-/// Checks whether enabling persistent `ALPN_SEND` on `pen_slug` requires the `@swinherd`
-/// `#6272` Must-Fix #1 owner-vault confirmation warning, and runs it via `prompt_io`.
-pub fn confirm_owner_vault_receive_enable_with_io(
-    state_dir: &Path,
-    group_id: &hogman_dag::GroupId,
-    pen_slug: &str,
-    owner_vault_sealed: bool,
-    prompt_io: &mut dyn SendPromptIo,
-) -> anyhow::Result<bool> {
-    let has_owner_custody =
-        owner_vault_sealed || pen_has_local_owner_custody(state_dir, group_id);
-    if !has_owner_custody {
-        return Ok(true);
-    }
-
-    let warning = format!(
-        "WARNING: This device holds an HGO1 owner vault / owner key for pen '{}'.\n\
-         Enabling persistent `hogman receive enable` keeps an inbound `ALPN_SEND` QUIC listener active in the background on this machine.\n\
-         For one-off transfers without a background listener, run `hogman receive` directly instead.\n\
-         Enable persistent background receiving on this owner-vault device anyway? [y/N]: ",
-        sanitize_cli_display(pen_slug)
-    );
-    if !prompt_io.is_tty() {
-        bail!(
-            "refusing to enable persistent background receiving on owner-vault device for pen '{}' without interactive TTY confirmation (use one-shot `hogman receive` or confirm interactively)",
-            sanitize_cli_display(pen_slug)
-        );
-    }
-    prompt_io.write_stderr(&warning)?;
-    let ans = prompt_io.read_line()?;
-    let trimmed = ans.trim().to_ascii_lowercase();
-    Ok(matches!(trimmed.as_str(), "y" | "yes"))
-}
-
 /// Entrypoint for `hogman send <TARGET> <PATH> [--pen <SLUG>]`.
 pub(crate) async fn run_send(ctx: &CliContext, args: SendArgs) -> anyhow::Result<()> {
     let mut prompt_io = StdSendPromptIo;
@@ -324,18 +294,13 @@ async fn run_send_impl(
     args: SendArgs,
     prompt_io: &mut dyn SendPromptIo,
 ) -> anyhow::Result<()> {
-    use crate::daemon::{default_ipc_socket_path, start_send_via_daemon_ipc};
-    use crate::send::TransferIpcStreamEvent;
-    use crate::send::sender::prepare_send_source;
-    use crate::state::{ClientStore, PenLifecycleStatus};
-
     let abs_path = if args.path.is_absolute() {
         args.path.clone()
     } else {
         std::env::current_dir()?.join(&args.path)
     };
 
-    // 1. Run strict pre-connect preflight locally (dotfile/symlink/NFC/casefold checks BEFORE dialing!).
+    // 1. Strict local preflight before opening listener or signaling.
     let preflight_path = abs_path.clone();
     let prepared = tokio::task::spawn_blocking(move || prepare_send_source(&preflight_path))
         .await
@@ -346,7 +311,6 @@ async fn run_send_impl(
             prepared.skipped_macos_metadata
         );
     }
-    drop(prepared);
 
     // 2. Resolve pen and recipient peer from verified Layer-0 AuthorityState + DirectorySnapshot.
     let mut store = ClientStore::open_readonly(ctx.state_dir.clone())?;
@@ -381,134 +345,124 @@ async fn run_send_impl(
     let timeout_secs = args
         .timeout
         .clamp(MIN_OFFER_TIMEOUT_SECS, MAX_OFFER_TIMEOUT_SECS);
-    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    let ipc_path = default_ipc_socket_path(&ctx.state_dir);
 
-    let mut stream = start_send_via_daemon_ipc(
-        &ipc_sock,
-        rec.group_id.to_hex(),
-        peer.peer_id.to_hex(),
-        Vec::new(),
-        abs_path,
-        Some(timeout_secs),
-    )
-    .await
-    .map_err(|err| {
-        anyhow::anyhow!(
-            "failed starting transfer via hogman daemon (is `hogman daemon` running?): {err}"
-        )
-    })?;
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<TransferProgressEvent>();
+    let json_mode = ctx.json;
+    let peer_short = peer.short_label();
+    let peer_full = peer.display_with_fingerprint();
+
+    let progress_task = tokio::spawn(async move {
+        let mut printed_progress_line = false;
+        while let Some(ev) = progress_rx.recv().await {
+            if json_mode {
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    println!("{line}");
+                    let _ = io::stdout().flush();
+                }
+                continue;
+            }
+            match ev {
+                TransferProgressEvent::OfferSent {
+                    transfer_id,
+                    root_name,
+                    kind,
+                    file_count,
+                    total_bytes,
+                    ..
+                } => {
+                    let short_id: String = transfer_id.chars().take(8).collect();
+                    eprintln!(
+                        "Sending '{}' ({kind}, {file_count} file(s), {}) to {peer_full} [id={short_id}]",
+                        sanitize_cli_display(&root_name),
+                        format_bytes_human(total_bytes),
+                    );
+                    eprintln!(
+                        "Waiting for {peer_short} to accept (timeout {timeout_secs}s)...\nThey can run `hogman receive` to accept.",
+                    );
+                }
+                TransferProgressEvent::OfferAccepted { .. } => {
+                    eprintln!(
+                        "Accepted by {peer_short}. Transferring directly over P2P UDP..."
+                    );
+                }
+                TransferProgressEvent::Progress {
+                    files_done,
+                    file_count,
+                    bytes_done,
+                    total_bytes,
+                    ..
+                } => {
+                    if io::stderr().is_terminal() {
+                        let pct = bytes_done
+                            .saturating_mul(100)
+                            .checked_div(total_bytes)
+                            .map_or(100, |v| v.min(100));
+                        eprint!(
+                            "\r  {pct:3}% ({} / {}, {files_done}/{file_count} files)   ",
+                            format_bytes_human(bytes_done),
+                            format_bytes_human(total_bytes),
+                        );
+                        let _ = io::stderr().flush();
+                        printed_progress_line = true;
+                    }
+                }
+                TransferProgressEvent::Completed { .. }
+                | TransferProgressEvent::Declined { .. }
+                | TransferProgressEvent::Failed { .. } => {
+                    if printed_progress_line {
+                        eprintln!();
+                        printed_progress_line = false;
+                    }
+                }
+            }
+        }
+        if printed_progress_line && !json_mode {
+            eprintln!();
+        }
+    });
+
+    let cancel = CancellationToken::new();
+    let session_cancel = cancel.clone();
+    let params = SenderSessionParams {
+        state_dir: ctx.state_dir.clone(),
+        ipc_path,
+        group_id: rec.group_id,
+        recipient_peer_id: peer.peer_id,
+        target_label: peer.short_label(),
+        prepared,
+        timeout_secs,
+    };
+
+    let mut session_task =
+        tokio::spawn(async move { run_sender_session(params, Some(progress_tx), session_cancel).await });
 
     let ctrl_c = super::runtime::wait_for_shutdown_signal();
     tokio::pin!(ctrl_c);
 
-    let mut printed_progress_line = false;
-    loop {
-        let ev_opt = tokio::select! {
-            biased;
-            _ = &mut ctrl_c => {
-                if printed_progress_line && !ctx.json {
-                    eprintln!();
-                }
-                drop(stream);
-                bail!("transfer cancelled");
-            }
-            res = stream.next_event() => res?,
-        };
-        let Some(ev) = ev_opt else {
-            if printed_progress_line && !ctx.json {
-                eprintln!();
-            }
-            bail!("daemon transfer stream closed unexpectedly");
-        };
-
-        if ctx.json {
-            println!("{}", serde_json::to_string(&ev)?);
-            let _ = io::stdout().flush();
-            match ev {
-                TransferIpcStreamEvent::Completed { .. } => return Ok(()),
-                TransferIpcStreamEvent::Declined { reason, .. } => {
-                    bail!("transfer declined ({reason})");
-                }
-                TransferIpcStreamEvent::Failed { message, .. } => bail!("{message}"),
-                _ => continue,
-            }
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut ctrl_c => {
+            cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut session_task).await;
+            let _ = progress_task.await;
+            bail!("transfer cancelled");
         }
-
-        match ev {
-            TransferIpcStreamEvent::OfferSent {
-                transfer_id,
-                root_name,
-                kind,
-                file_count,
-                total_bytes,
-                ..
-            } => {
-                let short_id: String = transfer_id.chars().take(8).collect();
-                eprintln!(
-                    "Sending '{}' ({kind}, {file_count} file(s), {}) to {} [id={short_id}]",
-                    sanitize_cli_display(&root_name),
-                    format_bytes_human(total_bytes),
-                    peer.display_with_fingerprint(),
-                );
-                eprintln!(
-                    "Waiting for {} to accept (timeout {timeout_secs}s)...\nThey can run 'hogman receive' or open 'hogman vt100' to accept.",
-                    peer.short_label(),
-                );
-            }
-            TransferIpcStreamEvent::OfferAccepted { .. } => {
-                eprintln!("Accepted by {}. Transferring directly over P2P UDP...", peer.short_label());
-            }
-            TransferIpcStreamEvent::Progress {
-                files_done,
-                file_count,
-                bytes_done,
-                total_bytes,
-                ..
-            } => {
-                let pct = bytes_done
-                    .saturating_mul(100)
-                    .checked_div(total_bytes)
-                    .map_or(100, |v| v.min(100));
-                if io::stderr().is_terminal() {
-                    eprint!(
-                        "\r  {pct:3}% ({} / {}, {files_done}/{file_count} files)   ",
-                        format_bytes_human(bytes_done),
-                        format_bytes_human(total_bytes),
-                    );
-                    let _ = io::stderr().flush();
-                    printed_progress_line = true;
-                }
-            }
-            TransferIpcStreamEvent::Completed {
-                files_verified,
-                bytes_verified,
-                ..
-            } => {
-                if printed_progress_line {
-                    eprintln!();
-                }
-                println!(
-                    "Sent and verified {files_verified} file(s) ({}) to {}.",
-                    format_bytes_human(bytes_verified),
-                    peer.display_with_fingerprint(),
-                );
-                return Ok(());
-            }
-            TransferIpcStreamEvent::Declined { reason, .. } => {
-                if printed_progress_line {
-                    eprintln!();
-                }
-                bail!("{} declined the transfer ({reason})", peer.short_label());
-            }
-            TransferIpcStreamEvent::Failed { message, .. } => {
-                if printed_progress_line {
-                    eprintln!();
-                }
-                bail!("{message}");
-            }
-            TransferIpcStreamEvent::OfferReceived { .. } => {}
+        res = &mut session_task => {
+            let _ = progress_task.await;
+            res.map_err(|err| anyhow::anyhow!("sender task panicked: {err}"))??
         }
+    };
+
+    if !ctx.json {
+        println!(
+            "Sent and verified {} file(s) ({}) to {}.",
+            outcome.files_verified,
+            format_bytes_human(outcome.bytes_verified),
+            peer.display_with_fingerprint(),
+        );
     }
+    Ok(())
 }
 
 /// Entrypoint for `hogman receive`.
@@ -523,32 +477,23 @@ async fn run_receive_impl(
     prompt_io: &mut dyn SendPromptIo,
 ) -> anyhow::Result<()> {
     match args.action {
-        Some(ReceiveCommand::List { pen, dir }) => run_receive_list(ctx, pen, dir).await,
+        Some(ReceiveCommand::List { pen, dir }) => run_receive_list(ctx, pen, dir),
         Some(ReceiveCommand::Decline { transfer_id, pen }) => {
             run_receive_decline(ctx, pen, transfer_id).await
         }
-        Some(ReceiveCommand::Enable { pen }) => {
-            run_receive_set_enabled(ctx, pen, true, prompt_io).await
-        }
-        Some(ReceiveCommand::Disable { pen }) => {
-            run_receive_set_enabled(ctx, pen, false, prompt_io).await
-        }
-        Some(ReceiveCommand::Clean { pen, dir }) => run_receive_clean(ctx, pen, dir).await,
+        Some(ReceiveCommand::Clean { pen, dir }) => run_receive_clean(ctx, pen, dir),
         None => run_receive_interactive(ctx, args.transfer_id, args.pen, args.dir, prompt_io).await,
     }
 }
 
-async fn run_receive_list(
+fn run_receive_list(
     ctx: &CliContext,
     pen: Option<String>,
     dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    use crate::daemon::{default_ipc_socket_path, receive_list_via_daemon_ipc};
-    use crate::state::ClientStore;
-
-    let gid_hex = if let Some(ref slug) = pen {
+    let filter_gid = if let Some(ref slug) = pen {
         let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-        Some(crate::ops::resolve_pen(&store, slug)?.group_id.to_hex())
+        Some(crate::ops::resolve_pen(&store, slug)?.group_id)
     } else {
         None
     };
@@ -559,25 +504,36 @@ async fn run_receive_list(
         } else {
             std::env::current_dir()?.join(d)
         }),
-        None => crate::send::resolve_default_receive_dir_path()
+        None => resolve_default_receive_dir_path()
             .ok()
             .filter(|p| p.is_dir()),
     };
 
-    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let (offers, partials) = receive_list_via_daemon_ipc(&ipc_sock, gid_hex, scan_dir)
-        .await
-        .map_err(|err| {
-            anyhow::anyhow!("failed listing incoming transfers from hogman daemon: {err}")
-        })?;
+    let now = unix_now_secs();
+    let offer_records =
+        load_and_prune_pending_offers(&ctx.state_dir, filter_gid.as_ref(), now)?;
+    let offers: Vec<PendingOfferSummary> = offer_records
+        .iter()
+        .map(|rec| rec.to_summary(now))
+        .collect();
+    let filter_gid_hex = filter_gid.map(|g| g.to_hex());
+    let partials = list_resumable_partials(
+        &ctx.state_dir,
+        filter_gid_hex.as_deref(),
+        scan_dir.as_deref(),
+        now,
+    );
 
     if ctx.json {
         #[derive(Serialize)]
         struct ReceiveListOut {
-            offers: Vec<crate::send::PendingOfferSummary>,
-            partials: Vec<crate::send::ResumablePartialSummary>,
+            offers: Vec<PendingOfferSummary>,
+            partials: Vec<ResumablePartialSummary>,
         }
-        println!("{}", serde_json::to_string_pretty(&ReceiveListOut { offers, partials })?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ReceiveListOut { offers, partials })?
+        );
         return Ok(());
     }
 
@@ -587,7 +543,7 @@ async fn run_receive_list(
         println!("Pending incoming offers ({}):", offers.len());
         for o in &offers {
             let short_id: String = o.transfer_id.chars().take(8).collect();
-            let from = format_offer_sender_label(o);
+            let from = format_offer_summary_sender_label(o);
             println!(
                 "  {short_id}  pen={}  from={from}  item={} ({}, {} file(s), {})  expires in {}s",
                 sanitize_cli_display(&o.pen_slug),
@@ -627,126 +583,42 @@ async fn run_receive_decline(
     pen: Option<String>,
     transfer_id: String,
 ) -> anyhow::Result<()> {
-    use crate::daemon::{default_ipc_socket_path, receive_decline_via_daemon_ipc};
-    use crate::state::ClientStore;
+    let filter_gid = if let Some(ref slug) = pen {
+        let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+        Some(crate::ops::resolve_pen(&store, slug)?.group_id)
+    } else {
+        None
+    };
 
-    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), false)?;
-    let rec = crate::ops::resolve_pen(&store, &resolved_pen.pen)?;
-    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    let offers =
+        load_and_prune_pending_offers(&ctx.state_dir, filter_gid.as_ref(), unix_now_secs())?;
+    let chosen = match_offer_by_prefix(offers, &transfer_id)?;
+    let tid_hex = chosen.transfer_id_hex();
+    let pen_slug = chosen.pen_slug.clone();
+    let ipc_path = default_ipc_socket_path(&ctx.state_dir);
 
-    let declined_id = receive_decline_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex(), transfer_id)
-        .await
-        .map_err(|err| anyhow::anyhow!("failed declining transfer: {err}"))?;
+    decline_and_wipe_offer(&ctx.state_dir, &ipc_path, &chosen, "user_declined").await?;
 
     if ctx.json {
         println!(
             "{}",
             serde_json::to_string(&serde_json::json!({
                 "status": "declined",
-                "transfer_id": declined_id,
-                "pen": rec.pen_slug,
+                "transfer_id": tid_hex,
+                "pen": pen_slug,
             }))?
         );
     } else {
-        println!(
-            "Declined transfer {} (30s cooldown active for sender).",
-            &declined_id[..8.min(declined_id.len())]
-        );
+        println!("Declined transfer {}.", &tid_hex[..8.min(tid_hex.len())]);
     }
     Ok(())
 }
 
-async fn run_receive_set_enabled(
-    ctx: &CliContext,
-    pen: Option<String>,
-    enabled: bool,
-    prompt_io: &mut dyn SendPromptIo,
-) -> anyhow::Result<()> {
-    use crate::daemon::{
-        default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
-        receive_set_enabled_via_daemon_ipc,
-    };
-    use crate::state::{ClientStore, PenLifecycleStatus};
-
-    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), false)?;
-    let rec = crate::ops::resolve_pen(&store, &resolved_pen.pen)?.clone();
-    if !matches!(rec.status, PenLifecycleStatus::Active) {
-        bail!("pen '{}' is not active", sanitize_cli_display(&rec.pen_slug));
-    }
-    drop(store);
-
-    if enabled {
-        let confirmed = confirm_owner_vault_receive_enable_with_io(
-            &ctx.state_dir,
-            &rec.group_id,
-            &rec.pen_slug,
-            rec.owner_vault_sealed,
-            prompt_io,
-        )?;
-        if !confirmed {
-            if !ctx.json {
-                eprintln!("Aborted; persistent background receiving remains disabled.");
-            }
-            return Ok(());
-        }
-    }
-
-    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let daemon_live = is_ipc_endpoint_present(&ipc_sock) && is_daemon_lock_held(&ctx.state_dir);
-    if daemon_live {
-        receive_set_enabled_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex(), enabled)
-            .await
-            .map_err(|err| anyhow::anyhow!("failed updating daemon receive setting: {err}"))?;
-    } else {
-        let mut rw_store = ClientStore::open(ctx.state_dir.clone())?;
-        let mut updated = rw_store
-            .get_pen(&rec.group_id)
-            .ok_or_else(|| anyhow::anyhow!("pen '{}' not found", rec.pen_slug))?
-            .clone();
-        updated.accept_incoming_sends = enabled;
-        rw_store.upsert_pen(updated)?;
-    }
-
-    if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "pen": rec.pen_slug,
-                "accept_incoming_sends": enabled,
-                "daemon_reloaded": daemon_live,
-            }))?
-        );
-    } else if enabled {
-        println!(
-            "Always-on background receiving enabled for pen '{}' (accept_incoming_sends = true).",
-            sanitize_cli_display(&rec.pen_slug)
-        );
-        if !daemon_live {
-            eprintln!("Note: `hogman daemon` is not running yet; setting will apply when daemon starts.");
-        }
-    } else {
-        println!(
-            "Always-on background receiving disabled for pen '{}' (accept_incoming_sends = false).",
-            sanitize_cli_display(&rec.pen_slug)
-        );
-    }
-
-    Ok(())
-}
-
-async fn run_receive_clean(
+fn run_receive_clean(
     ctx: &CliContext,
     pen: Option<String>,
     dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    use crate::daemon::{
-        default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
-        receive_clean_via_daemon_ipc,
-    };
-    use crate::state::ClientStore;
-
     let gid_hex = if let Some(ref slug) = pen {
         let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
         Some(crate::ops::resolve_pen(&store, slug)?.group_id.to_hex())
@@ -763,19 +635,11 @@ async fn run_receive_clean(
         None => None,
     };
 
-    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let cleaned = if is_ipc_endpoint_present(&ipc_sock) && is_daemon_lock_held(&ctx.state_dir) {
-        receive_clean_via_daemon_ipc(&ipc_sock, gid_hex, resolved_dir)
-            .await
-            .map_err(|err| anyhow::anyhow!("failed cleaning partial transfers: {err}"))?
-    } else {
-        let target_dir = match resolved_dir {
-            Some(d) => d,
-            None => crate::send::resolve_default_receive_dir(&ctx.state_dir)?,
-        };
-        let cap_dir = crate::send::open_validated_receive_dir(&target_dir, &ctx.state_dir)?;
-        crate::send::clean_partials_in_dir(&cap_dir, gid_hex.as_deref(), None)
-    };
+    let cleaned = clean_resumable_partials(
+        &ctx.state_dir,
+        gid_hex.as_deref(),
+        resolved_dir.as_deref(),
+    )?;
 
     if ctx.json {
         println!(
@@ -795,25 +659,13 @@ async fn run_receive_interactive(
     dir: Option<PathBuf>,
     prompt_io: &mut dyn SendPromptIo,
 ) -> anyhow::Result<()> {
-    use crate::daemon::{
-        default_ipc_socket_path, receive_accept_via_daemon_ipc, receive_decline_via_daemon_ipc,
-        receive_list_via_daemon_ipc, receive_listen_via_daemon_ipc,
-    };
-    use crate::send::{
-        PendingOfferSummary, TransferIpcStreamEvent, open_validated_receive_dir,
-        parse_transfer_kind_str, predict_collision_free_name, resolve_default_receive_dir,
-        sweep_expired_partials_in_dir, unix_now_secs,
-    };
-    use crate::state::ClientStore;
-
-    // Phase 1 strict TTY gate: zero silent auto-writes, zero `--yes` flag!
+    // Strict interactive TTY gate: ZERO silent auto-writes, ZERO `--yes` flag!
     if !prompt_io.is_tty() {
         bail!(
             "`hogman receive` requires an interactive TTY to confirm incoming transfers before writing to disk"
         );
     }
 
-    // Resolve and pre-validate destination directory upfront (never falls back to $HOME or $PWD!).
     let dest_dir = match dir {
         Some(d) => {
             let abs = if d.is_absolute() {
@@ -833,109 +685,106 @@ async fn run_receive_interactive(
         }
     };
 
-    let filter_gid_hex = if let Some(ref slug) = pen {
+    let filter_gid = if let Some(ref slug) = pen {
         let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-        Some(crate::ops::resolve_pen(&store, slug)?.group_id.to_hex())
+        Some(crate::ops::resolve_pen(&store, slug)?.group_id)
     } else {
         None
     };
 
-    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let (pending_offers, _) =
-        receive_list_via_daemon_ipc(&ipc_sock, filter_gid_hex.clone(), Some(dest_dir.clone()))
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "failed querying hogman daemon (is `hogman daemon` running?): {err}"
-                )
-            })?;
+    let ipc_path = default_ipc_socket_path(&ctx.state_dir);
+    let mut pending_offers =
+        load_and_prune_pending_offers(&ctx.state_dir, filter_gid.as_ref(), unix_now_secs())?;
 
-    // Hold any ephemeral foreground listener alive until acceptance/decline completes.
-    let mut _ephemeral_listen_stream = None;
-
-    let chosen_offer: PendingOfferSummary = if let Some(ref raw_tid) = transfer_id_arg {
-        let needle = raw_tid.trim().to_ascii_lowercase();
-        let matches: Vec<PendingOfferSummary> = pending_offers
-            .into_iter()
-            .filter(|o| o.transfer_id.starts_with(&needle))
-            .collect();
-        match matches.len() {
-            0 => bail!("no pending incoming transfer matching '{}'", sanitize_cli_display(raw_tid)),
-            1 => matches.into_iter().next().unwrap(),
-            n => bail!(
-                "transfer ID prefix '{}' is ambiguous ({n} matching offers); pass more characters",
-                sanitize_cli_display(raw_tid)
-            ),
-        }
+    let chosen_offer: PendingOfferRecord = if let Some(ref raw_tid) = transfer_id_arg {
+        match_offer_by_prefix(pending_offers, raw_tid)?
     } else if pending_offers.len() == 1 {
-        pending_offers.into_iter().next().unwrap()
+        pending_offers.remove(0)
     } else if pending_offers.len() > 1 {
         let mut menu = format!("Pending incoming transfers ({}):\n", pending_offers.len());
         for (i, o) in pending_offers.iter().enumerate() {
-            let short_id: String = o.transfer_id.chars().take(8).collect();
+            let tid_hex = o.transfer_id_hex();
+            let short_id: String = tid_hex.chars().take(8).collect();
             menu.push_str(&format!(
                 "  [{}] {short_id}  from {}  {} ({}, {})\n",
                 i + 1,
-                format_offer_sender_label(o),
-                sanitize_cli_display(&o.root_name),
-                sanitize_cli_display(&o.kind),
-                format_bytes_human(o.total_bytes),
+                format_offer_record_sender_label(o),
+                sanitize_cli_display(&o.offer.root_name),
+                o.offer.kind.as_str(),
+                format_bytes_human(o.offer.total_bytes),
             ));
         }
         menu.push_str(&format!("Select transfer [1-{}]: ", pending_offers.len()));
         prompt_io.write_stderr(&menu)?;
         let ans = prompt_io.read_line()?;
-        let choice: usize = ans
-            .trim()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid selection {:?}", sanitize_cli_display(ans.trim())))?;
+        let choice: usize = ans.trim().parse().map_err(|_| {
+            anyhow::anyhow!("invalid selection {:?}", sanitize_cli_display(ans.trim()))
+        })?;
         if choice == 0 || choice > pending_offers.len() {
             bail!("selection out of range");
         }
-        pending_offers.into_iter().nth(choice - 1).unwrap()
+        pending_offers.remove(choice - 1)
     } else {
-        // Zero pending offers: open zero-config ephemeral foreground `ALPN_SEND` listener!
-        let mut listen_stream = receive_listen_via_daemon_ipc(&ipc_sock, filter_gid_hex)
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!("failed opening foreground receive listener: {err}")
-            })?;
-        prompt_io.write_stderr(&format!(
-            "Listening for an incoming direct P2P transfer (saving to {}; Ctrl-C to stop)...\n",
-            sanitize_cli_display(&dest_dir.display().to_string())
-        ))?;
+        // Zero pending offers: subscribe to live `hogman.send` app messages (ZERO inbound QUIC
+        // ALPNs opened on receiver!) and wait until an offer arrives.
+        let mut app_events = subscribe_app_messages_via_ipc(
+            &ipc_path,
+            filter_gid.map(|g| g.to_hex()),
+            Some(SEND_SIGNALING_APP.to_owned()),
+        )
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "failed subscribing to incoming transfer offers via hogman daemon (is `hogman daemon` running?): {err}"
+            )
+        })?;
 
-        let ctrl_c = super::runtime::wait_for_shutdown_signal();
-        tokio::pin!(ctrl_c);
-
-        let offer = loop {
-            let ev_opt = tokio::select! {
-                biased;
-                _ = &mut ctrl_c => {
-                    drop(listen_stream);
-                    bail!("cancelled while waiting for incoming transfer");
+        // Re-check once after subscribing so offers arriving during subscribe are never missed.
+        let post_sub =
+            load_and_prune_pending_offers(&ctx.state_dir, filter_gid.as_ref(), unix_now_secs())?;
+        if let Some(first) = post_sub.into_iter().next() {
+            first
+        } else {
+            prompt_io.write_stderr(&format!(
+                "Waiting for an incoming direct P2P transfer (saving to {}; Ctrl-C to stop)...\n",
+                sanitize_cli_display(&dest_dir.display().to_string())
+            ))?;
+            let ctrl_c = super::runtime::wait_for_shutdown_signal();
+            tokio::pin!(ctrl_c);
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = &mut ctrl_c => bail!("cancelled while waiting for incoming transfer"),
+                    res = app_events.next_item() => res?,
+                };
+                match item {
+                    Some(AppMsgStreamItem::AppMessage(_)) => {
+                        let next_offers = load_and_prune_pending_offers(
+                            &ctx.state_dir,
+                            filter_gid.as_ref(),
+                            unix_now_secs(),
+                        )?;
+                        if let Some(first) = next_offers.into_iter().next() {
+                            break first;
+                        }
+                    }
+                    Some(
+                        AppMsgStreamItem::MemberRevoked { .. }
+                        | AppMsgStreamItem::PenRevoked { .. },
+                    ) => {}
+                    None => bail!("daemon event stream closed before any transfer arrived"),
                 }
-                res = listen_stream.next_event() => res?,
-            };
-            let Some(ev) = ev_opt else {
-                bail!("daemon receive listener closed before any transfer arrived");
-            };
-            if let TransferIpcStreamEvent::OfferReceived { offer } = ev {
-                break offer;
             }
-        };
-        _ephemeral_listen_stream = Some(listen_stream);
-        offer
+        }
     };
 
-    // Predict collision-free save path for explicit confirmation display.
-    let kind = parse_transfer_kind_str(&chosen_offer.kind).unwrap_or(hogman_net::send::TransferKind::File);
+    let kind = chosen_offer.offer.kind;
     let cap_dest_dir = open_validated_receive_dir(&dest_dir, &ctx.state_dir)?;
     let (predicted_name, collided) =
-        predict_collision_free_name(&cap_dest_dir, &chosen_offer.root_name, kind);
+        predict_collision_free_name(&cap_dest_dir, &chosen_offer.offer.root_name, kind);
     let save_preview = dest_dir.join(&predicted_name);
     let collision_note = if collided {
-        if kind == hogman_net::send::TransferKind::Folder {
+        if kind == TransferKind::Folder {
             " (existing folder kept)"
         } else {
             " (existing file kept)"
@@ -943,118 +792,126 @@ async fn run_receive_interactive(
     } else {
         ""
     };
-    let kind_label = if kind == hogman_net::send::TransferKind::Folder {
-        format!("Folder, {} file(s)", chosen_offer.file_count)
+    let kind_label = if kind == TransferKind::Folder {
+        format!("Folder, {} file(s)", chosen_offer.offer.file_count)
     } else {
         "File".to_owned()
     };
 
-    let short_id: String = chosen_offer.transfer_id.chars().take(8).collect();
+    let tid_hex = chosen_offer.transfer_id_hex();
+    let short_id: String = tid_hex.chars().take(8).collect();
+    let sender_label = format_offer_record_sender_label(&chosen_offer);
     let prompt_text = format!(
-        "\nIncoming transfer {short_id} (pen: {})\n  From:        {}\n  Item:        {} ({kind_label}, {})\n  Save to:     {}{collision_note}\n  Transport:   Direct P2P UDP (reveals public IP/UDP port; zero bytes relayed)\nAccept and save to this directory? [y/N]: ",
+        "\nIncoming transfer {short_id} (pen: {})\n  From:        {sender_label}\n  Item:        {} ({kind_label}, {})\n  Save to:     {}{collision_note}\n  Transport:   Direct P2P UDP (reveals public IP/UDP port; zero bytes relayed)\nAccept and save to this directory? [y/N]: ",
         sanitize_cli_display(&chosen_offer.pen_slug),
-        format_offer_sender_label(&chosen_offer),
-        sanitize_cli_display(&chosen_offer.root_name),
-        format_bytes_human(chosen_offer.total_bytes),
+        sanitize_cli_display(&chosen_offer.offer.root_name),
+        format_bytes_human(chosen_offer.offer.total_bytes),
         sanitize_cli_display(&save_preview.display().to_string()),
     );
     prompt_io.write_stderr(&prompt_text)?;
     let ans = prompt_io.read_line()?;
-    let accepted = matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-    if !accepted {
-        let _ = receive_decline_via_daemon_ipc(
-            &ipc_sock,
-            chosen_offer.group_id.clone(),
-            chosen_offer.transfer_id.clone(),
-        )
-        .await;
+    if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        let _ = decline_and_wipe_offer(&ctx.state_dir, &ipc_path, &chosen_offer, "user_declined")
+            .await;
         eprintln!("Transfer declined.");
         return Ok(());
     }
 
-    let mut accept_stream = receive_accept_via_daemon_ipc(
-        &ipc_sock,
-        chosen_offer.group_id.clone(),
-        chosen_offer.transfer_id.clone(),
-        dest_dir,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("failed accepting transfer: {err}"))?;
-
-    let ctrl_c = super::runtime::wait_for_shutdown_signal();
-    tokio::pin!(ctrl_c);
-    let mut printed_progress = false;
-    loop {
-        let ev_opt = tokio::select! {
-            biased;
-            _ = &mut ctrl_c => {
-                if printed_progress {
-                    eprintln!();
-                }
-                drop(accept_stream);
-                bail!("receive cancelled");
-            }
-            res = accept_stream.next_event() => res?,
-        };
-        let Some(ev) = ev_opt else {
-            if printed_progress {
-                eprintln!();
-            }
-            bail!("daemon receive stream closed unexpectedly");
-        };
-        match ev {
-            TransferIpcStreamEvent::Progress {
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<TransferProgressEvent>();
+    let progress_task = tokio::spawn(async move {
+        let mut printed_progress = false;
+        while let Some(ev) = progress_rx.recv().await {
+            if let TransferProgressEvent::Progress {
                 files_done,
                 file_count,
                 bytes_done,
                 total_bytes,
                 ..
-            } => {
+            } = ev
+                && io::stderr().is_terminal()
+            {
                 let pct = bytes_done
                     .saturating_mul(100)
                     .checked_div(total_bytes)
                     .map_or(100, |v| v.min(100));
-                if io::stderr().is_terminal() {
-                    eprint!(
-                        "\r  {pct:3}% ({} / {}, {files_done}/{file_count} files)   ",
-                        format_bytes_human(bytes_done),
-                        format_bytes_human(total_bytes),
-                    );
-                    let _ = io::stderr().flush();
-                    printed_progress = true;
-                }
-            }
-            TransferIpcStreamEvent::Completed {
-                files_verified,
-                bytes_verified,
-                saved_path,
-                ..
-            } => {
-                if printed_progress {
-                    eprintln!();
-                }
-                let path_disp = saved_path
-                    .as_ref()
-                    .map(|p| sanitize_cli_display(&p.display().to_string()))
-                    .unwrap_or_else(|| sanitize_cli_display(&chosen_offer.root_name));
-                println!(
-                    "Received and verified {files_verified} file(s) ({}) -> {path_disp}",
-                    format_bytes_human(bytes_verified),
+                eprint!(
+                    "\r  {pct:3}% ({} / {}, {files_done}/{file_count} files)   ",
+                    format_bytes_human(bytes_done),
+                    format_bytes_human(total_bytes),
                 );
-                return Ok(());
+                let _ = io::stderr().flush();
+                printed_progress = true;
             }
-            TransferIpcStreamEvent::Failed { message, .. } => {
-                if printed_progress {
-                    eprintln!();
-                }
-                bail!("{message}");
-            }
-            _ => {}
         }
+        if printed_progress {
+            eprintln!();
+        }
+    });
+
+    let cancel = CancellationToken::new();
+    let recv_cancel = cancel.clone();
+    let params = ReceiverAcceptParams {
+        state_dir: ctx.state_dir.clone(),
+        ipc_path,
+        offer_record: chosen_offer,
+        dest_dir,
+        sender_label,
+    };
+    let mut recv_task =
+        tokio::spawn(async move { run_receiver_accept(params, Some(progress_tx), recv_cancel).await });
+
+    let ctrl_c = super::runtime::wait_for_shutdown_signal();
+    tokio::pin!(ctrl_c);
+
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut ctrl_c => {
+            cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut recv_task).await;
+            let _ = progress_task.await;
+            bail!("receive cancelled");
+        }
+        res = &mut recv_task => {
+            let _ = progress_task.await;
+            res.map_err(|err| anyhow::anyhow!("receiver task panicked: {err}"))??
+        }
+    };
+
+    println!(
+        "Received and verified {} file(s) ({}) -> {}",
+        outcome.files_verified,
+        format_bytes_human(outcome.bytes_verified),
+        sanitize_cli_display(&outcome.saved_path.display().to_string()),
+    );
+    Ok(())
+}
+
+fn match_offer_by_prefix(
+    offers: Vec<PendingOfferRecord>,
+    raw_tid: &str,
+) -> anyhow::Result<PendingOfferRecord> {
+    let needle = raw_tid.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        bail!("transfer ID must not be empty");
+    }
+    let mut matches: Vec<PendingOfferRecord> = offers
+        .into_iter()
+        .filter(|o| o.transfer_id_hex().starts_with(&needle))
+        .collect();
+    match matches.len() {
+        0 => bail!(
+            "no pending incoming transfer matching '{}'",
+            sanitize_cli_display(raw_tid)
+        ),
+        1 => Ok(matches.remove(0)),
+        n => bail!(
+            "transfer ID prefix '{}' is ambiguous ({n} matching offers); pass more characters",
+            sanitize_cli_display(raw_tid)
+        ),
     }
 }
 
-fn format_offer_sender_label(o: &crate::send::PendingOfferSummary) -> String {
+fn format_offer_summary_sender_label(o: &PendingOfferSummary) -> String {
     match (&o.sender_handle, &o.sender_device_name) {
         (Some(h), Some(d)) => format!(
             "@{}/{} [{}]",
@@ -1070,20 +927,19 @@ fn format_offer_sender_label(o: &crate::send::PendingOfferSummary) -> String {
     }
 }
 
-/// Formats a byte count cleanly for CLI progress and transfer summaries.
-pub fn format_bytes_human(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
+fn format_offer_record_sender_label(o: &PendingOfferRecord) -> String {
+    match (&o.sender_handle, &o.sender_device_name) {
+        (Some(h), Some(d)) => format!(
+            "@{}/{} [{}]",
+            sanitize_cli_display(h),
+            sanitize_cli_display(d),
+            sanitize_cli_display(&o.sender_fingerprint),
+        ),
+        _ => format!(
+            "{} [{}]",
+            &o.sender_peer_id.to_hex()[..12],
+            sanitize_cli_display(&o.sender_fingerprint),
+        ),
     }
 }
 
@@ -1091,7 +947,7 @@ pub fn format_bytes_human(bytes: u64) -> String {
 pub const SEND_LONG_ABOUT: &str = "Send a file or folder directly peer-to-peer to another active device in your pen over QUIC (zero cloud storage, zero relay bulk bandwidth).\n\nPrivacy note: Direct paths reveal each side's public IP and UDP port. `hogman send` requires a direct peer-to-peer UDP path and never falls back to a relay.";
 
 /// Help footer for `hogman receive`.
-pub const RECEIVE_LONG_ABOUT: &str = "Receive direct peer-to-peer files or folders from active devices in your pen.\n\nRuns an ephemeral one-time listener when no offers are pending (zero background attack surface by default), or use `hogman receive enable` for always-on desktop receiving.\n\nPrivacy note: Direct paths reveal each side's public IP and UDP port. `hogman receive` requires a direct peer-to-peer UDP path and never falls back to a relay.";
+pub const RECEIVE_LONG_ABOUT: &str = "Receive direct peer-to-peer files or folders from active devices in your pen.\n\nUses a pull-only model: your device keeps zero open inbound listeners and dials the sender's one-time direct stream only after you confirm.\n\nPrivacy note: Direct paths reveal each side's public IP and UDP port. `hogman receive` requires a direct peer-to-peer UDP path and never falls back to a relay.";
 
 #[allow(dead_code)]
 const _ASSERT_PRIVACY_NOTE_USED: &str = SEND_DIRECT_IP_PRIVACY_NOTE;
@@ -1101,12 +957,9 @@ const _ASSERT_DEFAULT_TIMEOUT_USED: u64 = DEFAULT_OFFER_TIMEOUT_SECS;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::format_daemon_event_plain;
-    use crate::daemon::DaemonEvent;
-    use crate::send::unix_now_secs;
     use hogman_dag::{
         AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp, MemberProfile,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
         PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
         sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
     };
@@ -1149,65 +1002,6 @@ mod tests {
 
         fn read_line(&mut self) -> anyhow::Result<String> {
             Ok(self.answers.pop().unwrap_or_default())
-        }
-    }
-
-    #[test]
-    fn transfer_daemon_events_are_strictly_host_only_and_format_safely() {
-        let events = [
-            DaemonEvent::TransferOfferReceived {
-                pen: "family".to_owned(),
-                group_id: "11".repeat(32),
-                transfer_id: "aa".repeat(16),
-                sender_peer_id: "bb".repeat(32),
-                kind: "file".to_owned(),
-                root_name: "report.pdf".to_owned(),
-                file_count: 1,
-                total_bytes: 4096,
-                expires_at_unix: 1_800_000_000,
-            },
-            DaemonEvent::TransferProgress {
-                pen: "family".to_owned(),
-                group_id: "11".repeat(32),
-                transfer_id: "aa".repeat(16),
-                direction: "inbound".to_owned(),
-                files_done: 0,
-                file_count: 1,
-                bytes_done: 2048,
-                total_bytes: 4096,
-            },
-            DaemonEvent::TransferCompleted {
-                pen: "family".to_owned(),
-                group_id: "11".repeat(32),
-                transfer_id: "aa".repeat(16),
-                direction: "inbound".to_owned(),
-                files_verified: 1,
-                bytes_verified: 4096,
-            },
-            DaemonEvent::TransferFailed {
-                pen: "family".to_owned(),
-                group_id: "11".repeat(32),
-                transfer_id: "aa".repeat(16),
-                direction: "outbound".to_owned(),
-                reason: "direct_loss".to_owned(),
-            },
-            DaemonEvent::TransferDeclined {
-                pen: "family".to_owned(),
-                group_id: "11".repeat(32),
-                transfer_id: "aa".repeat(16),
-                direction: "inbound".to_owned(),
-                reason: "user_declined".to_owned(),
-            },
-        ];
-
-        for ev in &events {
-            assert!(
-                !ev.is_api_visible(),
-                "event {} MUST have is_api_visible() == false (#5608)",
-                ev.event_type()
-            );
-            let formatted = format_daemon_event_plain(ev);
-            assert!(formatted.contains(ev.event_type()));
         }
     }
 
@@ -1390,51 +1184,5 @@ mod tests {
         let picked = resolve_send_target_peer(&state, Some(&dir), "@bob", &alice_laptop, &mut tty)
             .expect("TTY picker must pick choice 2");
         assert_eq!(picked.peer_id, bob_phone);
-    }
-
-    #[test]
-    fn hgo1_owner_vault_guard_on_receive_enable_warns_and_requires_confirmation() {
-        let mut rnd = [0u8; 8];
-        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
-            .expect("random bytes");
-        let root = std::env::temp_dir().join(format!("hm-send-vault-guard-{}", hex::encode(rnd)));
-        let gid = GroupId([0x99u8; 32]);
-        let keys_dir = root.join("keys");
-        std::fs::create_dir_all(&keys_dir).unwrap();
-
-        // Without owner vault or owner key file -> passes immediately with zero prompt.
-        let mut non_tty = MockPromptIo::non_tty();
-        assert!(
-            confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", false, &mut non_tty)
-                .unwrap()
-        );
-
-        // Create an HGO1 owner-vault file -> non-TTY MUST fail closed!
-        std::fs::write(
-            keys_dir.join(format!("owner-vault-{}.key", gid.to_hex())),
-            b"HGO1dummy",
-        )
-        .unwrap();
-        let err =
-            confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", false, &mut non_tty)
-                .expect_err("owner-vault machine must fail closed on non-TTY receive enable");
-        assert!(err.to_string().contains("owner-vault"));
-
-        // Interactive TTY answering "n" -> returns false (aborts safely) and displays HGO1 warning!
-        let mut tty_no = MockPromptIo::tty_with_answers(["n"]);
-        assert!(
-            !confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", true, &mut tty_no)
-                .unwrap()
-        );
-        assert!(tty_no.stderr.contains("HGO1 owner vault"));
-
-        // Interactive TTY answering "y" -> returns true!
-        let mut tty_yes = MockPromptIo::tty_with_answers(["y"]);
-        assert!(
-            confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", true, &mut tty_yes)
-                .unwrap()
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

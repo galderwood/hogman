@@ -14,7 +14,6 @@ pub mod cert_status;
 pub mod direct;
 pub mod endpoint;
 pub mod preamble;
-pub mod send;
 pub mod stream;
 pub mod target_validation;
 pub mod transport;
@@ -25,7 +24,7 @@ pub use cert_status::{
     ShareCertStatus, compute_retry_wait_minutes, default_cert_status_path,
     sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
-pub use hogman_dag::{ALPN_SEND, ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
+pub use hogman_dag::{ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
 pub use stream::validate_stream_service_slug;
 #[cfg(unix)]
 pub use target_validation::SENSITIVE_SYSTEM_DIRS;
@@ -98,9 +97,6 @@ pub enum NetError {
         "QUIC relay/bootstrap handshake timed out before connection established (peer may be offline, unreachable via relay, or blocked by firewall/NAT — retry with --verbose for handshake diagnostics)"
     )]
     HandshakeTimeout,
-
-    #[error("peer is not accepting file transfers right now (ALPN_SEND disabled or refused)")]
-    SendDisabledByPeer,
 
     #[error("relay policy rejected configuration: {0}")]
     RelayPolicy(String),

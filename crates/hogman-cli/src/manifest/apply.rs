@@ -31,7 +31,7 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, HotKeychainStore, PenClientRecord, PenLifecycleStatus, atomic_write_private,
+    ClientStore, HotKeychainStore, PenLifecycleStatus, atomic_write_private,
     canonical_share_scope_key, read_regular_file_nofollow_bounded_optional,
     wipe_and_remove_private_file,
 };
@@ -364,7 +364,6 @@ impl ApplyReport {
 
 struct PenRuntimeContext {
     plan: PenPlan,
-    rec: PenClientRecord,
     sk_host: Ed25519SecretKey,
     state: AuthorityState,
     client_opt: Option<RegistryClient>,
@@ -529,7 +528,6 @@ pub async fn apply_manifest_with_io(
         if let Some(sk_host) = sk_host_opt {
             pen_contexts.push(PenRuntimeContext {
                 plan,
-                rec,
                 sk_host,
                 state,
                 client_opt,
@@ -918,11 +916,6 @@ async fn apply_single_pen(
                 published_cas,
                 "commit",
             )?;
-            if let Some(desired_send) = ctx.plan.desired_accept_incoming_sends
-                && ctx.plan.accept_incoming_sends_changed
-            {
-                updated_rec.accept_incoming_sends = desired_send;
-            }
             Ok(())
         },
         |updated_rec, _root_dir| {
@@ -1081,18 +1074,6 @@ async fn run_phase3_rollback(
     let _ = restore_file_bytes(connects_path, prev_connects_bytes);
     let _ = restore_file_bytes(shares_path, prev_shares_bytes);
     let _ = restore_file_bytes(streams_path, prev_streams_bytes);
-    if ctx.plan.accept_incoming_sends_changed {
-        let prev_send = ctx.rec.accept_incoming_sends;
-        let _ = store.mutate_pen_with_log_if_current_and_locked_post_commit(
-            &gid,
-            &ctx.state,
-            |rec| {
-                rec.accept_incoming_sends = prev_send;
-                Ok(())
-            },
-            |_, _| Ok(()),
-        );
-    }
 
     if let Some(sock) = daemon_ipc_sock {
         let _ = crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await;

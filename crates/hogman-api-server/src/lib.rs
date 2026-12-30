@@ -124,6 +124,7 @@ mod rt15_boundary_tests {
             "hogman-daemon",
             "hogman-hostd",
             "hogman-acme",
+            "hogman-send",
             "hogman-tui",
             "hogman-cli",
             "hogman-mobile",

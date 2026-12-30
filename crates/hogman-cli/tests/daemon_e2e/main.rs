@@ -6,6 +6,7 @@ mod common;
 
 #[cfg(unix)]
 mod compute_substrate_pr2_tests;
+mod hogman_send_e2e_tests;
 mod milestone1_live_daemon_e2e;
 mod pr2_share_autorenew_ux_e2e;
 #[cfg(unix)]

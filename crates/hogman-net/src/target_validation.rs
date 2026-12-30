@@ -969,6 +969,44 @@ fn win_norm_overlaps(a: &str, b: &str) -> bool {
     win_norm_is_same_or_descendant(a, b) || win_norm_is_same_or_descendant(b, a)
 }
 
+/// Returns `true` iff `seg` matches a Windows reserved DOS or console device name (`CON`, `PRN`,
+/// `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`), case-insensitively, either
+/// bare or before the first `.` (with trailing ASCII spaces on the stem trimmed).
+fn is_windows_reserved_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    if stem.len() < 3 || stem.len() > 7 || !stem.is_ascii() {
+        return false;
+    }
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "CONIN$"
+            | "CONOUT$"
+    )
+}
+
 /// Strictly parses a Windows local drive folder target path (`X:\...`), rejecting empty, NUL,
 /// relative, UNC (`\\server\share`), device (`\\.\` / `\\?\`), drive roots (`X:\`), `.`/`..`,
 /// dot-prefixed segments, trailing `.` or `' '`, embedded `:`, Win32 forbidden characters
@@ -1057,7 +1095,7 @@ fn parse_win_local_drive_path_strict(
                 )));
             }
         }
-        if crate::send::path::is_windows_reserved_device_name(seg) {
+        if is_windows_reserved_device_name(seg) {
             return Err(TargetValidationError::Config(format!(
                 "folder target {raw:?} contains Windows reserved device name component {seg:?}"
             )));

@@ -37,7 +37,7 @@ pub use hogman_client_core::pobox_query::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AgentResultEnvelope, ClientStore, HotKeychainStore, InboxEntry, InboxKind, PendingInboxMessage,
-    PoboxReplayCache, delete_sealed_secret, get_shout_cursor, read_sealed_secret,
+    delete_sealed_secret, get_shout_cursor, read_sealed_secret,
     record_and_append_inbox_batch_atomic, record_and_store_agent_result_atomic,
     record_and_store_sealed_secret_atomic, record_last_direct_poll_unix_atomic,
     sweep_expired_agent_results, sweep_expired_sealed_secrets,
@@ -75,10 +75,7 @@ impl ZeroizingDirectPayload {
 
     fn zeroize_body(&mut self) {
         match &mut self.0.body {
-            MailBody::SecretDrop(bytes)
-            | MailBody::AgentResult(bytes)
-            | MailBody::SendOffer(bytes)
-            | MailBody::SendDecision(bytes) => bytes.zeroize(),
+            MailBody::SecretDrop(bytes) | MailBody::AgentResult(bytes) => bytes.zeroize(),
             MailBody::TextMessage(text) => text.zeroize(),
             MailBody::DeviceAddRequest(_) => {}
         }
@@ -105,10 +102,7 @@ impl Drop for ZeroizingDirectPayload {
         #[cfg(test)]
         {
             debug_assert!(match &self.0.body {
-                MailBody::SecretDrop(b)
-                | MailBody::AgentResult(b)
-                | MailBody::SendOffer(b)
-                | MailBody::SendDecision(b) => b.is_empty(),
+                MailBody::SecretDrop(b) | MailBody::AgentResult(b) => b.is_empty(),
                 MailBody::TextMessage(s) => s.is_empty(),
                 MailBody::DeviceAddRequest(_) => true,
             });
@@ -191,15 +185,11 @@ pub struct SyncDirectOutcome {
     pub accepted_text: usize,
     pub accepted_secrets: usize,
     pub accepted_agent_results: usize,
-    /// Authenticated `v0.2.16+` async send envelopes (`SendOffer` / `SendDecision`) received on
-    /// `v0.2.15`, recorded in replay cache, and ACKed without modifying inbox or events.
-    pub ignored_future_send_envelopes: usize,
     pub duplicates_acked: usize,
     pub rejected: usize,
     pub acked: u64,
     pub swept_secrets: usize,
-    /// Metadata-only records for every newly committed direct message (never duplicates,
-    /// and NEVER ignored `v0.2.16+` async send envelopes).
+    /// Metadata-only records for every newly committed direct message (never duplicates).
     pub committed: Vec<CommittedDirectMessage>,
 }
 
@@ -321,11 +311,6 @@ fn validate_direct_body(body: &MailBody) -> anyhow::Result<()> {
         }
         MailBody::DeviceAddRequest(_) => {
             bail!("DeviceAddRequest is forbidden on the direct mail lane")
-        }
-        MailBody::SendOffer(_) | MailBody::SendDecision(_) => {
-            bail!(
-                "MailBody::SendOffer and MailBody::SendDecision emission is disabled in v0.2.15 (reader-only prep for v0.2.16)"
-            )
         }
     }
 }
@@ -611,36 +596,6 @@ pub async fn sync_direct_inbox(
         let sender_pubkey_hex = payload.sender_pubkey.to_hex();
         let sent_at_unix = payload.sent_at_unix;
 
-        if matches!(
-            payload.body,
-            MailBody::SendOffer(_) | MailBody::SendDecision(_)
-        ) {
-            let kind_label = match payload.body {
-                MailBody::SendOffer(_) => "SendOffer",
-                MailBody::SendDecision(_) => "SendDecision",
-                _ => unreachable!(),
-            };
-            // Zeroize opaque async send payload immediately before replay-cache I/O, logging,
-            // or acking.
-            drop(payload);
-            let is_new = PoboxReplayCache::with_locked(store, &group_id, |cache| {
-                cache.check_and_record(sender_pk_bytes, env.msg_id, sent_at_unix, now_unix)
-            })?;
-            if is_new {
-                tracing::info!(
-                    group_id = %group_id.to_hex(),
-                    msg_id = %hex::encode(env.msg_id),
-                    envelope_kind = kind_label,
-                    "received v0.2.16+ async send envelope on v0.2.15 client — upgrade required (run: hogman update)"
-                );
-                outcome.ignored_future_send_envelopes += 1;
-            } else {
-                outcome.duplicates_acked += 1;
-            }
-            ack_ids.push(env.msg_id);
-            continue;
-        }
-
         match &mut payload.body {
             MailBody::TextMessage(text) => {
                 let entry = InboxEntry {
@@ -721,7 +676,6 @@ pub async fn sync_direct_inbox(
                 ack_ids.push(env.msg_id);
             }
             MailBody::DeviceAddRequest(_) => unreachable!("rejected above"),
-            MailBody::SendOffer(_) | MailBody::SendDecision(_) => unreachable!("handled above"),
         }
     }
 
@@ -3337,327 +3291,4 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn v0215_send_offer_and_send_decision_writer_guard_ack_after_verify_and_replay() {
-        use std::io;
-        use tracing::instrument::WithSubscriber;
-        use tracing_subscriber::fmt::MakeWriter;
-
-        #[derive(Clone)]
-        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-        struct BufWriter(Arc<Mutex<Vec<u8>>>);
-        impl io::Write for BufWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> MakeWriter<'a> for SharedBuf {
-            type Writer = BufWriter;
-            fn make_writer(&'a self) -> Self::Writer {
-                BufWriter(Arc::clone(&self.0))
-            }
-        }
-
-        let now = 1_760_000_000i64;
-        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
-        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
-        let client = RegistryClient::new(url.clone(), true).unwrap();
-        let pen = build_test_pen(url, now);
-        let gid = pen.state.group_id();
-        let alice_pk = pen.alice.sk.public_key();
-        let bob_pk = pen.bob.sk.public_key();
-        let bob_ek = pen.bob.kp.public_key().unwrap();
-
-        let offer_canary = b"offer-payload-canary-filename-77";
-        let decision_canary = b"decision-payload-canary-token-88";
-
-        // 1. Fail-closed v0.2.15 writer guard: send_direct_message MUST reject SendOffer and
-        //    SendDecision for both Handle and Device targets without hitting the registry.
-        for body in [
-            MailBody::SendOffer(offer_canary.to_vec()),
-            MailBody::SendDecision(decision_canary.to_vec()),
-        ] {
-            let err_handle = send_direct_message(
-                &client,
-                &pen.alice.sk,
-                &pen.state,
-                &pen.dir,
-                RecipientTarget::Handle("bob".to_owned()),
-                body.clone(),
-                now,
-            )
-            .await
-            .expect_err("v0.2.15 writer guard must reject Handle send for SendOffer/SendDecision");
-            assert!(
-                err_handle.to_string().contains("v0.2.15"),
-                "unexpected writer guard error: {err_handle}"
-            );
-
-            let err_dev = send_direct_message(
-                &client,
-                &pen.alice.sk,
-                &pen.state,
-                &pen.dir,
-                RecipientTarget::Device(bob_pk),
-                body,
-                now,
-            )
-            .await
-            .expect_err("v0.2.15 writer guard must reject Device send for SendOffer/SendDecision");
-            assert!(
-                err_dev.to_string().contains("v0.2.15"),
-                "unexpected writer guard error: {err_dev}"
-            );
-        }
-        assert!(
-            mock_state.lock().unwrap().direct_queues.is_empty(),
-            "rejected SendOffer/SendDecision writes must not deliver anything to registry"
-        );
-
-        // 2. Inject validly signed SendOffer (tag 6) and SendDecision (tag 7) from active Alice,
-        //    plus a SendOffer from revoked Charlie, followed by a valid TextMessage & AgentResult.
-        let offer_msg_id = [0x61; POBOX_ID_LEN];
-        let mut offer_payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id: gid,
-            msg_id: offer_msg_id,
-            sent_at_unix: now,
-            sender_pubkey: alice_pk,
-            scope: MailScope::Direct {
-                recipient_device_pubkey: bob_pk,
-            },
-            body: MailBody::SendOffer(offer_canary.to_vec()),
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        offer_payload.sign(&pen.alice.sk).unwrap();
-        let offer_cbor = seal_direct_mail(&bob_ek, &offer_payload)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-
-        let decision_msg_id = [0x71; POBOX_ID_LEN];
-        let mut decision_payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id: gid,
-            msg_id: decision_msg_id,
-            sent_at_unix: now + 1,
-            sender_pubkey: alice_pk,
-            scope: MailScope::Direct {
-                recipient_device_pubkey: bob_pk,
-            },
-            body: MailBody::SendDecision(decision_canary.to_vec()),
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        decision_payload.sign(&pen.alice.sk).unwrap();
-        let decision_cbor = seal_direct_mail(&bob_ek, &decision_payload)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-
-        let revoked_offer_msg_id = [0x62; POBOX_ID_LEN];
-        let mut revoked_offer_payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id: gid,
-            msg_id: revoked_offer_msg_id,
-            sent_at_unix: now + 2,
-            sender_pubkey: pen.charlie_revoked_sk.public_key(),
-            scope: MailScope::Direct {
-                recipient_device_pubkey: bob_pk,
-            },
-            body: MailBody::SendOffer(b"revoked-sender-offer".to_vec()),
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        revoked_offer_payload.sign(&pen.charlie_revoked_sk).unwrap();
-        let revoked_offer_cbor = seal_direct_mail(&bob_ek, &revoked_offer_payload)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-
-        {
-            let mut guard = mock_state.lock().unwrap();
-            let q = guard.direct_queues.entry(bob_pk.to_hex()).or_default();
-            q.push((offer_msg_id, offer_cbor.clone()));
-            q.push((decision_msg_id, decision_cbor.clone()));
-            q.push((revoked_offer_msg_id, revoked_offer_cbor));
-        }
-
-        // Enqueue valid TextMessage and AgentResult AFTER the tag 6/7 envelopes.
-        send_direct_message(
-            &client,
-            &pen.alice.sk,
-            &pen.state,
-            &pen.dir,
-            RecipientTarget::Device(bob_pk),
-            MailBody::TextMessage("hello alongside async send".to_owned()),
-            now + 3,
-        )
-        .await
-        .unwrap();
-        send_agent_result(
-            &client,
-            &pen.alice.sk,
-            &pen.state,
-            bob_pk,
-            "async-send-compat/v1",
-            "application/json",
-            br#"{"ok":true}"#,
-            now + 4,
-        )
-        .await
-        .unwrap();
-
-        let log_buf = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .with_writer(SharedBuf(Arc::clone(&log_buf)))
-            .finish();
-
-        let out1 = sync_direct_inbox(
-            &client,
-            &pen.bob.store,
-            &pen.state,
-            &pen.bob.sk,
-            &pen.bob.kp,
-            now + 5,
-        )
-        .with_subscriber(subscriber)
-        .await
-        .unwrap();
-
-        assert_eq!(out1.fetched, 5);
-        assert_eq!(out1.ignored_future_send_envelopes, 2);
-        assert_eq!(out1.accepted_text, 1);
-        assert_eq!(out1.accepted_agent_results, 1);
-        assert_eq!(out1.accepted_secrets, 0);
-        assert_eq!(out1.duplicates_acked, 0);
-        assert_eq!(out1.rejected, 1); // revoked Charlie's SendOffer
-        assert_eq!(out1.acked, 4); // Alice SendOffer + SendDecision + TextMessage + AgentResult
-        assert_eq!(out1.committed.len(), 2); // ONLY TextMessage and AgentResult
-
-        // inbox.json contains ONLY the TextMessage.
-        let inbox = list_inbox_entries(&pen.bob.store, &gid).unwrap();
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].body_text, "hello alongside async send");
-        assert_eq!(inbox[0].kind, InboxKind::DirectText);
-
-        // Only revoked Charlie's SendOffer remains unacked in the mock queue.
-        let remaining_ids: Vec<[u8; POBOX_ID_LEN]> = mock_state
-            .lock()
-            .unwrap()
-            .direct_queues
-            .get(&bob_pk.to_hex())
-            .unwrap()
-            .iter()
-            .map(|(id, _)| *id)
-            .collect();
-        assert_eq!(remaining_ids, vec![revoked_offer_msg_id]);
-
-        // Logs note the upgrade hint for both envelopes and NEVER leak payload canary bytes.
-        let captured_logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
-        assert!(
-            captured_logs.contains("v0.2.16+ async send envelope")
-                && captured_logs.contains("SendOffer")
-                && captured_logs.contains("SendDecision"),
-            "expected sanitized upgrade info logs, got: {captured_logs}"
-        );
-        for canary in [
-            std::str::from_utf8(offer_canary).unwrap(),
-            std::str::from_utf8(decision_canary).unwrap(),
-            "revoked-sender-offer",
-        ] {
-            assert!(
-                !captured_logs.contains(canary),
-                "logs leaked async send canary {canary:?}: {captured_logs}"
-            );
-        }
-
-        // Zero state files under Bob's state_dir may contain SendOffer/SendDecision canaries.
-        let mut state_files = Vec::new();
-        collect_all_files_recursive(pen.bob.store.root_dir(), &mut state_files);
-        for file_path in state_files {
-            let bytes = fs::read(&file_path).unwrap();
-            for canary in [offer_canary.as_slice(), decision_canary.as_slice()] {
-                assert!(
-                    !bytes.windows(canary.len()).any(|w| w == canary),
-                    "state file {} leaked async send canary bytes",
-                    file_path.display()
-                );
-            }
-        }
-
-        // Clear Charlie's rejected message; next sync fetches 0 (ACKed tag 6/7 do not re-fetch).
-        mock_state
-            .lock()
-            .unwrap()
-            .direct_queues
-            .get_mut(&bob_pk.to_hex())
-            .unwrap()
-            .clear();
-        let out_empty = sync_direct_inbox(
-            &client,
-            &pen.bob.store,
-            &pen.state,
-            &pen.bob.sk,
-            &pen.bob.kp,
-            now + 6,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out_empty.fetched, 0);
-        assert_eq!(out_empty.ignored_future_send_envelopes, 0);
-        assert_eq!(out_empty.acked, 0);
-
-        // 3. Replaying already-ACKed SendOffer and SendDecision is caught cleanly by replay cache.
-        {
-            let mut guard = mock_state.lock().unwrap();
-            let q = guard.direct_queues.entry(bob_pk.to_hex()).or_default();
-            q.push((offer_msg_id, offer_cbor));
-            q.push((decision_msg_id, decision_cbor));
-        }
-        let replay_logs = Arc::new(Mutex::new(Vec::new()));
-        let replay_subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .with_writer(SharedBuf(Arc::clone(&replay_logs)))
-            .finish();
-        let out_replay = sync_direct_inbox(
-            &client,
-            &pen.bob.store,
-            &pen.state,
-            &pen.bob.sk,
-            &pen.bob.kp,
-            now + 7,
-        )
-        .with_subscriber(replay_subscriber)
-        .await
-        .unwrap();
-        assert_eq!(out_replay.fetched, 2);
-        assert_eq!(out_replay.ignored_future_send_envelopes, 0);
-        assert_eq!(out_replay.duplicates_acked, 2);
-        assert_eq!(out_replay.rejected, 0);
-        assert_eq!(out_replay.acked, 2);
-        assert!(out_replay.committed.is_empty());
-        assert!(
-            mock_state
-                .lock()
-                .unwrap()
-                .direct_queues
-                .get(&bob_pk.to_hex())
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(list_inbox_entries(&pen.bob.store, &gid).unwrap().len(), 1);
-        let replay_log_text = String::from_utf8(replay_logs.lock().unwrap().clone()).unwrap();
-        assert!(
-            !replay_log_text.contains("v0.2.16+ async send envelope"),
-            "replayed SendOffer/SendDecision should not re-emit first-seen info log: {replay_log_text}"
-        );
-
-        server.abort();
-    }
 }

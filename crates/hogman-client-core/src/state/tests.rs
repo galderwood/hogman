@@ -87,7 +87,6 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         notified_member_devices: std::collections::BTreeSet::new(),
         notified_member_devices_seeded: false,
         owner_vault_sealed: false,
-        accept_incoming_sends: false,
         ct_log_notice_shown: false,
         pending_restored_member_ids: std::collections::BTreeMap::new(),
         gmk: None,

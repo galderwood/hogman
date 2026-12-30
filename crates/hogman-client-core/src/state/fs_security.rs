@@ -1668,6 +1668,54 @@ pub(crate) fn rename_replace_atomic(src: &Path, dst: &Path) -> std::io::Result<(
     }
 }
 
+/// Validates `path` against strict no-follow / no-reparse-point directory confinement rules
+/// (rejecting root, home dir, system dirs, dot-prefixed segments, symlinks/junctions, and
+/// every entry in `forbidden_folder_roots`) and returns the already-opened directory handle.
+pub fn open_validated_folder_file(
+    path: &Path,
+    forbidden_folder_roots: Vec<PathBuf>,
+) -> Result<std::fs::File> {
+    let policy = hogman_net::target_validation::TargetValidationPolicy::default()
+        .with_forbidden_folder_roots(forbidden_folder_roots);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        hogman_net::target_validation::open_validated_folder_file_with_home(
+            path,
+            &policy,
+            home.as_deref(),
+            |p| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(unix_o_nofollow() | unix_o_nonblock())
+                    .open(p)
+            },
+        )
+        .map_err(|err| CliError::Config(err.to_string()))
+    }
+    #[cfg(windows)]
+    {
+        let home = hogman_net::target_validation::default_user_home_dir();
+        hogman_net::target_validation::open_validated_folder_file_with_home(
+            path,
+            &policy,
+            home.as_deref(),
+            hogman_net::target_validation::open_windows_folder_nofollow,
+        )
+        .map_err(|err| CliError::Config(err.to_string()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, policy);
+        Err(CliError::Config(
+            "folder validation is not supported on this platform".to_owned(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod rename_retry_tests {
     use super::*;

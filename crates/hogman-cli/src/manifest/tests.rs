@@ -568,13 +568,10 @@ allow_peers = ["@alice/laptop"]
 
 #[test]
 fn windows_phase0_platform_constraints_fail_closed_for_listeners_dials_folders_and_unix_shares() {
-    // Web, folder shares, accept_incoming_sends, loopback TCP/UDP listeners, and loopback TCP
+    // Web, folder shares, loopback TCP/UDP listeners, and loopback TCP
     // connects are all permitted on Windows (`I-156`).
     let supported_windows = parse_manifest_bytes(
         br#"version = 1
-[pens.homelab]
-accept_incoming_sends = true
-
 [pens.homelab.shares.app]
 target = "http://127.0.0.1:8080"
 direct_only = true
@@ -599,7 +596,7 @@ bind = "127.0.0.1:15432"
     )
     .unwrap();
     validate_platform_constraints(&supported_windows, &["homelab".to_owned()], true).expect(
-        "web, folder, accept_incoming_sends, TCP/UDP listeners, and TCP connects must be permitted on Windows",
+        "web, folder, TCP/UDP listeners, and TCP connects must be permitted on Windows",
     );
 
     // Unix-socket listener targets (`/path.sock`) MUST remain rejected on Windows.
@@ -1831,94 +1828,6 @@ target = "http://192.168.1.40:8080"
             "expected migration hint naming {bad_key:?}, got: {err}"
         );
     }
-}
-
-#[tokio::test]
-async fn manifest_accept_incoming_sends_round_trip_and_owner_vault_elevation_gate() {
-    let mut fx = ManifestFixture::start().await;
-    let pen = fx.add_pen("homelab", false).await;
-    let gid = pen.group_id;
-    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
-
-    // 1. Mark local device as holding an HGO1 owner vault for this pen.
-    let keys_dir = fx.state_dir.join("keys");
-    std::fs::create_dir_all(&keys_dir).unwrap();
-    std::fs::write(
-        keys_dir.join(format!("owner-vault-{}.key", gid.to_hex())),
-        b"HGO1sealed-test",
-    )
-    .unwrap();
-
-    // 2. Enabling `accept_incoming_sends = true` non-interactively without `--allow-unsafe`
-    //    MUST fail closed on all platforms (elevation gate)!
-    let enable_toml = fx.write_manifest(
-        "send_enable.toml",
-        "version = 1\n[pens.homelab]\naccept_incoming_sends = true\n",
-    );
-    let mut io = MockPromptIo::non_tty();
-    let err = apply_manifest_with_io(
-        &fx.state_dir,
-        &keychain,
-        &ApplyOptions {
-            file: Some(enable_toml.clone()),
-            yes: true,
-            allow_unsafe: false,
-            offline: true,
-            allow_insecure_http: true,
-            ..Default::default()
-        },
-        &mut io,
-    )
-    .await
-    .expect_err("accept_incoming_sends false->true must fail closed");
-    assert!(
-        err.to_string().contains("accept_incoming_sends"),
-        "expected accept_incoming_sends error, got: {err}"
-    );
-
-    // 3. With `--yes --allow-unsafe`, apply succeeds on BOTH Unix and Windows even on a non-host
-    //    device (`is_host = false`) and round-trips cleanly through `hogman export`!
-    let report = apply_manifest_with_io(
-        &fx.state_dir,
-        &keychain,
-        &ApplyOptions {
-            file: Some(enable_toml),
-            yes: true,
-            allow_unsafe: true,
-            offline: true,
-            allow_insecure_http: true,
-            ..Default::default()
-        },
-        &mut io,
-    )
-    .await
-    .expect("apply accept_incoming_sends with --allow-unsafe");
-    assert!(!report.has_failure());
-
-    let store = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
-    assert!(store.get_pen(&gid).unwrap().accept_incoming_sends);
-
-    let exported = export_manifest(
-        &fx.state_dir,
-        &ExportOptions {
-            pen: Some("homelab".to_owned()),
-            out_file: None,
-        },
-    )
-    .expect("export accept_incoming_sends");
-    assert!(
-        exported.toml.contains("accept_incoming_sends = true"),
-        "exported TOML must include accept_incoming_sends = true:\n{}",
-        exported.toml
-    );
-
-    // 4. Windows platform constraint gate permits `accept_incoming_sends = true` (`I-156`).
-    crate::manifest::validate::validate_platform_constraints(
-        &exported.manifest,
-        &["homelab".to_owned()],
-        true,
-    )
-    .expect("Windows manifest validation must permit accept_incoming_sends = true");
 }
 
 #[tokio::test]

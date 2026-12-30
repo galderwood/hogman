@@ -468,7 +468,7 @@ pub struct SendArgs {
     #[arg(
         long,
         hide = true,
-        default_value_t = crate::send::DEFAULT_OFFER_TIMEOUT_SECS,
+        default_value_t = hogman_send::DEFAULT_OFFER_TIMEOUT_SECS,
         value_parser = clap::value_parser!(u64).range(5..=600)
     )]
     pub timeout: u64,
@@ -508,26 +508,12 @@ pub enum ReceiveCommand {
         dir: Option<PathBuf>,
     },
 
-    /// Explicitly decline a pending incoming transfer offer and activate a 30s sender cooldown.
+    /// Explicitly decline a pending incoming transfer offer and wipe it from the local inbox.
     Decline {
         /// 32-hex transfer ID (or unambiguous >= 8-hex prefix) to decline.
         #[arg(value_name = "TRANSFER_ID")]
         transfer_id: String,
 
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long, value_name = "SLUG")]
-        pen: Option<String>,
-    },
-
-    /// Enable persistent always-on background file receiving (`accept_incoming_sends = true`) for a pen.
-    Enable {
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long, value_name = "SLUG")]
-        pen: Option<String>,
-    },
-
-    /// Disable persistent always-on background file receiving (`accept_incoming_sends = false`) for a pen.
-    Disable {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long, value_name = "SLUG")]
         pen: Option<String>,
@@ -568,7 +554,7 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub yes: bool,
 
-    /// Authorize newly introduced or retargeted security elevations (sensitive-port listeners, loopback `http_identity`, or `accept_incoming_sends` on an owner-vault machine).
+    /// Authorize newly introduced or retargeted security elevations (sensitive-port listeners or loopback `http_identity`).
     #[arg(long, hide = true)]
     pub allow_unsafe: bool,
 

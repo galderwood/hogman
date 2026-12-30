@@ -186,7 +186,7 @@ pub struct EmbeddedHostdOptions {
     /// `endpoint.endpoint().accept()` and `endpoint.set_alpns(...)`. `HostdServer` publishes
     /// its desired hosting ALPNs via [`HostdServer::subscribe_hosting_alpns`] and runs only
     /// its control/ACME/revocation loop without racing `accept()` or wiping non-hosting ALPNs
-    /// such as `ALPN_SEND`.
+    /// such as ephemeral `ALPN_STREAM` listeners.
     ///
     /// Defaults to `false` so standalone `--temp` listeners and embedded tests keep
     /// their self-contained accept loop unchanged.
@@ -635,7 +635,7 @@ impl HostdServer {
     /// When running under an external daemon-owned inbound router
     /// (`external_inbound_router = true`), publishes the updated hosting ALPNs via
     /// [`Self::subscribe_hosting_alpns`] without mutating `endpoint.set_alpns(...)` directly
-    /// so non-hosting ALPNs (such as `ALPN_SEND`) are preserved atomically.
+    /// so non-hosting ALPNs (such as ephemeral `ALPN_STREAM` listeners) are preserved atomically.
     ///
     /// Fails closed to an empty ALPN list if this server has been stopped, quarantined,
     /// or failed closed due to an unverified authority state.
@@ -1384,7 +1384,7 @@ impl HostdServer {
         let alpn = conn.alpn().to_vec();
         // Defense in depth: drop any connection whose negotiated ALPN is no longer in the
         // endpoint's active ALPN list (or desired hosting ALPNs when running under an external
-        // inbound router, covering handshakes racing host teardown while `ALPN_SEND` stays on).
+        // inbound router, covering handshakes racing host teardown while ephemeral streams stay on).
         let alpn_allowed = if self.external_inbound_router {
             self.desired_hosting_alpns()
                 .iter()

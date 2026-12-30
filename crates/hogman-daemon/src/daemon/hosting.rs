@@ -245,7 +245,7 @@ pub(super) async fn clear_pen_acme_certs_on_disk(state_dir: &Path, group_id: &Gr
 
 /// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`],
 /// outbound [`crate::blind_proxy::BlindConnectProxy`], and [`PenInboundRouter`] (including any
-/// active `ALPN_SEND` transfer) alive (`G2`).
+/// active ephemeral `ALPN_STREAM` transfer) alive (`G2`).
 pub(super) async fn stop_embedded_host(
     mut host: EmbeddedHostHandle,
     self_dial_slot: &SelfDialSlot,
@@ -1073,8 +1073,8 @@ impl DaemonInner {
 
         let state_dir = self.config.state_dir.clone();
         let gid = *group_id;
-        let (shares_file, streams_file, connects_file, accept_incoming_sends) = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<(LocalSharesFile, LocalStreamsFile, LocalConnectsFile, bool)> {
+        let (shares_file, streams_file, connects_file) = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(LocalSharesFile, LocalStreamsFile, LocalConnectsFile)> {
                 let shares_path = ops::default_shares_file_path(&state_dir, &gid);
                 let streams_path = ops::default_streams_file_path(&state_dir, &gid);
                 let connects_path = default_connects_file_path(&state_dir, &gid);
@@ -1084,11 +1084,7 @@ impl DaemonInner {
                     .unwrap_or_default();
                 let connects = LocalConnectsFile::load_from_file_optional(&connects_path)?
                     .unwrap_or_default();
-                let accept_sends = ClientStore::open_readonly(state_dir)
-                    .ok()
-                    .and_then(|s| s.get_pen(&gid).map(|r| r.accept_incoming_sends))
-                    .unwrap_or(false);
-                Ok((shares, streams, connects, accept_sends))
+                Ok((shares, streams, connects))
             },
         )
         .await
@@ -1132,13 +1128,6 @@ impl DaemonInner {
                 .await?;
             if !shares_file.shares.is_empty() {
                 self.reconcile_stream_host_for_pen(group_id).await;
-            }
-        }
-        if let Some(router) = inbound_router_opt {
-            let _ = router.set_send_persistent_enabled(accept_incoming_sends);
-            #[cfg(unix)]
-            if !accept_incoming_sends {
-                self.transfer_manager.clear_pending_offers_for_pen(group_id);
             }
         }
 

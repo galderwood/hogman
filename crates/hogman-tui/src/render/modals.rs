@@ -14,7 +14,7 @@ use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::{escape_live_input_preserving_spaces, sanitize_single_line};
 use super::super::state::{
     ActiveDoorView, ComposeField, ComposeMode, DoorTtlPreset, ModalInput, ModalState,
-    NewShareField, SecretModalInput, TuiState, format_send_peer_label, format_transfer_bytes,
+    NewShareField, SecretModalInput, TuiState,
 };
 use super::super::theme::Theme;
 use super::{
@@ -349,12 +349,6 @@ pub(super) fn render_modal(
             theme.warn(),
             70,
             13,
-        ),
-        ModalState::AcceptIncomingSend { pen_slug, .. } => (
-            format!(" Incoming P2P Send · {} ", sanitize_single_line(pen_slug)),
-            theme.warn(),
-            78,
-            17,
         ),
         ModalState::Help => (
             " hogman vt100 · Keybindings (lazygit layout) ".to_owned(),
@@ -1271,86 +1265,6 @@ pub(super) fn render_modal(
                 Span::styled(" Cancel", theme.dim()),
             ]));
         }
-        ModalState::AcceptIncomingSend {
-            short_id,
-            sender_handle,
-            sender_device,
-            sender_fingerprint,
-            root_name,
-            kind,
-            file_count,
-            total_bytes,
-            dest_preview,
-            dest_dir,
-            dest_error,
-            expires_at_unix,
-            error,
-            ..
-        } => {
-            let sender_label = format!(
-                "{} [{}]",
-                format_send_peer_label(sender_handle, sender_device),
-                sanitize_single_line(sender_fingerprint),
-            );
-            let safe_root = sanitize_single_line(root_name);
-            let rem = format_remaining_ttl(*expires_at_unix, crate::ops::unix_now_secs());
-            let kind_summary = if kind == "folder" {
-                format!(
-                    "Folder ({file_count} file(s), {}, {rem})",
-                    format_transfer_bytes(*total_bytes),
-                )
-            } else {
-                format!("File ({}, {rem})", format_transfer_bytes(*total_bytes))
-            };
-            body.push_kv("From:", sender_label, theme.bright(), theme);
-            body.push_kv("Item:", safe_root, theme.bright(), theme);
-            body.push_kv("Kind:", kind_summary, theme.base(), theme);
-            body.push_kv(
-                "Save to:",
-                sanitize_single_line(dest_preview),
-                if dest_error.is_none() {
-                    theme.ok()
-                } else {
-                    theme.err_text()
-                },
-                theme,
-            );
-            if let Some(derr) = dest_error {
-                body.push_wrapped(Line::from(Span::styled(
-                    sanitize_single_line(derr),
-                    theme.err_text(),
-                )));
-            }
-            body.push_kv(
-                "Transport:",
-                "Direct P2P UDP (reveals public IP/UDP port; zero bytes relayed)",
-                theme.dim(),
-                theme,
-            );
-            body.push_blank();
-            let mut action_spans = Vec::new();
-            if debouncing {
-                action_spans.push(Span::styled("[Enter]", theme.dim()));
-                action_spans.push(Span::styled(" Wait 500ms...   ", theme.dim()));
-            } else if dest_dir.is_some() {
-                action_spans.push(Span::styled("[Enter]", theme.bar()));
-                action_spans.push(Span::styled(" Accept & Save   ", theme.base()));
-            }
-            action_spans.push(Span::styled("[d]", theme.warn()));
-            action_spans.push(Span::styled(" Decline   ", theme.base()));
-            action_spans.push(Span::styled("[Esc]", theme.dim()));
-            action_spans.push(Span::styled(" Keep pending", theme.dim()));
-            body.push_wrapped(Line::from(action_spans));
-            body.push_error(error.as_deref(), theme);
-            body.push_blank();
-            body.push_wrapped(Line::from(Span::styled(
-                format!(
-                    "Different folder? Press Esc and run: hogman receive {} --dir <path>",
-                    sanitize_single_line(short_id),
-                ),
-                theme.dim(),
-            )));
-        }
         ModalState::Help => {
             let rows = [
                 ("1-4 / Tab / S-Tab", "Focus left panels ([1]..[4])"),
@@ -1363,10 +1277,10 @@ pub(super) fn render_modal(
                     "Switch right tab (Details / Messages / Activity)",
                 ),
                 ("Ctrl-U/D, J/K, PgUp/Dn", "Scroll right pane"),
-                ("o / c", "Open PO Box door / Close door or cancel [XFR]"),
+                ("o / c", "Open PO Box door / Close active door"),
                 (
                     "a / Enter in [4]",
-                    "Review knock / incoming send [SND] / device-add",
+                    "Review knock or device-add request",
                 ),
                 ("Enter / Space", "Expand/collapse member in [2] / inspect"),
                 ("x / d", "Kick member/device ([2]) / Remove share ([3])"),

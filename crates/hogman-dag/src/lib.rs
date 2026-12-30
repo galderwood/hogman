@@ -247,3 +247,36 @@ pub use crate::voucher::{
     canonical_admission_voucher_message, decode_ed25519_spki_pem_bundle, encode_ed25519_spki_pem,
     sign_admission_voucher,
 };
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::test_support::lock_boundary::LockGraph;
+
+    /// Pure decision-core invariant: `hogman-dag` must stay strictly zero-I/O and never depend
+    /// (directly or transitively) on async runtimes, networking/HTTP stacks, OS filesystem
+    /// confinement crates, or platform process helpers.
+    #[test]
+    fn dag_purity_crate_boundary_forbids_runtime_network_and_fs_crates() {
+        const FORBIDDEN: &[&str] = &[
+            "tokio",
+            "iroh",
+            "reqwest",
+            "hyper",
+            "axum",
+            "cap-std",
+            "tempfile",
+            "hogman-darwin-proc",
+            "hogman-win-proc",
+        ];
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, FORBIDDEN);
+
+        if let Some(lock) = LockGraph::from_manifest_dir(manifest_dir) {
+            lock.assert_workspace_allowlist("hogman-dag", &["hogman-dag"]);
+            lock.assert_forbidden_transitive("hogman-dag", FORBIDDEN);
+        }
+    }
+}

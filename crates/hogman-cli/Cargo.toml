@@ -69,8 +69,6 @@ ciborium.workspace = true
 futures-util.workspace = true
 hogman-acme.workspace = true
 hogman-cli = { path = ".", features = ["test-support"] }
-hogman-client-ops = { workspace = true, features = ["test-support"] }
-hogman-daemon = { workspace = true, features = ["test-support"] }
 hogman-test-support.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

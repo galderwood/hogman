@@ -232,18 +232,6 @@ pub fn wipe_pen_local_state(
         .remove_pen_and_run_locked(&gid, |remaining_pens, removed_rec, root_dir| {
             let mut first_keychain_err: Option<anyhow::Error> = None;
 
-            // Explicitly zero-wipe wakes.json BEFORE `wipe_dir_regular_files_and_remove`'s
-            // 4096-entry directory traversal budget so a crowded `pens/<gid>/` directory can
-            // never starve webhook credential erasure.
-            if let Err(err) = crate::state::wipe_pen_wakes_file_locked(root_dir, &gid) {
-                warn!(
-                    group_id = %gid_hex,
-                    %err,
-                    "failed wiping pen wakes.json during local pen wipe"
-                );
-                first_keychain_err = Some(err.into());
-            }
-
             // Securely wipe <state_dir>/pens/<gid_hex>/ and remove the directory.
             let pen_dir = root_dir.join("pens").join(&gid_hex);
             let mut budget = MAX_WIPE_ENTRIES;

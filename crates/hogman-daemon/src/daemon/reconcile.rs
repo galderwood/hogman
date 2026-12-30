@@ -33,7 +33,7 @@ use crate::state::{
 use super::api_dial_adapter::ApiDialPool;
 use super::autorenew::run_autorenew_pass_for_pen;
 use super::connects::ConnectSupervisor;
-use super::events::{DaemonEvent, PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
+use super::events::{PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
 use super::hosting::{
     SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
     merge_local_hosted_shares_for_self_dial, stop_embedded_host,
@@ -56,7 +56,6 @@ struct PenSnapshotFromDisk {
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
     resolved_connect_services: Vec<ResolvedConnectService>,
-    revoked_published_wakers: Vec<crate::state::RevokedPublishedWaker>,
     authority_log_error: bool,
     master_seed: Option<Zeroizing<[u8; 32]>>,
 }
@@ -233,7 +232,6 @@ impl DaemonInner {
                         authority_routes,
                         resolved_shares,
                         resolved_connect_services,
-                        revoked_published_wakers,
                         authority_log_error,
                     ) = match authority_cache.get_or_load_readonly(&store, &rec) {
                         Ok(Some(st)) => {
@@ -259,30 +257,17 @@ impl DaemonInner {
                             );
                             let connect_services =
                                 ops::resolve_effective_connect_services(&st, &rec);
-                            let revoked_wakers =
-                                if matches!(rec.status, PenLifecycleStatus::Active) {
-                                    crate::state::detect_revoked_published_wakers_readonly(
-                                        &state_dir,
-                                        &rec.group_id,
-                                        &st,
-                                    )
-                                    .unwrap_or_default()
-                                } else {
-                                    Vec::new()
-                                };
                             (
                                 Some((*st).clone()),
                                 routes,
                                 shares,
                                 connect_services,
-                                revoked_wakers,
                                 false,
                             )
                         }
                         Ok(None) => (
                             None,
                             VerifiedAuthorityRoutes::default(),
-                            Vec::new(),
                             Vec::new(),
                             Vec::new(),
                             false,
@@ -297,7 +282,6 @@ impl DaemonInner {
                             (
                                 None,
                                 VerifiedAuthorityRoutes::default(),
-                                Vec::new(),
                                 Vec::new(),
                                 Vec::new(),
                                 true,
@@ -316,7 +300,6 @@ impl DaemonInner {
                         authority_routes,
                         resolved_shares,
                         resolved_connect_services,
-                        revoked_published_wakers,
                         authority_log_error,
                         master_seed: pen_master_seed,
                     });
@@ -396,11 +379,6 @@ impl DaemonInner {
 
             // Pen is now active with GMK: stop any pending-join poller cleanly.
             self.stop_pending_join_task(&gid);
-            self.emit_wake_rotation_required_events(
-                gid,
-                &item.rec.pen_slug,
-                &item.revoked_published_wakers,
-            );
 
             let Some(master_seed) = item.master_seed else {
                 warn!(
@@ -681,47 +659,6 @@ impl DaemonInner {
         if let Some(slug) = pen_slug {
             self.event_bus
                 .publish(pen_revoked_event(slug, group_id, reason));
-        }
-    }
-
-    pub(super) fn emit_wake_rotation_required_events(
-        &self,
-        group_id: GroupId,
-        pen_slug: &str,
-        revoked_wakers: &[crate::state::RevokedPublishedWaker],
-    ) {
-        for rw in revoked_wakers {
-            let key = (
-                group_id,
-                rw.waker_device_pubkey_hex.clone(),
-                rw.url_host.clone(),
-                rw.config_seq,
-            );
-            let should_emit = {
-                let mut emitted = self
-                    .emitted_wake_rotation_warnings
-                    .lock()
-                    .expect("emitted_wake_rotation_warnings lock poisoned");
-                emitted.insert(key)
-            };
-            if should_emit {
-                let prefix_len = rw.waker_device_pubkey_hex.len().min(12);
-                warn!(
-                    pen = %pen_slug,
-                    group_id = %group_id.to_hex(),
-                    waker_prefix = %&rw.waker_device_pubkey_hex[..prefix_len],
-                    url_host = %rw.url_host,
-                    config_seq = rw.config_seq,
-                    "WARNING: previously authorized waker was revoked; rotate wake hook credentials and re-run 'hogman wake publish' for remaining wakers"
-                );
-                self.event_bus.publish(DaemonEvent::WakeRotationRequired {
-                    pen: pen_slug.to_owned(),
-                    group_id: group_id.to_hex(),
-                    waker_peer_id: rw.waker_device_pubkey_hex.clone(),
-                    url_host: rw.url_host.clone(),
-                    config_seq: rw.config_seq,
-                });
-            }
         }
     }
 
@@ -1690,11 +1627,6 @@ impl DaemonInner {
                 }
             }
             self.update_and_emit_pen_events(group_id, next_event_snap);
-            self.emit_wake_rotation_required_events(
-                group_id,
-                &rec.pen_slug,
-                &outcome.revoked_published_wakers,
-            );
             if let Some(new_relays) = relay_sync_target
                 && let Err(err) = self
                     .endpoint_mgr
@@ -1770,13 +1702,6 @@ impl DaemonInner {
         deactivate_endpoint: bool,
         from_sync_task: bool,
     ) -> (Option<Arc<ManagedPenEndpoint>>, Vec<u16>) {
-        // Cancel all queued/armed/in-flight wake dispatches for this pen and clear its
-        // deduplicated rotation-warning cache so re-enrollment re-emits cleanly.
-        self.wake_dispatcher.cancel_pen(group_id);
-        if let Ok(mut emitted) = self.emitted_wake_rotation_warnings.lock() {
-            emitted.retain(|(gid, _, _, _)| gid != group_id);
-        }
-
         // Atomically advance the per-pen teardown generation fence while removing any active
         // RunningPen so a concurrent `start_pen_runtime` cannot commit after teardown begins.
         // Never acquires `reconcile_lock`, `hosting_lock`, or `store_lock` (deadlock-free from revocation monitor).

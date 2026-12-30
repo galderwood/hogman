@@ -24,7 +24,7 @@ use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, format_revoked_published_waker_warning, note_implicit_pen};
+use super::{CliContext, note_implicit_pen};
 
 const MAX_ATOMIC_KICK_DEVICES: usize = MAX_ADDITIONAL_REVOKE_DEVICES + 1;
 
@@ -216,15 +216,6 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         ctx.allow_insecure_http,
     )
     .await?;
-
-    for rw in &out.revoked_published_wakers {
-        let handle_device = selected
-            .iter()
-            .find(|c| c.device_pubkey.to_hex() == rw.waker_device_pubkey_hex)
-            .and_then(|c| Some((c.handle.as_deref()?, c.device_name.as_deref()?)));
-        let warning = format_revoked_published_waker_warning(rw, handle_device);
-        io.write_prompt(&format!("{warning}\n"))?;
-    }
 
     if ctx.json {
         if out.revoked_devices.len() == 1 {

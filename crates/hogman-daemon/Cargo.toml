@@ -13,12 +13,8 @@ workspace = true
 
 # Strictly NO `dev-client` feature (`RT-12a` / `D-117`): reads compile-time channel flags
 # directly from `hogman_client_core::dev_guard::IS_DEV_CLIENT`.
-#
-# `test-support` gates test-only hooks (`DaemonRuntime::start_with_wake_executor`) so production
-# builds of `hogman-daemon` cannot bypass the SSRF-hardened `LiveWakeHttpExecutor`.
 [features]
 default = []
-test-support = []
 
 [dependencies]
 anyhow.workspace = true

@@ -27,14 +27,11 @@ pub(crate) mod style;
 mod sync;
 mod terminal;
 mod update;
-pub(crate) mod wake;
 
 #[cfg(test)]
 pub(crate) mod ops_cli_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod wake_tests;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -59,7 +56,6 @@ pub use args::{
     ConnectCommand, ExportArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
     ListenArgs, ListenCommand, MemberCommand, MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs,
     ReceiveCommand, RecoverArgs, SendArgs, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
-    WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -95,42 +91,6 @@ pub use hogman_client_core::dev_guard::{
 };
 #[cfg(test)]
 use hogman_client_core::dev_guard::resolve_default_state_dir;
-
-/// Formats the canonical Design v2.1 §4.2 operator warning for a revoked previously authorized
-/// wake publisher (`stderr` only; every string sanitized through [`sanitize_cli_display`]).
-pub(crate) fn format_revoked_published_waker_warning(
-    waker: &crate::state::RevokedPublishedWaker,
-    handle_device: Option<(&str, &str)>,
-) -> String {
-    let short_hex: String = waker.waker_device_pubkey_hex.chars().take(12).collect();
-    let safe_short = sanitize_cli_display(&short_hex);
-    let safe_host = sanitize_cli_display(&waker.url_host);
-    let label = match handle_device {
-        Some((handle, device_name)) => format!(
-            "@{}/{} ({safe_short})",
-            sanitize_cli_display(handle),
-            sanitize_cli_display(device_name),
-        ),
-        None => safe_short,
-    };
-    format!(
-        "WARNING: Previously authorized waker {label} was revoked. Because it already decrypted your wake hook, rotate the trigger URL / bearer token at {safe_host} and re-run 'hogman wake publish' for remaining wakers."
-    )
-}
-
-/// Resolves an optional `@handle/device` from `dir` and delegates to
-/// [`format_revoked_published_waker_warning`].
-pub(crate) fn format_revoked_published_waker_warning_with_dir(
-    waker: &crate::state::RevokedPublishedWaker,
-    dir: Option<&hogman_dag::DirectorySnapshot>,
-) -> String {
-    let handle_device = dir.and_then(|d| {
-        let pk = hogman_dag::Ed25519PublicKey::from_hex(&waker.waker_device_pubkey_hex).ok()?;
-        let profile = d.members.get(&pk)?;
-        Some((profile.handle.as_str(), profile.device_name.as_str()))
-    });
-    format_revoked_published_waker_warning(waker, handle_device)
-}
 
 pub(crate) struct CliContext {
     pub(crate) state_dir: PathBuf,
@@ -556,7 +516,6 @@ fn dispatch_cli_command(
                 }) => pobox::run_inbox_delete(&ctx, pen, sender, msg_id).await,
             }
         }),
-        Commands::Wake { action } => Box::pin(async move { wake::run_wake(&ctx, action).await }),
         Commands::Sync {
             group_id,
             pen,

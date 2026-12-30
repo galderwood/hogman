@@ -444,14 +444,12 @@ pub async fn execute_pen_delete(
         },
         |_updated_rec, root_dir| {
             let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
-            let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id);
             crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                 root_dir,
                 &pen_slug_for_clear,
                 allow_insecure_http,
             );
-            delete_res?;
-            wakes_res
+            delete_res
         },
     )?;
 

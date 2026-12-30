@@ -21,9 +21,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::pobox::{
     DirectEnvelope, MAX_AGENT_RESULT_BYTES, MAX_SECRET_DROP_BYTES, MAX_TEXT_MESSAGE_BYTES,
-    MAX_WAKE_CONFIG_BYTES, MailBody, MailScope, POBOX_ID_LEN, POBOX_TTL_SECS, POBOX_VERSION,
-    ShoutEnvelope, SignedMailPayload, SignedWakeConfig, open_direct_mail, open_shout_mail,
-    seal_direct_mail, seal_shout_mail,
+    MailBody, MailScope, POBOX_ID_LEN, POBOX_TTL_SECS, POBOX_VERSION, ShoutEnvelope,
+    SignedMailPayload, open_direct_mail, open_shout_mail, seal_direct_mail, seal_shout_mail,
 };
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
@@ -39,10 +38,10 @@ pub use hogman_client_core::pobox_query::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AgentResultEnvelope, ClientStore, HotKeychainStore, InboxEntry, InboxKind, PendingInboxMessage,
-    PoboxReplayCache, WakeBindingState, WakeIngestResult, delete_sealed_secret, get_shout_cursor,
-    ingest_signed_wake_config_atomic, read_sealed_secret, record_and_append_inbox_batch_atomic,
-    record_and_store_agent_result_atomic, record_and_store_sealed_secret_atomic,
-    record_last_direct_poll_unix_atomic, sweep_expired_agent_results, sweep_expired_sealed_secrets,
+    PoboxReplayCache, delete_sealed_secret, get_shout_cursor, read_sealed_secret,
+    record_and_append_inbox_batch_atomic, record_and_store_agent_result_atomic,
+    record_and_store_sealed_secret_atomic, record_last_direct_poll_unix_atomic,
+    sweep_expired_agent_results, sweep_expired_sealed_secrets,
 };
 
 /// Hydrates and verifies the latest encrypted directory snapshot for PO Box commands.
@@ -79,7 +78,6 @@ impl ZeroizingDirectPayload {
         match &mut self.0.body {
             MailBody::SecretDrop(bytes)
             | MailBody::AgentResult(bytes)
-            | MailBody::WakeConfig(bytes)
             | MailBody::SendOffer(bytes)
             | MailBody::SendDecision(bytes) => bytes.zeroize(),
             MailBody::TextMessage(text) => text.zeroize(),
@@ -110,7 +108,6 @@ impl Drop for ZeroizingDirectPayload {
             debug_assert!(match &self.0.body {
                 MailBody::SecretDrop(b)
                 | MailBody::AgentResult(b)
-                | MailBody::WakeConfig(b)
                 | MailBody::SendOffer(b)
                 | MailBody::SendDecision(b) => b.is_empty(),
                 MailBody::TextMessage(s) => s.is_empty(),
@@ -188,24 +185,6 @@ pub struct CommittedShoutMessage {
     pub received_at_unix: i64,
 }
 
-/// Secret-free metadata record of a newly applied `SignedWakeConfig` from [`sync_direct_inbox`].
-///
-/// Kept strictly separate from [`SyncDirectOutcome::committed`] so `api.sock` `/v1/events`
-/// never observes wake configuration updates (`#5608`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommittedWakeConfigUpdate {
-    pub msg_id_hex: String,
-    pub bot_peer_id: String,
-    pub config_seq: u64,
-    pub previous_state: Option<WakeBindingState>,
-    pub new_state: WakeBindingState,
-    pub url_host: Option<String>,
-    pub path_fp: Option<String>,
-    pub path_changed: bool,
-    pub is_clear: bool,
-    pub received_at_unix: i64,
-}
-
 /// Summary counters returned by [`sync_direct_inbox`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncDirectOutcome {
@@ -213,7 +192,6 @@ pub struct SyncDirectOutcome {
     pub accepted_text: usize,
     pub accepted_secrets: usize,
     pub accepted_agent_results: usize,
-    pub accepted_wake_configs: usize,
     /// Authenticated `v0.2.16+` async send envelopes (`SendOffer` / `SendDecision`) received on
     /// `v0.2.15`, recorded in replay cache, and ACKed without modifying inbox or events.
     pub ignored_future_send_envelopes: usize,
@@ -222,10 +200,8 @@ pub struct SyncDirectOutcome {
     pub acked: u64,
     pub swept_secrets: usize,
     /// Metadata-only records for every newly committed direct message (never duplicates,
-    /// NEVER `WakeConfig` updates, and NEVER ignored `v0.2.16+` async send envelopes).
+    /// and NEVER ignored `v0.2.16+` async send envelopes).
     pub committed: Vec<CommittedDirectMessage>,
-    /// Secret-free metadata records for every newly applied `WakeConfig` update.
-    pub wake_updates: Vec<CommittedWakeConfigUpdate>,
 }
 
 /// Summary counters returned by [`sync_shouts`].
@@ -663,15 +639,6 @@ fn validate_direct_body(body: &MailBody) -> anyhow::Result<()> {
         MailBody::DeviceAddRequest(_) => {
             bail!("DeviceAddRequest is forbidden on the direct mail lane")
         }
-        MailBody::WakeConfig(b) => {
-            if b.is_empty() || b.len() > MAX_WAKE_CONFIG_BYTES {
-                bail!(
-                    "WakeConfig length ({} bytes) must be in 1..={MAX_WAKE_CONFIG_BYTES} bytes (never truncated)",
-                    b.len()
-                );
-            }
-            Ok(())
-        }
         MailBody::SendOffer(_) | MailBody::SendDecision(_) => {
             bail!(
                 "MailBody::SendOffer and MailBody::SendDecision emission is disabled in v0.2.15 (reader-only prep for v0.2.16)"
@@ -765,7 +732,7 @@ async fn send_direct_to_targets(
 /// to either every active non-revoked device of a member handle (`RecipientTarget::Handle`)
 /// or a single verified active device (`RecipientTarget::Device`), in batches of `<= 32`.
 ///
-/// `MailBody::AgentResult` and `MailBody::WakeConfig` strictly require `RecipientTarget::Device`
+/// `MailBody::AgentResult` strictly requires `RecipientTarget::Device`
 /// (zero `@handle` fan-out).
 /// Partial success is returned explicitly in [`SendDirectOutcome`]. Never truncates oversize
 /// payloads and never logs message bodies or secrets.
@@ -780,11 +747,9 @@ pub async fn send_direct_message(
 ) -> anyhow::Result<SendDirectOutcome> {
     validate_direct_body(&body)?;
     let target = recipient.into();
-    if matches!(body, MailBody::AgentResult(_) | MailBody::WakeConfig(_))
-        && matches!(target, RecipientTarget::Handle(_))
-    {
+    if matches!(body, MailBody::AgentResult(_)) && matches!(target, RecipientTarget::Handle(_)) {
         bail!(
-            "MailBody::AgentResult and MailBody::WakeConfig require single-device targeting (RecipientTarget::Device); @handle fan-out is forbidden"
+            "MailBody::AgentResult requires single-device targeting (RecipientTarget::Device); @handle fan-out is forbidden"
         );
     }
     let targets = match target {
@@ -993,81 +958,6 @@ pub async fn sync_direct_inbox(
             continue;
         }
 
-        if matches!(payload.body, MailBody::WakeConfig(_)) {
-            let parsed_cfg =
-                SignedWakeConfig::open_from_direct_mail(&payload, &my_device_pk, now_unix);
-            // Immediately drop `payload` to zeroize `MailBody::WakeConfig(bytes)` before disk I/O.
-            drop(payload);
-            let cfg = match parsed_cfg {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::warn!(
-                        msg_id = %hex::encode(env.msg_id),
-                        reason = %err,
-                        "rejecting invalid WakeConfig direct PO Box envelope"
-                    );
-                    outcome.rejected += 1;
-                    continue;
-                }
-            };
-            match ingest_signed_wake_config_atomic(
-                store.root_dir(),
-                &group_id,
-                sender_pk_bytes,
-                env.msg_id,
-                sent_at_unix,
-                now_unix,
-                &cfg,
-            )? {
-                WakeIngestResult::Applied(applied) => {
-                    outcome.accepted_wake_configs += 1;
-                    outcome.wake_updates.push(CommittedWakeConfigUpdate {
-                        msg_id_hex: hex::encode(env.msg_id),
-                        bot_peer_id: applied.bot_device_pubkey_hex,
-                        config_seq: applied.config_seq,
-                        previous_state: applied.previous_state,
-                        new_state: applied.new_state,
-                        url_host: applied.url_host,
-                        path_fp: applied.path_fp,
-                        path_changed: applied.path_changed,
-                        is_clear: applied.is_clear,
-                        received_at_unix: now_unix,
-                    });
-                    // CRITICAL (#5608): NEVER push WakeConfig updates into `outcome.committed`.
-                    ack_ids.push(env.msg_id);
-                }
-                WakeIngestResult::Duplicate => {
-                    outcome.duplicates_acked += 1;
-                    ack_ids.push(env.msg_id);
-                }
-                WakeIngestResult::RejectedStaleSeq => {
-                    tracing::warn!(
-                        msg_id = %hex::encode(env.msg_id),
-                        reason = "stale_config_seq",
-                        "rejecting WakeConfig direct PO Box envelope"
-                    );
-                    outcome.rejected += 1;
-                }
-                WakeIngestResult::RejectedLocalManualConflict => {
-                    tracing::warn!(
-                        msg_id = %hex::encode(env.msg_id),
-                        reason = "local_manual_conflict",
-                        "rejecting WakeConfig direct PO Box envelope"
-                    );
-                    outcome.rejected += 1;
-                }
-                WakeIngestResult::RejectedInvalid(reason) => {
-                    tracing::warn!(
-                        msg_id = %hex::encode(env.msg_id),
-                        %reason,
-                        "rejecting WakeConfig direct PO Box envelope"
-                    );
-                    outcome.rejected += 1;
-                }
-            }
-            continue;
-        }
-
         match &mut payload.body {
             MailBody::TextMessage(text) => {
                 let entry = InboxEntry {
@@ -1148,7 +1038,6 @@ pub async fn sync_direct_inbox(
                 ack_ids.push(env.msg_id);
             }
             MailBody::DeviceAddRequest(_) => unreachable!("rejected above"),
-            MailBody::WakeConfig(_) => unreachable!("handled above"),
             MailBody::SendOffer(_) | MailBody::SendDecision(_) => unreachable!("handled above"),
         }
     }
@@ -2819,13 +2708,6 @@ mod tests {
         assert!(matches!(&agent_wrapped.body, MailBody::AgentResult(b) if b.is_empty()));
         drop(agent_wrapped);
 
-        let mut wake_wrapped = ZeroizingDirectPayload::new(mk_payload(MailBody::WakeConfig(
-            b"wake-config-secret-bytes".to_vec(),
-        )));
-        wake_wrapped.zeroize_body();
-        assert!(matches!(&wake_wrapped.body, MailBody::WakeConfig(b) if b.is_empty()));
-        drop(wake_wrapped);
-
         // 2. Drop runs automatically on normal scope exit AND on early `?` error exit,
         //    asserting inside Drop that the SecretDrop buffer is zeroized before deallocation.
         ZEROIZING_DIRECT_PAYLOAD_DROPS.with(|c| c.set(0));
@@ -3360,13 +3242,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pr1_wake_config_and_unknown_tag99_fail_closed_zero_leak_and_non_stalling() {
+    async fn retired_tag5_and_unknown_tag99_fail_closed_zero_leak_and_non_stalling() {
         use std::io;
         use hogman_dag::cbor::{cbor_i64, cbor_u16};
-        use hogman_dag::pobox::{
-            POBOX_MAIL_DOMAIN, SignedWakeConfig, WAKE_CONFIG_VERSION, WAKE_DEFAULT_MAX_PER_DAY,
-            WAKE_DEFAULT_MIN_INTERVAL_SECS, WakeAction, WakeUpsertConfig,
-        };
+        use hogman_dag::pobox::POBOX_MAIL_DOMAIN;
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::fmt::MakeWriter;
 
@@ -3399,118 +3278,61 @@ mod tests {
         let bob_pk = pen.bob.sk.public_key();
         let bob_ek = pen.bob.kp.public_key().unwrap();
 
-        let wake_url_canary =
-            "https://hooks.wake-canary.example/v1/trigger/wake-path-canary-91?tok=wake-q-92";
-        let wake_auth_canary = "Bearer wake-test-canary-token-01";
-        let wake_accept_canary = "application/vnd.wake-accept-canary+json";
-        let wake_body_canary = r#"{"event":"wake-body-canary-93"}"#;
+        let seal_raw_tag_envelope = |tag: u16, msg_id: [u8; POBOX_ID_LEN], canary: &str| {
+            let mut scope_map = CborMapBuilder::new();
+            scope_map
+                .insert(0, cbor_u16(1))
+                .insert(1, cbor_bytes(bob_pk.as_bytes().as_slice()));
+            let mut body_map = CborMapBuilder::new();
+            body_map
+                .insert(0, cbor_u16(tag))
+                .insert(1, cbor_bytes(canary.as_bytes()));
+            let mut unsigned_map = CborMapBuilder::new();
+            unsigned_map
+                .insert(1, cbor_u16(POBOX_VERSION))
+                .insert(2, cbor_bytes(gid.as_bytes().as_slice()))
+                .insert(3, cbor_bytes(msg_id.as_slice()))
+                .insert(4, cbor_i64(now))
+                .insert(5, cbor_bytes(alice_pk.as_bytes().as_slice()))
+                .insert(6, scope_map.build())
+                .insert(7, body_map.build());
+            let unsigned_val = unsigned_map.build();
+            let unsigned_cbor = encode_canonical_value_int_keys(&unsigned_val).unwrap();
+            let mut sig_msg = Vec::with_capacity(POBOX_MAIL_DOMAIN.len() + unsigned_cbor.len());
+            sig_msg.extend_from_slice(POBOX_MAIL_DOMAIN);
+            sig_msg.extend_from_slice(&unsigned_cbor);
+            let sig = pen.alice.sk.sign(&sig_msg);
+            let Value::Map(mut entries) = unsigned_val else {
+                unreachable!();
+            };
+            entries.push((cbor_u64(8), cbor_bytes(sig.as_bytes().as_slice())));
+            let payload_cbor = encode_canonical_value_int_keys(&Value::Map(entries)).unwrap();
+            seal_raw_direct_envelope_for_test(
+                &bob_ek,
+                &gid,
+                msg_id,
+                alice_pk,
+                bob_pk,
+                &payload_cbor,
+            )
+        };
+
+        // 1. Enqueue genuine AEAD-authenticated retired tag-5 and unknown tag-99 envelopes.
+        let tag5_canary = "https://hooks.tag5-canary.example/retired-tag5-token-91";
         let tag99_canary = "https://hooks.tag99-canary.example/secret-tag99-token-94";
-
-        let mut wake_cfg = SignedWakeConfig {
-            version: WAKE_CONFIG_VERSION,
-            group_id: gid,
-            bot_device_pubkey: alice_pk,
-            waker_device_pubkey: bob_pk,
-            config_seq: 1,
-            action: WakeAction::Upsert(WakeUpsertConfig {
-                target_url: wake_url_canary.to_owned(),
-                authorization: Some(wake_auth_canary.to_owned()),
-                accept: Some(wake_accept_canary.to_owned()),
-                static_body: wake_body_canary.as_bytes().to_vec(),
-                min_interval_secs: WAKE_DEFAULT_MIN_INTERVAL_SECS,
-                max_per_day: WAKE_DEFAULT_MAX_PER_DAY,
-                expires_at_unix: Some(now + 86_400),
-            }),
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        wake_cfg.sign(&pen.alice.sk).unwrap();
-        let wake_cbor = Zeroizing::new(wake_cfg.to_canonical_cbor().unwrap());
-
-        // 1. send_direct_message MUST reject MailBody::WakeConfig with RecipientTarget::Handle.
-        assert!(
-            send_direct_message(
-                &client,
-                &pen.alice.sk,
-                &pen.state,
-                &pen.dir,
-                RecipientTarget::Handle("bob".to_owned()),
-                MailBody::WakeConfig(wake_cbor.to_vec()),
-                now,
-            )
-            .await
-            .is_err(),
-            "MailBody::WakeConfig MUST forbid @handle fan-out fail-closed"
-        );
-        assert!(
-            send_direct_message(
-                &client,
-                &pen.alice.sk,
-                &pen.state,
-                &pen.dir,
-                "@bob",
-                MailBody::WakeConfig(wake_cbor.to_vec()),
-                now,
-            )
-            .await
-            .is_err(),
-            "MailBody::WakeConfig MUST forbid @handle string fan-out fail-closed"
-        );
-
-        // 2. Enqueue tag-5 WakeConfig via single-device RecipientTarget::Device (first in queue).
-        let wake_send = send_direct_message(
-            &client,
-            &pen.alice.sk,
-            &pen.state,
-            &pen.dir,
-            RecipientTarget::Device(bob_pk),
-            MailBody::WakeConfig(wake_cbor.to_vec()),
-            now,
-        )
-        .await
-        .unwrap();
-        assert_eq!(wake_send.target_devices, vec![bob_pk]);
-        assert_eq!(wake_send.accepted_msg_ids.len(), 1);
-        let wake_msg_id = wake_send.accepted_msg_ids[0];
-
-        // 3. Enqueue genuine AEAD-authenticated unknown MailBody tag-99 envelope (second in queue).
+        let tag5_msg_id = [0x55u8; POBOX_ID_LEN];
         let tag99_msg_id = [0x99u8; POBOX_ID_LEN];
-        let mut scope_map = CborMapBuilder::new();
-        scope_map
-            .insert(0, cbor_u16(1))
-            .insert(1, cbor_bytes(bob_pk.as_bytes().as_slice()));
-        let mut body99_map = CborMapBuilder::new();
-        body99_map
-            .insert(0, cbor_u16(99))
-            .insert(1, cbor_bytes(tag99_canary.as_bytes()));
-        let mut unsigned_map = CborMapBuilder::new();
-        unsigned_map
-            .insert(1, cbor_u16(POBOX_VERSION))
-            .insert(2, cbor_bytes(gid.as_bytes().as_slice()))
-            .insert(3, cbor_bytes(tag99_msg_id.as_slice()))
-            .insert(4, cbor_i64(now))
-            .insert(5, cbor_bytes(alice_pk.as_bytes().as_slice()))
-            .insert(6, scope_map.build())
-            .insert(7, body99_map.build());
-        let unsigned_val = unsigned_map.build();
-        let unsigned_cbor = encode_canonical_value_int_keys(&unsigned_val).unwrap();
-        let mut sig_msg = Vec::with_capacity(POBOX_MAIL_DOMAIN.len() + unsigned_cbor.len());
-        sig_msg.extend_from_slice(POBOX_MAIL_DOMAIN);
-        sig_msg.extend_from_slice(&unsigned_cbor);
-        let sig99 = pen.alice.sk.sign(&sig_msg);
-        let Value::Map(mut entries) = unsigned_val else {
-            unreachable!();
-        };
-        entries.push((cbor_u64(8), cbor_bytes(sig99.as_bytes().as_slice())));
-        let tag99_payload_cbor = encode_canonical_value_int_keys(&Value::Map(entries)).unwrap();
-        let tag99_env = seal_raw_direct_envelope_for_test(
-            &bob_ek,
-            &gid,
-            tag99_msg_id,
-            alice_pk,
-            bob_pk,
-            &tag99_payload_cbor,
+
+        let tag5_env = seal_raw_tag_envelope(5, tag5_msg_id, tag5_canary);
+        let tag5_open_err = open_direct_mail(&pen.bob.kp, &gid, &bob_pk, &tag5_env, now)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            tag5_open_err.contains("invalid PO Box MailBody tag 5"),
+            "expected retired tag 5 decode error, got: {tag5_open_err}"
         );
-        // Sanity check: open_direct_mail genuinely decrypts tag99_env and hits unknown tag 99.
+
+        let tag99_env = seal_raw_tag_envelope(99, tag99_msg_id, tag99_canary);
         let tag99_open_err = open_direct_mail(&pen.bob.kp, &gid, &bob_pk, &tag99_env, now)
             .unwrap_err()
             .to_string();
@@ -3518,22 +3340,22 @@ mod tests {
             tag99_open_err.contains("invalid PO Box MailBody tag 99"),
             "expected tag 99 decode error, got: {tag99_open_err}"
         );
-        mock_state
-            .lock()
-            .unwrap()
-            .direct_queues
-            .entry(bob_pk.to_hex())
-            .or_default()
-            .push((tag99_msg_id, tag99_env.to_canonical_cbor().unwrap()));
 
-        // 4. Enqueue valid TextMessage, SecretDrop, and AgentResult AFTER the two rejected envelopes.
+        {
+            let mut st = mock_state.lock().unwrap();
+            let q = st.direct_queues.entry(bob_pk.to_hex()).or_default();
+            q.push((tag5_msg_id, tag5_env.to_canonical_cbor().unwrap()));
+            q.push((tag99_msg_id, tag99_env.to_canonical_cbor().unwrap()));
+        }
+
+        // 2. Enqueue valid TextMessage, SecretDrop, and AgentResult AFTER the two rejected envelopes.
         send_direct_message(
             &client,
             &pen.alice.sk,
             &pen.state,
             &pen.dir,
             RecipientTarget::Device(bob_pk),
-            MailBody::TextMessage("hello after wake and tag99".to_owned()),
+            MailBody::TextMessage("hello after retired tag5 and tag99".to_owned()),
             now,
         )
         .await
@@ -3554,7 +3376,7 @@ mod tests {
             &pen.alice.sk,
             &pen.state,
             bob_pk,
-            "wake-test-app/v1",
+            "tag-test-app/v1",
             "application/json",
             br#"{"status":"ok"}"#,
             now,
@@ -3562,7 +3384,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 5. Run sync_direct_inbox with async-safe WithSubscriber log capture.
+        // 3. Run sync_direct_inbox with async-safe WithSubscriber log capture.
         let log_buf = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
@@ -3583,28 +3405,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.fetched, 5);
-        assert_eq!(outcome.accepted_wake_configs, 1);
-        assert_eq!(outcome.wake_updates.len(), 1);
-        assert_eq!(outcome.wake_updates[0].msg_id_hex, hex::encode(wake_msg_id));
-        assert_eq!(outcome.wake_updates[0].bot_peer_id, alice_pk.to_hex());
-        assert_eq!(outcome.wake_updates[0].config_seq, 1);
-        assert_eq!(outcome.wake_updates[0].new_state, WakeBindingState::PendingConsent);
-        assert_eq!(
-            outcome.wake_updates[0].url_host.as_deref(),
-            Some("hooks.wake-canary.example")
-        );
-        assert!(!outcome.wake_updates[0].path_changed);
-        assert!(!outcome.wake_updates[0].is_clear);
-        assert_eq!(outcome.rejected, 1);
+        assert_eq!(outcome.rejected, 2);
         assert_eq!(outcome.accepted_text, 1);
         assert_eq!(outcome.accepted_secrets, 1);
         assert_eq!(outcome.accepted_agent_results, 1);
-        assert_eq!(outcome.acked, 4);
-        // CRITICAL (#5608): WakeConfig MUST NEVER enter outcome.committed (api.sock /v1/events).
+        assert_eq!(outcome.acked, 3);
         assert_eq!(outcome.committed.len(), 3);
 
-        // Only unknown tag-99 remains un-acked in Bob's queue; WakeConfig + all 3 valid messages
-        // were ingested and drained without stalling.
+        // Both rejected envelopes stay un-acked while all 3 valid messages drained without stalling.
         let remaining_ids: Vec<[u8; POBOX_ID_LEN]> = mock_state
             .lock()
             .unwrap()
@@ -3614,313 +3422,47 @@ mod tests {
             .iter()
             .map(|(id, _)| *id)
             .collect();
-        assert_eq!(remaining_ids, vec![tag99_msg_id]);
+        assert_eq!(remaining_ids, vec![tag5_msg_id, tag99_msg_id]);
 
-        // Verify 0600 wakes.json was written with PendingConsent and bounded expiry.
-        let wakes_path = crate::state::pen_wakes_file_path(pen.bob.store.root_dir(), &gid);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::symlink_metadata(&wakes_path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777;
-            assert_eq!(mode, 0o600);
-        }
-        let wakes_file = crate::state::load_pen_wakes_readonly(pen.bob.store.root_dir(), &gid)
-            .unwrap();
-        let stored_binding = &wakes_file.bindings[&alice_pk.to_hex()];
-        assert_eq!(stored_binding.state, WakeBindingState::PendingConsent);
-        assert_eq!(stored_binding.last_seen_config_seq, 1);
-        assert_eq!(stored_binding.expires_at_unix, Some(now + 86_400));
-
-        // Captured logs must show the tag-99 rejection warning and ZERO canary substrings.
+        // Captured logs must show both rejection warnings and ZERO canary substrings.
         let captured_logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured_logs.contains("invalid PO Box MailBody tag 5"),
+            "expected tag-5 warning in logs: {captured_logs}"
+        );
         assert!(
             captured_logs.contains("invalid PO Box MailBody tag 99"),
             "expected tag-99 warning in logs: {captured_logs}"
         );
 
-        let wake_canaries = [
-            wake_url_canary,
-            "wake-canary.example",
-            "wake-path-canary-91",
-            "wake-q-92",
-            wake_auth_canary,
-            "wake-test-canary-token-01",
-            wake_accept_canary,
-            "wake-accept-canary",
-            wake_body_canary,
-            "wake-body-canary-93",
+        let canaries = [
+            tag5_canary,
+            "tag5-canary.example",
+            "retired-tag5-token-91",
+            tag99_canary,
+            "tag99-canary.example",
+            "secret-tag99-token-94",
         ];
-        let tag99_canaries = [tag99_canary, "tag99-canary.example", "secret-tag99-token-94"];
-        for canary in wake_canaries.iter().chain(tag99_canaries.iter()) {
+        for canary in canaries {
             assert!(
                 !captured_logs.contains(canary),
                 "captured tracing logs leaked canary {canary:?}: {captured_logs}"
             );
         }
 
-        // Every non-wakes.json file (inbox.json, sealed_secrets/, agent_results/, replay.json,
-        // client_state.json) must contain ZERO wake or tag-99 canaries, and wakes.json must
-        // contain ZERO tag-99 canaries.
+        // Every persisted file under Bob's state_dir must contain ZERO canary bytes.
         let mut state_files = Vec::new();
         collect_all_files_recursive(pen.bob.store.root_dir(), &mut state_files);
-        assert!(
-            state_files.iter().any(|p| p == &wakes_path),
-            "expected wakes.json under Bob's state_dir"
-        );
         for file_path in state_files {
             let bytes = fs::read(&file_path).unwrap();
-            for canary in tag99_canaries {
+            for canary in canaries {
                 assert!(
                     !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
-                    "file {} leaked tag-99 canary {canary:?}",
+                    "file {} leaked canary {canary:?}",
                     file_path.display()
                 );
             }
-            if file_path != wakes_path {
-                for canary in wake_canaries {
-                    assert!(
-                        !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
-                        "non-wake file {} leaked wake canary {canary:?}",
-                        file_path.display()
-                    );
-                }
-            }
         }
-
-        // 6. Re-delivering the exact same WakeConfig msg_id acks cleanly as Duplicate,
-        //    stale seq with a new msg_id stays rejected & un-acked, and Clear wipes secrets.
-        let dup_env = {
-            let mut p = SignedMailPayload {
-                version: POBOX_VERSION,
-                group_id: gid,
-                msg_id: wake_msg_id,
-                sent_at_unix: now,
-                sender_pubkey: alice_pk,
-                scope: MailScope::Direct {
-                    recipient_device_pubkey: bob_pk,
-                },
-                body: MailBody::WakeConfig(wake_cbor.to_vec()),
-                sig: Ed25519Signature([0u8; 64]),
-            };
-            p.sign(&pen.alice.sk).unwrap();
-            seal_direct_mail(&bob_ek, &p).unwrap()
-        };
-        mock_state
-            .lock()
-            .unwrap()
-            .direct_queues
-            .get_mut(&bob_pk.to_hex())
-            .unwrap()
-            .clear();
-        mock_state
-            .lock()
-            .unwrap()
-            .direct_queues
-            .get_mut(&bob_pk.to_hex())
-            .unwrap()
-            .push((wake_msg_id, dup_env.to_canonical_cbor().unwrap()));
-        // Stale seq=1 with fresh msg_id -> rejected & un-acked.
-        let stale_send = send_direct_message(
-            &client,
-            &pen.alice.sk,
-            &pen.state,
-            &pen.dir,
-            RecipientTarget::Device(bob_pk),
-            MailBody::WakeConfig(wake_cbor.to_vec()),
-            now + 5,
-        )
-        .await
-        .unwrap();
-        let stale_msg_id = stale_send.accepted_msg_ids[0];
-        // Wrong waker binding -> rejected & un-acked.
-        let mut wrong_waker_cfg = SignedWakeConfig {
-            version: WAKE_CONFIG_VERSION,
-            group_id: gid,
-            bot_device_pubkey: alice_pk,
-            waker_device_pubkey: pen._bob_laptop.sk.public_key(),
-            config_seq: 2,
-            action: WakeAction::Clear,
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        wrong_waker_cfg.sign(&pen.alice.sk).unwrap();
-        let wrong_waker_send = send_direct_message(
-            &client,
-            &pen.alice.sk,
-            &pen.state,
-            &pen.dir,
-            RecipientTarget::Device(bob_pk),
-            MailBody::WakeConfig(wrong_waker_cfg.to_canonical_cbor().unwrap()),
-            now + 6,
-        )
-        .await
-        .unwrap();
-        let wrong_waker_msg_id = wrong_waker_send.accepted_msg_ids[0];
-        // Valid Clear with seq=2 -> applied, wipes secrets, acked.
-        let mut clear_cfg = SignedWakeConfig {
-            version: WAKE_CONFIG_VERSION,
-            group_id: gid,
-            bot_device_pubkey: alice_pk,
-            waker_device_pubkey: bob_pk,
-            config_seq: 2,
-            action: WakeAction::Clear,
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        clear_cfg.sign(&pen.alice.sk).unwrap();
-        send_direct_message(
-            &client,
-            &pen.alice.sk,
-            &pen.state,
-            &pen.dir,
-            RecipientTarget::Device(bob_pk),
-            MailBody::WakeConfig(clear_cfg.to_canonical_cbor().unwrap()),
-            now + 7,
-        )
-        .await
-        .unwrap();
-
-        let out2 = sync_direct_inbox(
-            &client,
-            &pen.bob.store,
-            &pen.state,
-            &pen.bob.sk,
-            &pen.bob.kp,
-            now + 10,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out2.fetched, 4);
-        assert_eq!(out2.duplicates_acked, 1);
-        assert_eq!(out2.rejected, 2);
-        assert_eq!(out2.accepted_wake_configs, 1);
-        assert_eq!(out2.acked, 2);
-        assert!(out2.committed.is_empty());
-        assert_eq!(out2.wake_updates.len(), 1);
-        assert!(out2.wake_updates[0].is_clear);
-        assert_eq!(out2.wake_updates[0].new_state, WakeBindingState::Cleared);
-
-        let rem2: Vec<[u8; POBOX_ID_LEN]> = mock_state
-            .lock()
-            .unwrap()
-            .direct_queues
-            .get(&bob_pk.to_hex())
-            .unwrap()
-            .iter()
-            .map(|(id, _)| *id)
-            .collect();
-        assert_eq!(rem2, vec![stale_msg_id, wrong_waker_msg_id]);
-
-        let wakes_after =
-            crate::state::load_pen_wakes_readonly(pen.bob.store.root_dir(), &gid).unwrap();
-        assert_eq!(
-            wakes_after.bindings[&alice_pk.to_hex()].state,
-            WakeBindingState::Cleared
-        );
-        assert!(wakes_after.bindings[&alice_pk.to_hex()].secrets.is_none());
-        assert_eq!(
-            wakes_after.bindings[&alice_pk.to_hex()].last_seen_config_seq,
-            2
-        );
-
-        // 7. A LocalManual binding for alice blocks incoming peer-published WakeConfig
-        //    (rejected, un-acked, and LocalManual binding untouched).
-        crate::state::set_local_manual_wake_atomic(
-            pen.bob.store.root_dir(),
-            &gid,
-            &alice_pk,
-            crate::state::LocalManualWakeInput {
-                secrets: crate::state::WakeHookSecrets {
-                    target_url: "https://hooks.local-manual.example/v1/pin".to_owned(),
-                    authorization: None,
-                    accept: None,
-                    static_body: br#"{}"#.to_vec(),
-                },
-                min_interval_secs: 60,
-                max_per_day: 25,
-                expires_at_unix: None,
-            },
-            now + 20,
-        )
-        .unwrap();
-        mock_state
-            .lock()
-            .unwrap()
-            .direct_queues
-            .get_mut(&bob_pk.to_hex())
-            .unwrap()
-            .clear();
-        let mut peer_conflict_cfg = SignedWakeConfig {
-            version: WAKE_CONFIG_VERSION,
-            group_id: gid,
-            bot_device_pubkey: alice_pk,
-            waker_device_pubkey: bob_pk,
-            config_seq: 3,
-            action: WakeAction::Upsert(WakeUpsertConfig {
-                target_url: "https://hooks.conflict.example/v1/secret-conflict-path".to_owned(),
-                authorization: Some("Bearer wake-test-canary-token-09".to_owned()),
-                accept: None,
-                static_body: br#"{"c":1}"#.to_vec(),
-                min_interval_secs: 60,
-                max_per_day: 100,
-                expires_at_unix: Some(now + 86_400),
-            }),
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        peer_conflict_cfg.sign(&pen.alice.sk).unwrap();
-        let conflict_send = send_direct_message(
-            &client,
-            &pen.alice.sk,
-            &pen.state,
-            &pen.dir,
-            RecipientTarget::Device(bob_pk),
-            MailBody::WakeConfig(peer_conflict_cfg.to_canonical_cbor().unwrap()),
-            now + 21,
-        )
-        .await
-        .unwrap();
-        let conflict_msg_id = conflict_send.accepted_msg_ids[0];
-        let out3 = sync_direct_inbox(
-            &client,
-            &pen.bob.store,
-            &pen.state,
-            &pen.bob.sk,
-            &pen.bob.kp,
-            now + 22,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out3.fetched, 1);
-        assert_eq!(out3.rejected, 1);
-        assert_eq!(out3.accepted_wake_configs, 0);
-        assert_eq!(out3.acked, 0);
-        assert!(out3.committed.is_empty());
-        assert_eq!(
-            mock_state
-                .lock()
-                .unwrap()
-                .direct_queues
-                .get(&bob_pk.to_hex())
-                .unwrap()
-                .iter()
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>(),
-            vec![conflict_msg_id]
-        );
-        let wakes_final =
-            crate::state::load_pen_wakes_readonly(pen.bob.store.root_dir(), &gid).unwrap();
-        assert_eq!(
-            wakes_final.bindings[&alice_pk.to_hex()].source,
-            crate::state::WakeBindingSource::LocalManual
-        );
-        assert_eq!(
-            wakes_final.bindings[&alice_pk.to_hex()]
-                .pinned_url_host
-                .as_deref(),
-            Some("hooks.local-manual.example")
-        );
 
         server.abort();
     }
@@ -4308,12 +3850,10 @@ mod tests {
         assert_eq!(out1.accepted_text, 1);
         assert_eq!(out1.accepted_agent_results, 1);
         assert_eq!(out1.accepted_secrets, 0);
-        assert_eq!(out1.accepted_wake_configs, 0);
         assert_eq!(out1.duplicates_acked, 0);
         assert_eq!(out1.rejected, 1); // revoked Charlie's SendOffer
         assert_eq!(out1.acked, 4); // Alice SendOffer + SendDecision + TextMessage + AgentResult
         assert_eq!(out1.committed.len(), 2); // ONLY TextMessage and AgentResult
-        assert!(out1.wake_updates.is_empty());
 
         // inbox.json contains ONLY the TextMessage.
         let inbox = list_inbox_entries(&pen.bob.store, &gid).unwrap();

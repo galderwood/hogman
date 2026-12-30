@@ -26,7 +26,7 @@ use crate::registry_client::{
     RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
 use crate::state::{
-    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, WakeBindingState, open_hot_keychain,
+    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, open_hot_keychain,
     sweep_expired_door_keys, validate_control_plane_url,
 };
 
@@ -797,45 +797,6 @@ async fn handle_pobox_wake_with_bus_inner(
                                     app: item.app,
                                     received_at_unix: item.received_at_unix,
                                 });
-                            }
-                            for upd in out.wake_updates {
-                                // CRITICAL (#5608): WakeConfig updates emit ONLY host-only
-                                // `WakeConfigRotated` / `WakeConfigReceived` events
-                                // (`is_api_visible() == false`) — NEVER `MessageReceived`.
-                                if !upd.is_clear
-                                    && matches!(
-                                        upd.new_state,
-                                        WakeBindingState::Trusted | WakeBindingState::HalfOpenProbe
-                                    )
-                                {
-                                    bus.publish(DaemonEvent::WakeConfigRotated {
-                                        pen: pen_slug.clone(),
-                                        group_id: group_id_hex.clone(),
-                                        bot_peer_id: upd.bot_peer_id,
-                                        config_seq: upd.config_seq,
-                                        path_changed: upd.path_changed,
-                                    });
-                                } else {
-                                    let state_str = match upd.new_state {
-                                        WakeBindingState::PendingConsent => "pending_consent",
-                                        WakeBindingState::ReconsentRequired => "reconsent_required",
-                                        WakeBindingState::Cleared => "cleared",
-                                        WakeBindingState::Trusted => "trusted",
-                                        WakeBindingState::HalfOpenProbe => "half_open_probe",
-                                        WakeBindingState::PausedCircuitBreaker => {
-                                            "paused_circuit_breaker"
-                                        }
-                                    };
-                                    bus.publish(DaemonEvent::WakeConfigReceived {
-                                        pen: pen_slug.clone(),
-                                        group_id: group_id_hex.clone(),
-                                        bot_peer_id: upd.bot_peer_id,
-                                        config_seq: upd.config_seq,
-                                        state: state_str.to_owned(),
-                                        url_host: upd.url_host,
-                                        path_fp: upd.path_fp,
-                                    });
-                                }
                             }
                         }
                     }

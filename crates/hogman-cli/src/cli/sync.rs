@@ -14,7 +14,7 @@ use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, format_revoked_published_waker_warning_with_dir};
+use super::CliContext;
 
 pub(super) async fn run_sync(
     ctx: &CliContext,
@@ -76,7 +76,6 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
         )
         .await?;
         maybe_promote_matching_sealed_pending_vault(&mut store, &keychain, out.group_id, &pw_source)?;
-        emit_revoked_published_waker_warnings(&out, io)?;
         let notices_rendered = emit_single_sync_output(ctx.json, ctx.verbose, &out, io)?;
         if notices_rendered {
             clear_printed_pending_notices(&mut store, &out)?;
@@ -121,7 +120,6 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
                         "Warning: pending owner vault promotion deferred for pen '{safe_slug}': {err}"
                     );
                 }
-                emit_revoked_published_waker_warnings(&out, io)?;
                 if !ctx.json {
                     let (rendered, notices_rendered) =
                         format_sync_outcome(&out, ctx.verbose, io.use_stdout_color());
@@ -196,20 +194,6 @@ fn maybe_promote_matching_sealed_pending_vault(
         && hdr.public_meta.owner_ek_hash == state.owner_ek_hash().copied();
     if pk_matches || ek_matches {
         reconcile_and_unlock_pen_record(store, keychain, group_id, false, pw_source)?;
-    }
-    Ok(())
-}
-
-fn emit_revoked_published_waker_warnings<IO: ApprovePromptIo>(
-    out: &SyncPenOutcome,
-    io: &mut IO,
-) -> anyhow::Result<()> {
-    if out.revoked || out.frozen || out.pending_delete || out.registry_access_denied {
-        return Ok(());
-    }
-    for rw in &out.revoked_published_wakers {
-        let warning = format_revoked_published_waker_warning_with_dir(rw, out.directory.as_ref());
-        io.write_prompt(&format!("{warning}\n"))?;
     }
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! Hogman V2 hot-only client core library:
-//! - Hardened local client state, authority log verification, PO Box persistence, wakes store,
+//! - Hardened local client state, authority log verification, PO Box persistence,
 //!   and hot daemon/device keychain (`state`) — strictly zero cold `sk_owner` / `HGO1` / `argon2`
 //! - User configuration (`config`), upstream HTTPS registry client (`registry_client`)
 //! - Cross-process exclusive `daemon.lock` and rotating secret-scrubbing `daemon.log` (`lock_log`)

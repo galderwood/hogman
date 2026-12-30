@@ -101,7 +101,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-cli/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-cli/*|crates/hogman-client-core/*|crates/hogman-owner-keys/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
                   run_sidecar=true
                   ;;
               esac
@@ -202,8 +202,8 @@ jobs:
           cargo test -p hogman-hostd --test embedded_hostd_tests --locked s1_crate_boundary
           tree_out="$(cargo tree -p hogman-hostd --locked --edges normal,build --prefix none -f "{p}")"
           [ -n "$tree_out" ] || { echo "S1 check: cargo tree produced empty output" >&2; exit 1; }
-          if awk '{print $1}' <<<"$tree_out" | grep -Fx "hogman-cli"; then
-            echo "S1 crate-boundary violation: hogman-hostd depends on hogman-cli" >&2
+          if awk '{print $1}' <<<"$tree_out" | grep -FxE 'hogman-cli|hogman-client-core|hogman-owner-keys|hogman-client-ops|hogman-daemon|hogman-tui'; then
+            echo "S1 crate-boundary violation: hogman-hostd depends on a client crate" >&2
             exit 1
           fi
       - name: Select Rust crate scope (fail-closed; always --workspace on main/schedule/dispatch)
@@ -275,11 +275,15 @@ jobs:
           key: rust-win-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-win-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Test Windows crate libraries (win-proc, hostd, net)
+      - name: Test Windows crate libraries (win-proc, client-core, owner-keys, hostd, net)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test -p hogman-win-proc --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-client-core --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-owner-keys --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-hostd --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

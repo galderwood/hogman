@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-29  
 **Scope:** `galderwood/hogman` (primary) and `galderwood/hogman-ops/v2` (secondary)  
-**Status:** Recorded & red-teamed; drafted for team review & scheduling
+**Status:** Recorded, red-teamed (RT-1..RT-11), and scheduled across team (Phase 1 right after `v0.2.15` unified listen/connect PR merges; Phases 2–4 right after Phase 1 + live dev-build verification, before `v0.2.16`)
 
 ---
 
@@ -48,21 +48,22 @@ Layer 0 (existing):
 Layer 1 (existing — S1 boundary preserved & expanded):
   hogman-net (15.7k)    hogman-acme (9.4k)    hogman-hostd (39.4k)    hogman-mobile (7.9k)
 
-Layer 2 (NEW — core client libraries, zero clap / zero ratatui):
-  hogman-client-core (~30k)   state/, config/, registry_client/, peer_uid, net_bind, pac, dev_guard
-  hogman-client-ops  (~60k)   ops/, manifest/, update/, doctor/
-                              (deps: dag, net, hostd, client-core)
+Layer 2 (NEW — core client libraries, zero clap / zero ratatui, `#![forbid(unsafe_code)]`):
+  hogman-client-core (~32k)   state/, config/, registry_client/, peer_uid, net_bind, pac,
+                              dev_guard, plus pure IPC client/wire types, lock_log, connects_file
+  hogman-client-ops  (~49k)   ops/, update/
+                              (deps: dag, net, hostd, client-core — zero dep on hogman-daemon!)
   hogman-daemon      (~58k)   daemon/, blind_proxy, game_client, stream_forward,
                               send/, service/, native_host/, browser_setup/
                               (deps: dag, net, hostd, client-core, client-ops)
 
-Layer 3 (NEW — independent UI leaf crate):
+Layer 3 (NEW — independent UI leaf crate, `#![forbid(unsafe_code)]`):
   hogman-tui         (~30k)   tui/  (ratatui + crossterm live ONLY here)
                               (deps: client-core, client-ops, daemon)
 
-Layer 4 (thin binary shell):
-  hogman-cli         (~50k)   main.rs + clap subcommand dispatch + black-box CLI E2E
-                              (deps: client-core, client-ops, daemon, tui)
+Layer 4 (thin binary shell + cross-cutting orchestrators):
+  hogman-cli         (~60k)   main.rs, clap subcommand dispatch, manifest/, doctor/,
+                              black-box CLI E2E (deps: client-core, client-ops, daemon, tui)
 ```
 
 *(If `manifest/`, `update/`, or `doctor/` later become hot independent edit surfaces, they can be peeled off Layer 2 cleanly as tiny leaf crates without touching `hogman-client-core` or `hogman-daemon`.)*
@@ -104,16 +105,20 @@ Drive test selection directly from `cargo metadata --no-deps --format-version=1`
 | **RT-3** | **Consolidated integration test binaries can break relative `include_str!` paths or hit shared-process collisions; `nextest` skips doctests.** | `crates/hogman-dag/tests/pobox_tests.rs` uses `include_str!("fixtures/wrapped_gmk_v2_vector.json")`; `api_server.rs` uses `include_str!` for static code-hygiene tests. (Zero `set_var`/`set_current_dir` found in `crates/*/tests/`, which is clean.) | Use `CARGO_MANIFEST_DIR` for test fixture paths; pair consolidation with `cargo-nextest` (process-per-test isolation!) and test plain `cargo test` fallback too; keep `cargo test --doc` if doctests exist. |
 | **RT-4** | **`split-debuginfo = "unpacked"` & `lld` break cross-platform builds if set globally.** | `ci.yml` runs `windows-smoke` (`windows-latest` MSVC), `ios-check` (`macos-latest`), and `rust` (`ubuntu-24.04`). `split-debuginfo = "unpacked"` is unsupported on Windows MSVC; checked-in `.cargo/config.toml` `lld` breaks Linux machines without `clang`/`lld`. | Put only cross-platform-safe `debug = "line-tables-only"` and `[profile.dev.package."*"] debug = false` in `Cargo.toml`. Leave macOS on its unpacked default; enable `lld` strictly in Linux CI env vars. |
 | **RT-5** | **`affected-crates.py` false negatives AND `hogman-cli` E2E fan-in trap.** | (a) Ignoring `dev-dependencies` in reverse-dep walks misses broken tests in downstream crates. (b) Two-dot `origin/dev..HEAD` diffs pull in unrelated upstream commits. (c) Because `hogman-cli` sits at the top of all extracted crates, editing `hogman-tui` still marks `hogman-cli` as a reverse dep — re-running all 10 heavy daemon E2E tests unless separated! | (a) Walk `normal` + `build` + `dev` edges. (b) Always use three-dot merge-base `BASE...HEAD`, fail-closed to `--workspace` on errors or non-crate edits. (c) Split `hogman-cli`'s thin CLI unit/smoke tests from its heavy black-box daemon E2E binary so leaf edits (`hogman-tui`) run `hogman-tui` + thin `hogman-cli` smoke, while heavy daemon E2E runs when `daemon`/`ops`/`core`/`hostd`/`net`/`dag` change (and always on `dev -> main`). |
-| **RT-6** | **Over-fragmentation & merge-conflict blast radius with active `v0.2.15` PRs.** | Active in-flight `v0.2.15` feature PRs (Unified `listen`/`connect` + 11-field `hogman.toml` + Windows `I-156` fixes) editing `ops/host_shares.rs`, `cli/send.rs`, etc. Moving `src/` files now would cause severe rebase churn. Also, `s1_crate_boundary` currently only checks `hogman-cli`. | Reduce split from 8 crates to 5 cohesive crates (`client-core`, `client-ops`, `daemon`, `tui`, `cli`); update `s1_crate_boundary` to forbid `hogman-hostd` depending on *any* client crate; **sequence Phase 1 (zero `src/` moves) independently of Phases 2–4**, and coordinate the exact window for Phases 2–4 between active feature blocks. |
+| **RT-6** | **Over-fragmentation & merge-conflict blast radius with active `v0.2.15` PRs.** | Active in-flight `v0.2.15` feature PRs (Unified `listen`/`connect` + 11-field `hogman.toml` + Windows `I-156` fixes) editing `ops/host_shares.rs`, `cli/send.rs`, etc. Moving `src/` files now would cause severe rebase churn. Also, `s1_crate_boundary` currently only checks `hogman-cli`. | Reduce split from 8 crates to 5 cohesive crates (`client-core`, `client-ops`, `daemon`, `tui`, `cli`); update `s1_crate_boundary` to forbid `hogman-hostd` depending on *any* client crate; **sequence Phase 1 (zero `src/` moves) independently of Phases 2–4**, and coordinate the exact window for Phases 2–4 between feature blocks. |
 | **RT-7** | **Shared `CARGO_TARGET_DIR` lock contention & `sccache` vs `CARGO_INCREMENTAL`.** | Multiple agents working in parallel git worktrees block on Cargo's target-dir lock if sharing `CARGO_TARGET_DIR`; `sccache` requires `CARGO_INCREMENTAL=0`, which helps fresh worktrees/CI but hurts tight single-worktree edit loops. | Keep per-worktree `target/` directories; use `sccache` only in CI or fresh worktrees, and keep `CARGO_INCREMENTAL=1` for active local edit-compile loops. |
+| **RT-8** | **`hogman-client-ops` ↔ `hogman-daemon` cycle in Layer 2 (Phase 4).** | `manifest/{apply,export}.rs`, `doctor/checks.rs`, `ops/pobox.rs`, and `ops/host_shares.rs` call `daemon::ipc::*`, `daemon::connects::*`, `daemon::lock_log::*`, and `daemon::autorenew::*`. Putting `manifest`/`doctor` inside `hogman-client-ops` while `hogman-daemon` depends on `hogman-client-ops` forms a cycle. | Lift pure IPC client/wire types + `lock_log` + `connects_file` down into `hogman-client-core`, and keep `manifest/` and `doctor/` *above* `hogman-daemon` (in `hogman-cli` or a thin orchestrator) rather than inside `hogman-client-ops`. |
+| **RT-9** | **`#5608` compile-time `sk_owner` isolation & static `include_str!` guard tests.** | `daemon/api_server.rs` relies on compile-time exclusion of `KeychainStore` and static source-scanning tests (`include_str!("api_server.rs")`, `api_pobox.rs`, `api_dial.rs`, etc.). | Preserve zero `KeychainStore` handle reachability in `api_server` when extracting `hogman-daemon`, and anchor all static `include_str!` hygiene tests via `CARGO_MANIFEST_DIR`. |
+| **RT-10** | **`#![forbid(unsafe_code)]` & platform-proc crate confinement.** | `hogman-win-proc` and `hogman-darwin-proc` encapsulate OS FFI; new client crates should never drift into `unsafe` or leak platform-proc deps across OS targets. | Mandate `#![forbid(unsafe_code)]` at crate root on all 4 new crates (`client-core`, `client-ops`, `daemon`, `tui`), keep `hogman-win-proc`/`hogman-darwin-proc` strictly under `cfg(windows)`/`cfg(target_os = "macos")` in core/daemon only, and add all 4 new client crate names to `s1_crate_boundary`'s denylist alongside its strict allowlist. |
+| **RT-11** | **`check-diff-guards.py` test-count gate & hardcoded `--test <name>` filters in `tests.json`/`ci.yml`.** | `deploy/check-s1-boundary.sh` and `ci.yml` invoke `cargo test -p hogman-hostd --test embedded_hostd_tests --locked s1_crate_boundary`; consolidating `tests/*.rs` into `tests/integration/main.rs` breaks hardcoded `--test` binary names and must keep net `#[test]`/`#[tokio::test]` count = 0 deleted under `check-diff-guards.py`. | Audit all `--test <name>` references across `deploy/` and `.github/workflows/` before consolidating; update them in lockstep (or preserve `embedded_hostd_tests` if cleaner) and verify `deploy/check-diff-guards.py` passes with zero net deleted tests. |
 
 ---
 
-## 4. Phased Rollout & Coordination between active feature blocks
+## 4. Phased Rollout, Ownership & Schedule
 
-| Phase | Scope | Touching `src/`? | When to Run |
-|---|---|---|---|
-| **Phase 1** | Consolidate 36 test binaries → ~6 (`hogman`) + 33 → 6 (`hogman-ops/v2`); `[profile.dev]` tuning; Linux CI `lld`; `cargo-nextest` + fallback; `deploy/affected-crates.py` in `run-tests.sh` & `ci.yml` | **No** (only `tests/`, `Cargo.toml`, `deploy/`, `.github/workflows/ci.yml`) | Can land as soon as in-flight `v0.2.15` feature PRs merge (near-zero merge conflict risk, immediate 3–5× speedup) |
-| **Phase 2** | Invert `lower -> cli` back-edges; extract `hogman-client-core` (`state`, `config`, `registry_client`, `peer_uid`, `net_bind`, `pac`, `dev_guard`) + `D-117` feature-parity guard + expanded `S1` boundary check | Yes | Dedicated quiet window between feature blocks (coordinated between feature blocks) |
-| **Phase 3** | Extract `hogman-tui` (`ratatui`/`crossterm` isolated) | Yes | Immediately after Phase 2 |
-| **Phase 4** | Extract `hogman-client-ops` and `hogman-daemon`, leaving `hogman-cli` as a thin `clap` shell + separate black-box E2E test binary | Yes | Dedicated quiet window after Phase 3 |
+| Phase | Owner | Scope | Touching `src/`? | Scheduled Window |
+|---|---|---|---|---|
+| **Phase 1** | Ops/CI | Consolidate 36 test binaries → ~6 (`hogman`) + 33 → 6 (`hogman-ops/v2`); `[profile.dev]` tuning; Linux CI `lld`; `cargo-nextest` + fallback; `deploy/affected-crates.py` in `run-tests.sh` & `ci.yml`; wire `hogman-win-proc`, `hogman-hostd --lib`, and `hogman-net --lib` into `windows-smoke` in `ci.yml` | **No** (only `tests/`, `Cargo.toml`, `deploy/`, `.github/workflows/ci.yml`) | **Immediately after `feat/v0-2-15-unified-listen-connect-and-slim-toml` merges to `dev`** (last `v0.2.15` feature block) |
+| **Phase 2** | Core/CLI | Invert `lower -> cli` back-edges; extract `hogman-client-core` (`state`, `config`, `registry_client`, `peer_uid`, `net_bind`, `pac`, `dev_guard`, pure IPC wire/client, `lock_log`, `connects_file`) + `D-117` feature-parity guard + `#![forbid(unsafe_code)]` + expanded `S1` boundary check | Yes | **Right after Phase 1 + live dev-build verification wrap up** (before `v0.2.16` SSE presence / async PO-Box `send`) |
+| **Phase 3** | Core/CLI | Extract `hogman-tui` (`ratatui`/`crossterm` isolated, `#![forbid(unsafe_code)]`) | Yes | Immediately after Phase 2 |
+| **Phase 4** | Core/CLI | Extract `hogman-client-ops` (`ops/`, `update/`) and `hogman-daemon` (preserving `#5608` `sk_owner` isolation), keeping `manifest/` + `doctor/` above `hogman-daemon` in `hogman-cli` + separate thin CLI smoke vs black-box E2E test binaries | Yes | Immediately after Phase 3 |

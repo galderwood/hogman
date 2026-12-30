@@ -64,17 +64,22 @@ pub struct AutoRenewPassReport {
     pub renewed: Vec<AutoRenewAuditEntry>,
     pub pruned: usize,
     pub skipped_not_due: usize,
+    pub skipped_idle_host: usize,
     pub needs_owner_unlock: usize,
 }
 
-/// Inspects `state.active_grants()` for active hosts (`state.is_host_active`) and returns one
-/// warning per `(host_pubkey, scope)` whose latest non-revoked grant expires within `<= 14 days`.
+/// Inspects `state.active_grants()` for active hosts (`state.is_host_active`) that currently
+/// host `>= 1` active HTTPS (`Web` or `Folder`) share ([`ops::host_has_active_https_shares`])
+/// and returns one warning per `(host_pubkey, scope)` whose latest non-revoked grant expires
+/// within `<= 14 days`.
 ///
 /// Grouping by `(host_pubkey, scope)` prevents false warnings during normal overlapping renewal
-/// windows where a host already holds a fresh 90-day grant alongside a soon-expiring prior grant.
+/// windows, and filtering to active HTTPS hosts prevents false expiry alerts on idle default-on
+/// desktop member hosts (`v0.2.15` §3.3 / `RT-6`).
 pub fn collect_expiring_cert_grants(
     state: &AuthorityState,
     rec: &PenClientRecord,
+    state_dir: Option<&Path>,
     now_unix: i64,
 ) -> Vec<ExpiringCertGrantInfo> {
     if state.is_frozen()
@@ -88,6 +93,9 @@ pub fn collect_expiring_cert_grants(
     let mut best_by_host: BTreeMap<Ed25519PublicKey, (GrantId, i64)> = BTreeMap::new();
     for (_, grant) in state.effective_active_grants() {
         let key = grant.host_pubkey;
+        if !ops::host_has_active_https_shares(rec, state_dir, &key) {
+            continue;
+        }
         match best_by_host.get(&key) {
             Some(&(_, prev_exp)) if prev_exp >= grant.expires_at_unix => {}
             _ => {
@@ -133,6 +141,10 @@ pub(super) struct PreparedRenewalOp {
 
 pub(super) enum CandidateDecision {
     NotDue,
+    /// Host currently advertises zero HTTPS (`Web`/`Folder`) shares while its grant is still
+    /// unexpired: skip renewal without loading `sk_owner` and retain `auto_renew_grants` so
+    /// creating a first HTTPS share before day 90 wakes auto-renewal automatically (`RT-6`).
+    SkippedIdleHost,
     /// Active owner vault is locked (`HGO1` password-sealed); do NOT prune `auto_renew_grants`
     /// and do NOT prompt from background daemon (`I-137`).
     NeedsOwnerUnlock,
@@ -145,6 +157,7 @@ pub(super) fn evaluate_candidate_under_lock(
     state: &AuthorityState,
     owner_vault: &dyn OwnerKeyVaultStore,
     cand: &AutoRenewGrantRecord,
+    state_dir: Option<&Path>,
     now_unix: i64,
 ) -> anyhow::Result<CandidateDecision> {
     if state.is_frozen()
@@ -176,6 +189,19 @@ pub(super) fn evaluate_candidate_under_lock(
         return Ok(CandidateDecision::Prune {
             reason: "grant is no longer valid in Layer-0",
         });
+    }
+
+    // Active-HTTPS-only auto-renewal gate (`v0.2.15` §3.3 / `RT-6`): idle desktop hosts with zero
+    // HTTPS (`Web`/`Folder`) shares generate zero background Layer-0 writes. Keep the tracking
+    // record alive until expiry so enabling HTTPS before day 90 wakes auto-renewal seamlessly;
+    // once expired unused while idle, prune cleanly.
+    if !ops::host_has_active_https_shares(rec, state_dir, &cand.host_pubkey) {
+        if live_grant.expires_at_unix <= now_unix {
+            return Ok(CandidateDecision::Prune {
+                reason: "idle host grant expired unused",
+            });
+        }
+        return Ok(CandidateDecision::SkippedIdleHost);
     }
 
     // Check renewal window BEFORE loading `sk_owner` so periodic daemon ticks never pull
@@ -464,6 +490,7 @@ pub async fn run_autorenew_pass_for_pen(
         Stop,
         Pruned,
         NotDue,
+        SkippedIdleHost,
         NeedsOwnerUnlock,
         Skip,
         Ready(Box<PreparedRenewalOp>),
@@ -493,8 +520,14 @@ pub async fn run_autorenew_pass_for_pen(
                 let Some(state) = store.load_pen_authority_log(&group_id)? else {
                     return Ok(EvalStep::Skip);
                 };
-                let dec =
-                    evaluate_candidate_under_lock(&rec, &state, &owner_vault, &cand, now_unix)?;
+                let dec = evaluate_candidate_under_lock(
+                    &rec,
+                    &state,
+                    &owner_vault,
+                    &cand,
+                    Some(&sd),
+                    now_unix,
+                )?;
                 match dec {
                     CandidateDecision::Prune { reason } => {
                         warn!(
@@ -512,6 +545,7 @@ pub async fn run_autorenew_pass_for_pen(
                         Ok(EvalStep::Pruned)
                     }
                     CandidateDecision::NotDue => Ok(EvalStep::NotDue),
+                    CandidateDecision::SkippedIdleHost => Ok(EvalStep::SkippedIdleHost),
                     CandidateDecision::NeedsOwnerUnlock => {
                         info!(
                             group_id = %group_id.to_hex(),
@@ -539,6 +573,10 @@ pub async fn run_autorenew_pass_for_pen(
             }
             EvalStep::NotDue => {
                 report.skipped_not_due += 1;
+                continue;
+            }
+            EvalStep::SkippedIdleHost => {
+                report.skipped_idle_host += 1;
                 continue;
             }
             EvalStep::NeedsOwnerUnlock => {

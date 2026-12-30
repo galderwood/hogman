@@ -25,6 +25,7 @@ use crate::ops::{
     PenTarget, PublishHostShareRequest, kick_devices, kick_devices_checked, load_device_hybrid_kem,
     load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
     load_verified_pen_gmk, publish_host_share, remove_host_share, resolve_pen,
+    PublishShareTarget,
     sync_authority_state_from_registry, sync_pen_once, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
@@ -346,11 +347,19 @@ pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> Modal
                 )
             }
         }
-        ModalState::ApproveEscalation { required_token, .. } => {
+        ModalState::ApproveEscalation {
+            required_token,
+            restore_member_id,
+            ..
+        } => {
             if trimmed == *required_token {
                 ModalConfirmDecision::Confirmed
             } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
                 ModalConfirmDecision::Declined
+            } else if restore_member_id.is_some() {
+                ModalConfirmDecision::Invalid(format!(
+                    "Must type exact handle '{required_token}' to confirm identity restore (or type n to decline)."
+                ))
             } else {
                 ModalConfirmDecision::Invalid(format!(
                     "Must match exact case-sensitive token: {required_token} (or type n to decline)."
@@ -367,10 +376,24 @@ pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> Modal
             }
         }
         ModalState::ApproveBackfill {
+            handle,
             is_owner_handle_collision,
+            pending_restore_member_id,
             ..
         } => {
-            if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+            if pending_restore_member_id.is_some() {
+                let required_handle = hogman_dag::normalize_member_handle_for_write(handle)
+                    .unwrap_or_else(|_| handle.clone());
+                if trimmed == required_handle {
+                    ModalConfirmDecision::Confirmed
+                } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+                    ModalConfirmDecision::Declined
+                } else {
+                    ModalConfirmDecision::Invalid(format!(
+                        "Identity restore backfill requires typing exact handle '{required_handle}' (or n to skip)."
+                    ))
+                }
+            } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
                 ModalConfirmDecision::Declined
             } else if *is_owner_handle_collision {
                 if trimmed == "OWNER-HANDLE" {
@@ -653,6 +676,15 @@ pub async fn execute_share_publish(
         return ActionReport::error(msg.clone(), msg);
     }
 
+    let emit_ct_notice = matches!(
+        target,
+        PublishShareTarget::Web { .. } | PublishShareTarget::Folder { .. }
+    ) && crate::cli::share::should_emit_ct_log_notice_before_write(
+        &store,
+        &ctx.state_dir,
+        &rec.group_id,
+    );
+
     let clean_display = display_name
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -684,8 +716,19 @@ pub async fn execute_share_publish(
                 out.registry_synced,
                 out.hostd_signaled
             );
+            let mut logs = vec![(LogLevel::Ok, log_msg)];
+            if emit_ct_notice && out.kind.requires_cert_grant() {
+                logs.push((
+                    LogLevel::Info,
+                    crate::cli::share::format_ct_log_visibility_notice(&out.fqdn),
+                ));
+                let _ = store.mutate_pen_atomic(&out.group_id, |r| {
+                    r.ct_log_notice_shown = true;
+                    Ok(())
+                });
+            }
             ActionReport {
-                logs: vec![(LogLevel::Ok, log_msg)],
+                logs,
                 toast: Some((
                     LogLevel::Ok,
                     format!("Published {}", sanitize_single_line(&out.url)),
@@ -1477,15 +1520,17 @@ pub async fn execute_refresh_approvals(
     }
 }
 
-/// Commits a standalone `JoinPen` door drop approval (after D-109 SAS + optional `SERVER` /
-/// `OWNER-HANDLE` escalation).
+/// Commits a standalone `JoinPen` door drop approval (after D-109 SAS + optional
+/// `OWNER-HANDLE` or identity-restore handle escalation).
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_commit_join_approval(
     ctx: CommandContext,
     pen_slug: String,
     door_id_hex: String,
     knock_id: String,
-    confirm_server: Option<String>,
+    client_only: bool,
     confirm_owner_handle: bool,
+    confirm_restore_handle: Option<String>,
 ) -> ActionReport {
     match commit_pobox_join_approval(
         &ctx.state_dir,
@@ -1493,8 +1538,9 @@ pub async fn execute_commit_join_approval(
         &pen_slug,
         &door_id_hex,
         &knock_id,
-        confirm_server.as_deref(),
+        client_only,
         confirm_owner_handle,
+        confirm_restore_handle.as_deref(),
         &ctx.owner_unlock_cache,
     )
     .await
@@ -1584,6 +1630,7 @@ pub async fn execute_commit_add_own_forward(
     pen_slug: String,
     door_id_hex: String,
     knock_id: String,
+    client_only: bool,
 ) -> ActionReport {
     match commit_pobox_add_own_forward(
         &ctx.state_dir,
@@ -1591,6 +1638,7 @@ pub async fn execute_commit_add_own_forward(
         &pen_slug,
         &door_id_hex,
         &knock_id,
+        client_only,
         &ctx.owner_unlock_cache,
     )
     .await
@@ -1599,28 +1647,27 @@ pub async fn execute_commit_add_own_forward(
             let handle = sanitize_single_line(&approved.handle);
             let dev = sanitize_single_line(&approved.device_name);
             let pen = sanitize_single_line(&approved.pen_slug);
+            let approved_msg = if approved.is_host {
+                format!(
+                    "Approved own device '{dev}' for '@{handle}' in '{pen}' (desktop hosting enabled; seq={}).",
+                    approved.entry_seq
+                )
+            } else {
+                format!(
+                    "Approved own device '{dev}' for '@{handle}' in '{pen}' (client-only; seq={}). To host on that device: hogman server enable {handle} {dev}",
+                    approved.entry_seq
+                )
+            };
             let (logs, toast, close_live_door_id) = if approved.door_closed {
                 (
-                    vec![(
-                        LogLevel::Ok,
-                        format!(
-                            "Approved own device '{dev}' for '@{handle}' in '{pen}' (seq={}). To host on that device: hogman server enable {handle} {dev}",
-                            approved.entry_seq
-                        ),
-                    )],
+                    vec![(LogLevel::Ok, approved_msg)],
                     Some((LogLevel::Ok, format!("Approved own device @{handle} / {dev}"))),
                     Some(door_id_hex.clone()),
                 )
             } else {
                 (
                     vec![
-                        (
-                            LogLevel::Ok,
-                            format!(
-                                "Approved own device '{dev}' for '@{handle}' in '{pen}' (seq={}). To host on that device: hogman server enable {handle} {dev}",
-                                approved.entry_seq
-                            ),
-                        ),
+                        (LogLevel::Ok, approved_msg),
                         (
                             LogLevel::Warn,
                             format!(
@@ -1718,12 +1765,14 @@ pub async fn execute_commit_owner_device_add(
     ctx: CommandContext,
     pen_slug: String,
     msg_id_hex: String,
+    client_only: bool,
 ) -> ActionReport {
     match commit_pobox_owner_device_add(
         &ctx.state_dir,
         ctx.allow_insecure_http,
         &pen_slug,
         &msg_id_hex,
+        client_only,
         &ctx.owner_unlock_cache,
     )
     .await
@@ -1804,6 +1853,7 @@ pub async fn execute_commit_owner_device_add(
 }
 
 /// Backfills a missing encrypted directory entry for an already-active `JoinPen` device.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_commit_join_backfill(
     ctx: CommandContext,
     pen_slug: String,
@@ -1812,6 +1862,7 @@ pub async fn execute_commit_join_backfill(
     handle: String,
     device_name: String,
     confirm_owner_handle: bool,
+    confirm_restore_handle: Option<String>,
 ) -> ActionReport {
     match commit_pobox_join_backfill(
         &ctx.state_dir,
@@ -1820,6 +1871,7 @@ pub async fn execute_commit_join_backfill(
         &door_id_hex,
         &knock_id,
         confirm_owner_handle,
+        confirm_restore_handle.as_deref(),
         &ctx.owner_unlock_cache,
     )
     .await

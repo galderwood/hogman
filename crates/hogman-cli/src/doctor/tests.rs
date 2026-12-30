@@ -260,7 +260,7 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
     state.apply_entry(g1_entry, None).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let rec = PenClientRecord::new_active(
+    let mut rec = PenClientRecord::new_active(
         group_id,
         state.genesis_hash(),
         "docpen".to_owned(),
@@ -276,6 +276,18 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
         Url::parse("https://registry.example.net").unwrap(),
         Vec::new(),
         Some(dir),
+    );
+    rec.cached_host_shares.insert(
+        host_sk.public_key(),
+        vec![hogman_dag::HostShareEntry {
+            slug: "docapp".to_owned(),
+            display_name: Some("DocApp".to_owned()),
+            kind: hogman_dag::HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        }],
     );
     store.upsert_pen(rec).unwrap();
     store.save_pen_authority_log(&state).unwrap();
@@ -1819,6 +1831,18 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
                 Some(dir),
             );
             rec.owner_vault_sealed = sealed;
+            rec.cached_host_shares.insert(
+                host_sk.public_key(),
+                vec![hogman_dag::HostShareEntry {
+                    slug: "sealapp".to_owned(),
+                    display_name: Some("SealApp".to_owned()),
+                    kind: hogman_dag::HostShareKind::Web,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                }],
+            );
             store.upsert_pen(rec).unwrap();
             store.save_pen_authority_log(&state).unwrap();
 
@@ -2126,6 +2150,210 @@ async fn live_windows_doctor_hot_key_backend_warns_legacy_migrates_to_pass_and_f
             .unwrap()
             .status,
         CheckStatus::Fail
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_and_idle_host_pass() {
+    use crate::state::PenClientRecord;
+    use hogman_dag::{
+        AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile,
+        PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_acme_root_grant, sign_device_pop, wrap_gmk,
+    };
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-doctor-v0215-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_kem = HybridKemKeyPair::generate().unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let now = crate::ops::unix_now_secs();
+
+    // 1. Pre-Phase-B pen with expiring (3-day) CertGrant on IDLE host (0 HTTPS shares):
+    //    - `cert_grants` MUST be Pass (idle host!)
+    //    - `layer1_identity` MUST be non-failing Pass with `hogman pen upgrade-format` hint!
+    let mut dir_a = DirectorySnapshot {
+        pen_name: "Legacy Pen".to_owned(),
+        pen_slug: "legacypen".to_owned(),
+        ..Default::default()
+    };
+    dir_a.members.insert(
+        host_sk.public_key(),
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "box".to_owned(),
+            member_id: None,
+        },
+    );
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: host_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek.clone(),
+            initial_device_pop: sign_device_pop(&host_sk, &group_id, &host_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_sk.public_key())
+                .unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_a)
+                .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                group_id,
+                now - 10,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let gid1 = GrantId::generate().unwrap();
+    let exp1 = now + 3 * 86_400;
+    let g1 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: gid1,
+            host_pubkey: host_sk.public_key(),
+            expires_at_unix: exp1,
+            ns1_grant_sig: sign_acme_root_grant(
+                &sk_owner,
+                &group_id,
+                1,
+                &gid1,
+                &host_sk.public_key(),
+                exp1,
+            ),
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(g1, None).unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "legacypen".to_owned(),
+        "pens.example".to_owned(),
+        host_sk.public_key(),
+        sk_owner.public_key(),
+        rb.pk_recovery,
+        1,
+        1,
+        1,
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        Some(dir_a.clone()),
+    );
+    store.upsert_pen(rec.clone()).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    let rep1 = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        rep1.checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .unwrap()
+            .status,
+        CheckStatus::Pass,
+        "idle host with 0 HTTPS shares must NOT warn or fail in doctor"
+    );
+    let id_check1 = rep1
+        .checks
+        .iter()
+        .find(|c| c.name == "member_identity")
+        .expect("member_identity check present");
+    assert_eq!(id_check1.status, CheckStatus::Pass);
+    assert!(
+        id_check1.detail.contains("hogman pen upgrade-format"),
+        "expected non-failing upgrade-format hint: {:?}",
+        id_check1.detail
+    );
+
+    // 2. Upgraded Phase-B pen with `handles_exhausted_at_unix` latched -> `Warn` including latch date!
+    let mut dir_b = dir_a;
+    dir_b.members.get_mut(&host_sk.public_key()).unwrap().member_id = Some([0x11u8; 16]);
+    dir_b.handles_exhausted_at_unix = Some(1_780_000_000);
+    rec.directory = Some(dir_b);
+    store.upsert_pen(rec).unwrap();
+
+    let rep2 = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    let id_check2 = rep2
+        .checks
+        .iter()
+        .find(|c| c.name == "member_identity")
+        .expect("member_identity check present");
+    assert_eq!(id_check2.status, CheckStatus::Warn);
+    assert!(
+        id_check2.detail.contains("retired handles exhausted")
+            && id_check2.detail.contains("latched 2026-05-28")
+            && id_check2
+                .remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("--clear-retired-handles"),
+        "expected exhausted warning with latch date & remediation: {:?}",
+        id_check2
     );
 
     let _ = std::fs::remove_dir_all(&state_dir);

@@ -387,10 +387,19 @@ async fn send_duplex_http1_request(
         .uri("/hello")
         .header(header::HOST, fqdn);
     if spoof_hogman_hdr {
-        req_builder = req_builder.header(
-            HeaderName::from_static("x-hogman-peer-id"),
-            HeaderValue::from_static("spoofed-attacker"),
-        );
+        req_builder = req_builder
+            .header(
+                HeaderName::from_static("x-hogman-peer-id"),
+                HeaderValue::from_static("spoofed-attacker"),
+            )
+            .header(
+                HeaderName::from_static("x-hogman-handle"),
+                HeaderValue::from_static("spoofed-root"),
+            )
+            .header(
+                HeaderName::from_static("x-hogman-member-id"),
+                HeaderValue::from_static("deadbeefdeadbeefdeadbeefdeadbeef"),
+            );
     }
     let req = req_builder.body(Empty::<bytes::Bytes>::new()).unwrap();
     let resp = sender
@@ -1804,6 +1813,184 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "backend-ok");
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+
+    backend_cancel.cancel();
+    endpoint.shutdown().await;
+}
+
+#[tokio::test]
+async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_and_updates_live() {
+    use hogman_hostd::acl::{PeerIdentityMap, PeerIdentityView};
+    use tokio::sync::Mutex as TokioMutex;
+
+    hogman_net::ensure_crypto_provider();
+    let pen = EmbeddedTestPen::new();
+    let fqdn = "idhdr--testpen.pens.example";
+
+    // Spawn an echo backend that records incoming request headers.
+    let captured_headers: Arc<TokioMutex<Vec<(String, String)>>> =
+        Arc::new(TokioMutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_headers);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let backend_cancel = CancellationToken::new();
+    let bc = backend_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = bc.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let Ok((tcp, _)) = acc else { break };
+            let cap = Arc::clone(&cap_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let pairs: Vec<(String, String)> = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.as_str().to_owned(),
+                                    v.to_str().unwrap_or("<non-utf8>").to_owned(),
+                                )
+                            })
+                            .collect();
+                        *cap.lock().await = pairs;
+                        Ok::<Response<Full<bytes::Bytes>>, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(bytes::Bytes::from_static(b"hdr-ok")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.host_sk.as_bytes(),
+        Vec::new(),
+    );
+    ep_cfg.allow_relay_disabled = true;
+    ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+    let cert_resolver = ShareCertResolver::new();
+    let (certified, cert_der) = generate_single_san_cert(fqdn);
+    cert_resolver.insert_cert(fqdn, certified);
+
+    // Start with empty initial_peer_identities (simulating pre-Phase-B pen or standalone hostd).
+    let opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let config = pen.hostd_config(Vec::new());
+    let server = HostdServer::start_embedded(config, pen.state.clone(), cert_resolver, opts)
+        .await
+        .unwrap();
+    server
+        .set_shares_from_configs(vec![ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(backend_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig { enabled: true },
+            set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
+        }])
+        .unwrap();
+
+    // 1. Pre-Phase-B / empty PeerIdentityMap: spoofed X-Hogman-Handle/Member-Id MUST be stripped
+    //    and omitted while X-Hogman-Peer-Id/Scope/Share are emitted.
+    let send_with_spoof = |server: Arc<HostdServer>,
+                           peer_pk: hogman_dag::Ed25519PublicKey,
+                           cert_der: rustls::pki_types::CertificateDer<'static>| async move {
+        let (client_s, server_s) = tokio::io::duplex(64 * 1024);
+        let proxy = Arc::clone(server.http_proxy());
+        let srv_task = tokio::spawn(async move {
+            proxy
+                .handle_duplex_web_stream(peer_pk, server_s, CancellationToken::new())
+                .await
+        });
+        let (status, _hdrs, body) = send_duplex_http1_request(
+            client_s,
+            fqdn,
+            cert_der,
+            Vec::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        (status, body)
+    };
+
+    let (status, body) = send_with_spoof(Arc::clone(&server), pen.peer_pk, cert_der.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "hdr-ok");
+    {
+        let hdrs = captured_headers.lock().await;
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-peer-id" && v == &pen.peer_pk.to_hex()));
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-scope" && v == "root"));
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-share" && v == fqdn));
+        assert!(
+            !hdrs.iter().any(|(k, _)| k == "x-hogman-handle" || k == "x-hogman-member-id"),
+            "pre-Phase-B / empty map MUST omit X-Hogman-Handle and X-Hogman-Member-Id: {hdrs:?}"
+        );
+    }
+
+    // 2. Push verified Phase-B PeerIdentityMap -> both headers appear atomically!
+    let mid_alice = [0xA1; 16];
+    let mut map: PeerIdentityMap = std::collections::HashMap::new();
+    map.insert(
+        pen.peer_pk,
+        PeerIdentityView {
+            handle: "alice".to_owned(),
+            member_id: mid_alice,
+        },
+    );
+    server.acl().update_peer_identities(map).await;
+
+    let (status, _) = send_with_spoof(Arc::clone(&server), pen.peer_pk, cert_der.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let hdrs = captured_headers.lock().await;
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-handle" && v == "alice"));
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "x-hogman-member-id" && v == &hex::encode(mid_alice))
+        );
+    }
+
+    // 3. Live member rename updates X-Hogman-Handle while X-Hogman-Member-Id stays constant!
+    let mut renamed_map: PeerIdentityMap = std::collections::HashMap::new();
+    renamed_map.insert(
+        pen.peer_pk,
+        PeerIdentityView {
+            handle: "alicia".to_owned(),
+            member_id: mid_alice,
+        },
+    );
+    server.acl().update_peer_identities(renamed_map).await;
+
+    let (status, _) = send_with_spoof(Arc::clone(&server), pen.peer_pk, cert_der.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let hdrs = captured_headers.lock().await;
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-handle" && v == "alicia"));
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "x-hogman-member-id" && v == &hex::encode(mid_alice))
+        );
+    }
 
     backend_cancel.cancel();
     endpoint.shutdown().await;

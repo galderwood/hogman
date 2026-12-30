@@ -116,8 +116,9 @@ pub enum DoorKnockDecision {
     Approve {
         door_id_hex: String,
         knock_id: String,
-        confirm_server: Option<String>,
+        client_only: bool,
         confirm_owner_handle: bool,
+        confirm_restore_handle: Option<String>,
     },
     Decline {
         door_id_hex: String,
@@ -240,8 +241,9 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         door_id_hex: String,
         knock_id: String,
-        confirm_server: Option<String>,
+        client_only: bool,
         confirm_owner_handle: bool,
+        confirm_restore_handle: Option<String>,
     },
     DeclineDoorDrop {
         pen_slug: String,
@@ -252,10 +254,12 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         door_id_hex: String,
         knock_id: String,
+        client_only: bool,
     },
     CommitOwnerDeviceAdd {
         pen_slug: String,
         msg_id_hex: String,
+        client_only: bool,
     },
     CommitJoinBackfill {
         pen_slug: String,
@@ -264,6 +268,7 @@ pub(crate) enum KeyAction {
         handle: String,
         device_name: String,
         confirm_owner_handle: bool,
+        confirm_restore_handle: Option<String>,
     },
     CommitOwnDeviceBackfill {
         pen_slug: String,

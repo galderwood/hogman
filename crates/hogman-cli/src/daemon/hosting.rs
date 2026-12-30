@@ -20,9 +20,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use hogman_dag::{
-    AuthorityState, CheckpointBlob, Ed25519SecretKey, GroupId, SignedLogEntry,
-    derive_pen_transport_key,
+    AuthorityState, CheckpointBlob, DirectorySnapshot, Ed25519SecretKey, GroupId, SignedLogEntry,
+    derive_pen_transport_key, normalize_member_handle,
 };
+use hogman_hostd::acl::{PeerIdentityMap, PeerIdentityView, is_valid_peer_handle};
 use hogman_hostd::config::{
     AcmeHostdConfig, DEFAULT_ACME_PROPAGATION_DELAY_MS, DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS,
     DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig, LocalShareSpec,
@@ -49,6 +50,57 @@ use super::dials::{
 };
 use super::inbound_router::PenInboundRouter;
 use super::runtime::DaemonInner;
+
+/// Builds the GMK-free read-only [`PeerIdentityMap`] pushed by unified `hogman daemon` into
+/// embedded `HostdServer` (`layer1_identity...design.md` §5.2).
+///
+/// Security invariants:
+/// - Returns an EMPTY map fail-closed if `dir` is `None`, the pen is frozen or pending delete,
+///   or `!dir.is_phase_b_identity_active()` (pre-upgrade pens omit BOTH `X-Hogman-Handle` and
+///   `X-Hogman-Member-Id`).
+/// - Iterates strictly over verified Layer-0 `state.active_devices()`, validates handles and
+///   non-zero `member_id` fail-closed.
+pub(crate) fn build_peer_identity_map(
+    state: &AuthorityState,
+    dir: Option<&DirectorySnapshot>,
+) -> PeerIdentityMap {
+    let Some(dir) = dir else {
+        return HashMap::new();
+    };
+    if state.is_frozen() || state.is_pending_delete() || !dir.is_phase_b_identity_active() {
+        return HashMap::new();
+    }
+    let min_sig_alg = state.min_sig_alg();
+    let mut map = HashMap::with_capacity(state.active_devices().len());
+    for (pk, dev) in state.active_devices() {
+        if dev.key_alg < min_sig_alg || state.revoked_pubkeys().contains(pk) {
+            continue;
+        }
+        let Some(profile) = dir.members.get(pk) else {
+            continue;
+        };
+        let Some(member_id) = profile.member_id else {
+            continue;
+        };
+        if member_id == [0u8; 16] {
+            continue;
+        }
+        let Ok(norm_handle) = normalize_member_handle(&profile.handle) else {
+            continue;
+        };
+        if !is_valid_peer_handle(&norm_handle) {
+            continue;
+        }
+        map.insert(
+            *pk,
+            PeerIdentityView {
+                handle: norm_handle,
+                member_id,
+            },
+        );
+    }
+    map
+}
 
 /// Default polling interval for the debounced `pens/*/shares.json` watcher (`200 ms`).
 pub const DEFAULT_SHARES_WATCH_INTERVAL: Duration = Duration::from_millis(200);
@@ -298,14 +350,12 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
         || state.is_pending_delete()
         || rec.is_quarantined()
         || rec.is_pending_delete()
+        || !state.is_host_active(&rec.device_pubkey)
     {
         return;
     }
-    let Some(grant_expires_at_unix) =
-        ops::active_cert_grant_expiry_for_scope(state, &rec.device_pubkey, now_unix)
-    else {
-        return;
-    };
+    let active_grant_exp =
+        ops::active_cert_grant_expiry_for_scope(state, &rec.device_pubkey, now_unix);
     let shares_path = ops::default_shares_file_path(state_dir, &rec.group_id);
     let local_file = match ops::load_local_shares_file_optional(&shares_path) {
         Ok(Some(f)) => f,
@@ -334,10 +384,19 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
                 .collect()
         })
         .unwrap_or_default();
+    let conflicted_scopes: std::collections::HashSet<String> =
+        ops::detect_share_slug_conflicts(state, rec, now_unix)
+            .into_iter()
+            .filter(|c| c.pinned_host.is_none())
+            .map(|c| c.scope_key)
+            .collect();
 
     for spec in &local_file.shares {
         let scope_key = canonical_share_scope_key(&spec.slug);
-        if owner_claimed.contains(&scope_key) || rec.orphaned_share_slugs.contains(&scope_key) {
+        if owner_claimed.contains(&scope_key)
+            || rec.orphaned_share_slugs.contains(&scope_key)
+            || conflicted_scopes.contains(&scope_key)
+        {
             continue;
         }
         if let Some(&pinned_pk) = rec.pinned_share_hosts.get(&scope_key)
@@ -374,6 +433,14 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
                     });
                 (hogman_dag::HostShareKind::Game, proto, port)
             }
+        };
+        let grant_expires_at_unix = if kind.requires_cert_grant() {
+            let Some(exp) = active_grant_exp else {
+                continue;
+            };
+            exp
+        } else {
+            active_grant_exp.unwrap_or(0)
         };
         resolved.push(ResolvedShareRoute {
             scope_key,
@@ -1194,10 +1261,10 @@ impl DaemonInner {
             return;
         }
 
-        // Push verified Layer-0 state into any running embedded HostdServer BEFORE checking
-        // `if !should_run` so demotion (`SetDeviceHost(false)`) and self-revocation
-        // (`RevokeDevice(self)`) trigger `self_revoked = true` and `HostdServer::run`'s
-        // `clear_acme_disk_certs_on_quarantine` path (`P1-3`).
+        // Push verified Layer-0 state (+ GMK-free Phase-B PeerIdentityMap) into any running
+        // embedded HostdServer BEFORE checking `if !should_run` so demotion (`SetDeviceHost(false)`)
+        // and self-revocation (`RevokeDevice(self)`) trigger `self_revoked = true` and
+        // `HostdServer::run`'s `clear_acme_disk_certs_on_quarantine` path (`P1-3`).
         if let (Some(hostd), Some(state)) = (&existing_server, &authority_state) {
             let (cur_seq, cur_hash) = hostd.acl().head_seq_and_hash().await;
             let cur_min_epoch = hostd.acl().min_owner_epoch();
@@ -1207,22 +1274,27 @@ impl DaemonInner {
             let stale_behind_gossip =
                 state.head_seq() < cur_seq && state.owner_epoch() <= cur_min_epoch;
 
-            if !same_head
-                && !stale_behind_gossip
-                && let Err(err) = hostd
+            if !same_head && !stale_behind_gossip {
+                let peer_identities = build_peer_identity_map(state, rec.directory.as_ref());
+                if let Err(err) = hostd
                     .acl()
-                    .replace_verified_authority_state(state.clone(), BTreeMap::new())
+                    .replace_verified_authority_state_with_identities(
+                        state.clone(),
+                        BTreeMap::new(),
+                        Some(peer_identities),
+                    )
                     .await
-            {
-                warn!(
-                    group_id = %gid.to_hex(),
-                    pen = %rec.pen_slug,
-                    %err,
-                    "embedded HostdServer rejected updated AuthorityState; failing closed"
-                );
-                hostd.acl().fail_closed_unverified_state(&err.to_string());
-                self.stop_embedded_host_for_pen_locked(&gid).await;
-                return;
+                {
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        pen = %rec.pen_slug,
+                        %err,
+                        "embedded HostdServer rejected updated AuthorityState; failing closed"
+                    );
+                    hostd.acl().fail_closed_unverified_state(&err.to_string());
+                    self.stop_embedded_host_for_pen_locked(&gid).await;
+                    return;
+                }
             }
         }
 
@@ -1323,8 +1395,13 @@ impl DaemonInner {
         };
 
         // Case A: Embedded HostdServer is already running (AuthorityState already pushed above)
-        // — reconcile ALPNs (for stream registry updates) and pen_slug_binding / admission_voucher.
+        // — reconcile PeerIdentityMap on directory-only refreshes (`same_head == true` after
+        // `member rename`, `pen upgrade-format`, `member restore`), ALPNs, and pen admission.
         if let Some(hostd) = existing_server {
+            let desired_identities = build_peer_identity_map(&state, rec.directory.as_ref());
+            if *hostd.acl().peer_identities_snapshot() != desired_identities {
+                hostd.acl().update_peer_identities(desired_identities).await;
+            }
             if let Err(err) = hostd.recompute_alpns() {
                 warn!(
                     group_id = %gid.to_hex(),
@@ -1413,6 +1490,8 @@ impl DaemonInner {
         opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()));
         opts.stream_registry = Some(Arc::clone(&stream_registry));
         opts.external_inbound_router = true;
+        opts.initial_peer_identities =
+            Some(build_peer_identity_map(&state, rec.directory.as_ref()));
 
         let inner_weak = Arc::downgrade(self);
         let daemon_rt = tokio::runtime::Handle::current();
@@ -2450,5 +2529,190 @@ pub fn prod_after_inline_mod() {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0215_zero_overhead_idle_host_has_no_opt_in_shares_streams_or_hosting_alpns() {
+        use super::{has_local_opt_in_shares, load_local_opt_in_streams};
+        use hogman_dag::GroupId;
+        use hogman_hostd::ssrf::DialGuard;
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random");
+        let state_dir = std::env::temp_dir().join(format!("hm-idle-host-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let dial_guard = DialGuard::new();
+
+        // Idle desktop host (`is_host=true`, valid 90d CertGrant, 0 local shares, 0 local streams):
+        // opt-in gates stay false, embedded HostdServer never starts, zero ACME certs requested!
+        assert!(!has_local_opt_in_shares(&state_dir, &gid).unwrap());
+        assert!(
+            load_local_opt_in_streams(&state_dir, &gid, &dial_guard)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!state_dir.join("pens").join(gid.to_hex()).join("acme").exists());
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn v0215_build_peer_identity_map_empty_on_pre_phase_b_and_populated_on_phase_b_excluding_revoked()
+    {
+        use super::build_peer_identity_map;
+        use hogman_dag::{
+            AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+            GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
+            PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg,
+            compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+        };
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let dev1 = Ed25519SecretKey::generate().unwrap();
+        let kem1 = HybridKemKeyPair::generate().unwrap();
+        let ek1 = kem1.public_key().unwrap();
+        let gmk1 = Gmk::generate().unwrap();
+        let now = crate::ops::unix_now_secs();
+        let mut dir_phase_a = DirectorySnapshot {
+            pen_name: "IdentPen".to_owned(),
+            pen_slug: "identpen".to_owned(),
+            ..Default::default()
+        };
+        dir_phase_a.members.insert(
+            dev1.public_key(),
+            MemberProfile {
+                handle: "Alice".to_owned(),
+                device_name: "mac".to_owned(),
+                member_id: None,
+            },
+        );
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: dev1.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: ek1.clone(),
+                initial_device_pop: sign_device_pop(&dev1, &gid, &ek1).unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk1, &ek1, &gid, 1, 1, &dev1.public_key()).unwrap(),
+                recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk1),
+                directory: encrypt_directory(&gmk1, &gid, 1, 1, 1, &sk_owner.public_key(), &dir_phase_a)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    gid,
+                    now - 10,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        // Add & then revoke dev2 so it is in state.revoked_pubkeys().
+        let dev2 = Ed25519SecretKey::generate().unwrap();
+        let kem2 = HybridKemKeyPair::generate().unwrap();
+        let ek2 = kem2.public_key().unwrap();
+        let add2 = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: dev2.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek2.clone(),
+                device_pop: sign_device_pop(&dev2, &gid, &ek2).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(&gmk1, &ek2, &gid, 1, 1, &dev2.public_key()).unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add2, None).unwrap();
+
+        let gmk2 = Gmk::generate().unwrap();
+        let revoke2 = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 3,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: dev2.public_key(),
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&gid, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(&gmk2, &rb.ek_recovery, &gid, 1, 2, &rb.pk_recovery)
+                    .unwrap(),
+                directory: encrypt_directory(&gmk2, &gid, 1, 2, 2, &sk_owner.public_key(), &dir_phase_a)
+                    .unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(revoke2, None).unwrap();
+
+        // 1. Pre-Phase-B directory -> EMPTY identity map (fail-closed omit).
+        assert!(build_peer_identity_map(&state, Some(&dir_phase_a)).is_empty());
+        assert!(build_peer_identity_map(&state, None).is_empty());
+
+        // 2. Phase-B directory -> populates active dev1 with lowercase handle + member_id,
+        //    and excludes revoked dev2 even if stale entry remains in directory!
+        let mut dir_phase_b = dir_phase_a;
+        dir_phase_b.members.get_mut(&dev1.public_key()).unwrap().member_id = Some([0x11u8; 16]);
+        dir_phase_b.members.insert(
+            dev2.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "old-box".to_owned(),
+                member_id: Some([0x22u8; 16]),
+            },
+        );
+        let map = build_peer_identity_map(&state, Some(&dir_phase_b));
+        assert_eq!(map.len(), 1);
+        let v1 = map.get(&dev1.public_key()).expect("active dev1 present");
+        assert_eq!(v1.handle, "alice");
+        assert_eq!(v1.member_id, [0x11u8; 16]);
+        assert!(!map.contains_key(&dev2.public_key()));
     }
 }

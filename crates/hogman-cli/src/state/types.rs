@@ -638,9 +638,75 @@ pub struct PenClientRecord {
     /// or `hogman.toml` `accept_incoming_sends = true`). Strictly `false` by default.
     #[serde(default)]
     pub accept_incoming_sends: bool,
+    /// Whether the one-time public certificate-log visibility notice has already been shown for
+    /// this pen on its first HTTPS (`Web` / `Folder`) share creation (`#6417`/`#6418`/`#6420`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ct_log_notice_shown: bool,
+    /// Owner-local pending `hogman member restore <handle>` bindings mapping normalized handle to
+    /// a bounded 7-day [`PendingMemberRestore`], consumed atomically when the returning member's
+    /// replacement device is approved via `hogman approve` (`#6460`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_restored_member_ids: BTreeMap<String, PendingMemberRestore>,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
+}
+
+/// Maximum lifetime of an owner-local pending `hogman member restore <handle>` authorization
+/// (`7 days`, `#6460`). After expiry, any knock for the retired handle fails closed.
+pub const PENDING_MEMBER_RESTORE_TTL_SECS: i64 = 7 * 86_400;
+
+fn serialize_pending_restore_member_id<S>(
+    member_id: &[u8; hogman_dag::MEMBER_ID_LEN],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&hex::encode(member_id))
+}
+
+fn deserialize_pending_restore_member_id<'de, D>(
+    deserializer: D,
+) -> std::result::Result<[u8; hogman_dag::MEMBER_ID_LEN], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let bytes = hex::decode(&raw).map_err(serde::de::Error::custom)?;
+    let arr: [u8; hogman_dag::MEMBER_ID_LEN] = bytes
+        .try_into()
+        .map_err(|_| serde::de::Error::custom("member_id must be 32 hex chars (16 bytes)"))?;
+    if arr == [0u8; hogman_dag::MEMBER_ID_LEN] {
+        return Err(serde::de::Error::custom("member_id must not be all-zero"));
+    }
+    Ok(arr)
+}
+
+/// Bounded owner-local pending `hogman member restore <handle>` authorization (`#6460`).
+///
+/// The handle stays inside `DirectorySnapshot.retired_handles` while pending; `hogman approve`
+/// atomically removes it from `retired_handles`, binds `member_id`, and deletes this record
+/// only after explicit handle confirmation before `expires_at_unix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMemberRestore {
+    #[serde(
+        serialize_with = "serialize_pending_restore_member_id",
+        deserialize_with = "deserialize_pending_restore_member_id"
+    )]
+    pub member_id: [u8; hogman_dag::MEMBER_ID_LEN],
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+}
+
+impl PendingMemberRestore {
+    /// Returns `true` iff this pending restore is well-formed and strictly unexpired at `now_unix`.
+    pub fn is_active_at(&self, now_unix: i64) -> bool {
+        self.member_id != [0u8; hogman_dag::MEMBER_ID_LEN]
+            && self.created_at_unix > 0
+            && self.expires_at_unix > self.created_at_unix
+            && now_unix < self.expires_at_unix
+    }
 }
 
 impl fmt::Debug for PenClientRecord {
@@ -698,6 +764,11 @@ impl fmt::Debug for PenClientRecord {
             )
             .field("owner_vault_sealed", &self.owner_vault_sealed)
             .field("accept_incoming_sends", &self.accept_incoming_sends)
+            .field("ct_log_notice_shown", &self.ct_log_notice_shown)
+            .field(
+                "pending_restored_member_ids_count",
+                &self.pending_restored_member_ids.len(),
+            )
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -772,6 +843,8 @@ impl PenClientRecord {
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
             accept_incoming_sends: false,
+            ct_log_notice_shown: false,
+            pending_restored_member_ids: BTreeMap::new(),
             gmk: None,
         }
     }
@@ -834,6 +907,8 @@ impl PenClientRecord {
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
             accept_incoming_sends: false,
+            ct_log_notice_shown: false,
+            pending_restored_member_ids: BTreeMap::new(),
             gmk: None,
         }
     }
@@ -1155,6 +1230,15 @@ impl PenClientRecord {
             }
             true
         });
+    }
+
+    /// Prunes expired or malformed entries from `pending_restored_member_ids` at `now_unix`.
+    /// Returns `true` iff any entries were removed.
+    pub fn prune_expired_pending_restores(&mut self, now_unix: i64) -> bool {
+        let before = self.pending_restored_member_ids.len();
+        self.pending_restored_member_ids
+            .retain(|_, pending| pending.is_active_at(now_unix));
+        self.pending_restored_member_ids.len() != before
     }
 }
 

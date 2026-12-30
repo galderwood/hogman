@@ -215,25 +215,51 @@ pub(super) fn render_modal(
         ModalState::ApproveKnock {
             pen_slug,
             door_kind,
+            pending_restore_member_id,
             ..
         } => {
             let kind = match door_kind {
                 DoorKind::JoinPen => "JoinPen",
                 DoorKind::AddOwnDevice => "AddOwnDevice",
             };
+            let h = if pending_restore_member_id.is_some() {
+                23
+            } else {
+                18
+            };
             (
                 format!(" Approve {kind} · {} ", sanitize_single_line(pen_slug)),
-                theme.warn(),
-                72,
-                18,
+                if pending_restore_member_id.is_some() {
+                    theme.err()
+                } else {
+                    theme.warn()
+                },
+                76,
+                h,
             )
         }
-        ModalState::ApproveEscalation { required_token, .. } => (
-            format!(" SECURITY ESCALATION · {required_token} "),
-            theme.err(),
-            72,
-            14,
-        ),
+        ModalState::ApproveEscalation {
+            required_token,
+            restore_member_id,
+            handle,
+            ..
+        } => {
+            if restore_member_id.is_some() {
+                (
+                    format!(" IDENTITY RESTORE · @{} ", sanitize_single_line(handle)),
+                    theme.err(),
+                    76,
+                    16,
+                )
+            } else {
+                (
+                    format!(" SECURITY ESCALATION · {required_token} "),
+                    theme.err(),
+                    72,
+                    14,
+                )
+            }
+        }
         ModalState::ApproveOwnerDeviceAdd { pen_slug, .. } => (
             format!(
                 " Approve Owner Device-Add · {} ",
@@ -243,14 +269,26 @@ pub(super) fn render_modal(
             72,
             14,
         ),
-        ModalState::ApproveBackfill { pen_slug, .. } => (
+        ModalState::ApproveBackfill {
+            pen_slug,
+            pending_restore_member_id,
+            ..
+        } => (
             format!(
                 " Approve Directory Backfill · {} ",
                 sanitize_single_line(pen_slug)
             ),
-            theme.warn(),
-            72,
-            15,
+            if pending_restore_member_id.is_some() {
+                theme.err()
+            } else {
+                theme.warn()
+            },
+            76,
+            if pending_restore_member_id.is_some() {
+                19
+            } else {
+                15
+            },
         ),
         ModalState::ApproveOwnDeviceBackfill { pen_slug, .. } => (
             format!(
@@ -444,8 +482,10 @@ pub(super) fn render_modal(
             device_name,
             fingerprint,
             wants_host,
+            client_only,
             sas_code,
             is_owner_handle_collision,
+            pending_restore_member_id,
             input,
             error,
             ..
@@ -474,6 +514,20 @@ pub(super) fn render_modal(
                 ))
                 .alignment(Alignment::Center),
             );
+            if let Some(mid_hex) = pending_restore_member_id.as_deref() {
+                let h = sanitize_single_line(handle);
+                let safe_mid = sanitize_single_line(mid_hex);
+                body.push_blank();
+                body.push_wrapped(Line::from(vec![
+                    Span::styled("WARNING: ", theme.err()),
+                    Span::styled(
+                        format!(
+                            "RESTORES @{h}'s original identity (member_id {safe_mid}) — they will inherit all app accounts keyed to @{h} (Step 2 requires typing '{h}')."
+                        ),
+                        theme.err_text(),
+                    ),
+                ]));
+            }
             body.push_blank();
             body.push_kv(
                 "Handle:",
@@ -492,13 +546,18 @@ pub(super) fn render_modal(
                     "[!OWN] OWNER-HANDLE collision (host forced OFF; Step 2 OWNER-HANDLE)",
                     theme.err_text(),
                 )
-            } else if *wants_host {
+            } else if *client_only {
                 (
-                    "[HOST] hosting requested — Step 2 exact SERVER token required",
-                    theme.err_text(),
+                    "client-only (--client-only; Tab to enable hosting)",
+                    theme.base(),
+                )
+            } else if *wants_host || *door_kind == DoorKind::AddOwnDevice {
+                (
+                    "desktop (hosting enabled; Tab for client-only)",
+                    theme.bright(),
                 )
             } else {
-                ("device", theme.base())
+                ("client-only", theme.base())
             };
             body.push_kv("Role:", role_str, role_style, theme);
             body.push_kv(
@@ -540,6 +599,7 @@ pub(super) fn render_modal(
             device_name,
             fingerprint,
             required_token,
+            restore_member_id,
             input,
             error,
             ..
@@ -547,7 +607,22 @@ pub(super) fn render_modal(
             let h = sanitize_single_line(handle);
             let d = sanitize_single_line(device_name);
             let p = sanitize_single_line(pen_slug);
-            if *required_token == "SERVER" {
+            if let Some(mid_hex) = restore_member_id.as_deref() {
+                let safe_mid = sanitize_single_line(mid_hex);
+                body.push_wrapped(Line::from(vec![
+                    Span::styled("WARNING: ", theme.err()),
+                    Span::styled(
+                        format!(
+                            "RESTORES @{h}'s original identity (member_id {safe_mid}) — they will inherit all app accounts keyed to @{h}."
+                        ),
+                        theme.err_text(),
+                    ),
+                ]));
+                body.push_wrapped(Line::from(Span::styled(
+                    format!("Device '{d}' on '{p}' will be bound to @{h}'s original member_id."),
+                    theme.base(),
+                )));
+            } else if required_token == "SERVER" {
                 body.push_wrapped(Line::from(vec![
                     Span::styled("WARNING: ", theme.err()),
                     Span::styled(
@@ -599,6 +674,7 @@ pub(super) fn render_modal(
             requester_device_name,
             new_device_name,
             fingerprint,
+            client_only,
             input,
             error,
             ..
@@ -625,8 +701,13 @@ pub(super) fn render_modal(
             body.push_kv(
                 "New Device:",
                 format!(
-                    "{} (device, non-host)",
-                    sanitize_single_line(new_device_name)
+                    "{} ({})",
+                    sanitize_single_line(new_device_name),
+                    if *client_only {
+                        "client-only; Tab to enable hosting"
+                    } else {
+                        "desktop hosting enabled; Tab for client-only"
+                    }
                 ),
                 theme.base(),
                 theme,
@@ -662,6 +743,7 @@ pub(super) fn render_modal(
             device_name,
             fingerprint,
             is_owner_handle_collision,
+            pending_restore_member_id,
             input,
             error,
             ..
@@ -689,7 +771,20 @@ pub(super) fn render_modal(
                 theme.bright(),
                 theme,
             );
-            if *is_owner_handle_collision {
+            if let Some(mid_hex) = pending_restore_member_id.as_deref() {
+                let h = sanitize_single_line(handle);
+                let safe_mid = sanitize_single_line(mid_hex);
+                body.push_blank();
+                body.push_wrapped(Line::from(vec![
+                    Span::styled("WARNING: ", theme.err()),
+                    Span::styled(
+                        format!(
+                            "RESTORES @{h}'s original identity (member_id {safe_mid}) — they will inherit all app accounts keyed to @{h}."
+                        ),
+                        theme.err_text(),
+                    ),
+                ]));
+            } else if *is_owner_handle_collision {
                 body.push_blank();
                 body.push_wrapped(Line::from(vec![
                     Span::styled("WARNING: ", theme.err()),
@@ -700,19 +795,25 @@ pub(super) fn render_modal(
                 ]));
             }
             body.push_blank();
+            let required_restore_handle = pending_restore_member_id.as_ref().map(|_| {
+                hogman_dag::normalize_member_handle_for_write(handle)
+                    .unwrap_or_else(|_| handle.clone())
+            });
             let prompt = if debouncing {
-                "Wait 500ms... "
+                "Wait 500ms... ".to_owned()
+            } else if let Some(ref req_h) = required_restore_handle {
+                format!("Type exact {} + Enter: ", sanitize_single_line(req_h))
             } else if *is_owner_handle_collision {
-                "Type exact OWNER-HANDLE + Enter: "
+                "Type exact OWNER-HANDLE + Enter: ".to_owned()
             } else {
-                "Backfill directory entry? [y/N]: "
+                "Backfill directory entry? [y/N]: ".to_owned()
             };
             body.push_input(
-                prompt,
+                &prompt,
                 input,
                 if debouncing {
                     theme.dim()
-                } else if *is_owner_handle_collision {
+                } else if *is_owner_handle_collision || pending_restore_member_id.is_some() {
                     theme.err()
                 } else {
                     theme.bright()

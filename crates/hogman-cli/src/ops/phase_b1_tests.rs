@@ -4531,6 +4531,7 @@ fn make_test_recover_opts(pen: &str, dry_run: bool, yes: bool) -> crate::cli::Re
         offline: false,
         lock: false,
         no_lock: false,
+        clear_retired_handles: false,
     }
 }
 
@@ -5439,9 +5440,10 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         &new_owner_sk,
         drop,
         true,
-        None,
+        false,
         None,
         false,
+        None,
         true,
         false,
     )
@@ -8181,6 +8183,764 @@ async fn v0215_kick_typed_kick_escalation_and_commit_time_toctou_drift_abort() {
     let st_race = fx.registry.authority_state(fx.group_id).unwrap();
     assert!(st_race.active_devices().contains_key(&frank1_pk));
     assert!(st_race.active_devices().contains_key(&frank2_pk));
+
+    fx.shutdown().await;
+}
+
+/// End-to-end test (`v0.2.15` §3.1, §3.5):
+/// 1. `JoinPen` default-on desktop hosting (`wants_host=true`) commits `is_host=true` + 90-day
+///    `CertGrant` + `AutoRenewGrantRecord` without any `"Type SERVER"` ceremony; `--client-only`
+///    opts out (`is_host=false`, zero `CertGrant`).
+/// 2. `set_pen_members_can_host(..., false)` writes CBOR key `10 = false` on the wire, reports
+///    existing non-owner hosts without demoting them, forces subsequent non-owner `JoinPen` and
+///    forwarded `DeviceAddRequest` approvals to `is_host=false`, keeps owner secondary desktop
+///    devices defaulting to `is_host=true`, and surfaces `pen_members_can_host=false` on
+///    `server_enable`.
+/// 3. `set_pen_members_can_host(..., true)` restores default `true` and omits CBOR key `10` again.
+#[tokio::test]
+async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_host_policy() {
+    use crate::ops::pobox_door::{
+        approve_pobox_join_drop, approve_pobox_owner_own_device_drop, fetch_and_verify_door_drops,
+        open_pobox_door_with_client, resolve_door_opener_key, submit_pobox_knock,
+    };
+    use crate::ops::{server_enable, set_pen_members_can_host};
+    use hogman_dag::{CanonicalCbor, RESERVED_OWN_DEVICE_HANDLE};
+
+    let fx = LivePenFixture::setup(true).await;
+    let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+
+    // 1. Open JoinPen door and submit two default desktop knocks (`alice`, `bob`) + one
+    //    `--client-only` knock (`carol`).
+    let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let o_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let o_rec = o_store.get_pen(&fx.group_id).unwrap().clone();
+    let join_door = open_pobox_door_with_client(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &o_rec,
+        3600,
+        Some(10),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let alice_dir = fx._root.join("alice-default");
+    std::fs::create_dir_all(&alice_dir).unwrap();
+    let mut alice_store = ClientStore::open(alice_dir.clone()).unwrap();
+    let alice_kc = open_device_keychains(&alice_dir).unwrap();
+    let alice_sub = submit_pobox_knock(
+        &mut alice_store,
+        &alice_kc,
+        &client,
+        &join_door.door_key,
+        "alice",
+        "alice-mac",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(alice_sub.wants_host);
+
+    let bob_dir = fx._root.join("bob-client-only-approve");
+    std::fs::create_dir_all(&bob_dir).unwrap();
+    let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
+    let bob_sub = submit_pobox_knock(
+        &mut bob_store,
+        &bob_kc,
+        &client,
+        &join_door.door_key,
+        "bob",
+        "bob-linux",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let carol_dir = fx._root.join("carol-client-only-knock");
+    std::fs::create_dir_all(&carol_dir).unwrap();
+    let mut carol_store = ClientStore::open(carol_dir.clone()).unwrap();
+    let carol_kc = open_device_keychains(&carol_dir).unwrap();
+    let carol_sub = submit_pobox_knock(
+        &mut carol_store,
+        &carol_kc,
+        &client,
+        &join_door.door_key,
+        "carol",
+        "carol-phone",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!carol_sub.wants_host);
+
+    let batch = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+        .await
+        .unwrap();
+    assert_eq!(batch.drops.len(), 3);
+
+    // Approve alice with default client_only=false -> is_host=true + 90-day CertGrant + auto-renew!
+    let alice_drop = batch
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == alice_sub.device_pubkey)
+        .unwrap();
+    let alice_appr = approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        alice_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(alice_appr.is_host);
+    assert!(alice_appr.auto_cert_grant_id.is_some());
+    assert!(alice_appr.auto_renew_enabled);
+
+    // Approve bob with owner `--client-only` -> is_host=false + zero CertGrant!
+    let bob_drop = batch
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == bob_sub.device_pubkey)
+        .unwrap();
+    let bob_appr = approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        bob_drop,
+        true,
+        true,
+        None,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!bob_appr.is_host);
+    assert!(bob_appr.auto_cert_grant_id.is_none());
+
+    // Approve carol (knocked with `--client-only`) -> is_host=false + zero CertGrant!
+    let carol_drop = batch
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == carol_sub.device_pubkey)
+        .unwrap();
+    let carol_appr = approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        carol_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!carol_appr.is_host);
+    assert!(carol_appr.auto_cert_grant_id.is_none());
+
+    // 2. Flip `members_can_host = false` via `set_pen_members_can_host`.
+    let off_out = set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", false, false, true)
+        .await
+        .unwrap();
+    assert!(!off_out.members_can_host);
+    assert_eq!(off_out.existing_non_owner_hosts.len(), 1);
+    assert_eq!(off_out.existing_non_owner_hosts[0].handle, "alice");
+    // Alice stays active host unless explicitly demoted!
+    let st_off = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(st_off.is_host_active(&alice_sub.device_pubkey));
+
+    // Verify CBOR key `10 = false` is present on wire bytes!
+    let dir_off = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    let cbor_off = dir_off.to_canonical_cbor().unwrap();
+    let val_off: ciborium::Value = ciborium::from_reader(cbor_off.as_slice()).unwrap();
+    let map_off = val_off.as_map().unwrap();
+    assert!(
+        map_off
+            .iter()
+            .any(|(k, v)| k.as_integer() == Some(10.into()) && v.as_bool() == Some(false)),
+        "members_can_host=false must emit CBOR key 10 = false"
+    );
+
+    // 3. New non-owner knock (`dave`, wants_host=true) while members_can_host=false -> approved as client-only!
+    let dave_dir = fx._root.join("dave-policy-off");
+    std::fs::create_dir_all(&dave_dir).unwrap();
+    let mut dave_store = ClientStore::open(dave_dir.clone()).unwrap();
+    let dave_kc = open_device_keychains(&dave_dir).unwrap();
+    let dave_sub = submit_pobox_knock(
+        &mut dave_store,
+        &dave_kc,
+        &client,
+        &join_door.door_key,
+        "dave",
+        "dave-box",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    let batch2 = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+        .await
+        .unwrap();
+    let dave_drop = batch2
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == dave_sub.device_pubkey)
+        .unwrap();
+    let dave_appr = approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        dave_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !dave_appr.is_host,
+        "members_can_host=false must approve new non-owner joiner as client-only"
+    );
+    assert!(dave_appr.auto_cert_grant_id.is_none());
+
+    // 4. Owner's own secondary desktop device STILL defaults to `is_host=true` even when members_can_host=false!
+    let o_rec_now = o_store.get_pen(&fx.group_id).unwrap().clone();
+    let owner_own_door = open_pobox_door_with_client(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &o_rec_now,
+        3600,
+        Some(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let owner2_dir = fx._root.join("owner2-desktop");
+    std::fs::create_dir_all(&owner2_dir).unwrap();
+    let mut owner2_store = ClientStore::open(owner2_dir.clone()).unwrap();
+    let owner2_kc = open_device_keychains(&owner2_dir).unwrap();
+    let _owner2_sub = submit_pobox_knock(
+        &mut owner2_store,
+        &owner2_kc,
+        &client,
+        &owner_own_door.door_key,
+        RESERVED_OWN_DEVICE_HANDLE,
+        "owner-macbook",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let sk_opener = resolve_door_opener_key(&o_kc, fx.group_id, &owner_own_door.door_id).unwrap();
+    let o2_batch =
+        fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &owner_own_door.door_id)
+            .await
+            .unwrap();
+    let owner2_appr = approve_pobox_owner_own_device_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        &sk_opener,
+        &o2_batch.drops[0],
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        owner2_appr.is_host,
+        "owner secondary desktop device defaults to is_host=true even when members_can_host=false"
+    );
+    assert!(owner2_appr.auto_cert_grant_id.is_some());
+
+    // 6. Explicit `server_enable` while `members_can_host=false` succeeds and reports `pen_members_can_host=false`.
+    let en_out = server_enable(
+        &mut o_store,
+        &o_kc,
+        "myfarm",
+        bob_sub.device_pubkey,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(!en_out.pen_members_can_host);
+
+    // 7. Flip `members_can_host = true` back on -> CBOR key `10` omitted again!
+    let on_out = set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", true, false, true)
+        .await
+        .unwrap();
+    assert!(on_out.members_can_host);
+    let dir_on = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    let cbor_on = dir_on.to_canonical_cbor().unwrap();
+    let val_on: ciborium::Value = ciborium::from_reader(cbor_on.as_slice()).unwrap();
+    let map_on = val_on.as_map().unwrap();
+    assert!(
+        !map_on
+            .iter()
+            .any(|(k, _)| k.as_integer() == Some(10.into())),
+        "members_can_host=true must omit CBOR key 10 for wire compat"
+    );
+
+    fx.shutdown().await;
+}
+
+/// End-to-end Layer-1 Phase-B Activation test (`v0.2.15` §4 + Layer-1 Identity v1.1):
+/// 1. Pre-upgrade Phase-A pen stays Phase-A across `approve`, `rename`, `kick` (zero silent auto-upgrade).
+/// 2. `plan_upgrade_pen_format` + `upgrade_pen_format` upgrades atomically & idempotently, assigning
+///    one shared non-zero 16-byte `member_id` per normalized handle across multi-device members.
+/// 3. Phase-B `rename_member` preserves `member_id`, retires `(old, mid)`, blocks reusing retired handles.
+/// 4. Phase-B `JoinPen` approve mints unique `member_id`, rejects retired handles with `hogman member restore`
+///    guidance, rejects unseen handles when `handles_exhausted()`.
+/// 5. Kicking a member retires `(handle, mid)`; `plan_restore_member` + `restore_member` restores that
+///    exact `original_member_id` upon re-enrollment (even when `handles_exhausted() == true`), and
+///    refuses restoring a renamed alias whose `original_member_id` is still active!
+/// 6. Self-revoking a member's last device is retired into `retired_handles` by
+///    `reconcile_retired_handles_with_state` on next owner directory publish (and latches
+///    `handles_exhausted_at_unix` at 512 without failing).
+/// 7. `recover_rotate_owner` with `clear_retired_handles=true` clears `retired_handles`,
+///    `handles_exhausted_at_unix`, and `pending_restored_member_ids`.
+#[tokio::test]
+async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_recover_clear() {
+    use crate::ops::pobox_door::{
+        approve_pobox_join_drop, fetch_and_verify_door_drops, open_pobox_door_with_client,
+        submit_pobox_knock,
+    };
+    use crate::ops::{
+        RecoveryRevocationPolicy, execute_leave_pen, execute_recover_rotate_owner, kick_devices,
+        plan_recover_rotate_owner_with_options, plan_restore_member, plan_upgrade_pen_format,
+        reconcile_retired_handles_with_state, rename_member, restore_member,
+        set_pen_members_can_host, sync_pen_once, upgrade_pen_format,
+    };
+    use hogman_dag::{MAX_RETIRED_HANDLES, MemberProfile};
+
+    // Start with a pre-upgrade Phase-A fixture (`LivePenFixture::setup` creates `member_id: None`).
+    let fx = LivePenFixture::setup(true).await;
+    let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+
+    // Enroll Alice (2 devices) and Bob (1 device) while still Phase-A.
+    let (alice1_dir, alice1_pk, _) = fx
+        .enroll_device("a1", "alice", "alice-mac", false, None, ApproveCommitOptions::default())
+        .await;
+    let (_alice2_dir, alice2_pk, _) = fx
+        .enroll_additional_device(&alice1_dir, "a2", "alice-phone")
+        .await;
+    let (bob_dir, bob_pk, _) = fx
+        .enroll_device("b1", "bob", "bob-linux", false, None, ApproveCommitOptions::default())
+        .await;
+
+    let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let o_kc = open_device_keychains(&fx.owner_dir).unwrap();
+
+    // 1. Pre-upgrade pen stays Phase-A after rename!
+    rename_member(&mut o_store, &o_kc, "myfarm", "bob", "bobby", false, true)
+        .await
+        .unwrap();
+    assert!(
+        !o_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .uses_phase_b_identity(),
+        "pre-upgrade Phase-A pen must NOT auto-upgrade on rename"
+    );
+
+    // 2. Explicit `plan_upgrade_pen_format` + `upgrade_pen_format`!
+    let plan = plan_upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
+        .await
+        .unwrap();
+    assert!(!plan.already_active);
+    assert_eq!(plan.member_groups.len(), 3); // owner, alice (2), bobby (1)
+    assert!(
+        plan.member_groups
+            .iter()
+            .any(|g| g.handle == "alice" && g.device_count == 2)
+    );
+
+    let up = upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
+        .await
+        .unwrap();
+    assert!(!up.already_active);
+    assert_eq!(up.upgraded_member_count, 3);
+    assert_eq!(up.upgraded_device_count, 4);
+
+    // Idempotent second call!
+    let up2 = upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
+        .await
+        .unwrap();
+    assert!(up2.already_active);
+
+    let dir_b = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    assert!(dir_b.is_phase_b_identity_active());
+    let alice_mid = dir_b.members[&alice1_pk].member_id.expect("alice1 mid");
+    assert_eq!(
+        dir_b.members[&alice2_pk].member_id,
+        Some(alice_mid),
+        "multi-device member must share one member_id after upgrade-format"
+    );
+    let bobby_mid = dir_b.members[&bob_pk].member_id.expect("bobby mid");
+    assert_ne!(alice_mid, bobby_mid);
+
+    // 3. Phase-B `rename_member` preserves member_id across BOTH alice devices and retires `"alice"`.
+    rename_member(&mut o_store, &o_kc, "myfarm", "alice", "alicia", false, true)
+        .await
+        .unwrap();
+    let dir_ren = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    assert_eq!(dir_ren.members[&alice1_pk].handle, "alicia");
+    assert_eq!(dir_ren.members[&alice2_pk].handle, "alicia");
+    assert_eq!(dir_ren.members[&alice1_pk].member_id, Some(alice_mid));
+    assert_eq!(dir_ren.members[&alice2_pk].member_id, Some(alice_mid));
+    assert_eq!(dir_ren.retired_handles.get("alice"), Some(&alice_mid));
+
+    // Reusing retired handle `"alice"` via rename fails closed!
+    let ren_retired_err = rename_member(&mut o_store, &o_kc, "myfarm", "bobby", "alice", false, true)
+        .await
+        .expect_err("renaming into retired handle must fail closed");
+    assert!(ren_retired_err.to_string().contains("previously retired"));
+
+    // Restoring renamed alias `"alice"` (whose `alice_mid` is STILL active under `"alicia"`) MUST fail closed!
+    let split_err = plan_restore_member(&mut o_store, &o_kc, "myfarm", "alice", false, true)
+        .await
+        .expect_err("restoring renamed alias whose member_id is still active must fail closed");
+    assert!(split_err.to_string().contains("currently active under handle '@alicia'"));
+
+    // 4. Phase-B `JoinPen` approve mints a fresh unique `member_id` for `carol`, and rejects retired `"alice"`.
+    let o_rec_pb = o_store.get_pen(&fx.group_id).unwrap().clone();
+    let join_door = open_pobox_door_with_client(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &o_rec_pb,
+        3600,
+        Some(10),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let carol_dir = fx._root.join("pb-carol");
+    std::fs::create_dir_all(&carol_dir).unwrap();
+    let mut carol_store = ClientStore::open(carol_dir.clone()).unwrap();
+    let carol_kc = open_device_keychains(&carol_dir).unwrap();
+    let carol_sub = submit_pobox_knock(
+        &mut carol_store,
+        &carol_kc,
+        &client,
+        &join_door.door_key,
+        "carol",
+        "carol-box",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let imposter_dir = fx._root.join("pb-imposter-alice");
+    std::fs::create_dir_all(&imposter_dir).unwrap();
+    let mut imp_store = ClientStore::open(imposter_dir.clone()).unwrap();
+    let imp_kc = open_device_keychains(&imposter_dir).unwrap();
+    let imp_sub = submit_pobox_knock(
+        &mut imp_store,
+        &imp_kc,
+        &client,
+        &join_door.door_key,
+        "alice",
+        "imposter-box",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let batch = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+        .await
+        .unwrap();
+    let carol_drop = batch
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == carol_sub.device_pubkey)
+        .unwrap();
+    approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        carol_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let dir_carol = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    let carol_mid = dir_carol.members[&carol_sub.device_pubkey]
+        .member_id
+        .expect("carol minted member_id");
+    assert_ne!(carol_mid, [0u8; 16]);
+    assert_ne!(carol_mid, alice_mid);
+    assert_ne!(carol_mid, bobby_mid);
+
+    let imp_drop = batch
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == imp_sub.device_pubkey)
+        .unwrap();
+    let retired_join_err = approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        imp_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .expect_err("JoinPen approve with retired handle must fail closed");
+    assert!(
+        retired_join_err.to_string().contains("hogman member restore alice"),
+        "expected restore hint, got: {retired_join_err}"
+    );
+
+    // 5. Kick `carol` (single device) -> retires `("carol", carol_mid)`!
+    kick_devices(
+        &mut o_store,
+        &o_kc,
+        "myfarm",
+        &[carol_sub.device_pubkey],
+        true,
+    )
+    .await
+    .unwrap();
+    let dir_kicked = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    assert_eq!(dir_kicked.retired_handles.get("carol"), Some(&carol_mid));
+
+    // 6. Self-revoke `bobby`'s last device -> next owner directory publish reconciles & retires `("bobby", bobby_mid)`!
+    let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
+    sync_pen_once(&mut bob_store, &bob_kc, "myfarm", None, false, true)
+        .await
+        .unwrap();
+    execute_leave_pen(&mut bob_store, &bob_kc, "myfarm", false, false, true)
+        .await
+        .unwrap();
+    // Trigger any owner directory publish (toggling members_can_host=true is a no-op publish).
+    set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", true, false, true)
+        .await
+        .unwrap();
+    let dir_after_sr = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    assert_eq!(
+        dir_after_sr.retired_handles.get("bobby"),
+        Some(&bobby_mid),
+        "self-revoked member's last device must be retired on next owner directory publish"
+    );
+
+    // 7. Restore `carol` via `restore_member`: keeps `"carol"` inside `dir.retired_handles` while
+    //    pending, requires explicit handle confirmation at approve, and atomically removes `"carol"`
+    //    from `dir.retired_handles` + binds exact `carol_mid` + deletes pending entry!
+    let rest_plan = plan_restore_member(&mut o_store, &o_kc, "myfarm", "carol", false, true)
+        .await
+        .unwrap();
+    assert_eq!(rest_plan.original_member_id, hex::encode(carol_mid));
+    let rest_out = restore_member(&mut o_store, &o_kc, "myfarm", "carol", false, true)
+        .await
+        .unwrap();
+    assert_eq!(rest_out.original_member_id, hex::encode(carol_mid));
+    assert_eq!(
+        rest_out.expires_at_unix - rest_out.created_at_unix,
+        crate::state::PENDING_MEMBER_RESTORE_TTL_SECS
+    );
+    assert_eq!(
+        o_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .retired_handles
+            .get("carol"),
+        Some(&carol_mid),
+        "pending restore MUST keep handle safely inside dir.retired_handles until approval commits"
+    );
+
+    let carol2_dir = fx._root.join("pb-carol-returned");
+    std::fs::create_dir_all(&carol2_dir).unwrap();
+    let mut carol2_store = ClientStore::open(carol2_dir.clone()).unwrap();
+    let carol2_kc = open_device_keychains(&carol2_dir).unwrap();
+    let carol2_sub = submit_pobox_knock(
+        &mut carol2_store,
+        &carol2_kc,
+        &client,
+        &join_door.door_key,
+        "carol",
+        "carol-new-mac",
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    let batch_ret = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+        .await
+        .unwrap();
+    let carol2_drop = batch_ret
+        .drops
+        .iter()
+        .find(|d| d.knock.pk_device == carol2_sub.device_pubkey)
+        .unwrap();
+    // Approving without explicit handle confirmation fails closed!
+    let unconfirmed_err = approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        carol2_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .expect_err("restoring without explicit handle confirmation must fail closed");
+    assert!(
+        unconfirmed_err
+            .to_string()
+            .contains("explicit handle confirmation"),
+        "unexpected error: {unconfirmed_err}"
+    );
+    approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        carol2_drop,
+        true,
+        false,
+        None,
+        false,
+        Some("carol"),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let dir_restored = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    assert_eq!(
+        dir_restored.members[&carol2_sub.device_pubkey].member_id,
+        Some(carol_mid),
+        "returning restored member must receive exact original member_id"
+    );
+    assert!(
+        !dir_restored.retired_handles.contains_key("carol"),
+        "approval must atomically remove restored handle from dir.retired_handles"
+    );
+    assert!(
+        !o_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .pending_restored_member_ids
+            .contains_key("carol"),
+        "pending_restored_member_ids entry must be consumed after approval"
+    );
+
+    // 8. Verify `reconcile_retired_handles_with_state` latches `handles_exhausted_at_unix` at 512 without failing!
+    let mut cap_dir = dir_restored.clone();
+    for i in 0..MAX_RETIRED_HANDLES {
+        let mut mid = [0u8; 16];
+        mid[0..2].copy_from_slice(&(i as u16 + 1).to_be_bytes());
+        mid[15] = 0x77;
+        cap_dir.retired_handles.insert(format!("olduser{i}"), mid);
+    }
+    while cap_dir.retired_handles.len() > MAX_RETIRED_HANDLES {
+        let first = cap_dir.retired_handles.keys().next().unwrap().clone();
+        cap_dir.retired_handles.remove(&first);
+    }
+    let st_now = o_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    // Inject a stale revoked device (`bob_pk`) back into `cap_dir` so reconcile retires it past 512!
+    cap_dir.members.insert(
+        bob_pk,
+        MemberProfile {
+            handle: "overflowed".to_owned(),
+            device_name: "box".to_owned(),
+            member_id: Some([0x99u8; 16]),
+        },
+    );
+    reconcile_retired_handles_with_state(&st_now, &mut cap_dir, 1_780_000_123);
+    assert_eq!(cap_dir.handles_exhausted_at_unix, Some(1_780_000_123));
+    assert!(cap_dir.handles_exhausted());
+
+    // 9. `hogman recover --clear-retired-handles` clears `retired_handles` and `handles_exhausted_at_unix`!
+    let rec_plan = plan_recover_rotate_owner_with_options(
+        &o_store,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: std::collections::BTreeSet::from([fx.owner_dev_pk]),
+            extra_revokes: std::collections::BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(rec_plan.clear_retired_handles);
+    assert!(rec_plan.retired_handles_count >= 2); // alice + bobby
+
+    let rec_out = execute_recover_rotate_owner(&mut o_store, &o_kc, &fx.recovery_phrase, rec_plan)
+        .await
+        .unwrap();
+    assert!(rec_out.retired_handles_cleared >= 2);
+    let dir_cleared = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
+    assert!(dir_cleared.retired_handles.is_empty());
+    assert_eq!(dir_cleared.handles_exhausted_at_unix, None);
+    assert!(dir_cleared.is_phase_b_identity_active());
 
     fx.shutdown().await;
 }

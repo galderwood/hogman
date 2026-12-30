@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use hogman_dag::{
     AuthorityState, CertGrant, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
@@ -13,6 +14,7 @@ use hogman_dag::{
 use tokio::sync::{RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::identity::{PeerIdentityMap, PeerIdentityView, filter_peer_identities_for_state};
 use super::persistence::{
     build_persisted_authority_log, load_authority_log_from_file_with_pin, save_authority_log_atomic,
 };
@@ -65,6 +67,7 @@ pub struct AclController {
     pub(super) ack_tx: broadcast::Sender<RevocationAck>,
     pub(super) state_rev_tx: watch::Sender<u64>,
     registry_watch_freshness: Arc<RegistryWatchFreshness>,
+    pub(super) peer_identities: Arc<ArcSwap<PeerIdentityMap>>,
 }
 
 impl fmt::Debug for AclController {
@@ -253,6 +256,7 @@ impl AclController {
             ack_tx,
             state_rev_tx,
             registry_watch_freshness: Arc::new(RegistryWatchFreshness::new()),
+            peer_identities: Arc::new(ArcSwap::from_pointee(HashMap::new())),
         }))
     }
 
@@ -435,6 +439,69 @@ impl AclController {
     /// without marking the host `self_revoked` (preserving cached ACME disk certs).
     pub fn mark_stopped(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.clear_peer_identities();
+    }
+
+    /// Returns the verified [`PeerIdentityView`] for `peer`, or `None` fail-closed when
+    /// stopped, quarantined, frozen, pending delete, pre-Phase-B, standalone/sealed, or
+    /// missing/invalid.
+    pub fn peer_identity(&self, peer: &Ed25519PublicKey) -> Option<PeerIdentityView> {
+        if self.is_stopped()
+            || self.is_self_revoked()
+            || self.is_unverified_fail_closed()
+            || self.frozen.load(Ordering::Acquire)
+            || self.pending_delete.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let guard = self.peer_identities.load();
+        guard.get(peer).filter(|v| v.is_valid()).cloned()
+    }
+
+    /// Returns a lock-free snapshot of the current read-only [`PeerIdentityMap`].
+    pub fn peer_identities_snapshot(&self) -> Arc<PeerIdentityMap> {
+        self.peer_identities.load_full()
+    }
+
+    /// Atomically clears the read-only [`PeerIdentityMap`] to empty.
+    pub(super) fn clear_peer_identities(&self) {
+        self.peer_identities.store(Arc::new(HashMap::new()));
+    }
+
+    /// Atomically removes every `pk` in `kicked` from [`Self::peer_identities`].
+    pub(super) fn prune_peer_identities(&self, kicked: &[Ed25519PublicKey]) {
+        if kicked.is_empty() {
+            return;
+        }
+        let cur = self.peer_identities.load();
+        if cur.is_empty() || !kicked.iter().any(|pk| cur.contains_key(pk)) {
+            return;
+        }
+        let mut next = (**cur).clone();
+        for pk in kicked {
+            next.remove(pk);
+        }
+        self.peer_identities.store(Arc::new(next));
+    }
+
+    /// Atomically replaces the read-only [`PeerIdentityMap`] for directory-only refreshes
+    /// (e.g. `hogman member rename`, `hogman pen upgrade-format`, `hogman member restore`),
+    /// intersecting strictly against live Layer-0 active devices and clearing fail-closed
+    /// when stopped, revoked, frozen, or pending deletion.
+    pub async fn update_peer_identities(&self, identities: PeerIdentityMap) {
+        let runtime = self.state.read().await;
+        if self.is_stopped()
+            || self.is_self_revoked()
+            || self.is_unverified_fail_closed()
+            || runtime.state.is_frozen()
+            || runtime.state.is_pending_delete()
+            || !runtime.state.is_host_active(&self.host_pubkey)
+        {
+            self.clear_peer_identities();
+            return;
+        }
+        let filtered = filter_peer_identities_for_state(&runtime.state, identities);
+        self.peer_identities.store(Arc::new(filtered));
     }
 
     /// Returns `true` if this controller has been marked stopped.

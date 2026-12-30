@@ -608,6 +608,39 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         Ed25519PublicKey::from_hex(optout_approved["approved_device_pubkey"].as_str().unwrap())
             .unwrap();
 
+    // Assign one active HTTPS share to each host so `v0.2.15` active-HTTPS-only auto-renewal
+    // and doctor expiry monitoring treat `srv1` and `srv2` as active HTTPS hosts (not idle).
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "assign",
+            "srv1app",
+            "--device",
+            "srv1",
+            "--pen",
+            "renewpen",
+        ],
+    )
+    .await;
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "assign",
+            "srv2app",
+            "--device",
+            "srv2",
+            "--pen",
+            "renewpen",
+        ],
+    )
+    .await;
+
     // Verify owner has auto_renew_grants ONLY for srv1 (not srv2!).
     let owner_store = ClientStore::open(owner_dir.clone()).unwrap();
     let rec = owner_store.get_pen(&gid).unwrap().clone();

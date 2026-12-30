@@ -264,12 +264,13 @@ async fn enroll_member_device(
         .unwrap();
 
     let mut dir = owner_rec.directory.clone().unwrap();
+    let member_id = common::member_id_for_test_directory(&dir, handle);
     dir.members.insert(
         mem_pk,
         MemberProfile {
             handle: handle.to_owned(),
             device_name: device_name.to_owned(),
-            member_id: None,
+            member_id,
         },
     );
     let dir_seq = owner_rec.directory_seq + 1;

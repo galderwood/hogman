@@ -377,6 +377,7 @@ fn sample_knock(id: &str, sas: &str, wants_host: bool) -> PendingDoorKnockView {
         sas_code: sas.to_owned(),
         warning: None,
         is_owner_own_device: false,
+        pending_restore_member_id: None,
     }
 }
 
@@ -676,8 +677,10 @@ fn render_monochrome_emits_no_rgb_colors_across_workspace_and_modals() {
             device_name: "tablet".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             wants_host: false,
+            client_only: false,
             sas_code: "654-321".to_owned(),
             is_owner_handle_collision: false,
+            pending_restore_member_id: None,
             from_live_door: true,
             input: ModalInput::default(),
             error: None,
@@ -1312,7 +1315,8 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     ));
     state.close_modal();
 
-    // 5. ApproveKnock (`wants_host=true`) -> `y` + Enter escalates to exact `SERVER` with fresh debounce!
+    // 5. ApproveKnock (`wants_host=true`) approves directly with `y` + Enter (default-on desktop
+    //    hosting, no `SERVER` escalation!), and `Tab` toggles `client_only` before confirming!
     let srv_knock = ModalState::ApproveKnock {
         pen_slug: "homepen".to_owned(),
         door_id_hex: "01".repeat(16),
@@ -1322,35 +1326,50 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
         device_name: "srv-box".to_owned(),
         fingerprint: "1122-3344-5566-7788".to_owned(),
         wants_host: true,
+        client_only: false,
         sas_code: "957-115".to_owned(),
         is_owner_handle_collision: false,
+        pending_restore_member_id: None,
         from_live_door: true,
         input: ModalInput::new("y"),
         error: None,
     };
     state.open_modal_at(srv_knock, t0);
     let t1 = t0 + CONFIRM_ENTER_DEBOUNCE;
-    assert_eq!(press(&mut state, KeyCode::Enter, t1), KeyAction::None);
-    assert!(matches!(
-        state.modal,
-        Some(ModalState::ApproveEscalation {
-            required_token: "SERVER",
-            ..
-        })
-    ));
-    assert_eq!(state.confirm_installed_at, Some(t1));
-
-    // Lowercase "server" fails; exact "SERVER" after debounce succeeds!
-    type_str(&mut state, "server", t1 + CONFIRM_ENTER_DEBOUNCE);
     assert_eq!(
-        press(&mut state, KeyCode::Enter, t1 + CONFIRM_ENTER_DEBOUNCE),
-        KeyAction::None
+        press(&mut state, KeyCode::Enter, t1),
+        KeyAction::ResolveLiveKnock {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            decision: DoorKnockDecision::Approve {
+                door_id_hex: "01".repeat(16),
+                knock_id: "02".repeat(16),
+                client_only: false,
+                confirm_owner_handle: false,
+                confirm_restore_handle: None,
+            },
+        }
     );
-    assert!(state.modal.is_some());
-    if let Some(ref mut m) = state.modal {
-        m.active_input_mut().unwrap().clear();
-    }
-    type_str(&mut state, "SERVER", t1 + CONFIRM_ENTER_DEBOUNCE);
+    // Re-open and press Tab to toggle `client_only=true`, then confirm!
+    let srv_knock_co = ModalState::ApproveKnock {
+        pen_slug: "homepen".to_owned(),
+        door_id_hex: "01".repeat(16),
+        knock_id: "02".repeat(16),
+        door_kind: DoorKind::JoinPen,
+        handle: "dave".to_owned(),
+        device_name: "srv-box".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        wants_host: true,
+        client_only: false,
+        sas_code: "957-115".to_owned(),
+        is_owner_handle_collision: false,
+        pending_restore_member_id: None,
+        from_live_door: true,
+        input: ModalInput::new("y"),
+        error: None,
+    };
+    state.open_modal_at(srv_knock_co, t1);
+    assert_eq!(press(&mut state, KeyCode::Tab, t1), KeyAction::None);
     assert_eq!(
         press(&mut state, KeyCode::Enter, t1 + CONFIRM_ENTER_DEBOUNCE),
         KeyAction::ResolveLiveKnock {
@@ -1359,8 +1378,9 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
             decision: DoorKnockDecision::Approve {
                 door_id_hex: "01".repeat(16),
                 knock_id: "02".repeat(16),
-                confirm_server: Some("SERVER".to_owned()),
+                client_only: true,
                 confirm_owner_handle: false,
+                confirm_restore_handle: None,
             },
         }
     );
@@ -1374,6 +1394,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
         device_name: "laptop".to_owned(),
         fingerprint: "1122-3344-5566-7788".to_owned(),
         is_owner_handle_collision: false,
+        pending_restore_member_id: None,
         input: ModalInput::default(),
         error: None,
     };
@@ -1389,6 +1410,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
         device_name: "laptop".to_owned(),
         fingerprint: "1122-3344-5566-7788".to_owned(),
         is_owner_handle_collision: true,
+        pending_restore_member_id: None,
         input: ModalInput::default(),
         error: None,
     };
@@ -1876,8 +1898,10 @@ fn incoming_live_knock_queues_without_clobbering_open_modal_and_prunes_stale() {
             device_name: "tablet".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             wants_host: false,
+            client_only: false,
             sas_code: "957-115".to_owned(),
             is_owner_handle_collision: false,
+            pending_restore_member_id: None,
             from_live_door: true,
             input: ModalInput::default(),
             error: None,
@@ -2608,8 +2632,9 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         "farm".to_owned(),
         active_door.window_id_hex.clone(),
         dave_knock_id.clone(),
-        None,
         false,
+        false,
+        None,
     )
     .await;
     assert_eq!(
@@ -2626,14 +2651,15 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     assert_eq!(state.pending_requests_for_pen("farm").len(), 2);
     assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
 
-    // 5. Approve server (`bob`) with exact `SERVER` -> AddDevice(is_host=true) + IssueCertGrant.
+    // 5. Approve desktop host (`bob`) directly -> AddDevice(is_host=true) + IssueCertGrant.
     let bob_rep = execute_commit_join_approval(
         ctx.clone(),
         "farm".to_owned(),
         active_door.window_id_hex.clone(),
         bob_knock_id,
-        Some("SERVER".to_owned()),
         false,
+        false,
+        None,
     )
     .await;
     apply_action_report(&mut state, bob_rep, Instant::now());
@@ -2649,8 +2675,9 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         "farm".to_owned(),
         active_door.window_id_hex.clone(),
         owner_col_knock_id,
-        None,
+        false,
         true,
+        None,
     )
     .await;
     apply_action_report(&mut state, col_rep, Instant::now());
@@ -2757,6 +2784,7 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         "farm".to_owned(),
         opened.window_id_hex.clone(),
         phone_knock_id,
+        false,
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
@@ -2787,15 +2815,24 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
 
-    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice & acks owner envelope!
-    let appr_rep = execute_commit_owner_device_add(owner_ctx, "farm".to_owned(), msg_id_hex).await;
+    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + 90d CertGrant & acks owner envelope!
+    let appr_rep =
+        execute_commit_owner_device_add(owner_ctx, "farm".to_owned(), msg_id_hex, false).await;
     assert!(
         appr_rep
             .logs
             .iter()
             .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("alice-phone"))
     );
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
+    assert_eq!(fx.mock.lock().unwrap().entries.len(), 4);
+    assert!(matches!(
+        &fx.mock.lock().unwrap().entries[2].1.body.op,
+        hogman_dag::LogOp::AddDevice(op) if op.is_host
+    ));
+    assert!(matches!(
+        &fx.mock.lock().unwrap().entries[3].1.body.op,
+        hogman_dag::LogOp::IssueCertGrant(_)
+    ));
     assert_eq!(fx.mock.lock().unwrap().acked_owner_ids.len(), 1);
 }
 
@@ -2847,8 +2884,9 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: active.window_id_hex.clone(),
             knock_id: erin_knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
+            confirm_restore_handle: None,
         })
         .await
         .unwrap();
@@ -2927,8 +2965,9 @@ async fn i152_single_use_door_close_is_terminal_under_aggressive_1ms_poller() {
             .resolve_knock(DoorKnockDecision::Approve {
                 door_id_hex: active.window_id_hex.clone(),
                 knock_id,
-                confirm_server: None,
+                client_only: false,
                 confirm_owner_handle: false,
+                confirm_restore_handle: None,
             })
             .await
             .unwrap();
@@ -3371,6 +3410,7 @@ fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
                     wants_host: false,
                     sas_code: "222-333".to_owned(),
                     is_owner_handle_collision: false,
+                    pending_restore_member_id: None,
                     from_live_door: false,
                 },
                 PendingRequestItem::OwnerDeviceAdd {
@@ -3469,6 +3509,7 @@ fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
                     wants_host: false,
                     sas_code: "222-333".to_owned(),
                     is_owner_handle_collision: false,
+                    pending_restore_member_id: None,
                     from_live_door: false,
                 }],
                 invalid_owner_requests: 0,
@@ -3604,7 +3645,9 @@ fn p1_3_modal_cursor_lands_on_prompt_row_after_wrapping_and_stays_in_bounds() {
                 handle: "dave".to_owned(),
                 device_name: "production-server-node".to_owned(),
                 fingerprint: "1122-3344-5566-7788".to_owned(),
-                required_token: "SERVER",
+                client_only: false,
+                required_token: "SERVER".to_owned(),
+                restore_member_id: None,
                 from_live_door: true,
                 input: ModalInput::new("SER"),
                 error: None,
@@ -3619,7 +3662,9 @@ fn p1_3_modal_cursor_lands_on_prompt_row_after_wrapping_and_stays_in_bounds() {
                 handle: "alice".to_owned(),
                 device_name: "secondary-tablet-device".to_owned(),
                 fingerprint: "1122-3344-5566-7788".to_owned(),
-                required_token: "OWNER-HANDLE",
+                client_only: false,
+                required_token: "OWNER-HANDLE".to_owned(),
+                restore_member_id: None,
                 from_live_door: false,
                 input: ModalInput::new("OWN"),
                 error: None,
@@ -4233,7 +4278,9 @@ fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
             handle: "dave".to_owned(),
             device_name: "srv-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
-            required_token: "SERVER",
+            client_only: false,
+            required_token: "SERVER".to_owned(),
+            restore_member_id: None,
             from_live_door: true,
             input: ModalInput::new("SER"),
             error: None,
@@ -4257,7 +4304,9 @@ fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
             handle: "dave".to_owned(),
             device_name: "srv-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
-            required_token: "SERVER",
+            client_only: false,
+            required_token: "SERVER".to_owned(),
+            restore_member_id: None,
             from_live_door: false,
             input: ModalInput::new("SER"),
             error: None,
@@ -4294,8 +4343,10 @@ fn standalone_door_decline_emits_decline_door_drop_action() {
             device_name: "dave-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             wants_host: false,
+            client_only: false,
             sas_code: "123-456".to_owned(),
             is_owner_handle_collision: false,
+            pending_restore_member_id: None,
             from_live_door: false,
             input: ModalInput::new("n"),
             error: None,
@@ -4320,7 +4371,9 @@ fn standalone_door_decline_emits_decline_door_drop_action() {
             handle: "dave".to_owned(),
             device_name: "dave-srv".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
-            required_token: "SERVER",
+            client_only: false,
+            required_token: "SERVER".to_owned(),
+            restore_member_id: None,
             from_live_door: false,
             input: ModalInput::new("n"),
             error: None,
@@ -4467,8 +4520,9 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: door_hex.clone(),
             knock_id: bob_knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
+            confirm_restore_handle: None,
         })
         .await
         .unwrap();
@@ -4501,8 +4555,9 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         "farm".to_owned(),
         door_hex.clone(),
         carol_knock_id,
-        None,
         false,
+        false,
+        None,
     )
     .await;
     assert!(
@@ -4724,8 +4779,9 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: door_hex,
             knock_id: id2,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
+            confirm_restore_handle: None,
         })
         .await
         .unwrap();
@@ -4892,8 +4948,9 @@ async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exac
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: door_hex,
             knock_id: drop3_view.knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
+            confirm_restore_handle: None,
         })
         .await
         .unwrap();
@@ -4965,8 +5022,9 @@ async fn vt100_pobox_resolve_knock_fails_closed_on_mismatched_door_or_missing_dr
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: "ff".repeat(16),
             knock_id: bob_knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
+            confirm_restore_handle: None,
         })
         .await
         .expect_err("Approve with mismatched door_id_hex must fail closed");
@@ -7619,8 +7677,10 @@ fn vt100_open_door_config_owner_toggles_friend_vs_own_device_and_renders_live_hi
         device_name: "alice-phone".to_owned(),
         fingerprint: "1122-3344-5566-7788".to_owned(),
         wants_host: false,
+        client_only: false,
         sas_code: "654-321".to_owned(),
         is_owner_handle_collision: false,
+        pending_restore_member_id: None,
         from_live_door: true,
         input: ModalInput::default(),
         error: None,
@@ -7711,8 +7771,9 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: opened.window_id_hex.clone(),
             knock_id: pk.knock_id.clone(),
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
+            confirm_restore_handle: None,
         })
         .await
         .expect("live owner own-device approval must succeed");
@@ -7773,11 +7834,11 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
     };
 
     let report =
-        execute_commit_add_own_forward(ctx, "farm".to_owned(), door_id_hex, knock_id).await;
+        execute_commit_add_own_forward(ctx, "farm".to_owned(), door_id_hex, knock_id, false).await;
     assert!(
         report.logs.iter().any(|(_, line)| line
-            .contains("To host on that device: hogman server enable owner owner-mini")),
-        "expected direct approval log with server enable hint, got: {:?}",
+            .contains("Approved own device 'owner-mini' for '@owner' in 'farm' (desktop hosting enabled")),
+        "expected direct approval log with desktop hosting enabled, got: {:?}",
         report.logs
     );
     assert!(
@@ -8920,6 +8981,7 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         "farm".to_owned(),
         opened.window_id_hex,
         phone_knock_id,
+        false,
     )
     .await;
     let owner_inspect =
@@ -8929,7 +8991,9 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         [PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. }] => msg_id_hex.clone(),
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
-    let _ = execute_commit_owner_device_add(owner_ctx.clone(), "farm".to_owned(), msg_id_hex).await;
+    let _ =
+        execute_commit_owner_device_add(owner_ctx.clone(), "farm".to_owned(), msg_id_hex, false)
+            .await;
     let alice_pk2 = phone.device_pubkey;
 
     // 1. Stale `execute_kick_member` (1 expected pk when alice now has 2 active devices) MUST abort TOCTOU!
@@ -8975,5 +9039,406 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         fx.mock.lock().unwrap().entries.len(),
         entries_before + 1,
         "whole-member kick must append exactly ONE RevokeDevice entry"
+    );
+}
+
+#[tokio::test]
+async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and_expiry() {
+    use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
+    use crate::ops::{cancel_restore_member, kick_devices, restore_member};
+    use crate::state::PendingMemberRestore;
+
+    let fx = setup_pobox_tui_fixture("member-restore-vt100").await;
+    let unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+    let theme = Theme::amber();
+
+    // Upgrade fixture pen to Phase-B so kick retires `alice` into `retired_handles`.
+    {
+        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+        crate::ops::upgrade_pen_format(&mut st, &kc, "farm", false, true)
+            .await
+            .unwrap();
+    }
+
+    // 1. Enroll `carol`, record her `member_id`, then kick her -> retires `("carol", carol_mid)`.
+    let mut door = PoboxDoorController::with_unlock_cache(
+        fx.state_dir.clone(),
+        true,
+        std::sync::Arc::clone(&unlock_cache),
+    )
+    .with_poll_interval(Duration::from_millis(25));
+    let opened = door.open("farm", 3600, 10, false).await.unwrap();
+    let carol1 = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        "carol",
+        "carol-old",
+        true,
+    )
+    .await;
+    let snap1 = inspect_pen_pending_approvals(&fx.state_dir, true, "farm", false, &unlock_cache)
+        .await
+        .unwrap();
+    let c1_knock_id = snap1.join_drops[0].knock_id.clone();
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
+    };
+    let _ = execute_commit_join_approval(
+        ctx.clone(),
+        "farm".to_owned(),
+        opened.window_id_hex.clone(),
+        c1_knock_id,
+        false,
+        false,
+        None,
+    )
+    .await;
+
+    let carol_mid = {
+        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+        let gid = st.find_by_slug("farm").unwrap().group_id;
+        let mid = st
+            .get_pen(&gid)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .members[&carol1.device_pubkey]
+            .member_id
+            .expect("carol Phase-B member_id");
+        kick_devices(&mut st, &kc, "farm", &[carol1.device_pubkey], true)
+            .await
+            .unwrap();
+        fx.mock.lock().unwrap().directory_cbor = None;
+        // Authorize 7-day pending restore; `"carol"` MUST remain in `retired_handles`!
+        restore_member(&mut st, &kc, "farm", "carol", false, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.get_pen(&gid)
+                .unwrap()
+                .directory
+                .as_ref()
+                .unwrap()
+                .retired_handles
+                .get("carol"),
+            Some(&mid),
+            "pending restore must keep carol in dir.retired_handles"
+        );
+        mid
+    };
+    let carol_mid_hex = hex::encode(carol_mid);
+
+    // 2. Returning `carol` knocks -> live poller & standalone inspect surface `pending_restore_member_id`!
+    let carol2 = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        "carol",
+        "carol-new",
+        true,
+    )
+    .await;
+
+    let snap2 = inspect_pen_pending_approvals(&fx.state_dir, true, "farm", false, &unlock_cache)
+        .await
+        .unwrap();
+    let inspected_carol = snap2
+        .join_drops
+        .iter()
+        .find(|d| d.drop.knock.pk_device == carol2.device_pubkey)
+        .expect("carol2 knock inspected");
+    assert_eq!(
+        inspected_carol.pending_restore_member_id.as_deref(),
+        Some(carol_mid_hex.as_str())
+    );
+
+    let mut live_knock = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(DoorEvent::Updated(view)) = door.poll_event()
+            && let Some(k) = view
+                .pending_knocks
+                .into_iter()
+                .find(|k| k.handle == "carol" && k.device_name == "carol-new")
+        {
+            live_knock = Some(k);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let live_k = live_knock.expect("live poller must surface carol2 restore knock");
+    assert_eq!(
+        live_k.pending_restore_member_id.as_deref(),
+        Some(carol_mid_hex.as_str())
+    );
+
+    // 3. Open `ApproveKnock` modal -> renders prominent restore warning, `y` + Enter MUST open
+    //    Step 2 `ApproveEscalation` (impossible to silently click past!), Step 2 rejects `y`/wrong
+    //    handle, and exact `"carol"` + Enter emits `confirm_restore_handle: Some("carol")`
+    //    while preserving `Tab`-toggled `client_only`!
+    let t0 = Instant::now();
+    let t1 = t0 + CONFIRM_ENTER_DEBOUNCE;
+    let t2 = t1 + CONFIRM_ENTER_DEBOUNCE;
+    let mut state = TuiState::new(
+        Some("farm".to_owned()),
+        load_tui_snapshot(
+            &fx.state_dir,
+            false,
+            &crate::config::HogmanConfig::default(),
+        )
+        .await,
+    );
+    state.open_modal_at(
+        ModalState::ApproveKnock {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: live_k.knock_id.clone(),
+            door_kind: DoorKind::JoinPen,
+            handle: "carol".to_owned(),
+            device_name: "carol-new".to_owned(),
+            fingerprint: live_k.fingerprint.clone(),
+            wants_host: true,
+            client_only: false,
+            sas_code: live_k.sas_code.clone(),
+            is_owner_handle_collision: false,
+            pending_restore_member_id: Some(carol_mid_hex.clone()),
+            from_live_door: true,
+            input: ModalInput::new("y"),
+            error: None,
+        },
+        t0,
+    );
+    let (step1_term, _) = render_with_output_to_terminal_at(120, 36, &state, &theme, t1);
+    let step1_text = buffer_text(&step1_term);
+    assert!(
+        step1_text.contains("RESTORES @carol's original identity")
+            && step1_text.contains(&carol_mid_hex)
+            && step1_text.contains("inherit all app accounts")
+            && step1_text.contains("keyed to @carol"),
+        "Step 1 ApproveKnock modal must show prominent restore warning:\n{step1_text}"
+    );
+    // Toggle `--client-only` via Tab, then confirm Step 1 (`y` + Enter) -> opens Step 2 escalation!
+    assert_eq!(press(&mut state, KeyCode::Tab, t1), KeyAction::None);
+    assert_eq!(press(&mut state, KeyCode::Enter, t1), KeyAction::None);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::ApproveEscalation {
+            ref required_token,
+            ref restore_member_id,
+            client_only: true,
+            ..
+        }) if required_token == "carol" && restore_member_id.as_deref() == Some(carol_mid_hex.as_str())
+    ));
+
+    let (step2_term, _) = render_with_output_to_terminal_at(120, 36, &state, &theme, t2);
+    let step2_text = buffer_text(&step2_term);
+    assert!(
+        step2_text.contains("RESTORES @carol's original identity")
+            && step2_text.contains(&carol_mid_hex)
+            && step2_text.contains("inherit all app accounts")
+            && step2_text.contains("keyed to @carol")
+            && step2_text.contains("Type exact carol + Enter:"),
+        "Step 2 ApproveEscalation modal must show prominent restore warning and handle prompt:\n{step2_text}"
+    );
+
+    // Step 2 rejects bare `y`, `yes`, and wrong handle fail-closed!
+    for wrong in ["", "y", "yes", "CAROL", "bob"] {
+        assert!(
+            matches!(
+                evaluate_modal_confirmation(state.modal.as_ref().unwrap(), wrong),
+                ModalConfirmDecision::Invalid(_)
+            ),
+            "Step 2 restore escalation must reject {wrong:?}"
+        );
+    }
+    // Typing exact `"carol"` + Enter emits `ResolveLiveKnock(Approve { confirm_restore_handle: Some("carol"), client_only: true })`!
+    for ch in "carol".chars() {
+        press(&mut state, KeyCode::Char(ch), t2);
+    }
+    let action = press(&mut state, KeyCode::Enter, t2);
+    assert_eq!(
+        action,
+        KeyAction::ResolveLiveKnock {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            decision: DoorKnockDecision::Approve {
+                door_id_hex: opened.window_id_hex.clone(),
+                knock_id: live_k.knock_id.clone(),
+                client_only: true,
+                confirm_owner_handle: false,
+                confirm_restore_handle: Some("carol".to_owned()),
+            },
+        }
+    );
+
+    // Direct `resolve_knock` without `confirm_restore_handle` fails closed!
+    let unconfirmed_err = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: live_k.knock_id.clone(),
+            client_only: true,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+        })
+        .await
+        .expect_err("resolve_knock without confirm_restore_handle must fail closed");
+    assert!(
+        unconfirmed_err
+            .to_string()
+            .contains("explicit handle confirmation"),
+        "unexpected error: {unconfirmed_err}"
+    );
+
+    // With confirmed handle -> atomically removes `"carol"` from `retired_handles`, binds `carol_mid`,
+    // and deletes the pending entry!
+    let resolved = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: live_k.knock_id.clone(),
+            client_only: true,
+            confirm_owner_handle: false,
+            confirm_restore_handle: Some("carol".to_owned()),
+        })
+        .await
+        .expect("confirmed restore must succeed");
+    assert!(matches!(
+        resolved,
+        DoorKnockResolution::ApprovedJoin {
+            ref handle,
+            is_host: false,
+            ..
+        } if handle == "carol"
+    ));
+    {
+        let st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let rec = st.find_by_slug("farm").unwrap();
+        let dir = rec.directory.as_ref().unwrap();
+        assert_eq!(dir.members[&carol2.device_pubkey].member_id, Some(carol_mid));
+        assert!(!dir.retired_handles.contains_key("carol"));
+        assert!(!rec.pending_restored_member_ids.contains_key("carol"));
+    }
+
+    // 4. `ApproveBackfill` with `pending_restore_member_id` also rejects `y` and requires exact handle!
+    let bf_restore = ModalState::ApproveBackfill {
+        pen_slug: "farm".to_owned(),
+        door_id_hex: opened.window_id_hex.clone(),
+        knock_id: "bf-1".to_owned(),
+        handle: "carol".to_owned(),
+        device_name: "carol-new".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        is_owner_handle_collision: false,
+        pending_restore_member_id: Some(carol_mid_hex.clone()),
+        input: ModalInput::default(),
+        error: None,
+    };
+    assert!(matches!(
+        evaluate_modal_confirmation(&bf_restore, "y"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert_eq!(
+        evaluate_modal_confirmation(&bf_restore, "carol"),
+        ModalConfirmDecision::Confirmed
+    );
+
+    // 5. Kick `carol` again -> authorize restore -> `--cancel` -> subsequent knock refused as retired!
+    {
+        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
+        kick_devices(&mut st, &kc, "farm", &[carol2.device_pubkey], true)
+            .await
+            .unwrap();
+        fx.mock.lock().unwrap().directory_cbor = None;
+        restore_member(&mut st, &kc, "farm", "carol", false, true)
+            .await
+            .unwrap();
+        let cancelled = cancel_restore_member(&mut st, &kc, "farm", "carol").unwrap();
+        assert_eq!(cancelled.original_member_id, carol_mid_hex);
+    }
+    let carol3 = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        "carol",
+        "carol-after-cancel",
+        true,
+    )
+    .await;
+    let snap3 = inspect_pen_pending_approvals(&fx.state_dir, true, "farm", false, &unlock_cache)
+        .await
+        .unwrap();
+    let c3 = snap3
+        .join_drops
+        .iter()
+        .find(|d| d.drop.knock.pk_device == carol3.device_pubkey)
+        .unwrap();
+    assert_eq!(c3.pending_restore_member_id, None);
+    let cancel_rep = execute_commit_join_approval(
+        ctx.clone(),
+        "farm".to_owned(),
+        opened.window_id_hex.clone(),
+        c3.knock_id.clone(),
+        false,
+        false,
+        Some("carol".to_owned()),
+    )
+    .await;
+    assert!(
+        cancel_rep
+            .logs
+            .iter()
+            .any(|(lvl, msg)| *lvl == LogLevel::Error && msg.contains("previously retired")),
+        "cancelled restore must fail closed as retired handle: {:?}",
+        cancel_rep.logs
+    );
+
+    // 6. Expired pending restore (> 7 days old) -> fails closed as retired handle and gets pruned!
+    {
+        let mut st = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+        let gid = st.find_by_slug("farm").unwrap().group_id;
+        let now = crate::ops::unix_now_secs();
+        st.mutate_pen_atomic(&gid, |r| {
+            r.pending_restored_member_ids.insert(
+                "carol".to_owned(),
+                PendingMemberRestore {
+                    member_id: carol_mid,
+                    created_at_unix: now - 8 * 86_400,
+                    expires_at_unix: now - 86_400,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+    let exp_rep = execute_commit_join_approval(
+        ctx,
+        "farm".to_owned(),
+        opened.window_id_hex.clone(),
+        c3.knock_id.clone(),
+        false,
+        false,
+        Some("carol".to_owned()),
+    )
+    .await;
+    assert!(
+        exp_rep
+            .logs
+            .iter()
+            .any(|(lvl, msg)| *lvl == LogLevel::Error && msg.contains("expired")),
+        "expired restore must fail closed noting expiry: {:?}",
+        exp_rep.logs
+    );
+    let st_after_exp = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    assert!(
+        !st_after_exp
+            .find_by_slug("farm")
+            .unwrap()
+            .pending_restored_member_ids
+            .contains_key("carol"),
+        "expired pending restore must be pruned fail-closed"
     );
 }

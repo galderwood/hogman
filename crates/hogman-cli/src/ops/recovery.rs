@@ -96,6 +96,9 @@ pub struct RecoverRotateOwnerPlan {
     pub stripped_relay_urls: Vec<String>,
     pub local_device_already_revoked: bool,
     pub local_device_survives: bool,
+    pub retired_handles_count: usize,
+    pub handles_exhausted_at_unix: Option<i64>,
+    pub clear_retired_handles: bool,
     state: AuthorityState,
     rec: PenClientRecord,
     prev_dir: Option<DirectorySnapshot>,
@@ -132,6 +135,8 @@ pub struct RecoverRotateOwnerOutcome {
     pub stripped_relay_urls: Vec<String>,
     pub local_device_already_revoked: bool,
     pub local_device_survives: bool,
+    pub retired_handles_cleared: usize,
+    pub cleared_handles_exhausted: bool,
     pub registry_synced: bool,
     pub owner_key_custody: String,
 }
@@ -372,6 +377,7 @@ fn build_clean_recovery_directory(
     surviving_devices: &BTreeMap<Ed25519PublicKey, DeviceRecord>,
     pen_slug_binding: PenSlugBinding,
     owner_ek_new: HybridKemPublicKey,
+    clear_retired_handles: bool,
     now_unix: i64,
 ) -> anyhow::Result<CleanDirectoryBuild> {
     let pen_name = prev_dir
@@ -407,6 +413,10 @@ fn build_clean_recovery_directory(
             })
             .collect();
         snap.remove_devices_and_retire_phase_b_handles(&stripped_pks, now_unix);
+        if clear_retired_handles {
+            snap.retired_handles.clear();
+            snap.handles_exhausted_at_unix = None;
+        }
         if snap.validate_display_fields().is_err() {
             bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
         }
@@ -458,6 +468,33 @@ pub async fn plan_recover_rotate_owner(
     authority_log_override: Option<&Path>,
     offline: bool,
     allow_insecure_http: bool,
+) -> anyhow::Result<RecoverRotateOwnerPlan> {
+    plan_recover_rotate_owner_with_options(
+        store,
+        pen_slug,
+        phrase,
+        policy,
+        authority_log_override,
+        offline,
+        allow_insecure_http,
+        false,
+    )
+    .await
+}
+
+/// Same as [`plan_recover_rotate_owner`], optionally enabling `clear_retired_handles`
+/// (`hogman recover --clear-retired-handles`, resetting `retired_handles` and
+/// `handles_exhausted_at_unix` after explicit owner confirmation).
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_recover_rotate_owner_with_options(
+    store: &ClientStore,
+    pen_slug: &str,
+    phrase: &RecoveryPhrase,
+    policy: RecoveryRevocationPolicy,
+    authority_log_override: Option<&Path>,
+    offline: bool,
+    allow_insecure_http: bool,
+    clear_retired_handles: bool,
 ) -> anyhow::Result<RecoverRotateOwnerPlan> {
     let rec = resolve_pen(store, pen_slug)?.clone();
     let derived = phrase.derive_secrets();
@@ -565,10 +602,17 @@ pub async fn plan_recover_rotate_owner(
             })
             .collect();
         preview.remove_devices_and_retire_phase_b_handles(&stripped_pks, unix_now_secs());
+        if clear_retired_handles {
+            preview.retired_handles.clear();
+            preview.handles_exhausted_at_unix = None;
+        }
         if preview.validate_identity_invariants().is_err() {
             bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
         }
     }
+
+    let retired_handles_count = prev_dir.as_ref().map_or(0, |d| d.retired_handles.len());
+    let handles_exhausted_at_unix = prev_dir.as_ref().and_then(|d| d.handles_exhausted_at_unix);
 
     let revoked_devices: Vec<Ed25519PublicKey> = revoked_set.iter().copied().collect();
     let revoked_device_summaries: Vec<RecoveryDeviceSummary> = revoked_devices
@@ -621,6 +665,9 @@ pub async fn plan_recover_rotate_owner(
         stripped_relay_urls: cleanup.stripped_relay_urls,
         local_device_already_revoked,
         local_device_survives,
+        retired_handles_count,
+        handles_exhausted_at_unix,
+        clear_retired_handles,
         state,
         rec,
         prev_dir,
@@ -677,6 +724,9 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         stripped_relay_urls: _,
         local_device_already_revoked,
         local_device_survives,
+        retired_handles_count,
+        handles_exhausted_at_unix,
+        clear_retired_handles,
         mut state,
         rec,
         prev_dir,
@@ -734,6 +784,7 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         &surviving_devices,
         pen_slug_binding.clone(),
         owner_ek_new,
+        clear_retired_handles,
         now_unix,
     )?;
     let dir_snap = clean_dir.snapshot;
@@ -934,6 +985,7 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
             // Strip any potentially thief-edited relay allowlist overrides before publishing
             // the clean recovery directory snapshot.
             updated_rec.owner_signed_relay_urls.clear();
+            updated_rec.pending_restored_member_ids.clear();
             updated_rec.reset_host_shares_for_new_epoch();
             updated_rec.reconcile_share_pins_with_state(&state);
             updated_rec.prune_auto_renew_against_state(&state);
@@ -1023,6 +1075,12 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         stripped_relay_urls: clean_dir.stripped_relay_urls,
         local_device_already_revoked,
         local_device_survives,
+        retired_handles_cleared: if clear_retired_handles {
+            retired_handles_count
+        } else {
+            0
+        },
+        cleared_handles_exhausted: clear_retired_handles && handles_exhausted_at_unix.is_some(),
         registry_synced,
         owner_key_custody,
     })

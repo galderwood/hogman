@@ -1301,12 +1301,30 @@ fn append_door_inspector_lines(
                     fingerprint,
                     wants_host,
                     is_owner_handle_collision,
+                    pending_restore_member_id,
                     ..
                 } => {
                     lines.push((
                         Line::from(Span::styled("Pending JoinPen Request", theme.warn())),
                         0,
                     ));
+                    if let Some(mid_hex) = pending_restore_member_id.as_deref() {
+                        let h = sanitize_single_line(handle);
+                        lines.push((Line::from(""), 0));
+                        lines.push((
+                            Line::from(vec![
+                                Span::styled("WARNING: ", theme.err()),
+                                Span::styled(
+                                    format!(
+                                        "RESTORES @{h}'s original identity (member_id {}) — they will inherit all app accounts keyed to @{h}.",
+                                        sanitize_single_line(mid_hex),
+                                    ),
+                                    theme.err_text(),
+                                ),
+                            ]),
+                            0,
+                        ));
+                    }
                     lines.push((Line::from(""), 0));
                     lines.push(kv_row(
                         "Handle:",
@@ -1370,6 +1388,7 @@ fn append_door_inspector_lines(
                     device_name,
                     fingerprint,
                     is_owner_handle_collision,
+                    pending_restore_member_id,
                     ..
                 } => {
                     lines.push((
@@ -1379,6 +1398,23 @@ fn append_door_inspector_lines(
                         )),
                         0,
                     ));
+                    if let Some(mid_hex) = pending_restore_member_id.as_deref() {
+                        let h = sanitize_single_line(handle);
+                        lines.push((Line::from(""), 0));
+                        lines.push((
+                            Line::from(vec![
+                                Span::styled("WARNING: ", theme.err()),
+                                Span::styled(
+                                    format!(
+                                        "RESTORES @{h}'s original identity (member_id {}) — they will inherit all app accounts keyed to @{h}.",
+                                        sanitize_single_line(mid_hex),
+                                    ),
+                                    theme.err_text(),
+                                ),
+                            ]),
+                            0,
+                        ));
+                    }
                     lines.push((Line::from(""), 0));
                     lines.push(kv_row(
                         "Handle:",

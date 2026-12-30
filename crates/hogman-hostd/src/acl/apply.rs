@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,6 +10,7 @@ use hogman_dag::{
 use tracing::{info, warn};
 
 use super::controller::AclController;
+use super::identity::{PeerIdentityMap, filter_peer_identities_for_state};
 use super::push::MAX_LOG_PUSH_FRAME_BYTES;
 use super::session::{
     AclScope, ApplyOutcome, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
@@ -76,6 +78,7 @@ impl AclController {
                         self.frozen.store(state.is_frozen(), Ordering::Release);
                         self.pending_delete
                             .store(state.is_pending_delete(), Ordering::Release);
+                        self.clear_peer_identities();
                         drop(runtime);
                         warn!(
                             owner_epoch,
@@ -96,6 +99,9 @@ impl AclController {
                         self.frozen.store(state.is_frozen(), Ordering::Release);
                         self.pending_delete
                             .store(state.is_pending_delete(), Ordering::Release);
+                        if should_cancel {
+                            self.clear_peer_identities();
+                        }
                         drop(runtime);
                         if should_cancel {
                             warn!(
@@ -131,6 +137,7 @@ impl AclController {
                 .map(|(pk, _)| *pk)
                 .collect();
 
+            let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
             let blob_to_store = checkpoint_blob.clone();
             let entry_hash = match state.apply_entry(entry, checkpoint_blob) {
                 Ok(h) => h,
@@ -140,6 +147,9 @@ impl AclController {
                     self.frozen.store(state.is_frozen(), Ordering::Release);
                     self.pending_delete
                         .store(state.is_pending_delete(), Ordering::Release);
+                    if should_cancel {
+                        self.clear_peer_identities();
+                    }
                     drop(runtime);
                     if should_cancel {
                         warn!(
@@ -210,6 +220,14 @@ impl AclController {
             self.frozen.store(is_frozen_now, Ordering::Release);
             self.pending_delete
                 .store(is_pending_delete_now, Ordering::Release);
+
+            // Lockstep PeerIdentityMap update: clear on RotateOwner, freeze, pending delete,
+            // or self-revocation; otherwise immediately prune any revoked/removed pubkeys.
+            if is_rotate_owner || is_frozen_now || is_pending_delete_now || self_revoked_now {
+                self.clear_peer_identities();
+            } else if !root_kicked.is_empty() {
+                self.prune_peer_identities(&root_kicked);
+            }
 
             let valid_cp_seqs: BTreeSet<u64> = (1..=head_seq)
                 .filter(|&s| {
@@ -334,6 +352,20 @@ impl AclController {
         &self,
         new_state: AuthorityState,
         checkpoint_blobs: BTreeMap<u64, CheckpointBlob>,
+    ) -> Result<()> {
+        self.replace_verified_authority_state_with_identities(new_state, checkpoint_blobs, None)
+            .await
+    }
+
+    /// Atomically replaces the in-memory Layer-0 [`AuthorityState`] AND optionally swaps the
+    /// read-only [`PeerIdentityMap`] under the same write guard (filtered strictly against
+    /// `new_state.active_devices()` and cleared fail-closed on freeze, pending delete,
+    /// quarantine, or owner rotation when `peer_identities` is `None`).
+    pub async fn replace_verified_authority_state_with_identities(
+        &self,
+        new_state: AuthorityState,
+        checkpoint_blobs: BTreeMap<u64, CheckpointBlob>,
+        peer_identities: Option<PeerIdentityMap>,
     ) -> Result<()> {
         if new_state.group_id() != self.group_id {
             return Err(HostdError::Forbidden(format!(
@@ -475,6 +507,17 @@ impl AclController {
             runtime.state = new_state;
             runtime.checkpoint_blobs = filtered_cps;
 
+            if is_frozen_now || is_pending_delete_now || self_revoked_now {
+                self.clear_peer_identities();
+            } else if let Some(identities) = peer_identities {
+                let filtered = filter_peer_identities_for_state(&runtime.state, identities);
+                self.peer_identities.store(Arc::new(filtered));
+            } else if owner_epoch > current_owner_epoch {
+                self.clear_peer_identities();
+            } else if !root_kicked.is_empty() {
+                self.prune_peer_identities(&root_kicked);
+            }
+
             (
                 head_seq,
                 root_kicked,
@@ -556,6 +599,7 @@ impl AclController {
             "failing closed due to unverified authority state; stopping serving immediately"
         );
         self.unverified_fail_closed.store(true, Ordering::SeqCst);
+        self.clear_peer_identities();
         self.self_revoked_cancel.cancel();
         self.clear_attached_cert_resolver();
         self.cancel_all_sessions_and_connections(

@@ -449,6 +449,7 @@ pub struct PendingDoorKnockView {
     pub sas_code: String,
     pub warning: Option<String>,
     pub is_owner_own_device: bool,
+    pub pending_restore_member_id: Option<String>,
 }
 
 /// Live PO Box door session opened inside this `hogman vt100` process.
@@ -699,6 +700,7 @@ pub enum PendingRequestItem {
         wants_host: bool,
         sas_code: String,
         is_owner_handle_collision: bool,
+        pending_restore_member_id: Option<String>,
         from_live_door: bool,
     },
     JoinBackfill {
@@ -708,6 +710,7 @@ pub enum PendingRequestItem {
         device_name: String,
         fingerprint: String,
         is_owner_handle_collision: bool,
+        pending_restore_member_id: Option<String>,
     },
     AddOwnDrop {
         door_id_hex: String,
@@ -1138,8 +1141,10 @@ pub enum ModalState {
         device_name: String,
         fingerprint: String,
         wants_host: bool,
+        client_only: bool,
         sas_code: String,
         is_owner_handle_collision: bool,
+        pending_restore_member_id: Option<String>,
         from_live_door: bool,
         input: ModalInput,
         error: Option<String>,
@@ -1151,7 +1156,9 @@ pub enum ModalState {
         handle: String,
         device_name: String,
         fingerprint: String,
-        required_token: &'static str,
+        client_only: bool,
+        required_token: String,
+        restore_member_id: Option<String>,
         from_live_door: bool,
         input: ModalInput,
         error: Option<String>,
@@ -1163,6 +1170,7 @@ pub enum ModalState {
         requester_device_name: String,
         new_device_name: String,
         fingerprint: String,
+        client_only: bool,
         input: ModalInput,
         error: Option<String>,
     },
@@ -1174,6 +1182,7 @@ pub enum ModalState {
         device_name: String,
         fingerprint: String,
         is_owner_handle_collision: bool,
+        pending_restore_member_id: Option<String>,
         input: ModalInput,
         error: Option<String>,
     },
@@ -3307,6 +3316,7 @@ fn live_knock_to_request(k: &PendingDoorKnockView) -> PendingRequestItem {
             wants_host: k.wants_host,
             sas_code: k.sas_code.clone(),
             is_owner_handle_collision: k.is_owner_own_device,
+            pending_restore_member_id: k.pending_restore_member_id.clone(),
             from_live_door: true,
         },
         DoorKind::AddOwnDevice => PendingRequestItem::AddOwnDrop {

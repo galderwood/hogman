@@ -432,9 +432,12 @@ pub(super) fn render_single_left_panel(
                                     device_name,
                                     wants_host,
                                     is_owner_handle_collision,
+                                    pending_restore_member_id,
                                     ..
                                 } => {
-                                    let suffix = if *is_owner_handle_collision {
+                                    let suffix = if pending_restore_member_id.is_some() {
+                                        " [RESTORE]"
+                                    } else if *is_owner_handle_collision {
                                         " [!OWN]"
                                     } else if *wants_host {
                                         " [HOST]"

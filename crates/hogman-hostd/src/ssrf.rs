@@ -1028,12 +1028,17 @@ pub fn strip_untrusted_ingress_headers(headers: &mut HeaderMap) {
 /// Strips all inbound `X-Hogman-*` / `X_Hogman_*` and trusted-proxy / auth-proxy
 /// headers unconditionally, and if `cfg.enabled` is `true`, injects cryptographically
 /// authenticated peer identity headers.
+///
+/// When `peer_identity` is `Some(view)` and passes fail-closed validation (`view.is_valid()`),
+/// injects BOTH `x-hogman-handle` and `x-hogman-member-id` (32-char lowercase hex) strictly
+/// together; when `None` or invalid, omits both cleanly while preserving Layer-0 headers.
 pub fn sanitize_and_inject_identity_headers(
     headers: &mut HeaderMap,
     peer_pubkey: &Ed25519PublicKey,
     scope: IdentityScope,
     share_fqdn: &str,
     cfg: &IdentityHeaderConfig,
+    peer_identity: Option<&crate::acl::PeerIdentityView>,
 ) {
     strip_untrusted_ingress_headers(headers);
 
@@ -1055,6 +1060,17 @@ pub fn sanitize_and_inject_identity_headers(
 
     if let Ok(val) = HeaderValue::from_str(share_fqdn) {
         headers.insert(HeaderName::from_static("x-hogman-share"), val);
+    }
+
+    if let Some(view) = peer_identity
+        && view.is_valid()
+        && let (Ok(handle_val), Ok(member_id_val)) = (
+            HeaderValue::from_str(&view.handle),
+            HeaderValue::from_str(&view.member_id_hex()),
+        )
+    {
+        headers.insert(HeaderName::from_static("x-hogman-handle"), handle_val);
+        headers.insert(HeaderName::from_static("x-hogman-member-id"), member_id_val);
     }
 }
 
@@ -1135,20 +1151,24 @@ mod tests {
             IdentityScope::RootPen,
             "app--mypen.pens.example",
             &IdentityHeaderConfig { enabled: false },
+            None,
         );
         assert!(disabled_headers.get("x-hogman-peer-id").is_none());
         assert!(disabled_headers.get("x_hogman_user").is_none());
         assert!(disabled_headers.get("x-hogman-role").is_none());
         assert!(disabled_headers.get("x_hogman-mixed").is_none());
+        assert!(disabled_headers.get("x-hogman-handle").is_none());
+        assert!(disabled_headers.get("x-hogman-member-id").is_none());
         assert_eq!(disabled_headers.get("x-custom-app").unwrap(), "keep-me");
 
-        // Enabled identity injection: strips spoofed ones and sets only verified headers.
+        // Enabled identity injection without PeerIdentityView: strips spoofed ones and sets only Layer-0 headers.
         sanitize_and_inject_identity_headers(
             &mut headers,
             &peer,
             IdentityScope::RootPen,
             "app--mypen.pens.example",
             &IdentityHeaderConfig { enabled: true },
+            None,
         );
         assert!(headers.get("x_hogman_user").is_none());
         assert!(headers.get("x-hogman-role").is_none());
@@ -1161,7 +1181,99 @@ mod tests {
             headers.get("x-hogman-share").unwrap(),
             "app--mypen.pens.example"
         );
+        assert!(headers.get("x-hogman-handle").is_none());
+        assert!(headers.get("x-hogman-member-id").is_none());
         assert_eq!(headers.get("x-custom-app").unwrap(), "keep-me");
+    }
+
+    #[test]
+    fn injects_verified_handle_and_member_id_strictly_together_and_fails_closed() {
+        let peer = Ed25519PublicKey([0x77; 32]);
+        let mut base = HeaderMap::new();
+        base.insert(
+            HeaderName::from_static("x-hogman-handle"),
+            HeaderValue::from_static("spoofed-admin"),
+        );
+        base.insert(
+            HeaderName::from_bytes(b"x_hogman_handle").unwrap(),
+            HeaderValue::from_static("spoofed-underscore"),
+        );
+        base.insert(
+            HeaderName::from_static("x-hogman-member-id"),
+            HeaderValue::from_static("ffffffffffffffffffffffffffffffff"),
+        );
+        base.insert(
+            HeaderName::from_bytes(b"x_hogman_member_id").unwrap(),
+            HeaderValue::from_static("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+        );
+        base.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Hogman-Handle, X-Hogman-Member-Id"),
+        );
+
+        let valid_view = crate::acl::PeerIdentityView {
+            handle: "alice_01".to_owned(),
+            member_id: [0x42; 16],
+        };
+
+        // 1. Disabled identity_headers: strips spoofed headers and omits handle/member-id.
+        let mut disabled = base.clone();
+        sanitize_and_inject_identity_headers(
+            &mut disabled,
+            &peer,
+            IdentityScope::RootPen,
+            "app--mypen.pens.example",
+            &IdentityHeaderConfig { enabled: false },
+            Some(&valid_view),
+        );
+        assert!(disabled.get("x-hogman-handle").is_none());
+        assert!(disabled.get("x_hogman_handle").is_none());
+        assert!(disabled.get("x-hogman-member-id").is_none());
+        assert!(disabled.get("x_hogman_member_id").is_none());
+        assert_eq!(disabled.get(http::header::CONNECTION).unwrap(), "keep-alive");
+
+        // 2. Enabled + valid PeerIdentityView: overwrites spoofed values with verified handle + 32-hex member_id.
+        let mut enabled = base.clone();
+        sanitize_and_inject_identity_headers(
+            &mut enabled,
+            &peer,
+            IdentityScope::RootPen,
+            "app--mypen.pens.example",
+            &IdentityHeaderConfig { enabled: true },
+            Some(&valid_view),
+        );
+        assert_eq!(enabled.get("x-hogman-handle").unwrap(), "alice_01");
+        assert_eq!(
+            enabled.get("x-hogman-member-id").unwrap(),
+            "42424242424242424242424242424242"
+        );
+        assert!(enabled.get("x_hogman_handle").is_none());
+        assert!(enabled.get("x_hogman_member_id").is_none());
+
+        // 3. Invalid handle or all-zero member_id: omits BOTH fail-closed while keeping Layer-0 headers.
+        for invalid_view in [
+            crate::acl::PeerIdentityView {
+                handle: "Alice!".to_owned(),
+                member_id: [0x42; 16],
+            },
+            crate::acl::PeerIdentityView {
+                handle: "alice".to_owned(),
+                member_id: [0u8; 16],
+            },
+        ] {
+            let mut h = base.clone();
+            sanitize_and_inject_identity_headers(
+                &mut h,
+                &peer,
+                IdentityScope::RootPen,
+                "app--mypen.pens.example",
+                &IdentityHeaderConfig { enabled: true },
+                Some(&invalid_view),
+            );
+            assert!(h.get("x-hogman-peer-id").is_some());
+            assert!(h.get("x-hogman-handle").is_none());
+            assert!(h.get("x-hogman-member-id").is_none());
+        }
     }
 
     #[test]
@@ -1228,6 +1340,7 @@ mod tests {
             IdentityScope::RootPen,
             "grafana--mypen.pens.example",
             &IdentityHeaderConfig { enabled: false },
+            None,
         );
 
         for (name, _) in spoofed {
@@ -1309,6 +1422,7 @@ mod tests {
             IdentityScope::RootPen,
             verified_fqdn,
             &IdentityHeaderConfig { enabled: false },
+            None,
         );
         inject_trusted_forwarded_headers(&mut enabled, verified_fqdn);
 
@@ -1350,6 +1464,7 @@ mod tests {
             IdentityScope::RootPen,
             verified_fqdn,
             &IdentityHeaderConfig { enabled: false },
+            None,
         );
         for forbidden in [
             "x-forwarded-proto",

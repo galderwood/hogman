@@ -20,7 +20,7 @@ use crate::cli::terminal::{
 use crate::ops::{
     RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
     RecoveryRevocationPolicy, execute_recover_rotate_owner_with_vault_password,
-    plan_recover_rotate_owner,
+    plan_recover_rotate_owner_with_options,
 };
 use crate::state::{
     ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, open_device_keychains,
@@ -185,6 +185,7 @@ pub struct RecoverCliOptions {
     pub offline: bool,
     pub lock: bool,
     pub no_lock: bool,
+    pub clear_retired_handles: bool,
 }
 
 fn append_local_device_revoked_warning(
@@ -324,6 +325,23 @@ pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> Str
             "Non-surviving directory member entries to strip: {}",
             plan.stripped_directory_members
         ));
+    }
+    if plan.retired_handles_count > 0 || plan.handles_exhausted_at_unix.is_some() {
+        let latch_desc = plan
+            .handles_exhausted_at_unix
+            .map(|ts| format!("; handles_exhausted latched {}", style::format_unix_brief(ts)))
+            .unwrap_or_default();
+        if plan.clear_retired_handles {
+            lines.push(format!(
+                "WARNING (--clear-retired-handles): Will CLEAR {} retired handle(s){latch_desc} and reset handles_exhausted! Previously retired handles will become re-enrollable — audit any handle-keyed app accounts first to prevent impersonation/takeover.",
+                plan.retired_handles_count
+            ));
+        } else {
+            lines.push(format!(
+                "Retired handles preserved: {}{latch_desc}",
+                plan.retired_handles_count
+            ));
+        }
     }
 
     if !plan.local_device_survives {
@@ -516,7 +534,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
     };
     let policy = parse_recovery_policy(&opts)?;
 
-    let plan = plan_recover_rotate_owner(
+    let plan = plan_recover_rotate_owner_with_options(
         &store,
         &opts.pen,
         phrase,
@@ -524,6 +542,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
         opts.authority_log.as_deref(),
         opts.offline,
         ctx.allow_insecure_http,
+        opts.clear_retired_handles,
     )
     .await?;
 
@@ -576,6 +595,24 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
         if raw.trim() != plan.pen_slug {
             io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
             return Ok(());
+        }
+        if plan.clear_retired_handles {
+            let latch_desc = plan
+                .handles_exhausted_at_unix
+                .map(|ts| format!(" (handles_exhausted latched {})", style::format_unix_brief(ts)))
+                .unwrap_or_default();
+            io.write_prompt(&format!(
+                "\nWARNING: Clearing {} retired handle(s){latch_desc} allows those handles to be re-registered in pen '{slug}', which can enable account impersonation/takeover in apps keyed on X-Hogman-Handle.\nType CLEAR-RETIRED to confirm clearing retired_handles [anything else cancels]: ",
+                plan.retired_handles_count
+            ))?;
+            let Some(clear_raw) = io.read_line()? else {
+                io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
+                return Ok(());
+            };
+            if clear_raw.trim() != "CLEAR-RETIRED" {
+                io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
+                return Ok(());
+            }
         }
     }
 

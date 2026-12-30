@@ -79,12 +79,26 @@ async fn enroll_direct_for_cli_test(
         .unwrap();
 
     let mut dir = owner_rec.directory.clone().unwrap();
+    let member_id = if dir.uses_phase_b_identity() {
+        let norm = handle.to_ascii_lowercase();
+        let existing = dir.members.values().find_map(|p| {
+            (p.handle.eq_ignore_ascii_case(&norm))
+                .then_some(p.member_id)
+                .flatten()
+        });
+        Some(match existing {
+            Some(mid) => mid,
+            None => crate::ops::generate_unique_member_id(&dir).unwrap(),
+        })
+    } else {
+        None
+    };
     dir.members.insert(
         mem_sk.public_key(),
         MemberProfile {
             handle: handle.to_owned(),
             device_name: device_name.to_owned(),
-            member_id: None,
+            member_id,
         },
     );
     let dir_seq = owner_rec.directory_seq + 1;
@@ -2721,6 +2735,45 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     }
     check_visible_flag_budget(&root, "hogman");
 
+    // Verify `hogman member restore` has 3/3 visible flags (`--pen`, `--cancel`, `--yes`)
+    // and parses `--cancel` cleanly while conflicting with `--yes`.
+    let restore_help = root
+        .find_subcommand_mut("member")
+        .unwrap()
+        .find_subcommand_mut("restore")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for flag in ["--pen", "--cancel", "--yes"] {
+        assert!(
+            restore_help.contains(flag),
+            "member restore help must show {flag}:\n{restore_help}"
+        );
+    }
+    match Cli::try_parse_from(["hogman", "member", "restore", "carol", "--cancel"])
+        .unwrap()
+        .command
+    {
+        Commands::Member {
+            action:
+                MemberCommand::Restore {
+                    handle,
+                    cancel,
+                    yes,
+                    ..
+                },
+        } => {
+            assert_eq!(handle, "carol");
+            assert!(cancel);
+            assert!(!yes);
+        }
+        other => panic!("unexpected member restore --cancel parse: {other:?}"),
+    }
+    assert!(
+        Cli::try_parse_from(["hogman", "member", "restore", "carol", "--cancel", "--yes"]).is_err(),
+        "--cancel and --yes must conflict on `hogman member restore`"
+    );
+
     // Verify `kick --help` shows `--yes` (not `--confirm`), while `--confirm` still parses as alias!
     let kick_help = root
         .find_subcommand_mut("kick")
@@ -4299,9 +4352,15 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             gmk_epoch: 2,
             dir_seq: 3,
             directory_etag: "1:2:3".to_owned(),
+            member_ids_active: false,
+            handles_exhausted: false,
+            handles_exhausted_at_unix: None,
+            members_can_host: true,
+            retired_handles: Vec::new(),
             members: vec![
                 MemberStatusView {
                     handle: "alice".to_owned(),
+                    member_id: None,
                     devices: vec![DeviceStatusView {
                         device_name: "laptop".to_owned(),
                         fingerprint: "AAAA-BBBB".to_owned(),
@@ -4315,6 +4374,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                 },
                 MemberStatusView {
                     handle: "bob".to_owned(),
+                    member_id: None,
                     devices: vec![
                         DeviceStatusView {
                             device_name: "home-server".to_owned(),
@@ -4525,6 +4585,11 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             gmk_epoch: 2,
             dir_seq: 1,
             directory_etag: "1:2:1".to_owned(),
+            member_ids_active: false,
+            handles_exhausted: false,
+            handles_exhausted_at_unix: None,
+            members_can_host: true,
+            retired_handles: Vec::new(),
             members: Vec::new(),
             shares: Vec::new(),
             stream_service_count: None,
@@ -5006,6 +5071,11 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 gmk_epoch: 1,
                 dir_seq: 2,
                 directory_etag: "1:1:2".to_owned(),
+                member_ids_active: false,
+                handles_exhausted: false,
+                handles_exhausted_at_unix: None,
+                members_can_host: true,
+                retired_handles: Vec::new(),
                 members: Vec::new(),
                 shares: Vec::new(),
                 stream_service_count: None,
@@ -5034,6 +5104,11 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 gmk_epoch: 1,
                 dir_seq: 1,
                 directory_etag: "2:1:1".to_owned(),
+                member_ids_active: false,
+                handles_exhausted: false,
+                handles_exhausted_at_unix: None,
+                members_can_host: true,
+                retired_handles: Vec::new(),
                 members: Vec::new(),
                 shares: Vec::new(),
                 stream_service_count: None,

@@ -2210,9 +2210,10 @@ mod tests {
     #[test]
     fn compile_time_sk_owner_isolation_5608_source_audit() {
         let strip_tests_and_comments = |src: &str| -> String {
-            let prod = src
+            let normalized = src.replace("\r\n", "\n");
+            let prod = normalized
                 .find("#[cfg(test)]\nmod tests")
-                .map_or(src, |idx| &src[..idx]);
+                .map_or(normalized.as_str(), |idx| &normalized[..idx]);
             prod.lines()
                 .filter(|l| !l.trim().starts_with("//"))
                 .collect::<Vec<_>>()

@@ -4,7 +4,7 @@
 //! All local data is loaded in a single pass per refresh without calling `build_status_report`
 //! or hitting the registry:
 //! - Opens [`ClientStore`] once per refresh and runs [`build_admin_dashboard_snapshot`] once.
-//! - Queries live daemon proxy ports once via [`crate::cli::runtime::fetch_live_daemon_proxy_ports`].
+//! - Queries live daemon proxy ports once via [`crate::native_host::fetch_live_daemon_proxy_ports`].
 //! - Loads `pobox_doors.json` once via [`list_door_index`].
 //! - Loads [`ServiceHealthSummary`] once when `using_default_state_dir` is `true`.
 
@@ -17,7 +17,7 @@ use hogman_dag::{Ed25519PublicKey, GroupId};
 use hogman_dag::pobox::DoorKind;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::HogmanConfig;
+use crate::client_config::HogmanConfig;
 use crate::daemon::{
     AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView, AdminPenView, AdminShareView,
     DaemonEvent, build_admin_dashboard_snapshot,
@@ -28,7 +28,7 @@ use crate::service::{
     CommandRunner, ServiceEnv, ServiceKind, ServicePlatform, ServiceStatus, SystemCommandRunner,
     launchd, service_status, systemd,
 };
-use crate::state::{
+use crate::client_state::{
     ClientStore, MAX_OWNER_PASSWORD_BYTES, OwnerUnlockCache, PenLifecycleStatus, SentDmEntry,
     list_door_index, list_sent_dm_entries, strip_single_trailing_newline,
 };
@@ -3575,7 +3575,7 @@ pub(crate) async fn load_tui_snapshot_with_legacy_probe(
             // Fetch live daemon proxy ports once.
             let source = daemon_snapshot_source(sock_path);
             let proxy_ports =
-                match crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref())
+                match crate::native_host::fetch_live_daemon_proxy_ports(&store, source.as_ref())
                     .await
                 {
                     Ok(ports) => {

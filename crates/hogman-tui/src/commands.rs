@@ -1,36 +1,36 @@
 //! Typed action executors, fail-closed mutation guards, and modal confirmation evaluators
 //! for `hogman vt100`.
 //!
-//! Business logic delegates strictly to existing `hogman-cli` helpers (`ops::*`,
-//! `cli::share::infer_publish_target`, `doctor::run_doctor`). Every executor runs asynchronously
-//! with owned inputs so the event loop stays non-blocking while mutations are in flight.
+//! Business logic delegates strictly to lower-layer helpers (`hogman_client_ops::ops::*`,
+//! injected [`DoctorRunner`]). Every executor runs asynchronously with owned inputs so the event
+//! loop stays non-blocking while mutations are in flight.
 
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use hogman_dag::pobox::MailBody;
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId, derive_pen_transport_key};
 use zeroize::Zeroizing;
 
-use crate::browser_setup::BrowserSetupEnv;
-use crate::config::HogmanConfig;
+use crate::client_config::HogmanConfig;
 use crate::daemon::AdminPenView;
-use crate::doctor::{CheckStatus, DoctorConfig, run_doctor};
 use crate::ops::pobox::{
     load_or_hydrate_directory, send_direct_message, send_shout, sync_direct_inbox, sync_shouts,
     sync_shouts_with_options,
 };
 use crate::ops::pobox_door::{OwnerRequestAction, sweep_expired_doors, verify_typed_sas};
 use crate::ops::{
-    PenTarget, PublishHostShareRequest, kick_devices, kick_devices_checked, load_device_hybrid_kem,
+    PenTarget, PublishHostShareRequest, PublishShareTarget, format_ct_log_visibility_notice,
+    infer_publish_target, kick_devices, kick_devices_checked, load_device_hybrid_kem,
     load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
     load_verified_pen_gmk, publish_host_share, remove_host_share, resolve_pen,
-    PublishShareTarget,
-    sync_authority_state_from_registry, sync_pen_once, unix_now_secs,
+    should_emit_ct_log_notice_before_write, sync_authority_state_from_registry, sync_pen_once,
+    unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
-use crate::service::ServiceEnv;
-use crate::state::{
+use crate::client_state::{
     ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, OwnerUnlockCache, PenClientRecord,
     PenLifecycleStatus, SentDmEntry, SessionDeviceKeychains, UnlockedOwnerKeys,
     append_sent_dm_entry, open_session_keychains, seal_active_hgo1_bundle,
@@ -44,6 +44,38 @@ use super::pobox_door::{
 };
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{LogLevel, ModalState, PenPendingApprovals};
+
+/// Outcome severity for one diagnostic check returned by [`DoctorRunner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorCheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+/// Owned diagnostic check view rendered by `hogman vt100` in the `Activity` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCheckView {
+    pub name: String,
+    pub status: DoctorCheckStatus,
+    pub detail: String,
+    pub remediation: Option<String>,
+}
+
+/// Boxed `Send` future alias returned by [`DoctorRunner::run_doctor`].
+pub type DoctorFuture<'a> = Pin<Box<dyn Future<Output = Vec<DoctorCheckView>> + Send + 'a>>;
+
+/// Callback interface allowing `hogman-cli` to inject `hogman doctor` execution into `hogman-tui`
+/// without creating a dependency cycle from `hogman-tui` back to `hogman-cli::doctor`.
+pub trait DoctorRunner: Send + Sync {
+    fn run_doctor<'a>(
+        &'a self,
+        state_dir: &'a Path,
+        using_default_state_dir: bool,
+        config: &'a HogmanConfig,
+        allow_insecure_http: bool,
+    ) -> DoctorFuture<'a>;
+}
 
 /// Owned execution context passed into async action tasks spawned from the `vt100` event loop.
 #[derive(Debug, Clone)]
@@ -645,7 +677,7 @@ pub async fn execute_share_publish(
     raw_target: String,
     _display_name: Option<String>,
 ) -> ActionReport {
-    let target = match crate::cli::share::infer_publish_target(&raw_target) {
+    let target = match infer_publish_target(&raw_target) {
             Ok(t) => t,
             Err(err) => {
                 let msg = format_safe_error("Invalid share target", err);
@@ -679,11 +711,7 @@ pub async fn execute_share_publish(
     let emit_ct_notice = matches!(
         target,
         PublishShareTarget::Web { .. } | PublishShareTarget::Folder { .. }
-    ) && crate::cli::share::should_emit_ct_log_notice_before_write(
-        &store,
-        &ctx.state_dir,
-        &rec.group_id,
-    );
+    ) && should_emit_ct_log_notice_before_write(&store, &ctx.state_dir, &rec.group_id);
 
     let pen_target = PenTarget { pen_slug };
     match publish_host_share(
@@ -716,7 +744,7 @@ pub async fn execute_share_publish(
             if emit_ct_notice && out.kind.requires_cert_grant() {
                 logs.push((
                     LogLevel::Info,
-                    crate::cli::share::format_ct_log_visibility_notice(&out.fqdn),
+                    format_ct_log_visibility_notice(&out.fqdn),
                 ));
                 let _ = store.mutate_pen_atomic(&out.group_id, |r| {
                     r.ct_log_notice_shown = true;
@@ -865,42 +893,35 @@ pub async fn execute_sync_pen(ctx: CommandContext, pen_slug: String) -> ActionRe
     report
 }
 
-/// Runs `hogman doctor` diagnostics and returns formatted lines for `Activity`.
-pub async fn execute_doctor(ctx: CommandContext) -> ActionReport {
-    let sock_path = ctx.config.resolved_daemon_socket_path(&ctx.state_dir);
-    let (service_env, browser_setup_env) = if ctx.using_default_state_dir {
-        (
-            Some(ServiceEnv::from_system(ctx.state_dir.clone())),
-            Some(BrowserSetupEnv::from_system(ctx.state_dir.clone())),
+/// Runs `hogman doctor` diagnostics via `doctor_runner` and returns formatted lines for `Activity`.
+pub async fn execute_doctor(
+    ctx: CommandContext,
+    doctor_runner: Arc<dyn DoctorRunner>,
+) -> ActionReport {
+    let checks = doctor_runner
+        .run_doctor(
+            &ctx.state_dir,
+            ctx.using_default_state_dir,
+            &ctx.config,
+            ctx.allow_insecure_http,
         )
-    } else {
-        (None, None)
-    };
-    let report = run_doctor(&DoctorConfig {
-        daemon_socket_path: Some(sock_path),
-        state_dir: Some(ctx.state_dir.clone()),
-        service_env,
-        browser_setup_env,
-        allow_insecure_http: ctx.allow_insecure_http,
-        ..DoctorConfig::default()
-    })
-    .await;
+        .await;
 
     let mut logs = vec![(LogLevel::Info, "--- hogman doctor ---".to_owned())];
     let mut ok_count = 0usize;
     let mut warn_count = 0usize;
     let mut fail_count = 0usize;
-    for check in &report.checks {
+    for check in &checks {
         let (tag, level) = match check.status {
-            CheckStatus::Pass => {
+            DoctorCheckStatus::Pass => {
                 ok_count += 1;
                 ("[PASS]", LogLevel::Ok)
             }
-            CheckStatus::Warn => {
+            DoctorCheckStatus::Warn => {
                 warn_count += 1;
                 ("[WARN]", LogLevel::Warn)
             }
-            CheckStatus::Fail => {
+            DoctorCheckStatus::Fail => {
                 fail_count += 1;
                 ("[FAIL]", LogLevel::Error)
             }
@@ -1975,5 +1996,84 @@ pub async fn execute_commit_own_device_backfill(
                 ..ActionReport::default()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod doctor_runner_tests {
+    use super::*;
+
+    struct FakeDoctorRunner(Vec<DoctorCheckView>);
+
+    impl DoctorRunner for FakeDoctorRunner {
+        fn run_doctor<'a>(
+            &'a self,
+            _state_dir: &'a Path,
+            _using_default_state_dir: bool,
+            _config: &'a HogmanConfig,
+            _allow_insecure_http: bool,
+        ) -> DoctorFuture<'a> {
+            let checks = self.0.clone();
+            Box::pin(async move { checks })
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_doctor_maps_runner_checks_into_activity_logs_and_toast() {
+        let ctx = CommandContext {
+            state_dir: PathBuf::from("/tmp/fake-tui-doctor"),
+            using_default_state_dir: false,
+            allow_insecure_http: false,
+            config: HogmanConfig::default(),
+            owner_unlock_cache: Arc::new(OwnerUnlockCache::new()),
+        };
+        let runner = Arc::new(FakeDoctorRunner(vec![
+            DoctorCheckView {
+                name: "relay".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                detail: "reachable".to_owned(),
+                remediation: None,
+            },
+            DoctorCheckView {
+                name: "daemon".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                detail: "not running".to_owned(),
+                remediation: Some("run hogman daemon".to_owned()),
+            },
+            DoctorCheckView {
+                name: "vault".to_owned(),
+                status: DoctorCheckStatus::Fail,
+                detail: "bad\x1b[31mperm".to_owned(),
+                remediation: None,
+            },
+        ]));
+
+        let report = execute_doctor(ctx, runner).await;
+        assert!(report.focus_activity_tab);
+        assert_eq!(
+            report.toast,
+            Some((
+                LogLevel::Error,
+                "Doctor: 1 pass, 1 warn, 1 fail (see Activity tab)".to_owned()
+            ))
+        );
+        assert!(
+            report
+                .logs
+                .iter()
+                .any(|(lvl, msg)| *lvl == LogLevel::Ok && msg == "[PASS] relay: reachable")
+        );
+        assert!(
+            report
+                .logs
+                .iter()
+                .any(|(lvl, msg)| *lvl == LogLevel::Info && msg == "       fix: run hogman daemon")
+        );
+        assert!(
+            report
+                .logs
+                .iter()
+                .any(|(lvl, msg)| *lvl == LogLevel::Error && msg == "[FAIL] vault: badperm")
+        );
     }
 }

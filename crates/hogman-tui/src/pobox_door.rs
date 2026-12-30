@@ -40,7 +40,7 @@ use crate::ops::{
     unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
-use crate::state::{
+use crate::client_state::{
     ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, delete_door_secret, list_door_index,
     load_door_secret, open_session_keychains,
 };

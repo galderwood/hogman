@@ -33,10 +33,10 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::cli::CliContext;
-use crate::state::OwnerUnlockCache;
+use crate::client_config::HogmanConfig;
+use crate::client_state::OwnerUnlockCache;
 
-use super::commands::{CommandContext, format_in_flight_interrupt_warning};
+use super::commands::{CommandContext, DoctorRunner, format_in_flight_interrupt_warning};
 use super::config::load_vt100_config;
 use super::osc8::{Osc8Link, emit_osc8_links};
 use super::osc52::{ClipboardError, ClipboardStrategy, copy_to_clipboard_with_mode};
@@ -104,6 +104,27 @@ pub(crate) struct RedactedPassword(pub zeroize::Zeroizing<String>);
 impl fmt::Debug for RedactedPassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
+    }
+}
+
+/// Configuration required to launch the interactive `hogman vt100` terminal UI.
+#[derive(Clone)]
+pub struct TuiLaunchConfig {
+    pub state_dir: PathBuf,
+    pub using_default_state_dir: bool,
+    pub allow_insecure_http: bool,
+    pub config: HogmanConfig,
+    pub doctor_runner: Arc<dyn DoctorRunner>,
+}
+
+impl fmt::Debug for TuiLaunchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TuiLaunchConfig")
+            .field("state_dir", &self.state_dir)
+            .field("using_default_state_dir", &self.using_default_state_dir)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
     }
 }
 
@@ -621,7 +642,7 @@ pub(crate) fn execute_open_share_in_browser_with<F>(
 ) where
     F: FnOnce(&str) -> io::Result<()>,
 {
-    if !crate::cli::cli_handoff::should_open_cli_browser(true, ssh_connection, ssh_tty) {
+    if !hogman_client_core::browser_open::should_open_cli_browser(true, ssh_connection, ssh_tty) {
         let msg = "SSH session — press y to copy URL";
         state.push_log(LogLevel::Info, msg);
         state.set_toast(LogLevel::Info, msg, now);
@@ -642,15 +663,14 @@ pub(crate) fn execute_open_share_in_browser_with<F>(
 }
 
 /// Starts `hogman vt100` with an injected [`DoorController`].
-#[allow(dead_code)]
-pub(crate) async fn run_terminal_with_door(
-    ctx: &CliContext,
+pub async fn run_terminal_with_door(
+    launch: &TuiLaunchConfig,
     pen: Option<String>,
     refresh_secs: Option<u64>,
     door: Box<dyn DoorController>,
 ) -> anyhow::Result<()> {
     run_terminal_with_door_and_cache(
-        ctx,
+        launch,
         pen,
         refresh_secs,
         door,
@@ -661,8 +681,8 @@ pub(crate) async fn run_terminal_with_door(
 
 /// Starts `hogman vt100` with an injected [`DoorController`] sharing `owner_unlock_cache`
 /// across the event loop, `CommandContext`, and background door poller (`Crypto P0-4`).
-pub(crate) async fn run_terminal_with_door_and_cache(
-    ctx: &CliContext,
+pub async fn run_terminal_with_door_and_cache(
+    launch: &TuiLaunchConfig,
     pen: Option<String>,
     refresh_secs: Option<u64>,
     door: Box<dyn DoorController>,
@@ -674,14 +694,14 @@ pub(crate) async fn run_terminal_with_door_and_cache(
         );
     }
 
-    let vt100_load = load_vt100_config(&ctx.state_dir);
+    let vt100_load = load_vt100_config(&launch.state_dir);
     let theme = Theme::from_preset_and_env(vt100_load.config.theme);
     let refresh_dur = Duration::from_secs(vt100_load.config.effective_refresh_secs(refresh_secs));
     let cmd_ctx = CommandContext {
-        state_dir: ctx.state_dir.clone(),
-        using_default_state_dir: ctx.using_default_state_dir,
-        allow_insecure_http: ctx.allow_insecure_http,
-        config: ctx.config.clone(),
+        state_dir: launch.state_dir.clone(),
+        using_default_state_dir: launch.using_default_state_dir,
+        allow_insecure_http: launch.allow_insecure_http,
+        config: launch.config.clone(),
         owner_unlock_cache: Arc::clone(&owner_unlock_cache),
     };
 
@@ -1030,7 +1050,7 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                     std::env::var_os("SSH_CONNECTION").as_deref(),
                                     std::env::var_os("SSH_TTY").as_deref(),
                                     Instant::now(),
-                                    crate::cli::cli_handoff::open_url_in_browser_nonblocking,
+                                    hogman_client_core::browser_open::open_url_in_browser_nonblocking,
                                 );
                             }
                             other => {
@@ -1081,6 +1101,7 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                         other,
                                         cmd_ctx.clone(),
                                         Arc::clone(&door),
+                                        Arc::clone(&launch.doctor_runner),
                                     )
                                 {
                                     state.busy_status = Some((busy_label, 0));
@@ -1136,6 +1157,7 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                     resume_action,
                                     cmd_ctx.clone(),
                                     Arc::clone(&door),
+                                    Arc::clone(&launch.doctor_runner),
                                 )
                             {
                                 state.busy_status = Some((busy_label, 0));

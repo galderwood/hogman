@@ -1,0 +1,45 @@
+[package]
+name = "hogman-tui"
+description = "Hogman V2 DEC VT100 interactive terminal console and pure-Rust raw-mode secret prompt engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Strictly NO `dev-client` feature (`RT-12a` / `D-117`): reads compile-time channel flags
+# directly from `hogman_client_core::dev_guard::IS_DEV_CLIENT`.
+#
+# `ratatui` and `crossterm` live strictly in this leaf crate (never in `hogman-cli` or any
+# lower Layer 0/1/2 crate).
+[dependencies]
+anyhow.workspace = true
+crossterm.workspace = true
+data-encoding.workspace = true
+hex.workspace = true
+hogman-client-core.workspace = true
+hogman-client-ops.workspace = true
+hogman-daemon.workspace = true
+hogman-dag.workspace = true
+hogman-net.workspace = true
+hogman-owner-keys.workspace = true
+jiff.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+aws-lc-rs.workspace = true
+axum.workspace = true
+ciborium.workspace = true
+hogman-test-support.workspace = true
+url.workspace = true

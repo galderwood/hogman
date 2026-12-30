@@ -11,6 +11,7 @@ members = [
     "crates/hogman-client-ops",
     "crates/hogman-api-server",
     "crates/hogman-daemon",
+    "crates/hogman-tui",
     "crates/hogman-test-support",
     "crates/hogman-cli",
     "crates/hogman-hostd",
@@ -44,6 +45,7 @@ hogman-owner-keys = { path = "crates/hogman-owner-keys" }
 hogman-client-ops = { path = "crates/hogman-client-ops" }
 hogman-api-server = { path = "crates/hogman-api-server" }
 hogman-daemon = { path = "crates/hogman-daemon" }
+hogman-tui = { path = "crates/hogman-tui" }
 hogman-test-support = { path = "crates/hogman-test-support" }
 
 # Direct-first QUIC transport & relay (aligned 1.7.0 family, single noq stack)

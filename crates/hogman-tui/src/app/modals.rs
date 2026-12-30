@@ -316,10 +316,10 @@ pub(super) fn handle_modal_key_event(
                     ModalInputInsert::Inserted => modal.set_error(None),
                     ModalInputInsert::SaturatedFirst => {
                         cap_warn = true;
-                        cap_limit = crate::state::MAX_OWNER_PASSWORD_BYTES;
+                        cap_limit = crate::client_state::MAX_OWNER_PASSWORD_BYTES;
                         modal.set_error(Some(format!(
                             "Password limit reached ({} bytes).",
-                            crate::state::MAX_OWNER_PASSWORD_BYTES
+                            crate::client_state::MAX_OWNER_PASSWORD_BYTES
                         )));
                     }
                     ModalInputInsert::SaturatedRepeat => {}

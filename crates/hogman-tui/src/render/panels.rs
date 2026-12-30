@@ -674,7 +674,7 @@ pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'st
 mod tests {
     use super::share_status_badge;
     use crate::daemon::AdminShareView;
-    use crate::tui::theme::Theme;
+    use crate::theme::Theme;
     use hogman_dag::HostShareKind;
 
     fn sample_share(cert_status: Option<&str>) -> AdminShareView {

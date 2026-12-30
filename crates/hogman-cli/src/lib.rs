@@ -7,8 +7,9 @@
 pub mod cli;
 pub mod doctor;
 pub mod manifest;
-pub mod tui;
 pub mod update;
+
+pub use hogman_tui as tui;
 
 pub use hogman_client_core::{
     CliError, Result, config, net_bind, pac, peer_uid, registry_client,
@@ -246,12 +247,12 @@ pub const DEFAULT_DAEMON_TRACING_FILTER: &str = "warn,hogman::stream_request=inf
 /// Default `tracing_subscriber::EnvFilter` directive for `--verbose` CLI commands when
 /// `RUST_LOG` is unset (`FRIC-035`).
 pub const VERBOSE_CLI_TRACING_FILTER: &str =
-    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_client_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_net=debug,hogman_hostd=debug";
+    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_client_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_tui=debug,hogman_net=debug,hogman_hostd=debug";
 
 /// Default `tracing_subscriber::EnvFilter` directive for `hogman --verbose daemon` when
 /// `RUST_LOG` is unset (`FRIC-035`).
 pub const VERBOSE_DAEMON_TRACING_FILTER: &str =
-    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_client_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_net=debug,hogman_hostd=debug,hogman::stream_request=info";
+    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_client_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_tui=debug,hogman_net=debug,hogman_hostd=debug,hogman::stream_request=info";
 
 /// Builds the default [`EnvFilter`] for `hogman daemon` when `RUST_LOG` is unset.
 pub fn default_daemon_env_filter() -> EnvFilter {

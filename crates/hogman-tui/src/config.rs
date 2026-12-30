@@ -3,7 +3,7 @@
 //! Security invariants:
 //! - Strictly isolated from fail-closed `<state_dir>/config.json` so a syntax error or typo in UI
 //!   preferences can never brick `hogman daemon`, `RegistryClient`, or emergency `hogman kick`.
-//! - Loaded read-only via [`crate::state::read_private_file_bounded_readonly`] (`O_NOFOLLOW |
+//! - Loaded read-only via [`crate::client_state::read_private_file_bounded_readonly`] (`O_NOFOLLOW |
 //!   O_NONBLOCK`, owner UID + `0600`/`0400` on Unix, non-reparse-point on Windows, `64 KiB` cap).
 //! - Deserialized with `#[serde(default, deny_unknown_fields)]`; zero executable hooks, shell
 //!   commands, or scripts exist in the schema.
@@ -233,7 +233,7 @@ fn format_redacted_vt100_json_error(err: &serde_json::Error) -> String {
 ///   and returns a redacted warning string suitable for `vt100`'s `Activity` log.
 pub fn load_vt100_config(state_dir: &Path) -> Vt100ConfigLoad {
     let path = vt100_config_path(state_dir);
-    let raw = match crate::state::read_private_file_bounded_readonly(&path, MAX_VT100_CONFIG_BYTES)
+    let raw = match crate::client_state::read_private_file_bounded_readonly(&path, MAX_VT100_CONFIG_BYTES)
     {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {

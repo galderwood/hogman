@@ -1086,90 +1086,6 @@ fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
     );
 }
 
-#[tokio::test]
-async fn terminal_raw_mode_guard_fails_closed_non_tty_and_restores_guard_on_cancel() {
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // Non-TTY stdin MUST fail closed with caller's fallback hint before touching raw mode.
-    let err = super::terminal::ensure_tty_for_secret_prompt(
-        false,
-        "pass the door key via --stdin instead",
-    )
-    .expect_err("non-TTY stdin must fail closed");
-    assert!(
-        err.to_string().contains("--stdin"),
-        "expected actionable --stdin error, got: {err}"
-    );
-    super::terminal::ensure_tty_for_secret_prompt(true, "unused")
-        .expect("TTY stdin gate must allow entering raw mode");
-
-    // Verify Ctrl-C / cancellation drops the guard AND signals event-loop cancel BEFORE
-    // returning so terminal raw mode and bracketed paste are unconditionally restored.
-    struct TrackingCancelGuard {
-        cancel: Arc<AtomicBool>,
-        restored: Arc<AtomicBool>,
-    }
-    impl Drop for TrackingCancelGuard {
-        fn drop(&mut self) {
-            self.cancel.store(true, Ordering::Release);
-            self.restored.store(true, Ordering::SeqCst);
-        }
-    }
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let restored = Arc::new(AtomicBool::new(false));
-    let cancel_worker = Arc::clone(&cancel);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let worker = std::thread::spawn(move || {
-        let mut sink = Vec::new();
-        let res = super::terminal::read_line_from_event_source(
-            super::terminal::MAX_SECRET_LINE_BYTES,
-            true,
-            super::terminal::SecretFeedbackMode::MaskStars,
-            &mut sink,
-            &cancel_worker,
-            || {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                Ok(false)
-            },
-            || {
-                Ok(Event::Key(KeyEvent::new_with_kind(
-                    KeyCode::Char('x'),
-                    KeyModifiers::NONE,
-                    KeyEventKind::Press,
-                )))
-            },
-        )
-        .and_then(|opt| {
-            opt.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Interrupted, "canceled"))
-        });
-        let _ = tx.send(res);
-    });
-
-    let err = super::terminal::read_secret_with_guard_and_cancel(
-        TrackingCancelGuard {
-            cancel: Arc::clone(&cancel),
-            restored: Arc::clone(&restored),
-        },
-        rx,
-        std::future::ready(()),
-    )
-    .await
-    .expect_err("interrupt cancellation must return error");
-    assert!(err.to_string().contains("canceled"));
-    assert!(
-        restored.load(Ordering::SeqCst),
-        "raw-mode guard Drop MUST run on Ctrl-C interrupt before returning"
-    );
-    assert!(
-        cancel.load(Ordering::Acquire),
-        "cancel flag MUST be set so background event source stops without reading stdin"
-    );
-    worker.join().expect("event-source worker exits cleanly");
-}
-
 #[test]
 fn admission_cli_forbids_argv_secrets_and_enforces_mutual_exclusion() {
     // Raw argv secret flags (--claim-code, --admission-voucher) MUST NOT exist (#4501).
@@ -6307,4 +6223,39 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
         }) => assert_eq!(pen.as_deref(), Some("lab")),
         other => panic!("unexpected connect list parse: {other:?}"),
     }
+}
+
+#[test]
+fn step3_vt100_cli_refresh_secs_clap_parsing_and_precedence() {
+    use crate::tui::Vt100Config;
+
+    // Omitted `--refresh-secs` parses as None so vt100.json takes precedence over default 5.
+    let cli_none = Cli::try_parse_from(["hogman", "vt100"]).expect("parse vt100");
+    let Commands::Vt100 { refresh_secs, .. } = cli_none.command else {
+        panic!("expected Vt100 command");
+    };
+    assert_eq!(refresh_secs, None);
+
+    let cfg = Vt100Config {
+        refresh_secs: 20,
+        ..Vt100Config::default()
+    };
+    assert_eq!(cfg.effective_refresh_secs(refresh_secs), 20);
+    assert_eq!(
+        Vt100Config::default().effective_refresh_secs(refresh_secs),
+        5
+    );
+
+    // Explicit `--refresh-secs` overrides vt100.json.
+    let cli_override =
+        Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "9"]).expect("parse 9");
+    let Commands::Vt100 { refresh_secs, .. } = cli_override.command else {
+        panic!("expected Vt100 command");
+    };
+    assert_eq!(refresh_secs, Some(9));
+    assert_eq!(cfg.effective_refresh_secs(refresh_secs), 9);
+
+    // Out-of-range values (< 2 or > 300) are rejected by Clap.
+    assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "1"]).is_err());
+    assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "301"]).is_err());
 }

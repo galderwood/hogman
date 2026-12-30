@@ -1,4 +1,9 @@
-//! DEC VT100-styled `lazygit`-layout interactive terminal UI (`hogman vt100`).
+//! DEC VT100-styled `lazygit`-layout interactive terminal UI (`hogman vt100`) and pure-Rust
+//! cross-platform raw-mode secret prompt engine.
+//!
+//! Reads compile-time `dev-client` (`hogman-dev`, D-117) isolation directly from
+//! [`hogman_client_core::dev_guard::IS_DEV_CLIENT`] without defining a local `dev-client`
+//! feature (`RT-12a`).
 //!
 //! Security invariants:
 //! - Strictly fails closed when stdin or stdout is not an interactive TTY (and rejects `--json`).
@@ -14,6 +19,8 @@
 //!   `SERVER`, or `OWNER-HANDLE` + `Enter`) with 500ms `Enter` debounce, key-repeat rejection,
 //!   and bracketed paste blocking before executing destructive or privileged actions.
 
+#![forbid(unsafe_code)]
+
 pub mod app;
 pub mod commands;
 pub mod config;
@@ -22,6 +29,7 @@ pub mod osc8;
 pub mod pobox_door;
 pub mod render;
 pub mod sanitize;
+pub mod secret_prompt;
 pub mod state;
 pub mod theme;
 pub mod tracing_sink;
@@ -29,12 +37,23 @@ pub mod tracing_sink;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use hogman_client_core::{CliError, config as client_config, registry_client};
+pub(crate) use hogman_client_ops::{ops, service};
+pub(crate) use hogman_daemon::{daemon, native_host, send};
+
+pub(crate) mod client_state {
+    pub use hogman_client_core::state::*;
+    pub use hogman_owner_keys::*;
+}
+
 pub use app::{
     AttachDoorOutcome, DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution,
+    TuiLaunchConfig, run_terminal_with_door, run_terminal_with_door_and_cache,
 };
 pub use commands::{
-    ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
-    evaluate_modal_confirmation, format_in_flight_interrupt_warning,
+    ActionReport, CommandContext, DoctorCheckStatus, DoctorCheckView, DoctorFuture, DoctorRunner,
+    ModalConfirmDecision, check_pen_mutable, evaluate_modal_confirmation,
+    format_in_flight_interrupt_warning,
 };
 pub use config::{
     DEFAULT_REFRESH_SECS, MAX_MUTED_PENS, MAX_REFRESH_SECS, MAX_VT100_CONFIG_BYTES,
@@ -66,5 +85,6 @@ pub use theme::{
     downgrade_color, rgb_to_xterm256,
 };
 pub use tracing_sink::{
-    TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
+    TuiAwareMakeWriter, activate_daemon_log_sink, activate_tui_tracing_sink,
+    deactivate_daemon_log_sink, deactivate_tui_tracing_sink, is_tui_active,
 };

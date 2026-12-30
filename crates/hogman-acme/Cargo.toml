@@ -11,6 +11,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Dev-only local HTTPS ACME v2 + mock ns1 test harness; strictly `[dev-dependencies]` only.
+test-support = []
+
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
@@ -36,3 +41,6 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+hogman-acme = { path = ".", features = ["test-support"] }

@@ -49,6 +49,7 @@ hogman-darwin-proc.workspace = true
 hogman-win-proc.workspace = true
 
 [dev-dependencies]
+hogman-dag = { workspace = true, features = ["test-support"] }
 rand.workspace = true
 rcgen.workspace = true
 rustls-pki-types.workspace = true

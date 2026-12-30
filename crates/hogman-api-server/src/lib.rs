@@ -55,22 +55,17 @@ pub use events::{
 
 #[cfg(test)]
 mod rt15_boundary_tests {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::path::Path;
+
+    use hogman_dag::test_support::lock_boundary::LockGraph;
 
     #[test]
     fn rt15_crate_boundary_api_server_excludes_owner_keys_and_argon2() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let lock_path = workspace_root.join("Cargo.lock");
-        if !lock_path.is_file() {
+        let Some(graph) = LockGraph::from_manifest_dir(manifest_dir) else {
             eprintln!("skipping Cargo.lock boundary check: relocated test binary without checkout");
             return;
-        }
-        let lock_src = std::fs::read_to_string(&lock_path).expect("read Cargo.lock");
+        };
         let api_toml =
             std::fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
 
@@ -80,103 +75,15 @@ mod rt15_boundary_tests {
             "RT-12a violation: hogman-api-server/Cargo.toml must not define a `dev-client` feature"
         );
 
-        #[derive(Default)]
-        struct LockPkg {
-            has_source: bool,
-            deps: Vec<String>,
-        }
-
-        let mut packages: BTreeMap<String, LockPkg> = BTreeMap::new();
-        let mut cur_name: Option<String> = None;
-        let mut cur_pkg = LockPkg::default();
-        let mut in_deps_array = false;
-
-        let flush = |packages: &mut BTreeMap<String, LockPkg>,
-                     cur_name: &mut Option<String>,
-                     cur_pkg: &mut LockPkg| {
-            if let Some(name) = cur_name.take() {
-                let entry = packages.entry(name).or_default();
-                entry.has_source |= cur_pkg.has_source;
-                entry.deps.append(&mut cur_pkg.deps);
-            }
-            *cur_pkg = LockPkg::default();
-        };
-
-        for raw_line in lock_src.lines() {
-            let line = raw_line.trim();
-            if line == "[[package]]" {
-                flush(&mut packages, &mut cur_name, &mut cur_pkg);
-                in_deps_array = false;
-                continue;
-            }
-            if in_deps_array {
-                if line == "]" {
-                    in_deps_array = false;
-                    continue;
-                }
-                if let Some(quoted) = line.strip_prefix('"')
-                    && let Some(end) = quoted.find('"')
-                    && let Some(dep_name) = quoted[..end].split_whitespace().next()
-                {
-                    cur_pkg.deps.push(dep_name.to_owned());
-                }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("name = \"")
-                && let Some(end) = rest.find('"')
-            {
-                cur_name = Some(rest[..end].to_owned());
-            } else if line.starts_with("source = \"") {
-                cur_pkg.has_source = true;
-            } else if line.starts_with("dependencies = [") {
-                if line.ends_with(']') {
-                    for part in line.split('"').skip(1).step_by(2) {
-                        if let Some(dep_name) = part.split_whitespace().next() {
-                            cur_pkg.deps.push(dep_name.to_owned());
-                        }
-                    }
-                } else {
-                    in_deps_array = true;
-                }
-            }
-        }
-        flush(&mut packages, &mut cur_name, &mut cur_pkg);
-
-        let api_pkg = packages
-            .get("hogman-api-server")
-            .expect("Cargo.lock must contain hogman-api-server");
-
         // 1. Direct workspace dependencies in Cargo.toml & Cargo.lock must be strictly limited to
         //    `{hogman-dag, hogman-net, hogman-client-core}`.
-        let allowed_direct_workspace: BTreeSet<&str> =
-            ["hogman-dag", "hogman-net", "hogman-client-core"]
-                .into_iter()
-                .collect();
-        for dep in &api_pkg.deps {
-            let is_workspace_pkg = packages.get(dep).is_some_and(|p| !p.has_source)
-                || dep.starts_with("hogman-");
-            if is_workspace_pkg {
-                assert!(
-                    allowed_direct_workspace.contains(dep.as_str()),
-                    "RT-15 crate-boundary violation: hogman-api-server directly depends on disallowed workspace crate '{dep}'"
-                );
-            }
-        }
+        graph.assert_direct_workspace_allowlist(
+            "hogman-api-server",
+            &["hogman-dag", "hogman-net", "hogman-client-core"],
+        );
 
         // 2. Full transitive closure in Cargo.lock via BFS.
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
-        visited.insert("hogman-api-server".to_owned());
-        queue.push_back("hogman-api-server".to_owned());
-        while let Some(pkg_name) = queue.pop_front() {
-            if let Some(pkg) = packages.get(&pkg_name) {
-                for dep in &pkg.deps {
-                    if visited.insert(dep.clone()) {
-                        queue.push_back(dep.clone());
-                    }
-                }
-            }
-        }
+        let visited = graph.transitive_closure("hogman-api-server");
         assert!(
             visited.len() > 10,
             "sanity check: expected non-trivial transitive closure for hogman-api-server, got {}",
@@ -185,27 +92,18 @@ mod rt15_boundary_tests {
 
         // Strict transitive workspace-crate allowlist (`hogman-darwin-proc`/`hogman-win-proc` via
         // `hogman-client-core` target-gated deps; `netwatch` via `[patch.crates-io]` in `hogman-net`).
-        let allowed_workspace_crates: BTreeSet<&str> = [
+        graph.assert_workspace_allowlist(
             "hogman-api-server",
-            "hogman-client-core",
-            "hogman-net",
-            "hogman-dag",
-            "hogman-darwin-proc",
-            "hogman-win-proc",
-            "netwatch",
-        ]
-        .into_iter()
-        .collect();
-        for pkg_name in &visited {
-            let is_workspace_pkg = packages.get(pkg_name).is_some_and(|p| !p.has_source)
-                || pkg_name.starts_with("hogman-");
-            if is_workspace_pkg {
-                assert!(
-                    allowed_workspace_crates.contains(pkg_name.as_str()),
-                    "RT-15 crate-boundary violation: hogman-api-server transitively depends on disallowed workspace crate '{pkg_name}'"
-                );
-            }
-        }
+            &[
+                "hogman-api-server",
+                "hogman-client-core",
+                "hogman-net",
+                "hogman-dag",
+                "hogman-darwin-proc",
+                "hogman-win-proc",
+                "netwatch",
+            ],
+        );
 
         // Explicit denylist in BOTH transitive Cargo.lock BFS AND direct Cargo.toml text.
         let forbidden = [
@@ -225,24 +123,7 @@ mod rt15_boundary_tests {
             "crossterm",
             "toml",
         ];
-        // Strip comments from Cargo.toml before checking direct dependency references so prose
-        // comments documenting the boundary don't self-trigger.
-        let toml_code: String = api_toml
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n");
-        for denied in forbidden {
-            assert!(
-                !visited.contains(denied),
-                "RT-15 crate-boundary violation: hogman-api-server transitively depends on forbidden crate '{denied}'"
-            );
-            assert!(
-                !toml_code.contains(&format!("{denied} "))
-                    && !toml_code.contains(&format!("{denied}.workspace"))
-                    && !toml_code.contains(&format!("{denied}=")),
-                "RT-15 crate-boundary violation: hogman-api-server/Cargo.toml directly references forbidden crate '{denied}'"
-            );
-        }
+        graph.assert_forbidden_transitive("hogman-api-server", &forbidden);
+        LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, &forbidden);
     }
 }

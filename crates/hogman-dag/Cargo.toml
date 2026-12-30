@@ -11,6 +11,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Dev-only test fixtures (`DagFixture`, `TempStateDir`, `LockGraph`); strictly `[dev-dependencies]` only.
+test-support = []
+
 [dependencies]
 aws-lc-rs.workspace = true
 bip39.workspace = true

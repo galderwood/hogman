@@ -9,6 +9,12 @@ pub mod doctor;
 pub mod manifest;
 pub mod update;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
+    pub use crate::cli::ScriptedIo;
+}
+
 pub use hogman_tui as tui;
 
 pub use hogman_client_core::{

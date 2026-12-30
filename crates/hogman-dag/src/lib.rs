@@ -15,6 +15,10 @@ pub mod recovery;
 pub mod state;
 pub mod voucher;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
+
 use thiserror::Error;
 
 /// Hogman V2 wire/authority protocol version.

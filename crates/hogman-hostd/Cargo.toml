@@ -51,5 +51,6 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+hogman-dag = { workspace = true, features = ["test-support"] }
 rcgen.workspace = true
 tokio-websockets.workspace = true

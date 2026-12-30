@@ -12,6 +12,10 @@ pub mod ns1;
 pub mod storage;
 pub mod x509;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

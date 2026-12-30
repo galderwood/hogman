@@ -681,6 +681,68 @@ pub(super) fn ensure_safe_parent_dir(parent: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Maximum attempts for atomic file replacement on Windows when Defender or the search
+/// indexer briefly holds the target file open (`I-169`).
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS: usize = 6;
+
+/// Short per-retry backoff schedule (milliseconds) between Windows rename retries.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ATOMIC_RENAME_BACKOFF_MS: [u64; 5] = [10, 15, 20, 25, 25];
+
+/// Returns `true` iff `err` matches a transient Windows Defender / search-indexer sharing
+/// violation (`ERROR_SHARING_VIOLATION` = 32, `ERROR_ACCESS_DENIED` = 5, or
+/// `ErrorKind::PermissionDenied`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+    ) || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn retry_windows_rename_with<F, S>(mut op: F, mut sleep: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    for attempt in 0..WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt + 1 < WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS
+                    && is_transient_windows_rename_error(&err) =>
+            {
+                let delay_ms = WINDOWS_ATOMIC_RENAME_BACKOFF_MS
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(25);
+                sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS >= 1")
+}
+
+/// Atomically replaces `dst` with `src`, retrying briefly ONLY on Windows for transient
+/// Defender / search-indexer sharing violations (`ERROR_SHARING_VIOLATION` /
+/// `ERROR_ACCESS_DENIED` / `PermissionDenied`). Propagates all errors strictly once
+/// retries exhaust or on any non-transient error.
+pub(crate) fn rename_replace_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_windows_rename_with(|| std::fs::rename(src, dst), std::thread::sleep)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
 /// Atomically writes `bytes` to `target` with `0600` permissions, `create_new` + `O_NOFOLLOW`,
 /// parent directory validation, non-symlink target verification, `fsync`, and directory `fsync`.
 pub(super) fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> Result<()> {
@@ -739,7 +801,7 @@ pub(super) fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> Result<(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp_path, target)?;
+        rename_replace_atomic(&tmp_path, target)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -785,4 +847,74 @@ pub(super) fn save_authority_pin_atomic(
     let bytes = serialize_authority_pin(record)?;
     let pin_path = authority_pin_path_for_log(log_path);
     atomic_write_private_file(&pin_path, &bytes)
+}
+
+#[cfg(test)]
+mod rename_retry_tests {
+    use super::*;
+
+    #[test]
+    fn i169_windows_rename_retry_recovers_after_transient_sharing_violations() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let res = retry_windows_rename_with(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(std::io::Error::from_raw_os_error(32)),
+                    2 => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "defender scan lock",
+                    )),
+                    _ => Ok(()),
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(res.is_ok(), "attempt 3 should succeed: {res:?}");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(15),
+            ]
+        );
+    }
+
+    #[test]
+    fn i169_windows_rename_retry_propagates_after_exhaustion_and_non_transient_immediately() {
+        let mut exhausted_attempts = 0usize;
+        let mut exhausted_sleeps = Vec::new();
+        let exhausted = retry_windows_rename_with(
+            || {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            |d| exhausted_sleeps.push(d),
+        );
+        let err = exhausted.expect_err("exhausted retries must propagate final error");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(exhausted_attempts, WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS);
+        assert_eq!(exhausted_sleeps.len(), WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS - 1);
+
+        let mut non_transient_attempts = 0usize;
+        let mut non_transient_sleeps = 0usize;
+        let non_transient = retry_windows_rename_with(
+            || {
+                non_transient_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing temp file",
+                ))
+            },
+            |_| non_transient_sleeps += 1,
+        );
+        assert_eq!(
+            non_transient.expect_err("NotFound must fail immediately").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(non_transient_attempts, 1);
+        assert_eq!(non_transient_sleeps, 0);
+    }
 }

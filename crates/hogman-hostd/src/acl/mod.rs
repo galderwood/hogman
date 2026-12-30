@@ -101,6 +101,7 @@ pub use pin::{
     authority_pin_path_for_log, load_authority_pin_file, verify_pin_matches_genesis,
     verify_state_against_pin, verify_state_against_pin_with_freshness,
 };
+pub(crate) use pin::rename_replace_atomic;
 pub use push::{
     ALPN_REVOCATION_PUSH, DEFAULT_LOG_PUSH_READ_TIMEOUT, LogPushItem, LogPushRequest,
     LogPushResponse, MAX_CONCURRENT_REVOCATION_PUSHES, MAX_LOG_PUSH_FRAME_BYTES,

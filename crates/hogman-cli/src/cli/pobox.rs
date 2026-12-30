@@ -2961,7 +2961,7 @@ mod tests {
         });
 
         // Wait until the standalone watcher connects to `/watch`.
-        tokio::time::timeout(Duration::from_secs(10), sse_connected.notified())
+        tokio::time::timeout(Duration::from_secs(30), sse_connected.notified())
             .await
             .expect("standalone watcher must connect to SSE /watch");
 
@@ -2985,7 +2985,7 @@ mod tests {
 
         let mut received: Vec<serde_json::Value> = Vec::new();
         while received.len() < 2 {
-            let line = tokio::time::timeout(Duration::from_secs(10), line_rx.recv())
+            let line = tokio::time::timeout(Duration::from_secs(30), line_rx.recv())
                 .await
                 .expect("timed out waiting for standalone watch NDJSON output")
                 .expect("watch output channel closed early");

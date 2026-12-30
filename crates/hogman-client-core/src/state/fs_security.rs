@@ -583,7 +583,7 @@ pub fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()?;
     }
 
-    std::fs::rename(&tmp_path, target)?;
+    rename_replace_atomic(&tmp_path, target)?;
     tmp_guard.commit();
     #[cfg(unix)]
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -681,7 +681,7 @@ pub fn atomic_write_public_utf8(target: &Path, content: &str) -> Result<()> {
         file.sync_all()?;
         drop(file);
         check_target_not_symlink_or_reparse(target)?;
-        std::fs::rename(&tmp_path, target)?;
+        rename_replace_atomic(&tmp_path, target)?;
         Ok(())
     })();
 
@@ -1080,4 +1080,114 @@ pub fn read_strict_owner_file_optional(path: &Path, max_bytes: u64) -> Result<Op
             path.display()
         ))
     })
+}
+
+/// Maximum attempts for atomic file replacement on Windows when Defender or the search
+/// indexer briefly holds the target file open (`I-169`).
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS: usize = 6;
+
+/// Short per-retry backoff schedule (milliseconds) between Windows rename retries.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ATOMIC_RENAME_BACKOFF_MS: [u64; 5] = [10, 15, 20, 25, 25];
+
+/// Returns `true` iff `err` matches a transient Windows Defender / search-indexer sharing
+/// violation (`ERROR_SHARING_VIOLATION` = 32, `ERROR_ACCESS_DENIED` = 5, or
+/// `ErrorKind::PermissionDenied`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+    ) || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn retry_windows_rename_with<F, S>(mut op: F, mut sleep: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    for attempt in 0..WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt + 1 < WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS
+                    && is_transient_windows_rename_error(&err) =>
+            {
+                let delay_ms = WINDOWS_ATOMIC_RENAME_BACKOFF_MS
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(25);
+                sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS >= 1")
+}
+
+/// Atomically replaces `dst` with `src`, retrying briefly ONLY on Windows for transient
+/// Defender / search-indexer sharing violations (`ERROR_SHARING_VIOLATION` /
+/// `ERROR_ACCESS_DENIED` / `PermissionDenied`). Propagates all errors strictly once
+/// retries exhaust or on any non-transient error.
+pub(crate) fn rename_replace_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_windows_rename_with(|| std::fs::rename(src, dst), std::thread::sleep)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
+#[cfg(test)]
+mod rename_retry_tests {
+    use super::*;
+
+    #[test]
+    fn i169_client_core_windows_rename_retry_recovers_and_exhausts_cleanly() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let res = retry_windows_rename_with(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(std::io::Error::from_raw_os_error(32)),
+                    2 => Err(std::io::Error::from_raw_os_error(5)),
+                    _ => Ok(()),
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert!(res.is_ok(), "attempt 3 should succeed: {res:?}");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(15),
+            ]
+        );
+
+        let mut exhausted_attempts = 0usize;
+        let exhausted = retry_windows_rename_with(
+            || {
+                exhausted_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "sharing violation",
+                ))
+            },
+            |_| {},
+        );
+        assert_eq!(
+            exhausted.expect_err("exhausted retries must propagate").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(exhausted_attempts, WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS);
+    }
 }

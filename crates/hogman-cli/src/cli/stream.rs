@@ -3004,6 +3004,8 @@ mod tests {
             "ALPN_STREAM handshake failed: the cryptographic handshake failed: error 120: no_application_protocol",
             "hogman-stream/1 handshake failed: CRYPTO_ERROR(120)",
             "hogman-stream/1 handshake failed: transport code 0x178",
+            "hogman-stream/1 handshake failed: connection lost: connection aborted by peer: the server refused to accept a new connection",
+            "hogman-stream/1 handshake failed: CONNECTION_REFUSED",
             "remote peer denied stream connection for service 'ghost-svc' (unknown service, peer not allowlisted, concurrency limit, or upstream unavailable)",
             "StreamBindAck denied by remote host",
         ];

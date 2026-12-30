@@ -171,6 +171,7 @@ impl std::error::Error for StreamOpenError {}
 /// Returns `true` iff a raw QUIC/connect/bind error indicates the target host does not have an
 /// active listener for the requested service or denied this device:
 /// - TLS alert 120 (`no_application_protocol` / `peer doesn't support any known protocol` / `error 120` / `0x178`)
+/// - Idle-host QUIC `CONNECTION_REFUSED` (`aborted by peer: the server refused to accept a new connection` / `CONNECTION_REFUSED`) when the host has 0 active listeners (`endpoint.alpns() == []`)
 /// - Uniform `StreamBindAck::Denied` (`remote peer denied stream connection` / `stream_denied`).
 pub fn is_unadvertised_or_denied_listener_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
@@ -183,6 +184,8 @@ pub fn is_unadvertised_or_denied_listener_error(msg: &str) -> bool {
         || lower.contains("crypto error 120")
         || lower.contains("crypto_error 0x78")
         || lower.contains("0x178")
+        || lower.contains("the server refused to accept a new connection")
+        || lower.contains("connection_refused")
         || lower.contains("remote peer denied stream connection")
         || lower.contains("streambindack")
         || lower.contains("stream_denied")
@@ -3359,5 +3362,32 @@ mod tests {
         assert_eq!(err.dial_error_reason(), "relay_handshake_timeout");
 
         cli_ep.shutdown().await;
+    }
+
+    #[test]
+    fn idle_host_connection_refused_matches_unadvertised_or_denied_listener_error() {
+        for raw in [
+            "hogman-stream/1 handshake failed: connection lost: connection aborted by peer: the server refused to accept a new connection",
+            "aborted by peer: the server refused to accept a new connection",
+            "hogman-stream/1 handshake failed: TransportErrorCode::CONNECTION_REFUSED",
+        ] {
+            assert!(
+                is_unadvertised_or_denied_listener_error(raw),
+                "idle-host CONNECTION_REFUSED variant must match: {raw}"
+            );
+        }
+
+        // Local OS socket "Connection refused" (space, not QUIC CONNECTION_REFUSED) and unrelated
+        // timeouts must NOT be misclassified as an unadvertised/denied remote listener.
+        for non_match in [
+            "Connection refused (os error 61)",
+            "direct-only path barrier timed out",
+            "connection lost: timed out",
+        ] {
+            assert!(
+                !is_unadvertised_or_denied_listener_error(non_match),
+                "unrelated error must not match unadvertised listener detector: {non_match}"
+            );
+        }
     }
 }

@@ -59,9 +59,10 @@ pub const WAKE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum `StdError::source()` hops inspected when classifying a `reqwest::Error`.
 const MAX_ERROR_SOURCE_HOPS: usize = 16;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 #[derive(Debug, Clone)]
-pub(crate) struct WakeHttpTestOverride {
+pub struct WakeHttpTestOverride {
     pub pinned_addr: SocketAddr,
     pub ca_cert_der: Vec<u8>,
     pub connect_timeout: Option<Duration>,
@@ -395,14 +396,15 @@ pub async fn execute_wake_post(
         pen_slug,
         bot_device_pubkey,
         secrets,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         None,
     )
     .await
 }
 
-#[cfg(test)]
-pub(crate) async fn execute_wake_post_with_test_override(
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub async fn execute_wake_post_with_test_override(
     pen_slug: &str,
     bot_device_pubkey: &Ed25519PublicKey,
     secrets: &WakeHookSecrets,
@@ -415,7 +417,7 @@ async fn execute_wake_post_inner(
     pen_slug: &str,
     bot_device_pubkey: &Ed25519PublicKey,
     secrets: &WakeHookSecrets,
-    #[cfg(test)] test_override: Option<WakeHttpTestOverride>,
+    #[cfg(any(test, feature = "test-support"))] test_override: Option<WakeHttpTestOverride>,
 ) -> WakeHttpOutcome {
     let started = Instant::now();
     let bot_hex = bot_device_pubkey.to_hex();
@@ -424,7 +426,7 @@ async fn execute_wake_post_inner(
     let outcome = execute_wake_post_core(
         secrets,
         started,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         test_override,
     )
     .await;
@@ -436,7 +438,7 @@ async fn execute_wake_post_inner(
 async fn execute_wake_post_core(
     secrets: &WakeHookSecrets,
     started: Instant,
-    #[cfg(test)] test_override: Option<WakeHttpTestOverride>,
+    #[cfg(any(test, feature = "test-support"))] test_override: Option<WakeHttpTestOverride>,
 ) -> WakeHttpOutcome {
     // 1. Validate URL fail-closed.
     let Ok(parsed) = validate_webhook_url(&secrets.target_url) else {
@@ -477,7 +479,7 @@ async fn execute_wake_post_core(
         };
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let (connect_timeout, total_timeout) = match &test_override {
         Some(ov) => (
             ov.connect_timeout.unwrap_or(WAKE_CONNECT_TIMEOUT),
@@ -485,11 +487,11 @@ async fn execute_wake_post_core(
         ),
         None => (WAKE_CONNECT_TIMEOUT, WAKE_TOTAL_TIMEOUT),
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let (connect_timeout, total_timeout) = (WAKE_CONNECT_TIMEOUT, WAKE_TOTAL_TIMEOUT);
 
     // 4. Resolve DNS ONCE and validate EVERY returned IP (fail closed on any forbidden IP).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let pinned_addrs: Vec<SocketAddr> = if let Some(ref ov) = test_override {
         vec![ov.pinned_addr]
     } else {
@@ -503,7 +505,7 @@ async fn execute_wake_post_core(
             }
         }
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let pinned_addrs: Vec<SocketAddr> =
         match resolve_and_validate_pinned_addrs(&parsed.url_host, connect_timeout).await {
             Ok(addrs) => addrs,
@@ -532,7 +534,7 @@ async fn execute_wake_post_core(
         .resolve_to_addrs(&parsed.url_host, &pinned_addrs)
         .dns_resolver(resolver);
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let builder = if let Some(ov) = test_override {
         let Ok(ca_cert) = reqwest::Certificate::from_der(&ov.ca_cert_der) else {
             return WakeHttpOutcome::Error {

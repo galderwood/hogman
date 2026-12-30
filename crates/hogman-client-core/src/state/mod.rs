@@ -29,7 +29,7 @@ pub use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     atomic_write_public_utf8, ensure_private_dir, read_private_file_bounded_readonly,
     read_regular_file_nofollow_bounded_optional, read_regular_file_owner_nofollow_bounded_optional,
-    wipe_and_remove_private_file,
+    read_strict_owner_file_optional, wipe_and_remove_private_file,
 };
 #[cfg(any(windows, test))]
 pub use hot_keychain::{

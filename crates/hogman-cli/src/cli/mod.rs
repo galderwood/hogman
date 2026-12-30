@@ -30,6 +30,8 @@ mod update;
 pub(crate) mod wake;
 
 #[cfg(test)]
+pub(crate) mod ops_cli_tests;
+#[cfg(test)]
 mod tests;
 
 use std::future::Future;

@@ -461,7 +461,7 @@ async fn publish_directory_with_state_inner(
 }
 
 #[derive(Debug)]
-pub(crate) struct HydratedDirectory {
+pub struct HydratedDirectory {
     pub snapshot: DirectorySnapshot,
     pub dir_seq: u64,
 }
@@ -491,7 +491,7 @@ fn state_has_inline_directory(state: &AuthorityState) -> bool {
     false
 }
 
-pub(crate) async fn load_or_hydrate_directory(
+pub async fn load_or_hydrate_directory(
     store: &ClientStore,
     keychain: &dyn HotKeychainStore,
     state: &AuthorityState,

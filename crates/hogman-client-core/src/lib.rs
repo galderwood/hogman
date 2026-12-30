@@ -9,21 +9,39 @@
 
 #![forbid(unsafe_code)]
 
+pub mod browser_open;
+pub mod cert_status;
 pub mod config;
 pub mod dev_guard;
 pub mod lock_log;
 pub mod net_bind;
 pub mod pac;
 pub mod peer_uid;
+pub mod pobox_query;
 pub mod registry_client;
+pub mod share_query;
 pub mod state;
+pub mod unix_sock;
 pub mod windows_acl;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::is_forbidden_display_char;
 use thiserror::Error;
 use url::Url;
+
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` while the interactive VT100 TUI owns the alternate screen.
+pub fn is_tui_active() -> bool {
+    TUI_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Sets whether the interactive VT100 TUI currently owns the alternate screen.
+pub fn set_tui_active(active: bool) {
+    TUI_ACTIVE.store(active, Ordering::Release);
+}
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

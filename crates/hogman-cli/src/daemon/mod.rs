@@ -29,6 +29,8 @@ mod sync_loop;
 mod wake_dispatch;
 
 #[cfg(test)]
+mod ops_daemon_tests;
+#[cfg(test)]
 mod phase_b1_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,21 @@
+//! Dev-only shared test harnesses (`MockRegistry` and lightweight `pobox_door_mock`) for
+//! Hogman V2 client crates. Never depended on by production `[dependencies]`.
+
+#![forbid(unsafe_code)]
+
+pub mod mock_registry;
+pub mod pobox_door_mock;
+
+pub use mock_registry::{DEFAULT_MOCK_RELAY_URL, MockFaults, MockRegistry};
+
+#[cfg(test)]
+mod tests {
+    use super::MockRegistry;
+
+    #[tokio::test]
+    async fn mock_registry_starts_and_shuts_down() {
+        let registry = MockRegistry::start().await;
+        assert_eq!(registry.public_url().scheme(), "http");
+        registry.shutdown().await;
+    }
+}

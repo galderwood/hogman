@@ -26,12 +26,7 @@ use super::membership::format_device_fingerprint;
 use super::sync::sync_authority_state_from_registry;
 use super::{load_owner_secret_key, resolve_pen, unix_now_secs};
 
-/// Formats the first 8 uppercase hex characters of a device public key as `XXXX-XXXX` for
-/// compact multi-device picker disambiguation (`#4673`, `#4675`).
-pub fn format_short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
-    let hex_str = pk.to_hex().to_ascii_uppercase();
-    format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
-}
+pub use hogman_client_core::share_query::format_short_device_fingerprint;
 
 /// Active pen device candidate for `hogman server enable|disable` disambiguation.
 #[derive(Debug, Clone)]
@@ -94,7 +89,7 @@ pub struct ServerDisableOutcome {
     pub registry_synced: bool,
 }
 
-pub(crate) fn device_name_matches_query(stored_name: &str, query: &str) -> bool {
+pub fn device_name_matches_query(stored_name: &str, query: &str) -> bool {
     if stored_name.eq_ignore_ascii_case(query) {
         return true;
     }

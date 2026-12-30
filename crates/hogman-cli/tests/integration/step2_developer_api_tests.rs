@@ -14,10 +14,8 @@
 //!   `--from-start`/`--app`, SSE-reconnect live delivery), `hogman inbox --shouts --json`,
 //!   and `hogman inbox delete --sender <64-hex> <msg_id>`.
 
-#![forbid(unsafe_code)]
-#![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;

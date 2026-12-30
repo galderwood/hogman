@@ -14,10 +14,8 @@
 //!   plus `is_host` demotion/promotion emitting `directory_updated` on `/v1/events` even for
 //!   unpublished workers with zero shares.
 
-#![forbid(unsafe_code)]
-#![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;

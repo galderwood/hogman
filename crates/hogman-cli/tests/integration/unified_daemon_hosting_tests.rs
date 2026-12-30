@@ -11,9 +11,8 @@
 //!   and `HOME=/nonexistent/unwritable`), `hogman hostd update` rejection, `--version`, hidden
 //!   top-level `hostd` help, and `hogman service {install,start,restart} --hostd` rejection.
 
-#![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};

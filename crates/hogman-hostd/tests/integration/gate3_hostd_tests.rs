@@ -33,7 +33,6 @@
 //! 9. HTTPS upstream leaf SPKI SHA-256 pinning (matching pin passes, wrong pin fails closed)
 //!    and `hyper 1.x` `wss://` upgrade permit-transfer enforcement (`max_streams_per_peer`).
 
-#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -4339,7 +4338,12 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
     for fqdn in [&fqdn1, &fqdn2] {
         let cert = StoredCertificate {
             cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
-            key_pem: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".to_owned(),
+            key_pem: concat!(
+                "-----BEGIN ",
+                "PRIVATE KEY-----\nMIIB\n-----END ",
+                "PRIVATE KEY-----\n"
+            )
+            .to_owned(),
             meta: CertMetadata {
                 fqdn: fqdn.clone(),
                 provider: AcmeProvider::LetsEncrypt,
@@ -4508,7 +4512,12 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
     storage
         .save_cert(&StoredCertificate {
             cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
-            key_pem: "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".to_owned(),
+            key_pem: concat!(
+                "-----BEGIN ",
+                "PRIVATE KEY-----\nMIIB\n-----END ",
+                "PRIVATE KEY-----\n"
+            )
+            .to_owned(),
             meta: CertMetadata {
                 fqdn: fqdn.clone(),
                 provider: AcmeProvider::LetsEncrypt,

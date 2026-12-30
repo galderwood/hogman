@@ -7,7 +7,6 @@
 //! - Pure V2 `hogman browser-setup` + `hogman service` post-enrollment auto-setup and
 //!   non-fatal fallbacks in isolated `TempDir`s (never touching host `~/Library` or `~/.config`).
 
-#![forbid(unsafe_code)]
 
 #[cfg(unix)]
 use std::path::Path;

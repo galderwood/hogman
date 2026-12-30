@@ -17,10 +17,8 @@
 //! - Real `hogman listen` / `hogman dial` CLI invocations, `@handle/device` resolution,
 //!   `--json` output, and `peer_id` exposure in `hogman status --json`.
 
-#![forbid(unsafe_code)]
-#![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;

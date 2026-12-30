@@ -10,7 +10,7 @@
 //!   `hogman init` exits non-zero AND still prints the 24-word recovery phrase strictly once (both
 //!   in plain text and `--json` mode via stderr).
 
-mod common;
+use crate::common;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};

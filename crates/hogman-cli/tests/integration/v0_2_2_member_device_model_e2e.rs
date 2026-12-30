@@ -2,7 +2,7 @@
 //! own-device enrollment (`hogman open --own-device` / `hogman approve`), `hogman server enable|disable`, uniform `hogman share` hosting gate,
 //! sync notices, and atomic `hogman kick --all`.
 
-mod common;
+use crate::common;
 
 use std::collections::VecDeque;
 use std::io;

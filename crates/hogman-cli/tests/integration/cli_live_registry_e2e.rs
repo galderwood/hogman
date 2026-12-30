@@ -12,9 +12,8 @@
 //!   -> unrevoked `charlie` & `owner` `sync` (rotated GMK epoch=2 unwrap)
 //!   -> MITM key-substitution rejection during `approve`.
 
-#![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};

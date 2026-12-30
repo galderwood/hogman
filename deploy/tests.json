@@ -24,6 +24,29 @@
       "note": "unit and temp-repo integration tests for deploy/check-diff-guards.py"
     },
     {
+      "name": "affected-crates-test",
+      "tier": "pr",
+      "path": "deploy/test_affected_crates.py",
+      "cmd": [
+        "python3",
+        "-IB",
+        "deploy/test_affected_crates.py"
+      ],
+      "note": "unit tests for fail-closed deploy/affected-crates.py selector and RT-12a dev-client isolation guard"
+    },
+    {
+      "name": "dev-client-feature-guard",
+      "tier": "pr",
+      "path": "deploy/affected-crates.py",
+      "cmd": [
+        "python3",
+        "-I",
+        "deploy/affected-crates.py",
+        "--check-dev-client-isolation"
+      ],
+      "note": "enforces RT-12a: only hogman-cli dev-client feature may enable dev-client on workspace crates"
+    },
+    {
       "name": "changelog-check",
       "tier": "pr",
       "path": "deploy/changelog-fold.sh",

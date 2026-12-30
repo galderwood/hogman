@@ -65,13 +65,13 @@ pub fn resolve_effective_pen_arg(
                 };
                 bail!(
                     "configured default_pen '{}' in config.json is {state_desc}; run `hogman pen use --clear` or pass --pen <slug>",
-                    crate::cli::sanitize_cli_display(configured)
+                    crate::sanitize_cli_display(configured)
                 );
             }
             None => {
                 bail!(
                     "configured default_pen '{}' in config.json is no longer present in local state; run `hogman pen use --clear` or pass --pen <slug>",
-                    crate::cli::sanitize_cli_display(configured)
+                    crate::sanitize_cli_display(configured)
                 );
             }
         }

@@ -35,11 +35,72 @@ use hogman_dag::pobox::{
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 use hogman_net::validate_webhook_url;
 
-use crate::ops::wake_http::{
-    WAKE_RETRY_AFTER_DEFAULT_SECS, WAKE_RETRY_AFTER_MAX_SECS, WAKE_RETRY_AFTER_MIN_SECS,
-    WakeHttpOutcome,
-};
 use crate::{CliError, Result};
+
+/// Minimum clamped `Retry-After` backoff on HTTP `429` (`60 s`).
+pub const WAKE_RETRY_AFTER_MIN_SECS: u64 = 60;
+
+/// Maximum clamped `Retry-After` backoff on HTTP `429` (`3600 s`).
+pub const WAKE_RETRY_AFTER_MAX_SECS: u64 = 3_600;
+
+/// Default `Retry-After` backoff when HTTP `429` omits or uses a non-integer header (`120 s`).
+pub const WAKE_RETRY_AFTER_DEFAULT_SECS: u64 = 120;
+
+/// Closed, secret-free error taxonomy for outbound wake POSTs (`D-56`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeErrorClass {
+    DnsBlocked,
+    DnsFailed,
+    ConnectTimeout,
+    TlsError,
+    RequestTimeout,
+    RedirectBlocked,
+    TransportError,
+}
+
+impl WakeErrorClass {
+    /// Returns the stable `snake_case` telemetry/status string for this error class.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DnsBlocked => "dns_blocked",
+            Self::DnsFailed => "dns_failed",
+            Self::ConnectTimeout => "connect_timeout",
+            Self::TlsError => "tls_error",
+            Self::RequestTimeout => "request_timeout",
+            Self::RedirectBlocked => "redirect_blocked",
+            Self::TransportError => "transport_error",
+        }
+    }
+}
+
+/// Secret-free outcome of a single outbound wake HTTPS POST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WakeHttpOutcome {
+    HttpStatus {
+        status: u16,
+        retry_after_secs: Option<u64>,
+        latency_ms: u64,
+    },
+    Error {
+        class: WakeErrorClass,
+        latency_ms: u64,
+    },
+}
+
+impl WakeHttpOutcome {
+    /// Returns elapsed execution time in milliseconds.
+    pub const fn latency_ms(&self) -> u64 {
+        match *self {
+            Self::HttpStatus { latency_ms, .. } | Self::Error { latency_ms, .. } => latency_ms,
+        }
+    }
+
+    /// Returns `true` strictly for HTTP `2xx` responses.
+    pub const fn is_success(&self) -> bool {
+        matches!(*self, Self::HttpStatus { status, .. } if status >= 200 && status <= 299)
+    }
+}
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
@@ -745,7 +806,7 @@ pub fn load_pen_wakes_readonly(root_dir: &Path, group_id: &GroupId) -> Result<Pe
 /// Zero-wipes and deletes `<root_dir>/pens/<gid>/wakes.json`.
 ///
 /// Caller MUST already hold an exclusive advisory lock on `<root_dir>/.state.lock`.
-pub(crate) fn wipe_pen_wakes_file_locked(root_dir: &Path, group_id: &GroupId) -> Result<()> {
+pub fn wipe_pen_wakes_file_locked(root_dir: &Path, group_id: &GroupId) -> Result<()> {
     wipe_and_remove_private_file(&pen_wakes_file_path(root_dir, group_id))
 }
 
@@ -1667,7 +1728,7 @@ fn collect_revoked_published_wakers(
 ///    (Design v2.1 §4.2).
 ///
 /// Caller MUST already hold an exclusive advisory lock on `<root_dir>/.state.lock`.
-pub(crate) fn reconcile_wakes_with_authority_locked(
+pub fn reconcile_wakes_with_authority_locked(
     root_dir: &Path,
     group_id: &GroupId,
     state: &AuthorityState,
@@ -1681,7 +1742,7 @@ pub(crate) fn reconcile_wakes_with_authority_locked(
     })?;
     validate_pen_wakes_file(&file)?;
 
-    let now_unix = crate::ops::unix_now_secs();
+    let now_unix = crate::unix_now_secs();
     let mut purged_bot_bindings = 0usize;
     for (bot_hex, rec) in &mut file.bindings {
         let active = Ed25519PublicKey::from_hex(bot_hex).is_ok_and(|pk| {
@@ -1965,7 +2026,7 @@ pub fn remove_all_wake_bindings_atomic(
 ///
 /// Caller MUST already hold an exclusive advisory lock on `<root_dir>/.state.lock`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn purge_revoked_bot_wakes_locked(
+pub fn purge_revoked_bot_wakes_locked(
     root_dir: &Path,
     group_id: &GroupId,
     state: &AuthorityState,
@@ -1989,7 +2050,7 @@ mod tests {
     };
     use url::Url;
 
-    use crate::ops::wake_http::WakeErrorClass;
+    use super::WakeErrorClass;
     use crate::state::{ClientStore, PenClientRecord};
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);

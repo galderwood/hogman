@@ -641,44 +641,153 @@ impl RegistryClient {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use axum::Router;
-    use axum::body::Bytes;
-    use axum::extract::{Path, Query};
-    use axum::http::{HeaderMap, HeaderValue};
-    use axum::response::{IntoResponse, Response};
-    use axum::routing::{delete, get, post};
     use hogman_dag::cbor::{cbor_i64, cbor_u16, cbor_u64};
     use hogman_dag::pobox::{DoorKind, POBOX_DEFAULT_MAX_DROPS, POBOX_VERSION};
     use hogman_dag::{EntryHash, HybridKemKeyPair};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use url::Url;
 
     use super::*;
     use crate::registry_client::{HEADER_PUBKEY, HEADER_SIGNATURE};
 
-    fn cbor_response(status: StatusCode, bytes: Vec<u8>) -> Response {
-        (
-            status,
-            [
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(CONTENT_TYPE_CBOR),
-                ),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-            ],
-            bytes,
-        )
-            .into_response()
+    struct TestHttpReq {
+        method: String,
+        path: String,
+        query: HashMap<String, String>,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
     }
 
-    fn no_content_response() -> Response {
-        (
-            StatusCode::NO_CONTENT,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        )
-            .into_response()
+    struct TestHttpResp {
+        status: StatusCode,
+        headers: Vec<(&'static str, &'static str)>,
+        body: Vec<u8>,
+    }
+
+    fn cbor_response(status: StatusCode, bytes: Vec<u8>) -> TestHttpResp {
+        TestHttpResp {
+            status,
+            headers: vec![
+                ("content-type", CONTENT_TYPE_CBOR),
+                ("cache-control", "no-store"),
+            ],
+            body: bytes,
+        }
+    }
+
+    fn no_content_response() -> TestHttpResp {
+        TestHttpResp {
+            status: StatusCode::NO_CONTENT,
+            headers: vec![("cache-control", "no-store")],
+            body: Vec::new(),
+        }
+    }
+
+    fn status_response(status: StatusCode, body: &[u8]) -> TestHttpResp {
+        TestHttpResp {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        }
+    }
+
+    fn spawn_http1_test_server<F>(
+        listener: TcpListener,
+        handler: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(TestHttpReq) -> TestHttpResp + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.len() > 64 * 1024 {
+                            return;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = head_str.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let target = parts.next().unwrap_or("");
+                    let (path, query_str) = match target.split_once('?') {
+                        Some((p, q)) => (p.to_owned(), q),
+                        None => (target.to_owned(), ""),
+                    };
+                    let mut query = HashMap::new();
+                    for pair in query_str.split('&').filter(|s| !s.is_empty()) {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            query.insert(k.to_owned(), v.to_owned());
+                        }
+                    }
+                    let mut headers = HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                        }
+                    }
+                    let content_len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = buf[header_end..].to_vec();
+                    while body.len() < content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let resp = handler(TestHttpReq {
+                        method,
+                        path,
+                        query,
+                        headers,
+                        body,
+                    });
+                    let reason = resp.status.canonical_reason().unwrap_or("OK");
+                    let mut raw_head = format!(
+                        "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp.status.as_u16(),
+                        resp.body.len()
+                    );
+                    for (k, v) in resp.headers {
+                        raw_head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    raw_head.push_str("\r\n");
+                    let _ = stream.write_all(raw_head.as_bytes()).await;
+                    let _ = stream.write_all(&resp.body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        })
     }
 
     fn encode_shout_list_response_check(rows: Vec<(u64, Vec<u8>)>) -> Result<Vec<u8>> {
@@ -702,7 +811,7 @@ mod tests {
             genesis_pk_owner: None,
             owner_ek_hash: None,
             pen_slug: "myfarm".to_owned(),
-            pen_apex: crate::cli::DEFAULT_PEN_APEX.to_owned(),
+            pen_apex: crate::dev_guard::DEFAULT_PEN_APEX.to_owned(),
             relay_urls: vec!["https://relay.example".to_owned()],
             door_kind: DoorKind::JoinPen,
             opener_pubkey: sk_owner.public_key(),
@@ -857,14 +966,10 @@ mod tests {
 
     #[tokio::test]
     async fn all_13_pobox_endpoints_match_wire_contract() {
-        #[derive(Debug, Deserialize)]
-        struct ShoutsQuery {
-            after_seq: Option<u64>,
-        }
-
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let sk_dev = Ed25519SecretKey::generate().unwrap();
         let gid = GroupId::generate().unwrap();
+        let gid_hex = gid.to_hex();
         let door_payload = sample_door_payload(&sk_owner, gid);
         let door_payload_cbor = door_payload.to_canonical_cbor().unwrap();
         let door_id = door_payload.door_id;
@@ -897,20 +1002,18 @@ mod tests {
         let shout_env_cbor_srv = shout_env.to_canonical_cbor().unwrap();
         let dev_pk_srv = sk_dev.public_key();
         let missing_door_hex = hex::encode(missing_door_id);
-        let missing_door_hex2 = missing_door_hex.clone();
-        let missing_door_hex3 = missing_door_hex.clone();
 
-        let app = Router::new()
-            .route(
-                "/v2/pens/{gid}/pobox/doors",
-                post(move |headers: HeaderMap, body: Bytes| async move {
-                    assert_eq!(
-                        headers.get(header::CONTENT_TYPE).unwrap(),
-                        CONTENT_TYPE_CBOR
-                    );
-                    assert!(headers.contains_key(HEADER_PUBKEY));
-                    assert!(headers.contains_key(HEADER_SIGNATURE));
-                    let p = DoorOpenPayload::from_canonical_cbor(&body).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = spawn_http1_test_server(listener, move |req| {
+            let ct = req.headers.get("content-type").map(String::as_str);
+            let segs: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
+            match (req.method.as_str(), segs.as_slice()) {
+                ("POST", ["v2", "pens", g, "pobox", "doors"]) if *g == gid_hex => {
+                    assert_eq!(ct, Some(CONTENT_TYPE_CBOR));
+                    assert!(req.headers.contains_key(HEADER_PUBKEY));
+                    assert!(req.headers.contains_key(HEADER_SIGNATURE));
+                    let p = DoorOpenPayload::from_canonical_cbor(&req.body).unwrap();
                     let mut m = CborMapBuilder::new();
                     m.insert(1, cbor_bytes(p.door_id.as_slice()))
                         .insert(2, cbor_i64(p.opened_at_unix))
@@ -920,79 +1023,44 @@ mod tests {
                         StatusCode::CREATED,
                         encode_canonical_value_int_keys(&m.build()).unwrap(),
                     )
-                }),
-            )
-            .route(
-                "/v2/pobox/doors/{did}",
-                get(move |Path(did): Path<String>, headers: HeaderMap| {
-                    let bytes = door_cbor_srv.clone();
-                    let missing = missing_door_hex.clone();
-                    async move {
-                        assert!(!headers.contains_key(HEADER_PUBKEY));
-                        assert!(!headers.contains_key(HEADER_SIGNATURE));
-                        if did == missing {
-                            StatusCode::NOT_FOUND.into_response()
-                        } else {
-                            cbor_response(StatusCode::OK, bytes)
-                        }
+                }
+                ("GET", ["v2", "pobox", "doors", did]) => {
+                    assert!(!req.headers.contains_key(HEADER_PUBKEY));
+                    assert!(!req.headers.contains_key(HEADER_SIGNATURE));
+                    if *did == missing_door_hex {
+                        status_response(StatusCode::NOT_FOUND, b"")
+                    } else {
+                        cbor_response(StatusCode::OK, door_cbor_srv.clone())
                     }
-                }),
-            )
-            .route(
-                "/v2/pobox/doors/{did}/drops",
-                post(
-                    move |Path(did): Path<String>, headers: HeaderMap, body: Bytes| {
-                        let missing = missing_door_hex2.clone();
-                        async move {
-                            assert!(!headers.contains_key(HEADER_PUBKEY));
-                            assert_eq!(
-                                headers.get(header::CONTENT_TYPE).unwrap(),
-                                CONTENT_TYPE_CBOR
-                            );
-                            let _ =
-                                hogman_dag::HybridSealedBox::from_canonical_cbor(&body).unwrap();
-                            if did == missing {
-                                StatusCode::NOT_FOUND.into_response()
-                            } else {
-                                no_content_response()
-                            }
-                        }
-                    },
-                ),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/doors/{did}/drops",
-                get(move |headers: HeaderMap| {
-                    let drop_bytes = drop_cbor_srv.clone();
-                    async move {
-                        assert!(headers.contains_key(HEADER_SIGNATURE));
-                        let resp =
-                            encode_key1_cbor(Value::Array(vec![Value::Bytes(drop_bytes)])).unwrap();
-                        cbor_response(StatusCode::OK, resp)
+                }
+                ("POST", ["v2", "pobox", "doors", did, "drops"]) => {
+                    assert!(!req.headers.contains_key(HEADER_PUBKEY));
+                    assert_eq!(ct, Some(CONTENT_TYPE_CBOR));
+                    let _ = hogman_dag::HybridSealedBox::from_canonical_cbor(&req.body).unwrap();
+                    if *did == missing_door_hex {
+                        status_response(StatusCode::NOT_FOUND, b"")
+                    } else {
+                        no_content_response()
                     }
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/doors/{did}",
-                delete(move |Path((_gid, did)): Path<(String, String)>| {
-                    let missing = missing_door_hex3.clone();
-                    async move {
-                        if did == missing {
-                            StatusCode::NOT_FOUND.into_response()
-                        } else {
-                            no_content_response()
-                        }
+                }
+                ("GET", ["v2", "pens", g, "pobox", "doors", _did, "drops"]) if *g == gid_hex => {
+                    assert!(req.headers.contains_key(HEADER_SIGNATURE));
+                    let resp = encode_key1_cbor(Value::Array(vec![Value::Bytes(
+                        drop_cbor_srv.clone(),
+                    )]))
+                    .unwrap();
+                    cbor_response(StatusCode::OK, resp)
+                }
+                ("DELETE", ["v2", "pens", g, "pobox", "doors", did]) if *g == gid_hex => {
+                    if *did == missing_door_hex {
+                        status_response(StatusCode::NOT_FOUND, b"")
+                    } else {
+                        no_content_response()
                     }
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/direct",
-                post(move |headers: HeaderMap, body: Bytes| async move {
-                    assert_eq!(
-                        headers.get(header::CONTENT_TYPE).unwrap(),
-                        CONTENT_TYPE_CBOR
-                    );
-                    let arr = decode_key1_value(&body).unwrap();
+                }
+                ("POST", ["v2", "pens", g, "pobox", "direct"]) if *g == gid_hex => {
+                    assert_eq!(ct, Some(CONTENT_TYPE_CBOR));
+                    let arr = decode_key1_value(&req.body).unwrap();
                     assert_eq!(expect_array(&arr).unwrap().len(), 1);
                     let mut rej = CborMapBuilder::new();
                     rej.insert(1, cbor_bytes(dev_pk_srv.as_bytes().as_slice()))
@@ -1005,84 +1073,56 @@ mod tests {
                         StatusCode::OK,
                         encode_canonical_value_int_keys(&m.build()).unwrap(),
                     )
-                })
-                .get(|| async {
+                }
+                ("GET", ["v2", "pens", g, "pobox", "direct"]) if *g == gid_hex => {
                     let resp =
                         encode_key1_cbor(Value::Array(vec![Value::Bytes(vec![1, 2, 3])])).unwrap();
                     cbor_response(StatusCode::OK, resp)
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/direct/ack",
-                post(|headers: HeaderMap, body: Bytes| async move {
-                    assert_eq!(
-                        headers.get(header::CONTENT_TYPE).unwrap(),
-                        CONTENT_TYPE_CBOR
-                    );
-                    let arr = decode_key1_value(&body).unwrap();
+                }
+                ("POST", ["v2", "pens", g, "pobox", "direct", "ack"]) if *g == gid_hex => {
+                    assert_eq!(ct, Some(CONTENT_TYPE_CBOR));
+                    let arr = decode_key1_value(&req.body).unwrap();
                     let n = expect_array(&arr).unwrap().len() as u64;
                     cbor_response(StatusCode::OK, encode_key1_cbor(cbor_u64(n)).unwrap())
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/owner",
-                post(|headers: HeaderMap, body: Bytes| async move {
-                    assert_eq!(
-                        headers.get(header::CONTENT_TYPE).unwrap(),
-                        CONTENT_TYPE_CBOR
-                    );
-                    let _ = OwnerEnvelope::from_canonical_cbor(&body).unwrap();
+                }
+                ("POST", ["v2", "pens", g, "pobox", "owner"]) if *g == gid_hex => {
+                    assert_eq!(ct, Some(CONTENT_TYPE_CBOR));
+                    let _ = OwnerEnvelope::from_canonical_cbor(&req.body).unwrap();
                     cbor_response(
                         StatusCode::CREATED,
                         encode_key1_cbor(Value::Bool(true)).unwrap(),
                     )
-                })
-                .get(move || {
-                    let bytes = owner_env_cbor_srv.clone();
-                    async move {
-                        let resp =
-                            encode_key1_cbor(Value::Array(vec![Value::Bytes(bytes)])).unwrap();
-                        cbor_response(StatusCode::OK, resp)
-                    }
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/owner/ack",
-                post(|headers: HeaderMap, body: Bytes| async move {
-                    assert_eq!(
-                        headers.get(header::CONTENT_TYPE).unwrap(),
-                        CONTENT_TYPE_CBOR
-                    );
-                    let arr = decode_key1_value(&body).unwrap();
+                }
+                ("GET", ["v2", "pens", g, "pobox", "owner"]) if *g == gid_hex => {
+                    let resp = encode_key1_cbor(Value::Array(vec![Value::Bytes(
+                        owner_env_cbor_srv.clone(),
+                    )]))
+                    .unwrap();
+                    cbor_response(StatusCode::OK, resp)
+                }
+                ("POST", ["v2", "pens", g, "pobox", "owner", "ack"]) if *g == gid_hex => {
+                    assert_eq!(ct, Some(CONTENT_TYPE_CBOR));
+                    let arr = decode_key1_value(&req.body).unwrap();
                     let n = expect_array(&arr).unwrap().len() as u64;
                     cbor_response(StatusCode::OK, encode_key1_cbor(cbor_u64(n)).unwrap())
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/shouts",
-                post(|headers: HeaderMap, body: Bytes| async move {
-                    assert_eq!(
-                        headers.get(header::CONTENT_TYPE).unwrap(),
-                        CONTENT_TYPE_CBOR
-                    );
-                    let _ = ShoutEnvelope::from_canonical_cbor(&body).unwrap();
+                }
+                ("POST", ["v2", "pens", g, "pobox", "shouts"]) if *g == gid_hex => {
+                    assert_eq!(ct, Some(CONTENT_TYPE_CBOR));
+                    let _ = ShoutEnvelope::from_canonical_cbor(&req.body).unwrap();
                     cbor_response(StatusCode::CREATED, encode_key1_cbor(cbor_u64(11)).unwrap())
-                })
-                .get(move |Query(q): Query<ShoutsQuery>| {
-                    let bytes = shout_env_cbor_srv.clone();
-                    let slot = Arc::clone(&last_after_seq_srv);
-                    async move {
-                        *slot.lock().unwrap() = q.after_seq;
-                        let resp = encode_shout_list_response_check(vec![(11, bytes)]).unwrap();
-                        cbor_response(StatusCode::OK, resp)
-                    }
-                }),
-            );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+                }
+                ("GET", ["v2", "pens", g, "pobox", "shouts"]) if *g == gid_hex => {
+                    *last_after_seq_srv.lock().unwrap() = req
+                        .query
+                        .get("after_seq")
+                        .and_then(|v| v.parse::<u64>().ok());
+                    let resp =
+                        encode_shout_list_response_check(vec![(11, shout_env_cbor_srv.clone())])
+                            .unwrap();
+                    cbor_response(StatusCode::OK, resp)
+                }
+                _ => status_response(StatusCode::NOT_FOUND, b"unhandled test route"),
+            }
         });
 
         let client =
@@ -1213,6 +1253,7 @@ mod tests {
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let sk_other = Ed25519SecretKey::generate().unwrap();
         let gid = GroupId::generate().unwrap();
+        let gid_hex = gid.to_hex();
         let open_door_id = [0x11; POBOX_ID_LEN];
         let closed_door_id = [0x22; POBOX_ID_LEN];
         let open_hex = hex::encode(open_door_id);
@@ -1220,49 +1261,42 @@ mod tests {
         let received_ids: Arc<Mutex<Vec<[u8; 32]>>> = Arc::new(Mutex::new(Vec::new()));
         let received_ids_srv = Arc::clone(&received_ids);
 
-        let app = Router::new().route(
-            "/v2/pens/{gid}/pobox/doors/{did}/drops/ack",
-            post(
-                move |Path((_gid, did)): Path<(String, String)>,
-                      headers: HeaderMap,
-                      body: Bytes| {
-                    let open_hex = open_hex.clone();
-                    let owner_pk_hex = owner_pk_hex.clone();
-                    let slot = Arc::clone(&received_ids_srv);
-                    async move {
-                        assert_eq!(
-                            headers.get(header::CONTENT_TYPE).unwrap(),
-                            CONTENT_TYPE_CBOR
-                        );
-                        assert!(headers.contains_key(HEADER_SIGNATURE));
-                        let caller_hex = headers
-                            .get(HEADER_PUBKEY)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if caller_hex != owner_pk_hex {
-                            return (StatusCode::FORBIDDEN, "forbidden").into_response();
-                        }
-                        if did != open_hex {
-                            return (StatusCode::NOT_FOUND, "door not found").into_response();
-                        }
-                        let arr_val = decode_key1_value(&body).unwrap();
-                        let arr = expect_array(&arr_val).unwrap();
-                        let mut parsed = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            parsed.push(expect_fixed_bytes::<32>(item).unwrap());
-                        }
-                        let n = parsed.len() as u64;
-                        *slot.lock().unwrap() = parsed;
-                        cbor_response(StatusCode::OK, encode_key1_cbor(cbor_u64(n)).unwrap())
-                    }
-                },
-            ),
-        );
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+        let srv = spawn_http1_test_server(listener, move |req| {
+            let segs: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
+            match (req.method.as_str(), segs.as_slice()) {
+                ("POST", ["v2", "pens", g, "pobox", "doors", did, "drops", "ack"])
+                    if *g == gid_hex =>
+                {
+                    assert_eq!(
+                        req.headers.get("content-type").map(String::as_str),
+                        Some(CONTENT_TYPE_CBOR)
+                    );
+                    assert!(req.headers.contains_key(HEADER_SIGNATURE));
+                    let caller_hex = req
+                        .headers
+                        .get(HEADER_PUBKEY)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if caller_hex != owner_pk_hex {
+                        return status_response(StatusCode::FORBIDDEN, b"forbidden");
+                    }
+                    if *did != open_hex {
+                        return status_response(StatusCode::NOT_FOUND, b"door not found");
+                    }
+                    let arr_val = decode_key1_value(&req.body).unwrap();
+                    let arr = expect_array(&arr_val).unwrap();
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        parsed.push(expect_fixed_bytes::<32>(item).unwrap());
+                    }
+                    let n = parsed.len() as u64;
+                    *received_ids_srv.lock().unwrap() = parsed;
+                    cbor_response(StatusCode::OK, encode_key1_cbor(cbor_u64(n)).unwrap())
+                }
+                _ => status_response(StatusCode::NOT_FOUND, b"unhandled test route"),
+            }
         });
 
         let client =

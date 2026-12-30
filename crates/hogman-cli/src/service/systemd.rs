@@ -27,18 +27,15 @@ pub(crate) fn resolve_systemctl_program() -> &'static str {
 /// Linux systemd user unit filename (`hogman-{daemon,hostd}.service` in prod;
 /// `hogman-dev-{daemon,hostd}.service` under `--features dev-client`).
 pub const fn systemd_unit_name(kind: ServiceKind) -> &'static str {
-    #[cfg(not(feature = "dev-client"))]
-    {
-        match kind {
-            ServiceKind::Daemon => "hogman-daemon.service",
-            ServiceKind::Hostd => "hogman-hostd.service",
-        }
-    }
-    #[cfg(feature = "dev-client")]
-    {
+    if hogman_client_core::dev_guard::IS_DEV_CLIENT {
         match kind {
             ServiceKind::Daemon => "hogman-dev-daemon.service",
             ServiceKind::Hostd => "hogman-dev-hostd.service",
+        }
+    } else {
+        match kind {
+            ServiceKind::Daemon => "hogman-daemon.service",
+            ServiceKind::Hostd => "hogman-hostd.service",
         }
     }
 }

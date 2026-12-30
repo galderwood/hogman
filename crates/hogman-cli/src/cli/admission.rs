@@ -21,13 +21,7 @@ use super::terminal::{
     emit_secret_received_ok, read_structured_secret_line_masked, sanitize_cli_display,
 };
 
-/// Default Hogman V2 signup admission base URL (`https://get.hogman.network` in prod;
-/// `https://get.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_SIGNUP_URL: &str = "https://get.hogman.network";
-/// Default Hogman V2 signup admission base URL (`hogman-v2-dev` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_SIGNUP_URL: &str = crate::dev_guard::DEV_DEFAULT_SIGNUP_URL;
+pub use hogman_client_core::dev_guard::DEFAULT_SIGNUP_URL;
 
 /// Domain-separation prefix for `POST <signup-url>/api/v2/cancel-subscription` owner signatures.
 pub const OWNER_CANCEL_SUB_DOMAIN: &str = "hogman-v2-cancel-subscription/v1";

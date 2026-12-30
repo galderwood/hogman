@@ -10,10 +10,26 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{CliError, Result};
 
-/// Platform-exact `O_NONBLOCK`, `O_NOFOLLOW`, and `O_DIRECTORY` flag values re-exported
-/// from `hogman_hostd::sidecar` (sourced from `hogman_acme::storage`).
+/// Platform-exact `O_NONBLOCK` flag value for `OpenOptionsExt::custom_flags`.
 #[cfg(unix)]
-pub(crate) use hogman_hostd::sidecar::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
+#[inline]
+pub const fn unix_o_nonblock() -> i32 {
+    libc::O_NONBLOCK
+}
+
+/// Platform-exact `O_NOFOLLOW` flag value for `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+#[inline]
+pub const fn unix_o_nofollow() -> i32 {
+    libc::O_NOFOLLOW
+}
+
+/// Platform-exact `O_DIRECTORY` flag value for `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+#[inline]
+pub const fn unix_o_directory() -> i32 {
+    libc::O_DIRECTORY
+}
 
 /// TOCTOU-free file metadata stamp captured via `fstat` (`File::metadata`) on the exact
 /// `O_NOFOLLOW | O_NONBLOCK` descriptor read by [`read_private_file_bounded_readonly_with_stamp`].
@@ -33,7 +49,7 @@ pub struct PrivateFileStamp {
 
 #[cfg(unix)]
 impl PrivateFileStamp {
-    pub(crate) fn from_unix_metadata(meta: &std::fs::Metadata) -> Self {
+    pub fn from_unix_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         Self {
             dev: meta.dev(),
@@ -53,7 +69,7 @@ impl PrivateFileStamp {
 /// exact `fstat` [`PrivateFileStamp`] captured from the opened `O_NOFOLLOW | O_NONBLOCK`
 /// descriptor (Unix only).
 #[cfg(unix)]
-pub(crate) fn read_private_file_bounded_readonly_with_stamp(
+pub fn read_private_file_bounded_readonly_with_stamp(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<(Zeroizing<Vec<u8>>, PrivateFileStamp)>> {
@@ -117,7 +133,7 @@ pub(crate) fn read_private_file_bounded_readonly_with_stamp(
 /// owner UID + `0600`/`0400` on Unix, non-reparse-point on Windows, bounded to `max_bytes`).
 /// Returns `Ok(None)` when the file does not exist and fails closed on symlinks, FIFOs,
 /// oversized files, or unsafe ownership/permissions without mutating disk state.
-pub(crate) fn read_private_file_bounded_readonly(
+pub fn read_private_file_bounded_readonly(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
@@ -200,7 +216,7 @@ pub(crate) fn read_private_file_bounded_readonly(
 /// and Windows `FILE_ATTRIBUTE_REPARSE_POINT` rejection, bounded to `max_bytes`.
 /// Returns `Ok(None)` when the file does not exist and fails closed on symlinks, FIFOs,
 /// non-matching owner UID, or oversized inputs.
-pub(crate) fn read_regular_file_owner_nofollow_bounded_optional(
+pub fn read_regular_file_owner_nofollow_bounded_optional(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
@@ -210,7 +226,7 @@ pub(crate) fn read_regular_file_owner_nofollow_bounded_optional(
 /// Opens and reads a regular file with `O_NOFOLLOW | O_NONBLOCK` (and Windows
 /// `FILE_ATTRIBUTE_REPARSE_POINT` rejection) up to `max_bytes`, returning `Ok(None)` when the
 /// file does not exist and failing closed on symlinks, FIFOs/non-regular files, and oversized inputs.
-pub(crate) fn read_regular_file_nofollow_bounded_optional(
+pub fn read_regular_file_nofollow_bounded_optional(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
@@ -313,7 +329,7 @@ fn read_regular_file_nofollow_bounded_optional_inner(
     Ok(Some(buf))
 }
 
-pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     let existed = match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -367,12 +383,12 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
             )));
         }
         if existed {
-            crate::service::windows_acl::verify_windows_owner_only_dacl(dir)
+            crate::windows_acl::verify_windows_owner_only_dacl(dir)
                 .map_err(|err| CliError::Config(format!("{err:#}")))?;
         } else {
-            crate::service::windows_acl::apply_windows_owner_only_dacl(dir)
+            crate::windows_acl::apply_windows_owner_only_dacl(dir)
                 .map_err(|err| CliError::Config(err.to_string()))?;
-            crate::service::windows_acl::verify_windows_owner_only_dacl(dir)
+            crate::windows_acl::verify_windows_owner_only_dacl(dir)
                 .map_err(|err| CliError::Config(format!("{err:#}")))?;
         }
     }
@@ -410,7 +426,7 @@ const MAX_WIPE_ZERO_BYTES: u64 = 64 * 1024 * 1024;
 /// Reusable chunk size for zero-overwriting private files (64 KiB).
 const WIPE_ZERO_CHUNK_BYTES: usize = 64 * 1024;
 
-pub(crate) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
+pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -511,7 +527,7 @@ impl Drop for PrivateTempFileGuard {
     }
 }
 
-pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
+pub fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_private_dir(parent)?;
     }
@@ -560,7 +576,7 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = open_private_new_file(&tmp_path)?;
         #[cfg(windows)]
         {
-            crate::service::windows_acl::apply_windows_owner_only_dacl_file(&file)
+            crate::windows_acl::apply_windows_owner_only_dacl_file(&file)
                 .map_err(|err| CliError::Config(err.to_string()))?;
         }
         file.write_all(bytes)?;
@@ -587,7 +603,7 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
 /// (such as `hogman export -o hogman.toml`) with **normal umask / normal user permissions**
 /// (NOT `0600` on Unix and NOT Windows owner-only `PROTECTED_DACL`), while strictly rejecting
 /// symlinks, non-regular files, and Windows reparse points at `target`.
-pub(crate) fn atomic_write_public_utf8(target: &Path, content: &str) -> Result<()> {
+pub fn atomic_write_public_utf8(target: &Path, content: &str) -> Result<()> {
     if target.as_os_str().is_empty() || target.file_name().is_none() {
         return Err(CliError::Config(format!(
             "invalid output file path '{}'",
@@ -702,7 +718,7 @@ fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
                     lock_path.display()
                 )));
             }
-            crate::service::windows_acl::verify_windows_owner_only_dacl(&lock_path)
+            crate::windows_acl::verify_windows_owner_only_dacl(&lock_path)
                 .map_err(|err| CliError::Config(format!("{err:#}")))?;
             true
         }
@@ -742,9 +758,9 @@ fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
             )));
         }
         if !existed {
-            crate::service::windows_acl::apply_windows_owner_only_dacl(&lock_path)
+            crate::windows_acl::apply_windows_owner_only_dacl(&lock_path)
                 .map_err(|err| CliError::Config(err.to_string()))?;
-            crate::service::windows_acl::verify_windows_owner_only_dacl(&lock_path)
+            crate::windows_acl::verify_windows_owner_only_dacl(&lock_path)
                 .map_err(|err| CliError::Config(format!("{err:#}")))?;
         }
     }
@@ -773,7 +789,7 @@ fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
 
 /// Acquires an exclusive cross-process advisory file lock (`std::fs::File::lock`, zero `unsafe`)
 /// on `<root_dir>/.state.lock`. Released automatically when the returned [`std::fs::File`] drops.
-pub(crate) fn acquire_state_lock_exclusive(root_dir: &Path) -> Result<std::fs::File> {
+pub fn acquire_state_lock_exclusive(root_dir: &Path) -> Result<std::fs::File> {
     let file = open_state_lock_file(root_dir)?;
     file.lock()?;
     Ok(file)
@@ -781,7 +797,7 @@ pub(crate) fn acquire_state_lock_exclusive(root_dir: &Path) -> Result<std::fs::F
 
 /// Acquires a shared cross-process advisory file lock (`std::fs::File::lock_shared`, zero `unsafe`)
 /// on `<root_dir>/.state.lock`. Released automatically when the returned [`std::fs::File`] drops.
-pub(crate) fn acquire_state_lock_shared(root_dir: &Path) -> Result<std::fs::File> {
+pub fn acquire_state_lock_shared(root_dir: &Path) -> Result<std::fs::File> {
     let file = open_state_lock_file(root_dir)?;
     file.lock_shared()?;
     Ok(file)

@@ -1502,7 +1502,6 @@ version = "0.2.14"
 dependencies = [
  "anyhow",
  "arc-swap",
- "argon2",
  "aws-lc-rs",
  "axum",
  "blake3",
@@ -1517,10 +1516,12 @@ dependencies = [
  "futures-util",
  "hex",
  "hogman-acme",
+ "hogman-client-core",
  "hogman-dag",
  "hogman-darwin-proc",
  "hogman-hostd",
  "hogman-net",
+ "hogman-owner-keys",
  "hogman-win-proc",
  "http",
  "http-body-util",
@@ -1547,6 +1548,40 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "hogman-client-core"
+version = "0.2.14"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "blake3",
+ "ciborium",
+ "data-encoding",
+ "hex",
+ "hogman-dag",
+ "hogman-darwin-proc",
+ "hogman-net",
+ "hogman-win-proc",
+ "http",
+ "hyper",
+ "libc",
+ "rand 0.10.5",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "socket2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
  "url",
  "zeroize",
 ]
@@ -1679,6 +1714,22 @@ dependencies = [
  "unicode-normalization",
  "url",
  "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
+name = "hogman-owner-keys"
+version = "0.2.14"
+dependencies = [
+ "argon2",
+ "aws-lc-rs",
+ "chacha20poly1305",
+ "ciborium",
+ "hex",
+ "hogman-client-core",
+ "hogman-dag",
+ "serde",
+ "url",
  "zeroize",
 ]
 

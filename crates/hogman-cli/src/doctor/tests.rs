@@ -2358,3 +2358,139 @@ async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_an
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn doctor_config_endpoints_and_insecure_state_dir_visibility() {
+    use crate::config::{HogmanConfig, save_config};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-doc-ep-{}", hex::encode(rnd)));
+    let state_dir = work.join("state");
+    std::fs::create_dir_all(&work).unwrap();
+
+    #[cfg(unix)]
+    let custom_sock_str = work.join("custom-hogman.sock").display().to_string();
+    #[cfg(windows)]
+    let custom_sock_str = r"\\.\pipe\hogman-custom-doctor-test".to_owned();
+    #[cfg(not(any(unix, windows)))]
+    let custom_sock_str = "/tmp/custom-hogman.sock".to_owned();
+
+    let custom_cfg = HogmanConfig {
+        registry_url: Some("https://custom-reg.hogman.example".to_owned()),
+        signup_url: Some("https://custom-signup.hogman.example".to_owned()),
+        apex: Some("p.custom.example".to_owned()),
+        socket: Some(custom_sock_str.clone()),
+        relays: Some(vec!["https://relay-custom.hogman.example".to_owned()]),
+        proxy: Some("https://u:SUPERSECRET_PASS@proxy.custom.example:8443".to_owned()),
+        ..Default::default()
+    };
+    save_config(&state_dir, &custom_cfg, false).unwrap();
+
+    let report = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    let ep_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "config_endpoints")
+        .expect("doctor must display non-default config endpoints");
+    assert_eq!(ep_check.status, CheckStatus::Warn);
+    assert!(ep_check.detail.contains("custom-reg.hogman.example"));
+    assert!(ep_check.detail.contains("p.custom.example"));
+    assert!(ep_check.detail.contains(&format!("socket={custom_sock_str}")));
+    assert!(
+        ep_check
+            .detail
+            .contains("relays=https://relay-custom.hogman.example")
+    );
+    assert!(
+        ep_check
+            .detail
+            .contains("proxy=https://***@proxy.custom.example:8443")
+    );
+    assert!(!ep_check.detail.contains("SUPERSECRET_PASS"));
+
+    // Verify doctor fails closed on insecure state_dir WITHOUT silently chmodding it!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_report = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let cfg_check = bad_report
+            .checks
+            .iter()
+            .find(|c| c.name == "config")
+            .expect("doctor must report config FAIL");
+        assert_eq!(cfg_check.status, CheckStatus::Fail);
+        let mode_after = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after, 0o755,
+            "hogman doctor MUST NOT silently chmod state_dir"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn doctor_redacts_configured_proxy_credentials_in_plain_and_json() {
+    use crate::config::{HogmanConfig, save_config};
+
+    let secret_user = "corpuser";
+    let secret_pass = "S3CR3T_PROXY_PW_4651";
+    let auth_proxy = format!("https://{secret_user}:{secret_pass}@proxy.corp.example:8443");
+    let cfg = HogmanConfig {
+        proxy: Some(auth_proxy),
+        ..Default::default()
+    };
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-doc-proxy-{}", hex::encode(rnd)));
+    let state_dir = work.join("state");
+    save_config(&state_dir, &cfg, false).unwrap();
+
+    let doc_cfg = DoctorConfig {
+        state_dir: Some(state_dir),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    };
+    let doc_dbg = format!("{doc_cfg:?}");
+    assert!(!doc_dbg.contains(secret_pass), "{doc_dbg}");
+    let report = run_doctor(&doc_cfg).await;
+    let plain = report.render_plain();
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    assert!(
+        plain.contains("https://***@proxy.corp.example:8443"),
+        "{plain}"
+    );
+    assert!(
+        json.contains("https://***@proxy.corp.example:8443"),
+        "{json}"
+    );
+    assert!(
+        !plain.contains(secret_user) && !plain.contains(secret_pass),
+        "{plain}"
+    );
+    assert!(
+        !json.contains(secret_user) && !json.contains(secret_pass),
+        "{json}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -1176,7 +1176,7 @@ pub fn load_authority_state_from_file_with_pin(
 /// Loads and cryptographically verifies a user-supplied `--authority-log <path>` backup file,
 /// enforcing `O_NOFOLLOW | O_NONBLOCK`, regular file, owner UID on Unix, non-reparse-point on
 /// Windows, 32 MiB cap, and mandatory pin verification without rejecting `0644` backup files.
-pub(crate) fn load_authority_state_from_user_file_with_pin(
+pub fn load_authority_state_from_user_file_with_pin(
     path: &Path,
     expected_genesis_hash: &EntryHash,
     expected_genesis_pk_owner: &Ed25519PublicKey,

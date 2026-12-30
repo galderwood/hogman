@@ -391,7 +391,7 @@ fn is_private_windows_owner(sid: &str, current_user_sid: &str) -> bool {
 
 /// Actionable `icacls` remediation command for fixing overly permissive Windows private
 /// state-directory / config-file DACLs (`N6`).
-pub(crate) fn windows_owner_only_icacls_hint(path_display: &str, current_user_sid: &str) -> String {
+pub fn windows_owner_only_icacls_hint(path_display: &str, current_user_sid: &str) -> String {
     let sid = current_user_sid.trim();
     format!(
         r#"icacls "{path_display}" /inheritance:r /grant:r "*{sid}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F""#
@@ -480,7 +480,7 @@ pub fn verify_windows_owner_only_sddl(sddl: &str, current_user_sid: &str) -> any
 /// Security APIs in `hogman-win-proc`, preserving `#![forbid(unsafe_code)]` in `hogman-cli`
 /// (`#4651` #1, `N6`, `PERF-WIN-001`).
 #[cfg(windows)]
-pub(crate) fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
+pub fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
 
     let clean = strip_windows_verbatim_prefix(path);
@@ -498,7 +498,7 @@ pub(crate) fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
 /// (S-1-5-32-544)}` with zero path re-open, zero TOCTOU, and zero `MAX_PATH` sensitivity
 /// (`#6088`).
 #[cfg(windows)]
-pub(crate) fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Result<()> {
+pub fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Result<()> {
     use anyhow::Context;
 
     hogman_win_proc::apply_owner_only_dacl_on_file(file)
@@ -508,7 +508,7 @@ pub(crate) fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow
 /// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
 /// `hogman-win-proc` (rejecting reparse points) and enforces [`verify_windows_owner_only_sddl`].
 #[cfg(windows)]
-pub(crate) fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()> {
+pub fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
 
     let clean_target = strip_windows_verbatim_prefix(target);
@@ -537,7 +537,7 @@ pub(crate) fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()
 /// and every non-root ancestor directory via `hogman-win-proc`, enforcing
 /// [`verify_windows_sddl_security`] on every one.
 #[cfg(windows)]
-pub(crate) fn verify_windows_path_and_ancestors_acl(
+pub fn verify_windows_path_and_ancestors_acl(
     target: &Path,
     is_file_target: bool,
 ) -> anyhow::Result<()> {
@@ -595,7 +595,7 @@ pub(crate) fn verify_windows_path_and_ancestors_acl(
 
 /// Verifies staging directory owner SID and DACL on Windows before creating temporary update files
 /// (`C2`); no-op on Unix where `verify_executable_binary` + `O_NOFOLLOW` already enforce directory modes.
-pub(crate) fn verify_windows_staging_dir_acl(dir: &Path) -> anyhow::Result<()> {
+pub fn verify_windows_staging_dir_acl(dir: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         verify_windows_path_and_ancestors_acl(dir, false)

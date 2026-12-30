@@ -28,8 +28,6 @@ mod tests;
 #[cfg(test)]
 mod wakes_wipe_tests;
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use anyhow::{Context, bail};
 use url::Url;
 
@@ -159,12 +157,7 @@ pub use wake_http::{
     execute_wake_post,
 };
 
-pub(crate) fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
+pub use hogman_client_core::{canonical_relay_url_str, unix_now_secs};
 
 /// Resolves a locally pinned pen by either 64-hex `GroupId` or `pen_slug`.
 pub fn resolve_pen<'a>(
@@ -509,17 +502,6 @@ pub fn load_verified_pen_gmk(
         );
     }
     Ok(gmk)
-}
-
-/// Formats a relay [`Url`] into its canonical string form (trimming a lone root trailing `/`
-/// so `"https://relay.example/"` normalizes to `"https://relay.example"`).
-pub fn canonical_relay_url_str(url: &Url) -> String {
-    let raw = url.as_str();
-    if url.path() == "/" && url.query().is_none() && url.fragment().is_none() {
-        raw.trim_end_matches('/').to_owned()
-    } else {
-        raw.to_owned()
-    }
 }
 
 /// Strictly validates and deduplicates HTTPS DNS relay URLs for embedding inside an

@@ -7,24 +7,108 @@
 pub mod blind_proxy;
 pub mod browser_setup;
 pub mod cli;
-pub mod config;
 pub mod daemon;
-pub mod dev_guard;
 pub mod doctor;
 pub mod game_client;
 pub mod manifest;
 pub mod native_host;
-pub mod net_bind;
 pub mod ops;
-pub mod pac;
-pub mod peer_uid;
-pub mod registry_client;
 pub mod send;
 pub mod service;
-pub mod state;
 pub mod stream_forward;
 pub mod tui;
 pub mod update;
+
+pub use hogman_client_core::{
+    CliError, Result, config, net_bind, pac, peer_uid, registry_client,
+};
+
+// Compile-time RT-2 / RT-12 invariant: `hogman-cli`'s `dev-client` feature must always match
+// `hogman-client-core::dev_guard::IS_DEV_CLIENT`.
+const _: () = {
+    assert!(hogman_client_core::dev_guard::IS_DEV_CLIENT == cfg!(feature = "dev-client"));
+};
+
+/// Unified `state` re-export shim combining hot-only `hogman_client_core::state` with cold
+/// owner custody in `hogman_owner_keys`.
+pub mod state {
+    pub use hogman_client_core::state::*;
+    pub use hogman_owner_keys::*;
+}
+
+/// Thin `dev_guard` shim binding `hogman-cli`'s compiled-in production release/promotion signing
+/// key pins (kept in `update/verifier.rs` as the single source of truth) into
+/// `hogman_client_core::dev_guard`.
+pub mod dev_guard {
+    use http::HeaderMap;
+
+    use crate::Result;
+    use crate::update::{
+        PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64, PINNED_PROMOTION_ED25519_SPKI_B64,
+        PINNED_PROMOTION_MLDSA87_PUB_B64,
+    };
+
+    pub use hogman_client_core::dev_guard::{
+        BUILD_CHANNEL_TAG, CLI_BINARY_NAME, CLI_VERSION_DISPLAY, DEFAULT_ACME_NS1_URL,
+        DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL, DEV_CLIENT_UPDATE_REFUSED_MSG,
+        DEV_DEFAULT_ACME_NS1_URL, DEV_DEFAULT_PEN_APEX, DEV_DEFAULT_REGISTRY_URL,
+        DEV_DEFAULT_SIGNUP_URL, IS_DEV_CLIENT, ReleasePinRefs, check_not_prod_domain,
+        check_not_prod_http_response_headers_with_pins, check_not_prod_registry_metadata,
+        check_not_prod_signing_key_with_pins, check_not_prod_state_dir_with_env,
+        check_not_prod_url, check_not_prod_url_str, default_state_dir, ensure_not_prod_state_dir,
+        is_forbidden_prod_host, is_pinned_prod_signing_key_with_pins,
+        prod_default_state_dir_roots, reject_prod_domain_in_dev_client,
+        reject_prod_http_response_headers_in_dev_client_with_pins,
+        reject_prod_registry_metadata_in_dev_client,
+        reject_prod_signing_key_in_dev_client_with_pins, reject_prod_url_in_dev_client,
+        reject_prod_url_str_in_dev_client, resolve_default_state_dir,
+    };
+
+    /// Compiled-in production release and promotion signing key pins from `update/verifier.rs`.
+    pub const PROD_RELEASE_PINS: ReleasePinRefs<'static> = ReleasePinRefs {
+        ed25519_spki_b64: PINNED_ED25519_SPKI_B64,
+        promotion_ed25519_spki_b64: PINNED_PROMOTION_ED25519_SPKI_B64,
+        mldsa87_pub_b64: PINNED_MLDSA87_PUB_B64,
+        promotion_mldsa87_pub_b64: PINNED_PROMOTION_MLDSA87_PUB_B64,
+    };
+
+    /// Registers `PROD_RELEASE_PINS` into `hogman_client_core::dev_guard` for `RegistryClient`
+    /// and shared HTTP response-header checks.
+    pub fn register_prod_release_pins() {
+        hogman_client_core::dev_guard::register_prod_release_pins(PROD_RELEASE_PINS);
+    }
+
+    /// Returns `true` iff `raw` matches any compiled-in production signing public key pin.
+    pub fn is_pinned_prod_signing_key(raw: &str) -> bool {
+        is_pinned_prod_signing_key_with_pins(raw, PROD_RELEASE_PINS)
+    }
+
+    /// Rejects any server-provided signing key matching a compiled-in production pin.
+    pub fn check_not_prod_signing_key(label: &str, raw: &str) -> Result<()> {
+        check_not_prod_signing_key_with_pins(label, raw, PROD_RELEASE_PINS)
+    }
+
+    /// Inspects HTTP response headers against production identity markers, domains, and compiled-in
+    /// production signing key pins.
+    pub fn check_not_prod_http_response_headers(label: &str, headers: &HeaderMap) -> Result<()> {
+        check_not_prod_http_response_headers_with_pins(label, headers, PROD_RELEASE_PINS)
+    }
+
+    /// Feature-gated wrapper around [`check_not_prod_signing_key`].
+    #[inline]
+    pub fn reject_prod_signing_key_in_dev_client(label: &str, raw: &str) -> Result<()> {
+        reject_prod_signing_key_in_dev_client_with_pins(label, raw, PROD_RELEASE_PINS)
+    }
+
+    /// Feature-gated wrapper around [`check_not_prod_http_response_headers`].
+    #[inline]
+    pub fn reject_prod_http_response_headers_in_dev_client(
+        label: &str,
+        headers: &HeaderMap,
+    ) -> Result<()> {
+        reject_prod_http_response_headers_in_dev_client_with_pins(label, headers, PROD_RELEASE_PINS)
+    }
+}
 
 #[cfg(test)]
 #[path = "../tests/common/mock_registry.rs"]
@@ -35,7 +119,6 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::Parser;
-use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 
 /// Crate semantic version.
@@ -43,33 +126,6 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// CLI version string displayed by `--version` (annotated under `--features dev-client`).
 pub use dev_guard::CLI_VERSION_DISPLAY;
-
-/// Top-level error type for `hogman-cli`.
-#[derive(Debug, Error)]
-pub enum CliError {
-    #[error("{0}")]
-    Config(String),
-
-    #[error("corrupt client_state.json: {0}")]
-    CorruptState(String),
-
-    #[error("owner key vault is locked for pen {}", group_id.to_hex())]
-    OwnerVaultLocked { group_id: hogman_dag::GroupId },
-
-    #[error("incorrect owner password")]
-    WrongOwnerPassword,
-
-    #[error("{0}")]
-    Net(#[from] hogman_net::NetError),
-
-    #[error("{0}")]
-    Dag(#[from] hogman_dag::DagError),
-
-    #[error("{0}")]
-    Io(#[from] std::io::Error),
-}
-
-pub type Result<T> = std::result::Result<T, CliError>;
 
 /// Returns `true` when this invocation must take the sealed `hogman hostd` fast path
 /// at the very top of `main()`, before any workstation tracing/TUI/config/keychain/store/updater
@@ -135,6 +191,7 @@ fn format_safe_stderr_error(err: &(impl std::fmt::Display + ?Sized)) -> String {
 /// is initialized, and falls back to the multi-call Native Messaging host and standard client CLI
 /// for all other invocations.
 pub fn run_entrypoint() -> ExitCode {
+    dev_guard::register_prod_release_pins();
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     if is_sealed_sidecar_env_truthy(std::env::var_os("HOGMAN_SEALED_SIDECAR").as_deref())
         && !is_allowed_sealed_sidecar_args(&raw_args)
@@ -195,12 +252,12 @@ pub const DEFAULT_DAEMON_TRACING_FILTER: &str = "warn,hogman::stream_request=inf
 /// Default `tracing_subscriber::EnvFilter` directive for `--verbose` CLI commands when
 /// `RUST_LOG` is unset (`FRIC-035`).
 pub const VERBOSE_CLI_TRACING_FILTER: &str =
-    "warn,hogman_cli=debug,hogman_net=debug,hogman_hostd=debug";
+    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_owner_keys=debug,hogman_net=debug,hogman_hostd=debug";
 
 /// Default `tracing_subscriber::EnvFilter` directive for `hogman --verbose daemon` when
 /// `RUST_LOG` is unset (`FRIC-035`).
 pub const VERBOSE_DAEMON_TRACING_FILTER: &str =
-    "warn,hogman_cli=debug,hogman_net=debug,hogman_hostd=debug,hogman::stream_request=info";
+    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_owner_keys=debug,hogman_net=debug,hogman_hostd=debug,hogman::stream_request=info";
 
 /// Builds the default [`EnvFilter`] for `hogman daemon` when `RUST_LOG` is unset.
 pub fn default_daemon_env_filter() -> EnvFilter {
@@ -233,6 +290,7 @@ fn init_cli_tracing(is_daemon: bool, verbose: bool) {
 }
 
 async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
+    dev_guard::register_prod_release_pins();
     hogman_net::ensure_crypto_provider();
 
     // Multi-call Native Messaging dispatch: when invoked as `hogman-native-host`

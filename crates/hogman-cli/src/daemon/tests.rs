@@ -3439,18 +3439,22 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
             policy: KeySyncPolicy,
             secret: &[u8],
         ) -> crate::Result<()> {
-            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+            self.store_secret(
+                &crate::state::KeychainSlot::from_hot_slot(slot),
+                policy,
+                secret,
+            )
         }
 
         fn load_hot_secret(
             &self,
             slot: &crate::state::HotKeySlot,
         ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.load_secret(&slot.to_keychain_slot())
+            self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
         }
 
         fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-            self.delete_secret(&slot.to_keychain_slot())
+            self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
         }
     }
 
@@ -3877,18 +3881,22 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
             policy: KeySyncPolicy,
             secret: &[u8],
         ) -> crate::Result<()> {
-            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+            self.store_secret(
+                &crate::state::KeychainSlot::from_hot_slot(slot),
+                policy,
+                secret,
+            )
         }
 
         fn load_hot_secret(
             &self,
             slot: &crate::state::HotKeySlot,
         ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.load_secret(&slot.to_keychain_slot())
+            self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
         }
 
         fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-            self.delete_secret(&slot.to_keychain_slot())
+            self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
         }
     }
 

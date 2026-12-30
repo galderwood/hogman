@@ -15,18 +15,15 @@ const SCHTASKS_PROGRAM: &str = "schtasks.exe";
 /// Windows per-user Scheduled Task name (`\Hogman{Daemon,Hostd}` in prod;
 /// `\HogmanDev{Daemon,Hostd}` under `--features dev-client`).
 pub const fn windows_task_name(kind: ServiceKind) -> &'static str {
-    #[cfg(not(feature = "dev-client"))]
-    {
-        match kind {
-            ServiceKind::Daemon => r"\HogmanDaemon",
-            ServiceKind::Hostd => r"\HogmanHostd",
-        }
-    }
-    #[cfg(feature = "dev-client")]
-    {
+    if hogman_client_core::dev_guard::IS_DEV_CLIENT {
         match kind {
             ServiceKind::Daemon => r"\HogmanDevDaemon",
             ServiceKind::Hostd => r"\HogmanDevHostd",
+        }
+    } else {
+        match kind {
+            ServiceKind::Daemon => r"\HogmanDaemon",
+            ServiceKind::Hostd => r"\HogmanHostd",
         }
     }
 }

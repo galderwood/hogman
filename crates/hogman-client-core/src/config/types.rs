@@ -9,9 +9,9 @@ use hogman_dag::{
     MAX_DIRECTORY_RELAY_URLS, normalize_and_validate_device_name, normalize_member_handle,
 };
 
-use crate::cli::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
+use crate::dev_guard::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
 use crate::state::validate_control_plane_url;
-use crate::{CliError, Result};
+use crate::{CliError, Result, canonical_relay_url_str, sanitize_cli_display};
 
 use super::proxy::{redact_proxy_str, validate_proxy_url};
 
@@ -128,6 +128,14 @@ pub fn default_daemon_socket_path(state_dir: &Path) -> PathBuf {
     }
 }
 
+/// Resolves the local daemon socket/pipe path from `<state_dir>/config.json` read-only
+/// (defaulting cleanly when `config.json` or `state_dir` is absent) and honoring
+/// `config.socket`.
+pub fn resolve_daemon_socket_path_from_config(state_dir: &Path) -> Result<PathBuf> {
+    let config = super::load_config(state_dir, false)?;
+    Ok(config.resolved_daemon_socket_path(state_dir))
+}
+
 fn validate_endpoint_url_str(label: &str, raw: &str, allow_insecure_http: bool) -> Result<Url> {
     if raw.is_empty()
         || raw != raw.trim()
@@ -161,7 +169,7 @@ fn validate_plain_path_str(label: &str, raw: &str) -> Result<()> {
 
 fn canonical_url_for_compare(raw: &str) -> String {
     match Url::parse(raw.trim()) {
-        Ok(u) => crate::ops::canonical_relay_url_str(&u)
+        Ok(u) => canonical_relay_url_str(&u)
             .trim_end_matches('/')
             .to_ascii_lowercase(),
         Err(_) => raw.trim().trim_end_matches('/').to_ascii_lowercase(),
@@ -349,7 +357,7 @@ impl HogmanConfig {
         }
         let parts: Vec<String> = overrides
             .into_iter()
-            .map(|(k, v)| format!("{k}={}", crate::cli::sanitize_cli_display(&v)))
+            .map(|(k, v)| format!("{k}={}", sanitize_cli_display(&v)))
             .collect();
         Some(format!(
             "Note: non-default endpoint override(s) active in config.json: {}",

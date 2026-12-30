@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use hogman_dag::pobox::{
@@ -39,6 +38,10 @@ use hogman_dag::pobox::{
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 use hogman_net::{validate_resolved_public_webhook_addrs, validate_webhook_url};
 
+pub use crate::state::{
+    WAKE_RETRY_AFTER_DEFAULT_SECS, WAKE_RETRY_AFTER_MAX_SECS, WAKE_RETRY_AFTER_MIN_SECS,
+    WakeErrorClass, WakeHttpOutcome,
+};
 use crate::state::{
     WakeHookSecrets, WakeSlotMode, WakeSlotReservation, record_wake_result_atomic,
     reserve_wake_slot_with_authority_atomic,
@@ -53,73 +56,8 @@ pub const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum total end-to-end request timeout for wake POSTs (`10 s`).
 pub const WAKE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Minimum clamped `Retry-After` backoff on HTTP `429` (`60 s`).
-pub const WAKE_RETRY_AFTER_MIN_SECS: u64 = 60;
-
-/// Maximum clamped `Retry-After` backoff on HTTP `429` (`3600 s`).
-pub const WAKE_RETRY_AFTER_MAX_SECS: u64 = 3_600;
-
-/// Default `Retry-After` backoff when HTTP `429` omits or uses a non-integer header (`120 s`).
-pub const WAKE_RETRY_AFTER_DEFAULT_SECS: u64 = 120;
-
 /// Maximum `StdError::source()` hops inspected when classifying a `reqwest::Error`.
 const MAX_ERROR_SOURCE_HOPS: usize = 16;
-
-/// Closed, secret-free error taxonomy for outbound wake POSTs (`D-56`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WakeErrorClass {
-    DnsBlocked,
-    DnsFailed,
-    ConnectTimeout,
-    TlsError,
-    RequestTimeout,
-    RedirectBlocked,
-    TransportError,
-}
-
-impl WakeErrorClass {
-    /// Returns the stable `snake_case` telemetry/status string for this error class.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DnsBlocked => "dns_blocked",
-            Self::DnsFailed => "dns_failed",
-            Self::ConnectTimeout => "connect_timeout",
-            Self::TlsError => "tls_error",
-            Self::RequestTimeout => "request_timeout",
-            Self::RedirectBlocked => "redirect_blocked",
-            Self::TransportError => "transport_error",
-        }
-    }
-}
-
-/// Secret-free outcome of a single outbound wake HTTPS POST.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WakeHttpOutcome {
-    HttpStatus {
-        status: u16,
-        retry_after_secs: Option<u64>,
-        latency_ms: u64,
-    },
-    Error {
-        class: WakeErrorClass,
-        latency_ms: u64,
-    },
-}
-
-impl WakeHttpOutcome {
-    /// Returns elapsed execution time in milliseconds.
-    pub const fn latency_ms(&self) -> u64 {
-        match *self {
-            Self::HttpStatus { latency_ms, .. } | Self::Error { latency_ms, .. } => latency_ms,
-        }
-    }
-
-    /// Returns `true` strictly for HTTP `2xx` responses.
-    pub const fn is_success(&self) -> bool {
-        matches!(*self, Self::HttpStatus { status, .. } if status >= 200 && status <= 299)
-    }
-}
 
 #[cfg(test)]
 #[derive(Debug, Clone)]

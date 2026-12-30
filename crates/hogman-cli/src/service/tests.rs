@@ -620,15 +620,12 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
 
-    #[cfg(not(feature = "dev-client"))]
-    {
-        assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDaemon");
-        assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanHostd");
-    }
-    #[cfg(feature = "dev-client")]
-    {
+    if crate::dev_guard::IS_DEV_CLIENT {
         assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDevDaemon");
         assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanDevHostd");
+    } else {
+        assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDaemon");
+        assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanHostd");
     }
     assert_eq!(
         format_schtasks_command(&[
@@ -1596,16 +1593,13 @@ fn remove_stale_sibling_hostd_binary_removes_regular_file_and_refuses_symlinks()
     let stale = bin_dir.join(LEGACY_HOSTD_BINARY_NAME);
     std::fs::write(&stale, b"#!/bin/sh\necho old-hostd\n").unwrap();
     let removed = remove_stale_sibling_hostd_binary(&hogman_bin).unwrap();
-    #[cfg(feature = "dev-client")]
-    {
+    if crate::dev_guard::IS_DEV_CLIENT {
         assert_eq!(removed, None);
         assert!(
             stale.exists(),
             "dev-client must preserve side-by-side prod hogman-hostd"
         );
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
+    } else {
         assert_eq!(removed.as_deref(), Some(stale.as_path()));
         assert!(!stale.exists(), "stale regular sibling must be unlinked");
 

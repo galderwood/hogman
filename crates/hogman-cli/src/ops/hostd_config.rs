@@ -24,28 +24,22 @@ use crate::state::{
 use super::host_shares::{default_hostd_pid_path, default_shares_file_path};
 use super::{default_streams_file_path, load_master_seed_readonly, resolve_pen};
 
-/// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`https://acme.hogman.network`
-/// in prod; `https://acme.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_ACME_NS1_URL: &str = "https://acme.hogman.network";
-/// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`hogman-v2-dev` under
-/// `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_ACME_NS1_URL: &str = crate::dev_guard::DEV_DEFAULT_ACME_NS1_URL;
+pub use hogman_client_core::dev_guard::DEFAULT_ACME_NS1_URL;
 
 /// Returns `true` when `registry_url` points at the default Hogman registry for this build
 /// (`https://registry.hogman.network` in prod; `https://registry.dev.hogman-test.jp.net` under
 /// `--features dev-client`).
 pub fn is_default_prod_registry(registry_url: &Url) -> bool {
-    #[cfg(not(feature = "dev-client"))]
-    const EXPECTED_HOST: &str = "registry.hogman.network";
-    #[cfg(feature = "dev-client")]
-    const EXPECTED_HOST: &str = "registry.dev.hogman-test.jp.net";
+    let expected_host = if hogman_client_core::dev_guard::IS_DEV_CLIENT {
+        "registry.dev.hogman-test.jp.net"
+    } else {
+        "registry.hogman.network"
+    };
 
     registry_url.scheme() == "https"
         && registry_url
             .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(EXPECTED_HOST))
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
         && registry_url.port().is_none()
 }
 

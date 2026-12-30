@@ -255,7 +255,7 @@ pub fn save_door_secret(
 
 /// Same as [`save_door_secret`], unconditionally requiring `secret.group_id` to exist in
 /// `client_state.json` under `.state.lock` (used by `open_pobox_door`).
-pub(crate) fn save_door_secret_for_pen(
+pub fn save_door_secret_for_pen(
     store: &ClientStore,
     keychain: &dyn HotKeychainStore,
     secret: &StoredDoorSecret,
@@ -631,7 +631,7 @@ impl PoboxReplayCache {
         )
     }
 
-    pub(crate) fn check_and_record_with_limits(
+    pub fn check_and_record_with_limits(
         &mut self,
         sender_pk: [u8; 32],
         msg_id: [u8; POBOX_ID_LEN],
@@ -707,7 +707,7 @@ impl PoboxReplayCache {
     /// Ensures `(sender_pk, msg_id)` is tombstoned in the replay cache without triggering
     /// clock-jump pruning, closing the crash-between-index-and-replay resurrection window
     /// when deleting a local `AgentResult`. Returns `Ok(true)` if the cache was modified.
-    pub(crate) fn ensure_tombstone(
+    pub fn ensure_tombstone(
         &mut self,
         sender_pk: [u8; 32],
         msg_id: [u8; POBOX_ID_LEN],
@@ -722,7 +722,7 @@ impl PoboxReplayCache {
         )
     }
 
-    pub(crate) fn ensure_tombstone_with_limits(
+    pub fn ensure_tombstone_with_limits(
         &mut self,
         sender_pk: [u8; 32],
         msg_id: [u8; POBOX_ID_LEN],
@@ -1087,7 +1087,7 @@ pub fn store_sealed_secret(
 /// zero-wiped `SecretDrop` can NEVER be resurrected), and persists the sealed CBOR + index
 /// strictly BEFORE atomically writing `replay.json`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_and_store_sealed_secret_atomic(
+pub fn record_and_store_sealed_secret_atomic(
     store: &ClientStore,
     group_id: &GroupId,
     sender_pk: [u8; 32],
@@ -1447,7 +1447,8 @@ fn append_inbox_entries_locked_with_limits(
 
 /// Verified text message (direct or shout) queued for batched single-lock replay check and
 /// inbox persistence.
-pub(crate) struct PendingInboxMessage {
+#[derive(Debug)]
+pub struct PendingInboxMessage {
     pub sender_pk: [u8; 32],
     pub msg_id: [u8; POBOX_ID_LEN],
     pub sent_at_unix: i64,
@@ -1455,7 +1456,8 @@ pub(crate) struct PendingInboxMessage {
 }
 
 /// Summary returned by [`record_and_append_inbox_batch_atomic`].
-pub(crate) struct InboxBatchCommitOutcome {
+#[derive(Debug)]
+pub struct InboxBatchCommitOutcome {
     pub accepted_count: usize,
     pub duplicate_count: usize,
     pub shout_cursor: u64,
@@ -1467,7 +1469,7 @@ pub(crate) struct InboxBatchCommitOutcome {
 /// runs `check_and_record` in-place for every message in `messages`, writes all newly accepted
 /// `InboxEntry` items (and optional monotonic `shout_cursor`) to `inbox.json` in ONE bounded
 /// atomic write strictly BEFORE atomically writing `replay.json` ONCE.
-pub(crate) fn record_and_append_inbox_batch_atomic(
+pub fn record_and_append_inbox_batch_atomic(
     store: &ClientStore,
     group_id: &GroupId,
     messages: &[PendingInboxMessage],
@@ -2216,7 +2218,7 @@ pub fn store_agent_result(
 /// `check_and_record` BEFORE persisting, and persists the raw `AgentResult` blob + bounded index
 /// strictly BEFORE atomically writing `replay.json`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_and_store_agent_result_atomic(
+pub fn record_and_store_agent_result_atomic(
     store: &ClientStore,
     group_id: &GroupId,
     sender_pk: [u8; 32],
@@ -2336,7 +2338,7 @@ pub fn delete_agent_result(
         let tombstone_ts = removed_meta
             .as_ref()
             .map(|m| m.sent_at_unix)
-            .unwrap_or_else(crate::ops::unix_now_secs);
+            .unwrap_or_else(crate::unix_now_secs);
         let rp_path = replay_path(state_dir, group_id);
         let mut cache = PoboxReplayCache::load_from_path(&rp_path)?;
         if cache.ensure_tombstone(sender_pk_bytes, *msg_id, tombstone_ts)? {
@@ -2649,7 +2651,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::state::{InMemoryKeychain, open_device_keychains};
+    use crate::state::{InMemoryHotKeychain, open_hot_keychain};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2673,7 +2675,7 @@ mod tests {
     fn door_secret_save_load_delete_and_startup_sweep() {
         let dir = temp_store_dir("door-sweep");
         let store = ClientStore::open(dir.clone()).unwrap();
-        let kc = open_device_keychains(&dir).unwrap();
+        let kc = open_hot_keychain(&dir).unwrap();
         let gid = GroupId([0x33; 32]);
 
         let expired = StoredDoorSecret {
@@ -2741,8 +2743,8 @@ mod tests {
         assert!(load_door_secret(&kc, &live.door_id).unwrap().is_none());
         assert!(list_door_index(&store).unwrap().is_empty());
 
-        // Also test InMemoryKeychain works identically.
-        let mem_kc = InMemoryKeychain::new();
+        // Also test InMemoryHotKeychain works identically.
+        let mem_kc = InMemoryHotKeychain::new();
         save_door_secret(&store, &mem_kc, &live).unwrap();
         assert!(load_door_secret(&mem_kc, &live.door_id).unwrap().is_some());
         assert_eq!(sweep_expired_door_keys(&store, &mem_kc, 2_000).unwrap(), 1);
@@ -3419,7 +3421,7 @@ mod tests {
     fn cc10_save_door_secret_rejects_removed_pen_under_state_lock() {
         let dir = temp_store_dir("cc10-door-lock");
         let mut store = ClientStore::open(dir.clone()).unwrap();
-        let kc = open_device_keychains(&dir).unwrap();
+        let kc = open_hot_keychain(&dir).unwrap();
         let sk_owner = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_dev = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_rec = hogman_dag::Ed25519SecretKey::generate().unwrap();

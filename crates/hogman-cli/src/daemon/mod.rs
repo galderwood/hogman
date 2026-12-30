@@ -19,7 +19,6 @@ mod hosting;
 mod inbound_router;
 mod ipc;
 pub(crate) mod ipc_win_frame;
-mod lock_log;
 mod pending;
 mod reconcile;
 mod resolver;
@@ -108,7 +107,7 @@ pub use inbound_router::{
     InboundSendContext, MAX_CONCURRENT_SEND_CONNS_PER_PEER, PenInboundRouter,
     SendConnectionHandler, is_send_peer_authorized_in_state,
 };
-pub use lock_log::{
+pub use hogman_client_core::lock_log::{
     DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,
     RotatingDaemonLog, is_daemon_lock_held, is_daemon_running,
 };

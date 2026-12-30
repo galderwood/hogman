@@ -57,7 +57,7 @@ use super::inbound_router::{
 };
 use crate::send::manager::{AuthorizedSendPeerMeta, PenTransferManager, SendAuthorityChecker};
 use super::ipc::{BoundIpcListener, DaemonIpcServer};
-use super::lock_log::DaemonLockGuard;
+use hogman_client_core::lock_log::DaemonLockGuard;
 use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;

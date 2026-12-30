@@ -1643,6 +1643,12 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
     // 3. Explicit forbidden external crate denylist for OS keychains, client UI, and client stores.
     let forbidden_external_crates = [
         "hogman-cli",
+        "hogman-client-core",
+        "hogman-owner-keys",
+        "hogman-client-ops",
+        "hogman-daemon",
+        "hogman-api-server",
+        "hogman-tui",
         "hogman-mobile",
         "hogman-darwin-proc",
         "hogman-win-proc",
@@ -1685,9 +1691,13 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
 
     let forbidden_src_tokens = [
         "hogman_cli",
+        "hogman_client_core",
+        "hogman_owner_keys",
         "ClientStore",
         "KeychainStore",
         "LocalFileKeychain",
+        "OwnerKeyVault",
+        "HotKeychain",
         "DaemonRuntime",
         "BlindConnectProxy",
     ];

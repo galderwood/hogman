@@ -441,8 +441,7 @@ async fn run_native_host_stdio_loop(sock_path: PathBuf) -> anyhow::Result<()> {
 pub(crate) fn resolve_native_host_multicall_socket_path(
     state_dir: &std::path::Path,
 ) -> anyhow::Result<PathBuf> {
-    let config = crate::config::load_config(state_dir, false)?;
-    Ok(config.resolved_daemon_socket_path(state_dir))
+    Ok(crate::config::resolve_daemon_socket_path_from_config(state_dir)?)
 }
 
 /// Multi-call entry point invoked when `argv[0]` names `hogman-native-host` (or `.exe`).

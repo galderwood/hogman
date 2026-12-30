@@ -3,7 +3,6 @@
 //! `SIGHUP` / `reload_shares()` hot-reloading of Web, Folder, and Game shares
 //! (`#4393`, `#4395`, `#4402`, `#4420`).
 
-#![forbid(unsafe_code)]
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -27,9 +27,8 @@
 //!      `BlindConnectProxy`, does NOT deactivate `ManagedPenEndpoint` (`Layer0RevocationVerifier`
 //!      returns `KeepRunning`), and does NOT wipe 0600 GMK.
 
-#![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

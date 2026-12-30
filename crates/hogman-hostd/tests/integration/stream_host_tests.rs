@@ -13,7 +13,6 @@
 //! - Direct-only (`allow_relay = false`) enforcement and `AclController` live revocation
 //!   (`hogman kick` + Layer-0 gossip-in-preamble) immediate stream teardown.
 
-#![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;

@@ -613,7 +613,7 @@ fn fixture_bytes<const N: usize>(json: &str, key: &str) -> [u8; N] {
 }
 
 fn load_fixture_kem_kp() -> HybridKemKeyPair {
-    let json = include_str!("fixtures/wrapped_gmk_v2_vector.json");
+    let json = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/wrapped_gmk_v2_vector.json"));
     let wrap_alg = WrapAlg::from_u16(fixture_field(json, "wrap_alg").parse().unwrap()).unwrap();
     let dk_mlkem = fixture_bytes(json, "mlkem_dk");
     let ek_mlkem = fixture_bytes(json, "mlkem_ek");
@@ -624,7 +624,7 @@ fn load_fixture_kem_kp() -> HybridKemKeyPair {
 
 #[test]
 fn wrapped_gmk_frozen_decrypt_vector() {
-    let json = include_str!("fixtures/wrapped_gmk_v2_vector.json");
+    let json = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/wrapped_gmk_v2_vector.json"));
     let kp = load_fixture_kem_kp();
     let group_id = GroupId(fixture_bytes(json, "group_id"));
     let owner_epoch: u64 = fixture_field(json, "owner_epoch").parse().unwrap();

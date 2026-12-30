@@ -4,9 +4,8 @@
 //! Exercises both the compiled `hogman` binary and the testable `execute_*_with_io` entrypoints
 //! against `common::mock_registry::MockRegistry`.
 
-#![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use std::collections::VecDeque;
 use std::io;

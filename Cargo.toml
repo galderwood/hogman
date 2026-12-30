@@ -102,6 +102,14 @@ anyhow = "1.0.105"
 # Test & certificate generation helpers (strictly aws-lc-rs, no ring)
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 
+# Faster dev/test builds & smaller target/ across macOS, Linux, and Windows (RT-4):
+# keep file:line backtraces for workspace crates while stripping third-party DWARF.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = "symbols"
 lto = "thin"

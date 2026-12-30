@@ -2,7 +2,6 @@
 //! `AclBackedNs1Client`, live `state_rev_rx` wakeup, zero-backoff missing-grant preflight,
 //! and live `ShareCertResolver` hot-reload without restarting `hostd`.
 
-#![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

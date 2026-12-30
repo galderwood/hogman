@@ -16,7 +16,7 @@ MANIFEST="${HOGMAN_TESTS_MANIFEST:-$SCRIPT_DIR/tests.json}"
 TAIL_LINES="${HOGMAN_TEST_TAIL_LINES:-}"
 
 usage() {
-  echo "usage: deploy/run-tests.sh <pr|formal|full> [--suite <name>]... [--list] [--verbose] [--tail <N>]" >&2
+  echo "usage: deploy/run-tests.sh <pr|formal|full> [--suite <name>]... [--changed [--base <ref>]] [--list] [--verbose] [--tail <N>]" >&2
 }
 
 if [ $# -lt 1 ]; then
@@ -45,11 +45,22 @@ esac
 SUITES=()
 LIST=0
 VERBOSE=0
+CHANGED=0
+BASE_REF=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --suite)
       [ $# -ge 2 ] || { echo "run-tests: --suite requires a name" >&2; exit 2; }
       SUITES+=("$2")
+      shift 2
+      ;;
+    --changed)
+      CHANGED=1
+      shift
+      ;;
+    --base)
+      [ $# -ge 2 ] || { echo "run-tests: --base requires a git ref" >&2; exit 2; }
+      BASE_REF="$2"
       shift 2
       ;;
     --list)
@@ -81,17 +92,18 @@ command -v python3 >/dev/null 2>&1 || { echo "run-tests: python3 is required" >&
 [ -f "$MANIFEST" ] || { echo "run-tests: manifest not found: $MANIFEST" >&2; exit 1; }
 
 cd "$REPO_ROOT"
-exec python3 -I - "$MANIFEST" "$REPO_ROOT" "$TIER" "$LIST" "$VERBOSE" "$TAIL_LINES" ${SUITES[@]+"${SUITES[@]}"} <<'PY'
+exec python3 -I - "$MANIFEST" "$REPO_ROOT" "$TIER" "$LIST" "$VERBOSE" "$TAIL_LINES" "$CHANGED" "$BASE_REF" ${SUITES[@]+"${SUITES[@]}"} <<'PY'
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-manifest_path, repo_root, tier, list_only, verbose_flag, tail_arg = sys.argv[1:7]
-only = sys.argv[7:]
+manifest_path, repo_root, tier, list_only, verbose_flag, tail_arg, changed_flag, base_ref = sys.argv[1:9]
+only = sys.argv[9:]
 VALID_TIERS = ("pr", "formal", "full")
 TIER_INCLUDES = {
     "pr": ("pr",),
@@ -115,6 +127,26 @@ if tail_arg != "":
         die(f"invalid --tail value {tail_arg!r} (expected positive integer)", 2)
 
 verbose = verbose_flag == "1"
+changed_only = changed_flag == "1"
+has_nextest = shutil.which("cargo-nextest") is not None
+
+affected_info = None
+if changed_only:
+    selector_cmd = [sys.executable, "-I", os.path.join(repo_root, "deploy", "affected-crates.py"), "--format", "json"]
+    if base_ref:
+        selector_cmd.extend(["--base", base_ref])
+    sel = subprocess.run(selector_cmd, cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    if sel.returncode == 0 and sel.stdout.strip():
+        try:
+            affected_info = json.loads(sel.stdout)
+        except ValueError:
+            affected_info = {"mode": "workspace", "reason": "invalid selector JSON (fail-closed)", "crates": []}
+    else:
+        affected_info = {"mode": "workspace", "reason": f"selector failed (exit {sel.returncode}, fail-closed)", "crates": []}
+    print(
+        f"run-tests: --changed selector -> mode={affected_info.get('mode')} ({affected_info.get('reason')})",
+        flush=True,
+    )
 
 try:
     with open(manifest_path, encoding="utf-8") as fh:
@@ -182,6 +214,25 @@ for s in selected:
         continue
 
     cwd = os.path.join(repo_root, s.get("cwd") or ".")
+    cmd = list(cmd)
+
+    # Apply --changed crate scoping (RT-5/RT-13) and optional cargo-nextest (RT-13c)
+    if name in ("rust-clippy", "rust-test"):
+        if affected_info is not None:
+            mode = affected_info.get("mode")
+            if mode == "none":
+                passed += 1
+                print(f"PASS {name} (0.0s, skipped: {affected_info.get('reason')})", flush=True)
+                continue
+            if mode == "packages" and "--workspace" in cmd:
+                idx = cmd.index("--workspace")
+                pkg_flags = []
+                for c in affected_info.get("crates") or []:
+                    pkg_flags.extend(["-p", c])
+                cmd = cmd[:idx] + pkg_flags + cmd[idx + 1:]
+        if name == "rust-test" and has_nextest and cmd[:2] == ["cargo", "test"]:
+            cmd = ["cargo", "nextest", "run", "--retries", "0", "--no-tests=fail"] + cmd[2:]
+
     exe = cmd[0]
     if "/" in exe and not os.path.isabs(exe):
         exe = os.path.join(repo_root, exe)

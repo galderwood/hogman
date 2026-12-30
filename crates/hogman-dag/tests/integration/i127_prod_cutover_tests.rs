@@ -6,7 +6,6 @@
 //! - `R3-ops-2`: Owner-signed zero-CBOR `PenSlugBinding` and `DirectorySnapshot` carriage.
 //! - `L4`: Owner-signed `DirectorySnapshot.allowed_relay_urls` strict validation.
 
-#![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};

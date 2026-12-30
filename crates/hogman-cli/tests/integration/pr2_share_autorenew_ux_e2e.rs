@@ -2,9 +2,8 @@
 //! `cert_status.json`, automatic 90-day `CertGrant` issuance & renewal,
 //! handle-based `kick` / `issue-grant`, and `game connect <share>`).
 
-#![forbid(unsafe_code)]
 
-mod common;
+use crate::common;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;

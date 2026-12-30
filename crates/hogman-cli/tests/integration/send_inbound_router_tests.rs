@@ -14,7 +14,6 @@
 //! - `kick` (`RevokeDevice`) and `RotateOwner` immediately terminate active `ALPN_SEND`
 //!   connections with `SEND_CLOSE_CODE_REVOKED` and fire `on_peer_revoked` / `on_owner_rotated`.
 
-#![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;

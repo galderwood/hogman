@@ -15,7 +15,6 @@ members = [
     "crates/hogman-test-support",
     "crates/hogman-cli",
     "crates/hogman-hostd",
-    "crates/hogman-mobile",
 ]
 
 [workspace.package]
@@ -50,7 +49,7 @@ hogman-test-support = { path = "crates/hogman-test-support" }
 
 # Direct-first QUIC transport & relay (aligned 1.7.0 family, single noq stack)
 # Note: `fast-apple-datapath` is enabled strictly on `target_os = "macos"` inside `hogman-net`
-# (never iOS, avoiding private `sendmsg_x`/`recvmsg_x` symbols in `hogman-mobile`).
+# (never iOS, avoiding private `sendmsg_x`/`recvmsg_x` symbols on non-macOS Apple targets).
 iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "metrics"] }
 iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "metrics"] }
 noq = { version = "1.7.0", default-features = false, features = ["aws-lc-rs", "rustls", "runtime-tokio", "platform-verifier"] }

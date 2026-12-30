@@ -84,7 +84,6 @@ Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README
 | `crates/hogman-acme` | Library | Pure-Rust ACME DNS-01 client (`instant-acme` + `rustls` + `aws-lc-rs`), Let's Encrypt -> lazy GTS EAB failover, directory-checked ARI, atomic cert store |
 | `crates/hogman-cli` | Lib + `hogman` | Desktop client daemon, blind `CONNECT` PQ SNI-pinning proxy, live `hogman vt100` terminal console, read-only Native Messaging host, `hogman doctor`, game client, dual-signed updater |
 | `crates/hogman-hostd` | Library | Embedded host daemon & sealed `hogman hostd` library: RFC 9113 triple-lock + `Set-Cookie` guard, `cap-std` confined static folders, Direct-Only game barrier, `FROM scratch` sidecar |
-| `crates/hogman-mobile` | `staticlib` / `cdylib` / `rlib` | Single C-ABI library for iOS 17.0+ (`libhogman.a`) and Android (`libhogman.so`) VPN-free WebView isolation |
 
 All client and host code that runs on users' machines is open source in this repository. The hosted payload-blind registry and relay services are maintained separately in private operations infrastructure.
 
@@ -93,7 +92,6 @@ All client and host code that runs on users' machines is open source in this rep
 ```bash
 cargo check --workspace --all-targets
 cargo test --workspace
-cargo check -p hogman-mobile --target aarch64-apple-ios
 ```
 
 ## License

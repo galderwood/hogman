@@ -9,7 +9,7 @@ Hogman lets a private group ("pen") share HTTPS web apps, static folders, and di
 ```mermaid
 flowchart LR
     subgraph Client["Client Device (hogman)"]
-        Browser["Browser + MV3 Extension (Read-Only Native Host / PAC)\nPen Home Tab\nMobile: VPN-Free Per-Pen WebView"]
+        Browser["Browser + MV3 Extension (Read-Only Native Host / PAC)\nPen Home Tab"]
         Cli["hogman\nLazy Per-Active-Pen iroh::Endpoint\nBlind CONNECT PQ SNI Proxy\nhogman vt100 Terminal Console\nLinear Authority Log + ALPN_GAME Client"]
         Browser -->|"Per-pen 127.0.0.1 port\n16 KiB PQ CONNECT SNI"| Cli
     end
@@ -37,7 +37,7 @@ flowchart LR
 
 ### Open-Source Boundary
 
-All software that runs on users' machines, servers, browsers, and mobile devices is open source in this repository (`galderwood/hogman`). The hosted payload-blind registry, relay nodes, DNS-01 verifier, and signup service run separately.
+All software that runs on users' machines, servers, and browsers is open source in this repository (`galderwood/hogman`). The hosted payload-blind registry, relay nodes, DNS-01 verifier, and signup service run separately.
 
 | Crate | Type | Responsibility |
 |---|---|---|
@@ -46,7 +46,6 @@ All software that runs on users' machines, servers, browsers, and mobile devices
 | `crates/hogman-acme` | Library | Pure-Rust ACME DNS-01 client (`instant-acme` + `rustls` + `aws-lc-rs` + `rcgen`): single-SAN certs only, Let's Encrypt primary with lazy Google Trust Services (GTS) EAB failover, directory-checked ARI (RFC 9773) `replaces`, immediate TXT cleanup, atomic storage with NFS/SMB lockfile fallback, and deleted-share cert GC. |
 | `crates/hogman-cli` | Lib + `hogman` | Single `hogman` binary: desktop client CLI, unified background daemon (`hogman daemon`, embedding per-pen hosting), dedicated server/sidecar subcommands (`hogman hostd`), per-pen blind `CONNECT` PQ SNI-pinning proxy, per-user service manager (`launchd` / `systemd --user` / Windows Scheduled Task), live `hogman vt100` terminal console, read-only Native Messaging host, Direct-Only game client, `hogman doctor`, and dual-signed (`Ed25519` + `ML-DSA-87`) self-updater. |
 | `crates/hogman-hostd` | Library | Embedded host daemon library compiled into the single `hogman` binary (powering unified `hogman daemon` hosting as well as standalone `hogman hostd serve` and zero-internet `FROM scratch` sealed sidecar `sidecar` + `bridge`): single-SAN TLS 1.3 reverse proxy with RFC 9113 triple-lock + `Set-Cookie` guard + SSRF dial checks, `cap-std` confined static folder server, Direct-Only `ALPN_GAME` host barrier, and local-first revocation enforcement. |
-| `crates/hogman-mobile` | `staticlib` / `cdylib` / `rlib` | Single C-ABI library (`libhogman.a` for iOS 17.0+, 16 KiB-aligned `libhogman.so` for Android) powering VPN-free per-`pen_id` `WKWebView` and Android `WebView` isolation over scoped loopback blind `CONNECT` proxies. |
 
 ---
 
@@ -109,12 +108,12 @@ Each pen has a single linear signed hash chain (`seq = 1, 2, 3, ...`, where each
 
 ### 3.4 Recovery Epoch Attestations & Residual Truncation Exposure
 
-`Genesis`, `RotateOwner`, and `RotateRecoveryKey` each embed a mandatory recovery-signed `FreshnessAttestation` (carried forward into `CheckpointBlob` and `AcmeGrantProofBundle`) proving recovery-key authorization of every `(group_id, owner_epoch, recovery_epoch)` transition and Genesis anchor. `hogman-cli`, `hogman-hostd`, `hogman-mobile`, and `ns1` enforce strict `(owner_epoch, recovery_epoch)` equality and persisted monotonic `(max_attestation_owner_epoch, max_attestation_recovery_epoch)` high-water marks. Pinned freshness checks **ignore wall-clock expiry** so steady-state syncs and ACME certificate renewals keep working past 90 days without bringing the offline 24-word recovery phrase online.
+`Genesis`, `RotateOwner`, and `RotateRecoveryKey` each embed a mandatory recovery-signed `FreshnessAttestation` (carried forward into `CheckpointBlob` and `AcmeGrantProofBundle`) proving recovery-key authorization of every `(group_id, owner_epoch, recovery_epoch)` transition and Genesis anchor. `hogman-cli`, `hogman-hostd`, and `ns1` enforce strict `(owner_epoch, recovery_epoch)` equality and persisted monotonic `(max_attestation_owner_epoch, max_attestation_recovery_epoch)` high-water marks. Pinned freshness checks **ignore wall-clock expiry** so steady-state syncs and ACME certificate renewals keep working past 90 days without bringing the offline 24-word recovery phrase online.
 
 **Documented residual truncation exposure:** A compromised registry that withholds `RotateOwner(N+1)` and serves a retired epoch-`N` checkpoint or rotation chain can still present epoch `N`'s original embedded attestation to:
 1. An already-enrolled client or `hostd` that was offline across the owner rotation;
 2. `ns1` for any never-seen group, or any group between `RotateOwner(N+1)` and its first post-rotation verified `ns1` request; or
-3. A first-pin verifier whose initial pin `min_owner_epoch` is below the current epoch (for `hogman-mobile`, the first pin comes from the host-supplied `PenGenesisPin`).
+3. A first-pin verifier whose initial pin `min_owner_epoch` is below the current epoch.
 
 New joiners are protected when enrolling via an owner-signed `DoorOpenPayload` minted at the current `owner_epoch` by a non-compromised owner (which pins `owner_epoch`, `active_pk_owner`, and `owner_dir_seq` immediately during `hogman knock`).
 
@@ -252,20 +251,14 @@ For zero-network private services on Linux, see [docs/zero-network-systemd.md](z
 
 ---
 
-## 8. Mobile Core (`hogman-mobile`)
-
-`crates/hogman-mobile` compiles into a single C-ABI library (`libhogman.a` for iOS 17.0+, 16 KiB ELF-aligned `libhogman.so` for Android) with all `unsafe` code strictly confined to the FFI boundary. It provides VPN-free isolation for mobile apps by running per-`pen_id` scoped loopback blind `CONNECT` proxies paired with isolated `WKWebView` data stores (iOS) and `WebView` multi-profile proxy overrides (Android), along with foreground/background re-binding, pen switching, and quarantined remote-kick teardown.
-
----
-
-## 9. Signed Releases & Self-Updater (`install.sh`, `install.ps1`, `hogman update`)
+## 8. Signed Releases & Self-Updater (`install.sh`, `install.ps1`, `hogman update`)
 
 - **Installers (`deploy/install.sh`, `deploy/install.ps1`):** Install the single `hogman` binary into user-writable locations with zero `sudo` or UAC. Before installing, they verify the domain-separated Ed25519 release signature on `hogman-SHA256SUMS`, the dedicated Ed25519 promotion signature on `hogman-PROMOTION` (for `latest` installs), and the binary's SHA-256 digest. The installer script itself is delivered by `hogman.network`, or from the GitHub release when fetched directly, and its pinned keys can only be as trustworthy as that delivery. For independent assurance verify it first (`gh attestation verify install.sh -R galderwood/hogman`, or check its SHA-256 against the signed `hogman-SHA256SUMS`). The installers check Ed25519 only; `hogman update` enforces Ed25519 + ML-DSA-87.
 - **Self-updater (`hogman update`):** Enforces strict-AND dual signatures (`Ed25519` + FIPS 204 `ML-DSA-87`) against compiled-in release and promotion keyrings, restricts HTTPS redirects strictly to official GitHub release hosts, verifies streaming SHA-256 digests, atomically replaces `hogman` (removing any stale legacy sibling `hogman-hostd` binary only after confirming legacy per-user units are stopped), and prevents rollback or version downgrade via a `0600` monotonic release serial watermark (`<state_dir>/update_serial`) plus strict SemVer 2.0 comparison.
 
 ---
 
-## 10. Formal Verification (`formal/`)
+## 9. Formal Verification (`formal/`)
 
 The core authority log, `GMK` wrapping, 24-word recovery, theft rollback, checkpoint compaction, algorithm-floor, and DNS-scope rules are modeled in Quint at [`formal/hogman_v2.qnt`](../formal/hogman_v2.qnt) and cross-checked by Rust scenario tests in [`crates/hogman-dag/tests/quint_scenarios_tests.rs`](../crates/hogman-dag/tests/quint_scenarios_tests.rs). The specification checks five safety invariants across adversarial actors (stolen device, equivocating writer, and downgrade attacker):
 

@@ -223,6 +223,89 @@ class AffectedCratesTests(unittest.TestCase):
         )
         self.assertEqual(res["mode"], "workspace")
 
+    def test_test_support_dev_dependencies_only_guard(self) -> None:
+        # Clean: test-support and hogman-test-support strictly in dev-dependencies.
+        clean = {
+            "workspace_members": ["ops", "daemon", "ts", "cli"],
+            "packages": [
+                {"id": "ops", "name": "hogman-client-ops", "dependencies": [], "features": {"test-support": []}},
+                {"id": "daemon", "name": "hogman-daemon", "dependencies": [], "features": {"test-support": []}},
+                {"id": "ts", "name": "hogman-test-support", "dependencies": [], "features": {}},
+                {
+                    "id": "cli",
+                    "name": "hogman-cli",
+                    "dependencies": [
+                        {"name": "hogman-client-ops", "kind": None, "features": []},
+                        {"name": "hogman-daemon", "kind": None, "features": []},
+                        {"name": "hogman-client-ops", "kind": "dev", "features": ["test-support"]},
+                        {"name": "hogman-daemon", "kind": "dev", "features": ["test-support"]},
+                        {"name": "hogman-test-support", "kind": "dev", "features": []},
+                    ],
+                    "features": {},
+                },
+            ],
+        }
+        self.assertEqual(MOD.check_dev_client_isolation(clean), [])
+
+        # Violation 1: normal dep enables hogman-daemon/test-support.
+        bad_normal = {
+            "workspace_members": ["daemon", "cli"],
+            "packages": [
+                {"id": "daemon", "name": "hogman-daemon", "dependencies": [], "features": {"test-support": []}},
+                {
+                    "id": "cli",
+                    "name": "hogman-cli",
+                    "dependencies": [{"name": "hogman-daemon", "kind": None, "features": ["test-support"]}],
+                    "features": {},
+                },
+            ],
+        }
+        self.assertEqual(len(MOD.check_dev_client_isolation(bad_normal)), 1)
+
+        # Violation 2: normal dep on hogman-test-support.
+        bad_ts_crate = {
+            "workspace_members": ["ts", "cli"],
+            "packages": [
+                {"id": "ts", "name": "hogman-test-support", "dependencies": [], "features": {}},
+                {
+                    "id": "cli",
+                    "name": "hogman-cli",
+                    "dependencies": [{"name": "hogman-test-support", "kind": None, "features": []}],
+                    "features": {},
+                },
+            ],
+        }
+        self.assertEqual(len(MOD.check_dev_client_isolation(bad_ts_crate)), 1)
+
+        # Violation 3: default feature transitively enables test-support.
+        bad_default = {
+            "workspace_members": ["ops"],
+            "packages": [
+                {
+                    "id": "ops",
+                    "name": "hogman-client-ops",
+                    "dependencies": [],
+                    "features": {"default": ["test-support"], "test-support": []},
+                },
+            ],
+        }
+        self.assertEqual(len(MOD.check_dev_client_isolation(bad_default)), 1)
+
+        # Violation 4: feature forwards hogman-client-ops/test-support.
+        bad_forward = {
+            "workspace_members": ["ops", "cli"],
+            "packages": [
+                {"id": "ops", "name": "hogman-client-ops", "dependencies": [], "features": {"test-support": []}},
+                {
+                    "id": "cli",
+                    "name": "hogman-cli",
+                    "dependencies": [],
+                    "features": {"extra": ["hogman-client-ops/test-support"]},
+                },
+            ],
+        }
+        self.assertEqual(len(MOD.check_dev_client_isolation(bad_forward)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

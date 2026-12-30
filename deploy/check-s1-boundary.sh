@@ -11,8 +11,10 @@ match_forbidden_client_crate() {
     -e hogman-client-core \
     -e hogman-owner-keys \
     -e hogman-client-ops \
+    -e hogman-api-server \
     -e hogman-daemon \
-    -e hogman-tui
+    -e hogman-tui \
+    -e hogman-test-support
 }
 
 # Negative self-test: ensure the matcher actually fires on a synthetic violation.

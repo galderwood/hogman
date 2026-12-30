@@ -101,7 +101,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-cli/*|crates/hogman-client-core/*|crates/hogman-owner-keys/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-cli/*|crates/hogman-client-core/*|crates/hogman-owner-keys/*|crates/hogman-client-ops/*|crates/hogman-api-server/*|crates/hogman-daemon/*|crates/hogman-tui/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
                   run_sidecar=true
                   ;;
               esac
@@ -209,10 +209,15 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "$BASE" ] && [ "$BASE_REF" != "main" ]; then
-            sel_json="$(python3 -I deploy/affected-crates.py --commits-only --base "$BASE" --head "$TIP" --format json)"
-            echo "affected-crates decision: $sel_json"
-            scope_args="$(python3 -I deploy/affected-crates.py --commits-only --base "$BASE" --head "$TIP" --format args)"
-            [ -n "$scope_args" ] || scope_args="--workspace"
+            if git diff --name-only "$BASE...$TIP" | grep -Fx "deploy/affected-crates.py" >/dev/null; then
+              echo "affected-crates decision: full --workspace (PR modifies deploy/affected-crates.py)"
+              scope_args="--workspace"
+            else
+              sel_json="$(python3 -I deploy/affected-crates.py --commits-only --base "$BASE" --head "$TIP" --format json)"
+              echo "affected-crates decision: $sel_json"
+              scope_args="$(python3 -I deploy/affected-crates.py --commits-only --base "$BASE" --head "$TIP" --format args)"
+              [ -n "$scope_args" ] || scope_args="--workspace"
+            fi
           else
             echo "affected-crates decision: full --workspace (event=${GITHUB_EVENT_NAME:-unknown}, base_ref=${BASE_REF:-none})"
             scope_args="--workspace"
@@ -269,7 +274,7 @@ jobs:
           key: rust-win-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-win-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Test Windows crate libraries (win-proc, client-core, owner-keys, hostd, net)
+      - name: Test Windows crate libraries (win-proc, client-core, owner-keys, client-ops, api-server, daemon, tui, hostd, net)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -278,6 +283,14 @@ jobs:
           cargo test -p hogman-client-core --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-owner-keys --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-client-ops --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-api-server --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-daemon --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-tui --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-hostd --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -20,7 +20,7 @@ evidence:
 
 ## Checklist
 
-- [ ] **Docs:** `README.md` and relevant docs (`docs/architecture.md`, `browser-ext/README.md`, `mobile/*/README.md`) say what this changes, **or** it isn't user-facing because: ___
+- [ ] **Docs:** `README.md` and relevant docs (`docs/architecture.md`, `browser-ext/README.md`) say what this changes, **or** it isn't user-facing because: ___
 - [ ] **Changelog:** added a fragment in `changelog.d/` (or `CHANGELOG.md` under Unreleased), or not user-facing.
 - [ ] **Security-relevant?** Then it names the standard it follows (OWASP, TUF, SLSA, CIS, RFC…) and has a dedicated security review.
 - [ ] Local PR gate passes (`deploy/run-tests.sh pr`), and any test consolidation is a pure move (before/after counts recorded; `@swinherd` sign-off for any deleted/ignored test).

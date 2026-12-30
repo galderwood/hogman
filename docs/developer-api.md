@@ -456,7 +456,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 - `allow_dial_relay` (optional `bool`, default `false`): fail-closed opt-in allowing `allow_relay: true` requests on `dial.sock`.
 - Bad permissions (anything wider than `0600`/`0400`), symlinks, invalid JSON, unknown fields, or invalid entries fail closed with both sockets disabled (and never break normal daemon sync or `hogman kick`).
 - Both sockets live in the isolated `0700` `<state_dir>/api/` directory and are replaced via `0600` atomic rename on daemon restart, so mounting `<state_dir>/api:/run/hogman-api:ro` into a trusted same-UID Linux container survives daemon restarts without exposing keys or state files.
-  - **Security warning (`api.sock` + `dial.sock` co-location):** mounting `<state_dir>/api/` exposes **both** `api.sock` **and** `dial.sock` whenever `allowed_dial_services` is configured, granting the container stream egress to every service in `allowed_dial_services` across every allowed pen. **Never** mount `<state_dir>/api/` into sealed or prompt-injectable containers; instead, bind-mount a dedicated per-agent `:ro` directory containing only that agent's static `bind_unix` socket(s) (see `deploy/sidecar/compose.sealed-agent.yml`).
+  - **Security warning (`api.sock` + `dial.sock` co-location):** mounting `<state_dir>/api/` exposes **both** `api.sock` **and** `dial.sock` whenever `allowed_dial_services` is configured, granting the container stream egress to every service in `allowed_dial_services` across every allowed pen. **Never** mount `<state_dir>/api/` into sealed or prompt-injectable containers; instead, bind-mount a dedicated per-agent `:ro` directory containing only that agent's static `bind_unix` socket(s).
 - Every connection is verified with Unix `SO_PEERCRED` UID equality (permitting Linux cross-PID-namespace `pid == 0` on matching UID).
 
 ### Endpoints
@@ -561,7 +561,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 - **Connection pool isolation:** QUIC connections are pooled per pen by `(peer_id, service, allow_relay)` (cap `64` per pen, LRU-idle eviction only among idle slots, `5 min` idle close; if all 64 slots are busy, an uncached one-shot connection is opened). Two services with different `allow_relay` policies on the same host never share or poison a pooled QUIC connection.
 - **Bounds:** `32` concurrent handshakes (`5 s` request read timeout), `256` global active streams, `32` active streams per `peer_id`, `128`-burst / `100/sec` global token bucket, single-flight per-key connects (`16` waiters/peer; one caller's short `timeout_ms` never aborts another caller's holepunch).
 - **Immediate revocation teardown:** `hogman kick`, `hogman server disable`, pen revocation, or direct-path loss aborts both in-flight connects and active spliced streams immediately.
-- **Sealed agent boundary:** never mount `<state_dir>/api/` (`api.sock` or `dial.sock`) into untrusted or prompt-injectable containers; use per-agent static `bind_unix` sockets instead (see `deploy/sidecar/compose.sealed-agent.yml`).
+- **Sealed agent boundary:** never mount `<state_dir>/api/` (`api.sock` or `dial.sock`) into untrusted or prompt-injectable containers; use per-agent static `bind_unix` sockets instead.
 
 ### Coalescing-safe stdlib client helpers
 

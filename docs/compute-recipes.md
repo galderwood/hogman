@@ -312,80 +312,10 @@ Run `hogman apply hogman.toml` on each machine. The MCP server receives `X-Hogma
 
 ---
 
-## 6. Sealed Headless GPU Worker (Zero `GMK`)
+## 6. OS Support & Threat-Model Boundaries
 
-Use [`deploy/sidecar/compose.sealed-worker.yml`](../deploy/sidecar/compose.sealed-worker.yml)
-to run an inference worker with `network_mode: none` and a `GMK`-free `hogman-hostd sidecar`
-(works on both Linux and macOS Docker Desktop / OrbStack / Colima):
-
-1. Provision `hostd.json` (with `"sealed_sidecar": true`), `secrets/hostd_key` (`0400`, owned by
-   `65532:65532`), and `streams.json` (`0600`, targeting `"/run/hogman-in/worker.sock"`).
-2. Start the stack:
-   ```bash
-   docker compose -f deploy/sidecar/compose.sealed-worker.yml up -d
-   ```
-3. Publish (or re-publish after a `gmk_epoch` rotation) the sidecar's stream discovery catalog
-   from your enrolled operator workstation without ever copying `GMK` onto the worker:
-   ```bash
-   hogman hostd publish-shares \
-     --config ./hostd.json \
-     --key-file ./secrets/hostd_key \
-     --streams-file ./streams.json
-   ```
-4. To update `streams.json` live without restarting `hogman-sidecar`, update the file and send
-   `SIGHUP` to the `hogman-sidecar` container (`docker compose ... kill -s HUP hogman-sidecar`).
-
----
-
-## 7. Sealed No-Internet Coding Agent (Linux Only)
-
-Use [`deploy/sidecar/compose.sealed-agent.yml`](../deploy/sidecar/compose.sealed-agent.yml)
-to confine a prompt-injectable coding agent inside `network_mode: none` while giving it access
-ONLY to explicitly bound `--http` Unix sockets (direct internet/LAN egress fails with
-`ENETUNREACH`; the agent can still send data to the explicitly allowed worker service):
-
-```bash
-# 1. Create a per-agent 0700 host directory and apply a persistent `http = true` Unix dial:
-install -d -m 0700 /run/hogman-out/agent
-cat > agent-dial.toml <<'EOF'
-version = 1
-
-[pens.lab.dials.ollama]
-service = "ollama"
-peer = "<worker-peer-id>"
-bind_unix = "/run/hogman-out/agent/ollama.sock"
-http = true
-EOF
-hogman apply agent-dial.toml
-
-# 2. Launch the sealed agent + reverse hogman-bridge (put HOGMAN_UID/HOGMAN_GID in .env
-#    or pass in the environment; avoid UID=..., which is read-only in bash/zsh):
-HOGMAN_UID=$(id -u) HOGMAN_GID=$(id -g) \
-  docker compose -f deploy/sidecar/compose.sealed-agent.yml up -d
-```
-
-Security boundaries:
-- The host directory `/run/hogman-out/agent` is mounted strictly **`:ro`** into
-  `hogman-bridge` (Linux permits `connect(2)` on read-only `S_IFSOCK` inodes), and `agent`
-  never mounts the directory at all.
-- **Never** mount `~/.hogman` or `<state_dir>/api/` into a sealed agent container.
-- Inside `agent`, any attempt to reach the internet or LAN fails immediately with
-  `ENETUNREACH`; only `http://127.0.0.1:11434` reaches the host's `http = true` Unix dial.
-- On every connection, `hogman-bridge` verifies the target socket atomically on Linux via
-  `O_PATH | O_NOFOLLOW` + `fstat` + `/proc/self/fd/<fd>` + `SO_PEERCRED` exact UID matching
-  (rejecting UIDs `0`, `65534`, and `4294967295` fail-closed).
-
----
-
-## 8. OS Support & Threat-Model Boundaries
-
-- **Linux:** Full support (workstation daemon, native inference, `compose.sealed-worker.yml`,
-  `compose.sealed-agent.yml`, kernel-atomic `O_PATH | O_NOFOLLOW` `hogman-bridge`).
-- **macOS:** Full workstation daemon, native Metal inference, and inbound
-  `compose.sealed-worker.yml` (Docker Desktop / OrbStack / Colima). Outbound
-  `compose.sealed-agent.yml` is Linux-only because Unix sockets and `SO_PEERCRED` do not cross
-  the macOS host <-> Linux VM boundary.
-- **Windows:** `hogman listen` / `dial` and `hogman-bridge` require Unix (`#[cfg(unix)]`). On
-  Windows GPU hosts, run inside WSL2 Linux (full CUDA, Unix domain sockets, and Docker).
+- **Linux:** Full support (workstation daemon, native inference, systemd zero-network Unix domain socket services).
+- **macOS:** Full workstation daemon and native Metal inference.
+- **Windows:** Full workstation daemon (`hogman listen` / `hogman connect` over TCP loopback and Named Pipes); Unix domain socket targets require Linux/macOS or WSL2.
 - **Plaintext on executing host:** Hogman protects transit against ISPs, relays, and
   non-members; the executing compute host always observes plaintext inputs and outputs.

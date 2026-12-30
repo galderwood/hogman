@@ -723,7 +723,6 @@ pub async fn execute_share_publish(
             target,
             direct_only: false,
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: ctx.allow_insecure_http,
@@ -733,12 +732,11 @@ pub async fn execute_share_publish(
     {
         Ok(out) => {
             let log_msg = format!(
-                "Published '{}' -> {} (seq={}, synced={}, hostd_signaled={}).",
+                "Published '{}' -> {} (seq={}, synced={}).",
                 sanitize_single_line(&out.slug),
                 sanitize_single_line(&out.url),
                 out.shares_seq,
                 out.registry_synced,
-                out.hostd_signaled
             );
             let mut logs = vec![(LogLevel::Ok, log_msg)];
             if emit_ct_notice && out.kind.requires_cert_grant() {
@@ -785,7 +783,6 @@ pub async fn execute_share_remove(
         &pen_target,
         &slug,
         None,
-        None,
         false,
         ctx.allow_insecure_http,
     )
@@ -793,12 +790,11 @@ pub async fn execute_share_remove(
     {
         Ok(out) => {
             let log_msg = format!(
-                "Removed share '{}' ({}) (seq={}, synced={}, hostd_signaled={}).",
+                "Removed share '{}' ({}) (seq={}, synced={}).",
                 sanitize_single_line(&out.slug),
                 sanitize_single_line(&out.fqdn),
                 out.shares_seq,
                 out.registry_synced,
-                out.hostd_signaled
             );
             ActionReport {
                 logs: vec![(LogLevel::Ok, log_msg)],

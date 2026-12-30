@@ -45,7 +45,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
-use crate::sidecar::{unix_o_nofollow, unix_o_nonblock};
+use crate::unix_sock::{unix_o_nofollow, unix_o_nonblock};
 use crate::{HostdError, Result};
 
 /// Maximum symlink hops permitted while walking intra-folder relative symlinks on Unix.

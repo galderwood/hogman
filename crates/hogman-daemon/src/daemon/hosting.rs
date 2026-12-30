@@ -32,7 +32,6 @@ use hogman_hostd::config::{
 };
 use hogman_hostd::game_host::GameListenerSpec;
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy, unmap_ip};
 use hogman_hostd::stream_host::StreamServiceSpec;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
@@ -339,7 +338,6 @@ fn load_local_opt_in_streams(
         pen_apex,
         UpstreamPolicy::default(),
         dial_guard,
-        false,
     )?)
 }
 
@@ -630,8 +628,6 @@ impl DaemonInner {
         HostdConfig {
             group_id: rec.group_id,
             pen_apex: rec.pen_apex.clone(),
-            host_secret_key_hex: String::new(),
-            host_secret_key_file: None,
             pinned_genesis_hash: Some(rec.genesis_hash),
             pinned_pk_owner: Some(rec.genesis_pk_owner),
             min_owner_epoch: rec.min_owner_epoch.max(rec.owner_epoch).max(1),
@@ -640,20 +636,13 @@ impl DaemonInner {
                 && rec.allowed_relay_urls.is_empty(),
             allow_insecure_http: effective_allow_insecure_http,
             bind_addrs: self.config.bind_addrs.clone(),
-            authority_log_path: None,
             acme_storage_dir: Some(acme_storage_dir),
             acme,
             pen_slug_binding,
             admission_voucher,
-            registry_watch: None,
-            ca_bundle: CaBundleConfig::default(),
-            sealed_sidecar: false,
             upstream_policy: UpstreamPolicy::default(),
             shares: Vec::new(),
-            config_path: None,
             shares_file: Some(shares_path),
-            streams_file: None,
-            pid_file: None,
             cert_status_file: Some(cert_status_path),
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
             max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
@@ -1035,7 +1024,6 @@ impl DaemonInner {
                 &pen_apex,
                 UpstreamPolicy::default(),
                 &candidate_dial_guard,
-                false,
             )?;
             let mut listener_slugs = std::collections::HashSet::with_capacity(
                 validated_streams.len() + validated_games.len(),
@@ -1557,10 +1545,12 @@ impl DaemonInner {
             }
         }
 
-        let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+        let mut opts = EmbeddedHostdOptions::new(
+            Arc::clone(&endpoint),
+            Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()),
+        );
         opts.dial_guard = self.dial_guard.clone();
         opts.inbound_runtime = self.inbound_runtime_handle();
-        opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()));
         opts.stream_registry = Some(Arc::clone(&stream_registry));
         opts.game_registry = Some(Arc::clone(&game_registry));
         opts.external_inbound_router = true;

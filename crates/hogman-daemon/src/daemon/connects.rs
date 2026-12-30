@@ -28,7 +28,7 @@ use hogman_hostd::config::{
     read_strict_owner_file, read_strict_owner_file_optional, write_strict_owner_file,
 };
 #[cfg(unix)]
-use hogman_hostd::sidecar::validate_unix_socket_path;
+use hogman_hostd::unix_sock::validate_unix_socket_path;
 #[cfg(unix)]
 use hogman_hostd::ssrf::ForbiddenUnixPathGuard;
 use hogman_hostd::ssrf::{DialGuard, unmap_ip};

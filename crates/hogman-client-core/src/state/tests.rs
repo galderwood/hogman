@@ -65,7 +65,6 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         pen_slug_binding: None,
         admission_voucher: None,
         freshness_attestation: None,
-        hostd_config_path: None,
         status: PenLifecycleStatus::Active,
         directory: Some(DirectorySnapshot {
             pen_name: "My Farm".to_string(),

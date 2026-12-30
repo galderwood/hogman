@@ -1,6 +1,5 @@
-//! Phase 0 validation, `hostd.json` / standalone `<pid_file>.mode.json` inspection,
-//! desired-state synthesis, diff computation, 3-trigger elevation gate (`E1`–`E3`),
-//! and human-readable plan rendering for `hogman apply`.
+//! Phase 0 validation, desired-state synthesis, diff computation, 3-trigger elevation gate
+//! (`E1`–`E3`), and human-readable plan rendering for `hogman apply`.
 
 #![forbid(unsafe_code)]
 
@@ -15,10 +14,10 @@ use hogman_dag::{
     HOST_SHARES_MAX_ENTRIES, HostShareEntry, HostSharesPayload,
 };
 use hogman_hostd::config::{
-    HostdConfig, HostdRuntimeModeFile, LocalAllowedPeers, LocalShareKind, LocalShareSpec,
-    LocalSharesFile, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES,
-    MAX_LOCAL_STREAMS_FILE_BYTES, MAX_PERSISTENT_STREAMS_PER_PEN, TargetValidationPolicy,
-    UpstreamTarget, parse_spki_sha256_pin, validate_folder_target, validate_web_target,
+    LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
+    LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES, MAX_LOCAL_STREAMS_FILE_BYTES,
+    MAX_PERSISTENT_STREAMS_PER_PEN, TargetValidationPolicy, parse_spki_sha256_pin,
+    validate_folder_target, validate_web_target,
 };
 use hogman_hostd::ssrf::{DialGuard, unmap_ip};
 use hogman_net::stream::validate_stream_service_slug;
@@ -29,11 +28,9 @@ use crate::daemon::{
     ConnectBindTarget, LocalConnectSpec, LocalConnectsFile, MAX_LOCAL_CONNECTS_FILE_BYTES,
     MAX_PERSISTENT_CONNECTS_PER_PEN, MAX_PERSISTENT_CONNECTS_TOTAL, default_connects_file_path,
 };
-#[cfg(unix)]
-use crate::ops::{StandaloneHostdStatus, probe_standalone_hostd_live};
 use crate::ops::{
-    build_merged_host_share_entries, default_cert_status_path, default_hostd_pid_path,
-    default_shares_file_path, default_streams_file_path, load_local_shares_file_optional,
+    build_merged_host_share_entries, default_cert_status_path, default_shares_file_path,
+    default_streams_file_path, load_local_shares_file_optional,
 };
 use crate::state::{PenClientRecord, pen_has_local_owner_custody};
 
@@ -41,137 +38,6 @@ use super::schema::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
     ShareManifestEntry, validate_manifest_absolute_path,
 };
-
-/// Effective `hostd.json` + standalone `<pid_file>.mode.json` observations for one pen.
-#[derive(Debug, Clone)]
-pub(crate) struct PenHostdInspection {
-    pub(crate) hostd_json_sealed_sidecar: bool,
-    pub(crate) hostd_json_inline_shares: bool,
-    pub(crate) hostd_json_inline_unix_shares: bool,
-    pub(crate) hostd_json_path: Option<PathBuf>,
-    pub(crate) standalone_hostd: Option<StandaloneHostdInspection>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct StandaloneHostdInspection {
-    pub(crate) pid: u32,
-    pub(crate) pid_path: PathBuf,
-    pub(crate) mode_path: PathBuf,
-    pub(crate) mode: Result<HostdRuntimeModeFile, String>,
-}
-
-/// Inspects `hostd.json` (`rec.hostd_config_path`, `<state_dir>/hostd.json`,
-/// `<pen_dir>/hostd.json`) and, on Unix when `ipc_active == false`, probes standalone
-/// `hostd.pid` + `<pid_file>.lock` and reads `<pid_file>.mode.json` (`@swinherd` `#6211`).
-///
-/// Never consults `HOGMAN_SEALED_SIDECAR`.
-pub(crate) fn inspect_pen_hostd_constraints(
-    state_dir: &Path,
-    rec: &PenClientRecord,
-    ipc_active: bool,
-) -> anyhow::Result<PenHostdInspection> {
-    let pen_dir = state_dir.join("pens").join(rec.group_id.to_hex());
-    let mut cfg_candidates: Vec<PathBuf> = Vec::new();
-    if let Some(ref custom) = rec.hostd_config_path {
-        cfg_candidates.push(custom.clone());
-    }
-    let state_hostd = state_dir.join("hostd.json");
-    if !cfg_candidates.contains(&state_hostd) {
-        cfg_candidates.push(state_hostd);
-    }
-    let pen_hostd = pen_dir.join("hostd.json");
-    if !cfg_candidates.contains(&pen_hostd) {
-        cfg_candidates.push(pen_hostd);
-    }
-
-    let mut hostd_json_sealed_sidecar = false;
-    let mut hostd_json_inline_shares = false;
-    let mut hostd_json_inline_unix_shares = false;
-    let mut hostd_json_path = None;
-    let mut pid_candidates: Vec<PathBuf> = Vec::new();
-
-    for cfg_path in cfg_candidates {
-        match std::fs::symlink_metadata(&cfg_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                bail!(
-                    "failed inspecting hostd config {} for pen '{}': {err}",
-                    cfg_path.display(),
-                    rec.pen_slug
-                );
-            }
-            Ok(_) => {}
-        }
-        let cfg = HostdConfig::load_from_file_unvalidated(&cfg_path).map_err(|err| {
-            anyhow::anyhow!(
-                "failed loading hostd config {} for pen '{}': {err}",
-                cfg_path.display(),
-                rec.pen_slug
-            )
-        })?;
-        if cfg.group_id != rec.group_id {
-            continue;
-        }
-        hostd_json_path = Some(cfg_path);
-        if cfg.sealed_sidecar {
-            hostd_json_sealed_sidecar = true;
-        }
-        if !cfg.shares.is_empty() {
-            hostd_json_inline_shares = true;
-            if cfg
-                .shares
-                .iter()
-                .any(|s| matches!(s.target, UpstreamTarget::UnixSocket { .. }))
-            {
-                hostd_json_inline_unix_shares = true;
-            }
-        }
-        if let Some(pid_p) = cfg.effective_pid_file()
-            && !pid_candidates.contains(&pid_p)
-        {
-            pid_candidates.push(pid_p);
-        }
-    }
-
-    let default_pid = default_hostd_pid_path(&default_shares_file_path(state_dir, &rec.group_id));
-    if !pid_candidates.contains(&default_pid) {
-        pid_candidates.push(default_pid);
-    }
-
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut standalone_hostd = None;
-    #[cfg(unix)]
-    if !ipc_active {
-        for pid_path in pid_candidates {
-            if let StandaloneHostdStatus::Running {
-                pid,
-                pid_path,
-                mode_path,
-            } = probe_standalone_hostd_live(&pid_path)?
-            {
-                let mode =
-                    HostdRuntimeModeFile::load_from_file(&mode_path).map_err(|err| err.to_string());
-                standalone_hostd = Some(StandaloneHostdInspection {
-                    pid,
-                    pid_path,
-                    mode_path,
-                    mode,
-                });
-                break;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (ipc_active, pid_candidates);
-
-    Ok(PenHostdInspection {
-        hostd_json_sealed_sidecar,
-        hostd_json_inline_shares,
-        hostd_json_inline_unix_shares,
-        hostd_json_path,
-        standalone_hostd,
-    })
-}
 
 /// Validates platform-specific Phase 0 restrictions (`#[cfg(not(unix))]` / Windows).
 ///
@@ -294,7 +160,6 @@ pub struct PenPlan {
     pub diff_items: Vec<PlanDiffItem>,
     pub elevations: Vec<ElevationItem>,
     pub info_highlights: Vec<String>,
-    pub(crate) standalone_hostd: Option<StandaloneHostdInspection>,
 }
 
 impl PenPlan {
@@ -367,8 +232,8 @@ pub(crate) fn select_target_pens(
     Ok(selected)
 }
 
-/// Synthesizes and fully validates the Phase 0 desired state, diffs, elevations (`E1`–`E3`),
-/// and `hostd.json` / standalone mode gates for one pen.
+/// Synthesizes and fully validates the Phase 0 desired state, diffs, and elevations (`E1`–`E3`)
+/// for one pen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_and_validate_pen_plan(
     state_dir: &Path,
@@ -376,7 +241,6 @@ pub(crate) fn build_and_validate_pen_plan(
     authority_state: &AuthorityState,
     pen_manifest: &PenManifest,
     prune: bool,
-    ipc_active: bool,
     other_pens_connect_binds: &HashSet<ConnectBindTarget>,
     other_pens_connect_count: usize,
 ) -> anyhow::Result<PenPlan> {
@@ -388,7 +252,6 @@ pub(crate) fn build_and_validate_pen_plan(
     let shares_path = default_shares_file_path(state_dir, &group_id);
     let streams_path = default_streams_file_path(state_dir, &group_id);
     let connects_path = default_connects_file_path(state_dir, &group_id);
-    let pid_path = default_hostd_pid_path(&shares_path);
     let cert_status_path = default_cert_status_path(&shares_path);
 
     let existing_shares_file = load_local_shares_file_optional(&shares_path)?
@@ -556,7 +419,6 @@ pub(crate) fn build_and_validate_pen_plan(
         &pen_apex,
         hogman_hostd::ssrf::UpstreamPolicy::default(),
         &temp_dial_guard,
-        false,
     )?;
     let streams_json_len = serde_json::to_vec_pretty(&desired_streams_file)?.len() as u64;
     if streams_json_len > MAX_LOCAL_STREAMS_FILE_BYTES {
@@ -567,7 +429,7 @@ pub(crate) fn build_and_validate_pen_plan(
 
     // 5. Build TargetValidationPolicy and validate/synthesize manifest Web/Folder shares.
     let mut forbidden_folder_roots = vec![state_dir.to_path_buf(), state_dir.join("keys")];
-    for file_path in [&shares_path, &cert_status_path, &pid_path] {
+    for file_path in [&shares_path, &cert_status_path] {
         if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             forbidden_folder_roots.push(parent.to_path_buf());
         }
@@ -927,62 +789,6 @@ pub(crate) fn build_and_validate_pen_plan(
         !(pinned_same_epoch && cached_entries.is_some_and(|e| e == &desired_host_entries))
     };
 
-    // 9. Standalone hogman-hostd effective mode file & hostd.json gate (`@swinherd` `#6211`).
-    let hostd_inspection = inspect_pen_hostd_constraints(state_dir, rec, ipc_active)?;
-    let shares_or_listeners_changed =
-        shares_changed || streams_changed || published_metadata_changed;
-
-    if let Some(ref live) = hostd_inspection.standalone_hostd {
-        match &live.mode {
-            Err(reason) => {
-                if shares_or_listeners_changed {
-                    bail!(
-                        "pen '{pen_slug}': standalone hogman-hostd is running (PID {}) but effective runtime mode file '{}' is missing or unreadable ({reason}); refusing shares/listeners changes (connects-only changes are still allowed)",
-                        live.pid,
-                        live.mode_path.display()
-                    );
-                }
-            }
-            Ok(mode) if mode.sealed_sidecar => {
-                enforce_sealed_sidecar_rejections(
-                    &pen_slug,
-                    &desired_shares_file,
-                    &desired_streams_file,
-                    &format!(
-                        "standalone hogman-hostd mode file '{}'",
-                        live.mode_path.display()
-                    ),
-                )?;
-            }
-            Ok(_) => {}
-        }
-    }
-    if hostd_inspection.hostd_json_sealed_sidecar {
-        let src = hostd_inspection
-            .hostd_json_path
-            .as_ref()
-            .map(|p| format!("hostd config '{}'", p.display()))
-            .unwrap_or_else(|| "hostd.json".to_owned());
-        enforce_sealed_sidecar_rejections(
-            &pen_slug,
-            &desired_shares_file,
-            &desired_streams_file,
-            &src,
-        )?;
-    }
-    if (hostd_inspection.hostd_json_inline_unix_shares || hostd_inspection.hostd_json_inline_shares)
-        && (!desired_shares_file.shares.is_empty() || shares_changed)
-    {
-        let cfg_disp = hostd_inspection
-            .hostd_json_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "hostd.json".to_owned());
-        bail!(
-            "pen '{pen_slug}': '{cfg_disp}' defines inline shares (such as UnixSocket shares) that hogman.toml / hogman apply cannot manage cleanly"
-        );
-    }
-
     drop(temp_unix_guards);
     Ok(PenPlan {
         pen_slug,
@@ -1003,31 +809,7 @@ pub(crate) fn build_and_validate_pen_plan(
         diff_items,
         elevations,
         info_highlights,
-        standalone_hostd: hostd_inspection.standalone_hostd,
     })
-}
-
-fn enforce_sealed_sidecar_rejections(
-    pen_slug: &str,
-    shares: &LocalSharesFile,
-    streams: &LocalStreamsFile,
-    source_desc: &str,
-) -> anyhow::Result<()> {
-    if let Some(first_share) = shares.shares.first() {
-        bail!(
-            "pen '{pen_slug}': {source_desc} has sealed_sidecar = true; web/folder share '{}' is forbidden in sealed sidecar mode",
-            first_share.slug
-        );
-    }
-    for stream in &streams.streams {
-        if let Some(tcp) = stream.target_tcp {
-            bail!(
-                "pen '{pen_slug}': {source_desc} has sealed_sidecar = true; TCP/UDP-target listener '{}' ({tcp}) is forbidden in sealed sidecar mode (only Unix socket targets are permitted)",
-                stream.service
-            );
-        }
-    }
-    Ok(())
 }
 
 fn synthesize_share_spec(
@@ -1305,7 +1087,7 @@ pub(crate) fn validate_persist_connect_unix_bind_target(
 ) -> anyhow::Result<PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    use hogman_hostd::sidecar::{
+    use hogman_hostd::unix_sock::{
         UnixSocketAccessMode, validate_unix_socket_path, verify_unix_socket_parent_nofollow,
     };
 

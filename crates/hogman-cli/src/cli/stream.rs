@@ -574,20 +574,6 @@ fn build_standalone_dial_guard(
     guard
 }
 
-fn build_standalone_registry_http_client(
-    state_dir: &Path,
-    registry_url: &url::Url,
-    allow_insecure_http: bool,
-) -> anyhow::Result<reqwest::Client> {
-    let proxy = crate::config::load_configured_proxy(state_dir, allow_insecure_http)?;
-    let builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(!allow_insecure_http);
-    let builder = crate::config::apply_proxy_for_upstream(builder, registry_url, proxy.as_ref())?;
-    Ok(builder.build()?)
-}
-
 fn verify_pen_active_and_load_state(
     store: &mut crate::state::ClientStore,
     pen_slug: &str,
@@ -948,30 +934,32 @@ async fn run_listen_remove(
 }
 
 pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Result<()> {
-    use hogman_dag::derive_pen_transport_key;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use hogman_dag::{Ed25519SecretKey, derive_pen_transport_key};
     use hogman_dag::names::{ShareLabel, validate_share_slug};
-    use hogman_hostd::acl::spawn_registry_watch_loop;
     use hogman_hostd::config::{
-        DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig,
-        LocalStreamSpec, RegistryWatchConfig,
+        DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig, LocalStreamSpec,
     };
     use hogman_hostd::game_host::{GameHostRegistry, GameListenerSpec};
     use hogman_hostd::http_proxy::ShareCertResolver;
-    use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
     use hogman_hostd::stream_host::{StreamHostRegistry, StreamServiceSpec, StreamTarget};
     use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+    use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
     use crate::daemon::{
-        DaemonIpcRequest, DaemonLockGuard, connect_stream_listen_via_daemon_ipc,
-        default_ipc_socket_path, is_ipc_endpoint_present, reload_streams_via_daemon_ipc,
+        DaemonIpcRequest, DaemonLockGuard, PenSseWatchParams,
+        connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
+        reload_streams_via_daemon_ipc, spawn_pen_sse_watcher,
     };
     use crate::ops::{
         PublishHostStreamRequest, parse_pen_target, publish_host_stream_service,
-        restore_host_streams_file,
+        restore_host_streams_file, sync_authority_state_from_registry,
     };
+    use crate::registry_client::RegistryClient;
     use crate::state::{ClientStore, open_hot_keychain, validate_control_plane_url};
 
     let ListenArgs {
@@ -1238,7 +1226,6 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     };
 
     // Standalone `--temp` mode: daemon is NOT running and we hold `daemon.lock`.
-    crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
     for relay in &rec.allowed_relay_urls {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
     }
@@ -1319,8 +1306,6 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     let hostd_cfg = HostdConfig {
         group_id: rec.group_id,
         pen_apex: rec.pen_apex.clone(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(rec.genesis_hash),
         pinned_pk_owner: Some(rec.genesis_pk_owner),
         min_owner_epoch: rec.min_owner_epoch.max(rec.owner_epoch).max(1),
@@ -1328,20 +1313,13 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         allow_relay_disabled: rec.allowed_relay_urls.is_empty(),
         allow_insecure_http: ctx.allow_insecure_http,
         bind_addrs: Vec::new(),
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: rec.pen_slug_binding.clone(),
         admission_voucher: rec.admission_voucher.clone(),
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
-        config_path: None,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
         max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
@@ -1349,9 +1327,11 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         http_header_timeout_ms: 10_000,
     };
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let initial_head_seq = state.head_seq();
+    let sk_for_sse = Ed25519SecretKey::from_bytes(*sk_transport.as_bytes());
+    let sk_for_sync = Ed25519SecretKey::from_bytes(*sk_transport.as_bytes());
+    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint), sk_transport);
     opts.dial_guard = dial_guard;
-    opts.host_secret_key = Some(sk_transport);
     opts.stream_registry = Some(Arc::clone(&stream_registry));
     opts.game_registry = Some(Arc::clone(&game_registry));
 
@@ -1368,30 +1348,102 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         };
 
     let host_cancel = CancellationToken::new();
-    let watch_cfg = RegistryWatchConfig {
-        registry_url: rec.registry_url.clone(),
-        initial_backoff_ms: 1_000,
-        max_backoff_ms: 30_000,
-        allow_insecure_http: ctx.allow_insecure_http,
-    };
-    let watch_handle = match build_standalone_registry_http_client(
-        &ctx.state_dir,
-        &rec.registry_url,
-        ctx.allow_insecure_http,
-    ) {
-        Ok(http_client) => Some(spawn_registry_watch_loop(
-            Arc::clone(server.acl()),
-            watch_cfg,
-            http_client,
-            host_cancel.clone(),
-        )),
+    let proxy = match crate::config::load_configured_proxy(&ctx.state_dir, ctx.allow_insecure_http)
+    {
+        Ok(p) => p,
         Err(err) => {
             drop(stream_reg_guard);
             drop(game_reg_guard);
             endpoint.shutdown().await;
             drop(standalone_lock);
-            return Err(err);
+            return Err(err.into());
         }
+    };
+    let reg_client = match RegistryClient::new_with_proxy(
+        rec.registry_url.clone(),
+        ctx.allow_insecure_http,
+        proxy.as_ref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            drop(stream_reg_guard);
+            drop(game_reg_guard);
+            endpoint.shutdown().await;
+            drop(standalone_lock);
+            return Err(err.into());
+        }
+    };
+
+    let head_seq = Arc::new(AtomicU64::new(initial_head_seq));
+    let sync_notify = Arc::new(Notify::new());
+    let sse_handle = spawn_pen_sse_watcher(PenSseWatchParams {
+        group_id: rec.group_id,
+        registry_url: rec.registry_url.clone(),
+        proxy,
+        sk_transport: sk_for_sse,
+        head_seq: Arc::clone(&head_seq),
+        sync_notify: Arc::clone(&sync_notify),
+        allow_insecure_http: ctx.allow_insecure_http,
+        initial_backoff: Duration::from_secs(1),
+        max_backoff: Duration::from_secs(30),
+        cancel: host_cancel.clone(),
+    });
+    let sync_handle = {
+        let state_dir = ctx.state_dir.clone();
+        let group_id = rec.group_id;
+        let own_pk = rec.device_pubkey;
+        let acl = Arc::clone(server.acl());
+        let head_seq = Arc::clone(&head_seq);
+        let sync_notify = Arc::clone(&sync_notify);
+        let sync_cancel = host_cancel.clone();
+        let reg_cancel_for_sync = reg_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sync_cancel.cancelled() => break,
+                    _ = sync_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                if sync_cancel.is_cancelled() {
+                    break;
+                }
+                let Ok(mut watch_store) = ClientStore::open(state_dir.clone()) else {
+                    continue;
+                };
+                match sync_authority_state_from_registry(
+                    &mut watch_store,
+                    &reg_client,
+                    &sk_for_sync,
+                    &group_id,
+                )
+                .await
+                {
+                    Ok((latest_state, _)) => {
+                        head_seq.store(latest_state.head_seq(), Ordering::SeqCst);
+                        let should_stop = latest_state.is_frozen()
+                            || latest_state.is_pending_delete()
+                            || !latest_state.is_host_active(&own_pk);
+                        let _ = acl
+                            .replace_verified_authority_state(
+                                latest_state,
+                                std::collections::BTreeMap::new(),
+                            )
+                            .await;
+                        if should_stop {
+                            reg_cancel_for_sync.cancel();
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "standalone listener registry sync tick failed; retrying"
+                        );
+                    }
+                }
+            }
+        })
     };
 
     let run_srv = Arc::clone(&server);
@@ -1428,9 +1480,8 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     host_cancel.cancel();
     drop(stream_reg_guard);
     drop(game_reg_guard);
-    if let Some(h) = watch_handle {
-        h.abort();
-    }
+    sse_handle.abort();
+    sync_handle.abort();
     if tokio::time::timeout(Duration::from_secs(3), &mut server_task)
         .await
         .is_err()
@@ -2044,7 +2095,6 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
         };
 
         // Standalone ALPN_GAME mode.
-        crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
         for relay in &rec.allowed_relay_urls {
             validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
         }
@@ -2281,7 +2331,6 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
     };
 
     // Standalone ALPN_STREAM mode: daemon is NOT running and we hold `daemon.lock`.
-    crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
     for relay in &rec.allowed_relay_urls {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
     }
@@ -3273,7 +3322,6 @@ response_header_timeout_secs = 300
                     "pens.example",
                     hogman_hostd::ssrf::UpstreamPolicy::default(),
                     &dg,
-                    false,
                 )
                 .is_ok()
         );
@@ -3291,7 +3339,6 @@ response_header_timeout_secs = 300
                     "pens.example",
                     hogman_hostd::ssrf::UpstreamPolicy::default(),
                     &dg,
-                    false,
                 )
                 .is_err(),
             "allow = all with http_identity = true must fail closed"

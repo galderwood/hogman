@@ -10,11 +10,20 @@ use hogman_dag::GameProtocol;
 
 pub use hogman_hostd::config::{
     LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    MAX_HOSTD_PID_FILE_BYTES,
 };
 pub use hogman_net::target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, TargetValidationPolicy, is_denied_game_port,
 };
+
+/// Loads [`LocalSharesFile`] from `path` with `0600`/`0400` + `O_NOFOLLOW` + UID verification.
+pub fn load_local_shares_file_optional(path: &Path) -> anyhow::Result<Option<LocalSharesFile>> {
+    Ok(LocalSharesFile::load_from_file_optional(path)?)
+}
+
+/// Atomically writes [`LocalSharesFile`] to `path` with `0600` + `O_NOFOLLOW` + symlink refusal.
+pub fn save_local_shares_file(path: &Path, file_data: &LocalSharesFile) -> anyhow::Result<()> {
+    Ok(file_data.save_to_file(path)?)
+}
 
 /// Strictly validates a local Web share target URL (`http://` or `https://`).
 pub fn validate_web_target(raw_url: &str, policy: &TargetValidationPolicy) -> anyhow::Result<Url> {

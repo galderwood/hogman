@@ -31,7 +31,6 @@ use hogman_dag::{
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers};
 use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::stream_host::{
     DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
@@ -262,8 +261,6 @@ impl TestPen {
         HostdConfig {
             group_id: self.group_id,
             pen_apex: TEST_APEX.to_owned(),
-            host_secret_key_hex: String::new(),
-            host_secret_key_file: None,
             pinned_genesis_hash: Some(self.genesis_hash),
             pinned_pk_owner: Some(self.owner_pk),
             min_owner_epoch: 1,
@@ -271,20 +268,13 @@ impl TestPen {
             allow_relay_disabled: true,
             allow_insecure_http: true,
             bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            authority_log_path: None,
             acme_storage_dir: None,
             acme: None,
             pen_slug_binding: None,
             admission_voucher: None,
-            registry_watch: None,
-            ca_bundle: CaBundleConfig::default(),
-            sealed_sidecar: false,
             upstream_policy: UpstreamPolicy::default(),
             shares: Vec::new(),
-            config_path: None,
             shares_file: None,
-            streams_file: None,
-            pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
             max_requests_per_share: 16,
@@ -420,8 +410,10 @@ async fn recompute_endpoint_alpns_truth_table_and_dynamic_hostd_updates() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard.clone();
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -785,8 +777,10 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
 
     let registry = StreamHostRegistry::new();
     let dial_guard = DialGuard::new();
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard.clone();
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -1238,8 +1232,10 @@ async fn alpn_stream_preamble_gossip_revocation_enforced_before_bind_ack() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -1326,8 +1322,10 @@ async fn alpn_stream_unregister_cancels_active_stream_and_clears_alpn() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -1517,8 +1515,10 @@ async fn http_identity_rejects_malformed_and_smuggling_requests_before_upstream_
     spec.http_identity = true;
     let _reg = registry.register(spec, &dial_guard).unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -1718,8 +1718,10 @@ async fn http_identity_enforces_max_body_bytes_413_declared_and_chunked_without_
     spec.http_identity = true;
     let _reg = registry.register(spec, &dial_guard).unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -2071,8 +2073,10 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -2543,8 +2547,10 @@ async fn stream_host_log_requests_and_active_streams_observability() {
     http_spec.http_identity = true;
     let _reg_http = registry.register(http_spec, &dial_guard).unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -2796,8 +2802,10 @@ async fn pr1_response_header_timeout_and_symmetric_stop_sending_preserve_413() {
     .with_response_header_timeout_for_test(Duration::from_secs(11));
     assert!(registry.register(spec_bad, &dial_guard).is_err());
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard;
     opts.stream_registry = Some(Arc::clone(&registry));
 
@@ -2910,10 +2918,11 @@ async fn pr1_response_header_timeout_and_symmetric_stop_sending_preserve_413() {
 }
 
 #[tokio::test]
-async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_relay_window() {
+async fn pr1_embedded_hostd_loads_streams_file_reconciles_live_and_toggles_relay_window() {
     use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile};
 
     let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
     let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
 
     let echo_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2934,7 +2943,7 @@ async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_rel
 
     let mut rnd = [0u8; 6];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let dir = std::env::temp_dir().join(format!("hm-standalone-streams-{}", hex::encode(rnd)));
+    let dir = std::env::temp_dir().join(format!("hm-embedded-streams-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
     {
@@ -2952,13 +2961,20 @@ async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_rel
     ));
     initial.save_to_file(&streams_path).unwrap();
 
-    let mut cfg = pen.embedded_hostd_config();
-    cfg.host_secret_key_hex = hex::encode(pen.host_sk.as_bytes());
-    cfg.streams_file = Some(streams_path.clone());
-
-    let server = HostdServer::start(cfg, pen.state.clone(), ShareCertResolver::new())
+    let cfg = pen.embedded_hostd_config();
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
+    let server = HostdServer::start_embedded(cfg, pen.state.clone(), ShareCertResolver::new(), opts)
         .await
-        .expect("standalone HostdServer with streams_file must start cleanly");
+        .expect("embedded HostdServer must start cleanly");
+
+    let initial_specs = LocalStreamsFile::load_from_file(&streams_path)
+        .unwrap()
+        .to_stream_service_specs(server.dial_guard())
+        .unwrap();
+    server.reload_streams(initial_specs).unwrap();
     assert_eq!(server.stream_registry().len(), 1);
     assert!(!server.stream_registry().any_allow_relay());
     assert_eq!(
@@ -3004,11 +3020,11 @@ async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_rel
     updated.upsert_stream(relay_spec);
     updated.save_to_file(&streams_path).unwrap();
 
-    let outcome = server
-        .reload_streams_from_file()
-        .await
+    let updated_specs = LocalStreamsFile::load_from_file(&streams_path)
         .unwrap()
-        .expect("streams_file configured");
+        .to_stream_service_specs(server.dial_guard())
+        .unwrap();
+    let outcome = server.reload_streams(updated_specs).unwrap();
     assert_eq!(outcome.added, 1);
     assert_eq!(outcome.unchanged, 1);
     assert!(server.stream_registry().any_allow_relay());
@@ -3039,5 +3055,6 @@ async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_rel
     run_handle.await.unwrap().unwrap();
     echo_task.abort();
     peer1_ep.shutdown().await;
+    host_ep.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

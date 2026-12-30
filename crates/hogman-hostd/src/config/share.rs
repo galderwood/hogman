@@ -4,7 +4,7 @@ use hogman_acme::ShareFqdn;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode, validate_unix_socket_path};
+use crate::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode, validate_unix_socket_path};
 use crate::ssrf::{UpstreamPolicy, validate_upstream_hostname, validate_upstream_ip};
 use crate::{HostdError, Result};
 
@@ -64,14 +64,13 @@ pub enum UpstreamTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls_pin: Option<String>,
     },
-    /// Local Unix domain socket upstream (default in 3-container sealed sidecar mode).
+    /// Local Unix domain socket upstream.
     UnixSocket {
         path: PathBuf,
         /// Filesystem permission mode expected for the socket parent directory.
         #[serde(default)]
         access_mode: UnixSocketAccessMode,
-        /// `SO_PEERCRED` peer credential verification policy for the bridge/app socket.
-        #[serde(default)]
+        /// `SO_PEERCRED` peer credential verification policy for the local Unix socket.
         peer_cred_policy: UnixPeerCredPolicy,
     },
     /// Confined static folder served via `cap-std` (never follows symlinks outside root).

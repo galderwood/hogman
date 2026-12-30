@@ -2,12 +2,12 @@
 //! and strict `#4401` binary ownership/permission enforcement.
 //!
 //! Supported user-space service managers:
-//! - macOS: `launchd` LaunchAgent (`~/Library/LaunchAgents/network.hogman.{daemon,hostd}.plist`,
+//! - macOS: `launchd` LaunchAgent (`~/Library/LaunchAgents/network.hogman.daemon.plist`,
 //!   mode `0600`, `O_NOFOLLOW`)
-//! - Linux: `systemd --user` (`~/.config/systemd/user/hogman-{daemon,hostd}.service`,
+//! - Linux: `systemd --user` (`~/.config/systemd/user/hogman-daemon.service`,
 //!   mode `0644`, `O_NOFOLLOW`, `UMask=0077`, `NoNewPrivileges=yes`, `PrivateTmp=yes`,
 //!   with quiet skip when user systemd is unavailable)
-//! - Windows: per-user Scheduled Task (`\HogmanDaemon`, `\HogmanHostd`, `ONLOGON`, zero UAC,
+//! - Windows: per-user Scheduled Task (`\HogmanDaemon`, `ONLOGON`, zero UAC,
 //!   direct `schtasks.exe` argv arrays — never `cmd /c`)
 
 pub mod launchd;
@@ -25,20 +25,14 @@ pub use windows_acl::{
     strip_windows_verbatim_prefix_str, verify_windows_sddl_security,
 };
 
-use std::collections::HashSet;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use hogman_dag::GroupId;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
-
-/// Error returned whenever a caller attempts to install, start, or restart the retired
-/// per-user `ServiceKind::Hostd` service (unified into `hogman daemon`).
-pub const UNIFIED_HOSTD_SERVICE_ERROR: &str = "per-user `hogman-hostd` has been unified into `hogman daemon`; run `hogman service install` (for dedicated sealed servers, use `hogman hostd serve --config <path>`)";
 
 /// Managed Hogman V2 per-user background service kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,23 +40,19 @@ pub const UNIFIED_HOSTD_SERVICE_ERROR: &str = "per-user `hogman-hostd` has been 
 pub enum ServiceKind {
     /// Unified desktop client and embedded hosting daemon (`hogman daemon`).
     Daemon,
-    /// Legacy per-user host daemon unit (status, stop, uninstall, and retirement only).
-    Hostd,
 }
 
 impl ServiceKind {
-    /// Short CLI/service identifier (`hogman-daemon`/`hogman-hostd` in prod;
-    /// `hogman-dev-daemon`/`hogman-dev-hostd` under `--features dev-client`).
+    /// Short CLI/service identifier (`hogman-daemon` in prod;
+    /// `hogman-dev-daemon` under `--features dev-client`).
     pub const fn service_name(self) -> &'static str {
         if hogman_client_core::dev_guard::IS_DEV_CLIENT {
             match self {
                 Self::Daemon => "hogman-dev-daemon",
-                Self::Hostd => "hogman-dev-hostd",
             }
         } else {
             match self {
                 Self::Daemon => "hogman-daemon",
-                Self::Hostd => "hogman-hostd",
             }
         }
     }
@@ -72,12 +62,10 @@ impl ServiceKind {
         if hogman_client_core::dev_guard::IS_DEV_CLIENT {
             match self {
                 Self::Daemon => "Hogman V2 dev-client background daemon (non-prod)",
-                Self::Hostd => "Hogman V2 dev-client host share daemon (non-prod)",
             }
         } else {
             match self {
                 Self::Daemon => "Hogman V2 background client daemon",
-                Self::Hostd => "Hogman V2 host share daemon",
             }
         }
     }
@@ -87,12 +75,10 @@ impl ServiceKind {
         if hogman_client_core::dev_guard::IS_DEV_CLIENT {
             match self {
                 Self::Daemon => "hogman-dev daemon",
-                Self::Hostd => "hogman-dev hostd serve",
             }
         } else {
             match self {
                 Self::Daemon => "hogman daemon",
-                Self::Hostd => "hogman hostd serve",
             }
         }
     }
@@ -143,25 +129,10 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
-/// Default maximum wall-clock wait for macOS `launchctl bootout` async process exit (`5s`).
-pub const DEFAULT_LAUNCHD_BOOTOUT_WAIT: Duration = Duration::from_secs(5);
-
-/// Default poll interval while confirming macOS `launchctl bootout` exit (`200ms`).
-pub const DEFAULT_LAUNCHD_BOOTOUT_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
 /// Injectable command executor so unit tests exercise every platform manager without
 /// invoking live `launchctl`, `systemctl`, `schtasks.exe`, or `reg.exe`.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput>;
-
-    /// Maximum wait and poll interval after `launchctl bootout` while confirming legacy
-    /// `network.hogman.hostd` has exited (`5s` at `200ms` in production).
-    fn bootout_poll_budget(&self) -> (Duration, Duration) {
-        (
-            DEFAULT_LAUNCHD_BOOTOUT_WAIT,
-            DEFAULT_LAUNCHD_BOOTOUT_POLL_INTERVAL,
-        )
-    }
 }
 
 /// Default hard wall-clock deadline for service-manager subprocesses (`launchctl`, `systemctl`,
@@ -992,145 +963,6 @@ fn verify_existing_regular_target(target: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Legacy standalone host daemon executable filename retired during single-binary cutover.
-pub const LEGACY_HOSTD_BINARY_NAME: &str = if cfg!(windows) {
-    "hogman-hostd.exe"
-} else {
-    "hogman-hostd"
-};
-
-/// Safely removes a stale regular-file same-UID sibling `hogman-hostd` / `hogman-hostd.exe`
-/// binary next to `hogman_binary`, strictly enforcing `O_NOFOLLOW | O_NONBLOCK` on Unix and
-/// rejecting symlinks, reparse points, directories, and foreign-owned files.
-///
-/// Returns `Ok(Some(removed_path))` when a stale binary was removed, `Ok(None)` when absent.
-/// Callers MUST invoke this strictly AFTER confirming legacy per-user `ServiceKind::Hostd`
-/// has stopped (`S6`, `#5413`).
-pub fn remove_stale_sibling_hostd_binary(hogman_binary: &Path) -> anyhow::Result<Option<PathBuf>> {
-    // Under `dev-client`, never remove a user's side-by-side prod `hogman-hostd` binary.
-    if hogman_client_core::dev_guard::IS_DEV_CLIENT {
-        return Ok(None);
-    }
-
-    let Some(parent) = hogman_binary.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(None);
-    };
-    let parent_meta = std::fs::symlink_metadata(parent).with_context(|| {
-        format!(
-            "cannot inspect install directory '{}' before removing legacy {LEGACY_HOSTD_BINARY_NAME}",
-            parent.display()
-        )
-    })?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
-        bail!(
-            "refusing to remove legacy {LEGACY_HOSTD_BINARY_NAME}: install directory '{}' is a symlink or not a directory",
-            parent.display()
-        );
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!(
-                "refusing to remove legacy {LEGACY_HOSTD_BINARY_NAME}: install directory '{}' is a reparse point",
-                parent.display()
-            );
-        }
-    }
-
-    let candidate = parent.join(LEGACY_HOSTD_BINARY_NAME);
-    if candidate == hogman_binary {
-        return Ok(None);
-    }
-
-    let lmeta = match std::fs::symlink_metadata(&candidate) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed inspecting stale legacy binary '{}'",
-                    candidate.display()
-                )
-            });
-        }
-    };
-    if lmeta.file_type().is_symlink() {
-        bail!(
-            "refusing to remove symlink legacy binary '{}'",
-            candidate.display()
-        );
-    }
-    if !lmeta.file_type().is_file() {
-        bail!(
-            "refusing to remove non-regular legacy binary '{}'",
-            candidate.display()
-        );
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!(
-                "refusing to remove reparse-point legacy binary '{}'",
-                candidate.display()
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if lmeta.uid() != expected_uid {
-            bail!(
-                "refusing to remove legacy binary '{}' owned by UID {} (expected UID {expected_uid})",
-                candidate.display(),
-                lmeta.uid()
-            );
-        }
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
-            .open(&candidate)
-        {
-            Ok(f) => f,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                bail!(
-                    "refusing to remove legacy binary '{}' (O_NOFOLLOW check failed): {err}",
-                    candidate.display()
-                );
-            }
-        };
-        let fmeta = file.metadata()?;
-        if !fmeta.file_type().is_file()
-            || fmeta.uid() != expected_uid
-            || fmeta.dev() != lmeta.dev()
-            || fmeta.ino() != lmeta.ino()
-        {
-            bail!(
-                "refusing to remove legacy binary '{}': target changed during O_NOFOLLOW verification",
-                candidate.display()
-            );
-        }
-        drop(file);
-    }
-
-    match std::fs::remove_file(&candidate) {
-        Ok(()) => Ok(Some(candidate)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "failed removing stale legacy binary '{}'",
-                candidate.display()
-            )
-        }),
-    }
-}
-
 /// Safely removes an existing regular file owned by the current user, refusing symlinks,
 /// directories, or foreign-owned files. Returns `Ok(true)` if removed, `Ok(false)` if absent.
 pub fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool> {
@@ -1169,12 +1001,9 @@ pub fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool> {
 /// XDG / environment divergence between interactive login shells and launchd/systemd/Task Scheduler.
 pub(crate) fn build_service_program_args(
     env: &ServiceEnv,
-    req: &ServiceInstallRequest,
+    _req: &ServiceInstallRequest,
     verified_binary: &Path,
 ) -> anyhow::Result<Vec<String>> {
-    if req.kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     crate::dev_guard::ensure_not_prod_state_dir(&env.state_dir)?;
     let clean_bin = strip_windows_verbatim_prefix(verified_binary);
     let bin_str = path_to_safe_utf8("service binary", &clean_bin)?.to_owned();
@@ -1190,12 +1019,9 @@ pub(crate) fn build_service_program_args(
 
 /// Resolves the target executable path for `hogman service install`.
 pub fn resolve_service_binary(
-    kind: ServiceKind,
+    _kind: ServiceKind,
     binary_override: Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     match binary_override {
         Some(path) => Ok(path),
         None => std::env::current_exe().context("cannot determine current hogman executable path"),
@@ -1208,9 +1034,6 @@ pub fn install_service(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
-    if req.kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     crate::dev_guard::ensure_not_prod_state_dir(&env.state_dir)?;
     match env.platform {
         ServicePlatform::Launchd => launchd::install(env, runner, req),
@@ -1238,9 +1061,6 @@ pub fn start_service(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     match env.platform {
         ServicePlatform::Launchd => launchd::start(env, runner, kind),
         ServicePlatform::Systemd => systemd::start(env, runner, kind),
@@ -1267,9 +1087,6 @@ pub fn restart_service(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     match env.platform {
         ServicePlatform::Launchd => launchd::restart(env, runner, kind),
         ServicePlatform::Systemd => systemd::restart(env, runner, kind),
@@ -1287,885 +1104,5 @@ pub fn uninstall_service(
         ServicePlatform::Launchd => launchd::uninstall(env, runner, kind),
         ServicePlatform::Systemd => systemd::uninstall(env, runner, kind),
         ServicePlatform::Windows => windows::uninstall(env, runner, kind),
-    }
-}
-
-/// Summary returned by [`retire_legacy_user_hostd`] during unified-daemon cutover (`G9`, `S6`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyHostdRetirementReport {
-    pub hostd_was_installed: bool,
-    pub hostd_was_running: bool,
-    pub daemon_was_installed: bool,
-    pub daemon_was_running: bool,
-    pub retired: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub removed_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-/// Result of [`install_unified_daemon_service`] combining legacy per-user `ServiceKind::Hostd`
-/// retirement and `ServiceKind::Daemon` installation/start.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnifiedDaemonInstallOutcome {
-    pub retirement: LegacyHostdRetirementReport,
-    pub install: ServiceInstallOutcome,
-}
-
-/// Summary returned by [`migrate_legacy_hostd_state`] before `DaemonRuntime` starts pens (`G9`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LegacyHostdMigrationReport {
-    pub legacy_group_id: Option<GroupId>,
-    pub moved_acme_from: Option<PathBuf>,
-    pub moved_acme_to: Option<PathBuf>,
-}
-
-/// Retires ONLY the exact per-user legacy `hogman-hostd` unit (`~/Library/LaunchAgents/network.hogman.hostd.plist`,
-/// `~/.config/systemd/user/hogman-hostd.service`, or Windows `\HogmanHostd`), NEVER touching
-/// system-wide server units (e.g. `/etc/systemd/system/hogman-v2-ops-hostd.service`).
-///
-/// Records `hostd_was_running` and `daemon_was_running` BEFORE stopping/removing so callers
-/// ensure `hogman-daemon` is running whenever either service was previously active (`S6`).
-pub fn retire_legacy_user_hostd(
-    env: &ServiceEnv,
-    runner: &dyn CommandRunner,
-) -> anyhow::Result<LegacyHostdRetirementReport> {
-    let daemon_st = service_status(env, runner, ServiceKind::Daemon)?;
-    let hostd_st = service_status(env, runner, ServiceKind::Hostd)?;
-
-    let daemon_was_installed = daemon_st.installed;
-    let daemon_was_running = daemon_st.running;
-    let hostd_was_installed = hostd_st.installed;
-    let hostd_was_running = hostd_st.running;
-    let hostd_was_enabled = hostd_st.enabled;
-
-    let (unit_path_before, wants_path_before) = match env.platform {
-        ServicePlatform::Launchd => {
-            let p = launchd::plist_path(env, ServiceKind::Hostd)?;
-            let exists = std::fs::symlink_metadata(&p).is_ok();
-            (exists.then_some(p), None)
-        }
-        ServicePlatform::Systemd => {
-            let u = systemd::unit_path(env, ServiceKind::Hostd)?;
-            let w = systemd::wants_symlink_path(env, ServiceKind::Hostd)?;
-            let u_exists = std::fs::symlink_metadata(&u).is_ok();
-            let w_exists = std::fs::symlink_metadata(&w).is_ok();
-            (u_exists.then_some(u), w_exists.then_some(w))
-        }
-        ServicePlatform::Windows => (None, None),
-    };
-
-    let has_legacy_unit = hostd_was_installed
-        || hostd_was_running
-        || hostd_was_enabled
-        || unit_path_before.is_some()
-        || wants_path_before.is_some();
-
-    if !has_legacy_unit {
-        return Ok(LegacyHostdRetirementReport {
-            hostd_was_installed,
-            hostd_was_running,
-            daemon_was_installed,
-            daemon_was_running,
-            retired: false,
-            removed_paths: Vec::new(),
-            warnings: Vec::new(),
-        });
-    }
-
-    let uninstall = uninstall_service(env, runner, ServiceKind::Hostd)?;
-
-    // B1 (S6/I-151): always re-query the service manager after uninstall and fail closed if the
-    // legacy per-user hogman-hostd process is still running (e.g. launchctl bootout or systemctl
-    // disable --now failed).
-    verify_legacy_hostd_stopped(env, runner, hostd_was_running)?;
-
-    let mut removed_paths = Vec::new();
-    match env.platform {
-        ServicePlatform::Launchd => {
-            if let Some(p) = unit_path_before
-                && std::fs::symlink_metadata(&p).is_err()
-            {
-                removed_paths.push(p.display().to_string());
-            } else if uninstall.removed {
-                removed_paths.push(uninstall.unit_path.clone());
-            }
-        }
-        ServicePlatform::Systemd => {
-            if let Some(u) = unit_path_before
-                && std::fs::symlink_metadata(&u).is_err()
-            {
-                removed_paths.push(u.display().to_string());
-            }
-            if let Some(w) = wants_path_before
-                && std::fs::symlink_metadata(&w).is_err()
-            {
-                removed_paths.push(w.display().to_string());
-            }
-        }
-        ServicePlatform::Windows => {
-            if uninstall.removed {
-                removed_paths.push(uninstall.unit_path.clone());
-            }
-        }
-    }
-
-    Ok(LegacyHostdRetirementReport {
-        hostd_was_installed,
-        hostd_was_running,
-        daemon_was_installed,
-        daemon_was_running,
-        retired: uninstall.removed || hostd_was_running || !removed_paths.is_empty(),
-        removed_paths,
-        warnings: uninstall.warnings,
-    })
-}
-
-fn verify_legacy_hostd_stopped(
-    env: &ServiceEnv,
-    runner: &dyn CommandRunner,
-    was_running: bool,
-) -> anyhow::Result<()> {
-    match env.platform {
-        ServicePlatform::Launchd => {
-            let (max_wait, poll_interval) = runner.bootout_poll_budget();
-            let deadline = Instant::now() + max_wait;
-            loop {
-                let post = launchd::status(env, runner, ServiceKind::Hostd).context(
-                    "failed re-checking legacy LaunchAgent status after uninstall; refusing to assume hogman-hostd exited",
-                )?;
-                if !post.running {
-                    return Ok(());
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    let pid_suffix = post.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-                    bail!(
-                        "legacy LaunchAgent {} is still running{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
-                        post.label
-                    );
-                }
-                let sleep_for = if poll_interval.is_zero() {
-                    Duration::ZERO
-                } else {
-                    poll_interval.min(deadline.saturating_duration_since(now))
-                };
-                if !sleep_for.is_zero() {
-                    std::thread::sleep(sleep_for);
-                }
-            }
-        }
-        ServicePlatform::Systemd => {
-            systemd::verify_stopped(env, runner, ServiceKind::Hostd, was_running)
-        }
-        ServicePlatform::Windows => {
-            let post = windows::status(env, runner, ServiceKind::Hostd).context(
-                "failed re-checking legacy Scheduled Task status after uninstall; refusing to assume hogman-hostd exited",
-            )?;
-            if post.running {
-                bail!(
-                    "legacy Scheduled Task {} is still running after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
-                    post.label
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
-const MAX_LEGACY_HOSTD_PID_FILE_BYTES: usize = 64;
-
-/// Fail-closed pre-activation guard (`B1`/`S6`/`I-151`): inspects legacy `<state_dir>/hostd.json`
-/// (plus any custom `hostd_config_path` recorded in `ClientStore`) and refuses to activate pen
-/// endpoints if the configured or default legacy `pid_file` names a live process or holds an
-/// active PID flock.
-///
-/// Protects against hand-started or unretired standalone `hogman-hostd` processes sharing the
-/// same `sk_transport` (`NodeId`) as unified `hogman daemon`.
-pub fn ensure_no_live_legacy_hostd(state_dir: &Path) -> anyhow::Result<()> {
-    let mut config_paths = vec![state_dir.join("hostd.json")];
-    if let Ok(store) = crate::state::ClientStore::open_readonly(state_dir.to_path_buf()) {
-        for rec in store.list_pens() {
-            if let Some(ref cfg_path) = rec.hostd_config_path
-                && !config_paths.iter().any(|p| p == cfg_path)
-            {
-                config_paths.push(cfg_path.clone());
-            }
-        }
-    }
-
-    for hostd_json in config_paths {
-        let Some(raw) = crate::state::read_regular_file_owner_nofollow_bounded_optional(
-            &hostd_json,
-            MAX_LEGACY_HOSTD_JSON_BYTES,
-        )?
-        else {
-            continue;
-        };
-        let doc: serde_json::Value = serde_json::from_slice(&raw).with_context(|| {
-            format!(
-                "failed parsing legacy hostd config {} while checking for a live legacy hogman-hostd",
-                hostd_json.display()
-            )
-        })?;
-        let pid_path = resolve_legacy_hostd_pid_path(state_dir, &hostd_json, &doc);
-        if let Some(pid_path) = pid_path {
-            check_legacy_pid_file_not_live(&hostd_json, &pid_path)?;
-        }
-    }
-    Ok(())
-}
-
-fn resolve_legacy_hostd_pid_path(
-    state_dir: &Path,
-    hostd_json: &Path,
-    doc: &serde_json::Value,
-) -> Option<PathBuf> {
-    if let Some(raw_pid) = doc.get("pid_file").and_then(serde_json::Value::as_str)
-        && !raw_pid.trim().is_empty()
-    {
-        let p = PathBuf::from(raw_pid);
-        return Some(if p.is_relative() {
-            hostd_json.parent().map(|dir| dir.join(&p)).unwrap_or(p)
-        } else {
-            p
-        });
-    }
-    if let Some(raw_shares) = doc.get("shares_file").and_then(serde_json::Value::as_str)
-        && !raw_shares.trim().is_empty()
-    {
-        let sf = PathBuf::from(raw_shares);
-        let sf = if sf.is_relative() {
-            hostd_json.parent().map(|dir| dir.join(&sf)).unwrap_or(sf)
-        } else {
-            sf
-        };
-        if let Some(dir) = sf.parent() {
-            return Some(dir.join("hostd.pid"));
-        }
-    }
-    if let Some(gid_hex) = doc.get("group_id").and_then(serde_json::Value::as_str)
-        && let Ok(gid) = GroupId::from_hex(gid_hex)
-    {
-        return Some(state_dir.join("pens").join(gid.to_hex()).join("hostd.pid"));
-    }
-    None
-}
-
-fn read_private_legacy_pid_file_optional(
-    pid_path: &Path,
-    max_bytes: usize,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(pid_path) {
-            Ok(sym) => {
-                if sym.file_type().is_symlink()
-                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    bail!(
-                        "refusing to read symlink/reparse legacy hostd pid_file {}",
-                        pid_path.display()
-                    );
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = match opts.open(pid_path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            bail!(
-                "failed opening legacy hostd pid_file {} with O_NOFOLLOW: {err}",
-                pid_path.display()
-            );
-        }
-    };
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "legacy hostd pid_file {} must be a regular file",
-            pid_path.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o7177) != 0 {
-            bail!(
-                "legacy hostd pid_file {} has unsafe permissions {:04o}; require owner-only regular file (0600 or 0400)",
-                pid_path.display(),
-                mode
-            );
-        }
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if meta.uid() != expected_uid {
-            bail!(
-                "legacy hostd pid_file {} is owned by UID {}, expected UID {expected_uid}",
-                pid_path.display(),
-                meta.uid()
-            );
-        }
-    }
-    let limit = (max_bytes as u64).saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        bail!(
-            "legacy hostd pid_file {} exceeds maximum {max_bytes} byte limit",
-            pid_path.display()
-        );
-    }
-    Ok(Some(bytes))
-}
-
-fn check_legacy_pid_file_not_live(hostd_json: &Path, pid_path: &Path) -> anyhow::Result<()> {
-    let Some(raw_bytes) =
-        read_private_legacy_pid_file_optional(pid_path, MAX_LEGACY_HOSTD_PID_FILE_BYTES)?
-    else {
-        return Ok(());
-    };
-    let raw = std::str::from_utf8(&raw_bytes).with_context(|| {
-        format!(
-            "legacy hostd pid_file {} (from {}) contains invalid UTF-8",
-            pid_path.display(),
-            hostd_json.display()
-        )
-    })?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        bail!(
-            "legacy hostd pid_file {} (from {}) contains invalid PID data; stop legacy hogman-hostd and remove it before starting unified hogman daemon",
-            pid_path.display(),
-            hostd_json.display()
-        );
-    }
-    let pid: u32 = trimmed.parse().with_context(|| {
-        format!(
-            "legacy hostd pid_file {} (from {}) contains unparseable PID",
-            pid_path.display(),
-            hostd_json.display()
-        )
-    })?;
-    if pid == 0 || pid > i32::MAX as u32 {
-        bail!(
-            "legacy hostd pid_file {} (from {}) contains invalid PID {pid}",
-            pid_path.display(),
-            hostd_json.display()
-        );
-    }
-
-    // Prefer the authoritative sibling `<pid_path>.lock` flock written by `hogman-hostd`
-    // (`write_pid_file`):
-    // - If `<pid_path>.lock` exists and is locked (`WouldBlock`): legacy `hogman-hostd` is LIVE.
-    // - If `<pid_path>.lock` exists and is unlocked (`Ok(())`): the previous `hogman-hostd`
-    //   crashed/exited without removing `hostd.pid` (immune to OS PID reuse).
-    // - If `<pid_path>.lock` does not exist (`NotFound`): fall back to OS PID liveness check so
-    //   hand-started or older `hostd` processes writing only `pid_file` are still caught.
-    let lock_path = crate::ops::pid_lock_path(pid_path);
-    match probe_pid_lock_held(&lock_path)? {
-        PidLockProbe::Held => {
-            bail!(
-                "refusing to activate pen endpoints: legacy hogman-hostd is still running (PID {pid}, active lock at {} referenced by {}); stop legacy hogman-hostd before starting unified hogman daemon to avoid duplicate NodeId collisions",
-                lock_path.display(),
-                hostd_json.display()
-            );
-        }
-        PidLockProbe::Unlocked => {
-            return Ok(());
-        }
-        PidLockProbe::Missing => {}
-    }
-
-    if pid == std::process::id() {
-        // Without an active sibling `.lock`, a PID matching our own daemon process can only
-        // come from OS PID reuse of a stale legacy `hostd.pid` file — never self-block.
-        return Ok(());
-    }
-
-    if is_pid_alive(pid)? {
-        bail!(
-            "refusing to activate pen endpoints: legacy hostd pid_file {} (from {}) names a live process (PID {pid}); stop legacy hogman-hostd before starting unified hogman daemon to avoid duplicate NodeId collisions",
-            pid_path.display(),
-            hostd_json.display()
-        );
-    }
-    Ok(())
-}
-
-enum PidLockProbe {
-    Held,
-    Unlocked,
-    Missing,
-}
-
-fn probe_pid_lock_held(lock_path: &Path) -> anyhow::Result<PidLockProbe> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(lock_path) {
-            Ok(sym) => {
-                if sym.file_type().is_symlink()
-                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    bail!(
-                        "refusing to probe symlink/reparse PID lock file {}",
-                        lock_path.display()
-                    );
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PidLockProbe::Missing),
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = match opts.open(lock_path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PidLockProbe::Missing),
-        Err(err) => {
-            bail!(
-                "failed opening legacy hostd PID lock file {} with O_NOFOLLOW: {err}",
-                lock_path.display()
-            );
-        }
-    };
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "legacy hostd PID lock path {} must be a regular file",
-            lock_path.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o7177) != 0 {
-            bail!(
-                "legacy hostd PID lock file {} has unsafe permissions {:04o}; require owner-only regular file (0600 or 0400)",
-                lock_path.display(),
-                mode
-            );
-        }
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if meta.uid() != expected_uid {
-            bail!(
-                "legacy hostd PID lock file {} is owned by UID {}, expected UID {expected_uid}",
-                lock_path.display(),
-                meta.uid()
-            );
-        }
-    }
-    match file.try_lock() {
-        Err(std::fs::TryLockError::WouldBlock) => Ok(PidLockProbe::Held),
-        Ok(()) => {
-            let _ = file.unlock();
-            Ok(PidLockProbe::Unlocked)
-        }
-        Err(std::fs::TryLockError::Error(err)) => {
-            bail!(
-                "failed probing legacy hostd PID lock file {}: {err}",
-                lock_path.display()
-            );
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_pid_alive(pid: u32) -> anyhow::Result<bool> {
-    let status_path = format!("/proc/{pid}/status");
-    match std::fs::read_to_string(&status_path) {
-        Ok(text) => {
-            let is_zombie = text.lines().any(|line| {
-                line.strip_prefix("State:")
-                    .is_some_and(|rest| rest.trim_start().starts_with('Z'))
-            });
-            Ok(!is_zombie)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(true),
-        Err(err) => Err(err.into()),
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn is_pid_alive(pid: u32) -> anyhow::Result<bool> {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "state=", "-p", &pid.to_string()])
-        .stdin(Stdio::null())
-        .output()
-        .context("failed executing /bin/ps to verify legacy hostd PID liveness")?;
-    if !out.status.success() {
-        return Ok(false);
-    }
-    let state = String::from_utf8_lossy(&out.stdout);
-    let trimmed = state.trim();
-    if trimmed.is_empty() || trimmed.starts_with('Z') {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-#[cfg(windows)]
-fn is_pid_alive(pid: u32) -> anyhow::Result<bool> {
-    let out = std::process::Command::new("tasklist.exe")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .stdin(Stdio::null())
-        .output()
-        .context("failed executing tasklist.exe to verify legacy hostd PID liveness")?;
-    if !out.status.success() {
-        return Ok(false);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text.contains(&format!(",\"{pid}\",")))
-}
-
-/// Retires any legacy per-user `ServiceKind::Hostd` FIRST, then installs `ServiceKind::Daemon`,
-/// ensuring `hogman-daemon` is started whenever either `daemon` or retired `hostd` was running.
-pub fn install_unified_daemon_service(
-    env: &ServiceEnv,
-    runner: &dyn CommandRunner,
-    binary_path: PathBuf,
-) -> anyhow::Result<UnifiedDaemonInstallOutcome> {
-    let retirement = retire_legacy_user_hostd(env, runner)?;
-    let mut install = install_service(
-        env,
-        runner,
-        &ServiceInstallRequest {
-            kind: ServiceKind::Daemon,
-            binary_path,
-        },
-    )?;
-
-    if let ServiceInstallOutcome::Installed {
-        ref mut started, ..
-    } = install
-        && !*started
-        && (retirement.daemon_was_running || retirement.hostd_was_running)
-    {
-        start_service(env, runner, ServiceKind::Daemon)?;
-        *started = true;
-    }
-
-    Ok(UnifiedDaemonInstallOutcome {
-        retirement,
-        install,
-    })
-}
-
-const MAX_LEGACY_HOSTD_JSON_BYTES: usize = 1024 * 1024;
-const MAX_ZEROIZE_BYTES: u64 = 64 * 1024 * 1024;
-const ZEROIZE_CHUNK_BYTES: usize = 64 * 1024;
-
-fn read_legacy_hostd_group_id(state_dir: &Path) -> anyhow::Result<Option<GroupId>> {
-    let hostd_json = state_dir.join("hostd.json");
-    let Some(raw) = crate::state::read_regular_file_owner_nofollow_bounded_optional(
-        &hostd_json,
-        MAX_LEGACY_HOSTD_JSON_BYTES,
-    )?
-    else {
-        return Ok(None);
-    };
-    let doc: serde_json::Value = serde_json::from_slice(&raw).with_context(|| {
-        format!(
-            "failed parsing legacy hostd config {}",
-            hostd_json.display()
-        )
-    })?;
-    let Some(gid_hex) = doc.get("group_id").and_then(serde_json::Value::as_str) else {
-        bail!(
-            "legacy hostd config {} missing string group_id",
-            hostd_json.display()
-        );
-    };
-    let gid = GroupId::from_hex(gid_hex).with_context(|| {
-        format!(
-            "legacy hostd config {} contains invalid group_id",
-            hostd_json.display()
-        )
-    })?;
-    Ok(Some(gid))
-}
-
-/// Phase 1 of rollback-safe legacy workstation `hogman-hostd` migration (`G9`, `S6`):
-/// - Safely reads `group_id` from `<state_dir>/hostd.json` (`O_NOFOLLOW`, regular file, same UID,
-///   size-capped) BEFORE moving anything.
-/// - If `<state_dir>/acme` is a real non-symlink directory owned by the current user and
-///   `<state_dir>/pens/<gid>/acme` does not exist yet, moves `<state_dir>/acme` ->
-///   `<state_dir>/pens/<gid>/acme`.
-/// - Deliberately leaves `<state_dir>/hostd.key` and `<state_dir>/hostd.json` untouched until
-///   [`finalize_legacy_hostd_cleanup`] confirms daemon cutover succeeded!
-pub fn migrate_legacy_hostd_state(state_dir: &Path) -> anyhow::Result<LegacyHostdMigrationReport> {
-    let Some(gid) = read_legacy_hostd_group_id(state_dir)? else {
-        return Ok(LegacyHostdMigrationReport::default());
-    };
-
-    let legacy_acme = state_dir.join("acme");
-    let acme_meta = match std::fs::symlink_metadata(&legacy_acme) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(LegacyHostdMigrationReport {
-                legacy_group_id: Some(gid),
-                moved_acme_from: None,
-                moved_acme_to: None,
-            });
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    if acme_meta.file_type().is_symlink() || !acme_meta.file_type().is_dir() {
-        return Ok(LegacyHostdMigrationReport {
-            legacy_group_id: Some(gid),
-            moved_acme_from: None,
-            moved_acme_to: None,
-        });
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if acme_meta.uid() != expected_uid {
-            bail!(
-                "refusing to migrate legacy ACME directory '{}' owned by UID {} (expected UID {expected_uid})",
-                legacy_acme.display(),
-                acme_meta.uid()
-            );
-        }
-    }
-
-    let pens_dir = state_dir.join("pens");
-    let pen_dir = pens_dir.join(gid.to_hex());
-    let target_acme = pen_dir.join("acme");
-
-    match std::fs::symlink_metadata(&target_acme) {
-        Ok(_) => {
-            return Ok(LegacyHostdMigrationReport {
-                legacy_group_id: Some(gid),
-                moved_acme_from: None,
-                moved_acme_to: None,
-            });
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-
-    for dir in [&pens_dir, &pen_dir] {
-        match std::fs::symlink_metadata(dir) {
-            Ok(m) => {
-                if m.file_type().is_symlink() || !m.file_type().is_dir() {
-                    bail!(
-                        "refusing legacy ACME migration: '{}' is a symlink or not a directory",
-                        dir.display()
-                    );
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                crate::state::ensure_private_dir(dir)?;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    std::fs::rename(&legacy_acme, &target_acme).with_context(|| {
-        format!(
-            "failed moving legacy ACME storage '{}' -> '{}'",
-            legacy_acme.display(),
-            target_acme.display()
-        )
-    })?;
-
-    Ok(LegacyHostdMigrationReport {
-        legacy_group_id: Some(gid),
-        moved_acme_from: Some(legacy_acme),
-        moved_acme_to: Some(target_acme),
-    })
-}
-
-/// Phase 2 of rollback-safe legacy workstation `hogman-hostd` cutover (`G9`, `S6`):
-/// Called AFTER `DaemonRuntime` has started and confirmed active pen endpoints.
-///
-/// Only when `<state_dir>/hostd.json`'s `group_id` is in `active_hosted_or_running_pens`
-/// (or is no longer present in `ClientStore`):
-/// - Zeroizes (overwrites bytes with `0` + `sync_all`) and unlinks `<state_dir>/hostd.key`
-/// - Zeroizes and unlinks `<state_dir>/hostd.json`
-///
-/// Strictly enforces `O_NOFOLLOW` + regular file + same UID on every touched path.
-pub fn finalize_legacy_hostd_cleanup(
-    state_dir: &Path,
-    active_hosted_or_running_pens: &HashSet<GroupId>,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let Some(gid) = read_legacy_hostd_group_id(state_dir)? else {
-        return Ok(Vec::new());
-    };
-
-    let safe_to_remove = if active_hosted_or_running_pens.contains(&gid) {
-        true
-    } else {
-        match crate::state::ClientStore::open_readonly(state_dir.to_path_buf()) {
-            Ok(store) => store.get_pen(&gid).is_none(),
-            Err(_) => false,
-        }
-    };
-    if !safe_to_remove {
-        return Ok(Vec::new());
-    }
-
-    let mut removed = Vec::new();
-    let hostd_key = state_dir.join("hostd.key");
-    if zeroize_and_unlink_verified_file(&hostd_key)? {
-        removed.push(hostd_key);
-    }
-    let hostd_json = state_dir.join("hostd.json");
-    if zeroize_and_unlink_verified_file(&hostd_json)? {
-        removed.push(hostd_json);
-    }
-    Ok(removed)
-}
-
-fn zeroize_and_unlink_verified_file(path: &Path) -> anyhow::Result<bool> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(path) {
-            Ok(sym) => {
-                if sym.file_type().is_symlink()
-                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    bail!(
-                        "refusing to remove symlink or reparse point '{}'",
-                        path.display()
-                    );
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    // Handle 0400 owner-owned key files cleanly while still refusing symlinks/foreign UIDs.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut ro_opts = std::fs::OpenOptions::new();
-        ro_opts
-            .read(true)
-            .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-        let ro_file = match ro_opts.open(path) {
-            Ok(f) => f,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => {
-                bail!(
-                    "refusing to zeroize/unlink '{}' (O_NOFOLLOW open failed): {err}",
-                    path.display()
-                );
-            }
-        };
-        let ro_meta = ro_file.metadata()?;
-        if !ro_meta.file_type().is_file() {
-            bail!(
-                "refusing to zeroize/unlink non-regular file '{}'",
-                path.display()
-            );
-        }
-        if ro_meta.uid() != expected_uid {
-            bail!(
-                "refusing to zeroize/unlink '{}' owned by UID {} (expected UID {expected_uid})",
-                path.display(),
-                ro_meta.uid()
-            );
-        }
-        let mode = ro_meta.permissions().mode() & 0o777;
-        if (mode & 0o200) == 0 {
-            ro_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let mut file = match opts.open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            bail!(
-                "refusing to zeroize/unlink '{}' (O_NOFOLLOW write open failed): {err}",
-                path.display()
-            );
-        }
-    };
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "refusing to zeroize/unlink non-regular file '{}'",
-            path.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if meta.uid() != expected_uid {
-            bail!(
-                "refusing to zeroize/unlink '{}' owned by UID {} (expected UID {expected_uid})",
-                path.display(),
-                meta.uid()
-            );
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!(
-                "refusing to zeroize/unlink reparse point '{}'",
-                path.display()
-            );
-        }
-    }
-
-    let mut remaining = meta.len().min(MAX_ZEROIZE_BYTES);
-    if remaining > 0 {
-        let zeros = vec![0u8; ZEROIZE_CHUNK_BYTES.min(remaining as usize)];
-        while remaining > 0 {
-            let chunk = remaining.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..chunk])?;
-            remaining -= chunk as u64;
-        }
-        file.sync_all()?;
-    }
-    drop(file);
-
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
     }
 }

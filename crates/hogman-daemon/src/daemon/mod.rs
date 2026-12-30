@@ -124,8 +124,8 @@ pub use snapshots::{
 };
 pub use sync_loop::{
     AUTO_REPUBLISH_BACKOFF_INITIAL, AUTO_REPUBLISH_BACKOFF_MAX, AUTO_REPUBLISH_JITTER_MAX,
-    AUTO_REPUBLISH_JITTER_MIN, AutoRepublishTiming, MAX_SSE_FRAME_BYTES, PoboxWake, SseEvent,
-    SseLineParser, handle_pobox_wake_with_bus,
+    AUTO_REPUBLISH_JITTER_MIN, AutoRepublishTiming, MAX_SSE_FRAME_BYTES, PenSseWatchParams,
+    PoboxWake, SseEvent, SseLineParser, handle_pobox_wake_with_bus, spawn_pen_sse_watcher,
 };
 pub use sync_loop::{StandalonePoboxSyncHandle, start_standalone_pobox_sync};
 pub use wake_dispatch::{

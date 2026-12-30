@@ -15,12 +15,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
-use tokio_util::sync::CancellationToken;
 
 use hogman_cli::cli::{ApprovePromptIo, execute_kick_with_io};
 use hogman_cli::daemon::{
-    AUTO_RENEW_THRESHOLD_SECS, build_admin_dashboard_snapshot, run_autorenew_pass_for_pen,
+    AUTO_RENEW_THRESHOLD_SECS, DaemonConfig, DaemonRuntime, build_admin_dashboard_snapshot,
+    run_autorenew_pass_for_pen,
 };
+#[cfg(unix)]
+use hogman_cli::daemon::default_ipc_socket_path;
 use hogman_cli::doctor::{DoctorConfig, run_doctor};
 use hogman_cli::game_client::{
     DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
@@ -29,15 +31,12 @@ use hogman_cli::game_client::{
 #[cfg(unix)]
 use hogman_cli::ops::load_cert_status_file_optional;
 use hogman_cli::ops::{
-    default_cert_status_path, default_shares_file_path, resolve_connect_target_with_tofu,
+    default_cert_status_path, default_shares_file_path, load_local_shares_file_optional,
+    resolve_connect_target_with_tofu,
 };
 use hogman_cli::state::{ClientStore, open_device_keychains};
 use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
-use hogman_hostd::HostdServer;
-use hogman_hostd::config::{
-    CertStatusFile, HostdConfig, ShareCertStatus, save_cert_status_file,
-};
-use hogman_hostd::http_proxy::ShareCertResolver;
+use hogman_hostd::config::{CertStatusFile, ShareCertStatus, save_cert_status_file};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
 
@@ -199,17 +198,18 @@ async fn enroll_device_add(
 }
 
 // ============================================================================
-// 1. 1-command `hogman share` (Web, Folder, Game) + `hostd` SIGHUP + `cert_status.json`
-//    (`Ready` & `RateLimited` with real Retry-After) + `share list` + `doctor` + `unshare`
+// 1. 1-command `hogman share` (Web, Folder, Game) + live `DaemonRuntime` reload +
+//    `cert_status.json` (`Ready` & `RateLimited` with real Retry-After) +
+//    `share list` + `doctor` + `unshare`
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare() {
-    let tmp = make_temp_dir("onecmd-share");
-    let owner_dir = tmp.join("owner");
-    let host_dir = tmp.join("host");
-    let client_dir = tmp.join("client");
-    let folder_root = tmp.join("shared-photos");
+async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare() {
+    let tmp = make_temp_dir("s1");
+    let owner_dir = tmp.join("o");
+    let host_dir = tmp.join("h");
+    let client_dir = tmp.join("c");
+    let folder_root = tmp.join("photos");
     std::fs::create_dir_all(&folder_root).unwrap();
     std::fs::write(folder_root.join("index.html"), b"<h1>Photos</h1>").unwrap();
 
@@ -254,46 +254,19 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     )
     .await;
 
-    // 2. Generate `hostd.json` + start a live `HostdServer` (starts cleanly with 0 shares, writes 0600 hostd.pid).
-    let hostd_cfg_dir = tmp.join("hostd-cfg");
-    std::fs::create_dir_all(&hostd_cfg_dir).unwrap();
-    let hostd_cfg_path = hostd_cfg_dir.join("hostd.json");
-    let hostd_key_path = hostd_cfg_dir.join("hostd.key");
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "hostd",
-            "init-config",
-            "--pen",
-            "homelab",
-            "--out",
-            hostd_cfg_path.to_str().unwrap(),
-            "--key-out",
-            hostd_key_path.to_str().unwrap(),
-            "--bind-addr",
-            "127.0.0.1:0",
-        ],
-    )
-    .await;
-
-    let hostd_cfg = HostdConfig::load_from_file(&hostd_cfg_path).unwrap();
-    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_state = host_store
-        .load_pen_authority_log(&group_id)
-        .unwrap()
-        .unwrap();
-    let cert_resolver = ShareCertResolver::new();
-    let hostd = HostdServer::start(hostd_cfg, host_state, Arc::clone(&cert_resolver))
+    // 2. Start a live host `DaemonRuntime` (starts cleanly with 0 shares; reloads via IPC/watcher
+    //    as `hogman share` / `hogman unshare` mutate `pens/<gid>/shares.json`).
+    let mut host_dcfg = DaemonConfig::new(host_dir.clone());
+    host_dcfg.allow_insecure_http = true;
+    host_dcfg.allow_relay_disabled = true;
+    host_dcfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    #[cfg(unix)]
+    {
+        host_dcfg.ipc_socket_path = Some(default_ipc_socket_path(&host_dir));
+    }
+    let host_daemon = DaemonRuntime::start(host_dcfg)
         .await
-        .expect("HostdServer starts cleanly with missing shares.json");
-    let cancel_hostd = CancellationToken::new();
-    let hostd_run = {
-        let srv = Arc::clone(&hostd);
-        let c = cancel_hostd.clone();
-        tokio::spawn(async move { srv.run(c).await })
-    };
+        .expect("host DaemonRuntime starts cleanly with missing shares.json");
 
     let shares_path = default_shares_file_path(&host_dir, &group_id);
     let cert_status_path = default_cert_status_path(&shares_path);
@@ -333,7 +306,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         "expected Ready URL, got:\n{out_web}"
     );
 
-    // Verify 0600 shares.json + live SIGHUP reload on hostd!
+    // Verify 0600 shares.json + live embedded host activation on DaemonRuntime!
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -345,12 +318,12 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         assert_eq!(mode, 0o600, "shares.json must be 0600");
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !hostd.http_proxy().has_route(&immich_fqdn) {
+        while !host_daemon.is_pen_hosting(&group_id).await {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("hostd must live-reload immich route via SIGHUP");
+    .expect("host daemon must live-reload embedded HostdServer for immich share");
 
     // 4. 1-command Folder share with RateLimited (real Retry-After + scope, NO guessed wait time!).
     let retry_after_unix = unix_now() + 18 * 60;
@@ -385,13 +358,14 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     );
     assert!(out_folder.contains("hogman share list"));
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !hostd.http_proxy().has_route(&photos_fqdn) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("hostd must live-reload photos folder route via SIGHUP");
+    let shares_after_photos = load_local_shares_file_optional(&shares_path)
+        .unwrap()
+        .expect("shares.json must exist after folder share");
+    assert!(
+        shares_after_photos.shares.iter().any(|s| s.slug == "photos"),
+        "shares.json must include photos folder share"
+    );
+    assert!(host_daemon.is_pen_hosting(&group_id).await);
 
     // 5. 1-command UDP+TCP listener via `hogman listen` NEVER waits for a cert and prints `hogman connect`!
     let (ok_game, out_game, err_game) = run_hogman(
@@ -499,23 +473,26 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
             .unwrap();
     }
 
-    // 7. `hogman unshare immich` removes route live from hostd + updates SignedHostShares!
+    // 7. `hogman unshare immich` removes route live from host daemon + updates SignedHostShares!
     let unshared = run_hogman_json(
         &host_dir,
         &["--allow-insecure-http", "--json", "unshare", "immich"],
     )
     .await;
     assert_eq!(unshared["slug"], "immich");
-    assert_eq!(unshared["hostd_signaled"], true);
     assert_eq!(unshared["registry_synced"], true);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd.http_proxy().has_route(&immich_fqdn) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("unshare SIGHUP must remove immich route from hostd");
+    let shares_after_unshare = load_local_shares_file_optional(&shares_path)
+        .unwrap()
+        .expect("shares.json must remain with photos share");
+    assert!(
+        !shares_after_unshare.shares.iter().any(|s| s.slug == "immich"),
+        "unshare must remove immich from shares.json"
+    );
+    assert!(
+        shares_after_unshare.shares.iter().any(|s| s.slug == "photos"),
+        "unshare must preserve remaining photos share"
+    );
 
     let _ = run_hogman_json(
         &client_dir,
@@ -535,8 +512,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     .await;
     assert_eq!(bob_after["shares"].as_array().unwrap().len(), 1);
 
-    cancel_hostd.cancel();
-    let _ = hostd_run.await;
+    host_daemon.shutdown().await;
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1197,40 +1173,22 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     .await;
     assert_eq!(apply_game["ok"], true, "apply listener failed: {apply_game}");
 
-    // Start live `HostdServer` reading `streams.json`!
-    let hostd_cfg_path = tmp.join("hostd.json");
-    let hostd_key_path = tmp.join("hostd.key");
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "hostd",
-            "init-config",
-            "--pen",
-            "gamepen",
-            "--out",
-            hostd_cfg_path.to_str().unwrap(),
-            "--key-out",
-            hostd_key_path.to_str().unwrap(),
-            "--bind-addr",
-            "127.0.0.1:0",
-        ],
-    )
-    .await;
-    let hostd_cfg = HostdConfig::load_from_file(&hostd_cfg_path).unwrap();
-    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_state = host_store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let hostd = HostdServer::start(hostd_cfg, host_state, ShareCertResolver::new())
+    // Start live host `DaemonRuntime` reading `pens/<gid>/streams.json`!
+    let mut host_dcfg = DaemonConfig::new(host_dir.clone());
+    host_dcfg.allow_insecure_http = true;
+    host_dcfg.allow_relay_disabled = true;
+    host_dcfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let host_daemon = DaemonRuntime::start(host_dcfg)
         .await
-        .unwrap();
-    let host_endpoint_addr = hostd.local_addr();
-    let cancel_hostd = CancellationToken::new();
-    let hostd_task = {
-        let srv = Arc::clone(&hostd);
-        let c = cancel_hostd.clone();
-        tokio::spawn(async move { srv.run(c).await })
-    };
+        .expect("start host DaemonRuntime reading streams.json");
+    assert!(
+        host_daemon.is_pen_hosting(&gid).await,
+        "host daemon must activate embedded HostdServer for streams.json listener"
+    );
+    let host_endpoint_addr = host_daemon
+        .pen_local_addr(&gid)
+        .await
+        .expect("host pen local addr");
 
     // Player syncs and resolves `mcsrv` via TOFU `resolve_connect_target_with_tofu`!
     let _ = run_hogman_json(
@@ -1344,8 +1302,7 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
 
     tunnel.shutdown().await;
     client_ep.shutdown().await;
-    cancel_hostd.cancel();
-    let _ = hostd_task.await;
+    host_daemon.shutdown().await;
     drop(backend_tcp);
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);

@@ -17,103 +17,20 @@ pub fn current_effective_uid() -> Result<u32> {
     hogman_acme::storage::current_effective_uid().map_err(HostdError::Config)
 }
 
-/// Maximum size accepted when reading a local `hostd.json` config file (`1 MiB`).
-pub const MAX_HOSTD_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
-
-/// Maximum size accepted when reading a local `host_secret_key_file` (`4096 bytes`).
-pub const MAX_HOSTD_KEY_FILE_BYTES: u64 = 4096;
-
 /// Maximum size accepted when reading a custom ACME/`ns1` root CA PEM bundle (`1 MiB`).
 pub const MAX_ACME_CUSTOM_ROOT_PEM_BYTES: u64 = 1024 * 1024;
-
-/// Opens a sensitive local file (`hostd.json` or `host_secret_key_file`) atomically with
-/// `O_NOFOLLOW` on Unix (eliminating path-swap TOCTOU), verifies `fstat` (`file.metadata()`)
-/// on the ALREADY-OPEN file descriptor (`is_file()`, `(mode & 0o077) == 0`, and
-/// `uid == current_effective_uid()`), and reads bounded up to `max_bytes` from THAT SAME
-/// open file handle — failing closed without truncation if the file exceeds `max_bytes` (`#4324`).
-pub fn read_private_secret_file(path: &Path, max_bytes: u64) -> Result<String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
-    }
-    let file = opts.open(path).map_err(|err| {
-        HostdError::Config(format!(
-            "failed to open sensitive file {} with O_NOFOLLOW: {err}",
-            path.display()
-        ))
-    })?;
-
-    let meta = file.metadata().map_err(|err| {
-        HostdError::Config(format!(
-            "failed to fstat sensitive file {}: {err}",
-            path.display()
-        ))
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(HostdError::Config(format!(
-            "sensitive path {} must be a regular file",
-            path.display()
-        )));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o077) != 0 {
-            return Err(HostdError::Config(format!(
-                "sensitive file {} has unsafe permissions {:04o}; must not be group/world-accessible (require 0600 or 0400)",
-                path.display(),
-                mode
-            )));
-        }
-        let expected_uid = current_effective_uid()?;
-        let file_uid = meta.uid();
-        if file_uid != expected_uid {
-            return Err(HostdError::Config(format!(
-                "sensitive file {} is owned by UID {file_uid}, expected current UID {expected_uid}",
-                path.display()
-            )));
-        }
-    }
-
-    let limit = max_bytes.saturating_add(1);
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).map_err(|err| {
-        HostdError::Config(format!(
-            "failed to read sensitive file {}: {err}",
-            path.display()
-        ))
-    })?;
-    if (bytes.len() as u64) > max_bytes {
-        return Err(HostdError::Config(format!(
-            "sensitive file {} exceeds maximum allowed size of {max_bytes} bytes",
-            path.display()
-        )));
-    }
-
-    String::from_utf8(bytes).map_err(|err| {
-        HostdError::Config(format!(
-            "sensitive file {} is not valid UTF-8: {err}",
-            path.display()
-        ))
-    })
-}
 
 /// Opens a public PEM certificate file atomically with `O_NOFOLLOW | O_NONBLOCK` on Unix,
 /// verifies `fstat` (`file.metadata().file_type().is_file()`), reads bounded up to
 /// `max_bytes` without truncation, and verifies the file contains at least one valid PEM
-/// certificate parseable by both `rustls_pemfile` and `reqwest`.
+/// certificate parseable by `rustls_pemfile`.
 pub fn read_validated_pem_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
+        opts.custom_flags(crate::unix_sock::unix_o_nofollow() | crate::unix_sock::unix_o_nonblock());
     }
     let file = opts.open(path).map_err(|err| {
         HostdError::Config(format!(
@@ -222,18 +139,6 @@ pub fn read_validated_pem_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     if cert_count == 0 {
         return Err(HostdError::Config(format!(
             "PEM file {} contains zero valid PEM certificates",
-            path.display()
-        )));
-    }
-    let bundle = reqwest::Certificate::from_pem_bundle(&bytes).map_err(|err| {
-        HostdError::Config(format!(
-            "invalid PEM certificate bundle in {}: {err}",
-            path.display()
-        ))
-    })?;
-    if bundle.is_empty() {
-        return Err(HostdError::Config(format!(
-            "PEM file {} contains zero valid certificates",
             path.display()
         )));
     }

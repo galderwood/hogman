@@ -101,7 +101,7 @@ fn open_folder_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
 
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock())
+        .custom_flags(crate::unix_sock::unix_o_nofollow() | crate::unix_sock::unix_o_nonblock())
         .open(path)
 }
 

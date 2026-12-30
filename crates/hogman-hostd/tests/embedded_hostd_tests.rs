@@ -35,7 +35,7 @@ use hogman_hostd::game_host::{GameHostServer, GameListenerSpec, send_game_bind_c
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
 };
-use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
+use hogman_hostd::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
@@ -222,14 +222,13 @@ impl EmbeddedTestPen {
     }
 
     fn pinned_acl(&self) -> Arc<AclController> {
-        AclController::with_pin_and_persistence(
+        AclController::with_pin(
             self.state.clone(),
             self.host_pk,
             Some(self.host_sk.clone()),
             self.state.genesis_hash(),
             self.state.genesis_pk_owner(),
             self.state.owner_epoch(),
-            None,
         )
         .unwrap()
     }
@@ -238,8 +237,6 @@ impl EmbeddedTestPen {
         HostdConfig {
             group_id: self.group_id,
             pen_apex: PEN_APEX.to_owned(),
-            host_secret_key_hex: hex::encode(self.host_sk.as_bytes()),
-            host_secret_key_file: None,
             pinned_genesis_hash: Some(self.state.genesis_hash()),
             pinned_pk_owner: Some(self.owner_sk.public_key()),
             min_owner_epoch: self.state.owner_epoch(),
@@ -247,20 +244,13 @@ impl EmbeddedTestPen {
             allow_relay_disabled: true,
             allow_insecure_http: true,
             bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            authority_log_path: None,
             acme_storage_dir: None,
             acme: None,
             pen_slug_binding: None,
             admission_voucher: None,
-            registry_watch: None,
-            ca_bundle: CaBundleConfig::default(),
-            sealed_sidecar: false,
             upstream_policy: UpstreamPolicy::default(),
             shares,
-            config_path: None,
             shares_file: None,
-            streams_file: None,
-            pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
             max_requests_per_share: 16,
@@ -520,7 +510,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+                peer_cred_policy: UnixPeerCredPolicy::exact_uid(1000),
             },
             direct_only: false,
         }),
@@ -536,7 +526,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
                 target: UpstreamTarget::UnixSocket {
                     path: swapped_sock.clone(),
                     access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                    peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+                    peer_cred_policy: UnixPeerCredPolicy::exact_uid(1000),
                 },
                 direct_only: false,
             })
@@ -777,7 +767,10 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let captured_clone = Arc::clone(&captured_external_entries);
 
     let dial_guard = DialGuard::new();
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard.clone();
     opts.inbound_runtime = Some(inbound_rt.handle().clone());
     opts.max_inbound_connections = 1;
@@ -797,9 +790,6 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     .await
     .expect("HostdServer::start_embedded must succeed");
 
-    assert!(server.is_embedded());
-    assert!(server.acl().authority_log_path().is_none());
-    assert!(server.pid_file_path().is_none());
     assert_eq!(server.available_inbound_connection_permits(), 1);
     assert_eq!(server.http_proxy().max_h2_concurrent_streams(), 64);
     assert!(
@@ -1063,7 +1053,10 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let (certified_2, cert_der_2) = generate_single_san_cert(fqdn);
     cert_resolver_2.insert_cert(fqdn, certified_2);
 
-    let mut opts2 = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let mut opts2 = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts2.dial_guard = dial_guard;
     opts2.inbound_runtime = Some(inbound_rt.handle().clone());
 
@@ -1142,7 +1135,10 @@ async fn start_embedded_fails_closed_on_wrong_endpoint_peer_id_without_mutating_
         pen.hostd_config(Vec::new()),
         pen.state.clone(),
         ShareCertResolver::new(),
-        EmbeddedHostdOptions::new(Arc::clone(&wrong_ep)),
+        EmbeddedHostdOptions::new(
+            Arc::clone(&wrong_ep),
+            Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+        ),
     )
     .await;
     assert!(
@@ -1232,7 +1228,10 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         config.clone(),
         pen.state.clone(),
         Arc::clone(&cert_resolver),
-        EmbeddedHostdOptions::new(Arc::clone(&endpoint)),
+        EmbeddedHostdOptions::new(
+            Arc::clone(&endpoint),
+            Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+        ),
     )
     .await
     .unwrap();
@@ -1329,7 +1328,10 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         config,
         pen.state.clone(),
         Arc::clone(&cert_resolver_2),
-        EmbeddedHostdOptions::new(Arc::clone(&endpoint)),
+        EmbeddedHostdOptions::new(
+            Arc::clone(&endpoint),
+            Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+        ),
     )
     .await
     .unwrap();
@@ -1635,7 +1637,10 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
     let (certified, cert_der) = generate_single_san_cert(fqdn);
     cert_resolver.insert_cert(fqdn, certified);
 
-    let opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     let config = pen.hostd_config(Vec::new());
     let server = HostdServer::start_embedded(config, pen.state.clone(), cert_resolver, opts)
         .await
@@ -1735,7 +1740,10 @@ async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_a
     cert_resolver.insert_cert(fqdn, certified);
 
     // Start with empty initial_peer_identities (simulating pre-Phase-B pen or standalone hostd).
-    let opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     let config = pen.hostd_config(Vec::new());
     let server = HostdServer::start_embedded(config, pen.state.clone(), cert_resolver, opts)
         .await

@@ -1739,7 +1739,6 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
             },
             direct_only: false,
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,

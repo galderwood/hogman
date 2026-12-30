@@ -1342,7 +1342,7 @@ async fn dial_verified_upstream(ctx: &HttpIdentityContext) -> Result<BoxedUpstre
         StreamTarget::UnixSocket(path) => {
             #[cfg(unix)]
             {
-                use crate::sidecar::{
+                use crate::unix_sock::{
                     UnixPeerCredPolicy, UnixSocketAccessMode, connect_verified_unix_socket,
                 };
 

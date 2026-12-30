@@ -24,8 +24,8 @@ use crate::daemon::{
     is_daemon_lock_held, is_ipc_endpoint_present,
 };
 use crate::ops::{
-    default_hostd_pid_path, default_shares_file_path, default_streams_file_path,
-    load_verified_host_context_hot_only, load_verified_pen_gmk, signal_hostd_sighup,
+    default_shares_file_path, default_streams_file_path, load_verified_host_context_hot_only,
+    load_verified_pen_gmk,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -376,7 +376,7 @@ pub async fn apply_manifest_with_io(
     opts: &ApplyOptions,
     prompt_io: &mut dyn ApplyPromptIo,
 ) -> anyhow::Result<ApplyReport> {
-    // --- Phase 0: Safe read, BOM sniff, parse, platform & sealed-sidecar gates, diff & elevation ---
+    // --- Phase 0: Safe read, BOM sniff, parse, platform gates, diff & elevation ---
     let manifest_path = opts
         .file
         .clone()
@@ -501,7 +501,6 @@ pub async fn apply_manifest_with_io(
             &state,
             pen_manifest,
             opts.prune,
-            ipc_active,
             &cumulative_connect_binds,
             cumulative_connect_count,
         )?;
@@ -867,12 +866,6 @@ async fn apply_single_pen(
     let shares_path = default_shares_file_path(state_dir, &gid);
     let streams_path = default_streams_file_path(state_dir, &gid);
     let connects_path = default_connects_file_path(state_dir, &gid);
-    let pid_path = ctx
-        .plan
-        .standalone_hostd
-        .as_ref()
-        .map(|s| s.pid_path.clone())
-        .unwrap_or_else(|| default_hostd_pid_path(&shares_path));
 
     let prev_shares_bytes = match read_optional_existing_bytes(&shares_path) {
         Ok(b) => b,
@@ -1209,51 +1202,13 @@ async fn apply_single_pen(
         };
     }
 
-    #[cfg(unix)]
-    {
-        if ctx.plan.standalone_hostd.is_some() {
-            // Standalone hogman-hostd has no control socket: signal via live-flock SIGHUP,
-            // NEVER report "applied", and exit non-zero (`@swinherd` `#6204` #1b).
-            let sighup_detail = match signal_hostd_sighup(&pid_path) {
-                Ok(out) if out.signaled => {
-                    "written; SIGHUP sent to standalone hogman-hostd — reload result unknown; check hogman-hostd logs".to_owned()
-                }
-                Ok(out) => format!(
-                    "written; standalone hogman-hostd SIGHUP did not signal ({}) — reload result unknown; check hogman-hostd logs",
-                    out.note.unwrap_or_else(|| "not signaled".to_owned())
-                ),
-                Err(err) => format!(
-                    "written; standalone hogman-hostd SIGHUP failed ({err}) — reload result unknown; check hogman-hostd logs"
-                ),
-            };
-            return ApplyPenOutcome {
-                pen_slug,
-                status: ApplyPenStatus::Failed,
-                message: sighup_detail,
-                published_seq: committed_seq,
-                registry_ahead: false,
-            };
-        }
-
-        ApplyPenOutcome {
-            pen_slug,
-            status: ApplyPenStatus::Applied,
-            message: "saved; no running hogman daemon or discoverable hogman-hostd found — nothing has reloaded these changes yet".to_owned(),
-            published_seq: committed_seq,
-            registry_ahead: false,
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (&pid_path, signal_hostd_sighup);
-        ApplyPenOutcome {
-            pen_slug,
-            status: ApplyPenStatus::Applied,
-            message: "saved; no running hogman daemon found — nothing has reloaded these changes yet".to_owned(),
-            published_seq: committed_seq,
-            registry_ahead: false,
-        }
+    ApplyPenOutcome {
+        pen_slug,
+        status: ApplyPenStatus::Applied,
+        message: "saved; no running hogman daemon found — nothing has reloaded these changes yet"
+            .to_owned(),
+        published_seq: committed_seq,
+        registry_ahead: false,
     }
 }
 

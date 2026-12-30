@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,17 +8,12 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use hogman_dag::{
     AuthorityState, CertGrant, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
-    GroupId, LogOp, PenSlugBinding, PenSlugBindingStatus, RevocationAck, SignedLogEntry,
+    GroupId, PenSlugBinding, PenSlugBindingStatus, RevocationAck, SignedLogEntry,
 };
 use tokio::sync::{RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::identity::{PeerIdentityMap, PeerIdentityView, filter_peer_identities_for_state};
-use super::persistence::{
-    build_persisted_authority_log, load_authority_log_from_file_with_pin, save_authority_log_atomic,
-};
-use super::pin::{load_authority_pin_file, verify_pin_matches_genesis, verify_state_against_pin};
-use super::registry_watch::RegistryWatchFreshness;
 use super::session::{
     ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
     HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession, SessionCancellationGuard,
@@ -48,8 +42,6 @@ pub struct AclController {
     pub(super) host_pubkey: Ed25519PublicKey,
     pub(super) host_sk: Option<Ed25519SecretKey>,
     pub(super) state: RwLock<AuthorityRuntimeState>,
-    authority_log_path: Option<PathBuf>,
-    persist_lock: tokio::sync::Mutex<()>,
     pub(super) sessions: DashMap<Ed25519PublicKey, DashMap<u64, Arc<RegisteredSession>>>,
     pub(super) connections: DashMap<Ed25519PublicKey, DashMap<u64, Arc<dyn ConnectionCloser>>>,
     next_id: AtomicU64,
@@ -64,7 +56,6 @@ pub struct AclController {
     pub(super) latest_ack: std::sync::RwLock<Option<RevocationAck>>,
     pub(super) ack_tx: broadcast::Sender<RevocationAck>,
     pub(super) state_rev_tx: watch::Sender<u64>,
-    registry_watch_freshness: Arc<RegistryWatchFreshness>,
     pub(super) peer_identities: Arc<ArcSwap<PeerIdentityMap>>,
 }
 
@@ -74,7 +65,6 @@ impl fmt::Debug for AclController {
             .field("group_id", &self.group_id)
             .field("min_owner_epoch", &self.min_owner_epoch())
             .field("host_pubkey", &hex::encode(self.host_pubkey.as_bytes()))
-            .field("authority_log_path", &self.authority_log_path)
             .field("self_revoked", &self.is_self_revoked())
             .field("unverified_fail_closed", &self.is_unverified_fail_closed())
             .field("stopped", &self.is_stopped())
@@ -86,7 +76,7 @@ impl fmt::Debug for AclController {
 
 impl AclController {
     /// Test-only helper creating an [`AclController`] pinned to `state`'s own Genesis.
-    /// Production callers MUST use [`Self::with_pin_and_persistence`] with an explicit
+    /// Production callers MUST use [`Self::with_pin`] with an explicit
     /// out-of-band `(pinned_genesis_hash, pinned_pk_owner, min_owner_epoch)` pin (`#4330 L`).
     #[cfg(test)]
     pub(crate) fn new(
@@ -94,46 +84,29 @@ impl AclController {
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,
     ) -> Result<Arc<Self>> {
-        Self::with_persistence_path(state, host_pubkey, host_sk, None)
-    }
-
-    /// Test-only helper creating an [`AclController`] pinned to `state`'s own Genesis
-    /// with an optional durable `authority_log_path` (`#4330 L`).
-    #[cfg(test)]
-    pub(crate) fn with_persistence_path(
-        state: AuthorityState,
-        host_pubkey: Ed25519PublicKey,
-        host_sk: Option<Ed25519SecretKey>,
-        authority_log_path: Option<PathBuf>,
-    ) -> Result<Arc<Self>> {
         let pinned_genesis_hash = state.genesis_hash();
         let pinned_pk_owner = state.genesis_pk_owner();
         let min_owner_epoch = state.owner_epoch().max(1);
-        Self::with_pin_and_persistence(
+        Self::with_pin(
             state,
             host_pubkey,
             host_sk,
             pinned_genesis_hash,
             pinned_pk_owner,
             min_owner_epoch,
-            authority_log_path,
         )
     }
 
     /// Creates a new [`AclController`] enforcing an explicit mandatory Genesis pin
     /// `(pinned_genesis_hash, pinned_pk_owner)` and monotonic `min_owner_epoch` floor
-    /// (`#4324 #2b, #3`), plus optional durable `authority_log_path` persistence.
-    ///
-    /// When `authority_log_path` exists on disk, it is loaded and verified fail-closed
-    /// under the same pin so a persisted higher `min_owner_epoch` can NEVER be lowered.
-    pub fn with_pin_and_persistence(
+    /// (`#4324 #2b, #3`).
+    pub fn with_pin(
         state: AuthorityState,
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,
         pinned_genesis_hash: EntryHash,
         pinned_pk_owner: Ed25519PublicKey,
         min_owner_epoch: u64,
-        authority_log_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
         if min_owner_epoch < 1 {
             return Err(HostdError::Config(
@@ -148,72 +121,34 @@ impl AclController {
             ));
         }
 
-        let mut effective_min_owner_epoch = min_owner_epoch;
-        let mut effective_min_att_owner_epoch = min_owner_epoch;
-        let mut effective_min_att_recovery_epoch = 1u64;
-        let mut checkpoint_blobs = BTreeMap::new();
-        if let Some(ref path) = authority_log_path {
-            if let Some(pin) = load_authority_pin_file(path)? {
-                verify_pin_matches_genesis(
-                    &pin,
-                    state.group_id(),
-                    &pinned_genesis_hash,
-                    &pinned_pk_owner,
-                )?;
-                effective_min_owner_epoch = effective_min_owner_epoch.max(pin.min_owner_epoch);
-                effective_min_att_owner_epoch =
-                    effective_min_att_owner_epoch.max(pin.max_attestation_owner_epoch);
-                effective_min_att_recovery_epoch =
-                    effective_min_att_recovery_epoch.max(pin.max_attestation_recovery_epoch);
-                verify_state_against_pin(&state, &pin)?;
-            }
-            if path.exists() {
-                let (_, disk_cps, disk_min_epoch) = load_authority_log_from_file_with_pin(
-                    path,
-                    &pinned_genesis_hash,
-                    &pinned_pk_owner,
-                    effective_min_owner_epoch,
-                )?;
-                effective_min_owner_epoch = effective_min_owner_epoch.max(disk_min_epoch);
-                for (seq, blob) in disk_cps {
-                    if state
-                        .entry(seq)
-                        .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
-                    {
-                        checkpoint_blobs.insert(seq, blob);
-                    }
-                }
-            }
-        }
-
         // Enforce mandatory Genesis pin, monotonic min_owner_epoch, AND embedded spine
         // FreshnessAttestation high-water mark fail-closed!
         state.verify_genesis_and_epoch_pin(
             &pinned_genesis_hash,
             &pinned_pk_owner,
-            effective_min_owner_epoch,
+            min_owner_epoch,
         )?;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        state.verify_latest_freshness_attestation_pinned(
-            now_unix,
-            effective_min_att_owner_epoch.max(effective_min_owner_epoch),
-            effective_min_att_recovery_epoch,
-        )?;
+        state.verify_latest_freshness_attestation_pinned(now_unix, min_owner_epoch, 1)?;
 
+        let mut checkpoint_blobs = BTreeMap::new();
         if let Some(cp) = state.checkpoint() {
             checkpoint_blobs.insert(cp.blob.seq, cp.blob.clone());
         }
 
         let group_id = state.group_id();
-        let initial_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
-        let initial_att_owner_epoch = effective_min_att_owner_epoch
-            .max(state.latest_freshness_attestation().owner_epoch)
+        let initial_min_owner_epoch = min_owner_epoch.max(state.owner_epoch());
+        let initial_att_owner_epoch = state
+            .latest_freshness_attestation()
+            .owner_epoch
             .max(initial_min_owner_epoch);
-        let initial_att_recovery_epoch = effective_min_att_recovery_epoch
-            .max(state.latest_freshness_attestation().recovery_epoch)
-            .max(state.recovery_epoch());
+        let initial_att_recovery_epoch = state
+            .latest_freshness_attestation()
+            .recovery_epoch
+            .max(state.recovery_epoch())
+            .max(1);
         let initial_self_revoked = !state.is_host_active(&host_pubkey);
         let initial_frozen = state.is_frozen();
         let initial_pending_delete = state.is_pending_delete();
@@ -237,8 +172,6 @@ impl AclController {
                 state,
                 checkpoint_blobs,
             }),
-            authority_log_path,
-            persist_lock: tokio::sync::Mutex::new(()),
             sessions: DashMap::new(),
             connections: DashMap::new(),
             next_id: AtomicU64::new(1),
@@ -253,7 +186,6 @@ impl AclController {
             latest_ack: std::sync::RwLock::new(None),
             ack_tx,
             state_rev_tx,
-            registry_watch_freshness: Arc::new(RegistryWatchFreshness::new()),
             peer_identities: Arc::new(ArcSwap::from_pointee(HashMap::new())),
         }))
     }
@@ -284,11 +216,6 @@ impl AclController {
     /// ingested via `ALPN_REVOCATION_PUSH` or `WebStreamPreamble` peer gossip.
     pub fn set_on_external_entries_hook(&self, hook: Option<ExternalEntriesHook>) {
         *self.on_external_entries.write().expect("poisoned") = hook;
-    }
-
-    /// Returns the configured durable persistence path, if any.
-    pub fn authority_log_path(&self) -> Option<&Path> {
-        self.authority_log_path.as_deref()
     }
 
     /// Returns this pen's `GroupId`.
@@ -523,11 +450,6 @@ impl AclController {
         self.state_rev_tx.subscribe()
     }
 
-    /// Returns the `hogman-registry` watch liveness tracker (`#4680` §3).
-    pub fn registry_watch_freshness(&self) -> &Arc<RegistryWatchFreshness> {
-        &self.registry_watch_freshness
-    }
-
     /// Finds the active, non-expired, locally proof-verified Layer-0 [`CertGrant`]
     /// authorizing this host (`self.host_pubkey`) at `now_unix`.
     ///
@@ -728,30 +650,6 @@ impl AclController {
                 self.connections.remove_if(&peer, |_, map| map.is_empty());
             }
         }
-    }
-
-    /// Atomically persists the latest reduced Layer-0 log to `authority_log_path` if configured.
-    ///
-    /// Serialized behind `persist_lock` and snapshots live state while holding `persist_lock`,
-    /// guaranteeing monotonic disk durability (`write-temp + fsync + rename`, `0600` on Unix).
-    pub(super) async fn persist_current_state_if_configured(&self) -> Result<()> {
-        let Some(ref path) = self.authority_log_path else {
-            return Ok(());
-        };
-        let _persist_guard = self.persist_lock.lock().await;
-        let persisted = {
-            let runtime = self.state.read().await;
-            build_persisted_authority_log(
-                &runtime.state,
-                &runtime.checkpoint_blobs,
-                self.min_owner_epoch(),
-            )?
-        };
-        let target_path = path.clone();
-        tokio::task::spawn_blocking(move || save_authority_log_atomic(&target_path, &persisted))
-            .await
-            .map_err(|err| HostdError::Io(std::io::Error::other(err)))??;
-        Ok(())
     }
 }
 

@@ -42,7 +42,7 @@ use crate::config::{
     DEFAULT_TLS_HANDSHAKE_TIMEOUT, FolderRootIdentity, ShareConfig, UpstreamTarget,
 };
 use crate::folder::{ConfinedFolderServer, HostdBody};
-use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
+use crate::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode};
 use crate::ssrf::{
     DEFAULT_UPSTREAM_DIAL_TIMEOUT, DialGuard, UpstreamPolicy, is_configured_loopback_host,
 };

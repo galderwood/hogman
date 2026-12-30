@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -13,7 +12,9 @@ use dashmap::DashMap;
 use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+#[cfg(unix)]
+use tracing::info;
+use tracing::{debug, warn};
 use url::Url;
 
 use hogman_dag::{CheckpointBlob, Ed25519PublicKey, GroupId, SignedLogEntry};
@@ -269,71 +270,11 @@ impl Drop for DaemonRuntime {
     }
 }
 
-const MAX_RETIRED_ADMIN_SCAN_ENTRIES: usize = 4096;
-
-/// Best-effort, symlink-safe cleanup of files left behind by the retired Local Admin UI.
-///
-/// Uses `symlink_metadata` and removes only regular files (`file_type().is_file()`), never
-/// following symlinks or removing directories. Never fails daemon startup.
-pub(crate) fn cleanup_retired_admin_files(state_dir: &Path) {
-    let remove_regular_file = |path: &Path| match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {
-            if let Err(err) = std::fs::remove_file(path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(path = %path.display(), %err, "failed removing retired admin file");
-            }
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            warn!(path = %path.display(), %err, "failed inspecting retired admin file");
-        }
-    };
-
-    remove_regular_file(&state_dir.join("admin_logout_epoch"));
-
-    let entries = match std::fs::read_dir(state_dir) {
-        Ok(iter) => iter,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-        Err(err) => {
-            warn!(
-                path = %state_dir.display(),
-                %err,
-                "failed scanning state_dir for retired admin launch files"
-            );
-            return;
-        }
-    };
-
-    for entry in entries.take(MAX_RETIRED_ADMIN_SCAN_ENTRIES) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                warn!(
-                    path = %state_dir.display(),
-                    %err,
-                    "failed reading state_dir entry during retired admin cleanup"
-                );
-                continue;
-            }
-        };
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if name.starts_with("admin-launch-") && name.ends_with(".html") {
-            remove_regular_file(&entry.path());
-        }
-    }
-}
-
 impl DaemonRuntime {
     /// Starts the daemon runtime from `config`, acquiring the exclusive `<state_dir>/daemon.lock`,
-    /// migrating legacy `<state_dir>/acme` if present, performing best-effort initial sync
-    /// per pen (falling back cleanly to offline persisted state if the registry is unreachable),
-    /// launching per-pen `ManagedPenEndpoint` + `BlindConnectProxy` + opt-in embedded `HostdServer`,
-    /// and finalizing legacy `hostd.key`/`hostd.json` cleanup once pen endpoints are active.
+    /// performing best-effort initial sync per pen (falling back cleanly to offline persisted
+    /// state if the registry is unreachable), and launching per-pen `ManagedPenEndpoint` +
+    /// `BlindConnectProxy` + opt-in embedded `HostdServer`.
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
         let state_dir = config.state_dir.clone();
         let daemon_lock = tokio::task::spawn_blocking(move || DaemonLockGuard::acquire(&state_dir))
@@ -389,37 +330,11 @@ impl DaemonRuntime {
             let api_sock_path = config.api_socket_path.clone();
             let cache_for_prep = Arc::clone(&authority_cache);
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
-                // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
-                crate::service::ensure_no_live_legacy_hostd(&state_dir_for_prep)?;
-                cleanup_retired_admin_files(&state_dir_for_prep);
                 super::sync_loop::sweep_expired_door_keys_on_startup(
                     &state_dir_for_prep,
                     ops::unix_now_secs(),
                 );
                 super::sync_loop::sweep_non_active_pen_gmks_on_startup(&state_dir_for_prep);
-
-                // Phase 1 legacy hostd cutover: move <state_dir>/acme -> pens/<gid>/acme BEFORE starting pens
-                // (leaving hostd.key and hostd.json intact until pen endpoints are confirmed active).
-                match crate::service::migrate_legacy_hostd_state(&state_dir_for_prep) {
-                    Ok(report) => {
-                        if let (Some(from), Some(to)) =
-                            (report.moved_acme_from, report.moved_acme_to)
-                        {
-                            info!(
-                                from = %from.display(),
-                                to = %to.display(),
-                                "migrated legacy ACME storage into per-pen directory"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            %err,
-                            "failed migrating legacy hostd ACME storage; continuing with existing layout"
-                        );
-                    }
-                }
 
                 // Condition 3 (`@swinherd` #5425) + Step 2 §3.2 + Compute Substrate v4 §4.1:
                 // block daemon <state_dir>, <state_dir>/api, api.sock, dial.sock, daemon.sock,
@@ -807,36 +722,6 @@ impl DaemonRuntime {
         #[cfg(not(unix))]
         let _ = dev_api_cfg;
 
-        // Phase 2 legacy hostd cutover (G9 / P2-2): only after active pen endpoints AND any
-        // expected embedded HostdServer are confirmed live, zeroize & unlink legacy
-        // <state_dir>/hostd.key and <state_dir>/hostd.json. If hosting was expected for a pen
-        // (active host + local shares configured or unreadable) and embedded HostdServer failed
-        // to start, omit that pen so hostd.key and hostd.json stay intact for rollback!
-        let confirmed_cutover_pens = runtime.inner.confirmed_legacy_cutover_pens().await;
-        let cutover_state_dir = runtime.inner.config.state_dir.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::service::finalize_legacy_hostd_cleanup(
-                &cutover_state_dir,
-                &confirmed_cutover_pens,
-            )
-        })
-        .await
-        {
-            Ok(Ok(removed)) if !removed.is_empty() => {
-                info!(
-                    removed_count = removed.len(),
-                    "finalized legacy hostd.key/hostd.json cleanup after unified daemon cutover"
-                );
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                warn!(%err, "deferred legacy hostd.key/hostd.json cleanup");
-            }
-            Err(err) => {
-                warn!(%err, "legacy hostd cleanup task panicked");
-            }
-        }
-
         let watcher = runtime.inner.spawn_store_watcher();
         *runtime.inner.store_watcher_task.lock().await = Some(watcher);
         let shares_watcher = runtime.inner.spawn_shares_watcher();
@@ -1086,93 +971,6 @@ impl DaemonInner {
             .expect("inbound_runtime lock poisoned")
             .as_ref()
             .map(|rt| rt.handle().clone())
-    }
-
-    /// Computes the set of running pens confirmed safe for Phase 2 legacy `hostd.key`/
-    /// `hostd.json` cleanup (`P2-2`): includes `gid` ONLY if its embedded `HostdServer` is live
-    /// OR hosting is confirmed not expected (`!is_host_active` or no local shares in
-    /// `pens/<gid>/shares.json`).
-    async fn confirmed_legacy_cutover_pens(&self) -> HashSet<GroupId> {
-        let running_snapshot: Vec<(GroupId, bool)> = {
-            let pens = self.active_pens.lock().await;
-            pens.iter()
-                .map(|(gid, running)| {
-                    let embedded_live = running
-                        .embedded_host
-                        .as_ref()
-                        .is_some_and(|h| h.is_running());
-                    (*gid, embedded_live)
-                })
-                .collect()
-        };
-
-        let mut confirmed = HashSet::new();
-        let mut needs_disk_check = Vec::new();
-        for (gid, embedded_live) in running_snapshot {
-            if embedded_live {
-                confirmed.insert(gid);
-            } else {
-                needs_disk_check.push(gid);
-            }
-        }
-        if needs_disk_check.is_empty() {
-            return confirmed;
-        }
-
-        let _guard = self.store_lock.lock().await;
-        let state_dir = self.config.state_dir.clone();
-        let authority_cache = Arc::clone(&self.authority_cache);
-        let disk_confirmed = tokio::task::spawn_blocking(move || {
-            let mut extra = HashSet::new();
-            let Ok(store) = ClientStore::open(state_dir.clone()) else {
-                return extra;
-            };
-            for gid in needs_disk_check {
-                let Some(rec) = store.get_pen(&gid).cloned() else {
-                    continue;
-                };
-                let host_active = match authority_cache.get_or_load_readonly(&store, &rec) {
-                    Ok(Some(st)) => {
-                        st.is_host_active(&rec.device_pubkey)
-                            && !st.is_frozen()
-                            && !st.is_pending_delete()
-                    }
-                    Ok(None) => rec.is_host,
-                    Err(_) => true, // Fail closed: preserve legacy files if authority log cannot be read.
-                };
-                if !host_active {
-                    extra.insert(gid);
-                    continue;
-                }
-                let shares_path = ops::default_shares_file_path(&state_dir, &gid);
-                let shares_confirmed_empty = match ops::load_local_shares_file_optional(&shares_path)
-                {
-                    Ok(None) => true,
-                    Ok(Some(f)) => f.shares.is_empty(),
-                    Err(_) => false, // Corrupt/invalid shares.json caused hosting startup failure -> keep legacy files!
-                };
-                let streams_path = ops::default_streams_file_path(&state_dir, &gid);
-                let streams_confirmed_empty =
-                    match ops::LocalStreamsFile::load_from_file_optional(&streams_path) {
-                        Ok(None) => true,
-                        Ok(Some(f)) => f.streams.is_empty(),
-                        Err(_) => false,
-                    };
-                if shares_confirmed_empty && streams_confirmed_empty {
-                    extra.insert(gid);
-                } else {
-                    warn!(
-                        group_id = %gid.to_hex(),
-                        "preserving legacy hostd.key and hostd.json for rollback because embedded HostdServer did not start for an expected host pen"
-                    );
-                }
-            }
-            extra
-        })
-        .await
-        .unwrap_or_default();
-        confirmed.extend(disk_confirmed);
-        confirmed
     }
 
     pub(super) async fn ingest_verified_layer0_entries(
@@ -1668,59 +1466,6 @@ impl SendAuthorityChecker for DaemonSendAuthorityChecker {
 
 #[cfg(test)]
 mod tests {
-    use super::cleanup_retired_admin_files;
-
-    #[test]
-    fn cleanup_retired_admin_files_removes_regular_files_and_skips_symlinks() {
-        let mut rnd = [0u8; 8];
-        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
-            .expect("random bytes");
-        let root = std::env::temp_dir().join(format!("hm-cleanup-retired-{}", hex::encode(rnd)));
-        let state_dir = root.join("state");
-        std::fs::create_dir_all(&state_dir).expect("create state dir");
-
-        let epoch_file = state_dir.join("admin_logout_epoch");
-        let launch_file = state_dir.join("admin-launch-abc.html");
-        let keep_file = state_dir.join("other.html");
-        let target_file = root.join("external-target.html");
-        let symlink_path = state_dir.join("admin-launch-link.html");
-
-        std::fs::write(&epoch_file, b"42").expect("write epoch");
-        std::fs::write(&launch_file, b"<html></html>").expect("write launch");
-        std::fs::write(&keep_file, b"keep").expect("write keep");
-        std::fs::write(&target_file, b"precious").expect("write target");
-
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target_file, &symlink_path).expect("create symlink");
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&target_file, &symlink_path).expect("create symlink");
-
-        cleanup_retired_admin_files(&state_dir);
-
-        assert!(!epoch_file.exists(), "admin_logout_epoch should be removed");
-        assert!(
-            !launch_file.exists(),
-            "admin-launch-abc.html should be removed"
-        );
-        assert!(keep_file.exists(), "unrelated files must remain");
-        assert!(
-            target_file.exists(),
-            "symlink target file must remain untouched"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&target_file).expect("read target"),
-            "precious"
-        );
-        assert!(
-            std::fs::symlink_metadata(&symlink_path)
-                .expect("symlink metadata")
-                .file_type()
-                .is_symlink(),
-            "symlink entry itself should not be followed or removed"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     #[tokio::test]
     async fn daemon_runtime_drop_cancels_background_tasks_and_releases_daemon_lock() {
         use std::sync::Arc;

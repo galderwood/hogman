@@ -6,25 +6,23 @@ use anyhow::{Context, bail};
 
 use super::{
     CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest, ServiceKind,
-    ServicePlatform, ServiceStatus, ServiceUninstallOutcome, UNIFIED_HOSTD_SERVICE_ERROR,
-    atomic_write_verified_file, build_service_program_args, path_to_safe_utf8,
-    remove_verified_regular_file, validate_no_control_chars, verify_executable_binary,
+    ServicePlatform, ServiceStatus, ServiceUninstallOutcome, atomic_write_verified_file,
+    build_service_program_args, path_to_safe_utf8, remove_verified_regular_file,
+    validate_no_control_chars, verify_executable_binary,
 };
 
 const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 
-/// LaunchAgent job label (`network.hogman.{daemon,hostd}` in prod;
-/// `network.hogman.dev.{daemon,hostd}` under `--features dev-client`).
+/// LaunchAgent job label (`network.hogman.daemon` in prod;
+/// `network.hogman.dev.daemon` under `--features dev-client`).
 pub const fn launchd_label(kind: ServiceKind) -> &'static str {
     if hogman_client_core::dev_guard::IS_DEV_CLIENT {
         match kind {
             ServiceKind::Daemon => "network.hogman.dev.daemon",
-            ServiceKind::Hostd => "network.hogman.dev.hostd",
         }
     } else {
         match kind {
             ServiceKind::Daemon => "network.hogman.daemon",
-            ServiceKind::Hostd => "network.hogman.hostd",
         }
     }
 }
@@ -62,9 +60,6 @@ pub fn xml_escape_plist_string(label: &str, value: &str) -> anyhow::Result<Strin
 /// Renders a hardened macOS LaunchAgent `.plist` for [`ServiceKind::Daemon`]
 /// (`RunAtLoad=true`, `KeepAlive=true`, `Umask=0077`, XML-escaped, control chars rejected).
 pub fn render_launchd_plist(kind: ServiceKind, program_args: &[String]) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     if program_args.is_empty() {
         bail!("LaunchAgent ProgramArguments must not be empty");
     }
@@ -149,9 +144,6 @@ pub(super) fn install(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
-    if req.kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     let verified_bin = verify_executable_binary(&req.binary_path)?;
     let program_args = build_service_program_args(env, req, &verified_bin)?;
     let label = launchd_label(req.kind);
@@ -245,9 +237,6 @@ pub(super) fn start(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     let label = launchd_label(kind);
     let path = plist_path(env, kind)?;
     if !std::fs::symlink_metadata(&path)

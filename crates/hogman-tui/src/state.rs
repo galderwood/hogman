@@ -25,8 +25,7 @@ use crate::daemon::{
 use crate::send::{PendingOfferSummary, TransferIpcStreamEvent};
 use crate::native_host::{check_daemon_socket_status, daemon_snapshot_source};
 use crate::service::{
-    CommandRunner, ServiceEnv, ServiceKind, ServicePlatform, ServiceStatus, SystemCommandRunner,
-    launchd, service_status, systemd,
+    CommandRunner, ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status,
 };
 use crate::client_state::{
     ClientStore, MAX_OWNER_PASSWORD_BYTES, OwnerUnlockCache, PenLifecycleStatus, SentDmEntry,
@@ -1367,10 +1366,6 @@ impl ModalState {
 #[derive(Debug, Clone, Default)]
 pub struct ServiceHealthSummary {
     pub daemon: Option<ServiceStatus>,
-    /// Populated ONLY when a retired legacy per-user `ServiceKind::Hostd` unit is still
-    /// installed or running (matching `hogman doctor` semantics; `None` on normal unified-daemon
-    /// workstations).
-    pub legacy_hostd: Option<ServiceStatus>,
 }
 
 /// Locally tracked unexpired PO Box door for a pen (read from `pobox_doors.json` without
@@ -3391,31 +3386,10 @@ fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot)
     snapshot.dashboard.pens.first().map(|p| p.pen_slug.clone())
 }
 
-fn legacy_hostd_unit_file_exists(env: &ServiceEnv) -> bool {
-    match env.platform {
-        ServicePlatform::Launchd => launchd::plist_path(env, ServiceKind::Hostd)
-            .ok()
-            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok()),
-        ServicePlatform::Systemd => {
-            systemd::unit_path(env, ServiceKind::Hostd)
-                .ok()
-                .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
-                || systemd::wants_symlink_path(env, ServiceKind::Hostd)
-                    .ok()
-                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
-        }
-        ServicePlatform::Windows => false,
-    }
-}
-
-/// Probes unified `ServiceKind::Daemon` status and only checks retired `ServiceKind::Hostd`
-/// when a legacy unit file is present on disk (or when `probe_legacy_hostd_without_file` is
-/// explicitly set on startup / while a legacy unit is still active), matching `doctor/checks.rs`
-/// semantics without spamming `launchctl`/`systemctl`/`schtasks` on periodic refreshes.
+/// Probes unified `ServiceKind::Daemon` status.
 pub(crate) fn probe_service_health(
     env: &ServiceEnv,
     runner: &dyn CommandRunner,
-    probe_legacy_hostd_without_file: bool,
 ) -> (ServiceHealthSummary, Vec<String>) {
     let mut warnings = Vec::new();
     let daemon = match service_status(env, runner, ServiceKind::Daemon) {
@@ -3428,31 +3402,7 @@ pub(crate) fn probe_service_health(
         }
     };
 
-    let should_probe_legacy = probe_legacy_hostd_without_file || legacy_hostd_unit_file_exists(env);
-    let legacy_hostd = if should_probe_legacy {
-        match service_status(env, runner, ServiceKind::Hostd) {
-            Ok(h) if h.installed || h.running => {
-                warnings.push(format!(
-                    "legacy per-user {} service ({}) is still {} — hosting is now unified into hogman-daemon; run `hogman service install` to cut over or `hogman service uninstall --hostd`",
-                    h.label,
-                    h.unit_path,
-                    if h.running { "running" } else { "installed" }
-                ));
-                Some(h)
-            }
-            Ok(_) | Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    (
-        ServiceHealthSummary {
-            daemon,
-            legacy_hostd,
-        },
-        warnings,
-    )
+    (ServiceHealthSummary { daemon }, warnings)
 }
 
 fn unix_now_secs() -> i64 {
@@ -3473,18 +3423,6 @@ pub async fn load_tui_snapshot(
     using_default_state_dir: bool,
     config: &HogmanConfig,
 ) -> TuiSnapshot {
-    load_tui_snapshot_with_legacy_probe(state_dir, using_default_state_dir, config, false).await
-}
-
-/// Like [`load_tui_snapshot`], allowing the caller to opt into probing retired
-/// `ServiceKind::Hostd` even when no legacy unit file is present on disk (used once on startup
-/// or while a previously detected legacy unit is still active).
-pub(crate) async fn load_tui_snapshot_with_legacy_probe(
-    state_dir: &Path,
-    using_default_state_dir: bool,
-    config: &HogmanConfig,
-    probe_legacy_hostd_without_file: bool,
-) -> TuiSnapshot {
     let sock_path = config.resolved_daemon_socket_path(state_dir);
     let mut snapshot_warnings: Vec<String> = Vec::new();
     let mut push_warning = |msg: String| {
@@ -3502,8 +3440,7 @@ pub(crate) async fn load_tui_snapshot_with_legacy_probe(
     let services = if using_default_state_dir {
         let env = ServiceEnv::from_system(state_dir.to_path_buf());
         let runner = SystemCommandRunner::new();
-        let (summary, svc_warnings) =
-            probe_service_health(&env, &runner, probe_legacy_hostd_without_file);
+        let (summary, svc_warnings) = probe_service_health(&env, &runner);
         for w in svc_warnings {
             push_warning(w);
         }

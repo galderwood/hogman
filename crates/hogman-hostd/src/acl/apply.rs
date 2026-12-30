@@ -20,8 +20,7 @@ use crate::{HostdError, Result};
 
 impl AclController {
     /// Applies one verified Layer-0 [`SignedLogEntry`], immediately enforces any resulting
-    /// Root-Pen kicks or active-epoch equivocation freeze, atomically persists
-    /// to `authority_log_path` (if configured), and emits a signed [`RevocationAck`] receipt.
+    /// Root-Pen kicks or active-epoch equivocation freeze, and emits a signed [`RevocationAck`] receipt.
     pub async fn apply_log_entry(
         &self,
         entry: SignedLogEntry,
@@ -319,10 +318,6 @@ impl AclController {
             }
         }
 
-        // Atomically persist updated log (write-temp + fsync + rename, 0600 on Unix)
-        // BEFORE signing and emitting RevocationAck!
-        self.persist_current_state_if_configured().await?;
-
         let ack = self.sign_and_publish_ack(owner_epoch, seq, entry_hash)?;
         self.state_rev_tx
             .send_modify(|rev| *rev = rev.saturating_add(1));
@@ -346,8 +341,6 @@ impl AclController {
     /// `FreshnessAttestation` high-water marks fail-closed BEFORE mutating live state.
     /// After dropping the write lock, immediately enforces all resulting Root-Pen kicks,
     /// equivocation freezes, pending-deletion halts, and host quarantine/demotion.
-    ///
-    /// Does NOT write to disk when `authority_log_path` is `None`.
     pub async fn replace_verified_authority_state(
         &self,
         new_state: AuthorityState,
@@ -580,8 +573,6 @@ impl AclController {
             }
         }
 
-        // Only persists when authority_log_path is configured (no-op in embedded mode).
-        self.persist_current_state_if_configured().await?;
         self.state_rev_tx
             .send_modify(|rev| *rev = rev.saturating_add(1));
         Ok(())

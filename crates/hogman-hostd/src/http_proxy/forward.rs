@@ -424,7 +424,7 @@ impl HttpProxyServer {
                 {
                     let unix = tokio::time::timeout(
                         self.config.upstream_dial_timeout,
-                        crate::sidecar::connect_verified_unix_socket(
+                        crate::unix_sock::connect_verified_unix_socket(
                             path,
                             *access_mode,
                             peer_cred_policy,

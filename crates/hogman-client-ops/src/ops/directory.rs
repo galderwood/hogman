@@ -22,7 +22,6 @@ use crate::state::{
     PendingMemberRestore, canonical_share_scope_key,
 };
 
-use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
 use super::share_resolve::active_cert_grant_expiry_for_scope;
 use super::sync::{
@@ -419,34 +418,7 @@ async fn publish_directory_with_state_inner(
             updated_rec.reconcile_share_pins_with_state(state);
             Ok(())
         },
-        |validated_rec, root_dir| {
-            if let Some(ref binding) = published_binding {
-                if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                    && let Err(err) =
-                        refresh_hostd_config_pen_slug_binding_locked(cfg_path, &group_id, binding)
-                {
-                    tracing::warn!(
-                        group_id = %group_id.to_hex(),
-                        "failed refreshing pen_slug_binding in hostd config '{}': {err}",
-                        cfg_path.display()
-                    );
-                }
-                let default_hostd_cfg = root_dir.join("hostd.json");
-                if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                    && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
-                        &default_hostd_cfg,
-                        &group_id,
-                        binding,
-                    )
-                {
-                    tracing::warn!(
-                        group_id = %group_id.to_hex(),
-                        "failed refreshing pen_slug_binding in default hostd.json: {err}"
-                    );
-                }
-            }
-            Ok(())
-        },
+        |_validated_rec, _root_dir| Ok(()),
     )?;
     let pen_slug = persisted.pen_slug;
 

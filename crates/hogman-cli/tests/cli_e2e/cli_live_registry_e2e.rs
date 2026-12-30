@@ -27,7 +27,7 @@ use hogman_cli::state::{
     ClientStore, KeychainSlot, KeychainStore, open_device_keychains, PenLifecycleStatus,
 };
 use hogman_dag::{
-    AcmeGrantCheck, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp,
+    AcmeGrantCheck, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, GenesisOp,
     GrantId, GroupId, SigAlg, SignupAdmissionVoucher,
 };
 use http::{StatusCode, header};
@@ -1202,12 +1202,12 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
 }
 
 #[tokio::test]
-async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin() {
+async fn cli_live_registry_directory_shares_and_rollback_pin() {
     use axum::Router;
     use axum::response::IntoResponse;
     use axum::routing::get;
 
-    let tmp = make_temp_dir("dir-shares-hostd");
+    let tmp = make_temp_dir("dir-shares-rollback");
     let owner_dir = tmp.join("owner");
     let bob_dir = tmp.join("bob");
     let charlie_dir = tmp.join("charlie");
@@ -1235,8 +1235,6 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     )
     .await;
     let group_id_hex = init_json["group_id"].as_str().unwrap().to_owned();
-    let genesis_hash_hex = init_json["genesis_hash"].as_str().unwrap().to_owned();
-    let pk_owner_hex = init_json["pk_owner"].as_str().unwrap().to_owned();
     let gid = GroupId::from_hex(&group_id_hex).unwrap();
 
     // 2. Directly enroll Bob as server (`is_server = true`).
@@ -1436,124 +1434,7 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     assert_eq!(listed_2.len(), 1);
     assert_eq!(listed_2[0]["share_key"], "git--myfarm");
 
-    // 10. Host Bob runs `hogman hostd init-config` -> writes 0600 key + valid 0600 hostd.json
-    //     WITHOUT leaking the 64-hex host secret key to stdout!
-    let hostd_cfg_path = tmp.join("hostd-out").join("hostd.json");
-    let hostd_key_path = tmp.join("hostd-out").join("hostd.key");
-    let acme_dir = tmp.join("hostd-out").join("acme");
-
-    let (init_cfg_ok, init_cfg_stdout, init_cfg_stderr) = run_hogman(
-        &bob_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "hostd",
-            "init-config",
-            "--pen",
-            "myfarm",
-            "--out",
-            hostd_cfg_path.to_str().unwrap(),
-            "--key-out",
-            hostd_key_path.to_str().unwrap(),
-            "--acme-ns1",
-            "https://ns1.example.net",
-            "--acme-storage-dir",
-            acme_dir.to_str().unwrap(),
-            "--acme-contact",
-            "mailto:ops@example.net",
-            "--bind-addr",
-            "127.0.0.1:0",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        init_cfg_ok,
-        "hostd init-config failed:\nstdout:\n{init_cfg_stdout}\nstderr:\n{init_cfg_stderr}"
-    );
-    let init_cfg_json: Value = serde_json::from_str(&init_cfg_stdout).unwrap();
-    assert_eq!(init_cfg_json["group_id"], group_id_hex);
-    assert_eq!(init_cfg_json["host_pubkey"], bob_pk_hex);
-    assert_eq!(init_cfg_json["host_active_verified"], true);
-    assert_eq!(init_cfg_json["acme_enabled"], true);
-
-    let key_file_hex = std::fs::read_to_string(&hostd_key_path)
-        .unwrap()
-        .trim()
-        .to_owned();
-    assert_eq!(key_file_hex.len(), 64);
-    assert!(
-        !init_cfg_stdout.contains(&key_file_hex),
-        "hostd init-config stdout MUST NEVER leak the host secret key seed!"
-    );
-    assert!(
-        !init_cfg_stderr.contains(&key_file_hex),
-        "hostd init-config stderr MUST NEVER leak the host secret key seed!"
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let key_mode = std::fs::metadata(&hostd_key_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        let cfg_mode = std::fs::metadata(&hostd_cfg_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            key_mode, 0o600,
-            "hostd.key must have strict 0600 permissions"
-        );
-        assert_eq!(
-            cfg_mode, 0o600,
-            "hostd.json must have strict 0600 permissions"
-        );
-    }
-
-    // Load & validate the generated hostd.json directly with real `hogman-hostd`!
-    let loaded_hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&hostd_cfg_path)
-        .expect("generated hostd.json must validate cleanly with hogman_hostd::HostdConfig");
-    assert_eq!(loaded_hostd_cfg.group_id, gid);
-    assert_eq!(
-        loaded_hostd_cfg.pinned_genesis_hash,
-        Some(EntryHash::from_hex(&genesis_hash_hex).unwrap())
-    );
-    assert_eq!(
-        loaded_hostd_cfg.pinned_pk_owner,
-        Some(Ed25519PublicKey::from_hex(&pk_owner_hex).unwrap())
-    );
-    assert!(loaded_hostd_cfg.shares.is_empty());
-    assert!(loaded_hostd_cfg.acme.is_some());
-    let loaded_sk = loaded_hostd_cfg.load_host_secret_key().unwrap();
-    assert_eq!(loaded_sk.public_key().to_hex(), bob_pk_hex);
-
-    // Non-host Charlie attempting `hostd init-config` without `--force` MUST fail closed!
-    let (charlie_hostd_ok, _, _) = run_hogman(
-        &charlie_dir,
-        &[
-            "--allow-insecure-http",
-            "hostd",
-            "init-config",
-            "--pen",
-            "myfarm",
-            "--out",
-            tmp.join("charlie-hostd.json").to_str().unwrap(),
-            "--key-out",
-            tmp.join("charlie-hostd.key").to_str().unwrap(),
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        !charlie_hostd_ok,
-        "non-host device running hostd init-config without --force MUST fail closed"
-    );
-
-    // 11. Directory Rollback Refusal (fail-closed):
+    // 10. Directory Rollback Refusal (fail-closed):
     //     Stand up a rogue registry serving the real current /entries + real /wraps +
     //     the STALE captured dir_seq=5 CBOR (which still contained removed `photos--myfarm`).
     let real_entries_snap = registry.entries_snapshot_json(gid, 0).unwrap();
@@ -1673,7 +1554,7 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
 }
 
 #[tokio::test]
-async fn e2e_offline_init_pen_register_with_admission_voucher_file_and_hostd_config() {
+async fn e2e_offline_init_pen_register_with_admission_voucher_file() {
     let tmp = make_temp_dir("voucher-pen-register");
     let owner_dir = tmp.join("owner");
     let owner_stdin_dir = tmp.join("owner-stdin");
@@ -1785,33 +1666,7 @@ async fn e2e_offline_init_pen_register_with_admission_voucher_file_and_hostd_con
         reg_url.trim_end_matches('/')
     );
 
-    // 4. Verify `hogman hostd init-config` writes the exact admission_voucher into hostd.json!
-    let hostd_cfg_path = tmp.join("hostd.json");
-    let hostd_key_path = tmp.join("hostd.key");
-    let _hostd_json = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "hostd",
-            "init-config",
-            "--pen",
-            "stagepen-k7m2",
-            "--out",
-            hostd_cfg_path.to_str().unwrap(),
-            "--key-out",
-            hostd_key_path.to_str().unwrap(),
-        ],
-        None,
-    )
-    .await;
-    let hostd_doc: Value =
-        serde_json::from_slice(&std::fs::read(&hostd_cfg_path).unwrap()).unwrap();
-    let cfg_voucher: SignupAdmissionVoucher =
-        serde_json::from_value(hostd_doc["admission_voucher"].clone()).unwrap();
-    assert_eq!(cfg_voucher, voucher);
-
-    // 5. Verify `--admission-voucher-file -` (stdin) works identically!
+    // 4. Verify `--admission-voucher-file -` (stdin) works identically!
     let init_stdin = run_hogman_json(
         &owner_stdin_dir,
         &[

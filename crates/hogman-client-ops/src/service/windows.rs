@@ -6,24 +6,22 @@ use anyhow::{Context, bail};
 use super::{
     CmdOutput, CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest,
     ServiceKind, ServicePlatform, ServiceStatus, ServiceUninstallOutcome,
-    UNIFIED_HOSTD_SERVICE_ERROR, build_service_program_args, strip_windows_verbatim_prefix_str,
-    validate_no_control_chars, verify_executable_binary,
+    build_service_program_args, strip_windows_verbatim_prefix_str, validate_no_control_chars,
+    verify_executable_binary,
 };
 
 const SCHTASKS_PROGRAM: &str = "schtasks.exe";
 
-/// Windows per-user Scheduled Task name (`\Hogman{Daemon,Hostd}` in prod;
-/// `\HogmanDev{Daemon,Hostd}` under `--features dev-client`).
+/// Windows per-user Scheduled Task name (`\HogmanDaemon` in prod;
+/// `\HogmanDevDaemon` under `--features dev-client`).
 pub const fn windows_task_name(kind: ServiceKind) -> &'static str {
     if hogman_client_core::dev_guard::IS_DEV_CLIENT {
         match kind {
             ServiceKind::Daemon => r"\HogmanDevDaemon",
-            ServiceKind::Hostd => r"\HogmanDevHostd",
         }
     } else {
         match kind {
             ServiceKind::Daemon => r"\HogmanDaemon",
-            ServiceKind::Hostd => r"\HogmanHostd",
         }
     }
 }
@@ -124,9 +122,6 @@ pub(super) fn install(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
-    if req.kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     let verified_bin = verify_executable_binary(&req.binary_path)?;
     let program_args = build_service_program_args(env, req, &verified_bin)?;
     let tr_cmd = format_schtasks_command(&program_args)?;
@@ -200,9 +195,6 @@ pub(super) fn start(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     let task_name = windows_task_name(kind);
     let out = run_schtasks(runner, &["/Run", "/TN", task_name])?;
     if !out.success {
@@ -235,9 +227,6 @@ pub(super) fn restart(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     let task_name = windows_task_name(kind);
     let _ = run_schtasks(runner, &["/End", "/TN", task_name]);
     let out = run_schtasks(runner, &["/Run", "/TN", task_name])?;

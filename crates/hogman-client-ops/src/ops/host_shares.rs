@@ -1,6 +1,6 @@
 //! 1-command host share publishing (`hogman share` / `unshare`), writing `0600` local
 //! `shares.json`, signing & encrypting [`hogman_dag::SignedHostShares`] under the pen `GMK`,
-//! uploading to `hogman-registry`, and signaling local `hogman-hostd` via `SIGHUP`.
+//! and uploading to `hogman-registry`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,6 @@ use hogman_dag::{
     HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HostShareEntry,
     HostShareKind, HostSharesPayload, SignedHostShares, derive_pen_transport_key,
     encrypt_and_sign_host_shares, format_device_name_for_render, sanitize_device_name_for_render,
-    verify_and_decrypt_host_shares,
 };
 
 use crate::registry_client::RegistryClient;
@@ -24,15 +23,12 @@ use crate::state::{
 };
 
 use super::cert_status::default_cert_status_path;
-use super::local_shares_io::{
-    HostdSignalOutcome, load_local_shares_file_optional, save_local_shares_file,
-    signal_hostd_sighup_with_state_dir,
-};
 use super::resolve::PenTarget;
 use super::server::format_short_device_fingerprint;
 use super::share_target_validation::{
     LocalShareKind, LocalShareSpec, LocalSharesFile, TargetValidationPolicy, is_denied_game_port,
-    validate_folder_target, validate_web_target,
+    load_local_shares_file_optional, save_local_shares_file, validate_folder_target,
+    validate_web_target,
 };
 use super::sync_reconstruct::sync_authority_state_from_registry;
 use super::{
@@ -41,15 +37,6 @@ use super::{
 };
 
 pub use hogman_client_core::share_query::default_shares_file_path;
-
-/// Default local `0600` `hostd.pid` path paired with `shares_file`.
-pub fn default_hostd_pid_path(shares_file: &Path) -> PathBuf {
-    shares_file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("hostd.pid")
-}
 
 /// Target specification for 1-command `hogman share` publishing (strictly Web or Folder).
 #[derive(Debug, Clone)]
@@ -71,7 +58,6 @@ pub struct PublishHostShareRequest {
     pub target: PublishShareTarget,
     pub direct_only: bool,
     pub shares_file_override: Option<PathBuf>,
-    pub pid_file_override: Option<PathBuf>,
     pub forbidden_self_ports: Vec<u16>,
     pub offline: bool,
     pub allow_insecure_http: bool,
@@ -91,9 +77,6 @@ pub struct PublishHostShareOutcome {
     pub shares_seq: u64,
     pub gmk_epoch: u64,
     pub registry_synced: bool,
-    pub hostd_signaled: bool,
-    pub hostd_pid: Option<u32>,
-    pub hostd_signal_note: Option<String>,
 }
 
 /// Result of [`remove_host_share`].
@@ -107,9 +90,6 @@ pub struct RemoveHostShareOutcome {
     pub shares_seq: u64,
     pub gmk_epoch: u64,
     pub registry_synced: bool,
-    pub hostd_signaled: bool,
-    pub hostd_pid: Option<u32>,
-    pub hostd_signal_note: Option<String>,
 }
 
 pub fn build_merged_host_share_entries(
@@ -449,7 +429,6 @@ struct PersistHostSharesResult {
     shares_seq: u64,
     gmk_epoch: u64,
     registry_synced: bool,
-    signal: HostdSignalOutcome,
 }
 
 fn apply_local_shares_mutation(
@@ -488,7 +467,7 @@ fn apply_local_shares_mutation(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sign_save_upload_and_signal(
+async fn sign_save_and_upload_shares(
     store: &mut ClientStore,
     keychain: &dyn HotKeychainStore,
     rec: &PenClientRecord,
@@ -497,7 +476,6 @@ async fn sign_save_upload_and_signal(
     client_opt: Option<&RegistryClient>,
     mutation: LocalSharesMutation,
     shares_path: &Path,
-    pid_path: &Path,
     pin_scope_key: Option<String>,
 ) -> anyhow::Result<PersistHostSharesResult> {
     let gmk = load_verified_pen_gmk(keychain, state)?;
@@ -757,18 +735,16 @@ async fn sign_save_upload_and_signal(
         (next_seq, false)
     };
 
-    let signal = signal_hostd_sighup_with_state_dir(pid_path, Some(store.root_dir()))?;
     Ok(PersistHostSharesResult {
         shares_seq: next_seq,
         gmk_epoch: current_gmk_epoch,
         registry_synced,
-        signal,
     })
 }
 
 /// 1-command host share publish: verifies `is_host_active`, validates target strictly, writes
 /// `0600` `shares.json`, encrypts & signs [`hogman_dag::SignedHostShares`] under pen `GMK`,
-/// uploads to `hogman-registry` when `!offline`, and sends `SIGHUP` to local `hogman-hostd`.
+/// and uploads to `hogman-registry` when `!offline`.
 pub async fn publish_host_share(
     store: &mut ClientStore,
     keychain: &dyn HotKeychainStore,
@@ -789,16 +765,13 @@ pub async fn publish_host_share(
     let shares_path = req
         .shares_file_override
         .unwrap_or_else(|| default_shares_file_path(store.root_dir(), &rec.group_id));
-    let pid_path = req
-        .pid_file_override
-        .unwrap_or_else(|| default_hostd_pid_path(&shares_path));
     let cert_status_path = default_cert_status_path(&shares_path);
 
     let mut forbidden_folder_roots = vec![
         store.root_dir().to_path_buf(),
         store.root_dir().join("keys"),
     ];
-    for file_path in [&shares_path, &cert_status_path, &pid_path] {
+    for file_path in [&shares_path, &cert_status_path] {
         if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             forbidden_folder_roots.push(parent.to_path_buf());
         }
@@ -893,7 +866,7 @@ pub async fn publish_host_share(
     }
 
     let scope_key = canonical_share_scope_key(&req.slug);
-    let persisted = sign_save_upload_and_signal(
+    let persisted = sign_save_and_upload_shares(
         store,
         keychain,
         &rec,
@@ -905,7 +878,6 @@ pub async fn publish_host_share(
             spec: Box::new(spec),
         },
         &shares_path,
-        &pid_path,
         Some(scope_key),
     )
     .await?;
@@ -922,15 +894,11 @@ pub async fn publish_host_share(
         shares_seq: persisted.shares_seq,
         gmk_epoch: persisted.gmk_epoch,
         registry_synced: persisted.registry_synced,
-        hostd_signaled: persisted.signal.signaled,
-        hostd_pid: persisted.signal.pid,
-        hostd_signal_note: persisted.signal.note,
     })
 }
 
-/// Removes a locally hosted share from `shares.json`, publishes an updated
-/// [`hogman_dag::SignedHostShares`] blob to `hogman-registry` when `!offline`, and sends `SIGHUP`
-/// to local `hogman-hostd`.
+/// Removes a locally hosted share from `shares.json` and publishes an updated
+/// [`hogman_dag::SignedHostShares`] blob to `hogman-registry` when `!offline`.
 #[allow(clippy::too_many_arguments)]
 pub async fn remove_host_share(
     store: &mut ClientStore,
@@ -938,7 +906,6 @@ pub async fn remove_host_share(
     pen_target: &PenTarget,
     slug: &str,
     shares_file_override: Option<PathBuf>,
-    pid_file_override: Option<PathBuf>,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<RemoveHostShareOutcome> {
@@ -956,9 +923,8 @@ pub async fn remove_host_share(
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
     let shares_path = shares_file_override
         .unwrap_or_else(|| default_shares_file_path(store.root_dir(), &rec.group_id));
-    let pid_path = pid_file_override.unwrap_or_else(|| default_hostd_pid_path(&shares_path));
 
-    let persisted = sign_save_upload_and_signal(
+    let persisted = sign_save_and_upload_shares(
         store,
         keychain,
         &rec,
@@ -969,7 +935,6 @@ pub async fn remove_host_share(
             slug: slug.to_owned(),
         },
         &shares_path,
-        &pid_path,
         None,
     )
     .await?;
@@ -983,835 +948,6 @@ pub async fn remove_host_share(
         shares_seq: persisted.shares_seq,
         gmk_epoch: persisted.gmk_epoch,
         registry_synced: persisted.registry_synced,
-        hostd_signaled: persisted.signal.signaled,
-        hostd_pid: persisted.signal.pid,
-        hostd_signal_note: persisted.signal.note,
-    })
-}
-
-/// Request parameters for [`publish_hostd_shares`].
-#[derive(Debug, Clone)]
-pub struct PublishHostdSharesRequest {
-    pub config_path: PathBuf,
-    pub pen: Option<String>,
-    pub key_file_override: Option<PathBuf>,
-    pub shares_file_override: Option<PathBuf>,
-    pub streams_file_override: Option<PathBuf>,
-    pub offline: bool,
-    pub allow_insecure_http: bool,
-}
-
-/// Secret-free summary of one effective share published from `hostd.json` (+ optional `shares_file`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PublishedHostdShareSummary {
-    pub slug: String,
-    pub fqdn: String,
-    pub url: String,
-    pub kind: HostShareKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_proto: Option<GameProtocol>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_port: Option<u16>,
-}
-
-/// Secret-free result of [`publish_hostd_shares`].
-#[derive(Debug, Clone, Serialize)]
-pub struct PublishHostdSharesOutcome {
-    pub group_id: GroupId,
-    pub pen_slug: String,
-    pub pen_apex: String,
-    pub host_pubkey: Ed25519PublicKey,
-    pub config_path: PathBuf,
-    pub shares: Vec<PublishedHostdShareSummary>,
-    pub shares_seq: u64,
-    pub gmk_epoch: u64,
-    pub registry_synced: bool,
-    pub changed: bool,
-}
-
-enum OnlineHostdPublishPlan {
-    Unchanged {
-        expected_gmk_epoch: u64,
-        expected_local_seq: u64,
-        expected_host_pin: Option<(u64, u64)>,
-        existing_seq: u64,
-    },
-    Upload {
-        expected_gmk_epoch: u64,
-        expected_local_seq: u64,
-        expected_host_pin: Option<(u64, u64)>,
-        next_seq: u64,
-        signed: hogman_dag::SignedHostShares,
-    },
-}
-
-/// Reads an existing `hostd.json` (plus optional `shares_file` and `streams_file`) strictly
-/// read-only, validates all pins, host identity, and share/stream targets identically to
-/// `hogman-hostd serve` (with lexical-only UDS validation when `cfg.sealed_sidecar == true`),
-/// and publishes a host-signed, GMK-encrypted [`hogman_dag::SignedHostShares`] blob to
-/// `hogman-registry` without giving `hogman-hostd` runtime access to `GMK` and without mutating
-/// `hostd.json`, `hostd.key`, `shares.json`, `streams.json`, `acme/`, or `hostd.pid` (and never
-/// sending `SIGHUP`).
-///
-/// When `--key-file` (`req.key_file_override`) is passed, allows an enrolled operator workstation
-/// holding the pen `GMK` to sign `SignedHostShares` for a GMK-free sidecar using
-/// `cfg.load_host_secret_key()` after verifying `state.is_host_active(&cfg_host_pk)` (`DX P1-3`).
-///
-/// Idempotent: when the already-published share catalog at `current_gmk_epoch` matches the
-/// resolved effective shares + streams (and is not a rollback), no `PUT` is sent and
-/// `shares_seq` is not bumped (`changed: false`).
-pub async fn publish_hostd_shares(
-    store: &mut ClientStore,
-    keychain: &dyn HotKeychainStore,
-    req: PublishHostdSharesRequest,
-) -> anyhow::Result<PublishHostdSharesOutcome> {
-    // 1. Load HostdConfig strictly read-only (enforces O_NOFOLLOW, regular file, 0600/0400, UID, 1 MiB).
-    let mut cfg = hogman_hostd::config::HostdConfig::load_from_file_unvalidated(&req.config_path)
-        .with_context(|| format!("failed to load hostd config {}", req.config_path.display()))?;
-
-    // 2. Apply optional CLI overrides matching `hogman-hostd/src/cli.rs` without downgrading
-    //    `cfg.allow_insecure_http`.
-    let has_key_file_override = req.key_file_override.is_some();
-    if let Some(kf) = req.key_file_override {
-        cfg.host_secret_key_hex.clear();
-        cfg.host_secret_key_file = Some(kf);
-    }
-    if let Some(sf) = req.shares_file_override {
-        cfg.shares_file = Some(sf);
-    }
-    if let Some(stf) = req.streams_file_override {
-        cfg.streams_file = Some(stf);
-    }
-
-    // 3. Validate config, extract Genesis pin and host secret key (`ZeroizeOnDrop`), then scrub
-    //    any inline hex copy on `cfg` immediately.
-    cfg.validate()
-        .with_context(|| format!("invalid hostd config {}", req.config_path.display()))?;
-    let (cfg_genesis_hash, cfg_pk_owner) = cfg
-        .pinned_genesis()
-        .context("hostd config missing mandatory Genesis pin")?;
-    let cfg_host_sk = cfg
-        .load_host_secret_key()
-        .context("failed to load host secret key from hostd config")?;
-    let cfg_host_pk = cfg_host_sk.public_key();
-    cfg.scrub_secret_key();
-
-    // 4. Reload ClientStore and resolve pen strictly against `cfg.group_id`.
-    store.reload()?;
-    let initial_rec = match req.pen.as_deref() {
-        Some(pen_arg) => {
-            let rec = resolve_pen(store, pen_arg)?.clone();
-            if rec.group_id != cfg.group_id {
-                bail!(
-                    "--pen {:?} resolved to group_id {}, which does not match hostd config group_id {}",
-                    pen_arg,
-                    rec.group_id.to_hex(),
-                    cfg.group_id.to_hex()
-                );
-            }
-            rec
-        }
-        None => store.get_pen(&cfg.group_id).cloned().ok_or_else(|| {
-            anyhow::anyhow!(
-                "pen {} from hostd config {} not found in local state",
-                cfg.group_id.to_hex(),
-                req.config_path.display()
-            )
-        })?,
-    };
-
-    // 5. Verify exact cross-checks before any network or crypto operations.
-    if cfg.pen_apex != initial_rec.pen_apex {
-        bail!(
-            "hostd config pen_apex {:?} does not match local pen '{}' apex {:?}",
-            cfg.pen_apex,
-            initial_rec.pen_slug,
-            initial_rec.pen_apex
-        );
-    }
-    if cfg_genesis_hash != initial_rec.genesis_hash {
-        bail!(
-            "hostd config pinned_genesis_hash {} does not match local pen '{}' genesis_hash {}",
-            cfg_genesis_hash.to_hex(),
-            initial_rec.pen_slug,
-            initial_rec.genesis_hash.to_hex()
-        );
-    }
-    if cfg_pk_owner != initial_rec.genesis_pk_owner {
-        bail!(
-            "hostd config pinned_pk_owner {} does not match local pen '{}' genesis_pk_owner {}",
-            cfg_pk_owner.to_hex(),
-            initial_rec.pen_slug,
-            initial_rec.genesis_pk_owner.to_hex()
-        );
-    }
-    let is_delegated_sidecar_key = has_key_file_override && cfg_host_pk != initial_rec.device_pubkey;
-    if !is_delegated_sidecar_key && cfg_host_pk != initial_rec.device_pubkey {
-        bail!(
-            "hostd config host public key {} does not match local pen '{}' device_pubkey {} (pass --key-file <hostd.key> to publish shares for a separate active host from this workstation)",
-            cfg_host_pk.to_hex(),
-            initial_rec.pen_slug,
-            initial_rec.device_pubkey.to_hex()
-        );
-    }
-    crate::dev_guard::reject_prod_domain_in_dev_client("pen_apex", &cfg.pen_apex)?;
-
-    // 6. Verify active host context and Layer-0 authority state.
-    let (rec, sk_host, state, client_opt) = if is_delegated_sidecar_key {
-        if initial_rec.is_quarantined() {
-            bail!(
-                "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
-                initial_rec.pen_slug,
-                initial_rec.pen_slug
-            );
-        }
-        let master_seed = load_or_init_master_seed(keychain)?;
-        let sk_local = derive_pen_transport_key(&master_seed, &initial_rec.group_id);
-        if sk_local.public_key() != initial_rec.device_pubkey {
-            bail!(
-                "derived local device_pubkey {} does not match pinned pen record {}",
-                sk_local.public_key().to_hex(),
-                initial_rec.device_pubkey.to_hex()
-            );
-        }
-        let (st, client_opt) = if req.offline {
-            let st = store
-                .load_pen_authority_log(&initial_rec.group_id)?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no verified local authority log found for pen '{}' in --offline mode",
-                        initial_rec.pen_slug
-                    )
-                })?;
-            (st, None)
-        } else {
-            let client = RegistryClient::for_state_dir(
-                store.root_dir(),
-                initial_rec.registry_url.clone(),
-                req.allow_insecure_http,
-            )?;
-            let (st, _) = sync_authority_state_from_registry(
-                store,
-                &client,
-                &sk_local,
-                &initial_rec.group_id,
-            )
-            .await?;
-            (st, Some(client))
-        };
-        if st.is_frozen() {
-            bail!(
-                "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
-                initial_rec.pen_slug,
-                initial_rec.pen_slug
-            );
-        }
-        if !st.is_host_active(&cfg_host_pk) {
-            bail!(
-                "host public key {} from --key-file is not an active server (`is_host=true`) in pen '{}'",
-                cfg_host_pk.to_hex(),
-                initial_rec.pen_slug
-            );
-        }
-        let refreshed_rec = store
-            .get_pen(&initial_rec.group_id)
-            .cloned()
-            .unwrap_or(initial_rec);
-        (refreshed_rec, cfg_host_sk, st, client_opt)
-    } else {
-        let (rec, sk_host, state, client_opt) = load_verified_host_context(
-            store,
-            keychain,
-            &initial_rec.group_id.to_hex(),
-            req.offline,
-            req.allow_insecure_http,
-        )
-        .await?;
-        if sk_host.public_key() != cfg_host_pk {
-            bail!(
-                "derived local host signing key {} does not match hostd config host public key {}",
-                sk_host.public_key().to_hex(),
-                cfg_host_pk.to_hex()
-            );
-        }
-        (rec, sk_host, state, client_opt)
-    };
-    if state.is_pending_delete() {
-        bail!(
-            "pen '{}' is pending deletion; cancel deletion before publishing host shares",
-            rec.pen_slug
-        );
-    }
-
-    // 7. Load verified GMK with clear guidance if GMK rotated and has not been unwrapped yet.
-    let gmk = load_verified_pen_gmk(keychain, &state).with_context(|| {
-        format!(
-            "pen encryption key is unavailable for pen '{}'; run `hogman sync --pen {}` first",
-            rec.pen_slug, rec.pen_slug
-        )
-    })?;
-
-    // 8. Build TargetValidationPolicy merging hostd's own forbidden folder roots with
-    //    ClientStore's root_dir and keys dir (with_forbidden_folder_roots appends without replacing).
-    let target_policy = cfg
-        .target_validation_policy(std::iter::empty())
-        .with_forbidden_folder_roots([
-            store.root_dir().to_path_buf(),
-            store.root_dir().join("keys"),
-        ]);
-
-    // 9. Resolve effective shares identically to `hogman-hostd serve`, plus optional `streams_file`
-    //    (using lexical-only UDS validation when `cfg.sealed_sidecar == true`).
-    let effective_shares = cfg.resolve_effective_shares(&target_policy).with_context(|| {
-        format!(
-            "failed to resolve effective shares from {}",
-            req.config_path.display()
-        )
-    })?;
-
-    let effective_streams: Option<LocalStreamsFile> = if let Some(ref streams_path) =
-        cfg.streams_file
-    {
-        match LocalStreamsFile::load_from_file_optional(streams_path).with_context(|| {
-            format!(
-                "failed to load local streams file {}",
-                streams_path.display()
-            )
-        })? {
-            Some(file) => {
-                if cfg.sealed_sidecar {
-                    file.validate_lexical_for_sidecar_publish().with_context(|| {
-                        format!(
-                            "failed lexical sealed-sidecar validation for streams file {}",
-                            streams_path.display()
-                        )
-                    })?;
-                } else {
-                    let mut prefixes = vec![
-                        store.root_dir().to_path_buf(),
-                        store.root_dir().join("keys"),
-                    ];
-                    if let Ok(canon) = std::fs::canonicalize(store.root_dir())
-                        && !prefixes.contains(&canon)
-                    {
-                        prefixes.push(canon);
-                    }
-                    let dg =
-                        hogman_hostd::ssrf::DialGuard::new().with_forbidden_unix_prefixes(prefixes);
-                    for addr in &cfg.bind_addrs {
-                        dg.add_forbidden_port(addr.port());
-                    }
-                    file.to_listener_specs(
-                        Some(&rec.pen_slug),
-                        &cfg.pen_apex,
-                        cfg.upstream_policy,
-                        &dg,
-                        cfg.sealed_sidecar,
-                    )
-                        .with_context(|| {
-                            format!("failed validating streams file {}", streams_path.display())
-                        })?;
-                }
-                Some(file)
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    // 10. Convert each resolved ShareConfig and LocalStreamSpec into HostShareEntry + secret-free summary.
-    let mut seen_slugs = BTreeSet::new();
-    let streams_len = effective_streams.as_ref().map_or(0, |f| f.streams.len());
-    let mut entries = Vec::with_capacity(effective_shares.len() + streams_len);
-    let mut summaries = Vec::with_capacity(effective_shares.len() + streams_len);
-
-    for (share, _policy) in &effective_shares {
-        let parsed = hogman_acme::ShareFqdn::parse(&share.fqdn, &cfg.pen_apex)
-            .with_context(|| format!("invalid share FQDN {:?}", share.fqdn))?;
-        if parsed.pen() != rec.pen_slug {
-            bail!(
-                "share FQDN {:?} targets pen {:?}, which does not match local pen {:?}",
-                parsed.as_str(),
-                parsed.pen(),
-                rec.pen_slug
-            );
-        }
-        let slug = parsed.share().to_owned();
-        if !seen_slugs.insert(slug.clone()) {
-            bail!(
-                "duplicate share slug {:?} resolved from {}",
-                slug,
-                req.config_path.display()
-            );
-        }
-        let kind = match &share.target {
-            hogman_hostd::config::UpstreamTarget::Http { .. }
-            | hogman_hostd::config::UpstreamTarget::Https { .. }
-            | hogman_hostd::config::UpstreamTarget::UnixSocket { .. } => HostShareKind::Web,
-            hogman_hostd::config::UpstreamTarget::StaticFolder { .. } => HostShareKind::Folder,
-        };
-
-        let entry = HostShareEntry {
-            slug: slug.clone(),
-            kind,
-            display_name: None,
-            game_proto: None,
-            default_port: None,
-            stream_http_identity: false,
-            stream_allow_relay: false,
-        };
-        entry.validate()?;
-
-        let fqdn = parsed.as_str().to_owned();
-        let url = format!("https://{fqdn}/");
-        entries.push(entry);
-        summaries.push(PublishedHostdShareSummary {
-            slug,
-            fqdn,
-            url,
-            kind,
-            display_name: None,
-            game_proto: None,
-            default_port: None,
-        });
-    }
-
-    if let Some(ref streams_file) = effective_streams {
-        for spec in &streams_file.streams {
-            if !seen_slugs.insert(spec.service.clone()) {
-                bail!(
-                    "slug '{}' collides between shares and streams_file in {}",
-                    spec.service,
-                    req.config_path.display()
-                );
-            }
-            // Strictly publish discovery metadata only — NEVER target_tcp, target_unix,
-            // or allowed_peers.
-            match spec.proto {
-                hogman_hostd::config::GameProtocol::Tcp => {
-                    let entry = HostShareEntry {
-                        slug: spec.service.clone(),
-                        kind: HostShareKind::Stream,
-                        display_name: None,
-                        game_proto: None,
-                        default_port: None,
-                        stream_http_identity: spec.http_identity,
-                        stream_allow_relay: !spec.direct_only,
-                    };
-                    entry.validate()?;
-                    entries.push(entry);
-                    summaries.push(PublishedHostdShareSummary {
-                        slug: spec.service.clone(),
-                        fqdn: spec.service.clone(),
-                        url: format!("hogman-stream://{}", spec.service),
-                        kind: HostShareKind::Stream,
-                        display_name: None,
-                        game_proto: None,
-                        default_port: None,
-                    });
-                }
-                hogman_hostd::config::GameProtocol::Udp
-                | hogman_hostd::config::GameProtocol::TcpUdp => {
-                    let dag_proto = match spec.proto {
-                        hogman_hostd::config::GameProtocol::Udp => GameProtocol::Udp,
-                        hogman_hostd::config::GameProtocol::TcpUdp => GameProtocol::TcpUdp,
-                        hogman_hostd::config::GameProtocol::Tcp => unreachable!(),
-                    };
-                    let default_port = spec
-                        .target_tcp
-                        .map(|a| a.port())
-                        .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p));
-                    let label = ShareLabel::new(&spec.service, &rec.pen_slug)?;
-                    let fqdn = label.to_fqdn(&cfg.pen_apex)?;
-                    let entry = HostShareEntry {
-                        slug: spec.service.clone(),
-                        kind: HostShareKind::Game,
-                        display_name: None,
-                        game_proto: Some(dag_proto),
-                        default_port,
-                        stream_http_identity: false,
-                        stream_allow_relay: false,
-                    };
-                    entry.validate()?;
-                    entries.push(entry);
-                    summaries.push(PublishedHostdShareSummary {
-                        slug: spec.service.clone(),
-                        fqdn,
-                        url: format!("hogman-connect://{}", spec.service),
-                        kind: HostShareKind::Game,
-                        display_name: None,
-                        game_proto: Some(dag_proto),
-                        default_port,
-                    });
-                }
-            }
-        }
-    }
-
-    entries.sort_by(|a, b| a.slug.cmp(&b.slug));
-    summaries.sort_by(|a, b| a.slug.cmp(&b.slug));
-
-    // 11. Idempotent CC-10 3-phase crash-safe upload (or single-lock offline commit).
-    //     NEVER writes hostd.json, hostd.key, shares.json, streams.json, acme/, or hostd.pid,
-    //     and NEVER sends SIGHUP.
-    let current_gmk_epoch = state.gmk_epoch();
-    let group_id = rec.group_id;
-    let target_host_pk = cfg_host_pk;
-    let local_device_pk = rec.device_pubkey;
-
-    let (shares_seq, registry_synced, changed) = if let Some(client) = client_opt.as_ref() {
-        // Fetch current host shares outside `.state.lock` to enforce idempotency and avoid
-        // sequence collisions against a newer registry record.
-        let remote_list = client.get_host_shares(&sk_host, &group_id).await?;
-        let remote_same_epoch = if let Some(item) = remote_list
-            .hosts
-            .iter()
-            .filter(|h| h.host_pubkey == target_host_pk && h.gmk_epoch == current_gmk_epoch)
-            .max_by_key(|h| h.shares_seq)
-        {
-            let payload =
-                verify_and_decrypt_host_shares(&gmk, &group_id, &target_host_pk, &item.signed)
-                    .context(
-                        "failed to verify and decrypt existing remote SignedHostShares for this host",
-                    )?;
-            Some((item.shares_seq, payload))
-        } else {
-            None
-        };
-
-        // Phase 1 (read-only under `.state.lock`): check lifecycle, epoch monotonicity, idempotency,
-        // and construct candidate SignedHostShares without mutating disk before PUT succeeds.
-        let plan = store.inspect_pen_locked(&group_id, |current_rec, _root_dir| {
-            if !matches!(current_rec.status, PenLifecycleStatus::Active) {
-                return Err(crate::CliError::Config(format!(
-                    "pen '{}' is not active; refusing to publish host shares",
-                    current_rec.pen_slug
-                )));
-            }
-            if current_rec.owner_epoch == state.owner_epoch()
-                && current_gmk_epoch < current_rec.gmk_epoch
-            {
-                return Err(crate::CliError::Config(format!(
-                    "host shares GMK epoch {} is behind pinned gmk_epoch {}",
-                    current_gmk_epoch, current_rec.gmk_epoch
-                )));
-            }
-            let expected_gmk_epoch = current_rec.gmk_epoch;
-            let expected_local_seq = current_rec.local_host_shares_seq;
-            let expected_host_pin = current_rec.host_shares_pins.get(&target_host_pk).copied();
-
-            let mut preview_rec = current_rec.clone();
-            if preview_rec.gmk_epoch != current_gmk_epoch {
-                preview_rec.reset_host_shares_for_new_epoch();
-            }
-            let prev_local_seq = {
-                let pinned_seq = preview_rec
-                    .host_shares_pins
-                    .get(&target_host_pk)
-                    .filter(|(ep, _)| *ep == current_gmk_epoch)
-                    .map_or(0, |(_, s)| *s);
-                if is_delegated_sidecar_key {
-                    pinned_seq
-                } else {
-                    preview_rec.local_host_shares_seq.max(pinned_seq)
-                }
-            };
-
-            if let Some((remote_seq, ref remote_payload)) = remote_same_epoch
-                && remote_seq > 0
-                && remote_seq >= prev_local_seq
-                && remote_payload.shares == entries
-            {
-                return Ok(OnlineHostdPublishPlan::Unchanged {
-                    expected_gmk_epoch,
-                    expected_local_seq,
-                    expected_host_pin,
-                    existing_seq: remote_seq,
-                });
-            }
-
-            let base_seq =
-                prev_local_seq.max(remote_same_epoch.as_ref().map_or(0, |(seq, _)| *seq));
-            let next_seq = base_seq
-                .checked_add(1)
-                .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
-
-            let payload = HostSharesPayload {
-                group_id,
-                host_pubkey: target_host_pk,
-                gmk_epoch: current_gmk_epoch,
-                shares_seq: next_seq,
-                shares: entries.clone(),
-            };
-            let signed = encrypt_and_sign_host_shares(&gmk, &sk_host, &payload)
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
-
-            Ok(OnlineHostdPublishPlan::Upload {
-                expected_gmk_epoch,
-                expected_local_seq,
-                expected_host_pin,
-                next_seq,
-                signed,
-            })
-        })?;
-
-        let (expected_gmk_epoch, expected_local_seq, expected_host_pin, committed_seq, changed) =
-            match plan {
-                OnlineHostdPublishPlan::Unchanged {
-                    expected_gmk_epoch,
-                    expected_local_seq,
-                    expected_host_pin,
-                    existing_seq,
-                } => (
-                    expected_gmk_epoch,
-                    expected_local_seq,
-                    expected_host_pin,
-                    existing_seq,
-                    false,
-                ),
-                OnlineHostdPublishPlan::Upload {
-                    expected_gmk_epoch,
-                    expected_local_seq,
-                    expected_host_pin,
-                    next_seq,
-                    signed,
-                } => {
-                    // Phase 2 (strictly outside `.state.lock`): upload SignedHostShares to registry.
-                    client.put_host_shares(&sk_host, &group_id, &signed).await?;
-                    (
-                        expected_gmk_epoch,
-                        expected_local_seq,
-                        expected_host_pin,
-                        next_seq,
-                        true,
-                    )
-                }
-            };
-
-        // Phase 3 (under `.state.lock`): CAS-verified commit of local host-shares pins/cache
-        // and reconciled share host pins without touching hostd files.
-        let mut entries_opt = Some(entries);
-        store.mutate_pen_with_log_if_current_and_locked_post_commit(
-            &group_id,
-            &state,
-            |updated_rec| {
-                if !matches!(updated_rec.status, PenLifecycleStatus::Active) {
-                    return Err(crate::CliError::Config(format!(
-                        "pen '{}' is not active; refusing to commit host shares",
-                        updated_rec.pen_slug
-                    )));
-                }
-                if updated_rec.owner_epoch == state.owner_epoch()
-                    && current_gmk_epoch < updated_rec.gmk_epoch
-                {
-                    return Err(crate::CliError::Config(format!(
-                        "host shares GMK epoch {} is behind pinned gmk_epoch {}",
-                        current_gmk_epoch, updated_rec.gmk_epoch
-                    )));
-                }
-                let seq_matches = if is_delegated_sidecar_key {
-                    let cur_pin = updated_rec.host_shares_pins.get(&target_host_pk).copied();
-                    (updated_rec.gmk_epoch == expected_gmk_epoch && cur_pin == expected_host_pin)
-                        || (expected_gmk_epoch < current_gmk_epoch
-                            && updated_rec.gmk_epoch == current_gmk_epoch
-                            && cur_pin.is_none())
-                } else {
-                    (updated_rec.gmk_epoch == expected_gmk_epoch
-                        && updated_rec.local_host_shares_seq == expected_local_seq)
-                        || (expected_gmk_epoch < current_gmk_epoch
-                            && updated_rec.gmk_epoch == current_gmk_epoch
-                            && updated_rec.local_host_shares_seq == 0)
-                };
-                if !seq_matches {
-                    return Err(crate::CliError::Config(format!(
-                        "concurrent host shares update detected while publishing to registry (expected epoch={expected_gmk_epoch} seq={expected_local_seq}, found epoch={} seq={}); retry the command",
-                        updated_rec.gmk_epoch, updated_rec.local_host_shares_seq
-                    )));
-                }
-                if updated_rec.gmk_epoch != current_gmk_epoch {
-                    updated_rec.reset_host_shares_for_new_epoch();
-                }
-                if state.owner_epoch() > updated_rec.owner_epoch
-                    || (state.owner_epoch() == updated_rec.owner_epoch
-                        && state.head_seq() >= updated_rec.head_seq)
-                {
-                    updated_rec.record_verified_authority_head(&state);
-                    updated_rec.owner_epoch = state.owner_epoch();
-                    updated_rec.is_host = state.is_host_active(&local_device_pk);
-                }
-                updated_rec.gmk_epoch = current_gmk_epoch;
-                Ok(())
-            },
-            |updated_rec, _root_dir| {
-                if !is_delegated_sidecar_key {
-                    updated_rec.local_host_shares_seq =
-                        updated_rec.local_host_shares_seq.max(committed_seq);
-                }
-                let prev_pin = updated_rec.host_shares_pins.get(&target_host_pk).copied();
-                let committed_entries = entries_opt.take().unwrap_or_default();
-                if prev_pin.is_none_or(|p| (current_gmk_epoch, committed_seq) >= p) {
-                    updated_rec
-                        .host_shares_pins
-                        .insert(target_host_pk, (current_gmk_epoch, committed_seq));
-                    updated_rec
-                        .cached_host_shares
-                        .insert(target_host_pk, committed_entries.clone());
-                }
-                updated_rec.reconcile_share_pins_with_state(&state);
-                for entry in &committed_entries {
-                    if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
-                        continue;
-                    }
-                    let scope_key = canonical_share_scope_key(&entry.slug);
-                    if !updated_rec.orphaned_share_slugs.contains(&scope_key) {
-                        updated_rec
-                            .pinned_share_hosts
-                            .entry(scope_key)
-                            .or_insert(target_host_pk);
-                    }
-                }
-                Ok(())
-            },
-        )?;
-
-        (committed_seq, true, changed)
-    } else {
-        // Offline mode: single exclusive `.state.lock` commit with idempotency check.
-        let mut entries_opt = Some(entries);
-        let (_, (committed_seq, changed)) = store
-            .mutate_pen_with_log_if_current_and_locked_post_commit(
-                &group_id,
-                &state,
-                |updated_rec| {
-                    if !matches!(updated_rec.status, PenLifecycleStatus::Active) {
-                        return Err(crate::CliError::Config(format!(
-                            "pen '{}' is not active; refusing to publish host shares",
-                            updated_rec.pen_slug
-                        )));
-                    }
-                    if updated_rec.owner_epoch == state.owner_epoch()
-                        && current_gmk_epoch < updated_rec.gmk_epoch
-                    {
-                        return Err(crate::CliError::Config(format!(
-                            "host shares GMK epoch {} is behind pinned gmk_epoch {}",
-                            current_gmk_epoch, updated_rec.gmk_epoch
-                        )));
-                    }
-                    if updated_rec.gmk_epoch != current_gmk_epoch {
-                        updated_rec.reset_host_shares_for_new_epoch();
-                    }
-                    if state.owner_epoch() > updated_rec.owner_epoch
-                        || (state.owner_epoch() == updated_rec.owner_epoch
-                            && state.head_seq() >= updated_rec.head_seq)
-                    {
-                        updated_rec.record_verified_authority_head(&state);
-                        updated_rec.owner_epoch = state.owner_epoch();
-                        updated_rec.is_host = state.is_host_active(&local_device_pk);
-                    }
-                    updated_rec.gmk_epoch = current_gmk_epoch;
-                    Ok(())
-                },
-                |updated_rec, _root_dir| {
-                    let candidate_entries = entries_opt.take().unwrap_or_default();
-                    if let Some(&(pin_epoch, existing_seq)) =
-                        updated_rec.host_shares_pins.get(&target_host_pk)
-                        && pin_epoch == current_gmk_epoch
-                        && existing_seq > 0
-                        && updated_rec.cached_host_shares.get(&target_host_pk)
-                            == Some(&candidate_entries)
-                    {
-                        if !is_delegated_sidecar_key {
-                            updated_rec.local_host_shares_seq =
-                                updated_rec.local_host_shares_seq.max(existing_seq);
-                        }
-                        updated_rec.reconcile_share_pins_with_state(&state);
-                        for entry in &candidate_entries {
-                            if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
-                                continue;
-                            }
-                            let scope_key = canonical_share_scope_key(&entry.slug);
-                            if !updated_rec.orphaned_share_slugs.contains(&scope_key) {
-                                updated_rec
-                                    .pinned_share_hosts
-                                    .entry(scope_key)
-                                    .or_insert(target_host_pk);
-                            }
-                        }
-                        return Ok((existing_seq, false));
-                    }
-
-                    let prev_seq = {
-                        let pinned_seq = updated_rec
-                            .host_shares_pins
-                            .get(&target_host_pk)
-                            .filter(|(ep, _)| *ep == current_gmk_epoch)
-                            .map_or(0, |(_, s)| *s);
-                        if is_delegated_sidecar_key {
-                            pinned_seq
-                        } else {
-                            updated_rec.local_host_shares_seq.max(pinned_seq)
-                        }
-                    };
-                    let next_seq = prev_seq
-                        .checked_add(1)
-                        .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
-
-                    let payload = HostSharesPayload {
-                        group_id,
-                        host_pubkey: target_host_pk,
-                        gmk_epoch: current_gmk_epoch,
-                        shares_seq: next_seq,
-                        shares: candidate_entries.clone(),
-                    };
-                    let _signed = encrypt_and_sign_host_shares(&gmk, &sk_host, &payload)
-                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
-
-                    if !is_delegated_sidecar_key {
-                        updated_rec.local_host_shares_seq =
-                            updated_rec.local_host_shares_seq.max(next_seq);
-                    }
-                    let prev_pin = updated_rec.host_shares_pins.get(&target_host_pk).copied();
-                    if prev_pin.is_none_or(|p| (current_gmk_epoch, next_seq) >= p) {
-                        updated_rec
-                            .host_shares_pins
-                            .insert(target_host_pk, (current_gmk_epoch, next_seq));
-                        updated_rec
-                            .cached_host_shares
-                            .insert(target_host_pk, candidate_entries.clone());
-                    }
-                    updated_rec.reconcile_share_pins_with_state(&state);
-                    for entry in &candidate_entries {
-                        if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
-                            continue;
-                        }
-                        let scope_key = canonical_share_scope_key(&entry.slug);
-                        if !updated_rec.orphaned_share_slugs.contains(&scope_key) {
-                            updated_rec
-                                .pinned_share_hosts
-                                .entry(scope_key)
-                                .or_insert(target_host_pk);
-                        }
-                    }
-                    Ok((next_seq, true))
-                },
-            )?;
-        (committed_seq, false, changed)
-    };
-
-    Ok(PublishHostdSharesOutcome {
-        group_id,
-        pen_slug: rec.pen_slug,
-        pen_apex: rec.pen_apex,
-        host_pubkey: target_host_pk,
-        config_path: req.config_path,
-        shares: summaries,
-        shares_seq,
-        gmk_epoch: current_gmk_epoch,
-        registry_synced,
-        changed,
     })
 }
 
@@ -2294,7 +1430,6 @@ pub async fn publish_host_stream_service(
             &pen_apex,
             hogman_hostd::ssrf::UpstreamPolicy::default(),
             &dg,
-            false,
         )?;
         Ok(())
     })
@@ -2534,7 +1669,6 @@ fn load_and_validate_local_host_entries_fresh(
             &rec.pen_apex,
             hogman_hostd::ssrf::UpstreamPolicy::default(),
             dg_ref,
-            false,
         )?;
     }
 

@@ -300,7 +300,6 @@ fn sample_populated_state() -> TuiState {
         default_pen: Some("homepen".to_owned()),
         services: ServiceHealthSummary {
             daemon: Some(sample_service(ServiceKind::Daemon, true, Some(1010))),
-            legacy_hostd: None,
         },
         daemon_running: true,
         ..TuiSnapshot::default()
@@ -5962,16 +5961,6 @@ fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
     assert!(details_pen.contains("seq 12 · owner epoch 1 · GMK epoch 2"));
     assert!(details_pen.contains("←/→:tabs"));
 
-    // Legacy installed/running ServiceKind::Hostd surfaces an explicit warning row in Pen Overview.
-    let mut legacy_state = sample_populated_state();
-    legacy_state.snapshot.services.legacy_hostd =
-        Some(sample_service(ServiceKind::Hostd, true, Some(1011)));
-    let details_legacy = buffer_text(&render_to_terminal(120, 32, &legacy_state, &theme));
-    assert!(
-        details_legacy.contains("Legacy Hostd:") && details_legacy.contains("legacy running"),
-        "legacy running ServiceKind::Hostd must surface a clear warning in Pen Overview:\n{details_legacy}"
-    );
-
     state.focus = FocusPanel::Members;
     let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
     let _ = press(&mut state, KeyCode::Char('j'), now); // select laptop
@@ -6410,7 +6399,7 @@ fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_t
 }
 
 #[test]
-fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exists() {
+fn t6_04_probe_service_health_probes_unified_daemon_only() {
     use std::sync::Mutex;
 
     use super::state::probe_service_health;
@@ -6418,7 +6407,6 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
 
     struct RecordingRunner {
         calls: Mutex<Vec<(String, Vec<String>)>>,
-        hostd_running: bool,
     }
 
     impl CommandRunner for RecordingRunner {
@@ -6433,15 +6421,6 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
                     success: true,
                     exit_code: Some(0),
                     stdout: "state = running\npid = 4242\n".to_owned(),
-                    stderr: String::new(),
-                })
-            } else if joined.contains(crate::service::launchd::launchd_label(ServiceKind::Hostd))
-                && self.hostd_running
-            {
-                Ok(CmdOutput {
-                    success: true,
-                    exit_code: Some(0),
-                    stdout: "state = running\npid = 5151\n".to_owned(),
                     stderr: String::new(),
                 })
             } else {
@@ -6479,19 +6458,15 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
         xdg_config_home: None,
         xdg_runtime_dir: None,
         state_dir: tmp.join("state"),
-        service_dir_override: Some(agents_dir.clone()),
+        service_dir_override: Some(agents_dir),
         uid: Some(501),
     };
 
-    // 1. Periodic refresh on a normal unified-daemon workstation MUST NOT invoke launchctl for
-    //    retired ServiceKind::Hostd and must return legacy_hostd=None with zero warnings.
     let clean_runner = RecordingRunner {
         calls: Mutex::new(Vec::new()),
-        hostd_running: false,
     };
-    let (clean_summary, clean_warnings) = probe_service_health(&env, &clean_runner, false);
+    let (clean_summary, clean_warnings) = probe_service_health(&env, &clean_runner);
     assert!(clean_summary.daemon.as_ref().is_some_and(|d| d.running));
-    assert!(clean_summary.legacy_hostd.is_none());
     assert!(clean_warnings.is_empty(), "{clean_warnings:?}");
     let clean_calls = clean_runner.calls.lock().unwrap();
     assert_eq!(
@@ -6504,33 +6479,6 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
         !clean_calls
             .iter()
             .any(|(_, a)| a.iter().any(|x| x.contains("hostd")))
-    );
-
-    // 2. When a legacy per-user hostd plist is installed on disk, probe_service_health detects it
-    //    and emits a clear migration warning matching `hogman doctor`.
-    std::fs::write(
-        agents_dir.join(format!(
-            "{}.plist",
-            crate::service::launchd::launchd_label(ServiceKind::Hostd)
-        )),
-        b"<plist/>",
-    )
-    .unwrap();
-    let legacy_runner = RecordingRunner {
-        calls: Mutex::new(Vec::new()),
-        hostd_running: true,
-    };
-    let (legacy_summary, legacy_warnings) = probe_service_health(&env, &legacy_runner, false);
-    assert!(
-        legacy_summary
-            .legacy_hostd
-            .as_ref()
-            .is_some_and(|h| h.installed && h.running && h.pid == Some(5151))
-    );
-    assert_eq!(legacy_warnings.len(), 1, "{legacy_warnings:?}");
-    assert!(
-        legacy_warnings[0].contains("legacy per-user") && legacy_warnings[0].contains("unified"),
-        "{legacy_warnings:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

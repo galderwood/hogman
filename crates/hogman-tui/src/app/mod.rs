@@ -44,7 +44,7 @@ use super::render::{RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{
     ActiveDoorView, LogLevel, ModalState, SecretModalInput, TuiSnapshot, TuiState,
-    load_tui_snapshot_with_legacy_probe,
+    load_tui_snapshot,
 };
 use super::theme::Theme;
 use super::tracing_sink::{
@@ -705,11 +705,10 @@ pub async fn run_terminal_with_door_and_cache(
         owner_unlock_cache: Arc::clone(&owner_unlock_cache),
     };
 
-    let initial_snapshot = load_tui_snapshot_with_legacy_probe(
+    let initial_snapshot = load_tui_snapshot(
         &cmd_ctx.state_dir,
         cmd_ctx.using_default_state_dir,
         &cmd_ctx.config,
-        true,
     )
     .await;
     let mut state = TuiState::new_with_config(pen, initial_snapshot, vt100_load.config);
@@ -817,10 +816,7 @@ pub async fn run_terminal_with_door_and_cache(
             }
             refresh_task = Some((
                 snapshot_epoch,
-                spawn_local_snapshot_refresh(
-                    cmd_ctx.clone(),
-                    state.snapshot.services.legacy_hostd.is_some(),
-                ),
+                spawn_local_snapshot_refresh(cmd_ctx.clone()),
             ));
             approvals_epoch = approvals_epoch.wrapping_add(1);
             if let Some(old_approvals) = approvals_task.take() {
@@ -1187,10 +1183,7 @@ pub async fn run_terminal_with_door_and_cache(
                             }
                             refresh_task = Some((
                                 snapshot_epoch,
-                                spawn_local_snapshot_refresh(
-                    cmd_ctx.clone(),
-                    state.snapshot.services.legacy_hostd.is_some(),
-                ),
+                                spawn_local_snapshot_refresh(cmd_ctx.clone()),
                             ));
                         }
                         if outcome.bump_approvals_epoch {
@@ -1230,10 +1223,7 @@ pub async fn run_terminal_with_door_and_cache(
                         }
                         refresh_task = Some((
                             snapshot_epoch,
-                            spawn_local_snapshot_refresh(
-                    cmd_ctx.clone(),
-                    state.snapshot.services.legacy_hostd.is_some(),
-                ),
+                            spawn_local_snapshot_refresh(cmd_ctx.clone()),
                         ));
                     }
                 }
@@ -1294,10 +1284,7 @@ pub async fn run_terminal_with_door_and_cache(
                 if refresh_task.is_none() {
                     refresh_task = Some((
                         snapshot_epoch,
-                        spawn_local_snapshot_refresh(
-                    cmd_ctx.clone(),
-                    state.snapshot.services.legacy_hostd.is_some(),
-                ),
+                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
                     ));
                 }
             }
@@ -1349,10 +1336,7 @@ pub async fn run_terminal_with_door_and_cache(
                     }
                     refresh_task = Some((
                         snapshot_epoch,
-                        spawn_local_snapshot_refresh(
-                    cmd_ctx.clone(),
-                    state.snapshot.services.legacy_hostd.is_some(),
-                ),
+                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
                     ));
                     approvals_epoch = approvals_epoch.wrapping_add(1);
                     if let Some(old_approvals) = approvals_task.take() {

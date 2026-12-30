@@ -42,7 +42,6 @@ use hogman_dag::{
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers, LogPushItem, send_direct_log_push};
 use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::UpstreamPolicy;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
@@ -877,16 +876,16 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
         )
         .expect("register ephemeral stream");
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.stream_registry = Some(Arc::clone(&stream_registry));
     opts.external_inbound_router = true;
 
     let hostd_cfg = HostdConfig {
         group_id: pen.gid,
         pen_apex: "p.hogman-test.jp.net".to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(pen.genesis_hash),
         pinned_pk_owner: Some(pen.owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -894,14 +893,10 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
         allow_relay_disabled: true,
         allow_insecure_http: true,
         bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: "app--mypen.p.hogman-test.jp.net".to_owned(),
@@ -910,10 +905,7 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
             },
             direct_only: false,
         }],
-        config_path: None,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -1407,14 +1399,14 @@ async fn pen_inbound_router_enforces_256kib_send_clamp_and_routes_alpn_revocatio
     router.set_send_persistent_enabled(true).unwrap();
 
     // Attach embedded HostdServer with a share so ALPN_REVOCATION_PUSH is also active!
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
-    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.external_inbound_router = true;
     let hostd_cfg = HostdConfig {
         group_id: pen.gid,
         pen_apex: "p.hogman-test.jp.net".to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(pen.genesis_hash),
         pinned_pk_owner: Some(pen.owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -1422,14 +1414,10 @@ async fn pen_inbound_router_enforces_256kib_send_clamp_and_routes_alpn_revocatio
         allow_relay_disabled: true,
         allow_insecure_http: true,
         bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: "app--mypen.p.hogman-test.jp.net".to_owned(),
@@ -1438,10 +1426,7 @@ async fn pen_inbound_router_enforces_256kib_send_clamp_and_routes_alpn_revocatio
             },
             direct_only: false,
         }],
-        config_path: None,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
         max_requests_per_share: 16,

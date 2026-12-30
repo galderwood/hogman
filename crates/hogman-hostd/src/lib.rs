@@ -1,4 +1,4 @@
-//! Hogman V2 host daemon (`hogman-hostd`) and zero-internet 3-container sealed sidecar.
+//! Hogman V2 embedded host engine (`hogman-hostd`).
 //!
 //! Core modules:
 //! - [`config`]: Strictly local-only share, upstream target, and runtime limit config.
@@ -6,7 +6,7 @@
 //!   `X-Hogman-*` / `X_Hogman_*` ingress header stripping + opt-in identity injection.
 //! - [`acl`]: Pre-ACL per-`(peer, scope)` cancellation controller, `AuthorityState`
 //!   wrapper, signed `RevocationAck` receipts, and local-first revocation ingestion
-//!   (persistent registry watch stream, direct Owner->`hostd` LAN/QUIC push, peer gossip).
+//!   (direct Owner->`hostd` LAN/QUIC push, peer gossip, and embedded daemon state sync).
 //! - [`http_proxy`]: Single-SAN TLS (`rustls` + `aws-lc-rs`), RFC 9113 strict Triple-Lock
 //!   (`stream_target == SNI == Host == :authority`), Pre-PSL `Set-Cookie` wider-domain
 //!   guard, `Origin-Agent-Cluster: ?1`, HSTS sanitization, and live-kick `wss://` proxy.
@@ -15,24 +15,21 @@
 //!   mandatory `Content-Disposition: attachment` + sandbox CSP, and single-range `Range:`.
 //! - [`game_host`]: Direct-Only `ALPN_GAME` server barrier (`enforce_server_direct_only`
 //!   post-`incoming.await` + `watch_direct_only`) and TCP / 6-byte framed UDP bridge.
-//! - [`sidecar`]: 3-container sealed sidecar Unix socket security (`O_NOFOLLOW`,
-//!   `SO_PEERCRED`), zero-internet `bridge` mode, and CA bundle freshness loader.
+//! - [`unix_sock`]: Hardened Unix domain socket verification (`O_NOFOLLOW`, `O_PATH`,
+//!   and kernel `SO_PEERCRED` / `LOCAL_PEERCRED`).
 
 #![forbid(unsafe_code)]
 
 pub mod acl;
 pub mod acme_worker;
-pub mod cli;
 pub mod config;
 pub mod folder;
 pub mod game_host;
 pub mod http_proxy;
-pub mod sidecar;
 pub mod ssrf;
 pub mod stream_host;
 mod stream_host_http;
-
-pub use cli::{run_cli, run_cli_from};
+pub mod unix_sock;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -46,36 +43,33 @@ use hogman_dag::{
     Ed25519SecretKey, GroupId, PenSlugBinding, PenSlugBindingStatus, SigAlg,
     SignupAdmissionVoucher, validate_pen_slug,
 };
-use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::transport::{IrohPeerConnection, PeerEndpointAddr};
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use zeroize::Zeroize;
 
 use crate::acl::{
     ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, ExternalEntriesHook,
     HOSTD_CLOSE_CODE_REVOKED, MAX_CONCURRENT_REVOCATION_PUSHES, PeerIdentityMap,
-    handle_direct_log_push_stream, spawn_registry_watch_loop,
+    handle_direct_log_push_stream,
 };
 use crate::acme_worker::{
     AcmeWorkerParams, PenAdmissionState, new_pen_admission_slot, spawn_acme_worker,
     spawn_cached_cert_watcher,
 };
 use crate::config::{
-    HostdConfig, LocalStreamsFile, PidFileGuard, ShareConfig, TargetValidationPolicy,
-    UpstreamTarget, enforce_inline_share_policy, write_pid_file_with_mode,
+    HostdConfig, ShareConfig, TargetValidationPolicy, enforce_inline_share_policy,
 };
 use crate::game_host::{GameHostRegistry, GameHostServer, GameListenerSpec, GameReconcileOutcome};
 use crate::http_proxy::{
     CancellableIrohBiStream, DEFAULT_MAX_H2_CONCURRENT_STREAMS, HttpProxyConfig, HttpProxyServer,
     ShareCertResolver,
 };
-use crate::sidecar::{CaBundleReport, load_ca_bundle};
-use crate::ssrf::{DialGuard, is_configured_loopback_host};
+use crate::ssrf::DialGuard;
 use crate::stream_host::{
-    StreamHostRegistry, StreamHostServer, StreamReconcileOutcome, StreamServiceSpec, StreamTarget,
+    StreamHostRegistry, StreamHostServer, StreamReconcileOutcome, StreamServiceSpec,
 };
 
 /// Computes the exact deterministic ALPN union for a pen endpoint:
@@ -121,16 +115,6 @@ pub fn recompute_endpoint_alpns(
     );
     endpoint.set_alpns(alpns.clone())?;
     Ok(alpns)
-}
-
-fn share_injects_identity_headers(share: &ShareConfig) -> bool {
-    match &share.target {
-        UpstreamTarget::Http { url } | UpstreamTarget::Https { url, .. } => url
-            .host_str()
-            .is_some_and(is_configured_loopback_host),
-        UpstreamTarget::UnixSocket { .. } => true,
-        UpstreamTarget::StaticFolder { .. } => false,
-    }
 }
 
 /// Crate semantic version.
@@ -203,10 +187,9 @@ pub struct EmbeddedHostdOptions {
     pub max_inbound_connections: usize,
     pub max_h2_concurrent_streams: u32,
     pub on_external_authority_entries: Option<ExternalEntriesHook>,
-    /// Optional in-memory `ZeroizeOnDrop` host secret key for embedded daemon hosting so
-    /// no plaintext `hostd.key` file or hex string copy is ever needed. When set,
-    /// `config.host_secret_key_hex` must be empty and `config.host_secret_key_file` must be `None`.
-    pub host_secret_key: Option<Ed25519SecretKey>,
+    /// In-memory `ZeroizeOnDrop` host secret key for embedded daemon hosting (no plaintext
+    /// `hostd.key` file or hex copy).
+    pub host_secret_key: Ed25519SecretKey,
     /// Optional caller-owned [`StreamHostRegistry`] shared with the unified daemon's
     /// `ipc.sock` tunnel manager so TCP `ALPN_STREAM` listeners can be registered before or
     /// after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
@@ -221,7 +204,7 @@ pub struct EmbeddedHostdOptions {
     /// its control/ACME/revocation loop without racing `accept()` or wiping non-hosting ALPNs
     /// such as `ALPN_SEND`.
     ///
-    /// Defaults to `false` so standalone `HostdServer` and existing embedded callers keep
+    /// Defaults to `false` so standalone `--temp` listeners and embedded tests keep
     /// their self-contained accept loop unchanged.
     pub external_inbound_router: bool,
     /// Optional initial GMK-free read-only [`PeerIdentityMap`] pushed by the unified
@@ -232,10 +215,10 @@ pub struct EmbeddedHostdOptions {
 }
 
 impl EmbeddedHostdOptions {
-    /// Creates embedded hosting options for `endpoint` using safe default resource caps
-    /// ([`DEFAULT_MAX_INBOUND_CONNECTIONS`], [`DEFAULT_MAX_H2_CONCURRENT_STREAMS`]), an
-    /// empty [`DialGuard`], and the current Tokio runtime.
-    pub fn new(endpoint: Arc<ManagedPenEndpoint>) -> Self {
+    /// Creates embedded hosting options for `endpoint` and `host_secret_key` using safe default
+    /// resource caps ([`DEFAULT_MAX_INBOUND_CONNECTIONS`], [`DEFAULT_MAX_H2_CONCURRENT_STREAMS`]),
+    /// an empty [`DialGuard`], and the current Tokio runtime.
+    pub fn new(endpoint: Arc<ManagedPenEndpoint>, host_secret_key: Ed25519SecretKey) -> Self {
         Self {
             endpoint,
             dial_guard: DialGuard::default(),
@@ -243,7 +226,7 @@ impl EmbeddedHostdOptions {
             max_inbound_connections: DEFAULT_MAX_INBOUND_CONNECTIONS,
             max_h2_concurrent_streams: DEFAULT_MAX_H2_CONCURRENT_STREAMS,
             on_external_authority_entries: None,
-            host_secret_key: None,
+            host_secret_key,
             stream_registry: None,
             game_registry: None,
             external_inbound_router: false,
@@ -265,7 +248,6 @@ impl fmt::Debug for EmbeddedHostdOptions {
                 "has_on_external_authority_entries",
                 &self.on_external_authority_entries.is_some(),
             )
-            .field("has_host_secret_key", &self.host_secret_key.is_some())
             .field("has_stream_registry", &self.stream_registry.is_some())
             .field("has_game_registry", &self.game_registry.is_some())
             .field("external_inbound_router", &self.external_inbound_router)
@@ -425,12 +407,11 @@ impl PerAlpnServerConfigs {
     }
 }
 
-/// Top-level Hogman V2 host daemon wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
-/// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` host, local-first revocation,
-/// and live `SIGHUP` share reloading (or embedded daemon hosting via [`HostdServer::start_embedded`]).
+/// Top-level embedded Hogman V2 host engine wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
+/// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` & `ALPN_STREAM` hosts, local-first
+/// revocation, and live share/listener reloading via [`HostdServer::start_embedded`].
 pub struct HostdServer {
     config: HostdConfig,
-    embedded: bool,
     external_inbound_router: bool,
     host_secret_key_for_acme: Ed25519SecretKey,
     endpoint: Arc<ManagedPenEndpoint>,
@@ -445,22 +426,17 @@ pub struct HostdServer {
     inbound_runtime: Option<tokio::runtime::Handle>,
     inbound_conn_sem: Arc<Semaphore>,
     max_inbound_connections: usize,
-    ca_report: CaBundleReport,
     revocation_push_sem: Arc<Semaphore>,
     shares_tx: watch::Sender<Vec<ShareConfig>>,
     pen_admission: Arc<ArcSwap<PenAdmissionState>>,
     reload_lock: Mutex<()>,
     share_commit_lock: std::sync::Mutex<()>,
-    #[cfg(unix)]
-    sighup: Mutex<Option<tokio::signal::unix::Signal>>,
-    pid_file_guard: std::sync::Mutex<Option<PidFileGuard>>,
 }
 
 impl fmt::Debug for HostdServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostdServer")
             .field("config", &self.config)
-            .field("embedded", &self.embedded)
             .field("max_inbound_connections", &self.max_inbound_connections)
             .field("acl", &self.acl)
             .field("http_proxy", &self.http_proxy)
@@ -471,280 +447,30 @@ impl fmt::Debug for HostdServer {
 }
 
 impl HostdServer {
-    /// Initializes a standalone [`HostdServer`] from local [`HostdConfig`], an initial verified
-    /// Layer-0 [`AuthorityState`], and a [`ShareCertResolver`] (populated from
-    /// `hogman-acme::CertManager` or local single-SAN certs).
-    /// Starts `HostdServer` (binding its dedicated `ManagedPenEndpoint`).
-    pub async fn start(
-        config: HostdConfig,
-        authority_state: AuthorityState,
-        cert_resolver: Arc<ShareCertResolver>,
-    ) -> Result<Arc<Self>> {
-        Self::start_with_pid_guard(config, authority_state, cert_resolver, None).await
-    }
-
-    /// Starts `HostdServer`, adopting an already-held `preacquired_pid_guard` if provided
-    /// (used by `hogman hostd serve` to hold `hostd.pid.lock` before probing sibling
-    /// `daemon.lock` and before binding `ManagedPenEndpoint`, eliminating the check-then-act
-    /// mutual-exclusion race window).
-    pub async fn start_with_pid_guard(
-        mut config: HostdConfig,
-        authority_state: AuthorityState,
-        cert_resolver: Arc<ShareCertResolver>,
-        preacquired_pid_guard: Option<PidFileGuard>,
-    ) -> Result<Arc<Self>> {
-        hogman_net::ensure_crypto_provider();
-        config.validate()?;
-
-        if authority_state.group_id() != config.group_id {
-            return Err(HostdError::Config(format!(
-                "authority_state group_id {} does not match hostd config group_id {}",
-                authority_state.group_id().to_hex(),
-                config.group_id.to_hex()
-            )));
-        }
-        let (expected_genesis_hash, expected_pk_owner) = config.pinned_genesis()?;
-        authority_state.verify_genesis_and_epoch_pin(
-            &expected_genesis_hash,
-            &expected_pk_owner,
-            config.min_owner_epoch,
-        )?;
-        let initial_pen_slug_binding = resolve_pen_slug_binding_for_state(
-            &authority_state,
-            config.group_id,
-            config.pen_slug_binding.as_ref(),
-        )?;
-        let pen_admission =
-            new_pen_admission_slot(initial_pen_slug_binding, config.admission_voucher.clone());
-
-        let mut secret_bytes = config.secret_key_bytes()?;
-        let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
-        let host_secret_key_for_acme = Ed25519SecretKey::from_bytes(secret_bytes);
-        config.scrub_secret_key();
-        let host_pubkey = host_sk.public_key();
-        if !authority_state.is_host_active(&host_pubkey) {
-            secret_bytes.zeroize();
-            return Err(HostdError::Forbidden(
-                "device is not an active server (`is_host=false` or revoked); enroll with `hogman knock --server` to run hogman-hostd"
-                    .to_owned(),
-            ));
-        }
-
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let ca_report = match load_ca_bundle(&config.ca_bundle, None, now_unix) {
-            Ok(report) => report,
-            Err(err) => {
-                secret_bytes.zeroize();
-                return Err(err);
-            }
-        };
-
-        let mut ep_cfg = PenEndpointConfig::new(
-            *config.group_id.as_bytes(),
-            secret_bytes,
-            config.allowed_relay_urls.clone(),
-        );
-        secret_bytes.zeroize();
-        ep_cfg.allow_relay_disabled = config.allow_relay_disabled;
-        ep_cfg.allow_insecure_http = config.allow_insecure_http;
-        ep_cfg.bind_addrs = config.bind_addrs.clone();
-        ep_cfg.alpns = Vec::new();
-        ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
-
-        let pid_file_guard = match preacquired_pid_guard {
-            Some(guard) => {
-                guard.write_runtime_mode(config.sealed_sidecar)?;
-                Some(guard)
-            }
-            None => match config.effective_pid_file() {
-                Some(pid_path) => Some(write_pid_file_with_mode(&pid_path, config.sealed_sidecar)?),
-                None => None,
-            },
-        };
-
-        let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
-        let dial_guard = DialGuard::new();
-        for addr in endpoint
-            .bound_sockets()
-            .into_iter()
-            .chain(config.bind_addrs.iter().copied())
-            .chain(endpoint.local_addr().direct_addrs)
-        {
-            dial_guard.add_forbidden_port(addr.port());
-        }
-
-        let acl = AclController::with_pin_and_persistence(
-            authority_state,
-            host_pubkey,
-            Some(host_sk),
-            expected_genesis_hash,
-            expected_pk_owner,
-            config.min_owner_epoch,
-            config.authority_log_path.clone(),
-        )?;
-        acl.attach_cert_resolver(Arc::clone(&cert_resolver));
-
-        let proxy_cfg = HttpProxyConfig {
-            upstream_policy: config.upstream_policy,
-            max_streams_per_peer: config.max_streams_per_peer,
-            max_requests_per_share: config.max_requests_per_share,
-            max_h2_concurrent_streams: DEFAULT_MAX_H2_CONCURRENT_STREAMS,
-            tls_handshake_timeout: config.tls_handshake_timeout(),
-            http_header_timeout: config.http_header_timeout(),
-            upstream_dial_timeout: crate::ssrf::DEFAULT_UPSTREAM_DIAL_TIMEOUT,
-            dial_guard: dial_guard.clone(),
-        };
-        let http_proxy = HttpProxyServer::new(
-            Arc::clone(&acl),
-            cert_resolver,
-            proxy_cfg,
-            ca_report.to_root_cert_store(),
-        )?;
-        let game_registry = GameHostRegistry::new();
-        let game_host = GameHostServer::new_with_registry(
-            Arc::clone(&acl),
-            Arc::clone(&game_registry),
-            config.upstream_policy,
-            dial_guard.clone(),
-        );
-        let stream_registry = StreamHostRegistry::new();
-        let stream_host = StreamHostServer::new(
-            Arc::clone(&acl),
-            Arc::clone(&stream_registry),
-            dial_guard.clone(),
-        );
-
-        let target_policy = build_hostd_target_policy(&endpoint, &config, &dial_guard);
-        let effective_shares = config.resolve_effective_shares(&target_policy)?;
-        let prepared_http =
-            http_proxy.prepare_shares_with_policy(&effective_shares, &target_policy)?;
-        let _ = http_proxy.commit_prepared_shares(prepared_http);
-
-        let initial_share_configs: Vec<ShareConfig> =
-            effective_shares.into_iter().map(|(s, _)| s).collect();
-        if initial_share_configs.iter().any(share_injects_identity_headers) {
-            info!(
-                mode = if config.sealed_sidecar {
-                    "sealed"
-                } else {
-                    "standalone"
-                },
-                "standalone/sealed hogman-hostd is GMK-free: loopback/Unix web shares emit X-Hogman-Peer-Id, X-Hogman-Scope, and X-Hogman-Share only; X-Hogman-Handle and X-Hogman-Member-Id require unified hogman daemon"
-            );
-        }
-        let has_initial_shares = !initial_share_configs.is_empty();
-        let (shares_tx, _) = watch::channel(initial_share_configs);
-
-        if let Some(ref streams_path) = config.streams_file
-            && let Some(local_streams) = LocalStreamsFile::load_from_file_optional(streams_path)?
-        {
-            let fallback_pen_slug = pen_admission
-                .load()
-                .pen_slug_binding
-                .as_ref()
-                .map(|b| b.pen_slug.clone());
-            let (tcp_specs, game_specs) = local_streams.to_listener_specs(
-                fallback_pen_slug.as_deref(),
-                &config.pen_apex,
-                config.upstream_policy,
-                &dial_guard,
-                config.sealed_sidecar,
-            )?;
-            let _ = stream_registry.reconcile_persistent(tcp_specs, &dial_guard)?;
-            let _ = game_host.reconcile_persistent(game_specs)?;
-        }
-
-        let initial_alpns = recompute_endpoint_alpns(
-            &endpoint,
-            has_initial_shares,
-            !game_host.is_empty(),
-            !stream_registry.is_empty(),
-        )?;
-        let server_configs = PerAlpnServerConfigs::build(&endpoint, &initial_alpns);
-        let (hosting_alpns_tx, _) = watch::channel(initial_alpns);
-
-        #[cfg(unix)]
-        let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-
-        Ok(Arc::new(Self {
-            config,
-            embedded: false,
-            external_inbound_router: false,
-            host_secret_key_for_acme,
-            endpoint,
-            server_configs,
-            hosting_alpns_tx,
-            acl,
-            http_proxy,
-            game_host,
-            stream_registry,
-            stream_host,
-            dial_guard,
-            inbound_runtime: None,
-            inbound_conn_sem: Arc::new(Semaphore::new(DEFAULT_MAX_INBOUND_CONNECTIONS)),
-            max_inbound_connections: DEFAULT_MAX_INBOUND_CONNECTIONS,
-            ca_report,
-            revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
-            shares_tx,
-            pen_admission,
-            reload_lock: Mutex::new(()),
-            share_commit_lock: std::sync::Mutex::new(()),
-            #[cfg(unix)]
-            sighup: Mutex::new(Some(sighup)),
-            pid_file_guard: std::sync::Mutex::new(pid_file_guard),
-        }))
-    }
-
     /// Initializes an embedded [`HostdServer`] sharing an existing [`ManagedPenEndpoint`]
-    /// owned by the unified `hogman daemon`.
+    /// owned by the unified `hogman daemon` (or a foreground `hogman listen --temp` host).
     ///
     /// Security and isolation invariants:
-    /// - Enforces identical fail-closed config, Genesis/epoch pin, and active-host checks
-    ///   as [`Self::start`].
+    /// - Enforces fail-closed config, Genesis/epoch pin, and active-host checks.
     /// - Verifies `opts.endpoint` matches both `config.group_id` and `host_pubkey`.
-    /// - Leaves `authority_log_path = None` on [`AclController`] so the daemon remains the
-    ///   sole durable writer for `logs/<gid>.json`, optionally forwarding externally
-    ///   ingested gossip/push entries via `opts.on_external_authority_entries`.
+    /// - Keeps Layer-0 authority state purely in memory inside [`AclController`] so the
+    ///   daemon remains the sole durable writer for `logs/<gid>.json`, optionally forwarding
+    ///   externally ingested gossip/push entries via `opts.on_external_authority_entries`.
     /// - Wires `opts.dial_guard` (live `forbidden_self_ports` + `forbidden_unix_prefixes`),
     ///   `opts.max_inbound_connections`, `opts.max_h2_concurrent_streams`, and optional
     ///   dedicated bounded `opts.inbound_runtime`.
-    /// - Skips `SIGHUP`, `pid_file`, and `registry_watch`, and activates inbound ALPNs
-    ///   (`[ALPN_WEB, ALPN_GAME, ALPN_REVOCATION_PUSH]`) on the shared endpoint only after
-    ///   all validation and share preparation succeed.
+    /// - Activates inbound ALPNs on the shared endpoint only after all validation and share
+    ///   preparation succeed.
     pub async fn start_embedded(
-        mut config: HostdConfig,
+        config: HostdConfig,
         authority_state: AuthorityState,
         cert_resolver: Arc<ShareCertResolver>,
         opts: EmbeddedHostdOptions,
     ) -> Result<Arc<Self>> {
         hogman_net::ensure_crypto_provider();
-        let (host_sk, host_secret_key_for_acme) = match opts.host_secret_key {
-            Some(sk) => {
-                if !config.host_secret_key_hex.trim().is_empty()
-                    || config.host_secret_key_file.is_some()
-                {
-                    return Err(HostdError::Config(
-                        "configure either EmbeddedHostdOptions::host_secret_key or config host secret key, not both"
-                            .to_owned(),
-                    ));
-                }
-                config.validate_without_secret_key()?;
-                let acme_copy = Ed25519SecretKey::from_bytes(*sk.as_bytes());
-                (sk, acme_copy)
-            }
-            None => {
-                config.validate()?;
-                let mut secret_bytes = config.secret_key_bytes()?;
-                let sk = Ed25519SecretKey::from_bytes(secret_bytes);
-                let acme_copy = Ed25519SecretKey::from_bytes(secret_bytes);
-                secret_bytes.zeroize();
-                (sk, acme_copy)
-            }
-        };
-        config.scrub_secret_key();
+        config.validate()?;
+        let host_sk = opts.host_secret_key;
+        let host_secret_key_for_acme = Ed25519SecretKey::from_bytes(*host_sk.as_bytes());
 
         if opts.max_inbound_connections == 0 {
             return Err(HostdError::Config(
@@ -801,21 +527,13 @@ impl HostdServer {
             )));
         }
 
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let ca_report = load_ca_bundle(&config.ca_bundle, None, now_unix)?;
-
-        // Embedded daemon owns durable Layer-0 log persistence -> authority_log_path = None.
-        let acl = AclController::with_pin_and_persistence(
+        let acl = AclController::with_pin(
             authority_state,
             host_pubkey,
             Some(host_sk),
             expected_genesis_hash,
             expected_pk_owner,
             config.min_owner_epoch,
-            None,
         )?;
         acl.attach_cert_resolver(Arc::clone(&cert_resolver));
         acl.set_on_external_entries_hook(opts.on_external_authority_entries);
@@ -833,12 +551,10 @@ impl HostdServer {
             upstream_dial_timeout: crate::ssrf::DEFAULT_UPSTREAM_DIAL_TIMEOUT,
             dial_guard: opts.dial_guard.clone(),
         };
-        let http_proxy = HttpProxyServer::new(
-            Arc::clone(&acl),
-            cert_resolver,
-            proxy_cfg,
-            ca_report.to_root_cert_store(),
-        )?;
+        let root_store = rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        );
+        let http_proxy = HttpProxyServer::new(Arc::clone(&acl), cert_resolver, proxy_cfg, root_store)?;
         let game_registry = opts.game_registry.unwrap_or_default();
         let game_host = GameHostServer::new_with_registry(
             Arc::clone(&acl),
@@ -880,7 +596,6 @@ impl HostdServer {
 
         Ok(Arc::new(Self {
             config,
-            embedded: true,
             external_inbound_router: opts.external_inbound_router,
             host_secret_key_for_acme,
             endpoint: opts.endpoint,
@@ -895,21 +610,12 @@ impl HostdServer {
             inbound_runtime: opts.inbound_runtime,
             inbound_conn_sem: Arc::new(Semaphore::new(opts.max_inbound_connections)),
             max_inbound_connections: opts.max_inbound_connections,
-            ca_report,
             revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
             shares_tx,
             pen_admission,
             reload_lock: Mutex::new(()),
             share_commit_lock: std::sync::Mutex::new(()),
-            #[cfg(unix)]
-            sighup: Mutex::new(None),
-            pid_file_guard: std::sync::Mutex::new(None),
         }))
-    }
-
-    /// Returns `true` if this server was started via [`Self::start_embedded`].
-    pub const fn is_embedded(&self) -> bool {
-        self.embedded
     }
 
     /// Returns the live [`DialGuard`] enforced by this server's HTTP and game upstreams.
@@ -1084,11 +790,6 @@ impl HostdServer {
         self.dispatch_connection(conn, cancel).await;
     }
 
-    /// Returns the startup CA bundle resolution report.
-    pub fn ca_report(&self) -> &CaBundleReport {
-        &self.ca_report
-    }
-
     /// Returns a snapshot of the currently active verified local share table.
     pub fn active_shares(&self) -> Vec<ShareConfig> {
         self.shares_tx.borrow().clone()
@@ -1099,14 +800,6 @@ impl HostdServer {
     pub fn forbidden_self_ports(&self) -> Vec<u16> {
         build_hostd_target_policy(&self.endpoint, &self.config, &self.dial_guard)
             .forbidden_self_ports
-    }
-
-    /// Returns the active PID file path if a PID file was written for this daemon.
-    pub fn pid_file_path(&self) -> Option<PathBuf> {
-        self.pid_file_guard
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|p| p.path().to_path_buf()))
     }
 
     /// Returns the effective `cert_status.json` path configured for this daemon.
@@ -1129,9 +822,8 @@ impl HostdServer {
         (**self.pen_admission.load()).clone()
     }
 
-    /// Atomically reloads both `pen_slug_binding` and `admission_voucher` from
-    /// `config.config_path` (`hostd.json`) if configured, verifying them together against the
-    /// current live Layer-0 [`AuthorityState`] (`C5`, `L1`):
+    /// Atomically updates in-memory `pen_slug_binding` and `admission_voucher` for embedded
+    /// daemon hosting, enforcing fail-closed signature, epoch, and voucher consistency checks:
     /// - Valid active-epoch binding and structurally valid matching voucher -> swaps the pair
     ///   atomically into the live ACME worker slot and wakes ACME.
     /// - Stale prior-epoch binding (`binding.owner_epoch < state.owner_epoch()`) -> logs a
@@ -1140,55 +832,6 @@ impl HostdServer {
     /// - Forged signature, wrong `group_id`, invalid slug, future `owner_epoch`, structurally
     ///   invalid voucher, or `voucher.pen_slug != binding.pen_slug` -> fails closed WITHOUT
     ///   mutating either live `pen_slug_binding` or live `admission_voucher`.
-    pub async fn reload_pen_admission(&self) -> Result<PenAdmissionState> {
-        let _guard = self.reload_lock.lock().await;
-        let (candidate_binding, candidate_voucher) =
-            if let Some(ref cfg_path) = self.config.config_path {
-                let path = cfg_path.clone();
-                let expected_gid = self.config.group_id;
-                tokio::task::spawn_blocking(move || {
-                    let mut reloaded = HostdConfig::load_from_file_unvalidated(&path)?;
-                    if reloaded.group_id != expected_gid {
-                        return Err(HostdError::Config(format!(
-                            "reloaded hostd config group_id {} does not match running group_id {}",
-                            reloaded.group_id.to_hex(),
-                            expected_gid.to_hex()
-                        )));
-                    }
-                    if let Some(ref binding) = reloaded.pen_slug_binding {
-                        validate_pen_slug_binding_shape(expected_gid, binding)?;
-                    }
-                    if let Some(ref voucher) = reloaded.admission_voucher {
-                        validate_admission_voucher_for_hostd(
-                            expected_gid,
-                            reloaded.pen_slug_binding.as_ref(),
-                            voucher,
-                        )?;
-                    }
-                    Ok::<_, HostdError>((
-                        reloaded.pen_slug_binding.take(),
-                        reloaded.admission_voucher.take(),
-                    ))
-                })
-                .await
-                .map_err(|err| {
-                    HostdError::Config(format!("pen admission reload task panicked: {err}"))
-                })??
-            } else {
-                let current = self.pen_admission.load_full();
-                (
-                    current.pen_slug_binding.clone(),
-                    current.admission_voucher.clone(),
-                )
-            };
-
-        self.apply_pen_admission_update(candidate_binding, candidate_voucher)
-            .await
-    }
-
-    /// Atomically updates in-memory `pen_slug_binding` and `admission_voucher` for embedded
-    /// daemon hosting without reading `hostd.json` from disk, enforcing identical fail-closed
-    /// signature/epoch/voucher validation as [`Self::reload_pen_admission`].
     pub async fn update_pen_admission(
         &self,
         candidate_binding: Option<PenSlugBinding>,
@@ -1258,14 +901,6 @@ impl HostdServer {
         let mut seen_fqdns = HashSet::with_capacity(shares.len());
 
         for share in shares {
-            if self.config.sealed_sidecar
-                && !matches!(share.target, UpstreamTarget::UnixSocket { .. })
-            {
-                return Err(HostdError::Config(format!(
-                    "sealed sidecar mode permits ONLY UnixSocket share targets; share {:?} is forbidden",
-                    share.fqdn
-                )));
-            }
             let parsed = share.validate(&self.config.pen_apex, &self.config.upstream_policy)?;
             enforce_inline_share_policy(&share, &target_policy, true)?;
             if !seen_fqdns.insert(parsed.as_str().to_owned()) {
@@ -1338,24 +973,14 @@ impl HostdServer {
     }
 
     /// Atomically reconciles persistent `ALPN_STREAM` listeners in [`Self::stream_registry`]
-    /// against `specs`, enforcing `sealed_sidecar` UDS-only policy and this server's live
-    /// [`DialGuard`], and immediately recomputes endpoint ALPNs (`RT-3`, `RT-7`).
+    /// against `specs`, enforcing this server's live [`DialGuard`], and immediately recomputes
+    /// endpoint ALPNs (`RT-3`, `RT-7`).
     ///
     /// Fails closed without mutating any live listeners if validation or ephemeral collision
     /// checks fail for any spec.
     pub fn reload_streams(&self, specs: Vec<StreamServiceSpec>) -> Result<StreamReconcileOutcome> {
         if self.acl.is_stopped() {
             return Err(HostdError::Forbidden("host stopped".to_owned()));
-        }
-        if self.config.sealed_sidecar {
-            for spec in &specs {
-                if !matches!(spec.target, StreamTarget::UnixSocket(_)) {
-                    return Err(HostdError::Config(format!(
-                        "sealed sidecar mode permits ONLY UnixSocket stream targets; service {:?} is forbidden",
-                        spec.service
-                    )));
-                }
-            }
         }
         let outcome = self
             .stream_registry
@@ -1383,12 +1008,6 @@ impl HostdServer {
         if self.acl.is_stopped() {
             return Err(HostdError::Forbidden("host stopped".to_owned()));
         }
-        if self.config.sealed_sidecar && !specs.is_empty() {
-            return Err(HostdError::Config(
-                "sealed sidecar mode permits ONLY UnixSocket TCP stream targets; UDP/TCP+UDP listeners are forbidden"
-                    .to_owned(),
-            ));
-        }
         let outcome = self.game_host.reconcile_persistent(specs)?;
         self.recompute_alpns()?;
         info!(
@@ -1402,58 +1021,6 @@ impl HostdServer {
         Ok(outcome)
     }
 
-    /// Atomically reloads persistent TCP (`ALPN_STREAM`) AND UDP / TCP+UDP (`ALPN_GAME`)
-    /// listeners from `config.streams_file` (enforcing `0600`/`0400` + `O_NOFOLLOW`,
-    /// `sealed_sidecar` UDS-only policy, and this server's live [`DialGuard`]) and
-    /// immediately recomputes endpoint ALPNs.
-    ///
-    /// Returns `Ok(None)` if `config.streams_file` is not configured. If the configured file
-    /// was deleted (`ENOENT`), reconciles both registries to zero persistent listeners. Fails
-    /// closed WITHOUT modifying existing live listeners if reading, parsing, or validating fails.
-    pub async fn reload_streams_from_file(&self) -> Result<Option<StreamReconcileOutcome>> {
-        let _guard = self.reload_lock.lock().await;
-        let Some(streams_path) = self.config.streams_file.clone() else {
-            return Ok(None);
-        };
-        let dial_guard = self.dial_guard.clone();
-        let sealed_sidecar = self.config.sealed_sidecar;
-        let pen_apex = self.config.pen_apex.clone();
-        let upstream_policy = self.config.upstream_policy;
-        let fallback_pen_slug = self
-            .pen_admission
-            .load()
-            .pen_slug_binding
-            .as_ref()
-            .map(|b| b.pen_slug.clone());
-
-        let (tcp_specs, game_specs) = tokio::task::spawn_blocking(
-            move || -> Result<(Vec<StreamServiceSpec>, Vec<GameListenerSpec>)> {
-                match LocalStreamsFile::load_from_file_optional(&streams_path)? {
-                    Some(file) => file.to_listener_specs(
-                        fallback_pen_slug.as_deref(),
-                        &pen_apex,
-                        upstream_policy,
-                        &dial_guard,
-                        sealed_sidecar,
-                    ),
-                    None => Ok((Vec::new(), Vec::new())),
-                }
-            },
-        )
-        .await
-        .map_err(|err| HostdError::Config(format!("streams reload task panicked: {err}")))??;
-
-        let tcp_outcome = self.reload_streams(tcp_specs)?;
-        let game_outcome = self.reload_game_listeners(game_specs)?;
-        Ok(Some(StreamReconcileOutcome {
-            added: tcp_outcome.added + game_outcome.added,
-            updated: tcp_outcome.updated + game_outcome.updated,
-            removed: tcp_outcome.removed + game_outcome.removed,
-            unchanged: tcp_outcome.unchanged + game_outcome.unchanged,
-            total_persistent: tcp_outcome.total_persistent + game_outcome.total_persistent,
-        }))
-    }
-
     fn clear_share_routes(&self) {
         let default_policy = TargetValidationPolicy::default();
         let empty_http = self
@@ -1463,14 +1030,6 @@ impl HostdServer {
         let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
         let _ = self.http_proxy.commit_prepared_shares(empty_http);
         self.shares_tx.send_replace(Vec::new());
-    }
-
-    fn cleanup_pid_file(&self) {
-        if let Ok(mut guard) = self.pid_file_guard.lock()
-            && let Some(mut pid_guard) = guard.take()
-        {
-            pid_guard.remove();
-        }
     }
 
     /// Checks whether `peer` is a known non-revoked active member/owner/recovery key in the
@@ -1500,9 +1059,8 @@ impl HostdServer {
         self.revocation_push_sem.available_permits()
     }
 
-    /// Runs the accept loop, optional `hogman-registry` watch loop (standalone only), and
-    /// optional background single-SAN ACME worker until `cancel` fires or this host itself is
-    /// revoked into Quarantined state.
+    /// Runs the embedded host control/accept loop and optional background single-SAN ACME worker
+    /// until `cancel` fires or this host itself is revoked into Quarantined state.
     pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
         struct CancelOnDrop(CancellationToken);
         impl Drop for CancelOnDrop {
@@ -1534,7 +1092,7 @@ impl HostdServer {
         }
         impl Drop for EmbeddedTeardownGuard<'_> {
             fn drop(&mut self) {
-                if self.armed && self.server.embedded {
+                if self.armed {
                     self.server.acl.mark_stopped();
                     self.server.http_proxy.cert_resolver().clear();
                     self.server.clear_share_routes();
@@ -1554,29 +1112,10 @@ impl HostdServer {
 
         let mut embedded_teardown_guard = EmbeddedTeardownGuard {
             server: self,
-            armed: self.embedded,
+            armed: true,
         };
         let worker_cancel = cancel.child_token();
         let _worker_cancel_guard = CancelOnDrop(worker_cancel.clone());
-
-        let mut watch_handle = AbortOnDrop(if self.embedded {
-            None
-        } else if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
-            if self.config.allow_insecure_http {
-                watch_cfg.allow_insecure_http = true;
-            }
-            watch_cfg.validate(self.config.allow_insecure_http)?;
-            let http_client =
-                build_registry_watch_http_client(&watch_cfg, &self.ca_report.loaded_pem_certs)?;
-            Some(spawn_registry_watch_loop(
-                Arc::clone(&self.acl),
-                watch_cfg,
-                http_client,
-                worker_cancel.clone(),
-            ))
-        } else {
-            None
-        });
 
         let initial_shares = self.shares_tx.borrow().clone();
         let mut acme_handle = AbortOnDrop(
@@ -1614,18 +1153,6 @@ impl HostdServer {
             },
         );
 
-        #[cfg(unix)]
-        let mut sighup_watcher = if self.embedded {
-            SighupWatcher(None)
-        } else {
-            SighupWatcher(Some(match self.sighup.lock().await.take() {
-                Some(sig) => sig,
-                None => tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
-            }))
-        };
-        #[cfg(not(unix))]
-        let mut sighup_watcher = SighupWatcher;
-
         let inbound_rt = self.inbound_runtime_handle();
         let self_revoked = self.acl.self_revoked_token();
         let mut stream_reg_rx = self.stream_registry.subscribe_changes();
@@ -1636,8 +1163,6 @@ impl HostdServer {
             shares = initial_shares.len(),
             game_listeners = self.game_host.len(),
             stream_listeners = self.stream_registry.len(),
-            embedded = self.embedded,
-            sealed_sidecar = self.config.sealed_sidecar,
             acme_enabled = acme_handle.is_some(),
             max_inbound_connections = self.max_inbound_connections,
             "hogman-hostd serving pen endpoint"
@@ -1658,12 +1183,10 @@ impl HostdServer {
                         self.http_proxy.cert_resolver().clear();
                         if self.acl.is_self_revoked() {
                             warn!(
-                                embedded = self.embedded,
                                 "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
                             );
                         } else {
                             warn!(
-                                embedded = self.embedded,
                                 "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certificates and stopping hosting"
                             );
                         }
@@ -1705,12 +1228,10 @@ impl HostdServer {
                         self.http_proxy.cert_resolver().clear();
                         if self.acl.is_self_revoked() {
                             warn!(
-                                embedded = self.embedded,
                                 "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
                             );
                         } else {
                             warn!(
-                                embedded = self.embedded,
                                 "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certificates and stopping hosting"
                             );
                         }
@@ -1739,63 +1260,6 @@ impl HostdServer {
                             }
                             Err(_) => {
                                 game_reg_open = false;
-                            }
-                        }
-                        continue;
-                    }
-                    _ = sighup_watcher.recv() => {
-                        info!("SIGHUP received; reloading hogman-hostd local shares, streams, pen_slug_binding, and admission_voucher");
-                        match self.reload_shares().await {
-                            Ok(count) => {
-                                info!(shares = count, "SIGHUP live share reload succeeded");
-                            }
-                            Err(err) => {
-                                warn!(
-                                    %err,
-                                    "SIGHUP share reload failed validation; keeping existing verified share table"
-                                );
-                            }
-                        }
-                        match self.reload_streams_from_file().await {
-                            Ok(Some(outcome)) => {
-                                info!(
-                                    added = outcome.added,
-                                    updated = outcome.updated,
-                                    removed = outcome.removed,
-                                    unchanged = outcome.unchanged,
-                                    total_persistent = outcome.total_persistent,
-                                    "SIGHUP live streams reload succeeded"
-                                );
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                warn!(
-                                    %err,
-                                    "SIGHUP streams reload failed validation; keeping existing verified stream listeners"
-                                );
-                            }
-                        }
-                        match self.reload_pen_admission().await {
-                            Ok(state) => {
-                                if let Some(ref binding) = state.pen_slug_binding {
-                                    info!(
-                                        owner_epoch = binding.owner_epoch,
-                                        pen_slug = %binding.pen_slug,
-                                        has_admission_voucher = state.admission_voucher.is_some(),
-                                        "SIGHUP live pen_slug_binding and admission_voucher reload succeeded"
-                                    );
-                                } else {
-                                    info!(
-                                        has_admission_voucher = state.admission_voucher.is_some(),
-                                        "SIGHUP pen admission reload completed with no active pen_slug_binding"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                warn!(
-                                    %err,
-                                    "SIGHUP pen_slug_binding/admission_voucher reload failed validation; keeping existing verified admission state"
-                                );
                             }
                         }
                         continue;
@@ -1860,30 +1324,20 @@ impl HostdServer {
             b"host quarantined"
         } else if was_unverified_fail_closed {
             b"unverified authority state"
-        } else if self.embedded {
-            b"embedded hostd stopped"
         } else {
-            b"hostd stopped"
+            b"embedded hostd stopped"
         };
-        if was_halted_by_acl || self.embedded {
-            self.http_proxy.cert_resolver().clear();
-        }
-        // Mark stopped FIRST (SeqCst), clear routes/certs in embedded mode, and cancel all
-        // active ACL sessions + connections BEFORE cancelling workers in BOTH embedded and
-        // standalone modes so racing connections/streams cannot authorize during teardown.
+        // Mark stopped FIRST (SeqCst), clear routes/certs, and cancel all active ACL
+        // sessions + connections BEFORE cancelling workers so racing connections/streams
+        // cannot authorize during teardown.
         self.acl.mark_stopped();
-        if self.embedded {
-            self.http_proxy.cert_resolver().clear();
-            self.clear_share_routes();
-        }
+        self.http_proxy.cert_resolver().clear();
+        self.clear_share_routes();
         self.stream_registry.cancel_all();
         self.game_host.cancel_all();
         self.acl
             .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
         worker_cancel.cancel();
-        if let Some(h) = watch_handle.take() {
-            h.abort();
-        }
         if let Some(mut h) = acme_handle.take() {
             if was_halted_by_acl {
                 if tokio::time::timeout(Duration::from_secs(2), &mut h)
@@ -1903,23 +1357,18 @@ impl HostdServer {
                 clear_acme_disk_certs_on_quarantine(storage_dir).await;
             }
         }
-        if self.embedded {
-            // Stop accepting new inbound hosting handshakes on the shared endpoint WITHOUT
-            // shutting down the endpoint so outbound BlindConnectProxy stays alive.
-            self.acl.mark_stopped();
-            self.http_proxy.cert_resolver().clear();
-            self.clear_share_routes();
-            self.acl
-                .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
-            self.hosting_alpns_tx.send_replace(Vec::new());
-            if !self.external_inbound_router {
-                let _ = self.endpoint.set_alpns(Vec::new());
-            }
-            embedded_teardown_guard.armed = false;
-        } else {
-            self.endpoint.shutdown().await;
-            self.cleanup_pid_file();
+        // Stop accepting new inbound hosting handshakes on the shared endpoint WITHOUT
+        // shutting down the endpoint so outbound BlindConnectProxy stays alive.
+        self.acl.mark_stopped();
+        self.http_proxy.cert_resolver().clear();
+        self.clear_share_routes();
+        self.acl
+            .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
+        self.hosting_alpns_tx.send_replace(Vec::new());
+        if !self.external_inbound_router {
+            let _ = self.endpoint.set_alpns(Vec::new());
         }
+        embedded_teardown_guard.armed = false;
         Ok(())
     }
 
@@ -2194,32 +1643,6 @@ impl HostdServer {
     }
 }
 
-/// Builds the hardened `reqwest::Client` used by `HostdServer::run` for `hogman-registry`
-/// watch/refetch traffic: ignores ambient proxy env vars (`.no_proxy()`), disables HTTP
-/// redirects so signed `x-hogman-*` auth headers are never forwarded across redirects, and
-/// enforces a 10-second TCP/TLS connect timeout.
-pub(crate) fn build_registry_watch_http_client(
-    watch_cfg: &crate::config::RegistryWatchConfig,
-    loaded_pem_certs: &[rustls_pki_types::CertificateDer<'static>],
-) -> Result<reqwest::Client> {
-    let mut client_builder = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(!watch_cfg.allow_insecure_http)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10));
-    for cert in loaded_pem_certs {
-        let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
-            HostdError::Tls(format!(
-                "failed to parse CA bundle certificate DER for registry HTTP client: {err}"
-            ))
-        })?;
-        client_builder = client_builder.add_root_certificate(req_cert);
-    }
-    client_builder
-        .build()
-        .map_err(|err| HostdError::Tls(format!("failed to build registry HTTP client: {err}")))
-}
-
 /// Safely deletes all cached single-SAN ACME certificates/keys in `storage_dir` on host
 /// demotion (`SetDeviceHost(false)`) or self-revocation (`RevokeDevice(self)`), refusing to
 /// traverse symlinks or non-directories.
@@ -2486,37 +1909,10 @@ pub fn preload_cached_certs_for_config(
     Ok(())
 }
 
-#[cfg(unix)]
-struct SighupWatcher(Option<tokio::signal::unix::Signal>);
-
-#[cfg(unix)]
-impl SighupWatcher {
-    async fn recv(&mut self) {
-        match self.0.as_mut() {
-            Some(sig) => {
-                if sig.recv().await.is_none() {
-                    self.0 = None;
-                    std::future::pending::<()>().await;
-                }
-            }
-            None => std::future::pending::<()>().await,
-        }
-    }
-}
-
-#[cfg(not(unix))]
-struct SighupWatcher;
-
-#[cfg(not(unix))]
-impl SighupWatcher {
-    async fn recv(&mut self) {
-        std::future::pending::<()>().await
-    }
-}
-
 #[cfg(test)]
 mod nit2_tests {
     use super::*;
+    use crate::config::UpstreamTarget;
     use hogman_dag::{
         AddDeviceOp, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
         HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg,
@@ -2644,13 +2040,13 @@ mod nit2_tests {
         srv_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
         let srv_ep = ManagedPenEndpoint::bind(srv_ep_cfg).await.unwrap();
 
-        let mut opts = EmbeddedHostdOptions::new(Arc::clone(&srv_ep));
-        opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*host_sk.as_bytes()));
+        let opts = EmbeddedHostdOptions::new(
+            Arc::clone(&srv_ep),
+            Ed25519SecretKey::from_bytes(*host_sk.as_bytes()),
+        );
         let cfg = HostdConfig {
             group_id: gid,
             pen_apex: "p.hogman-test.jp.net".to_owned(),
-            host_secret_key_hex: String::new(),
-            host_secret_key_file: None,
             pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
             pinned_pk_owner: Some(owner_pk),
             min_owner_epoch: 1,
@@ -2658,14 +2054,10 @@ mod nit2_tests {
             allow_relay_disabled: true,
             allow_insecure_http: true,
             bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            authority_log_path: None,
             acme_storage_dir: None,
             acme: None,
             pen_slug_binding: None,
             admission_voucher: None,
-            registry_watch: None,
-            ca_bundle: crate::sidecar::CaBundleConfig::default(),
-            sealed_sidecar: false,
             upstream_policy: crate::ssrf::UpstreamPolicy::default(),
             shares: vec![ShareConfig {
                 fqdn: "app--mypen.p.hogman-test.jp.net".to_owned(),
@@ -2674,10 +2066,7 @@ mod nit2_tests {
                 },
                 direct_only: false,
             }],
-            config_path: None,
             shares_file: None,
-            streams_file: None,
-            pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
             max_requests_per_share: 16,
@@ -2874,8 +2263,6 @@ mod nit2_tests {
         let cfg = HostdConfig {
             group_id: gid,
             pen_apex: pen_apex.to_owned(),
-            host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-            host_secret_key_file: None,
             pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
             pinned_pk_owner: Some(owner_pk),
             min_owner_epoch: 1,
@@ -2883,24 +2270,17 @@ mod nit2_tests {
             allow_relay_disabled: true,
             allow_insecure_http: true,
             bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            authority_log_path: None,
             acme_storage_dir: Some(temp_dir.clone()),
             acme: None,
             pen_slug_binding: None,
             admission_voucher: None,
-            registry_watch: None,
-            ca_bundle: crate::sidecar::CaBundleConfig::default(),
-            sealed_sidecar: false,
             upstream_policy: crate::ssrf::UpstreamPolicy::default(),
             shares: vec![
                 mk_share(&valid_fqdn),
                 mk_share(&mismatch_fqdn),
                 mk_share(&corrupt_fqdn),
             ],
-            config_path: None,
             shares_file: None,
-            streams_file: None,
-            pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
             max_requests_per_share: 16,
@@ -2919,143 +2299,5 @@ mod nit2_tests {
         assert!(!resolver.has_cert(&corrupt_fqdn));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[tokio::test]
-    async fn hostd_server_start_scrubs_config_secret_hex_while_preserving_acme_key() {
-        hogman_net::ensure_crypto_provider();
-        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
-        assert_zeroize_on_drop::<HostdConfig>();
-
-        let owner_sk = Ed25519SecretKey::generate().unwrap();
-        let owner_pk = owner_sk.public_key();
-        let (gid, rec_bundle) =
-            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
-                .unwrap();
-        let host_sk = Ed25519SecretKey::generate().unwrap();
-        let host_pk = host_sk.public_key();
-        let host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
-        let host_ek = host_kp.public_key().unwrap();
-        let host_pop = sign_device_pop(&host_sk, &gid, &host_ek).unwrap();
-        let gmk = Gmk::generate().unwrap();
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: gid,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_pk,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_pk,
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery.clone(),
-                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-                initial_device_pubkey: host_pk,
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: host_ek,
-                initial_device_pop: host_pop,
-                initial_device_is_host: true,
-                initial_device_wrap: wrap_gmk(
-                    &gmk,
-                    &host_kp.public_key().unwrap(),
-                    &gid,
-                    1,
-                    1,
-                    &host_pk,
-                )
-                .unwrap(),
-                recovery_wrap: wrap_gmk(
-                    &gmk,
-                    &rec_bundle.ek_recovery,
-                    &gid,
-                    1,
-                    1,
-                    &rec_bundle.pk_recovery,
-                )
-                .unwrap(),
-                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
-                directory: encrypt_directory(
-                    &gmk,
-                    &gid,
-                    1,
-                    1,
-                    1,
-                    &owner_pk,
-                    &DirectorySnapshot::default(),
-                )
-                .unwrap(),
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    gid,
-                    now_unix - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: None,
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-        let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
-
-        let cfg = HostdConfig {
-            group_id: gid,
-            pen_apex: "p.hogman-test.example".to_owned(),
-            host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-            host_secret_key_file: None,
-            pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
-            pinned_pk_owner: Some(owner_pk),
-            min_owner_epoch: 1,
-            allowed_relay_urls: Vec::new(),
-            allow_relay_disabled: true,
-            allow_insecure_http: true,
-            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            authority_log_path: None,
-            acme_storage_dir: None,
-            acme: None,
-            pen_slug_binding: None,
-            admission_voucher: None,
-            registry_watch: None,
-            ca_bundle: crate::sidecar::CaBundleConfig::default(),
-            sealed_sidecar: false,
-            upstream_policy: crate::ssrf::UpstreamPolicy::default(),
-            shares: Vec::new(),
-            config_path: None,
-            shares_file: None,
-            streams_file: None,
-            pid_file: None,
-            cert_status_file: None,
-            max_streams_per_peer: 16,
-            max_requests_per_share: 16,
-            tls_handshake_timeout_ms: 5_000,
-            http_header_timeout_ms: 5_000,
-        };
-        assert!(!cfg.host_secret_key_hex.is_empty());
-
-        let server = HostdServer::start(cfg, state, ShareCertResolver::new())
-            .await
-            .expect("HostdServer::start succeeds");
-        assert!(
-            server.config.host_secret_key_hex.is_empty(),
-            "HostdServer::start must scrub config.host_secret_key_hex immediately after key extraction"
-        );
-        assert_eq!(
-            server.host_secret_key_for_acme.as_bytes(),
-            host_sk.as_bytes(),
-            "HostdServer must retain ZeroizeOnDrop host_secret_key_for_acme for ACME worker"
-        );
-
-        server.endpoint().shutdown().await;
     }
 }

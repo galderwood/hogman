@@ -31,9 +31,9 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::client_state::{
-    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, OwnerUnlockCache, PenClientRecord,
-    PenLifecycleStatus, SentDmEntry, SessionDeviceKeychains, UnlockedOwnerKeys,
-    append_sent_dm_entry, open_session_keychains, seal_active_hgo1_bundle,
+    ClientStore, HotKeychain, OwnerCustodyKind, OwnerKeyVault, OwnerKeyVaultStore,
+    OwnerUnlockCache, PenClientRecord, PenLifecycleStatus, SentDmEntry, UnlockedOwnerKeys,
+    append_sent_dm_entry, open_hot_keychain, open_owner_vault_with_cache, seal_active_hgo1_bundle,
     sweep_expired_sealed_secrets, unseal_active_hgo1_bundle,
 };
 
@@ -121,27 +121,33 @@ impl ActionReport {
     }
 }
 
-/// Opens both [`ClientStore`] and [`SessionDeviceKeychains`] (sharing `ctx.owner_unlock_cache`)
-/// for `ctx`, mapping I/O failures to a sanitized [`ActionReport`] error.
-fn open_store_and_keychain(
+/// Opens [`ClientStore`], [`HotKeychain`], and [`OwnerKeyVault`] (sharing
+/// `ctx.owner_unlock_cache`) for `ctx`, mapping I/O failures to a sanitized [`ActionReport`] error.
+fn open_store_and_keychains(
     ctx: &CommandContext,
-) -> Result<(ClientStore, SessionDeviceKeychains), Box<ActionReport>> {
+) -> Result<(ClientStore, HotKeychain, OwnerKeyVault), Box<ActionReport>> {
     let store = ClientStore::open(ctx.state_dir.clone()).map_err(|err| {
         Box::new(ActionReport::error(
             "Failed opening local store",
             format_safe_error("Failed opening store", err),
         ))
     })?;
-    let keychain =
-        open_session_keychains(&ctx.state_dir, Arc::clone(&ctx.owner_unlock_cache)).map_err(
+    let hot = open_hot_keychain(&ctx.state_dir).map_err(|err| {
+        Box::new(ActionReport::error(
+            "Failed opening hot keychain",
+            format_safe_error("Failed opening hot keychain", err),
+        ))
+    })?;
+    let owner =
+        open_owner_vault_with_cache(&ctx.state_dir, Arc::clone(&ctx.owner_unlock_cache)).map_err(
             |err| {
                 Box::new(ActionReport::error(
-                    "Failed opening keychain",
-                    format_safe_error("Failed opening keychain", err),
+                    "Failed opening owner vault",
+                    format_safe_error("Failed opening owner vault", err),
                 ))
             },
         )?;
-    Ok((store, keychain))
+    Ok((store, hot, owner))
 }
 
 /// Unlocks a password-sealed `HGO1` owner vault (or promotes a matching sealed
@@ -158,8 +164,9 @@ pub async fn execute_unlock_owner_vault(
             .map_err(|err| format_safe_error("Invalid group_id", err))?;
         let mut store = ClientStore::open(ctx.state_dir.clone())
             .map_err(|err| format_safe_error("Failed opening store", err))?;
-        let session = open_session_keychains(&ctx.state_dir, Arc::clone(&ctx.owner_unlock_cache))
-            .map_err(|err| format_safe_error("Failed opening owner vault", err))?;
+        let vault =
+            open_owner_vault_with_cache(&ctx.state_dir, Arc::clone(&ctx.owner_unlock_cache))
+                .map_err(|err| format_safe_error("Failed opening owner vault", err))?;
         let rec = store
             .get_pen(&gid)
             .cloned()
@@ -172,7 +179,6 @@ pub async fn execute_unlock_owner_vault(
             .as_ref()
             .map_or(rec.pk_owner, |st| st.pk_owner());
 
-        let vault = session.owner();
         let info = vault
             .inspect_owner_state(gid)
             .map_err(|err| format_safe_error("Failed inspecting owner vault", err))?;
@@ -217,10 +223,9 @@ pub async fn execute_unlock_owner_vault(
                         Ok(())
                     },
                     |_, _| {
-                        vault.write_sealed_active_vault(gid, &active_sealed)?;
-                        vault.delete_sealed_pending_vault(gid)?;
-                        let _ = vault.wipe_legacy_plaintext_active_owner_files(gid)?;
-                        let _ = vault.wipe_legacy_plaintext_pending_owner_files(gid)?;
+                        vault.write_sealed_active_owner_vault(gid, &active_sealed)?;
+                        vault.delete_sealed_pending_owner_vault(gid)?;
+                        let _ = vault.wipe_legacy_plaintext_owner_files(gid)?;
                         Ok(())
                     },
                 )
@@ -531,8 +536,8 @@ pub async fn execute_kick_device(
             );
         }
     };
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
@@ -551,7 +556,8 @@ pub async fn execute_kick_device(
 
     match kick_devices(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &pen_slug,
         &[device_pk],
         ctx.allow_insecure_http,
@@ -604,8 +610,8 @@ pub async fn execute_kick_member(
         let msg = "No active devices to revoke.";
         return ActionReport::error(msg, msg);
     }
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
@@ -624,7 +630,8 @@ pub async fn execute_kick_member(
 
     match kick_devices_checked(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &pen_slug,
         &expected_pks,
         Some(&handle),
@@ -684,8 +691,8 @@ pub async fn execute_share_publish(
                 return ActionReport::error(msg.clone(), msg);
             }
         };
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, _owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
@@ -716,7 +723,7 @@ pub async fn execute_share_publish(
     let pen_target = PenTarget { pen_slug };
     match publish_host_share(
         &mut store,
-        &keychain,
+        &hot,
         PublishHostShareRequest {
             pen_target,
             slug,
@@ -772,14 +779,14 @@ pub async fn execute_share_remove(
     pen_slug: String,
     slug: String,
 ) -> ActionReport {
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, _owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
     let pen_target = PenTarget { pen_slug };
     match remove_host_share(
         &mut store,
-        &keychain,
+        &hot,
         &pen_target,
         &slug,
         None,
@@ -820,14 +827,15 @@ pub async fn execute_sync_pen(ctx: CommandContext, pen_slug: String) -> ActionRe
         ..ActionReport::default()
     };
 
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
 
     let is_pending_delete = match sync_pen_once(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &pen_slug,
         None,
         false,
@@ -974,8 +982,8 @@ pub async fn execute_send_dm(
         return ActionReport::error("Message cannot be empty", "DM canceled: empty message.");
     }
 
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, _owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
@@ -989,7 +997,7 @@ pub async fn execute_send_dm(
         return ActionReport::error(msg.clone(), msg);
     }
     let now_unix = unix_now_secs();
-    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+    if let Err(err) = sweep_expired_doors(&store, &hot) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before DM");
     }
     if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
@@ -999,7 +1007,7 @@ pub async fn execute_send_dm(
             "failed sweeping expired sealed secrets before DM"
         );
     }
-    let master_seed = match load_master_seed_readonly(&keychain) {
+    let master_seed = match load_master_seed_readonly(&hot) {
         Ok(m) => m,
         Err(err) => {
             let msg = format_safe_error("Failed loading master seed", err);
@@ -1032,13 +1040,12 @@ pub async fn execute_send_dm(
         return ActionReport::error(msg.clone(), msg);
     }
     if let Err(err) =
-        load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
+        load_or_unwrap_verified_pen_gmk(&mut store, &hot, &client, &sk_device, &state).await
     {
         let msg = format_safe_error("Failed loading pen GMK before DM", err);
         return ActionReport::error(msg.clone(), msg);
     }
-    let dir = match load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
-        .await
+    let dir = match load_or_hydrate_directory(&store, &hot, &state, Some(&client), &sk_device).await
     {
         Ok(d) => d,
         Err(err) => {
@@ -1141,8 +1148,8 @@ pub async fn execute_send_shout(
         );
     }
 
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
@@ -1156,7 +1163,7 @@ pub async fn execute_send_shout(
         return ActionReport::error(msg.clone(), msg);
     }
     let now_unix = unix_now_secs();
-    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+    if let Err(err) = sweep_expired_doors(&store, &hot) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
     }
     if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
@@ -1166,7 +1173,7 @@ pub async fn execute_send_shout(
             "failed sweeping expired sealed secrets before shout"
         );
     }
-    let master_seed = match load_master_seed_readonly(&keychain) {
+    let master_seed = match load_master_seed_readonly(&hot) {
         Ok(m) => m,
         Err(err) => {
             let msg = format_safe_error("Failed loading master seed", err);
@@ -1175,7 +1182,7 @@ pub async fn execute_send_shout(
     };
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let sk_sender = if pinned {
-        match load_owner_secret_key(&keychain, rec.group_id) {
+        match load_owner_secret_key(&owner, rec.group_id) {
             Ok(sk) => sk,
             Err(_) => {
                 let msg = "Pinned shouts require the pen owner signing key.";
@@ -1210,13 +1217,11 @@ pub async fn execute_send_shout(
     if let Err(msg) = check_authority_state_mutable(&rec.pen_slug, &state) {
         return ActionReport::error(msg.clone(), msg);
     }
-    let gmk = match load_verified_pen_gmk(&keychain, &state) {
+    let gmk = match load_verified_pen_gmk(&hot, &state) {
         Ok(g) => g,
         Err(_) => {
-            match load_or_unwrap_verified_pen_gmk(
-                &mut store, &keychain, &client, &sk_device, &state,
-            )
-            .await
+            match load_or_unwrap_verified_pen_gmk(&mut store, &hot, &client, &sk_device, &state)
+                .await
             {
                 Ok(g) => g,
                 Err(err) => {
@@ -1267,8 +1272,8 @@ pub async fn execute_send_shout(
 /// indexes (never decrypting sealed secrets or reading raw agent result bytes).
 pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> ActionReport {
     let mut logs = Vec::new();
-    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
-        Ok(pair) => pair,
+    let (mut store, hot, _owner) = match open_store_and_keychains(&ctx) {
+        Ok(triple) => triple,
         Err(report) => return *report,
     };
     let rec = match resolve_pen(&store, &pen_slug) {
@@ -1288,7 +1293,7 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
             "failed sweeping expired sealed secrets before inbox sync"
         );
     }
-    let master_seed = match load_master_seed_readonly(&keychain) {
+    let master_seed = match load_master_seed_readonly(&hot) {
         Ok(m) => m,
         Err(err) => {
             logs.push((
@@ -1336,7 +1341,7 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
             }
         };
 
-    match load_device_hybrid_kem(&keychain, rec.group_id) {
+    match load_device_hybrid_kem(&hot, rec.group_id) {
         Ok(device_kp) => {
             match sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
             {
@@ -1372,7 +1377,7 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
         }
     }
 
-    match load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
+    match load_or_unwrap_verified_pen_gmk(&mut store, &hot, &client, &sk_device, &state).await
     {
         Ok(gmk) => match sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await {
             Ok(out) if out.needs_layer0_resync => {
@@ -1387,7 +1392,7 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
                     Ok((resynced, _)) => {
                         state = resynced;
                         match load_or_unwrap_verified_pen_gmk(
-                            &mut store, &keychain, &client, &sk_device, &state,
+                            &mut store, &hot, &client, &sk_device, &state,
                         )
                         .await
                         {

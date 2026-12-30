@@ -7,7 +7,7 @@ pub mod env;
 pub mod mock_registry;
 pub mod pobox_door_mock;
 
-pub use env::{InMemoryKeychain, SpyKeychain};
+pub use env::{InMemoryHotKeychain, InMemoryOwnerVault, SpyHotKeychain, SpyOwnerVault};
 pub use mock_registry::{DEFAULT_MOCK_RELAY_URL, MockFaults, MockRegistry};
 
 #[cfg(test)]

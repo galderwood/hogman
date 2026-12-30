@@ -43,8 +43,9 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, KeychainStore, OwnerKeyVaultStore, SessionDeviceKeychains, delete_door_secret,
-    list_door_index, load_door_secret, open_device_keychains,
+    ClientStore, HotKeychain, HotKeychainStore, OwnerKeyVault, OwnerKeyVaultStore,
+    OwnerUnlockCache, delete_door_secret, list_door_index, load_door_secret, open_hot_keychain,
+    open_owner_vault_readonly, open_owner_vault_with_cache,
 };
 
 use super::DEFAULT_REGISTRY_URL;
@@ -300,7 +301,7 @@ where
 /// `group_id` (NEVER decrypts `HGO1` password-sealed owner vaults).
 fn is_local_pen_owner(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     group_id: hogman_dag::GroupId,
 ) -> bool {
     let expected_pk_owner = store
@@ -312,7 +313,7 @@ fn is_local_pen_owner(
     let Some(expected) = expected_pk_owner else {
         return false;
     };
-    keychain
+    owner
         .inspect_owner_state(group_id)
         .ok()
         .and_then(|info| info.active_pk_owner)
@@ -324,7 +325,7 @@ fn is_local_pen_owner(
 /// `HGO1` password-sealed owner vaults).
 fn has_local_active_or_pending_owner_key(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     group_id: hogman_dag::GroupId,
 ) -> bool {
     let expected_pk_owner = store
@@ -336,7 +337,7 @@ fn has_local_active_or_pending_owner_key(
     let Some(expected) = expected_pk_owner else {
         return false;
     };
-    let Ok(info) = keychain.inspect_owner_state(group_id) else {
+    let Ok(info) = owner.inspect_owner_state(group_id) else {
         return false;
     };
     info.active_pk_owner == Some(expected)
@@ -454,8 +455,10 @@ pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = SessionDeviceKeychains::open(state_dir)?;
-    let _ = sweep_expired_doors(&store, &keychain)?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner =
+        open_owner_vault_with_cache(state_dir, std::sync::Arc::new(OwnerUnlockCache::new()))?;
+    let _ = sweep_expired_doors(&store, &hot)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_or_pick_with_io(
         &store,
@@ -480,7 +483,7 @@ pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
         };
         super::owner_unlock::reconcile_and_unlock_pen_record(
             &mut store,
-            &keychain,
+            &owner,
             gid,
             false,
             &pw_source,
@@ -493,7 +496,8 @@ pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
         &spin_label,
         open_pobox_door(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &resolved.pen,
             ttl_secs,
             max_drops,
@@ -516,7 +520,7 @@ pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
             io.write_output(&format_open_door_own_device_handoff(
                 &opened,
                 &header_line,
-                is_local_pen_owner(&store, &keychain, opened.group_id),
+                is_local_pen_owner(&store, &owner, opened.group_id),
                 use_color,
             ))?;
         } else {
@@ -545,8 +549,9 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     let store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
-    let _ = sweep_expired_doors(&store, &keychain)?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_readonly(state_dir);
+    let _ = sweep_expired_doors(&store, &hot)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved =
         resolve_effective_pen_or_pick_with_io(&store, &config, pen, true, json, None, io)?;
@@ -578,13 +583,13 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
             continue;
         };
         let Some(reconstructed) =
-            reconstruct_persisted_door(&store, &keychain, rec.group_id, &door_id)?
+            reconstruct_persisted_door(&store, &hot, rec.group_id, &door_id)?
         else {
             saw_missing_secret = true;
             continue;
         };
         if reconstructed.expires_at_unix <= unix_now_secs() {
-            let _ = delete_door_secret(&store, &keychain, &door_id);
+            let _ = delete_door_secret(&store, &hot, &door_id);
             cleaned_remote_closed = true;
             continue;
         }
@@ -596,7 +601,7 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
         .await
         {
             Ok(None) => {
-                let _ = delete_door_secret(&store, &keychain, &door_id);
+                let _ = delete_door_secret(&store, &hot, &door_id);
                 cleaned_remote_closed = true;
             }
             Ok(Some(_)) => {
@@ -615,7 +620,7 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
     }
 
     let Some(opened) = found else {
-        let open_cmd = if is_local_pen_owner(&store, &keychain, rec.group_id) {
+        let open_cmd = if is_local_pen_owner(&store, &owner, rec.group_id) {
             format!("hogman open --pen {}", rec.pen_slug)
         } else {
             format!("hogman open --own-device --pen {}", rec.pen_slug)
@@ -653,7 +658,7 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
             io.write_output(&format_open_door_own_device_handoff(
                 &opened,
                 &header_line,
-                is_local_pen_owner(&store, &keychain, opened.group_id),
+                is_local_pen_owner(&store, &owner, opened.group_id),
                 use_color,
             ))?;
         } else {
@@ -675,15 +680,15 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
 /// Returns `true` iff closing `door_id` may need the local pen owner's signing key
 /// (`false` when the stored `DoorOpenPayload.opener_pubkey` already matches `sk_member`).
 fn door_close_may_need_owner_key(
-    keychain: &SessionDeviceKeychains,
+    hot: &dyn HotKeychainStore,
     group_id: hogman_dag::GroupId,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> bool {
-    let Ok(master_seed) = load_or_init_master_seed(keychain) else {
+    let Ok(master_seed) = load_or_init_master_seed(hot) else {
         return true;
     };
     let sk_member = derive_pen_transport_key(&master_seed, &group_id);
-    let stored_opener = load_door_secret(keychain, door_id)
+    let stored_opener = load_door_secret(hot, door_id)
         .ok()
         .flatten()
         .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
@@ -695,7 +700,8 @@ async fn close_single_door_for_pen(
     state_dir: &Path,
     allow_insecure_http: bool,
     store: &mut ClientStore,
-    keychain: &SessionDeviceKeychains,
+    hot: &HotKeychain,
+    owner: &OwnerKeyVault,
     group_id: hogman_dag::GroupId,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> anyhow::Result<(String, bool)> {
@@ -705,9 +711,9 @@ async fn close_single_door_for_pen(
         .ok_or_else(|| anyhow::anyhow!("pen {} not found in local store", group_id.to_hex()))?;
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-    let sk_opener = resolve_door_opener_key(keychain, rec.group_id, door_id)?;
+    let sk_opener = resolve_door_opener_key(hot, owner, rec.group_id, door_id)?;
     let closed =
-        close_pobox_door(store, keychain, &client, &sk_opener, &rec.group_id, door_id).await?;
+        close_pobox_door(store, hot, &client, &sk_opener, &rec.group_id, door_id).await?;
     Ok((rec.pen_slug, closed))
 }
 
@@ -753,8 +759,10 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<bool> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = SessionDeviceKeychains::open(state_dir)?;
-    let _ = sweep_expired_doors(&store, &keychain)?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner =
+        open_owner_vault_with_cache(state_dir, std::sync::Arc::new(OwnerUnlockCache::new()))?;
+    let _ = sweep_expired_doors(&store, &hot)?;
     let now_unix = unix_now_secs();
     let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
         password_file,
@@ -785,10 +793,10 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
             )?;
             resolve_pen(&store, &resolved.pen)?.group_id
         };
-        if door_close_may_need_owner_key(&keychain, group_id, &door_id) {
+        if door_close_may_need_owner_key(&hot, group_id, &door_id) {
             super::owner_unlock::reconcile_and_unlock_pen_record(
                 &mut store,
-                &keychain,
+                &owner,
                 group_id,
                 false,
                 &pw_source,
@@ -802,7 +810,8 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
                 state_dir,
                 allow_insecure_http,
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 group_id,
                 &door_id,
             ),
@@ -1001,10 +1010,10 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
 
     // Pre-unlock any password-sealed owner vaults needed BEFORE starting the stderr spinner.
     for (gid, door_id) in &targets {
-        if door_close_may_need_owner_key(&keychain, *gid, door_id) {
+        if door_close_may_need_owner_key(&hot, *gid, door_id) {
             super::owner_unlock::reconcile_and_unlock_pen_record(
                 &mut store,
-                &keychain,
+                &owner,
                 *gid,
                 false,
                 &pw_source,
@@ -1027,7 +1036,8 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
                 state_dir,
                 allow_insecure_http,
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 gid,
                 &door_id,
             ),
@@ -1133,8 +1143,8 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
         bail!("--server and --client-only cannot be combined");
     }
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
-    let _ = sweep_expired_doors(&store, &keychain)?;
+    let hot = open_hot_keychain(state_dir)?;
+    let _ = sweep_expired_doors(&store, &hot)?;
     let config = load_config(state_dir, allow_insecure_http)?;
 
     let prompted_interactively = !stdin && door_key_arg.is_none();
@@ -1225,7 +1235,7 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
 
     let submitted = submit_verified_pobox_knock(
         &mut store,
-        &keychain,
+        &hot,
         &client,
         verified_door,
         &effective_handle,
@@ -1264,7 +1274,7 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
     let outcome = if no_wait {
         KnockWaitOutcome::TimedOut
     } else {
-        let master_seed = load_or_init_master_seed(&keychain)?;
+        let master_seed = load_or_init_master_seed(&hot)?;
         let sk_device = derive_pen_transport_key(&master_seed, &submitted.group_id);
         run_with_stderr_spinner(
             !json && io.is_stderr_tty(),
@@ -1331,14 +1341,14 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
 /// Never touches `sk_owner` or any `HGO1` owner vault.
 async fn run_pobox_member_approve_drops<IO: ApprovePromptIo>(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
     rec: &crate::state::PenClientRecord,
     client: &RegistryClient,
     json: bool,
     door_id_hex: Option<&str>,
     io: &mut IO,
 ) -> anyhow::Result<usize> {
-    let master_seed = load_or_init_master_seed(keychain)?;
+    let master_seed = load_or_init_master_seed(hot)?;
     let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
 
     let door_ids: Vec<[u8; POBOX_ID_LEN]> = match door_id_hex {
@@ -1354,7 +1364,7 @@ async fn run_pobox_member_approve_drops<IO: ApprovePromptIo>(
     let mut shown_any_prompt = false;
     let mut has_open_door = false;
     for door_id in door_ids {
-        let batch = fetch_and_verify_door_drops(keychain, client, &sk_member, &door_id).await?;
+        let batch = fetch_and_verify_door_drops(hot, client, &sk_member, &door_id).await?;
         let mut bad_drop_ids: Vec<[u8; 32]> = Vec::new();
         if batch.door_kind == DoorKind::AddOwnDevice {
             bad_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
@@ -1365,7 +1375,7 @@ async fn run_pobox_member_approve_drops<IO: ApprovePromptIo>(
             let (st, _) =
                 sync_authority_state_from_registry(store, client, &sk_member, &rec.group_id)
                     .await?;
-            let handle = load_or_hydrate_directory(store, keychain, &st, Some(client), &sk_member)
+            let handle = load_or_hydrate_directory(store, hot, &st, Some(client), &sk_member)
                 .await
                 .ok()
                 .and_then(|hydrated| {
@@ -1448,8 +1458,7 @@ async fn run_pobox_member_approve_drops<IO: ApprovePromptIo>(
                 }
             }
             let out =
-                forward_device_add_to_owner(store, keychain, client, &sk_member, drop, true)
-                    .await?;
+                forward_device_add_to_owner(store, hot, client, &sk_member, drop, true).await?;
             forwarded += 1;
             door_forwarded = true;
             door_closed = out.door_closed;
@@ -1570,8 +1579,10 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<usize> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = SessionDeviceKeychains::open(state_dir)?;
-    let _ = sweep_expired_doors(&store, &keychain)?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner =
+        open_owner_vault_with_cache(state_dir, std::sync::Arc::new(OwnerUnlockCache::new()))?;
+    let _ = sweep_expired_doors(&store, &hot)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_or_pick_with_io(
         &store,
@@ -1583,7 +1594,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
         io,
     )?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
-    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let owner_info = owner.inspect_owner_state(rec.group_id)?;
     owner_info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
@@ -1592,10 +1603,10 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     // forward to the pen owner's `hogman approve` queue without ever touching `HGO1`.
     // Boxed so `run_pobox_approve_with_password_file`'s async state machine does not merge both
     // owner and member frames onto the stack (important on Windows' 1 MiB default thread stack).
-    if !has_local_active_or_pending_owner_key(&store, &keychain, rec.group_id) {
+    if !has_local_active_or_pending_owner_key(&store, &owner, rec.group_id) {
         return Box::pin(run_pobox_member_approve_drops(
             &mut store,
-            &keychain,
+            &hot,
             &rec,
             &client,
             json,
@@ -1613,15 +1624,15 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     // Promote any crash-recovery staged pending owner key up front. Active owners with a locked
     // `HGO1` vault skip upfront unlock so `AddOwnDevice` doors authenticate `GET /drops`, `ack`,
     // and SAS via `sk_transport` and unlock `sk_owner` lazily only at commit time.
-    if !is_local_pen_owner(&store, &keychain, rec.group_id) {
+    if !is_local_pen_owner(&store, &owner, rec.group_id) {
         super::owner_unlock::reconcile_and_unlock_pen_record(
             &mut store,
-            &keychain,
+            &owner,
             rec.group_id,
             true,
             &pw_source,
         )?;
-        let sk = load_owner_secret_key_opt(&keychain, rec.group_id)?.ok_or_else(|| {
+        let sk = load_owner_secret_key_opt(&owner, rec.group_id)?.ok_or_else(|| {
             anyhow::anyhow!(
                 "owner signing key not found for pen '{}'",
                 sanitize_cli_display(&rec.pen_slug)
@@ -1648,17 +1659,17 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
         // Unlock `sk_owner` up front ONLY when the door itself requires `sk_owner` (`JoinPen`).
         // Owner-opened `AddOwnDevice` doors authenticate `GET /drops`, `ack`, and `DELETE /doors/{id}`
         // via `sk_transport` (`resolve_door_opener_key`) and unlock `sk_owner` lazily at commit time.
-        if door_close_may_need_owner_key(&keychain, rec.group_id, &door_id)
+        if door_close_may_need_owner_key(&hot, rec.group_id, &door_id)
             && cached_sk_owner.is_none()
         {
             super::owner_unlock::reconcile_and_unlock_pen_record(
                 &mut store,
-                &keychain,
+                &owner,
                 rec.group_id,
                 true,
                 &pw_source,
             )?;
-            let sk = load_owner_secret_key_opt(&keychain, rec.group_id)?.ok_or_else(|| {
+            let sk = load_owner_secret_key_opt(&owner, rec.group_id)?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "owner signing key not found for pen '{}'",
                     sanitize_cli_display(&rec.pen_slug)
@@ -1666,13 +1677,13 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             })?;
             cached_sk_owner = Some(sk);
         }
-        let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, &door_id)?;
-        let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await?;
+        let sk_opener = resolve_door_opener_key(&hot, &owner, rec.group_id, &door_id)?;
+        let batch = fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id).await?;
         let (mut state, _) =
             sync_authority_state_from_registry(&mut store, &client, &sk_opener, &rec.group_id)
                 .await?;
         let mut hydrated =
-            load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_opener).await?;
+            load_or_hydrate_directory(&store, &hot, &state, Some(&client), &sk_opener).await?;
         if batch.door_kind == DoorKind::JoinPen {
             reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, unix_now_secs());
         }
@@ -1755,13 +1766,13 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         if cached_sk_owner.is_none() {
                             super::owner_unlock::reconcile_and_unlock_pen_record(
                                 &mut store,
-                                &keychain,
+                                &owner,
                                 rec.group_id,
                                 true,
                                 &pw_source,
                             )?;
                             let sk =
-                                load_owner_secret_key_opt(&keychain, rec.group_id)?.ok_or_else(
+                                load_owner_secret_key_opt(&owner, rec.group_id)?.ok_or_else(
                                     || {
                                         anyhow::anyhow!(
                                             "owner signing key not found for pen '{}'",
@@ -1774,7 +1785,8 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         let sk_owner = cached_sk_owner.as_ref().expect("unlocked");
                         match backfill_owner_own_device_directory_if_missing(
                             &mut store,
-                            &keychain,
+                            &hot,
+                            &owner,
                             &client,
                             sk_owner,
                             &state,
@@ -1839,12 +1851,12 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                     if cached_sk_owner.is_none() {
                         super::owner_unlock::reconcile_and_unlock_pen_record(
                             &mut store,
-                            &keychain,
+                            &owner,
                             rec.group_id,
                             true,
                             &pw_source,
                         )?;
-                        let sk = load_owner_secret_key_opt(&keychain, rec.group_id)?.ok_or_else(
+                        let sk = load_owner_secret_key_opt(&owner, rec.group_id)?.ok_or_else(
                             || {
                                 anyhow::anyhow!(
                                     "owner signing key not found for pen '{}'",
@@ -1857,7 +1869,8 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                     let sk_owner = cached_sk_owner.as_ref().expect("unlocked");
                     let approved = approve_pobox_owner_own_device_drop(
                         &mut store,
-                        &keychain,
+                        &hot,
+                        &owner,
                         &client,
                         sk_owner,
                         &sk_opener,
@@ -1879,7 +1892,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                     state = new_state;
                     hydrated = load_or_hydrate_directory(
                         &store,
-                        &keychain,
+                        &hot,
                         &state,
                         Some(&client),
                         sk_owner,
@@ -2030,7 +2043,8 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         let sk_owner = cached_sk_owner.as_ref().expect("JoinPen unlocked sk_owner");
                         match backfill_join_drop_directory_if_missing(
                             &mut store,
-                            &keychain,
+                            &hot,
+                            &owner,
                             &client,
                             sk_owner,
                             &state,
@@ -2215,7 +2229,8 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                     let sk_owner = cached_sk_owner.as_ref().expect("JoinPen unlocked sk_owner");
                     let approved = approve_pobox_join_drop(
                         &mut store,
-                        &keychain,
+                        &hot,
+                        &owner,
                         &client,
                         sk_owner,
                         drop,
@@ -2240,7 +2255,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                     state = new_state;
                     hydrated = load_or_hydrate_directory(
                         &store,
-                        &keychain,
+                        &hot,
                         &state,
                         Some(&client),
                         sk_owner,
@@ -2303,12 +2318,12 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     if cached_sk_owner.is_none() {
         super::owner_unlock::reconcile_and_unlock_pen_record(
             &mut store,
-            &keychain,
+            &owner,
             rec.group_id,
             true,
             &pw_source,
         )?;
-        let sk = load_owner_secret_key_opt(&keychain, rec.group_id)?.ok_or_else(|| {
+        let sk = load_owner_secret_key_opt(&owner, rec.group_id)?.ok_or_else(|| {
             anyhow::anyhow!(
                 "owner signing key not found for pen '{}'",
                 sanitize_cli_display(&rec.pen_slug)
@@ -2318,7 +2333,8 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     }
     let sk_owner = cached_sk_owner.as_ref().expect("unlocked");
     let req_batch =
-        list_pobox_owner_requests(&mut store, &keychain, &client, sk_owner, &rec.group_id).await?;
+        list_pobox_owner_requests(&mut store, &hot, &owner, &client, sk_owner, &rec.group_id)
+            .await?;
     for req in &req_batch.requests {
         let needs_prompt = !req.already_active && !req.already_revoked;
         if needs_prompt {
@@ -2358,7 +2374,8 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
         }
         let action = process_pobox_owner_request(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &client,
             sk_owner,
             req,
@@ -2432,7 +2449,9 @@ mod tests {
     use super::*;
     use crate::cli::ScriptedIo;
     use crate::ops::pobox_door::{SubmittedKnock, submit_pobox_knock};
-    use crate::state::{DeviceKeychains, open_device_keychains};
+    use crate::state::{
+        HotKeychain, OwnerKeyVault, OwnerKeyVaultStore, open_hot_keychain, open_owner_vault,
+    };
 
     fn io_non_int(replies: &[&str]) -> ScriptedIo {
         ScriptedIo::non_interactive(replies.iter().copied())
@@ -2465,8 +2484,9 @@ mod tests {
         slug: &str,
     ) -> (Ed25519SecretKey, Url, Arc<Mutex<MockState>>, tokio::task::JoinHandle<()>) {
         let mut store = ClientStore::open(state_dir.to_path_buf()).unwrap();
-        let kc = open_device_keychains(state_dir).unwrap();
-        let master_seed = load_or_init_master_seed(&kc).unwrap();
+        let hot = open_hot_keychain(state_dir).unwrap();
+        let owner = open_owner_vault(state_dir).unwrap();
+        let master_seed = load_or_init_master_seed(&hot).unwrap();
 
         let mut dag = DagFixture::new_pen_with_builder(
             slug,
@@ -2518,11 +2538,11 @@ mod tests {
         rec.record_verified_authority_head(&dag.state);
         store.upsert_pen(rec).unwrap();
         store.save_pen_authority_log(&dag.state).unwrap();
-        crate::ops::store_owner_secret_key(&kc, dag.group_id, &dag.owner_sk).unwrap();
-        crate::ops::store_owner_kem_keypair(&kc, dag.group_id, dag.owner_kem.as_ref().unwrap())
+        crate::ops::store_owner_secret_key(&owner, dag.group_id, &dag.owner_sk).unwrap();
+        crate::ops::store_owner_kem_keypair(&owner, dag.group_id, dag.owner_kem.as_ref().unwrap())
             .unwrap();
-        crate::ops::store_pen_gmk(&kc, dag.group_id, &dag.gmk).unwrap();
-        crate::ops::store_device_hybrid_kem(&kc, dag.group_id, &dag.initial_device_kem).unwrap();
+        crate::ops::store_pen_gmk(&hot, dag.group_id, &dag.gmk).unwrap();
+        crate::ops::store_device_hybrid_kem(&hot, dag.group_id, &dag.initial_device_kem).unwrap();
 
         (dag.owner_sk, registry_url, mock, server)
     }
@@ -2619,7 +2639,7 @@ mod tests {
         wants_host: bool,
     ) -> SubmittedKnock {
         let mut store = ClientStore::open(dir.to_path_buf()).unwrap();
-        let kc = open_device_keychains(dir).unwrap();
+        let kc = open_hot_keychain(dir).unwrap();
         Box::pin(submit_pobox_knock(
             &mut store, &kc, client, door_key, handle, dev_name, wants_host, true,
         ))
@@ -2661,8 +2681,12 @@ mod tests {
             ClientStore::open(self.owner_dir.path().to_path_buf()).unwrap()
         }
 
-        fn kc(&self) -> DeviceKeychains {
-            open_device_keychains(self.owner_dir.path()).unwrap()
+        fn hot(&self) -> HotKeychain {
+            open_hot_keychain(self.owner_dir.path()).unwrap()
+        }
+
+        fn owner(&self) -> OwnerKeyVault {
+            open_owner_vault(self.owner_dir.path()).unwrap()
         }
 
         fn gid(&self) -> GroupId {
@@ -2714,8 +2738,11 @@ mod tests {
             let (n, _) = Box::pin(self.approve(false, &["y\n"])).await.unwrap();
             assert_eq!(n, 1);
             let mut store = ClientStore::open(dir.path().to_path_buf()).unwrap();
-            let kc = open_device_keychains(dir.path()).unwrap();
-            Box::pin(crate::ops::sync_pen_once(&mut store, &kc, "farm", None, false, true))
+            let hot = open_hot_keychain(dir.path()).unwrap();
+            let owner = open_owner_vault(dir.path()).unwrap();
+            Box::pin(crate::ops::sync_pen_once(
+                &mut store, &hot, &owner, "farm", None, false, true,
+            ))
                 .await
                 .unwrap();
             (dir, sub)
@@ -2870,7 +2897,7 @@ mod tests {
         assert!(app_io1.prompts().contains(&format!("Verify code: {}", k1.sas)));
         assert!(app_io1.outputs().contains("Approved 'bob'"));
         assert!(app_io1.prompts().contains("Skipped join request"));
-        let kc = fx.kc();
+        let kc = fx.hot();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
         assert_eq!(fx.mock.lock().unwrap().doors[&door_hex].1.len(), 1);
 
@@ -2929,7 +2956,7 @@ mod tests {
         fx.mock.lock().unwrap().acked_door_drops.clear();
         let (count, _) = fx.approve(false, &["y"]).await.unwrap();
         assert_eq!(count, 1);
-        assert!(load_door_secret(&fx.kc(), &opened.door_id).unwrap().is_none());
+        assert!(load_door_secret(&fx.hot(), &opened.door_id).unwrap().is_none());
         let st = fx.mock.lock().unwrap();
         assert_eq!(st.close_calls, vec![hex::encode(opened.door_id)]);
         assert!(
@@ -2972,7 +2999,7 @@ mod tests {
         let fx = setup_local_pen_fixture().await;
         let opened = fx.open_join(5).await;
         let door_hex = hex::encode(opened.door_id);
-        let kc = fx.kc();
+        let kc = fx.hot();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
 
         let mut close_io = io_non_int(&[]);
@@ -3037,7 +3064,7 @@ mod tests {
         let k1 = knock_submit(j1_dir.path(), &client, &opened.door_key, "alice", "alice-bad", false).await;
 
         let mut owner_store = fx.store();
-        let owner_kc = fx.kc();
+        let owner_kc = fx.hot();
         let gid = fx.gid();
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
         let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
@@ -3110,7 +3137,7 @@ mod tests {
         let k = knock_submit(j_dir.path(), &client, &opened.door_key, "owner", "owner-laptop", false).await;
 
         let mut owner_store = fx.store();
-        let owner_kc = fx.kc();
+        let owner_kc = fx.hot();
         let gid = fx.gid();
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
         let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
@@ -3248,9 +3275,9 @@ mod tests {
         // Provision an active non-owner member (`alice`) on the same pen.
         let member_dir = TempStateDir::new("k-memadd");
         let mut member_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
-        let member_kc = open_device_keychains(member_dir.path()).unwrap();
+        let member_kc = open_hot_keychain(member_dir.path()).unwrap();
         let mut owner_store = fx.store();
-        let owner_kc = fx.kc();
+        let owner_kc = fx.hot();
         let owner_rec = owner_store.list_pens()[0].clone();
         let gid = owner_rec.group_id;
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
@@ -3510,7 +3537,7 @@ mod tests {
             ok_io.prompts()
         );
 
-        let batch = fetch_and_verify_door_drops(&fx.kc(), &fx.client(), &fx.sk_owner, &opened.door_id)
+        let batch = fetch_and_verify_door_drops(&fx.hot(), &fx.client(), &fx.sk_owner, &opened.door_id)
             .await
             .unwrap();
         assert_eq!(batch.drops.len(), 1);
@@ -3540,8 +3567,17 @@ mod tests {
 
         assert_eq!(fx.approve(false, &["y"]).await.unwrap().0, 1);
         let mut alice_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
-        let alice_kc = open_device_keychains(alice_dir.path()).unwrap();
-        crate::ops::sync_pen_once(&mut alice_store, &alice_kc, "farm", None, false, true)
+        let alice_hot = open_hot_keychain(alice_dir.path()).unwrap();
+        let alice_owner = open_owner_vault(alice_dir.path()).unwrap();
+        crate::ops::sync_pen_once(
+            &mut alice_store,
+            &alice_hot,
+            &alice_owner,
+            "farm",
+            None,
+            false,
+            true,
+        )
             .await
             .unwrap();
         let (own_door, _) =
@@ -3756,7 +3792,7 @@ mod tests {
         assert!(k2_io.prompts().contains("Device name [workstation-99]: "), "prompts={}", k2_io.prompts());
 
         let batch2 =
-            fetch_and_verify_door_drops(&fx2.kc(), &fx2.client(), &fx2.sk_owner, &door2.door_id)
+            fetch_and_verify_door_drops(&fx2.hot(), &fx2.client(), &fx2.sk_owner, &door2.door_id)
                 .await
                 .unwrap();
         assert_eq!(batch2.drops.len(), 1);
@@ -3845,15 +3881,14 @@ mod tests {
         }
         {
             let mut store = fx.store();
-            let kc = fx.kc();
-            let sk_owner = crate::ops::load_owner_secret_key(&kc, gid).unwrap();
-            let owner_kem = crate::ops::load_owner_kem_keypair(&kc, gid).unwrap();
+            let owner = fx.owner();
+            let sk_owner = crate::ops::load_owner_secret_key(&owner, gid).unwrap();
+            let owner_kem = crate::ops::load_owner_kem_keypair(&owner, gid).unwrap();
             let sealed =
                 crate::state::seal_active_hgo1_bundle(gid, &sk_owner, Some(&owner_kem), &vault_pw)
                     .unwrap();
-            let vault = crate::state::OwnerKeyVault::open(fx.owner_dir.path()).unwrap();
-            vault.write_sealed_active_vault(gid, &sealed).unwrap();
-            vault.wipe_legacy_plaintext_active_owner_files(gid).unwrap();
+            owner.write_sealed_active_owner_vault(gid, &sealed).unwrap();
+            owner.wipe_legacy_plaintext_active_owner_files(gid).unwrap();
             store
                 .mutate_pen_atomic(&gid, |rec| {
                     rec.owner_vault_sealed = true;
@@ -3991,11 +4026,12 @@ mod tests {
 
         // 5. Sync second device: active, inherits owner handle, ZERO sk_owner, Phase-A preserved.
         let mut s_store = ClientStore::open(second_dir.path().to_path_buf()).unwrap();
-        let s_kc = open_device_keychains(second_dir.path()).unwrap();
-        crate::ops::sync_pen_once(&mut s_store, &s_kc, "farm", None, false, true)
+        let s_hot = open_hot_keychain(second_dir.path()).unwrap();
+        let s_owner = open_owner_vault(second_dir.path()).unwrap();
+        crate::ops::sync_pen_once(&mut s_store, &s_hot, &s_owner, "farm", None, false, true)
             .await
             .unwrap();
-        assert!(load_owner_secret_key_opt(&s_kc, gid).unwrap().is_none());
+        assert!(load_owner_secret_key_opt(&s_owner, gid).unwrap().is_none());
         let s_dir = s_store.get_pen(&gid).unwrap().directory.as_ref().expect("synced directory");
         let prof = s_dir.members.get(&submitted.device_pubkey).expect("second device in directory");
         assert_eq!(prof.handle, "owner");
@@ -4025,7 +4061,8 @@ mod tests {
         fx.mock.lock().unwrap().directory_cbor = None;
         let mut o_store = fx.store();
         let gid = fx.gid();
-        let o_kc = fx.kc();
+        let o_hot = fx.hot();
+        let o_owner = fx.owner();
         o_store
             .mutate_pen_atomic(&gid, |rec| {
                 rec.directory
@@ -4037,15 +4074,16 @@ mod tests {
             })
             .unwrap();
 
-        let sk_owner = load_owner_secret_key_opt(&o_kc, gid).unwrap().unwrap();
-        let sk_opener = resolve_door_opener_key(&o_kc, gid, &opened.door_id).unwrap();
-        let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &opened.door_id)
+        let sk_owner = load_owner_secret_key_opt(&o_owner, gid).unwrap().unwrap();
+        let sk_opener = resolve_door_opener_key(&o_hot, &o_owner, gid, &opened.door_id).unwrap();
+        let batch = fetch_and_verify_door_drops(&o_hot, &client, &sk_opener, &opened.door_id)
             .await
             .unwrap();
 
         let err = approve_pobox_owner_own_device_drop(
             &mut o_store,
-            &o_kc,
+            &o_hot,
+            &o_owner,
             &client,
             &sk_owner,
             &sk_opener,
@@ -4067,8 +4105,16 @@ mod tests {
         // 1. `hogman member rename` rejects targeting `"own-device"`.
         {
             let mut o_store = fx.store();
-            let err =
-                crate::ops::rename_member(&mut o_store, &fx.kc(), "farm", "owner", "own-device", true, true)
+            let err = crate::ops::rename_member(
+                &mut o_store,
+                &fx.hot(),
+                &fx.owner(),
+                "farm",
+                "owner",
+                "own-device",
+                true,
+                true,
+            )
                     .await
                     .expect_err("member rename to 'own-device' must fail closed");
             assert!(err.to_string().contains("reserved"), "unexpected rename error: {err}");
@@ -4122,12 +4168,14 @@ mod tests {
 
         {
             let mut o_store = fx.store();
-            let o_kc = fx.kc();
-            let sk_owner = load_owner_secret_key_opt(&o_kc, fx.gid()).unwrap().unwrap();
-            let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_owner, &door_id).await.unwrap();
+            let o_hot = fx.hot();
+            let o_owner = fx.owner();
+            let sk_owner = load_owner_secret_key_opt(&o_owner, fx.gid()).unwrap().unwrap();
+            let batch = fetch_and_verify_door_drops(&o_hot, &client, &sk_owner, &door_id).await.unwrap();
             let err = approve_pobox_join_drop(
                 &mut o_store,
-                &o_kc,
+                &o_hot,
+                &o_owner,
                 &client,
                 &sk_owner,
                 &batch.drops[0],
@@ -4183,14 +4231,15 @@ mod tests {
             let mid_legacy = [0x55u8; MEMBER_ID_LEN];
 
             let mut o_store = fx.store();
-            let o_kc = fx.kc();
+            let o_hot = fx.hot();
+            let o_owner = fx.owner();
             let gid = fx.gid();
             let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
             let (st, _) =
                 sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
                     .await
                     .unwrap();
-            let gmk1 = load_verified_pen_gmk(&o_kc, &st).unwrap();
+            let gmk1 = load_verified_pen_gmk(&o_hot, &st).unwrap();
             let mut pb_dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
             pb_dir.members.get_mut(&owner_dev_pk).unwrap().member_id = Some(mid_owner);
             pb_dir.members.get_mut(&a1_knock.device_pubkey).unwrap().member_id = Some(mid_alice);
@@ -4204,12 +4253,13 @@ mod tests {
             let _dave_knock =
                 knock_submit(dave_dir.path(), &client, &join_door.door_key, "dave", "dave-box", false).await;
             let join_batch =
-                fetch_and_verify_door_drops(&o_kc, &client, &fx.sk_owner, &join_door.door_id)
+                fetch_and_verify_door_drops(&o_hot, &client, &fx.sk_owner, &join_door.door_id)
                     .await
                     .unwrap();
             let join_err = Box::pin(approve_pobox_join_drop(
                 &mut o_store,
-                &o_kc,
+                &o_hot,
+                &o_owner,
                 &client,
                 &fx.sk_owner,
                 &join_batch.drops[0],
@@ -4229,7 +4279,7 @@ mod tests {
             );
             Box::pin(close_pobox_door(
                 &mut o_store,
-                &o_kc,
+                &o_hot,
                 &client,
                 &fx.sk_owner,
                 &gid,
@@ -4239,8 +4289,16 @@ mod tests {
             .unwrap();
 
             // 2. member rename against handles-exhausted Phase-B MUST fail closed.
-            let rename_err =
-                Box::pin(rename_member(&mut o_store, &o_kc, "farm", "alice", "alicia", false, true))
+            let rename_err = Box::pin(rename_member(
+                &mut o_store,
+                &o_hot,
+                &o_owner,
+                "farm",
+                "alice",
+                "alicia",
+                false,
+                true,
+            ))
                     .await
                     .expect_err("member rename on exhausted Phase-B pen must fail closed");
             assert!(
@@ -4308,14 +4366,15 @@ mod tests {
         let fx = setup_local_pen_fixture().await;
         let client = fx.client();
         let mut o_store = fx.store();
-        let o_kc = fx.kc();
+        let o_hot = fx.hot();
+        let o_owner = fx.owner();
         let gid = fx.gid();
         let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
         let (mut st, _) =
             sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
                 .await
                 .unwrap();
-        let gmk1 = load_verified_pen_gmk(&o_kc, &st).unwrap();
+        let gmk1 = load_verified_pen_gmk(&o_hot, &st).unwrap();
 
         let mid_owner = [0x11u8; MEMBER_ID_LEN];
         let mid_alice = [0x22u8; MEMBER_ID_LEN];
@@ -4367,7 +4426,7 @@ mod tests {
         fx.put_signed_dir(&mut o_store, &st, &gmk1, pb_dir).await;
 
         // 1. Kick 1 of 2 devices for @alice: @alice stays active (NOT retired)!
-        kick_devices(&mut o_store, &o_kc, "farm", &[a1_sk.public_key()], true)
+        kick_devices(&mut o_store, &o_hot, &o_owner, "farm", &[a1_sk.public_key()], true)
             .await
             .expect("kick 1 of 2 alice devices must succeed");
         fx.mock.lock().unwrap().directory_cbor = None;
@@ -4402,7 +4461,7 @@ mod tests {
         .unwrap();
         client.append_entry(&bob_sk, &gid, &sr_entry, None, &[]).await.unwrap();
 
-        kick_devices(&mut o_store, &o_kc, "farm", &[a2_sk.public_key()], true)
+        kick_devices(&mut o_store, &o_hot, &o_owner, "farm", &[a2_sk.public_key()], true)
             .await
             .expect("kicking last alice device after bob self-revoke must succeed");
         o_store.reload().unwrap();
@@ -4417,7 +4476,7 @@ mod tests {
             sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
                 .await
                 .unwrap();
-        let gmk_cur = load_verified_pen_gmk(&o_kc, &st_pre_cap).unwrap();
+        let gmk_cur = load_verified_pen_gmk(&o_hot, &st_pre_cap).unwrap();
         let mut cap_dir = dir2;
         let mut idx = 0usize;
         while cap_dir.retired_handles.len() < MAX_RETIRED_HANDLES {
@@ -4430,7 +4489,7 @@ mod tests {
         }
         fx.put_signed_dir(&mut o_store, &st_pre_cap, &gmk_cur, cap_dir).await;
 
-        kick_devices(&mut o_store, &o_kc, "farm", &[carol_sk.public_key()], true)
+        kick_devices(&mut o_store, &o_hot, &o_owner, "farm", &[carol_sk.public_key()], true)
             .await
             .expect("kicking last carol device at 512 retired_handles cap MUST still succeed");
         o_store.reload().unwrap();
@@ -4454,14 +4513,15 @@ mod tests {
         let mid_owner = [0xA5u8; MEMBER_ID_LEN];
         let mid_former = [0x5Au8; MEMBER_ID_LEN];
         let mut o_store = fx.store();
-        let o_kc = fx.kc();
+        let o_hot = fx.hot();
+        let o_owner = fx.owner();
         let gid = fx.gid();
         let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
         let (mut st, _) =
             sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
                 .await
                 .unwrap();
-        let gmk = load_verified_pen_gmk(&o_kc, &st).unwrap();
+        let gmk = load_verified_pen_gmk(&o_hot, &st).unwrap();
 
         let mut pb_dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
         pb_dir.members.get_mut(&owner_dev_pk).unwrap().member_id = Some(mid_owner);
@@ -4481,8 +4541,8 @@ mod tests {
         .await;
 
         // Simulate crash between Layer-0 AddDevice and PUT /directory.
-        let sk_opener = resolve_door_opener_key(&o_kc, gid, &opened.door_id).unwrap();
-        let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &opened.door_id)
+        let sk_opener = resolve_door_opener_key(&o_hot, &o_owner, gid, &opened.door_id).unwrap();
+        let batch = fetch_and_verify_door_drops(&o_hot, &client, &sk_opener, &opened.door_id)
             .await
             .unwrap();
         let drop = &batch.drops[0];
@@ -4500,12 +4560,13 @@ mod tests {
 
         // 1. Direct backfill helper with sas_confirmed = false MUST fail closed.
         let mut hydrated =
-            load_or_hydrate_directory(&o_store, &o_kc, &st, Some(&client), &fx.sk_owner)
+            load_or_hydrate_directory(&o_store, &o_hot, &st, Some(&client), &fx.sk_owner)
                 .await
                 .unwrap();
         let unconfirmed_err = backfill_owner_own_device_directory_if_missing(
             &mut o_store,
-            &o_kc,
+            &o_hot,
+            &o_owner,
             &client,
             &fx.sk_owner,
             &st,
@@ -4812,8 +4873,9 @@ mod tests {
                 .contains("Approved device 'alice-phone' for 'alice' in pen 'farm'."));
 
             let mut a2_store = ClientStore::open(alice2_dir.path().to_path_buf()).unwrap();
-            let a2_kc = open_device_keychains(alice2_dir.path()).unwrap();
-            crate::ops::sync_pen_once(&mut a2_store, &a2_kc, "farm", None, false, true)
+            let a2_hot = open_hot_keychain(alice2_dir.path()).unwrap();
+            let a2_owner = open_owner_vault(alice2_dir.path()).unwrap();
+            crate::ops::sync_pen_once(&mut a2_store, &a2_hot, &a2_owner, "farm", None, false, true)
                 .await
                 .unwrap();
             let gid = a2_store.find_by_slug("farm").unwrap().group_id;
@@ -4843,7 +4905,7 @@ mod tests {
                 for profile in dir.members.values_mut() {
                     profile.member_id = Some([0x01; 16]);
                 }
-                publish_directory(&mut o_store, &fx.kc(), "farm", dir, false, true)
+                publish_directory(&mut o_store, &fx.hot(), &fx.owner(), "farm", dir, false, true)
                     .await
                     .unwrap();
             }
@@ -4860,17 +4922,18 @@ mod tests {
 
             let carol_mid = {
                 let mut o_store = fx.store();
-                let o_kc = fx.kc();
+                let o_hot = fx.hot();
+                let o_owner = fx.owner();
                 let gid = fx.gid();
                 let mid = o_store.get_pen(&gid).unwrap().directory.as_ref().unwrap().members
                     [&c1_sub.device_pubkey]
                     .member_id
                     .expect("carol Phase-B member_id");
-                kick_devices(&mut o_store, &o_kc, "farm", &[c1_sub.device_pubkey], true)
+                kick_devices(&mut o_store, &o_hot, &o_owner, "farm", &[c1_sub.device_pubkey], true)
                     .await
                     .unwrap();
                 fx.mock.lock().unwrap().directory_cbor = None;
-                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true)
+                restore_member(&mut o_store, &o_hot, &o_owner, "farm", "carol", false, true)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -4920,18 +4983,19 @@ mod tests {
             // 3. Kick `carol` again -> authorize restore -> `--cancel` (`cancel_restore_member`)!
             {
                 let mut o_store = fx.store();
-                let o_kc = fx.kc();
-                kick_devices(&mut o_store, &o_kc, "farm", &[c2_sub.device_pubkey], true)
+                let o_hot = fx.hot();
+                let o_owner = fx.owner();
+                kick_devices(&mut o_store, &o_hot, &o_owner, "farm", &[c2_sub.device_pubkey], true)
                     .await
                     .unwrap();
                 fx.mock.lock().unwrap().directory_cbor = None;
-                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true)
+                restore_member(&mut o_store, &o_hot, &o_owner, "farm", "carol", false, true)
                     .await
                     .unwrap();
-                let cancelled = cancel_restore_member(&mut o_store, &o_kc, "farm", "carol")
+                let cancelled = cancel_restore_member(&mut o_store, &o_owner, "farm", "carol")
                     .expect("cancel active restore must succeed");
                 assert_eq!(cancelled.original_member_id, carol_mid_hex);
-                let second_cancel = cancel_restore_member(&mut o_store, &o_kc, "farm", "carol")
+                let second_cancel = cancel_restore_member(&mut o_store, &o_owner, "farm", "carol")
                     .expect_err("second cancel with no pending restore must fail cleanly");
                 assert!(second_cancel.to_string().contains("no pending restore"));
             }
@@ -4977,7 +5041,8 @@ mod tests {
             // 5. Active restore works even when `dir.handles_exhausted() == true`!
             {
                 let mut o_store = fx.store();
-                let o_kc = fx.kc();
+                let o_hot = fx.hot();
+                let o_owner = fx.owner();
                 let mut dir = o_store.find_by_slug("farm").unwrap().directory.clone().unwrap();
                 let mut idx = 0u16;
                 while dir.retired_handles.len() < MAX_RETIRED_HANDLES {
@@ -4988,8 +5053,12 @@ mod tests {
                     dir.retired_handles.insert(format!("fill{idx:04}"), mid);
                 }
                 dir.handles_exhausted_at_unix = Some(1_780_000_000);
-                publish_directory(&mut o_store, &o_kc, "farm", dir, false, true).await.unwrap();
-                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true).await.unwrap();
+                publish_directory(&mut o_store, &o_hot, &o_owner, "farm", dir, false, true)
+                    .await
+                    .unwrap();
+                restore_member(&mut o_store, &o_hot, &o_owner, "farm", "carol", false, true)
+                    .await
+                    .unwrap();
             }
             assert_eq!(fx.approve(false, &["y\n", "carol\n"]).await.unwrap().0, 1);
             let o_store_final = fx.store();

@@ -24,24 +24,25 @@ async fn enroll_direct_for_cli_test(
         store_device_hybrid_kem,
     };
     use crate::registry_client::RegistryClient;
-    use crate::state::open_device_keychains;
+    use crate::state::{open_hot_keychain, open_owner_vault};
 
     std::fs::create_dir_all(member_dir).unwrap();
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).unwrap();
-    let owner_kc = open_device_keychains(owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(owner_dir).unwrap();
+    let owner_vault = open_owner_vault(owner_dir).unwrap();
     let owner_rec = owner_store.find_by_slug(slug).unwrap().clone();
-    let sk_owner = load_owner_secret_key(&owner_kc, owner_rec.group_id).unwrap();
+    let sk_owner = load_owner_secret_key(&owner_vault, owner_rec.group_id).unwrap();
     let mut state = owner_store
         .load_pen_authority_log(&owner_rec.group_id)
         .unwrap()
         .unwrap();
-    let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+    let gmk = load_verified_pen_gmk(&owner_hot, &state).unwrap();
 
-    let mem_kc = open_device_keychains(member_dir).unwrap();
-    let mem_seed = load_or_init_master_seed(&mem_kc).unwrap();
+    let mem_hot = open_hot_keychain(member_dir).unwrap();
+    let mem_seed = load_or_init_master_seed(&mem_hot).unwrap();
     let mem_sk = derive_pen_transport_key(&mem_seed, &owner_rec.group_id);
     let mem_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&mem_kc, owner_rec.group_id, &mem_kem).unwrap();
+    store_device_hybrid_kem(&mem_hot, owner_rec.group_id, &mem_kem).unwrap();
     let mem_ek = mem_kem.public_key().unwrap();
     let add = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -1807,7 +1808,7 @@ async fn phase2b_pen_use_lifecycle_and_local_relays_isolation() {
 async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() {
     use crate::mock_registry::MockRegistry;
     use crate::ops::{rename_member, sync_pen_once};
-    use crate::state::open_device_keychains;
+    use crate::state::{open_hot_keychain, open_owner_vault};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -1844,7 +1845,8 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     .expect("owner init");
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
 
     // 2. Enroll bob's FIRST device and SECOND device directly via Layer-0 `AddDevice`.
     enroll_direct_for_cli_test(
@@ -1857,10 +1859,19 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     )
     .await;
     let mut bob1_store = ClientStore::open(bob1_dir.clone()).unwrap();
-    let bob1_kc = open_device_keychains(&bob1_dir).unwrap();
-    sync_pen_once(&mut bob1_store, &bob1_kc, "renamepen", None, false, true)
-        .await
-        .unwrap();
+    let bob1_hot = open_hot_keychain(&bob1_dir).unwrap();
+    let bob1_vault = open_owner_vault(&bob1_dir).unwrap();
+    sync_pen_once(
+        &mut bob1_store,
+        &bob1_hot,
+        &bob1_vault,
+        "renamepen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
 
     enroll_direct_for_cli_test(
         &owner_dir,
@@ -1876,7 +1887,8 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     assert!(
         rename_member(
             &mut bob1_store,
-            &bob1_kc,
+            &bob1_hot,
+            &bob1_vault,
             "renamepen",
             "bob",
             "robert",
@@ -1892,7 +1904,8 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     assert!(
         rename_member(
             &mut owner_store,
-            &owner_kc,
+            &owner_hot,
+            &owner_vault,
             "renamepen",
             "bob",
             "bob",
@@ -1906,7 +1919,8 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     assert!(
         rename_member(
             &mut owner_store,
-            &owner_kc,
+            &owner_hot,
+            &owner_vault,
             "renamepen",
             "bob",
             "bad!name",
@@ -1920,7 +1934,8 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     assert!(
         rename_member(
             &mut owner_store,
-            &owner_kc,
+            &owner_hot,
+            &owner_vault,
             "renamepen",
             "ghost",
             "robert",
@@ -1934,7 +1949,8 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     assert!(
         rename_member(
             &mut owner_store,
-            &owner_kc,
+            &owner_hot,
+            &owner_vault,
             "renamepen",
             "bob",
             "alice",
@@ -1987,9 +2003,17 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     };
 
     // 6. Sync bob1 and verify updated directory propagated through registry!
-    sync_pen_once(&mut bob1_store, &bob1_kc, "renamepen", None, false, true)
-        .await
-        .unwrap();
+    sync_pen_once(
+        &mut bob1_store,
+        &bob1_hot,
+        &bob1_vault,
+        "renamepen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let bob1_dir_snap = bob1_store
         .find_by_slug("renamepen")
         .unwrap()
@@ -2008,7 +2032,8 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     // 7. Offline rename also works and increments dir_seq locally.
     let out_off = rename_member(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "renamepen",
         "robert",
         "bobby",
@@ -2718,7 +2743,7 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     };
 
     use crate::ops::{NEWER_FORMAT_UPGRADE_MSG, is_canonical_cbor_error, sync_pen_once};
-    use crate::state::open_device_keychains;
+    use crate::state::{open_hot_keychain, open_owner_vault};
 
     // A future-version canonical CBOR 1-entry map `{99: 1}` (`0xa1 0x18 0x63 0x01`)
     // that triggers `DagError::CanonicalCbor` during strict canonical CBOR decoding.
@@ -2810,10 +2835,19 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     .unwrap();
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
-    let sync_err = sync_pen_once(&mut owner_store, &owner_kc, "futurepen", None, false, true)
-        .await
-        .expect_err("future CBOR entry on sync MUST fail with upgrade message");
+    let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
+    let sync_err = sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "futurepen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect_err("future CBOR entry on sync MUST fail with upgrade message");
     assert!(
         sync_err.to_string().contains(NEWER_FORMAT_UPGRADE_MSG),
         "expected upgrade message at sync boundary, got: {sync_err}"
@@ -2952,7 +2986,6 @@ fn s5_s6_forbidden_display_chars_and_zero_truncation_hostname_proposals() {
 
 #[tokio::test]
 async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
-    use crate::state::KeychainStore;
     use url::Url;
 
     let mut rnd = [0u8; 8];
@@ -3007,7 +3040,8 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     let rec_dir = work.join("recover-owner");
     std::fs::create_dir_all(&rec_dir).unwrap();
     let mut rec_store = ClientStore::open(rec_dir.clone()).unwrap();
-    let rec_kc = crate::state::open_device_keychains(&rec_dir).unwrap();
+    let rec_hot = crate::state::open_hot_keychain(&rec_dir).unwrap();
+    let rec_vault = crate::state::open_owner_vault(&rec_dir).unwrap();
     let rec_owner_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
     let (rec_gid, rec_bundle) = hogman_dag::GeneratedRecoveryBundle::generate_for_genesis(
         &rec_owner_sk.public_key(),
@@ -3015,22 +3049,16 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     )
     .unwrap();
     let known_phrase = rec_bundle.phrase.clone();
-    rec_kc
-        .store_secret(
-            &crate::state::KeychainSlot::owner_key(rec_gid),
-            crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-            rec_owner_sk.as_bytes(),
-        )
-        .unwrap();
-    let rec_seed = crate::ops::load_or_init_master_seed(&rec_kc).unwrap();
+    crate::ops::store_owner_secret_key(&rec_vault, rec_gid, &rec_owner_sk).unwrap();
+    let rec_seed = crate::ops::load_or_init_master_seed(&rec_hot).unwrap();
     let rec_dev_sk = hogman_dag::derive_pen_transport_key(&rec_seed, &rec_gid);
     let rec_dev_pk = rec_dev_sk.public_key();
     let rec_dev_kem = hogman_dag::HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_device_hybrid_kem(&rec_kc, rec_gid, &rec_dev_kem).unwrap();
+    crate::ops::store_device_hybrid_kem(&rec_hot, rec_gid, &rec_dev_kem).unwrap();
     let rec_dev_ek = rec_dev_kem.public_key().unwrap();
     let rec_dev_pop = hogman_dag::sign_device_pop(&rec_dev_sk, &rec_gid, &rec_dev_ek).unwrap();
     let rec_gmk = hogman_dag::Gmk::generate().unwrap();
-    crate::ops::store_pen_gmk(&rec_kc, rec_gid, &rec_gmk).unwrap();
+    crate::ops::store_pen_gmk(&rec_hot, rec_gid, &rec_gmk).unwrap();
     let rec_dev_wrap =
         hogman_dag::wrap_gmk(&rec_gmk, &rec_dev_ek, &rec_gid, 1, 1, &rec_dev_pk).unwrap();
     let rec_rec_wrap = hogman_dag::wrap_gmk(
@@ -3122,7 +3150,8 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     let missing_log = work.join("does-not-exist-authority.json");
     let missing_err = crate::ops::recover_rotate_owner(
         &mut rec_store,
-        &rec_kc,
+        &rec_hot,
+        &rec_vault,
         "s12rec",
         &known_phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -3142,7 +3171,8 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     std::fs::write(&bad_json_log, b"{not valid json").unwrap();
     let corrupt_err = crate::ops::recover_rotate_owner(
         &mut rec_store,
-        &rec_kc,
+        &rec_hot,
+        &rec_vault,
         "s12rec",
         &known_phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -3166,7 +3196,8 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         std::os::unix::fs::symlink(&real_log, &symlink_log).unwrap();
         let sym_err = crate::ops::recover_rotate_owner(
             &mut rec_store,
-            &rec_kc,
+            &rec_hot,
+            &rec_vault,
             "s12rec",
             &known_phrase,
             crate::ops::RecoveryRevocationPolicy::default(),
@@ -3189,7 +3220,8 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     drop(oversize_f);
     let oversize_err = crate::ops::recover_rotate_owner(
         &mut rec_store,
-        &rec_kc,
+        &rec_hot,
+        &rec_vault,
         "s12rec",
         &known_phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -3257,7 +3289,7 @@ async fn low_status_rejects_symlink_and_world_readable_owner_key_file() {
 
     let key_path = work.join("keys").join(format!(
         "{}.key",
-        crate::state::KeychainSlot::owner_key(gid).slot_id()
+        crate::state::OwnerKeySlot::OwnerSigningKey(gid).slot_id()
     ));
     assert!(
         key_path.exists(),
@@ -3400,7 +3432,8 @@ fn format_cli_error_renders_causes_redacts_tokens_and_colors_on_tty() {
 #[tokio::test]
 async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hints() {
     use crate::registry_client::RegistryClientError;
-    use crate::state::{InMemoryKeychain, PenClientRecord, PenLifecycleStatus};
+    use crate::state::{PenClientRecord, PenLifecycleStatus};
+    use hogman_test_support::InMemoryOwnerVault;
     use hogman_dag::{
         DefaultDeviceNameProposal, Ed25519SecretKey, GeneratedRecoveryBundle, Gmk, GroupId,
         RecoveryPhrase, normalize_and_validate_device_name, normalize_member_handle,
@@ -3523,7 +3556,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
     );
 
     // 3. Missing owner key, missing owner encryption key, and missing pen encryption key.
-    let empty_kc = InMemoryKeychain::new();
+    let empty_vault = InMemoryOwnerVault::new();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let dev_sk = Ed25519SecretKey::generate().unwrap();
     let (gid, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -3534,7 +3567,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let missing_owner = assert_clean(
         "missing_owner_key",
-        &crate::ops::load_owner_secret_key(&empty_kc, gid).unwrap_err(),
+        &crate::ops::load_owner_secret_key(&empty_vault, gid).unwrap_err(),
     );
     assert!(
         missing_owner.contains("owner key") && missing_owner.contains("hogman recover"),
@@ -3543,7 +3576,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let missing_owner_kem = assert_clean(
         "missing_owner_kem",
-        &crate::ops::load_owner_kem_keypair(&empty_kc, gid).unwrap_err(),
+        &crate::ops::load_owner_kem_keypair(&empty_vault, gid).unwrap_err(),
     );
     assert!(
         missing_owner_kem.contains("owner encryption key")
@@ -3717,9 +3750,10 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
     .sign(&owner_sk)
     .unwrap();
     let genesis_state = hogman_dag::AuthorityState::from_genesis(genesis).unwrap();
+    let empty_hot = hogman_test_support::InMemoryHotKeychain::new();
     let missing_gmk = assert_clean(
         "missing_gmk",
-        &crate::ops::load_verified_pen_gmk(&empty_kc, &genesis_state).unwrap_err(),
+        &crate::ops::load_verified_pen_gmk(&empty_hot, &genesis_state).unwrap_err(),
     );
     assert!(
         missing_gmk.contains("pen encryption key") && missing_gmk.contains("hogman sync"),
@@ -4430,7 +4464,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
         PublishHostShareRequest, PublishShareTarget, load_local_shares_file_optional,
         parse_pen_target, publish_host_share,
     };
-    use crate::state::{ClientStore, open_device_keychains};
+    use crate::state::{ClientStore, open_hot_keychain};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -4459,12 +4493,12 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     .unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let hot_kc = open_hot_keychain(&state_dir).unwrap();
 
     // 1. Loopback web share publishes cleanly into shares.json v2 (hostd enables identity headers automatically).
     let loop_out = publish_host_share(
         &mut store,
-        &keychain,
+        &hot_kc,
         PublishHostShareRequest {
             pen_target: parse_pen_target("idpen").unwrap(),
             slug: "hello".to_owned(),
@@ -4485,7 +4519,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     // 2. LAN web share publishes cleanly into shares.json v2 (hostd keeps identity headers OFF for LAN).
     let _lan_ok = publish_host_share(
         &mut store,
-        &keychain,
+        &hot_kc,
         PublishHostShareRequest {
             pen_target: parse_pen_target("idpen").unwrap(),
             slug: "lanok".to_owned(),
@@ -5056,7 +5090,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
         default_cert_status_path, default_shares_file_path, load_local_shares_file_optional,
         publish_host_share,
     };
-    use crate::state::open_device_keychains;
+    use crate::state::{open_hot_keychain, open_owner_vault};
 
     let tmp = std::env::temp_dir().join(format!(
         "hm-cli-direct-only-{}",
@@ -5106,15 +5140,16 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     run_cli(init_cli).await.unwrap();
 
     let mut store = ClientStore::open(tmp.clone()).unwrap();
-    let kc = open_device_keychains(&tmp).unwrap();
+    let hot_kc = open_hot_keychain(&tmp).unwrap();
+    let owner_vault = open_owner_vault(&tmp).unwrap();
     let rec = store.find_by_slug("lab").unwrap().clone();
     let gid = rec.group_id;
 
     // Issue a CertGrant to local host + enroll a remote host peer with a CertGrant so
     // `hogman share list --json` has both `local_owned: true` and `local_owned: false` shares!
-    let sk_owner = crate::ops::load_owner_secret_key(&kc, gid).unwrap();
+    let sk_owner = crate::ops::load_owner_secret_key(&owner_vault, gid).unwrap();
     let mut state = store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let gmk = crate::ops::load_verified_pen_gmk(&kc, &state).unwrap();
+    let gmk = crate::ops::load_verified_pen_gmk(&hot_kc, &state).unwrap();
 
     let remote_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
     let remote_pk = remote_sk.public_key();
@@ -5192,7 +5227,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     // Publish two local web shares (one direct_only=true, one direct_only=false).
     let out_direct = publish_host_share(
         &mut store,
-        &kc,
+        &hot_kc,
         PublishHostShareRequest {
             pen_target: PenTarget {
                 pen_slug: "lab".to_owned(),
@@ -5215,7 +5250,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
 
     let out_normal = publish_host_share(
         &mut store,
-        &kc,
+        &hot_kc,
         PublishHostShareRequest {
             pen_target: PenTarget {
                 pen_slug: "lab".to_owned(),

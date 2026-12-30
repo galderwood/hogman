@@ -464,7 +464,7 @@ pub async fn run_autorenew_pass_for_pen(
             let mut store = ClientStore::open(sd.clone())?;
             let hot = open_hot_keychain(&sd)?;
             let owner = open_owner_vault(&sd)?;
-            let (sync_out, _) = ops::apply_pen_sync_result_split(
+            let (sync_out, _) = ops::apply_pen_sync_result(
                 &mut store,
                 &hot,
                 &owner,

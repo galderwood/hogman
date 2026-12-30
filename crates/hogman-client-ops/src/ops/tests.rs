@@ -19,8 +19,9 @@ use hogman_dag::{
 use crate::mock_registry::MockRegistry;
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, InMemoryKeychain, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
+    ClientStore, HotKeychainStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
 };
+use hogman_test_support::{InMemoryHotKeychain, InMemoryOwnerVault};
 
 use super::directory::load_or_hydrate_directory;
 use super::{
@@ -62,7 +63,8 @@ struct PenFixture {
 
 fn build_active_host_pen_fixture(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     registry_url: Url,
 ) -> PenFixture {
     let sk_owner = Ed25519SecretKey::generate().unwrap();
@@ -71,7 +73,7 @@ fn build_active_host_pen_fixture(
         WrapAlg::X25519MlKem768,
     )
     .unwrap();
-    let master_seed = load_or_init_master_seed(keychain).unwrap();
+    let master_seed = load_or_init_master_seed(hot).unwrap();
     let sk_host_transport = derive_pen_transport_key(&master_seed, &group_id);
     let dev_pk = sk_host_transport.public_key();
     let dev_kem = HybridKemKeyPair::generate().unwrap();
@@ -171,15 +173,15 @@ fn build_active_host_pen_fixture(
         Some(dir),
     );
 
-    keychain
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
+    owner
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             sk_owner.as_bytes(),
         )
         .unwrap();
-    store_device_hybrid_kem(keychain, group_id, &dev_kem).unwrap();
-    store_pen_gmk(keychain, group_id, &gmk).unwrap();
+    store_device_hybrid_kem(hot, group_id, &dev_kem).unwrap();
+    store_pen_gmk(hot, group_id, &gmk).unwrap();
     store.upsert_pen(rec).unwrap();
     store.save_pen_authority_log(&state).unwrap();
 
@@ -200,8 +202,9 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
     let registry_url = Url::parse(&format!("http://{addr}")).unwrap();
 
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
-    let fix = build_active_host_pen_fixture(&mut store, &keychain, registry_url.clone());
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
+    let fix = build_active_host_pen_fixture(&mut store, &hot, &owner, registry_url.clone());
 
     // Prepare two valid signed directories: dir_seq=1 (older) and dir_seq=3 (newer).
     let mut snap_v1 = DirectorySnapshot {
@@ -283,7 +286,7 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
 
     // Registry serving dir_seq=1 < pinned directory_seq=2 MUST fail closed!
     let err =
-        load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
+        load_or_hydrate_directory(&store, &hot, &fix.state, Some(&client), &fix.sk_owner)
             .await
             .expect_err("dir_seq=1 < pinned 2 must fail closed");
     assert!(
@@ -294,7 +297,7 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
     // Registry serving dir_seq=3 >= pinned 2 succeeds and reports hydrated dir_seq=3!
     serve_seq.store(3, Ordering::SeqCst);
     let hydrated =
-        load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
+        load_or_hydrate_directory(&store, &hot, &fix.state, Some(&client), &fix.sk_owner)
             .await
             .expect("dir_seq=3 >= pinned 2 should hydrate cleanly");
     assert_eq!(hydrated.dir_seq, 3);
@@ -311,8 +314,9 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
     let registry_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
-    let mut fix = build_active_host_pen_fixture(&mut store, &keychain, registry_url.clone());
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
+    let mut fix = build_active_host_pen_fixture(&mut store, &hot, &owner, registry_url.clone());
 
     let client = RegistryClient::new(registry_url, true).unwrap();
     let genesis_entry = fix.state.entry(1).unwrap().clone();
@@ -360,7 +364,8 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
     // Publish a share via add_share (executes PUT /v2/pens/{group_id}/directory).
     let added = add_share(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         "myfarm",
         "app",
         &fix.sk_host_transport.public_key().to_hex(),
@@ -381,7 +386,7 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
     assert!(list_shares(&store, "myfarm").unwrap().is_empty());
 
     // Kick the member device; kick_device MUST hydrate GET /directory before rotating GMK!
-    let kicked = kick_device(&mut store, &keychain, "myfarm", &member_pk.to_hex(), true)
+    let kicked = kick_device(&mut store, &hot, &owner, "myfarm", &member_pk.to_hex(), true)
         .await
         .expect("kick_device");
     assert!(kicked.gmk_rotated);
@@ -398,7 +403,7 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
         .load_pen_authority_log(&fix.group_id)
         .unwrap()
         .expect("post-kick authority log");
-    let new_gmk = load_pen_gmk(&keychain, fix.group_id)
+    let new_gmk = load_pen_gmk(&hot, fix.group_id)
         .unwrap()
         .expect("rotated GMK in keychain");
     let inline_dir = decrypt_latest_directory(&post_state, &new_gmk)
@@ -417,10 +422,12 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
 fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
     let work = TempDirGuard::new("list-shares-malicious");
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
     let fix = build_active_host_pen_fixture(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         Url::parse("https://registry.example.net").unwrap(),
     );
 
@@ -480,10 +487,12 @@ fn list_shares_omits_malicious_share_key_with_invalid_share_slug() {
 async fn b_l1_add_share_rejects_control_and_bidi_display_names() {
     let work = TempDirGuard::new("bl1-add-share");
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
     let fix = build_active_host_pen_fixture(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         Url::parse("https://registry.example.net").unwrap(),
     );
     let host_hex = fix.sk_host_transport.public_key().to_hex();
@@ -496,7 +505,8 @@ async fn b_l1_add_share_rejects_control_and_bidi_display_names() {
     ] {
         let err = add_share(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             "myfarm",
             "app",
             &host_hex,
@@ -547,8 +557,9 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
     });
 
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
-    let fix = build_active_host_pen_fixture(&mut store, &keychain, registry_url.clone());
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
+    let fix = build_active_host_pen_fixture(&mut store, &hot, &owner, registry_url.clone());
     let client = RegistryClient::new(registry_url, true).unwrap();
 
     // Case 1: GET /directory returns 404, local rec.directory is None, rec.directory_seq == 2
@@ -559,7 +570,7 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
     store.upsert_pen(rec).unwrap();
 
     let err =
-        load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
+        load_or_hydrate_directory(&store, &hot, &fix.state, Some(&client), &fix.sk_owner)
             .await
             .expect_err("404 with missing local directory and directory_seq > 0 must fail closed");
     assert!(
@@ -604,7 +615,7 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
     rec_prev.directory = Some(prev_dir);
     store.upsert_pen(rec_prev).unwrap();
 
-    let empty_kc = InMemoryKeychain::new();
+    let empty_kc = InMemoryHotKeychain::new();
     let hydrated = load_or_hydrate_directory(&store, &empty_kc, &fix.state, None, &fix.sk_owner)
         .await
         .expect("previous-epoch local directory fallback should succeed");
@@ -647,8 +658,9 @@ async fn l4_rogue_registry_cannot_override_owner_signed_relay_urls_or_inject_pin
     let rogue_url = rogue_registry.public_url().clone();
 
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
-    let fix = build_active_host_pen_fixture(&mut store, &keychain, rogue_url.clone());
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
+    let fix = build_active_host_pen_fixture(&mut store, &hot, &owner, rogue_url.clone());
 
     // Register Genesis on the rogue registry so sync can fetch entries & directory.
     let client = RegistryClient::new(rogue_url, true).unwrap();
@@ -679,13 +691,13 @@ async fn l4_rogue_registry_cannot_override_owner_signed_relay_urls_or_inject_pin
         "https://relay-a.hogman.example".to_owned(),
         "https://relay-b.hogman.example".to_owned(),
     ];
-    publish_directory(&mut store, &keychain, "myfarm", snap, false, true)
+    publish_directory(&mut store, &hot, &owner, "myfarm", snap, false, true)
         .await
         .expect("publish owner-signed directory with allowed_relay_urls");
 
     // Sync against the rogue registry returning `allowed_relay_urls = ["https://evil-relay.example"]`
     // and `pinned_relay_url = "https://evil-relay.example"` -> MUST IGNORE unsigned rogue relay!
-    let outcome = sync_pen_once(&mut store, &keychain, "myfarm", None, false, true)
+    let outcome = sync_pen_once(&mut store, &hot, &owner, "myfarm", None, false, true)
         .await
         .expect("sync succeeds while ignoring rogue unsigned relays");
     assert_eq!(
@@ -745,7 +757,9 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
         sync_pen_once, unix_now_secs,
     };
     use crate::registry_client::WrapUpload;
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains};
+    use crate::state::{
+        KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, open_hot_keychain, open_owner_vault,
+    };
 
     let work = TempDirGuard::new("cutover-4487-epoch-clear");
     let owner_dir = work.path().join("owner");
@@ -767,12 +781,13 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
     let now = unix_now_secs();
 
     // Provision founding client device A (will sync across epoch 1 -> 2 when epoch-2 owner runs --clear).
-    let kc_a = open_device_keychains(&client_a_dir).unwrap();
-    let seed_a = load_or_init_master_seed(&kc_a).unwrap();
+    let hot_a = open_hot_keychain(&client_a_dir).unwrap();
+    let owner_a = open_owner_vault(&client_a_dir).unwrap();
+    let seed_a = load_or_init_master_seed(&hot_a).unwrap();
     let sk_a = derive_pen_transport_key(&seed_a, &gid);
     let kem_a = HybridKemKeyPair::generate().unwrap();
     let ek_a = kem_a.public_key().unwrap();
-    store_device_hybrid_kem(&kc_a, gid, &kem_a).unwrap();
+    store_device_hybrid_kem(&hot_a, gid, &kem_a).unwrap();
 
     let gmk1 = Gmk::generate().unwrap();
     let epoch1_relays = vec![Url::parse("https://epoch1-relay.hogman.example").unwrap()];
@@ -950,15 +965,16 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
 
     // Epoch-2 owner runs `set_pen_relays(..., &[], ...)` (`--clear`), publishing `[]` at epoch 2 dir_seq=1.
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
-    owner_kc
-        .store_secret(
-            &KeychainSlot::owner_key(gid),
+    let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
+    owner_vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(gid),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             owner2.as_bytes(),
         )
         .unwrap();
-    store_pen_gmk(&owner_kc, gid, &gmk2).unwrap();
+    store_pen_gmk(&owner_hot, gid, &gmk2).unwrap();
     let mut owner_rec = PenClientRecord::new_active(
         gid,
         state.genesis_hash(),
@@ -981,16 +997,24 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
     owner_store.upsert_pen(owner_rec).unwrap();
     owner_store.save_pen_authority_log(&state).unwrap();
 
-    let clear_out = set_pen_relays(&mut owner_store, &owner_kc, "clearpen", &[], false, true)
-        .await
-        .expect("epoch-2 owner --clear publishes empty relay list");
+    let clear_out = set_pen_relays(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "clearpen",
+        &[],
+        false,
+        true,
+    )
+    .await
+    .expect("epoch-2 owner --clear publishes empty relay list");
     assert_eq!(clear_out.owner_epoch, 2);
     assert_eq!(clear_out.dir_seq, 1);
     assert!(clear_out.owner_signed_relay_urls.is_empty());
 
     // Client A (still on epoch 1 with retired owner_signed_relay_urls = R) syncs directly across
     // epoch 1 -> epoch 2 and MUST clear owner_signed_relay_urls cleanly and adopt fallback relays!
-    let synced_a = sync_pen_once(&mut store_a, &kc_a, "clearpen", None, false, true)
+    let synced_a = sync_pen_once(&mut store_a, &hot_a, &owner_a, "clearpen", None, false, true)
         .await
         .expect("client syncing across epoch 1 -> 2 succeeds");
     assert_eq!(synced_a.owner_epoch, 2);
@@ -1013,7 +1037,8 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
     let epoch2_relays = vec![Url::parse("https://epoch2-relay.hogman.example").unwrap()];
     set_pen_relays(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "clearpen",
         &epoch2_relays,
         false,
@@ -1045,7 +1070,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
     rec_b.directory_seq = 1;
     store_b.upsert_pen(rec_b).unwrap();
 
-    let synced_b = sync_pen_once(&mut store_b, &kc_a, "clearpen", None, false, true)
+    let synced_b = sync_pen_once(&mut store_b, &hot_a, &owner_a, "clearpen", None, false, true)
         .await
         .expect("client B syncing epoch 1 -> 2 replaces retired relays with epoch-2 relays");
     assert_eq!(
@@ -1092,8 +1117,9 @@ async fn cli1_sync_authority_state_from_registry_persists_log_alongside_client_s
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
-    let fix = build_active_host_pen_fixture(&mut store, &keychain, reg_url.clone());
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
+    let fix = build_active_host_pen_fixture(&mut store, &hot, &owner, reg_url.clone());
 
     // Push Genesis (seq=1) to registry and persist local state at seq=1.
     let client = RegistryClient::new(reg_url.clone(), true).unwrap();
@@ -1187,9 +1213,11 @@ struct ShareAssignE2eFixture {
     group_id: GroupId,
     sk_owner: Ed25519SecretKey,
     owner_store: ClientStore,
-    owner_kc: InMemoryKeychain,
+    owner_hot: InMemoryHotKeychain,
+    owner_vault: InMemoryOwnerVault,
     client_store: ClientStore,
-    client_kc: InMemoryKeychain,
+    client_hot: InMemoryHotKeychain,
+    client_vault: InMemoryOwnerVault,
     state: AuthorityState,
     dir: DirectorySnapshot,
     gmk: Gmk,
@@ -1202,8 +1230,14 @@ impl ShareAssignE2eFixture {
         let registry = MockRegistry::start().await;
         let reg_url = registry.public_url().clone();
         let mut owner_store = ClientStore::open(work.path().join("owner")).unwrap();
-        let owner_kc = InMemoryKeychain::new();
-        let mut fix = build_active_host_pen_fixture(&mut owner_store, &owner_kc, reg_url.clone());
+        let owner_hot = InMemoryHotKeychain::new();
+        let owner_vault = InMemoryOwnerVault::new();
+        let mut fix = build_active_host_pen_fixture(
+            &mut owner_store,
+            &owner_hot,
+            &owner_vault,
+            reg_url.clone(),
+        );
 
         let client = RegistryClient::new(reg_url.clone(), true).unwrap();
         let genesis = fix.state.entry(1).unwrap().clone();
@@ -1223,13 +1257,14 @@ impl ShareAssignE2eFixture {
 
         // Enroll a non-Owner member client device that syncs from the registry.
         let mut client_store = ClientStore::open(work.path().join("client")).unwrap();
-        let client_kc = InMemoryKeychain::new();
-        let client_seed = load_or_init_master_seed(&client_kc).unwrap();
+        let client_hot = InMemoryHotKeychain::new();
+        let client_vault = InMemoryOwnerVault::new();
+        let client_seed = load_or_init_master_seed(&client_hot).unwrap();
         let client_sk = derive_pen_transport_key(&client_seed, &fix.group_id);
         let client_pk = client_sk.public_key();
         let client_kem = HybridKemKeyPair::generate().unwrap();
         let client_ek = client_kem.public_key().unwrap();
-        store_device_hybrid_kem(&client_kc, fix.group_id, &client_kem).unwrap();
+        store_device_hybrid_kem(&client_hot, fix.group_id, &client_kem).unwrap();
         let client_wrap = wrap_gmk(&fix.gmk, &client_ek, &fix.group_id, 1, 1, &client_pk).unwrap();
         let add_client = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
@@ -1290,9 +1325,11 @@ impl ShareAssignE2eFixture {
             group_id: fix.group_id,
             sk_owner: fix.sk_owner,
             owner_store,
-            owner_kc,
+            owner_hot,
+            owner_vault,
             client_store,
-            client_kc,
+            client_hot,
+            client_vault,
             state: fix.state,
             dir,
             gmk: fix.gmk,
@@ -1403,7 +1440,8 @@ impl ShareAssignE2eFixture {
     async fn publish_current_directory(&mut self) {
         super::publish_directory(
             &mut self.owner_store,
-            &self.owner_kc,
+            &self.owner_hot,
+            &self.owner_vault,
             "myfarm",
             self.dir.clone(),
             false,
@@ -1451,7 +1489,8 @@ impl ShareAssignE2eFixture {
     async fn sync_client(&mut self) -> anyhow::Result<super::SyncPenOutcome> {
         super::sync_pen_once(
             &mut self.client_store,
-            &self.client_kc,
+            &self.client_hot,
+            &self.client_vault,
             &self.group_id.to_hex(),
             None,
             false,
@@ -1495,7 +1534,8 @@ async fn i155_revoked_host_orphans_pin_owner_assign_rebinds_and_non_assigned_hos
     // Revoke Host A (`RevokeDevice` rotates gmk_epoch 1 -> 2), then active Host B advertises `plex`!
     let kicked = kick_device(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "myfarm",
         &host_a.public_key().to_hex(),
         true,
@@ -1503,7 +1543,7 @@ async fn i155_revoked_host_orphans_pin_owner_assign_rebinds_and_non_assigned_hos
     .await
     .unwrap();
     assert_eq!(kicked.gmk_epoch, 2);
-    let gmk2 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    let gmk2 = load_pen_gmk(&fx.owner_hot, fx.group_id).unwrap().unwrap();
     fx.advertise_host_share(&host_b, &gmk2, 2, 1, "plex").await;
 
     // Client syncs -> `plex` MUST remain unresolved and marked orphaned (NOT hijacked by Host B!).
@@ -1533,7 +1573,8 @@ async fn i155_revoked_host_orphans_pin_owner_assign_rebinds_and_non_assigned_hos
     // 2. Owner runs `share assign` binding `plex` -> Host B (resolving by device name `host-b-box`).
     let assigned = super::assign_share(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "myfarm",
         "plex",
         "host-b-box",
@@ -1613,14 +1654,15 @@ async fn i155_non_owner_and_stale_epoch_assignments_rejected_without_changing_pi
 
     kick_device(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "myfarm",
         &host_a.public_key().to_hex(),
         true,
     )
     .await
     .unwrap();
-    let gmk2 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    let gmk2 = load_pen_gmk(&fx.owner_hot, fx.group_id).unwrap().unwrap();
     fx.sync_client().await.unwrap();
     assert!(
         fx.client_store
@@ -1633,7 +1675,8 @@ async fn i155_non_owner_and_stale_epoch_assignments_rejected_without_changing_pi
     // 4a. Non-Owner device calling `assign_share` (missing sk_owner AND wrong sk_owner) -> rejected!
     let err_no_owner = super::assign_share(
         &mut fx.client_store,
-        &fx.client_kc,
+        &fx.client_hot,
+        &fx.client_vault,
         "myfarm",
         "plex",
         "host-b-box",
@@ -1648,12 +1691,14 @@ async fn i155_non_owner_and_stale_epoch_assignments_rejected_without_changing_pi
         "unexpected error: {err_no_owner}"
     );
 
-    let fake_owner_kc = InMemoryKeychain::new();
-    super::store_owner_secret_key(&fake_owner_kc, fx.group_id, &host_c).unwrap();
-    store_pen_gmk(&fake_owner_kc, fx.group_id, &gmk2).unwrap();
+    let fake_owner_hot = InMemoryHotKeychain::new();
+    let fake_owner_vault = InMemoryOwnerVault::new();
+    super::store_owner_secret_key(&fake_owner_vault, fx.group_id, &host_c).unwrap();
+    store_pen_gmk(&fake_owner_hot, fx.group_id, &gmk2).unwrap();
     let err_wrong_owner = super::assign_share(
         &mut fx.client_store,
-        &fake_owner_kc,
+        &fake_owner_hot,
+        &fake_owner_vault,
         "myfarm",
         "plex",
         "host-b-box",
@@ -1751,7 +1796,8 @@ async fn i155_non_owner_and_stale_epoch_assignments_rejected_without_changing_pi
     fx.registry.set_faults(Default::default());
     super::assign_share(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "myfarm",
         "plex",
         &host_b.public_key().to_hex(),
@@ -1824,7 +1870,8 @@ async fn i155_active_host_pin_survives_gmk_rotation_while_kicked_host_pin_become
     //    Opportunistic Host C advertises `plex` in gmk_epoch=2 BEFORE Host A republishes!
     let k1 = kick_device(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "myfarm",
         &unrelated.public_key().to_hex(),
         true,
@@ -1832,7 +1879,7 @@ async fn i155_active_host_pin_survives_gmk_rotation_while_kicked_host_pin_become
     .await
     .unwrap();
     assert_eq!(k1.gmk_epoch, 2);
-    let gmk2 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    let gmk2 = load_pen_gmk(&fx.owner_hot, fx.group_id).unwrap().unwrap();
     fx.advertise_host_share(&host_c, &gmk2, 2, 1, "plex").await;
 
     fx.sync_client().await.unwrap();
@@ -1865,7 +1912,8 @@ async fn i155_active_host_pin_survives_gmk_rotation_while_kicked_host_pin_become
     //    Host B (still active) republishes `wiki`; Host C advertises `plex`.
     let k2 = kick_device(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "myfarm",
         &host_a.public_key().to_hex(),
         true,
@@ -1873,7 +1921,7 @@ async fn i155_active_host_pin_survives_gmk_rotation_while_kicked_host_pin_become
     .await
     .unwrap();
     assert_eq!(k2.gmk_epoch, 3);
-    let gmk3 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    let gmk3 = load_pen_gmk(&fx.owner_hot, fx.group_id).unwrap().unwrap();
     fx.advertise_host_share(&host_b, &gmk3, 3, 1, "wiki").await;
     fx.advertise_host_share(&host_c, &gmk3, 3, 1, "plex").await;
 
@@ -2106,8 +2154,9 @@ async fn decrypt_latest_directory_surfaces_canonical_cbor_upgrade_error_and_pres
     let registry = MockRegistry::start().await;
     let registry_url = registry.public_url().clone();
     let mut store = ClientStore::open(dir_dir.path().to_path_buf()).unwrap();
-    let kc = crate::state::open_device_keychains(dir_dir.path()).unwrap();
-    let fix = build_active_host_pen_fixture(&mut store, &kc, registry_url.clone());
+    let hot = crate::state::open_hot_keychain(dir_dir.path()).unwrap();
+    let owner = crate::state::open_owner_vault(dir_dir.path()).unwrap();
+    let fix = build_active_host_pen_fixture(&mut store, &hot, &owner, registry_url.clone());
     let client = RegistryClient::new(registry_url, true).unwrap();
     client
         .create_pen(&fix.sk_owner, fix.state.entry(1).unwrap(), &[], None)
@@ -2157,7 +2206,7 @@ async fn decrypt_latest_directory_surfaces_canonical_cbor_upgrade_error_and_pres
         .unwrap();
     let hydrate_err = super::load_or_hydrate_directory(
         &store,
-        &kc,
+        &hot,
         &local_state,
         Some(&client),
         &fix.sk_owner,
@@ -2182,10 +2231,12 @@ fn i177_wipe_pen_local_state_never_follows_symlinks_or_junctions_in_pens_and_pob
     std::fs::create_dir_all(&outside_dir).expect("create outside dir");
 
     let mut store = ClientStore::open(state_dir.clone()).expect("open client store");
-    let keychain = InMemoryKeychain::new();
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
     let fix = build_active_host_pen_fixture(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         Url::parse("https://registry.example.net").unwrap(),
     );
     let rec = store
@@ -2273,7 +2324,7 @@ fn i177_wipe_pen_local_state_never_follows_symlinks_or_junctions_in_pens_and_pob
         (pen_junction, pobox_junction)
     };
 
-    let report = super::wipe_pen_local_state(&mut store, &keychain, &rec, false, true)
+    let report = super::wipe_pen_local_state(&mut store, &hot, &owner, &rec, false, true)
         .expect("wipe_pen_local_state succeeds without following symlinks/junctions");
     assert_eq!(report.group_id, fix.group_id);
     assert_eq!(report.remaining_pens, 0);

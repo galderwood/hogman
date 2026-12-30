@@ -572,7 +572,7 @@ async fn init_offline_persists_identity_defaults_and_survives_readonly_config() 
 fn pen_list_is_readonly_sorted_marks_default_and_excludes_all_secrets() {
     use super::{build_pen_list_report, render_pen_list_with_color};
     use crate::config::HogmanConfig;
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains};
+    use crate::state::{KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, open_owner_vault};
     use hogman_dag::{GrantId, ShareDefinition, SignupAdmissionVoucher};
 
     // 1. Missing directory stays strictly read-only.
@@ -591,7 +591,7 @@ fn pen_list_is_readonly_sorted_marks_default_and_excludes_all_secrets() {
     // 2. Populated store with owner pen + share + voucher + proxy credential.
     let state_dir = tmp.path().join("state");
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let owner = open_owner_vault(&state_dir).unwrap();
     let (rb, gid, _genesis, state, sk_owner, sk_transport, gmk, mut dir) = build_genesis_fixture();
     let grant_id = GrantId::from_bytes([0x55; 16]);
     dir.pen_slug = "zeta".to_owned();
@@ -604,9 +604,9 @@ fn pen_list_is_readonly_sorted_marks_default_and_excludes_all_secrets() {
             grant_id: Some(grant_id),
         },
     );
-    keychain
-        .store_secret(
-            &KeychainSlot::owner_key(gid),
+    owner
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(gid),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             sk_owner.as_bytes(),
         )
@@ -708,14 +708,14 @@ async fn owner_kem_init_and_recover_rotates_key_and_updates_directory_owner_ek()
         store_owner_secret_key, store_pen_gmk,
     };
     use crate::registry_client::RegistryClient;
-    use crate::state::open_device_keychains;
+    use crate::state::{open_hot_keychain, open_owner_vault};
     use hogman_dag::{CanonicalCbor, compute_owner_ek_hash};
     use hogman_test_support::mock_registry::MockRegistry;
 
     let registry = MockRegistry::start().await;
     let reg_url = Url::parse(&registry.url_str()).unwrap();
 
-    // 1. `run_init_with_verbosity` generates fresh owner_kem, persists KeychainSlot::owner_kem_key,
+    // 1. `run_init_with_verbosity` generates fresh owner_kem, persists OwnerKeySlot::OwnerKemKey,
     //    commits GenesisOp.owner_ek_hash, and sets DirectorySnapshot.owner_ek!
     let init_tmp = TempStateDir::new("owner-kem-init");
     let init_dir = init_tmp.child("owner");
@@ -759,8 +759,8 @@ async fn owner_kem_init_and_recover_rotates_key_and_updates_directory_owner_ek()
 
     let init_store = ClientStore::open(init_dir.clone()).unwrap();
     let init_rec = init_store.find_by_slug("keminit").unwrap();
-    let init_kc = open_device_keychains(&init_dir).unwrap();
-    let init_owner_kem = load_owner_kem_keypair_opt(&init_kc, init_rec.group_id)
+    let init_owner = open_owner_vault(&init_dir).unwrap();
+    let init_owner_kem = load_owner_kem_keypair_opt(&init_owner, init_rec.group_id)
         .unwrap()
         .expect("init must persist owner_kem_key in keychain");
     let init_owner_ek = init_owner_kem.public_key().unwrap();
@@ -810,11 +810,12 @@ async fn owner_kem_init_and_recover_rotates_key_and_updates_directory_owner_ek()
         .unwrap();
 
     let mut store = ClientStore::open(rec_dir.clone()).unwrap();
-    let kc = open_device_keychains(&rec_dir).unwrap();
-    store_owner_secret_key(&kc, fx.group_id, &fx.owner_sk).unwrap();
-    store_owner_kem_keypair(&kc, fx.group_id, &old_owner_kem).unwrap();
-    store_device_hybrid_kem(&kc, fx.group_id, &fx.initial_device_kem).unwrap();
-    store_pen_gmk(&kc, fx.group_id, &fx.gmk).unwrap();
+    let hot = open_hot_keychain(&rec_dir).unwrap();
+    let owner = open_owner_vault(&rec_dir).unwrap();
+    store_owner_secret_key(&owner, fx.group_id, &fx.owner_sk).unwrap();
+    store_owner_kem_keypair(&owner, fx.group_id, &old_owner_kem).unwrap();
+    store_device_hybrid_kem(&hot, fx.group_id, &fx.initial_device_kem).unwrap();
+    store_pen_gmk(&hot, fx.group_id, &fx.gmk).unwrap();
     let mut rec = PenClientRecord::new_active(
         fx.group_id,
         fx.genesis_hash(),
@@ -874,7 +875,7 @@ async fn owner_kem_init_and_recover_rotates_key_and_updates_directory_owner_ek()
     assert_eq!(parsed["next_owner_epoch"], 2);
     assert_eq!(parsed["registry_synced"], true);
 
-    let rotated_owner_kem = load_owner_kem_keypair_opt(&kc, fx.group_id)
+    let rotated_owner_kem = load_owner_kem_keypair_opt(&owner, fx.group_id)
         .unwrap()
         .expect("recover must persist fresh owner_kem_key");
     let rotated_owner_ek = rotated_owner_kem.public_key().unwrap();

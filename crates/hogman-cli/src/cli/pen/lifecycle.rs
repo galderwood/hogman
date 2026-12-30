@@ -30,9 +30,11 @@ use crate::ops::{
     unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
+use std::sync::Arc;
+
 use crate::state::{
-    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
-    open_device_keychains, validate_control_plane_url,
+    ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, PenLifecycleStatus, open_hot_keychain,
+    open_owner_vault, open_owner_vault_with_cache, validate_control_plane_url,
 };
 
 use super::init::{AdmissionInput, load_admission_input};
@@ -195,7 +197,8 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     if let Ok(rec) = resolve_pen(&store, &opts.pen) {
         let gid = rec.group_id;
         let pw_source = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile {
@@ -204,7 +207,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         };
         crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
             &mut store,
-            &keychain,
+            &owner,
             gid,
             true,
             &pw_source,
@@ -212,7 +215,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
     }
     let summary = inspect_pen_for_delete(
         &store,
-        &keychain,
+        &owner,
         &opts.pen,
         opts.offline,
         ctx.allow_insecure_http,
@@ -262,7 +265,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
     let mut canceled_sub: Option<CanceledSubscription> = None;
     let out = if opts.cancel_subscription {
         if !matches!(summary.plan_tier.as_deref(), Some("free" | "paused")) {
-            let sk_owner = load_owner_secret_key(&keychain, summary.group_id)?;
+            let sk_owner = load_owner_secret_key(&owner, summary.group_id)?;
             let proxy = ctx.config.validated_proxy_url()?;
             canceled_sub = cancel_subscription_via_signup_with_proxy(
                 &effective_signup_url,
@@ -275,7 +278,8 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         }
         execute_pen_delete(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &opts.pen,
             opts.offline,
             ctx.allow_insecure_http,
@@ -285,7 +289,8 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
     } else {
         match execute_pen_delete(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &opts.pen,
             opts.offline,
             ctx.allow_insecure_http,
@@ -309,7 +314,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                     return Ok(());
                 }
                 validate_signup_url(&effective_signup_url)?;
-                let sk_owner = load_owner_secret_key(&keychain, summary.group_id)?;
+                let sk_owner = load_owner_secret_key(&owner, summary.group_id)?;
                 let proxy = ctx.config.validated_proxy_url()?;
                 canceled_sub = cancel_subscription_via_signup_with_proxy(
                     &effective_signup_url,
@@ -321,7 +326,8 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                 .await?;
                 execute_pen_delete(
                     &mut store,
-                    &keychain,
+                    &hot,
+                    &owner,
                     &opts.pen,
                     opts.offline,
                     ctx.allow_insecure_http,
@@ -447,7 +453,8 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     let rec = resolve_pen(&store, &pen)?.clone();
     let effective_pk_owner = store
         .load_pen_authority_log_readonly(&rec.group_id)
@@ -479,8 +486,7 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         };
         Some(parsed)
     } else {
-        let has_local_owner_key = keychain
-            .owner()
+        let has_local_owner_key = owner
             .inspect_owner_state(rec.group_id)?
             .matches_active_owner(&effective_pk_owner)
             .unwrap_or(false);
@@ -512,7 +518,7 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
             };
             crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
                 &mut store,
-                &keychain,
+                &owner,
                 rec.group_id,
                 true,
                 &pw_source,
@@ -523,7 +529,8 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
 
     let out = execute_pen_cancel_delete(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &pen,
         recovery_phrase.as_ref(),
         offline,
@@ -614,12 +621,13 @@ async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     let slug = sanitize_cli_display(&rec.pen_slug);
 
     // Owner guard runs BEFORE prompting so owners never waste a confirmation step.
-    ensure_not_pen_owner_for_leave(&store, &keychain, &rec, None)?;
+    ensure_not_pen_owner_for_leave(&store, &owner, &rec, None)?;
 
     if !yes {
         if !interactive {
@@ -641,7 +649,8 @@ async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
 
     let out = execute_leave_pen(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &pen,
         offline,
         ctx.using_default_state_dir,
@@ -714,7 +723,8 @@ pub(super) async fn run_pen_register(
         signup_url,
     } = args;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     let rec = resolve_pen(&store, &pen)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
         bail!(
@@ -733,12 +743,12 @@ pub(super) async fn run_pen_register(
     );
     crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
         &mut store,
-        &keychain,
+        &owner,
         rec.group_id,
         true,
         &pw_source,
     )?;
-    let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(&owner, rec.group_id)?;
     let pending_genesis = store.load_pending_op(&rec.group_id, 1)?;
     let has_pending_genesis = pending_genesis.is_some();
     let genesis_entry = if let Some(pending) = pending_genesis {
@@ -773,7 +783,7 @@ pub(super) async fn run_pen_register(
             rec.pen_slug
         );
     }
-    let gmk = load_verified_pen_gmk(&keychain, &genesis_state)?;
+    let gmk = load_verified_pen_gmk(&hot, &genesis_state)?;
 
     let signup_url = match signup_url {
         Some(u) => u,
@@ -913,7 +923,7 @@ pub(super) async fn run_pen_register(
         dir_snap.allowed_relay_urls = collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
     }
     ensure_owner_ek_on_directory(
-        &keychain,
+        &owner,
         &genesis_state,
         &mut dir_snap,
         rec.directory.as_ref(),

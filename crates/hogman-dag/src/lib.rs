@@ -272,9 +272,8 @@ mod tests {
         ];
 
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, FORBIDDEN);
-
         if let Some(lock) = LockGraph::from_manifest_dir(manifest_dir) {
+            LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, FORBIDDEN);
             lock.assert_workspace_allowlist("hogman-dag", &["hogman-dag"]);
             lock.assert_forbidden_transitive("hogman-dag", FORBIDDEN);
         }

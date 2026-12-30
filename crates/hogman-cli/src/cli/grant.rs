@@ -1,5 +1,7 @@
 //! ACME `CertGrant` (`grant renew` and hidden `issue-grant`) CLI handlers.
 
+use std::sync::Arc;
+
 use anyhow::bail;
 
 use crate::ops::{
@@ -7,7 +9,8 @@ use crate::ops::{
     resolve_pen, unix_now_secs,
 };
 use crate::state::{
-    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
+    ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, PenLifecycleStatus, open_hot_keychain,
+    open_owner_vault_with_cache,
 };
 
 use super::CliContext;
@@ -30,7 +33,7 @@ async fn run_grant_renew(
     offline: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     let now_unix = unix_now_secs();
     let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
 
@@ -48,8 +51,7 @@ async fn run_grant_renew(
                 .ok()
                 .flatten()
                 .map_or(rec.pk_owner, |st| st.pk_owner());
-            let is_owner = keychain
-                .owner()
+            let is_owner = owner
                 .inspect_owner_state(rec.group_id)
                 .ok()
                 .and_then(|info| info.matches_active_owner(&effective_pk_owner).ok())
@@ -69,11 +71,11 @@ async fn run_grant_renew(
     for selector in target_selectors {
         if let Ok(rec) = resolve_pen(&store, &selector) {
             let gid = rec.group_id;
-            reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+            reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
         }
         let out = renew_due_cert_grants(
             &mut store,
-            &keychain,
+            &owner,
             &selector,
             offline,
             ctx.allow_insecure_http,
@@ -136,17 +138,19 @@ pub(super) async fn run_issue_grant(
 ) -> anyhow::Result<()> {
     let pen_target = parse_pen_target(&pen)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
     if let Ok(rec) = resolve_pen(&store, &pen_target.pen_slug) {
         let gid = rec.group_id;
-        reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+        reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
     }
 
     if !ctx.json {
         let preview = prepare_issue_grant_target(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &pen_target,
             &server,
             offline,
@@ -170,7 +174,8 @@ pub(super) async fn run_issue_grant(
 
     let out = issue_cert_grant(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &pen_target,
         &server,
         ttl_days,

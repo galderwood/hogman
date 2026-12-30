@@ -20,9 +20,11 @@ use crate::ops::{
     plan_restore_member, rename_member, resolve_pen, restore_member, set_pen_members_can_host,
     set_pen_relays, unix_now_secs,
 };
+use std::sync::Arc;
+
 use crate::state::{
-    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
-    open_owner_vault_readonly,
+    ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, PenLifecycleStatus, open_hot_keychain,
+    open_owner_vault_readonly, open_owner_vault_with_cache,
 };
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
@@ -237,17 +239,20 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
             let out = rename_member(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &old,
                 &new,
@@ -301,12 +306,14 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
 
             if cancel {
-                let out = cancel_restore_member(&mut store, &keychain, &resolved.pen, &handle)?;
+                let out = cancel_restore_member(&mut store, &owner, &resolved.pen, &handle)?;
                 if ctx.json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 } else {
@@ -323,12 +330,13 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
 
             let plan = plan_restore_member(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &handle,
                 offline,
@@ -372,7 +380,8 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
 
             let out = restore_member(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &handle,
                 offline,
@@ -437,7 +446,9 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
 
             let target_enabled = toggle.as_bool();
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             let safe_slug = sanitize_cli_display(&resolved.pen);
@@ -467,12 +478,13 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
 
             let out = set_pen_members_can_host(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 target_enabled,
                 offline,
@@ -662,7 +674,9 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 collect_directory_relay_urls(&relays)?
             };
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let explicit = pen.or(pen_flag);
             let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
@@ -670,7 +684,7 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             if let Ok(rec) = resolve_pen(&store, &pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
             if !ctx.json {
                 if clear {
@@ -687,7 +701,8 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
 
             let out = set_pen_relays(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &pen,
                 if clear { &[] } else { &relays },
                 offline,

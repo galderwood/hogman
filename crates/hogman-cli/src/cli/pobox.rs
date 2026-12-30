@@ -627,17 +627,20 @@ pub(super) async fn run_shout(
         );
     }
     let sk_sender = if pinned {
-        let session = crate::state::SessionDeviceKeychains::open(&ctx.state_dir)?;
+        let owner = crate::state::open_owner_vault_with_cache(
+            &ctx.state_dir,
+            std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+        )?;
         let pw_source =
             super::owner_unlock::PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
         super::owner_unlock::reconcile_and_unlock_pen_record(
             &mut store,
-            &session,
+            &owner,
             rec.group_id,
             true,
             &pw_source,
         )?;
-        load_owner_secret_key(&session, rec.group_id)?
+        load_owner_secret_key(&owner, rec.group_id)?
     } else {
         let master_seed = load_master_seed_readonly(&keychain)?;
         derive_pen_transport_key(&master_seed, &rec.group_id)

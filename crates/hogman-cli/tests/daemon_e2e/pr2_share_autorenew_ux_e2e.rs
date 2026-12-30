@@ -34,7 +34,7 @@ use hogman_cli::ops::{
     default_cert_status_path, default_shares_file_path, load_local_shares_file_optional,
     resolve_connect_target_with_tofu,
 };
-use hogman_cli::state::{ClientStore, open_device_keychains};
+use hogman_cli::state::{ClientStore, open_hot_keychain, open_owner_vault};
 use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
 use hogman_hostd::config::{CertStatusFile, ShareCertStatus, save_cert_status_file};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
@@ -642,14 +642,14 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
     // First revoke srv2's auto-issued 90d grant so only the explicit 7d grant below exists.
     {
         let mut s = ClientStore::open(owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&owner_dir).unwrap();
+        let owner_vault = open_owner_vault(&owner_dir).unwrap();
         let gid_hex_to_revoke = optout_approved["auto_cert_grant_id"]
             .as_str()
             .unwrap()
             .to_owned();
         let _ = hogman_cli::ops::revoke_cert_grant(
             &mut s,
-            &kc,
+            &owner_vault,
             "renewpen",
             &gid_hex_to_revoke,
             false,
@@ -1223,8 +1223,8 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
 
     // Start `GameClientTunnel` with busy advisory_default_port (`backend_port` is already bound by
     // `backend_tcp`!) -> binds ephemeral 127.0.0.1 cleanly!
-    let client_kc = open_device_keychains(&client_dir).unwrap();
-    let seed = hogman_cli::ops::load_or_init_master_seed(&client_kc).unwrap();
+    let client_hot = open_hot_keychain(&client_dir).unwrap();
+    let seed = hogman_cli::ops::load_or_init_master_seed(&client_hot).unwrap();
     let client_sk = derive_pen_transport_key(&seed, &gid);
     let mut ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *client_sk.as_bytes(), Vec::new());
     ep_cfg.allow_relay_disabled = true;

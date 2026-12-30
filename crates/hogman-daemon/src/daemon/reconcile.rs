@@ -1465,7 +1465,7 @@ impl DaemonInner {
                 let hot = open_hot_keychain(&sd)?;
                 let owner = open_owner_vault(&sd)?;
                 let device_pubkey = prepared.rec.device_pubkey;
-                let (outcome, state_opt) = match ops::apply_pen_sync_result_split(
+                let (outcome, state_opt) = match ops::apply_pen_sync_result(
                     &mut store,
                     &hot,
                     &owner,

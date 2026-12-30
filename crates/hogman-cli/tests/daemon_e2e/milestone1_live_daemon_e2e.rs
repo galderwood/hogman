@@ -60,7 +60,7 @@ use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, Layer0RevocationVerifier};
 use hogman_cli::ops::{
     default_cert_status_path, default_shares_file_path, load_cert_status_file_optional,
 };
-use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, open_device_keychains};
+use hogman_cli::state::{ClientStore, HotKeySlot, HotKeychainStore, open_hot_keychain};
 use hogman_dag::GroupId;
 use hogman_hostd::config::{AcmeHostdConfig, ShareCertStatus};
 use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
@@ -1184,10 +1184,10 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     assert!(revoke_outcome.layer0_revocation_confirmed);
 
     // Verify Member 0600 GMK was wiped and proxy was torn down!
-    let member_kc = open_device_keychains(&member_dir).unwrap();
+    let member_hot = open_hot_keychain(&member_dir).unwrap();
     assert!(
-        member_kc
-            .load_secret(&KeychainSlot::pen_gmk(group_id))
+        member_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(group_id))
             .unwrap()
             .is_none(),
         "Member 0600 GMK must be wiped after verified Layer-0 RevokeDevice"
@@ -1307,9 +1307,9 @@ async fn milestone1_unsigned_403_preserves_proxy_and_gmk() {
         Some(initial_proxy),
         "unsigned 403 MUST NOT tear down BlindConnectProxy"
     );
-    let kc = open_device_keychains(&owner_dir).unwrap();
+    let hot = open_hot_keychain(&owner_dir).unwrap();
     assert!(
-        kc.load_secret(&KeychainSlot::pen_gmk(group_id))
+        hot.load_hot_secret(&HotKeySlot::PenGmk(group_id))
             .unwrap()
             .is_some(),
         "unsigned 403 MUST NOT wipe 0600 GMK"

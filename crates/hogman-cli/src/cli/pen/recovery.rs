@@ -23,7 +23,7 @@ use crate::ops::{
     plan_recover_rotate_owner_with_options,
 };
 use crate::state::{
-    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, open_device_keychains,
+    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, open_hot_keychain, open_owner_vault,
     validate_new_owner_password,
 };
 
@@ -616,10 +616,10 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
         }
     }
 
-    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault(&ctx.state_dir)?;
     let was_sealed = existing_rec.owner_vault_sealed
-        || keychain
-            .owner()
+        || owner
             .inspect_owner_state(existing_rec.group_id)
             .is_ok_and(|info| info.custody == OwnerCustodyKind::PasswordSealed);
     let should_seal = !opts.no_lock && (opts.lock || ctx.password_file.is_some() || was_sealed);
@@ -644,7 +644,8 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
 
     let out = execute_recover_rotate_owner_with_vault_password(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         phrase,
         plan,
         new_vault_password.as_deref().map(String::as_str),

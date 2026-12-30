@@ -1350,9 +1350,10 @@ mod tests {
 
     use super::*;
     use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem, store_pen_gmk};
+    use hogman_test_support::InMemoryHotKeychain;
     use crate::state::{
-        InMemoryKeychain, PenClientRecord, list_agent_results, list_inbox_entries,
-        list_sealed_secrets, load_agent_result_bytes,
+        PenClientRecord, list_agent_results, list_inbox_entries, list_sealed_secrets,
+        load_agent_result_bytes,
     };
 
     const CONTENT_TYPE_CBOR: &str = "application/cbor";
@@ -1598,7 +1599,7 @@ mod tests {
         let mk_member = |tag: &str| {
             let dir = TempDirGuard::new(tag);
             let store = ClientStore::open(dir.path().to_path_buf()).unwrap();
-            let kc = InMemoryKeychain::new();
+            let kc = InMemoryHotKeychain::new();
             let seed = load_or_init_master_seed(&kc).unwrap();
             let sk = derive_pen_transport_key(&seed, &group_id);
             let kp = HybridKemKeyPair::generate().unwrap();
@@ -1817,7 +1818,7 @@ mod tests {
                 Some(dir.clone()),
             );
             st.upsert_pen(rec).unwrap();
-            let kc = InMemoryKeychain::new();
+            let kc = InMemoryHotKeychain::new();
             store_pen_gmk(&kc, group_id, &gmk2).unwrap();
         }
 

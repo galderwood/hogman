@@ -23,8 +23,8 @@ use hogman_dag::{
 
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
-    canonical_share_scope_key,
+    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord,
+    PenLifecycleStatus, canonical_share_scope_key,
 };
 
 use super::host_shares::default_shares_file_path;
@@ -260,16 +260,8 @@ pub fn ensure_not_pen_owner_for_leave(
     Ok(())
 }
 
-fn load_existing_master_seed(keychain: &dyn KeychainStore) -> anyhow::Result<Option<[u8; 32]>> {
-    let slot = KeychainSlot::device_transport_master_seed();
-    let Some(existing) = keychain.load_secret(&slot)? else {
-        return Ok(None);
-    };
-    let arr: [u8; 32] = existing
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt device transport master seed length"))?;
-    Ok(Some(arr))
+fn load_existing_master_seed(hot: &dyn HotKeychainStore) -> anyhow::Result<Option<[u8; 32]>> {
+    super::load_master_seed_opt(hot)
 }
 
 fn local_log_confirms_revoked_or_halted(store: &ClientStore, rec: &PenClientRecord) -> bool {
@@ -288,13 +280,13 @@ fn local_log_confirms_revoked_or_halted(store: &ClientStore, rec: &PenClientReco
 /// Requires the local device to hold the pen's active `sk_owner`.
 pub async fn inspect_pen_for_delete(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_arg: &str,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PenDeleteSummary> {
     let rec = resolve_pen(store, pen_arg)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, plan_tier) =
         fetch_state_readonly(store, &rec, &sk_owner, offline, allow_insecure_http).await?;
     if sk_owner.public_key() != state.pk_owner() {
@@ -339,13 +331,14 @@ pub async fn inspect_pen_for_delete(
 /// during the 72-hour grace period.
 pub async fn execute_pen_delete(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_arg: &str,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PenDeleteOutcome> {
     let rec = resolve_pen(store, pen_arg)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (mut state, client_opt) =
         load_latest_state_for_mutation(store, &rec, &sk_owner, offline, allow_insecure_http)
             .await?;
@@ -443,7 +436,7 @@ pub async fn execute_pen_delete(
             Ok(())
         },
         |_updated_rec, root_dir| {
-            let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
+            let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
             crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                 root_dir,
                 &pen_slug_for_clear,
@@ -467,7 +460,8 @@ pub async fn execute_pen_delete(
 /// 24-word recovery phrase (`pk_recovery`), and attempts to re-sync GMK when online.
 pub async fn execute_pen_cancel_delete(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_arg: &str,
     recovery_phrase: Option<&RecoveryPhrase>,
     offline: bool,
@@ -485,7 +479,7 @@ pub async fn execute_pen_cancel_delete(
         }
         (derived.sk_recovery().clone(), true)
     } else {
-        let sk_owner = load_owner_secret_key(keychain, rec.group_id).map_err(|_| {
+        let sk_owner = load_owner_secret_key(owner, rec.group_id).map_err(|_| {
             anyhow::anyhow!(
                 "owner key not found on this device for pen '{}'; run on your owner device or pass --recovery to cancel with your 24-word recovery phrase",
                 rec.pen_slug
@@ -574,7 +568,7 @@ pub async fn execute_pen_cancel_delete(
     )?;
 
     let mut gmk_restored = false;
-    let has_device_kem = match load_device_hybrid_kem_opt(keychain, rec.group_id) {
+    let has_device_kem = match load_device_hybrid_kem_opt(hot, rec.group_id) {
         Ok(Some(_)) => true,
         Ok(None) => false,
         Err(err) => {
@@ -589,13 +583,13 @@ pub async fn execute_pen_cancel_delete(
     if !offline && has_device_kem {
         match prepare_pen_sync(
             store,
-            keychain,
+            hot,
             &rec.group_id.to_hex(),
             None,
             allow_insecure_http,
         ) {
             Ok(prepared) => match fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-                match load_owner_secret_key_opt(keychain, rec.group_id) {
+                match load_owner_secret_key_opt(owner, rec.group_id) {
                     Ok(sk) => sk,
                     Err(err) => {
                         warn!(
@@ -610,7 +604,7 @@ pub async fn execute_pen_cancel_delete(
             .await
             {
                 Ok(fetched) => {
-                    match apply_pen_sync_result(store, keychain, &prepared, fetched, false, false) {
+                    match apply_pen_sync_result(store, hot, owner, &prepared, fetched, false, false) {
                         Ok((sync_out, _)) => {
                             gmk_restored = sync_out.gmk_unwrap_ok;
                         }
@@ -657,7 +651,8 @@ pub async fn execute_pen_cancel_delete(
 /// Refuses to run when the local device holds the pen's owner signing key (`sk_owner`).
 pub async fn execute_leave_pen(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_arg: &str,
     offline: bool,
     using_default_state_dir: bool,
@@ -666,7 +661,7 @@ pub async fn execute_leave_pen(
     let rec = resolve_pen(store, pen_arg)?.clone();
 
     // Owner guard FIRST before any network call or local wipe.
-    ensure_not_pen_owner_for_leave(store, keychain, &rec, None)?;
+    ensure_not_pen_owner_for_leave(store, owner, &rec, None)?;
 
     let fallback_device = rec.device_pubkey.to_hex();
     let (handle_hint, device_hint) = rec
@@ -691,7 +686,7 @@ pub async fn execute_leave_pen(
     if offline {
         offline_kick_hint = Some(kick_hint);
     } else {
-        match load_existing_master_seed(keychain) {
+        match load_existing_master_seed(hot) {
             Ok(Some(master_seed)) => {
                 let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
                 if sk_transport.public_key() != rec.device_pubkey {
@@ -723,7 +718,7 @@ pub async fn execute_leave_pen(
                                     // Re-check owner guard against freshly verified registry pk_owner.
                                     ensure_not_pen_owner_for_leave(
                                         store,
-                                        keychain,
+                                        owner,
                                         &rec,
                                         Some(state.pk_owner()),
                                     )?;
@@ -870,7 +865,8 @@ pub async fn execute_leave_pen(
 
     let wipe = wipe_pen_local_state(
         store,
-        keychain,
+        hot,
+        owner,
         &rec,
         using_default_state_dir,
         allow_insecure_http,

@@ -42,7 +42,7 @@ use crate::ops::{
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::client_state::{
     ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, delete_door_secret, list_door_index,
-    load_door_secret, open_session_keychains,
+    load_door_secret, open_hot_keychain, open_owner_vault_with_cache,
 };
 
 use super::app::{
@@ -188,9 +188,12 @@ impl DoorController for PoboxDoorController {
         let pen = pen_slug.to_owned();
         Box::pin(async move {
             let mut store = ClientStore::open(self.state_dir.clone())?;
-            let keychain =
-                open_session_keychains(&self.state_dir, Arc::clone(&self.owner_unlock_cache))?;
-            let _ = sweep_expired_doors(&store, &keychain)?;
+            let hot = open_hot_keychain(&self.state_dir)?;
+            let owner = open_owner_vault_with_cache(
+                &self.state_dir,
+                Arc::clone(&self.owner_unlock_cache),
+            )?;
+            let _ = sweep_expired_doors(&store, &hot)?;
 
             // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) and
             // on `own_device == true` (`AddOwnDevice`) doors with `max_drops != 1` (no silent
@@ -203,7 +206,8 @@ impl DoorController for PoboxDoorController {
 
             let opened = open_pobox_door(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &pen,
                 ttl_secs,
                 Some(validated_max_drops),
@@ -291,21 +295,20 @@ impl DoorController for PoboxDoorController {
         let raw_door_id = door_id_hex.to_owned();
         Box::pin(async move {
             let store = ClientStore::open(self.state_dir.clone())?;
-            let keychain =
-                open_session_keychains(&self.state_dir, Arc::clone(&self.owner_unlock_cache))?;
-            let _ = sweep_expired_doors(&store, &keychain)?;
+            let hot = open_hot_keychain(&self.state_dir)?;
+            let _ = sweep_expired_doors(&store, &hot)?;
             let rec = resolve_pen(&store, &pen)?.clone();
             let door_id = parse_door_id_hex(&raw_door_id)?;
 
             let Some(reconstructed) =
-                reconstruct_persisted_door(&store, &keychain, rec.group_id, &door_id)?
+                reconstruct_persisted_door(&store, &hot, rec.group_id, &door_id)?
             else {
                 return Ok(AttachDoorOutcome::MissingLocalSecret);
             };
 
             let now_unix = unix_now_secs();
             if reconstructed.expires_at_unix <= now_unix {
-                let _ = delete_door_secret(&store, &keychain, &door_id);
+                let _ = delete_door_secret(&store, &hot, &door_id);
                 if self.active.as_ref().is_some_and(|s| s.door_id == door_id) {
                     let _ = self.stop_active_poller();
                 }
@@ -319,7 +322,7 @@ impl DoorController for PoboxDoorController {
             )?;
             match client.pobox_get_door_payload(&door_id).await {
                 Ok(None) => {
-                    let _ = delete_door_secret(&store, &keychain, &door_id);
+                    let _ = delete_door_secret(&store, &hot, &door_id);
                     if self.active.as_ref().is_some_and(|s| s.door_id == door_id) {
                         let _ = self.stop_active_poller();
                     }
@@ -421,9 +424,12 @@ impl DoorController for PoboxDoorController {
         let explicit_owned = explicit_door_id.map(str::to_owned);
         Box::pin(async move {
             let mut store = ClientStore::open(self.state_dir.clone())?;
-            let keychain =
-                open_session_keychains(&self.state_dir, Arc::clone(&self.owner_unlock_cache))?;
-            let _ = sweep_expired_doors(&store, &keychain)?;
+            let hot = open_hot_keychain(&self.state_dir)?;
+            let owner = open_owner_vault_with_cache(
+                &self.state_dir,
+                Arc::clone(&self.owner_unlock_cache),
+            )?;
+            let _ = sweep_expired_doors(&store, &hot)?;
 
             let (target_group_id, target_pen_slug, target_door_ids): (
                 GroupId,
@@ -499,10 +505,10 @@ impl DoorController for PoboxDoorController {
                 {
                     let _ = self.stop_active_poller();
                 }
-                let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, target_door_id)?;
+                let sk_opener = resolve_door_opener_key(&hot, &owner, rec.group_id, target_door_id)?;
                 let closed = close_pobox_door(
                     &mut store,
-                    &keychain,
+                    &hot,
                     &client,
                     &sk_opener,
                     &rec.group_id,
@@ -567,7 +573,8 @@ impl DoorController for PoboxDoorController {
                     };
                     let _resolve_guard = poll_resolve_lock.lock().await;
                     let store = ClientStore::open(self.state_dir.clone())?;
-                    let keychain = open_session_keychains(
+                    let hot = open_hot_keychain(&self.state_dir)?;
+                    let owner = open_owner_vault_with_cache(
                         &self.state_dir,
                         Arc::clone(&self.owner_unlock_cache),
                     )?;
@@ -580,7 +587,7 @@ impl DoorController for PoboxDoorController {
                         rec.registry_url.clone(),
                         self.allow_insecure_http,
                     )?;
-                    let sk_opener = resolve_door_opener_key(&keychain, group_id, &door_id)?;
+                    let sk_opener = resolve_door_opener_key(&hot, &owner, group_id, &door_id)?;
                     ack_pobox_door_drops(&client, &sk_opener, &group_id, &door_id, &[drop_id])
                         .await?;
                     if let Some(ref sess) = self.active
@@ -637,7 +644,8 @@ impl DoorController for PoboxDoorController {
                     let _resolve_guard = poll_resolve_lock.lock().await;
 
                     let mut store = ClientStore::open(self.state_dir.clone())?;
-                    let keychain = open_session_keychains(
+                    let hot = open_hot_keychain(&self.state_dir)?;
+                    let owner = open_owner_vault_with_cache(
                         &self.state_dir,
                         Arc::clone(&self.owner_unlock_cache),
                     )?;
@@ -653,7 +661,7 @@ impl DoorController for PoboxDoorController {
 
                     match door_kind {
                         DoorKind::JoinPen => {
-                            let sk_owner = load_owner_secret_key_opt(&keychain, group_id)?
+                            let sk_owner = load_owner_secret_key_opt(&owner, group_id)?
                                 .ok_or_else(|| {
                                     anyhow::anyhow!(
                                         "owner signing key not found for pen '{pen_slug}'"
@@ -662,7 +670,8 @@ impl DoorController for PoboxDoorController {
                             let close_door_after = max_drops == 1;
                             let approved = approve_pobox_join_drop(
                                 &mut store,
-                                &keychain,
+                                &hot,
+                                &owner,
                                 &client,
                                 &sk_owner,
                                 &drop,
@@ -701,18 +710,18 @@ impl DoorController for PoboxDoorController {
                             })
                         }
                         DoorKind::AddOwnDevice => {
-                            let master_seed = load_or_init_master_seed(&keychain)?;
+                            let master_seed = load_or_init_master_seed(&hot)?;
                             let sk_member = derive_pen_transport_key(&master_seed, &group_id);
                             let local_pk_owner = store
                                 .load_pen_authority_log_readonly(&group_id)
                                 .ok()
                                 .flatten()
                                 .map_or(rec.pk_owner, |st| st.pk_owner());
-                            let owner_info = keychain.inspect_owner_state(group_id)?;
+                            let owner_info = owner.inspect_owner_state(group_id)?;
                             if owner_info.active_pk_owner == Some(local_pk_owner)
                                 && drop.door.opener_pubkey == rec.device_pubkey
                             {
-                                let sk_owner = load_owner_secret_key_opt(&keychain, group_id)?
+                                let sk_owner = load_owner_secret_key_opt(&owner, group_id)?
                                     .ok_or_else(|| {
                                         anyhow::anyhow!(
                                             "owner signing key not found for pen '{pen_slug}'"
@@ -720,7 +729,8 @@ impl DoorController for PoboxDoorController {
                                     })?;
                                 let approved = approve_pobox_owner_own_device_drop(
                                     &mut store,
-                                    &keychain,
+                                    &hot,
+                                    &owner,
                                     &client,
                                     &sk_owner,
                                     &sk_member,
@@ -752,7 +762,7 @@ impl DoorController for PoboxDoorController {
                                 })
                             } else {
                                 let forwarded = forward_device_add_to_owner(
-                                    &mut store, &keychain, &client, &sk_member, &drop, true,
+                                    &mut store, &hot, &client, &sk_member, &drop, true,
                                 )
                                 .await?;
                                 if let Some(ref sess) = self.active {
@@ -915,12 +925,12 @@ async fn poll_door_once(
     now_unix: i64,
 ) -> anyhow::Result<Option<ActiveDoorView>> {
     let mut store = ClientStore::open(args.state_dir.clone())?;
-    let keychain =
-        open_session_keychains(&args.state_dir, Arc::clone(&args.owner_unlock_cache))?;
+    let hot = open_hot_keychain(&args.state_dir)?;
+    let owner = open_owner_vault_with_cache(&args.state_dir, Arc::clone(&args.owner_unlock_cache))?;
     let Some(rec) = store.get_pen(&args.group_id).cloned() else {
         return Ok(None);
     };
-    if load_door_secret(&keychain, &args.door_id)?.is_none() {
+    if load_door_secret(&hot, &args.door_id)?.is_none() {
         return Ok(None);
     }
     let client = RegistryClient::for_state_dir(
@@ -928,9 +938,9 @@ async fn poll_door_once(
         rec.registry_url.clone(),
         args.allow_insecure_http,
     )?;
-    let sk_opener = resolve_door_opener_key(&keychain, args.group_id, &args.door_id)?;
+    let sk_opener = resolve_door_opener_key(&hot, &owner, args.group_id, &args.door_id)?;
     let batch =
-        match fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &args.door_id).await {
+        match fetch_and_verify_door_drops(&hot, &client, &sk_opener, &args.door_id).await {
             Ok(b) => b,
             Err(err) if is_door_closed_error(&err) => return Ok(None),
             Err(err) => return Err(err),
@@ -972,7 +982,7 @@ async fn poll_door_once(
     let (state, _) =
         sync_authority_state_from_registry(&mut store, &client, &sk_opener, &args.group_id).await?;
     let mut hydrated =
-        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_opener).await?;
+        load_or_hydrate_directory(&store, &hot, &state, Some(&client), &sk_opener).await?;
     if args.door_kind == DoorKind::JoinPen {
         reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, now_unix);
     }
@@ -1262,16 +1272,17 @@ pub(crate) async fn inspect_pen_pending_approvals(
     owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<PendingApprovalsSnapshot> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
-    let _ = sweep_expired_doors(&store, &keychain)?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
+    let _ = sweep_expired_doors(&store, &hot)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
 
-    let master_seed = load_or_init_master_seed(&keychain)?;
+    let master_seed = load_or_init_master_seed(&hot)?;
     let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
     let mut vault_locked = false;
-    let owner_sk_opt = match load_owner_secret_key_opt(&keychain, rec.group_id) {
+    let owner_sk_opt = match load_owner_secret_key_opt(&owner, rec.group_id) {
         Ok(opt) => opt,
         Err(err) if is_owner_vault_locked_error(&err) => {
             vault_locked = true;
@@ -1282,14 +1293,14 @@ pub(crate) async fn inspect_pen_pending_approvals(
     let sync_sk = owner_sk_opt.as_ref().unwrap_or(&sk_member);
     let (state, _) =
         sync_authority_state_from_registry(&mut store, &client, sync_sk, &rec.group_id).await?;
-    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let owner_info = owner.inspect_owner_state(rec.group_id)?;
     let is_owner_device = owner_info.active_pk_owner == Some(state.pk_owner());
     let is_owner = owner_sk_opt
         .as_ref()
         .is_some_and(|sk| sk.public_key() == state.pk_owner());
 
     let mut hydrated =
-        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), sync_sk).await?;
+        load_or_hydrate_directory(&store, &hot, &state, Some(&client), sync_sk).await?;
     let inspect_now_unix = unix_now_secs();
     if is_owner {
         reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, inspect_now_unix);
@@ -1314,11 +1325,11 @@ pub(crate) async fn inspect_pen_pending_approvals(
     let mut auto_handled_notes = Vec::new();
 
     for door_id in door_ids {
-        if load_door_secret(&keychain, &door_id)?.is_none() {
+        if load_door_secret(&hot, &door_id)?.is_none() {
             continue;
         }
         let door_id_hex = hex::encode(door_id);
-        let sk_opener = match resolve_door_opener_key(&keychain, rec.group_id, &door_id) {
+        let sk_opener = match resolve_door_opener_key(&hot, &owner, rec.group_id, &door_id) {
             Ok(sk) => sk,
             Err(err) if is_owner_vault_locked_error(&err) => {
                 vault_locked = true;
@@ -1327,7 +1338,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
             Err(err) => return Err(err),
         };
         let batch =
-            match fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await {
+            match fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id).await {
                 Ok(b) => b,
                 Err(err) if is_door_closed_error(&err) => continue,
                 Err(err) => return Err(err),
@@ -1399,7 +1410,8 @@ pub(crate) async fn inspect_pen_pending_approvals(
                             let sk_owner = owner_sk_opt.as_ref().expect("is_owner");
                             if let Ok(Some(_)) = backfill_join_drop_directory_if_missing(
                                 &mut store,
-                                &keychain,
+                                &hot,
+                                &owner,
                                 &client,
                                 sk_owner,
                                 &state,
@@ -1506,14 +1518,14 @@ pub(crate) async fn inspect_pen_pending_approvals(
     let mut invalid_owner_requests = 0usize;
     if is_owner && let Some(ref sk_owner) = owner_sk_opt {
         let req_batch =
-            list_pobox_owner_requests(&mut store, &keychain, &client, sk_owner, &rec.group_id)
+            list_pobox_owner_requests(&mut store, &hot, &owner, &client, sk_owner, &rec.group_id)
                 .await?;
         invalid_owner_requests = req_batch.invalid_count;
         for req in req_batch.requests {
             if req.already_active || req.already_revoked {
                 if auto_handle_recovery {
                     let action = process_pobox_owner_request(
-                        &mut store, &keychain, &client, sk_owner, &req, false, false,
+                        &mut store, &hot, &owner, &client, sk_owner, &req, false, false,
                     )
                     .await?;
                     if let OwnerRequestAction::BackfilledDirectoryAndAcked {
@@ -1560,13 +1572,14 @@ pub(crate) async fn commit_pobox_join_approval(
 ) -> anyhow::Result<(PoboxApprovedDevice, bool)> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+    let sk_owner = load_owner_secret_key_opt(&owner, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-    let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_owner, &door_id).await?;
+    let batch = fetch_and_verify_door_drops(&hot, &client, &sk_owner, &door_id).await?;
     let drop = batch
         .drops
         .iter()
@@ -1578,7 +1591,8 @@ pub(crate) async fn commit_pobox_join_approval(
     let close_door_after = batch.max_drops == 1;
     let approved = approve_pobox_join_drop(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &client,
         &sk_owner,
         drop,
@@ -1608,15 +1622,16 @@ pub(crate) async fn decline_pobox_door_drop(
 ) -> anyhow::Result<bool> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-    if load_door_secret(&keychain, &door_id)?.is_none() {
+    if load_door_secret(&hot, &door_id)?.is_none() {
         return Ok(false);
     }
-    let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, &door_id)?;
-    let batch = match fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await {
+    let sk_opener = resolve_door_opener_key(&hot, &owner, rec.group_id, &door_id)?;
+    let batch = match fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id).await {
         Ok(b) => b,
         Err(err) if is_door_closed_error(&err) => return Ok(false),
         Err(err) => return Err(err),
@@ -1652,13 +1667,14 @@ pub(crate) async fn commit_pobox_join_backfill(
 ) -> anyhow::Result<Option<(String, String, u64)>> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+    let sk_owner = load_owner_secret_key_opt(&owner, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-    let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_owner, &door_id).await?;
+    let batch = fetch_and_verify_door_drops(&hot, &client, &sk_owner, &door_id).await?;
     let drop = batch
         .drops
         .iter()
@@ -1669,11 +1685,12 @@ pub(crate) async fn commit_pobox_join_backfill(
     let (state, _) =
         sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id).await?;
     let mut hydrated =
-        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_owner).await?;
+        load_or_hydrate_directory(&store, &hot, &state, Some(&client), &sk_owner).await?;
     let norm_handle = normalize_member_handle_for_write(&drop.knock.handle)?;
     let res = backfill_join_drop_directory_if_missing(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &client,
         &sk_owner,
         &state,
@@ -1711,13 +1728,14 @@ pub(crate) async fn commit_pobox_add_own_backfill(
 ) -> anyhow::Result<Option<(String, String, u64)>> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
-    let master_seed = load_or_init_master_seed(&keychain)?;
+    let master_seed = load_or_init_master_seed(&hot)?;
     let sk_opener = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-    let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await?;
+    let batch = fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id).await?;
     let drop = batch
         .drops
         .iter()
@@ -1733,15 +1751,16 @@ pub(crate) async fn commit_pobox_add_own_backfill(
     if !verify_typed_sas(&drop.sas, typed_sas) {
         bail!("verification code mismatch; refusing own-device directory backfill");
     }
-    let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+    let sk_owner = load_owner_secret_key_opt(&owner, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
     let (state, _) =
         sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id).await?;
     let mut hydrated =
-        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_owner).await?;
+        load_or_hydrate_directory(&store, &hot, &state, Some(&client), &sk_owner).await?;
     let res = backfill_owner_own_device_directory_if_missing(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &client,
         &sk_owner,
         &state,
@@ -1790,13 +1809,14 @@ pub(crate) async fn commit_pobox_add_own_forward(
 ) -> anyhow::Result<AddOwnCommitOutcome> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
-    let master_seed = load_or_init_master_seed(&keychain)?;
+    let master_seed = load_or_init_master_seed(&hot)?;
     let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-    let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_member, &door_id).await?;
+    let batch = fetch_and_verify_door_drops(&hot, &client, &sk_member, &door_id).await?;
     let drop = batch
         .drops
         .iter()
@@ -1810,15 +1830,16 @@ pub(crate) async fn commit_pobox_add_own_forward(
         .ok()
         .flatten()
         .map_or(rec.pk_owner, |st| st.pk_owner());
-    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let owner_info = owner.inspect_owner_state(rec.group_id)?;
     if owner_info.active_pk_owner == Some(local_pk_owner)
         && drop.door.opener_pubkey == rec.device_pubkey
     {
-        let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+        let sk_owner = load_owner_secret_key_opt(&owner, rec.group_id)?
             .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
         let approved = approve_pobox_owner_own_device_drop(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &client,
             &sk_owner,
             &sk_member,
@@ -1831,8 +1852,7 @@ pub(crate) async fn commit_pobox_add_own_forward(
         Ok(AddOwnCommitOutcome::ApprovedByOwner(Box::new(approved)))
     } else {
         let forwarded =
-            forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, true)
-                .await?;
+            forward_device_add_to_owner(&mut store, &hot, &client, &sk_member, drop, true).await?;
         Ok(AddOwnCommitOutcome::ForwardedToOwner(forwarded))
     }
 }
@@ -1851,14 +1871,16 @@ pub(crate) async fn commit_pobox_owner_device_add(
         .try_into()
         .map_err(|_| anyhow::anyhow!("msg_id must be 16 bytes (32 hex chars)"))?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let hot = open_hot_keychain(state_dir)?;
+    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+    let sk_owner = load_owner_secret_key_opt(&owner, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
     let req_batch =
-        list_pobox_owner_requests(&mut store, &keychain, &client, &sk_owner, &rec.group_id).await?;
+        list_pobox_owner_requests(&mut store, &hot, &owner, &client, &sk_owner, &rec.group_id)
+            .await?;
     let req = req_batch
         .requests
         .iter()
@@ -1868,7 +1890,8 @@ pub(crate) async fn commit_pobox_owner_device_add(
         })?;
     process_pobox_owner_request(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &client,
         &sk_owner,
         req,

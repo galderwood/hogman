@@ -199,9 +199,6 @@ jobs:
               echo "RT-12b violation: release binary unexpectedly built with dev-client feature: $got" >&2
               exit 1
             fi
-            got_hostd="$("$dst" hostd --version)"
-            echo "$got_hostd"
-            grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
           fi
           ls -lh "$out"
 
@@ -243,9 +240,6 @@ jobs:
             echo "RT-12b violation: release binary unexpectedly built with dev-client feature: $got" >&2
             exit 1
           fi
-          got_hostd="$("$dst" hostd --version)"
-          echo "$got_hostd"
-          grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
           ls -lh "$out"
 
       - name: Compile Windows release binary
@@ -284,12 +278,6 @@ jobs:
           }
           if ($got -match '(?i)dev-client|hogman-dev|-dev\b') {
             throw "RT-12b violation: release binary unexpectedly built with dev-client feature: $got"
-          }
-          $gotHostd = & $dst hostd --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Output $gotHostd
-          if ($gotHostd -notmatch [regex]::Escape($env:VER)) {
-            throw "$dst hostd --version mismatch: $gotHostd (want $($env:VER))"
           }
           Get-ChildItem $out
 

@@ -6,7 +6,7 @@ Agent operating map for `galderwood/hogman` (Hogman V2 client, host daemon, exte
 
 - `crates/hogman-dag`: canonical RFC 8949 CBOR codec, Layer-0 authority log, PQ `GMK` wraps, PO Box.
 - `crates/hogman-net`, `crates/hogman-acme`: `iroh`/`noq` QUIC transport, `ALPN_GAME` barrier, DNS-01 ACME client.
-- `crates/hogman-hostd`: embedded/sealed host daemon library (RFC 9113 triple-lock, `cap-std` folders, sidecar).
+- `crates/hogman-hostd`: embedded host daemon library (RFC 9113 triple-lock, `cap-std` folders, `ALPN_GAME` barrier).
 - `crates/hogman-cli` (+ `hogman-darwin-proc`, `browser-ext/`): `hogman` CLI/daemon, `api.sock`, `vt100`, MV3 extension.
 - `formal/hogman_v2.qnt` & `deploy/`: Gate 5 Quint model; release, workflow, diff-guard, and test harness scripts (`deploy/tests.json`).
 
@@ -53,6 +53,6 @@ evidence:
 
 - Architecture & threat model: [docs/architecture.md](docs/architecture.md)
 - Developer API, tunnels, PO Box & `api.sock`: [docs/developer-api.md](docs/developer-api.md)
-- Zero-network / sealed hosting: [docs/zero-network-systemd.md](docs/zero-network-systemd.md), [docs/sealed-server.md](docs/sealed-server.md)
+- Zero-network Linux hosting: [docs/zero-network-systemd.md](docs/zero-network-systemd.md)
 - Formal model & tooling: [formal/hogman_v2.qnt](formal/hogman_v2.qnt), [deploy/README.md](deploy/README.md), [changelog.d/README.md](changelog.d/README.md)
 - Policy: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)

@@ -135,7 +135,6 @@ jobs:
         id: verify
         env:
           REPO_OWNER: ${{ github.repository_owner }}
-          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           tag="${TAG_INPUT:-}"
@@ -790,16 +789,11 @@ jobs:
             got_bin_ver="$(docker run --rm --network none --read-only --cap-drop ALL \
               --security-opt no-new-privileges:true --user 65532:65532 \
               "$smoke_img" --version)"
-            got_hostd_ver="$(docker run --rm --network none --read-only --cap-drop ALL \
-              --security-opt no-new-privileges:true --user 65532:65532 \
-              "$smoke_img" hostd --version)"
             docker rmi -f "$smoke_img" >/dev/null 2>&1 || true
             rm -rf "$smoke_ctx"
             grep -qF "$ver" <<<"$got_bin_ver" \
               || { echo "promote: $linux_bin --version '$got_bin_ver' != expected '$ver'" >&2; exit 1; }
-            grep -qF "$ver" <<<"$got_hostd_ver" \
-              || { echo "promote: $linux_bin hostd --version '$got_hostd_ver' != expected '$ver'" >&2; exit 1; }
-            echo "verified sandboxed $linux_bin --version ($got_bin_ver) and hostd --version ($got_hostd_ver)"
+            echo "verified sandboxed $linux_bin --version ($got_bin_ver)"
           done
 
           # Re-verify SLSA provenance for every attested release asset, binding

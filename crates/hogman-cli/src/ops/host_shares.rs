@@ -10,10 +10,11 @@ use serde::Serialize;
 
 use hogman_dag::names::{ShareLabel, validate_share_slug};
 use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, Ed25519SecretKey, GameProtocol, GroupId,
-    HOST_SHARES_MIN_GAME_PORT, HostShareEntry, HostShareKind, HostSharesPayload,
-    derive_pen_transport_key, encrypt_and_sign_host_shares, format_device_name_for_render,
-    sanitize_device_name_for_render, verify_and_decrypt_host_shares,
+    AuthorityState, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, GameProtocol, GroupId,
+    HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HostShareEntry,
+    HostShareKind, HostSharesPayload, SignedHostShares, derive_pen_transport_key,
+    encrypt_and_sign_host_shares, format_device_name_for_render, sanitize_device_name_for_render,
+    verify_and_decrypt_host_shares,
 };
 
 use crate::registry_client::RegistryClient;
@@ -2391,4 +2392,395 @@ pub async fn restore_host_streams_file(
     )
     .await?;
     Ok(())
+}
+
+/// Computes a deterministic `BLAKE3` content hash over length-prefixed canonical CBOR encodings
+/// of `entries` for `(gmk_epoch, content_hash)` auto-republish idempotency (`#6481`, `#6485`).
+pub fn compute_host_share_entries_hash(entries: &[HostShareEntry]) -> anyhow::Result<[u8; 32]> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.slug.cmp(&b.slug));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(sorted.len() as u64).to_be_bytes());
+    for entry in &sorted {
+        let bytes = entry
+            .to_canonical_cbor()
+            .map_err(|e| anyhow::anyhow!("failed canonical CBOR encoding host share entry: {e}"))?;
+        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Prepared, verified, and `sk_device`-signed payload ready for lock-free registry PUT
+/// during automatic post-GMK-rotation `SignedHostShares` republish (`#6481`, `#6485`).
+pub struct PreparedAutoRepublishHostShares {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub device_pubkey: Ed25519PublicKey,
+    pub sk_device: Ed25519SecretKey,
+    pub target_registry: url::Url,
+    pub proxy_url: Option<url::Url>,
+    pub gmk_epoch: u64,
+    pub shares_seq: u64,
+    pub content_hash: [u8; 32],
+    pub entries: Vec<HostShareEntry>,
+    pub signed: SignedHostShares,
+}
+
+impl std::fmt::Debug for PreparedAutoRepublishHostShares {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedAutoRepublishHostShares")
+            .field("group_id", &self.group_id)
+            .field("pen_slug", &self.pen_slug)
+            .field("gmk_epoch", &self.gmk_epoch)
+            .field("shares_seq", &self.shares_seq)
+            .field("entry_count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of Stage 1 (disk inspection + fresh validation) for automatic `SignedHostShares` republish.
+#[derive(Debug)]
+pub enum AutoRepublishHostSharesPlan {
+    /// Device is not an active host, pen is frozen/pending-delete/inactive, or local GMK epoch
+    /// does not match verified Layer-0 state. Caller MUST clear any pending republish state and stop.
+    NotEligible,
+    /// Neither `shares.json` nor `streams.json` declares any local entries for this pen.
+    NoLocalEntries,
+    /// Already published for `(gmk_epoch, content_hash)` (verified via local pin + cached entries).
+    AlreadyCurrent {
+        gmk_epoch: u64,
+        content_hash: [u8; 32],
+        entry_count: usize,
+    },
+    /// Local `shares.json` + `streams.json` validated fresh from disk and signed strictly with
+    /// `sk_device` under the verified new-epoch `GMK`; ready for lock-free registry PUT.
+    Ready(Box<PreparedAutoRepublishHostShares>),
+}
+
+/// Outcome of an automatic `SignedHostShares` republish execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoRepublishHostSharesOutcome {
+    NotEligible,
+    NoLocalEntries,
+    AlreadyCurrent {
+        gmk_epoch: u64,
+        content_hash: [u8; 32],
+        entry_count: usize,
+    },
+    Republished {
+        gmk_epoch: u64,
+        shares_seq: u64,
+        content_hash: [u8; 32],
+        entry_count: usize,
+    },
+}
+
+/// Re-loads and re-validates local `shares.json` and `streams.json` fresh from disk (re-running
+/// SSRF/web target validation, folder confinement, D-92/allow/UDS invariants, cross-plane slug
+/// collision, and `HOST_SHARES_MAX_ENTRIES`/`HOST_SHARES_MAX_BYTES` bounds — NEVER replaying a
+/// cached blob!).
+fn load_and_validate_local_host_entries_fresh(
+    state_dir: &Path,
+    rec: &PenClientRecord,
+    cur_gmk_epoch: u64,
+    dial_guard: Option<&hogman_hostd::ssrf::DialGuard>,
+) -> anyhow::Result<Option<Vec<HostShareEntry>>> {
+    let shares_path = default_shares_file_path(state_dir, &rec.group_id);
+    let streams_path = default_streams_file_path(state_dir, &rec.group_id);
+
+    let mut shares_file = load_local_shares_file_optional(&shares_path)?;
+    let streams_file = LocalStreamsFile::load_from_file_optional(&streams_path)?;
+
+    let has_shares = shares_file.as_ref().is_some_and(|f| !f.shares.is_empty());
+    let has_streams = streams_file.as_ref().is_some_and(|f| !f.streams.is_empty());
+    if !has_shares && !has_streams {
+        return Ok(None);
+    }
+
+    let mut prefixes = vec![state_dir.to_path_buf(), state_dir.join("keys")];
+    if let Ok(canon) = std::fs::canonicalize(state_dir)
+        && !prefixes.contains(&canon)
+    {
+        prefixes.push(canon);
+    }
+    let pen_dir = state_dir.join("pens").join(rec.group_id.to_hex());
+    let mut forbidden_roots = prefixes.clone();
+    forbidden_roots.push(pen_dir.clone());
+    forbidden_roots.push(pen_dir.join("acme"));
+
+    let mut forbidden_ports: Vec<u16> = Vec::new();
+    let effective_dial_guard: hogman_hostd::ssrf::DialGuard;
+    let dg_ref = if let Some(dg) = dial_guard {
+        forbidden_ports.extend(dg.snapshot_forbidden_ports());
+        forbidden_roots.extend(dg.forbidden_unix_prefixes().iter().cloned());
+        dg
+    } else {
+        effective_dial_guard =
+            hogman_hostd::ssrf::DialGuard::new().with_forbidden_unix_prefixes(prefixes);
+        &effective_dial_guard
+    };
+
+    if let Some(ref mut sf) = shares_file
+        && !sf.shares.is_empty()
+    {
+        if sf.pen_slug.is_none() {
+            sf.pen_slug = Some(rec.pen_slug.clone());
+        }
+        let policy = TargetValidationPolicy::with_forbidden_self_ports(forbidden_ports)
+            .with_forbidden_folder_roots(forbidden_roots);
+        let _ = sf.to_share_configs(&rec.pen_apex, &policy)?;
+    }
+
+    if let Some(ref stf) = streams_file
+        && !stf.streams.is_empty()
+    {
+        let _ = stf.to_listener_specs(
+            Some(&rec.pen_slug),
+            &rec.pen_apex,
+            hogman_hostd::ssrf::UpstreamPolicy::default(),
+            dg_ref,
+            false,
+        )?;
+    }
+
+    let entries = build_merged_host_share_entries(shares_file.as_ref(), streams_file.as_ref())?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    if entries.len() > HOST_SHARES_MAX_ENTRIES {
+        bail!(
+            "local shares + listeners count {} exceeds HOST_SHARES_MAX_ENTRIES ({HOST_SHARES_MAX_ENTRIES})",
+            entries.len()
+        );
+    }
+    let probe = HostSharesPayload {
+        group_id: rec.group_id,
+        host_pubkey: rec.device_pubkey,
+        gmk_epoch: cur_gmk_epoch,
+        shares_seq: 1,
+        shares: entries.clone(),
+    };
+    let encoded_len = probe.to_canonical_cbor()?.len();
+    if encoded_len > HOST_SHARES_MAX_BYTES {
+        bail!(
+            "encoded SignedHostShares payload ({encoded_len} bytes) exceeds HOST_SHARES_MAX_BYTES ({HOST_SHARES_MAX_BYTES} bytes)"
+        );
+    }
+
+    Ok(Some(entries))
+}
+
+/// Stage 1 of automatic post-GMK-rotation `SignedHostShares` republish (`#6481`, `#6485`):
+/// - Strictly `&dyn HotKeychainStore` (ZERO `sk_owner` / `OwnerKeyVault` access).
+/// - Gates fail-closed on Layer-0 `AuthorityState`: `is_host_active(&own_pk)`, `!is_frozen()`,
+///   `!is_pending_delete()`, `rec.status == Active`, and `rec.gmk_epoch == state.gmk_epoch()`.
+/// - Verifies the unwrapped `GMK` matches `state.key_commit()` for `state.gmk_epoch()` (never
+///   encrypts under an older epoch).
+/// - Re-loads and re-validates local `shares.json` + `streams.json` fresh from disk.
+/// - Skips with [`AutoRepublishHostSharesPlan::AlreadyCurrent`] if `cached_host_shares[own_pk]`
+///   is already pinned at `(cur_gmk_epoch, seq > 0)` with identical entries.
+pub fn prepare_auto_republish_local_host_shares(
+    store: &ClientStore,
+    keychain: &dyn HotKeychainStore,
+    state: &AuthorityState,
+    registry_override: Option<&url::Url>,
+    proxy_override: Option<Option<&url::Url>>,
+    allow_insecure_http: bool,
+    dial_guard: Option<&hogman_hostd::ssrf::DialGuard>,
+) -> anyhow::Result<AutoRepublishHostSharesPlan> {
+    let group_id = state.group_id();
+    let Some(rec) = store.get_pen(&group_id) else {
+        return Ok(AutoRepublishHostSharesPlan::NotEligible);
+    };
+    let own_pk = rec.device_pubkey;
+    if !matches!(rec.status, PenLifecycleStatus::Active)
+        || state.is_frozen()
+        || state.is_pending_delete()
+        || !state.is_host_active(&own_pk)
+    {
+        return Ok(AutoRepublishHostSharesPlan::NotEligible);
+    }
+
+    let cur_gmk_epoch = state.gmk_epoch();
+    if cur_gmk_epoch == 0 || rec.gmk_epoch != cur_gmk_epoch {
+        return Ok(AutoRepublishHostSharesPlan::NotEligible);
+    }
+
+    // Require a cryptographically verified GMK matching `state.key_commit()` for `cur_gmk_epoch`.
+    let gmk = match load_verified_pen_gmk(keychain, state) {
+        Ok(g) => g,
+        Err(_) => return Ok(AutoRepublishHostSharesPlan::NotEligible),
+    };
+
+    // Derive `sk_device` strictly from hot master seed (NEVER touches `sk_owner`).
+    let master_seed = super::load_master_seed_readonly(keychain)?;
+    let sk_device = derive_pen_transport_key(&master_seed, &group_id);
+    if sk_device.public_key() != own_pk {
+        bail!("derived local device key does not match pinned device_pubkey");
+    }
+
+    let Some(entries) = load_and_validate_local_host_entries_fresh(
+        store.root_dir(),
+        rec,
+        cur_gmk_epoch,
+        dial_guard,
+    )?
+    else {
+        return Ok(AutoRepublishHostSharesPlan::NoLocalEntries);
+    };
+
+    let content_hash = compute_host_share_entries_hash(&entries)?;
+    let pinned_same_epoch_seq = rec
+        .host_shares_pins
+        .get(&own_pk)
+        .filter(|(ep, _)| *ep == cur_gmk_epoch)
+        .map_or(0, |(_, s)| *s);
+    if pinned_same_epoch_seq > 0 && rec.cached_host_shares.get(&own_pk) == Some(&entries) {
+        return Ok(AutoRepublishHostSharesPlan::AlreadyCurrent {
+            gmk_epoch: cur_gmk_epoch,
+            content_hash,
+            entry_count: entries.len(),
+        });
+    }
+
+    let prev_seq = rec.local_host_shares_seq.max(pinned_same_epoch_seq);
+    let next_seq = prev_seq
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("shares_seq overflow"))?;
+
+    let payload = HostSharesPayload {
+        group_id,
+        host_pubkey: own_pk,
+        gmk_epoch: cur_gmk_epoch,
+        shares_seq: next_seq,
+        shares: entries.clone(),
+    };
+    let signed = encrypt_and_sign_host_shares(&gmk, &sk_device, &payload)?;
+
+    let target_registry = registry_override
+        .cloned()
+        .unwrap_or_else(|| rec.registry_url.clone());
+    let proxy_url = match proxy_override {
+        Some(explicit) => explicit.cloned(),
+        None => crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?,
+    };
+
+    Ok(AutoRepublishHostSharesPlan::Ready(Box::new(
+        PreparedAutoRepublishHostShares {
+            group_id,
+            pen_slug: rec.pen_slug.clone(),
+            device_pubkey: own_pk,
+            sk_device,
+            target_registry,
+            proxy_url,
+            gmk_epoch: cur_gmk_epoch,
+            shares_seq: next_seq,
+            content_hash,
+            entries,
+            signed,
+        },
+    )))
+}
+
+/// Stage 3 of automatic post-GMK-rotation `SignedHostShares` republish (`#6481`, `#6485`):
+/// atomically updates `local_host_shares_seq`, `host_shares_pins[own_pk]`, and
+/// `cached_host_shares[own_pk]` under `.state.lock` after registry PUT succeeds, without ever
+/// regressing an epoch or overwriting a concurrently committed higher `shares_seq`.
+pub fn commit_auto_republish_local_host_shares(
+    store: &mut ClientStore,
+    state: &AuthorityState,
+    prepared: &PreparedAutoRepublishHostShares,
+) -> anyhow::Result<AutoRepublishHostSharesOutcome> {
+    let group_id = prepared.group_id;
+    let own_pk = prepared.device_pubkey;
+    let cur_gmk_epoch = prepared.gmk_epoch;
+    let next_seq = prepared.shares_seq;
+    let entries = prepared.entries.clone();
+    let entry_count = entries.len();
+    let content_hash = prepared.content_hash;
+
+    let mut committed = false;
+    store.mutate_pen_atomic(&group_id, |updated_rec| {
+        if !matches!(updated_rec.status, PenLifecycleStatus::Active)
+            || updated_rec.gmk_epoch != cur_gmk_epoch
+            || !state.is_host_active(&own_pk)
+            || state.is_frozen()
+            || state.is_pending_delete()
+        {
+            return Ok(());
+        }
+        updated_rec.local_host_shares_seq = updated_rec.local_host_shares_seq.max(next_seq);
+        let prev_pin = updated_rec.host_shares_pins.get(&own_pk).copied();
+        if prev_pin.is_none_or(|p| (cur_gmk_epoch, next_seq) > p) {
+            updated_rec
+                .host_shares_pins
+                .insert(own_pk, (cur_gmk_epoch, next_seq));
+            updated_rec
+                .cached_host_shares
+                .insert(own_pk, entries.clone());
+        }
+        updated_rec.reconcile_share_pins_with_state(state);
+        committed = true;
+        Ok(())
+    })?;
+
+    if committed {
+        Ok(AutoRepublishHostSharesOutcome::Republished {
+            gmk_epoch: cur_gmk_epoch,
+            shares_seq: next_seq,
+            content_hash,
+            entry_count,
+        })
+    } else {
+        Ok(AutoRepublishHostSharesOutcome::NotEligible)
+    }
+}
+
+/// Synchronous immediate (zero-jitter) automatic republish invoked at the end of explicit
+/// `hogman sync` when this active host holds unpublished local `shares.json`/`streams.json`
+/// for `state.gmk_epoch()` (`#6481`, `#6485`). Strictly uses `&dyn HotKeychainStore` (ZERO `sk_owner`).
+pub async fn auto_republish_local_host_shares_for_sync(
+    store: &mut ClientStore,
+    keychain: &dyn HotKeychainStore,
+    state: &AuthorityState,
+    target_registry: &url::Url,
+    proxy_url: Option<&url::Url>,
+    allow_insecure_http: bool,
+) -> anyhow::Result<AutoRepublishHostSharesOutcome> {
+    store.reload()?;
+    match prepare_auto_republish_local_host_shares(
+        store,
+        keychain,
+        state,
+        Some(target_registry),
+        Some(proxy_url),
+        allow_insecure_http,
+        None,
+    )? {
+        AutoRepublishHostSharesPlan::NotEligible => Ok(AutoRepublishHostSharesOutcome::NotEligible),
+        AutoRepublishHostSharesPlan::NoLocalEntries => {
+            Ok(AutoRepublishHostSharesOutcome::NoLocalEntries)
+        }
+        AutoRepublishHostSharesPlan::AlreadyCurrent {
+            gmk_epoch,
+            content_hash,
+            entry_count,
+        } => Ok(AutoRepublishHostSharesOutcome::AlreadyCurrent {
+            gmk_epoch,
+            content_hash,
+            entry_count,
+        }),
+        AutoRepublishHostSharesPlan::Ready(prepared) => {
+            let client = RegistryClient::new_with_proxy(
+                prepared.target_registry.clone(),
+                allow_insecure_http,
+                prepared.proxy_url.as_ref(),
+            )?;
+            client
+                .put_host_shares(&prepared.sk_device, &prepared.group_id, &prepared.signed)
+                .await?;
+            commit_auto_republish_local_host_shares(store, state, &prepared)
+        }
+    }
 }

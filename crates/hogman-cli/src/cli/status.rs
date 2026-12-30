@@ -50,6 +50,9 @@ pub struct PenStatusView {
     pub pen_apex: String,
     pub group_id: String,
     pub this_peer_id: String,
+    pub this_handle: Option<String>,
+    pub this_member_id: Option<String>,
+    pub this_is_host: bool,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_seq: Option<u64>,
@@ -505,8 +508,7 @@ fn build_pen_status_view(
                 None
             };
             let stream_service_count = if is_host {
-                let n = count_server_stream_services_local(Some(st), rec, pk);
-                (n > 0).then_some(n)
+                Some(count_server_stream_services_local(Some(st), rec, pk))
             } else {
                 None
             };
@@ -537,8 +539,7 @@ fn build_pen_status_view(
                 None
             };
             let stream_service_count = if is_host {
-                let n = count_server_stream_services_local(None, rec, pk);
-                (n > 0).then_some(n)
+                Some(count_server_stream_services_local(None, rec, pk))
             } else {
                 None
             };
@@ -636,8 +637,7 @@ fn build_pen_status_view(
     let directory_etag = crate::daemon::format_directory_etag(owner_epoch, gmk_epoch, dir_seq);
     let stream_service_count = auth_state
         .as_ref()
-        .map(|st| crate::ops::resolve_effective_connect_services(st, rec).len())
-        .filter(|&n| n > 0);
+        .map(|st| crate::ops::resolve_effective_connect_services(st, rec).len());
 
     let now_unix = crate::ops::unix_now_secs();
     let shares = collect_pen_shares_readonly(auth_state.as_ref(), rec, now_unix);
@@ -758,11 +758,25 @@ fn build_pen_status_view(
         None
     };
 
+    let this_profile = rec
+        .directory
+        .as_ref()
+        .and_then(|d| d.members.get(&rec.device_pubkey));
+    let this_handle = this_profile.map(|p| sanitize_render(&p.handle));
+    let this_member_id = this_profile.and_then(|p| p.member_id).map(hex::encode);
+    let this_is_host = matches!(rec.status, PenLifecycleStatus::Active)
+        && auth_state.as_ref().map_or(rec.is_host, |st| {
+            !st.is_frozen() && !st.is_pending_delete() && st.is_host_active(&rec.device_pubkey)
+        });
+
     PenStatusView {
         pen_slug: safe_slug,
         pen_apex: sanitize_render(&rec.pen_apex),
         group_id: rec.group_id.to_hex(),
         this_peer_id: rec.device_pubkey.to_hex(),
+        this_handle,
+        this_member_id,
+        this_is_host,
         status,
         delete_seq,
         delete_at_unix,
@@ -1064,7 +1078,8 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 for dev in &member.devices {
                     let name_pad = name_width.saturating_sub(dev.device_name.chars().count());
                     let role_padded = format!("{:<8}", dev.role);
-                    let shares_text = match (dev.share_count, dev.stream_service_count) {
+                    let shares_text =
+                        match (dev.share_count, dev.stream_service_count.filter(|&m| m > 0)) {
                         (Some(1), Some(1)) => "1 share, 1 stream".to_owned(),
                         (Some(1), Some(m)) => format!("1 share, {m} streams"),
                         (Some(n), Some(1)) => format!("{n} shares, 1 stream"),
@@ -2751,6 +2766,213 @@ mod tests {
                 .any(|w| w.contains("plex") && w.contains("hogman share assign")),
             "expected share conflict warning: {:?}",
             report_conflict.pens[0].warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn status_json_exposes_this_identity_convenience_fields_and_zero_stream_count_on_hosts() {
+        let tmp = TempDirGuard::new("status-dx-fields");
+        let state_dir = tmp.0.clone();
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let host_dev = Ed25519SecretKey::generate().unwrap();
+        let host_kem = HybridKemKeyPair::generate().unwrap();
+        let host_ek = host_kem.public_key().unwrap();
+        let personal_dev = Ed25519SecretKey::generate().unwrap();
+        let personal_kem = HybridKemKeyPair::generate().unwrap();
+        let personal_ek = personal_kem.public_key().unwrap();
+        let alice_mid = [0x42u8; 16];
+        let bob_mid = [0x77u8; 16];
+
+        let mut dir = DirectorySnapshot {
+            pen_name: "DX Pen".to_owned(),
+            pen_slug: "dxpen".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            host_dev.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-srv".to_owned(),
+                member_id: Some(alice_mid),
+            },
+        );
+        dir.members.insert(
+            personal_dev.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "bob-laptop".to_owned(),
+                member_id: Some(bob_mid),
+            },
+        );
+
+        let now = crate::ops::unix_now_secs();
+        let genesis = UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery,
+                initial_device_pubkey: host_dev.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek.clone(),
+                initial_device_pop: sign_device_pop(&host_dev, &gid, &host_ek).unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(
+                    &gmk,
+                    &host_ek,
+                    &gid,
+                    1,
+                    1,
+                    &host_dev.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &gid,
+                    1,
+                    1,
+                    1,
+                    &sk_owner.public_key(),
+                    &dir,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    gid,
+                    now - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+        let add_bob = UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: personal_dev.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: personal_ek.clone(),
+                device_pop: sign_device_pop(&personal_dev, &gid, &personal_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(
+                    &gmk,
+                    &personal_ek,
+                    &gid,
+                    1,
+                    1,
+                    &personal_dev.public_key(),
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add_bob, None).unwrap();
+
+        let mut rec = PenClientRecord::new_active(
+            gid,
+            state.genesis_hash(),
+            "dxpen".to_owned(),
+            "p.hogpen.network".to_owned(),
+            host_dev.public_key(),
+            sk_owner.public_key(),
+            rb.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.example.test").unwrap(),
+            Vec::new(),
+            Some(dir),
+        );
+        rec.is_host = true;
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+
+        let report = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let json_val: serde_json::Value = serde_json::to_value(&report).unwrap();
+        let pen_json = &json_val["pens"][0];
+
+        assert_eq!(pen_json["this_handle"], "alice");
+        assert_eq!(pen_json["this_member_id"], hex::encode(alice_mid));
+        assert_eq!(pen_json["this_is_host"], true);
+        assert_eq!(pen_json["stream_service_count"], 0);
+
+        let alice_dev = pen_json["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["handle"] == "alice")
+            .unwrap()["devices"][0]
+            .clone();
+        assert_eq!(alice_dev["is_host"], true);
+        assert_eq!(
+            alice_dev["stream_service_count"], 0,
+            "host entries must emit stream_service_count: 0 unconditionally in status --json"
+        );
+
+        let bob_dev = pen_json["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["handle"] == "bob")
+            .unwrap()["devices"][0]
+            .clone();
+        assert_eq!(bob_dev["is_host"], false);
+        assert!(
+            bob_dev.get("stream_service_count").is_none(),
+            "personal non-host devices omit stream_service_count"
+        );
+
+        // Plain-text rendering must not clutter "0 shares" with ", 0 streams".
+        let plain = render_status_plain(&report);
+        assert!(
+            !plain.contains("0 streams"),
+            "human status output should not print '0 streams':\n{plain}"
         );
 
         let _ = std::fs::remove_dir_all(&state_dir);

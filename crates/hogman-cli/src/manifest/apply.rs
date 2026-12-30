@@ -10,6 +10,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use serde::Serialize;
 use hogman_dag::{
     AuthorityState, Ed25519SecretKey, HostShareEntry, HostShareKind, HostSharesPayload,
     encrypt_and_sign_host_shares,
@@ -35,8 +36,8 @@ use crate::state::{
 
 use super::schema::{MAX_MANIFEST_FILE_BYTES, parse_manifest_bytes};
 use super::validate::{
-    PenPlan, PlannedManifest, build_and_validate_pen_plan, format_apply_plan, select_target_pens,
-    validate_platform_constraints,
+    PenPlan, PlanDiffOp, PlannedManifest, build_and_validate_pen_plan, format_apply_plan,
+    select_target_pens, validate_platform_constraints,
 };
 
 /// Options for [`apply_manifest_with_io`].
@@ -104,6 +105,7 @@ pub enum ApplyPenStatus {
     Unchanged,
     Failed,
     Skipped,
+    DryRun,
 }
 
 impl ApplyPenStatus {
@@ -113,8 +115,66 @@ impl ApplyPenStatus {
             Self::Unchanged => "unchanged",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
+            Self::DryRun => "dry_run",
         }
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Structured single-resource change item emitted in `hogman apply --json` / `--dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonChange {
+    pub action: &'static str,
+    pub name: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_badge: Option<&'static str>,
+}
+
+/// Structured security-elevation notice emitted in `hogman apply --json` / `--dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonElevation {
+    pub pen: String,
+    pub resource: String,
+    pub flag: &'static str,
+    pub reason: String,
+    pub effective_target: String,
+}
+
+/// Structured per-pen plan and execution summary emitted in `hogman apply --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonPen {
+    pub pen: String,
+    pub status: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_seq: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub registry_ahead: bool,
+    pub shares: Vec<ApplyJsonChange>,
+    pub listeners: Vec<ApplyJsonChange>,
+    pub connects: Vec<ApplyJsonChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub send: Vec<ApplyJsonChange>,
+    pub elevations: Vec<ApplyJsonElevation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+}
+
+/// Top-level machine-readable JSON output for `hogman apply --json` and `hogman apply --dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonOutput {
+    pub manifest: String,
+    pub status: &'static str,
+    pub dry_run: bool,
+    pub prune: bool,
+    pub declined: bool,
+    pub ok: bool,
+    pub elevations: Vec<ApplyJsonElevation>,
+    pub pens: Vec<ApplyJsonPen>,
 }
 
 /// Per-pen execution summary in [`ApplyReport`].
@@ -142,6 +202,136 @@ impl ApplyReport {
         self.outcomes
             .iter()
             .any(|o| o.status == ApplyPenStatus::Failed)
+    }
+
+    /// Projects this [`ApplyReport`] into a structured [`ApplyJsonOutput`] carrying per-pen
+    /// planned `shares`, `listeners`, `connects` create/update/remove/unchanged diffs and
+    /// required `elevations[]` so `hogman apply --dry-run --json` gives scripts and agents the
+    /// exact same plan as human output (`#6489`).
+    pub fn to_json_output(&self) -> ApplyJsonOutput {
+        let plan_by_slug: BTreeMap<&str, &PenPlan> = self
+            .plan
+            .pens
+            .iter()
+            .map(|p| (p.pen_slug.as_str(), p))
+            .collect();
+
+        let map_elevation = |ev: &super::validate::ElevationItem| ApplyJsonElevation {
+            pen: ev.pen_slug.clone(),
+            resource: ev.resource.clone(),
+            flag: ev.flag.as_str(),
+            reason: ev.reason.clone(),
+            effective_target: ev.effective_target.clone(),
+        };
+
+        let extract_plan_sections = |pen_plan: Option<&PenPlan>| {
+            let mut shares = Vec::new();
+            let mut listeners = Vec::new();
+            let mut connects = Vec::new();
+            let mut send = Vec::new();
+            let mut elevations = Vec::new();
+            let mut notices = Vec::new();
+            if let Some(p) = pen_plan {
+                for item in &p.diff_items {
+                    let action = match item.op {
+                        PlanDiffOp::Add => "create",
+                        PlanDiffOp::Update => "update",
+                        PlanDiffOp::Remove => "remove",
+                        PlanDiffOp::Unchanged => "unchanged",
+                    };
+                    let change = ApplyJsonChange {
+                        action,
+                        name: item.name.clone(),
+                        detail: item.detail.clone(),
+                        target_badge: item.target_badge,
+                    };
+                    match item.category {
+                        "share" => shares.push(change),
+                        "listener" => listeners.push(change),
+                        "connect" => connects.push(change),
+                        "send" => send.push(change),
+                        _ => {}
+                    }
+                }
+                elevations = p.elevations.iter().map(map_elevation).collect();
+                notices = p.info_highlights.clone();
+            }
+            (shares, listeners, connects, send, elevations, notices)
+        };
+
+        let pens: Vec<ApplyJsonPen> = if self.declined && self.outcomes.is_empty() {
+            self.plan
+                .pens
+                .iter()
+                .map(|p| {
+                    let (shares, listeners, connects, send, elevations, notices) =
+                        extract_plan_sections(Some(p));
+                    ApplyJsonPen {
+                        pen: p.pen_slug.clone(),
+                        status: "declined".to_owned(),
+                        message: "declined by operator".to_owned(),
+                        published_seq: None,
+                        registry_ahead: false,
+                        shares,
+                        listeners,
+                        connects,
+                        send,
+                        elevations,
+                        notices,
+                    }
+                })
+                .collect()
+        } else {
+            self.outcomes
+                .iter()
+                .map(|o| {
+                    let pen_plan = plan_by_slug.get(o.pen_slug.as_str()).copied();
+                    let (shares, listeners, connects, send, elevations, notices) =
+                        extract_plan_sections(pen_plan);
+                    ApplyJsonPen {
+                        pen: o.pen_slug.clone(),
+                        status: o.status.as_str().to_owned(),
+                        message: o.message.clone(),
+                        published_seq: o.published_seq,
+                        registry_ahead: o.registry_ahead,
+                        shares,
+                        listeners,
+                        connects,
+                        send,
+                        elevations,
+                        notices,
+                    }
+                })
+                .collect()
+        };
+
+        let status = if self.dry_run {
+            "dry_run"
+        } else if self.declined {
+            "declined"
+        } else if self.has_failure() {
+            "failed"
+        } else if !self.plan.has_any_change() {
+            "unchanged"
+        } else {
+            "applied"
+        };
+
+        ApplyJsonOutput {
+            manifest: self.plan.manifest_display_path.display().to_string(),
+            status,
+            dry_run: self.dry_run,
+            prune: self.plan.prune,
+            declined: self.declined,
+            ok: !self.has_failure(),
+            elevations: self
+                .plan
+                .all_elevations()
+                .into_iter()
+                .map(map_elevation)
+                .collect(),
+            pens,
+        }
     }
 
     /// Formats the deterministic per-pen status table (`@swinherd` `#6204` Q4).
@@ -360,7 +550,7 @@ pub async fn apply_manifest_with_io(
             .map(|p| ApplyPenOutcome {
                 pen_slug: p.pen_slug.clone(),
                 status: if p.has_any_change() {
-                    ApplyPenStatus::Skipped
+                    ApplyPenStatus::DryRun
                 } else {
                     ApplyPenStatus::Unchanged
                 },

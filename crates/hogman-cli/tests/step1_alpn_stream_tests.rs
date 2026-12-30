@@ -2463,8 +2463,8 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
     .await;
     assert!(!carol_ok, "non-allowlisted carol connect must fail");
     assert!(
-        carol_err.contains("connect to peer")
-            && carol_err.contains("service 'obs-api' failed:")
+        carol_err.contains("peer @alice/srv has no active listener for 'obs-api'")
+            && carol_err.contains("or did not allow this device")
             && !carol_err.contains("state lock")
             && !carol_err.contains("game bytes"),
         "expected clean remote denial without state lock / game bytes:\n{carol_err}"

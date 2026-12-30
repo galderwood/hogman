@@ -2189,3 +2189,124 @@ async fn manifest_accept_incoming_sends_round_trip_and_owner_vault_elevation_gat
     )
     .expect("Windows manifest validation must permit accept_incoming_sends = true");
 }
+
+#[tokio::test]
+async fn apply_dry_run_json_emits_structured_plan_and_elevations() {
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let remote_host_hex = pen.peer_alice_pk.to_hex();
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+    let manifest_path = fx.root.join("hogman.toml");
+
+    // Initial dry-run with a new web share, a new loopback TCP http_identity listener (elevation!),
+    // and a new connect.
+    let toml_v1 = format!(
+        r#"version = 1
+
+[pens.homelab.shares.web-app]
+target = "http://127.0.0.1:8080"
+
+[pens.homelab.listeners.api]
+target = "127.0.0.1:18080"
+allow = ["@bob/workstation"]
+http_identity = true
+direct_only = true
+
+[pens.homelab.connects.remote-db]
+service = "pgdb"
+bind = "127.0.0.1:15432"
+peer = "{remote_host_hex}"
+"#,
+    );
+    std::fs::write(&manifest_path, &toml_v1).unwrap();
+
+    let mut io = MockPromptIo::non_tty();
+    let dry_rep = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            dry_run: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("dry-run must succeed");
+    assert!(dry_rep.dry_run);
+    assert_eq!(dry_rep.outcomes[0].status, ApplyPenStatus::DryRun);
+
+    let json = serde_json::to_value(dry_rep.to_json_output()).unwrap();
+    assert_eq!(json["status"], "dry_run");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["elevations"].as_array().unwrap().len(), 1);
+    assert_eq!(json["elevations"][0]["flag"], "http_identity");
+    assert_eq!(json["elevations"][0]["resource"], "listener:api");
+
+    let pen_json = &json["pens"][0];
+    assert_eq!(pen_json["pen"], "homelab");
+    assert_eq!(pen_json["status"], "dry_run");
+    assert_eq!(pen_json["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(pen_json["shares"][0]["action"], "create");
+    assert_eq!(pen_json["shares"][0]["name"], "web-app");
+    assert_eq!(pen_json["shares"][0]["target_badge"], "[loopback]");
+    assert_eq!(pen_json["listeners"].as_array().unwrap().len(), 1);
+    assert_eq!(pen_json["listeners"][0]["action"], "create");
+    assert_eq!(pen_json["listeners"][0]["name"], "api");
+    assert_eq!(pen_json["connects"].as_array().unwrap().len(), 1);
+    assert_eq!(pen_json["connects"][0]["action"], "create");
+    assert_eq!(pen_json["connects"][0]["name"], "remote-db");
+    assert_eq!(pen_json["elevations"].as_array().unwrap().len(), 1);
+    assert_eq!(pen_json["elevations"][0]["flag"], "http_identity");
+
+    // Apply v1 offline, then dry-run v2 with --prune updating web-app and removing api & remote-db.
+    apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            yes: true,
+            allow_unsafe: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("apply v1 offline");
+
+    let toml_v2 = r#"version = 1
+
+[pens.homelab.shares.web-app]
+target = "http://127.0.0.1:9090"
+"#;
+    std::fs::write(&manifest_path, toml_v2).unwrap();
+
+    let dry_v2 = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path),
+            dry_run: true,
+            prune: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("dry-run v2 with prune");
+    let json_v2 = serde_json::to_value(dry_v2.to_json_output()).unwrap();
+    assert_eq!(json_v2["status"], "dry_run");
+    assert_eq!(json_v2["elevations"].as_array().unwrap().len(), 0);
+    let pen_v2 = &json_v2["pens"][0];
+    assert_eq!(pen_v2["shares"][0]["action"], "update");
+    assert_eq!(pen_v2["shares"][0]["name"], "web-app");
+    assert_eq!(pen_v2["listeners"][0]["action"], "remove");
+    assert_eq!(pen_v2["listeners"][0]["name"], "api");
+    assert_eq!(pen_v2["connects"][0]["action"], "remove");
+    assert_eq!(pen_v2["connects"][0]["name"], "remote-db");
+}

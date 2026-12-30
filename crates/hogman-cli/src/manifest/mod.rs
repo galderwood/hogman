@@ -16,7 +16,8 @@ mod validate;
 mod tests;
 
 pub use apply::{
-    ApplyOptions, ApplyPenOutcome, ApplyPenStatus, ApplyPromptIo, ApplyReport, StdApplyPromptIo,
+    ApplyJsonChange, ApplyJsonElevation, ApplyJsonOutput, ApplyJsonPen, ApplyOptions,
+    ApplyPenOutcome, ApplyPenStatus, ApplyPromptIo, ApplyReport, StdApplyPromptIo,
     apply_manifest_with_io,
 };
 pub use export::{ExportOptions, ExportReport, export_manifest};

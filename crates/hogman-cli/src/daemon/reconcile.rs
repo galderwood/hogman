@@ -46,8 +46,8 @@ use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAutho
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
 use super::sync_loop::{
-    PenSseWatchParams, PoboxWake, PoboxWakeSignal, spawn_pen_sse_watcher_with_pobox,
-    spawn_pobox_wake_worker_for_pen,
+    HostSharesAutoRepublishState, PenSseWatchParams, PoboxWake, PoboxWakeSignal,
+    spawn_pen_sse_watcher_with_pobox, spawn_pobox_wake_worker_for_pen,
 };
 
 struct PenSnapshotFromDisk {
@@ -1043,32 +1043,80 @@ impl DaemonInner {
     ) -> JoinHandle<()> {
         let inner_weak = Arc::downgrade(self);
         let interval_dur = self.config.sync_interval.max(Duration::from_millis(200));
+        let republish_timing = self.config.auto_republish_timing;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval_dur);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             ticker.tick().await;
+            let mut auto_republish = HostSharesAutoRepublishState::new(republish_timing);
+
+            // Evaluate once on pen startup in case initial startup sync already observed a
+            // rotated `gmk_epoch` while the daemon was offline (`#6481`, `#6485`).
+            if !pen_cancel.is_cancelled()
+                && let Some(inner) = inner_weak.upgrade()
+            {
+                inner
+                    .evaluate_host_shares_auto_republish(group_id, &mut auto_republish)
+                    .await;
+            }
 
             loop {
-                let periodic_tick = tokio::select! {
-                    biased;
-                    _ = pen_cancel.cancelled() => break,
-                    _ = sync_notify.notified() => false,
-                    _ = ticker.tick() => true,
+                enum LoopWake {
+                    Cancel,
+                    RepublishDue,
+                    SyncNotify,
+                    PeriodicTick,
+                }
+                let wake = {
+                    let republish_sleep = async {
+                        match auto_republish.next_deadline() {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = pen_cancel.cancelled() => LoopWake::Cancel,
+                        _ = republish_sleep => LoopWake::RepublishDue,
+                        _ = sync_notify.notified() => LoopWake::SyncNotify,
+                        _ = ticker.tick() => LoopWake::PeriodicTick,
+                    }
                 };
                 if pen_cancel.is_cancelled() {
+                    auto_republish.clear_pending_and_backoff();
                     break;
                 }
                 let Some(inner) = inner_weak.upgrade() else {
                     break;
                 };
+                let periodic_tick = match wake {
+                    LoopWake::Cancel => {
+                        auto_republish.clear_pending_and_backoff();
+                        break;
+                    }
+                    LoopWake::RepublishDue => {
+                        inner
+                            .execute_scheduled_host_shares_republish(
+                                group_id,
+                                &mut auto_republish,
+                                &sync_notify,
+                            )
+                            .await;
+                        continue;
+                    }
+                    LoopWake::SyncNotify => false,
+                    LoopWake::PeriodicTick => true,
+                };
                 match inner.sync_and_apply_pen_outcome(group_id, true).await {
                     Ok(None) => {
+                        auto_republish.clear_pending_and_backoff();
                         break;
                     }
                     Ok(Some(out))
                         if (out.revoked || out.frozen || out.pending_delete)
                             && out.layer0_revocation_confirmed =>
                     {
+                        auto_republish.clear_pending_and_backoff();
                         break;
                     }
                     Ok(Some(out)) => {
@@ -1079,6 +1127,11 @@ impl DaemonInner {
                             if periodic_tick {
                                 pobox_wake.wake(PoboxWake::Both);
                             }
+                            // Check if this active host needs to republish its own local
+                            // `shares.json` + `streams.json` for `out.gmk_epoch` (`#6481`, `#6485`).
+                            inner
+                                .evaluate_host_shares_auto_republish(group_id, &mut auto_republish)
+                                .await;
                             match run_autorenew_pass_for_pen(
                                 &inner.config.state_dir,
                                 group_id,
@@ -1114,6 +1167,289 @@ impl DaemonInner {
                 }
             }
         })
+    }
+
+    /// Inspects Layer-0 eligibility and fresh local `shares.json`/`streams.json` validation
+    /// under a brief `store_lock` (strictly `HotKeychain`, zero `sk_owner`) and schedules a
+    /// randomized jittered republish when this active host has not yet published for the
+    /// current `(gmk_epoch, content_hash)` (`#6481`, `#6485`).
+    async fn evaluate_host_shares_auto_republish(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        tracker: &mut HostSharesAutoRepublishState,
+    ) {
+        let state_dir = self.config.state_dir.clone();
+        let allow_insecure_http = self.config.allow_insecure_http;
+        let authority_cache = Arc::clone(&self.authority_cache);
+        let dial_guard = self.dial_guard.clone();
+
+        let eval_res = {
+            let _guard = self.store_lock.lock().await;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<ops::AutoRepublishHostSharesPlan> {
+                let store = ClientStore::open_readonly(state_dir.clone())?;
+                let Some(rec) = store.get_pen(&group_id) else {
+                    return Ok(ops::AutoRepublishHostSharesPlan::NotEligible);
+                };
+                if !matches!(rec.status, PenLifecycleStatus::Active) {
+                    return Ok(ops::AutoRepublishHostSharesPlan::NotEligible);
+                }
+                let Some(state_arc) = authority_cache.get_or_load_readonly(&store, rec)? else {
+                    return Ok(ops::AutoRepublishHostSharesPlan::NotEligible);
+                };
+                let keychain = open_hot_keychain(&state_dir)?;
+                ops::prepare_auto_republish_local_host_shares(
+                    &store,
+                    &keychain,
+                    &state_arc,
+                    None,
+                    None,
+                    allow_insecure_http,
+                    Some(&dial_guard),
+                )
+            })
+            .await
+        };
+
+        match eval_res {
+            Ok(Ok(ops::AutoRepublishHostSharesPlan::NotEligible))
+            | Ok(Ok(ops::AutoRepublishHostSharesPlan::NoLocalEntries)) => {
+                tracker.clear_pending_and_backoff();
+            }
+            Ok(Ok(ops::AutoRepublishHostSharesPlan::AlreadyCurrent {
+                gmk_epoch,
+                content_hash,
+                ..
+            })) => {
+                tracker.record_published(gmk_epoch, content_hash);
+            }
+            Ok(Ok(ops::AutoRepublishHostSharesPlan::Ready(prepared))) => {
+                if tracker.is_already_published(prepared.gmk_epoch, prepared.content_hash) {
+                    tracker.record_published(prepared.gmk_epoch, prepared.content_hash);
+                    return;
+                }
+                if let Some(delay) = tracker.schedule_if_needed(
+                    prepared.gmk_epoch,
+                    prepared.content_hash,
+                    tokio::time::Instant::now(),
+                ) {
+                    debug!(
+                        group_id = %group_id.to_hex(),
+                        pen_slug = %prepared.pen_slug,
+                        gmk_epoch = prepared.gmk_epoch,
+                        entry_count = prepared.entries.len(),
+                        delay_ms = delay.as_millis() as u64,
+                        "scheduled automatic host-shares republish after GMK rotation"
+                    );
+                }
+            }
+            Ok(Err(_)) => {
+                // Sanitized log (`#6485` #4): never log share targets, URLs, or local paths.
+                tracker.clear_pending_and_backoff();
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    "skipping automatic host-shares republish: local shares/streams failed validation"
+                );
+            }
+            Err(_) => {
+                tracker.clear_pending_and_backoff();
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    "automatic host-shares republish evaluation task failed"
+                );
+            }
+        }
+    }
+
+    /// Executes a scheduled lock-free 3-stage automatic `SignedHostShares` republish (`#6481`, `#6485`):
+    /// Stage 1 re-verifies Layer-0 authority & fresh disk validation under brief `store_lock`,
+    /// Stage 2 uploads via `sk_device` with ZERO locks held, and Stage 3 commits local pins/cache.
+    async fn execute_scheduled_host_shares_republish(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        tracker: &mut HostSharesAutoRepublishState,
+        sync_notify: &Arc<Notify>,
+    ) {
+        let state_dir = self.config.state_dir.clone();
+        let allow_insecure_http = self.config.allow_insecure_http;
+        let authority_cache = Arc::clone(&self.authority_cache);
+        let dial_guard = self.dial_guard.clone();
+
+        // Stage 1 (brief lock): fresh Layer-0 check + fresh disk re-validation + `sk_device` signing.
+        let stage1 = {
+            let _guard = self.store_lock.lock().await;
+            tokio::task::spawn_blocking(
+                move || -> anyhow::Result<(Option<AuthorityState>, ops::AutoRepublishHostSharesPlan)> {
+                    let store = ClientStore::open_readonly(state_dir.clone())?;
+                    let Some(rec) = store.get_pen(&group_id) else {
+                        return Ok((None, ops::AutoRepublishHostSharesPlan::NotEligible));
+                    };
+                    if !matches!(rec.status, PenLifecycleStatus::Active) {
+                        return Ok((None, ops::AutoRepublishHostSharesPlan::NotEligible));
+                    }
+                    let Some(state_arc) = authority_cache.get_or_load_readonly(&store, rec)? else {
+                        return Ok((None, ops::AutoRepublishHostSharesPlan::NotEligible));
+                    };
+                    let state_owned = (*state_arc).clone();
+                    let keychain = open_hot_keychain(&state_dir)?;
+                    let plan = ops::prepare_auto_republish_local_host_shares(
+                        &store,
+                        &keychain,
+                        &state_owned,
+                        None,
+                        None,
+                        allow_insecure_http,
+                        Some(&dial_guard),
+                    )?;
+                    Ok((Some(state_owned), plan))
+                },
+            )
+            .await
+        };
+
+        let (state, prepared) = match stage1 {
+            Ok(Ok((_, ops::AutoRepublishHostSharesPlan::NotEligible)))
+            | Ok(Ok((_, ops::AutoRepublishHostSharesPlan::NoLocalEntries))) => {
+                tracker.clear_pending_and_backoff();
+                return;
+            }
+            Ok(Ok((_, ops::AutoRepublishHostSharesPlan::AlreadyCurrent {
+                gmk_epoch,
+                content_hash,
+                ..
+            }))) => {
+                tracker.record_published(gmk_epoch, content_hash);
+                return;
+            }
+            Ok(Ok((Some(st), ops::AutoRepublishHostSharesPlan::Ready(prep)))) => (st, prep),
+            Ok(Ok((None, ops::AutoRepublishHostSharesPlan::Ready(_)))) => {
+                tracker.clear_pending_and_backoff();
+                return;
+            }
+            Ok(Err(_)) => {
+                tracker.clear_pending_and_backoff();
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    "skipping automatic host-shares republish: local shares/streams failed validation"
+                );
+                return;
+            }
+            Err(_) => {
+                tracker.clear_pending_and_backoff();
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    "automatic host-shares republish prepare task failed"
+                );
+                return;
+            }
+        };
+
+        if tracker.is_already_published(prepared.gmk_epoch, prepared.content_hash) {
+            tracker.record_published(prepared.gmk_epoch, prepared.content_hash);
+            return;
+        }
+
+        // Stage 2 (ZERO locks): upload `sk_device`-signed, new-GMK-encrypted `SignedHostShares`.
+        let client = match crate::registry_client::RegistryClient::new_with_proxy(
+            prepared.target_registry.clone(),
+            allow_insecure_http,
+            prepared.proxy_url.as_ref(),
+        ) {
+            Ok(c) => c,
+            Err(_) => {
+                let delay = tracker.record_transient_failure(
+                    prepared.gmk_epoch,
+                    prepared.content_hash,
+                    tokio::time::Instant::now(),
+                );
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    pen_slug = %prepared.pen_slug,
+                    gmk_epoch = prepared.gmk_epoch,
+                    entry_count = prepared.entries.len(),
+                    retry_in_secs = delay.as_secs(),
+                    "deferred automatic host-shares republish: registry client init failed"
+                );
+                return;
+            }
+        };
+
+        if let Err(err) = client
+            .put_host_shares(&prepared.sk_device, &group_id, &prepared.signed)
+            .await
+        {
+            if matches!(err.http_status(), Some(401 | 403 | 409)) {
+                // Nudge Layer-0 sync promptly so any revocation/demotion or concurrent
+                // shares_seq advance is reconciled immediately.
+                sync_notify.notify_one();
+            }
+            let delay = tracker.record_transient_failure(
+                prepared.gmk_epoch,
+                prepared.content_hash,
+                tokio::time::Instant::now(),
+            );
+            warn!(
+                group_id = %group_id.to_hex(),
+                pen_slug = %prepared.pen_slug,
+                gmk_epoch = prepared.gmk_epoch,
+                entry_count = prepared.entries.len(),
+                retry_in_secs = delay.as_secs(),
+                "transient error during automatic host-shares republish; backing off"
+            );
+            return;
+        }
+
+        // Stage 3 (brief lock): commit `local_host_shares_seq`, `host_shares_pins`, and
+        // `cached_host_shares[own_pk]`.
+        let gmk_epoch = prepared.gmk_epoch;
+        let content_hash = prepared.content_hash;
+        let entry_count = prepared.entries.len();
+        let pen_slug = prepared.pen_slug.clone();
+        let commit_state_dir = self.config.state_dir.clone();
+        let commit_res = {
+            let _guard = self.store_lock.lock().await;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<ops::AutoRepublishHostSharesOutcome> {
+                let mut store = ClientStore::open(commit_state_dir)?;
+                ops::commit_auto_republish_local_host_shares(&mut store, &state, &prepared)
+            })
+            .await
+        };
+
+        match commit_res {
+            Ok(Ok(ops::AutoRepublishHostSharesOutcome::Republished {
+                gmk_epoch,
+                content_hash,
+                entry_count,
+                ..
+            })) => {
+                tracker.record_published(gmk_epoch, content_hash);
+                info!(
+                    group_id = %group_id.to_hex(),
+                    pen_slug = %pen_slug,
+                    gmk_epoch,
+                    entry_count,
+                    "automatically republished host shares after GMK rotation"
+                );
+                self.publish_snapshots().await;
+            }
+            Ok(Ok(_)) => {
+                tracker.clear_pending_and_backoff();
+            }
+            Ok(Err(_)) | Err(_) => {
+                let delay = tracker.record_transient_failure(
+                    gmk_epoch,
+                    content_hash,
+                    tokio::time::Instant::now(),
+                );
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    pen_slug = %pen_slug,
+                    gmk_epoch,
+                    entry_count,
+                    retry_in_secs = delay.as_secs(),
+                    "failed committing automatic host-shares republish; backing off"
+                );
+            }
+        }
     }
 
     /// Executes lock-free 3-stage sync (`C5`): `store_lock` is NEVER held across async HTTP I/O.

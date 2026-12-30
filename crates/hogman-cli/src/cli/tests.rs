@@ -4315,6 +4315,9 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             pen_apex: "p.hogpen.network".to_owned(),
             group_id: "11".repeat(32),
             this_peer_id: "aa".repeat(32),
+            this_handle: Some("alice".to_owned()),
+            this_member_id: None,
+            this_is_host: false,
             status: "pending delete".to_owned(),
             delete_seq: Some(7),
             delete_at_unix: Some(1_750_000_000),
@@ -4548,6 +4551,9 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             pen_apex: "p.hogpen.network".to_owned(),
             group_id: "22".repeat(32),
             this_peer_id: "bb".repeat(32),
+            this_handle: Some("alice".to_owned()),
+            this_member_id: None,
+            this_is_host: false,
             status: "active".to_owned(),
             delete_seq: None,
             delete_at_unix: None,
@@ -4961,6 +4967,9 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 pen_apex: "p.hogpen.network".to_owned(),
                 group_id: group_id.clone(),
                 this_peer_id: "bb".repeat(32),
+                this_handle: None,
+                this_member_id: None,
+                this_is_host: false,
                 status: "active".to_owned(),
                 delete_seq: None,
                 delete_at_unix: None,
@@ -4994,6 +5003,9 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 pen_apex: "p.hogpen.network".to_owned(),
                 group_id: "22".repeat(32),
                 this_peer_id: "cc".repeat(32),
+                this_handle: None,
+                this_member_id: None,
+                this_is_host: false,
                 status: "active".to_owned(),
                 delete_seq: None,
                 delete_at_unix: None,
@@ -6224,8 +6236,19 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
     );
     assert_eq!(
         count_visible_opts(root.find_subcommand("apply").unwrap()),
-        vec!["pen", "dry_run", "prune"]
+        vec!["dry_run", "prune", "yes"]
     );
+    let apply_help = root
+        .find_subcommand_mut("apply")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for flag in ["--dry-run", "--prune", "--yes"] {
+        assert!(
+            apply_help.contains(flag),
+            "`hogman apply --help` must show {flag}:\n{apply_help}"
+        );
+    }
     assert_eq!(
         count_visible_opts(root.find_subcommand("export").unwrap()),
         vec!["pen", "out"]

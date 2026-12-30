@@ -124,7 +124,10 @@ pub use snapshots::{
     AdminSealedSecretView, AdminShareView, build_admin_dashboard_snapshot,
     build_native_host_snapshot,
 };
-pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};
+pub use sync_loop::{
+    AUTO_REPUBLISH_BACKOFF_INITIAL, AUTO_REPUBLISH_BACKOFF_MAX, AUTO_REPUBLISH_JITTER_MAX,
+    AUTO_REPUBLISH_JITTER_MIN, AutoRepublishTiming, MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser,
+};
 pub(crate) use sync_loop::start_standalone_pobox_sync;
 pub use wake_dispatch::{
     MAX_WAKE_CONCURRENT_TASKS, MAX_WAKE_QUEUE_ENTRIES, MAX_WAKE_TIMERS,
@@ -170,6 +173,9 @@ pub struct DaemonConfig {
     pub acme_override: Option<hogman_hostd::config::AcmeHostdConfig>,
     /// Debounced polling interval for `pens/*/shares.json` live share watching (default `200 ms`).
     pub shares_watch_interval: Duration,
+    /// Anti-thundering-herd jitter and bounded backoff policy for automatic post-GMK-rotation
+    /// `SignedHostShares` republish (default `2..=45 s` jitter, `5 s..=300 s` backoff).
+    pub auto_republish_timing: AutoRepublishTiming,
 }
 
 impl DaemonConfig {
@@ -189,6 +195,7 @@ impl DaemonConfig {
             direct_addrs: HashMap::new(),
             acme_override: None,
             shares_watch_interval: DEFAULT_SHARES_WATCH_INTERVAL,
+            auto_republish_timing: AutoRepublishTiming::default(),
         }
     }
 }

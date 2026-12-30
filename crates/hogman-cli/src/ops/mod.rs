@@ -70,12 +70,16 @@ pub(crate) use host_shares::{
     build_merged_host_share_entries, load_verified_host_context_hot_only,
 };
 pub use host_shares::{
+    AutoRepublishHostSharesOutcome, AutoRepublishHostSharesPlan, PreparedAutoRepublishHostShares,
     PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
     PublishHostStreamRequest, PublishHostdSharesOutcome, PublishHostdSharesRequest,
     PublishShareTarget, PublishedHostdShareSummary, RemoveHostShareOutcome,
-    RemoveHostStreamOutcome, default_hostd_pid_path, default_shares_file_path, publish_host_share,
-    publish_host_stream_service, publish_host_stream_service_with_validator, publish_hostd_shares,
-    remove_host_share, remove_host_stream_service, restore_host_streams_file,
+    RemoveHostStreamOutcome, auto_republish_local_host_shares_for_sync,
+    commit_auto_republish_local_host_shares, compute_host_share_entries_hash,
+    default_hostd_pid_path, default_shares_file_path, prepare_auto_republish_local_host_shares,
+    publish_host_share, publish_host_stream_service, publish_host_stream_service_with_validator,
+    publish_hostd_shares, remove_host_share, remove_host_stream_service,
+    restore_host_streams_file,
 };
 pub use hostd_config::{
     DEFAULT_ACME_NS1_URL, InitHostdConfigOutcome, InitHostdConfigRequest,

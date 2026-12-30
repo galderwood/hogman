@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod cbor_crypto_tests;
 mod host_shares_tests;
 mod i127_prod_cutover_tests;

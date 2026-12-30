@@ -197,6 +197,7 @@ if list_only == "1":
 
 os.umask(0o077)
 passed = 0
+skipped = 0
 failed = 0
 total_start = time.monotonic()
 
@@ -221,8 +222,8 @@ for s in selected:
         if affected_info is not None:
             mode = affected_info.get("mode")
             if mode == "none":
-                passed += 1
-                print(f"PASS {name} (0.0s, skipped: {affected_info.get('reason')})", flush=True)
+                skipped += 1
+                print(f"SKIP {name} (0.0s, {affected_info.get('reason')})", flush=True)
                 continue
             if mode == "packages" and "--workspace" in cmd:
                 idx = cmd.index("--workspace")
@@ -308,10 +309,13 @@ for s in selected:
                 print(f"  | {line}", flush=True)
 
 total_elapsed = time.monotonic() - total_start
-total = passed + failed
+ran = passed + failed
 if failed:
-    print(f"run-tests: FAIL ({failed}/{total} failed, {total_elapsed:.1f}s)", flush=True)
+    print(f"run-tests: FAIL ({failed}/{ran} failed, {skipped} skipped, {total_elapsed:.1f}s)", flush=True)
     sys.exit(1)
-print(f"run-tests: PASS ({passed}/{total} suites, {total_elapsed:.1f}s)", flush=True)
+if skipped:
+    print(f"run-tests: PASS ({passed}/{ran} ran, {skipped} skipped, {total_elapsed:.1f}s)", flush=True)
+else:
+    print(f"run-tests: PASS ({passed}/{ran} suites, {total_elapsed:.1f}s)", flush=True)
 sys.exit(0)
 PY

@@ -32,9 +32,16 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 DEFAULT_BASE_CANDIDATES = ("origin/dev", "dev", "origin/main", "main")
 
 
+def _strip_dot_slash(relpath: str) -> str:
+    p = relpath
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
 def is_docs_only_path(relpath: str) -> bool:
     """Explicit docs allowlist (RT-13a). Everything else is non-docs."""
-    p = relpath.lstrip("./")
+    p = _strip_dot_slash(relpath)
     if p.startswith("docs/") or p.startswith("changelog.d/"):
         return True
     if p.endswith(".md") and not p.startswith("crates/"):
@@ -180,7 +187,7 @@ def select_affected_crates(
     direct: Set[str] = set()
     docs_only_count = 0
     for raw in changed_files:
-        p = raw.lstrip("./")
+        p = _strip_dot_slash(raw)
         if is_docs_only_path(p):
             docs_only_count += 1
             continue
@@ -243,6 +250,8 @@ def check_dev_client_isolation(meta: dict) -> List[str]:
          normal or build `[dependencies]` entry on another workspace crate.
       2. Only `hogman-cli`'s own `dev-client` feature may enable `<crate>/dev-client`
          (or `dep:<crate>/dev-client`, `<crate>?/dev-client`) on other workspace crates.
+      3. No workspace crate (including `hogman-cli`) may have its `default` feature
+         transitively reach `dev-client` (bare or `<crate>/dev-client`).
     """
     violations: List[str] = []
     ws_ids = set(meta.get("workspace_members") or [])
@@ -261,7 +270,8 @@ def check_dev_client_isolation(meta: dict) -> List[str]:
                     f"{pkg_name}: unconditional dev-client feature on {kind or 'normal'} dependency {dep_name}"
                 )
 
-        for feat_name, feat_deps in (p.get("features") or {}).items():
+        features_map = p.get("features") or {}
+        for feat_name, feat_deps in features_map.items():
             for item in feat_deps:
                 if "/dev-client" not in item:
                     continue
@@ -272,6 +282,27 @@ def check_dev_client_isolation(meta: dict) -> List[str]:
                     violations.append(
                         f"{pkg_name}: feature '{feat_name}' enables '{item}' (only hogman-cli's dev-client feature may forward dev-client)"
                     )
+
+        # Expand `default` transitively within this crate's own feature table.
+        if "default" in features_map:
+            seen_feats: Set[str] = {"default"}
+            q: deque[str] = deque(["default"])
+            while q:
+                cur = q.popleft()
+                for item in features_map.get(cur) or []:
+                    if item == "dev-client":
+                        violations.append(
+                            f"{pkg_name}: default feature transitively enables 'dev-client'"
+                        )
+                    elif "/dev-client" in item:
+                        target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
+                        if target_crate in ws_names:
+                            violations.append(
+                                f"{pkg_name}: default feature transitively enables '{item}'"
+                            )
+                    elif item in features_map and item not in seen_feats:
+                        seen_feats.add(item)
+                        q.append(item)
 
     return violations
 

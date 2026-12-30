@@ -187,7 +187,41 @@ class AffectedCratesTests(unittest.TestCase):
                 },
             ],
         }
-        self.assertEqual(len(MOD.check_dev_client_isolation(leaked_feat)), 1)
+        self.assertGreaterEqual(len(MOD.check_dev_client_isolation(leaked_feat)), 1)
+
+        default_core = {
+            "workspace_members": ["core"],
+            "packages": [
+                {
+                    "id": "core",
+                    "name": "hogman-client-core",
+                    "dependencies": [],
+                    "features": {"default": ["dev-client"], "dev-client": []},
+                },
+            ],
+        }
+        self.assertEqual(len(MOD.check_dev_client_isolation(default_core)), 1)
+
+        default_cli = {
+            "workspace_members": ["cli"],
+            "packages": [
+                {
+                    "id": "cli",
+                    "name": "hogman-cli",
+                    "dependencies": [],
+                    "features": {"default": ["indirect"], "indirect": ["dev-client"], "dev-client": []},
+                },
+            ],
+        }
+        self.assertEqual(len(MOD.check_dev_client_isolation(default_cli)), 1)
+
+    def test_dot_slash_prefix_does_not_corrupt_dotfiles(self) -> None:
+        self.assertEqual(MOD._strip_dot_slash("./crates/hogman-cli/src/lib.rs"), "crates/hogman-cli/src/lib.rs")
+        self.assertEqual(MOD._strip_dot_slash(".github/workflows/ci.yml"), ".github/workflows/ci.yml")
+        res = MOD.select_affected_crates(
+            [".github/workflows/ci.yml"], self.dir_to_name, self.rev_deps, self.all_crates
+        )
+        self.assertEqual(res["mode"], "workspace")
 
 
 if __name__ == "__main__":

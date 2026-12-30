@@ -256,7 +256,7 @@ jobs:
           key: rust-win-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-win-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Test Windows crate libraries (win-proc, client-core, owner-keys, client-ops, api-server, daemon, tui, hostd, net)
+      - name: Test Windows crate libraries (win-proc, client-core, owner-keys, client-ops, api-server, daemon, tui, send, hostd, net)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -273,6 +273,8 @@ jobs:
           cargo test -p hogman-daemon --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-tui --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-send --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-hostd --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

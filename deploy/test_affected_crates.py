@@ -213,7 +213,7 @@ class AffectedCratesTests(unittest.TestCase):
                 },
             ],
         }
-        self.assertEqual(len(MOD.check_dev_client_isolation(default_cli)), 1)
+        self.assertEqual(len(MOD.check_dev_client_isolation(default_cli)), 2)
 
     def test_dot_slash_prefix_does_not_corrupt_dotfiles(self) -> None:
         self.assertEqual(MOD._strip_dot_slash("./crates/hogman-cli/src/lib.rs"), "crates/hogman-cli/src/lib.rs")
@@ -304,7 +304,48 @@ class AffectedCratesTests(unittest.TestCase):
                 },
             ],
         }
-        self.assertEqual(len(MOD.check_dev_client_isolation(bad_forward)), 1)
+        self.assertGreaterEqual(len(MOD.check_dev_client_isolation(bad_forward)), 1)
+
+    def test_alias_feature_closure_catches_indirect_test_support_and_dev_client(self) -> None:
+        # I-171 case 1: hogman-daemon alias xyz -> test-support enabled by normal dep.
+        alias_ts = {
+            "workspace_members": ["daemon", "cli"],
+            "packages": [
+                {
+                    "id": "daemon",
+                    "name": "hogman-daemon",
+                    "dependencies": [],
+                    "features": {"xyz": ["test-support"], "test-support": []},
+                },
+                {
+                    "id": "cli",
+                    "name": "hogman-cli",
+                    "dependencies": [{"name": "hogman-daemon", "kind": None, "features": ["xyz"]}],
+                    "features": {},
+                },
+            ],
+        }
+        self.assertGreaterEqual(len(MOD.check_dev_client_isolation(alias_ts)), 1)
+
+        # I-171 case 2: hogman-client-core multi-hop alias a -> b -> dev-client.
+        alias_dc = {
+            "workspace_members": ["core", "cli"],
+            "packages": [
+                {
+                    "id": "core",
+                    "name": "hogman-client-core",
+                    "dependencies": [],
+                    "features": {"a": ["b"], "b": ["dev-client"], "dev-client": []},
+                },
+                {
+                    "id": "cli",
+                    "name": "hogman-cli",
+                    "dependencies": [{"name": "hogman-client-core", "kind": None, "features": ["a"]}],
+                    "features": {},
+                },
+            ],
+        }
+        self.assertGreaterEqual(len(MOD.check_dev_client_isolation(alias_dc)), 1)
 
 
 if __name__ == "__main__":

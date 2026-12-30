@@ -302,32 +302,36 @@ def check_dev_client_isolation(meta: dict) -> List[str]:
                             f"{pkg_name}: feature '{feat_name}' enables '{item}' (test-support must be [dev-dependencies] only)"
                         )
 
-        # Expand `default` transitively within this crate's own feature table.
-        if "default" in features_map:
-            seen_feats: Set[str] = {"default"}
-            q: deque[str] = deque(["default"])
+        # Expand EVERY feature transitively within this crate's own feature table (I-171):
+        # no alias feature (including `default`) may transitively reach `dev-client`
+        # (other than `dev-client` itself) or `test-support` (other than `test-support` itself).
+        for feat_name in features_map:
+            seen_feats: Set[str] = {feat_name}
+            q: deque[str] = deque([feat_name])
             while q:
                 cur = q.popleft()
                 for item in features_map.get(cur) or []:
-                    if item == "dev-client":
+                    if item == "dev-client" and feat_name != "dev-client":
                         violations.append(
-                            f"{pkg_name}: default feature transitively enables 'dev-client'"
+                            f"{pkg_name}: feature '{feat_name}' transitively enables 'dev-client'"
+                        )
+                    elif item == "test-support" and feat_name != "test-support":
+                        violations.append(
+                            f"{pkg_name}: feature '{feat_name}' transitively enables 'test-support'"
                         )
                     elif "/dev-client" in item:
                         target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
-                        if target_crate in ws_names:
+                        if target_crate in ws_names and not (
+                            pkg_name == "hogman-cli" and feat_name == "dev-client"
+                        ):
                             violations.append(
-                                f"{pkg_name}: default feature transitively enables '{item}'"
+                                f"{pkg_name}: feature '{feat_name}' transitively enables '{item}'"
                             )
-                    elif item == "test-support":
-                        violations.append(
-                            f"{pkg_name}: default feature transitively enables 'test-support'"
-                        )
                     elif "/test-support" in item:
                         target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
                         if target_crate in ws_names:
                             violations.append(
-                                f"{pkg_name}: default feature transitively enables '{item}'"
+                                f"{pkg_name}: feature '{feat_name}' transitively enables '{item}'"
                             )
                     elif item in features_map and item not in seen_feats:
                         seen_feats.add(item)

@@ -41,6 +41,7 @@ url.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+hogman-acme = { workspace = true, features = ["test-support"] }
 hogman-dag = { workspace = true, features = ["test-support"] }
 rcgen.workspace = true
 tokio-websockets.workspace = true

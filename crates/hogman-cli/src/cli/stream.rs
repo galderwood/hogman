@@ -1419,16 +1419,40 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
                 .await
                 {
                     Ok((latest_state, _)) => {
-                        head_seq.store(latest_state.head_seq(), Ordering::SeqCst);
+                        let incoming_owner_epoch = latest_state.owner_epoch();
+                        let incoming_head_seq = latest_state.head_seq();
+                        head_seq.store(incoming_head_seq, Ordering::SeqCst);
                         let should_stop = latest_state.is_frozen()
                             || latest_state.is_pending_delete()
                             || !latest_state.is_host_active(&own_pk);
-                        let _ = acl
+                        if let Err(err) = acl
                             .replace_verified_authority_state(
                                 latest_state,
                                 std::collections::BTreeMap::new(),
                             )
-                            .await;
+                            .await
+                        {
+                            let error_kind = match err {
+                                hogman_hostd::HostdError::Config(_) => "config",
+                                hogman_hostd::HostdError::Ssrf(_) => "ssrf",
+                                hogman_hostd::HostdError::Forbidden(_) => "forbidden",
+                                hogman_hostd::HostdError::Tls(_) => "tls",
+                                hogman_hostd::HostdError::Protocol(_) => "protocol",
+                                hogman_hostd::HostdError::Upstream(_) => "upstream",
+                                hogman_hostd::HostdError::Sidecar(_) => "sidecar",
+                                hogman_hostd::HostdError::Acme(_) => "acme",
+                                hogman_hostd::HostdError::Net(_) => "net",
+                                hogman_hostd::HostdError::Dag(_) => "dag",
+                                hogman_hostd::HostdError::Io(_) => "io",
+                            };
+                            tracing::warn!(
+                                group_id = %group_id.to_hex(),
+                                incoming_owner_epoch,
+                                incoming_head_seq,
+                                error_kind,
+                                "rejected incoming authority state update"
+                            );
+                        }
                         if should_stop {
                             reg_cancel_for_sync.cancel();
                             break;

@@ -14,24 +14,22 @@
 //!   (`hogman kick` + Layer-0 gossip-in-preamble) immediate stream teardown.
 
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    ALPN_GAME, ALPN_STREAM, ALPN_WEB, AddDeviceOp, AuthorityState, CanonicalCbor,
-    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
-    GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RevokeDeviceOp, SigAlg,
-    SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
-    sign_device_pop, wrap_gmk,
+    ALPN_GAME, ALPN_STREAM, ALPN_WEB, AuthorityState, CanonicalCbor, Ed25519PublicKey,
+    Ed25519SecretKey, GroupId, SignedLogEntry,
 };
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers};
-use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
+use hogman_hostd::config::{HostdConfig, ShareConfig};
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
+use hogman_hostd::ssrf::DialGuard;
 use hogman_hostd::stream_host::{
     DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
     StreamHostRegistry, StreamServiceSpec, StreamTarget, validate_stream_service_spec,
@@ -40,7 +38,7 @@ use hogman_hostd::{
     EmbeddedHostdOptions, HostdError, HostdServer, compute_endpoint_alpns, recompute_endpoint_alpns,
 };
 use hogman_net::NetError;
-use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::stream::{
     MAX_STREAM_PREAMBLE_CBOR_BYTES, STREAM_BIND_MAGIC, StreamBindAck, StreamBindPreamble,
     connect_stream_direct, exchange_stream_bind,
@@ -49,14 +47,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use super::common::{base_hostd_config, bind_loopback_endpoint, web_share};
+
 const TEST_APEX: &str = "p.hogman-stream-test.example";
 
 struct TestPen {
+    fx: DagFixture,
     group_id: GroupId,
-    owner_sk: Ed25519SecretKey,
-    owner_pk: Ed25519PublicKey,
-    genesis_hash: EntryHash,
-    gmk: Gmk,
     host_sk: Ed25519SecretKey,
     peer1_sk: Ed25519SecretKey,
     peer1_pk: Ed25519PublicKey,
@@ -68,239 +65,73 @@ struct TestPen {
 impl TestPen {
     fn new() -> Self {
         hogman_net::ensure_crypto_provider();
-        let owner_sk = Ed25519SecretKey::generate().unwrap();
-        let owner_pk = owner_sk.public_key();
-        let (group_id, rec_bundle) =
-            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
-                .unwrap();
-
-        let host_sk = Ed25519SecretKey::generate().unwrap();
-        let host_pk = host_sk.public_key();
-        let host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
-        let host_ek = host_kp.public_key().unwrap();
-        let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
-
-        let gmk = Gmk::generate().unwrap();
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
+        let mut fx = DagFixture::new_pen_with_options("mypen", true, false);
+        let peer1 = fx.add_device(false);
+        let peer2 = fx.add_device(false);
+        let group_id = fx.group_id;
+        let host_sk = fx.initial_device_sk.clone();
+        let state = fx.state.clone();
+        Self {
+            fx,
             group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_pk,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_pk,
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery.clone(),
-                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-                initial_device_pubkey: host_pk,
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: host_ek.clone(),
-                initial_device_pop: host_pop,
-                initial_device_is_host: true,
-                initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
-                recovery_wrap: wrap_gmk(
-                    &gmk,
-                    &rec_bundle.ek_recovery,
-                    &group_id,
-                    1,
-                    1,
-                    &rec_bundle.pk_recovery,
-                )
-                .unwrap(),
-                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
-                directory: encrypt_directory(
-                    &gmk,
-                    &group_id,
-                    1,
-                    1,
-                    1,
-                    &owner_pk,
-                    &DirectorySnapshot::default(),
-                )
-                .unwrap(),
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    now_unix - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: None,
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-        let genesis_hash = genesis.entry_hash().unwrap();
-        let state = AuthorityState::from_genesis(genesis).unwrap();
-
-        let mut pen = Self {
-            group_id,
-            owner_sk,
-            owner_pk,
-            genesis_hash,
-            gmk,
             host_sk,
-            peer1_sk: Ed25519SecretKey::generate().unwrap(),
-            peer1_pk: Ed25519PublicKey([0u8; 32]),
-            peer2_sk: Ed25519SecretKey::generate().unwrap(),
-            peer2_pk: Ed25519PublicKey([0u8; 32]),
+            peer1_sk: peer1.sk,
+            peer1_pk: peer1.pk,
+            peer2_sk: peer2.sk,
+            peer2_pk: peer2.pk,
             state,
-        };
-        pen.peer1_pk = pen.peer1_sk.public_key();
-        pen.peer2_pk = pen.peer2_sk.public_key();
-        pen.add_device(&pen.peer1_sk.clone());
-        pen.add_device(&pen.peer2_sk.clone());
-        pen
-    }
-
-    fn add_device(&mut self, sk: &Ed25519SecretKey) {
-        let pk = sk.public_key();
-        let kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
-        let ek = kp.public_key().unwrap();
-        let pop = sign_device_pop(sk, &self.group_id, &ek).unwrap();
-        let wrap = wrap_gmk(
-            &self.gmk,
-            &ek,
-            &self.group_id,
-            self.state.owner_epoch(),
-            self.state.gmk_epoch(),
-            &pk,
-        )
-        .unwrap();
-        let entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: self.group_id,
-            seq: self.state.head_seq() + 1,
-            prev_hash: self.state.head_hash(),
-            owner_epoch: self.state.owner_epoch(),
-            recovery_epoch: self.state.recovery_epoch(),
-            author: self.owner_pk,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: ek,
-                device_pop: pop,
-                is_host: false,
-                device_wrap: wrap,
-            })),
         }
-        .sign(&self.owner_sk)
-        .unwrap();
-        self.state.apply_entry(entry, None).unwrap();
     }
 
     fn sign_revoke_device(&self, victim: Ed25519PublicKey) -> SignedLogEntry {
-        let next_gmk = Gmk::generate().unwrap();
-        let next_gmk_epoch = self.state.gmk_epoch() + 1;
-        let owner_epoch = self.state.owner_epoch();
-        let rec_wrap = wrap_gmk(
-            &next_gmk,
-            self.state.ek_recovery(),
-            &self.group_id,
-            owner_epoch,
-            next_gmk_epoch,
-            &self.state.pk_recovery(),
+        let (op, _new_gmk) = self
+            .fx
+            .build_revoke_device_op(victim, std::collections::BTreeSet::new());
+        self.fx.sign_owner_op(
+            Some(self.fx.state.ek_recovery().wrap_alg),
+            hogman_dag::LogOp::RevokeDevice(Box::new(op)),
         )
-        .unwrap();
-        let dir = encrypt_directory(
-            &next_gmk,
-            &self.group_id,
-            owner_epoch,
-            next_gmk_epoch,
-            1,
-            &self.owner_pk,
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-
-        UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: self.group_id,
-            seq: self.state.head_seq() + 1,
-            prev_hash: self.state.head_hash(),
-            owner_epoch,
-            recovery_epoch: self.state.recovery_epoch(),
-            author: self.owner_pk,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
-                device_pubkey: victim,
-                gmk_epoch: next_gmk_epoch,
-                key_commit: compute_key_commit(
-                    &self.group_id,
-                    owner_epoch,
-                    next_gmk_epoch,
-                    &next_gmk,
-                ),
-                recovery_wrap: rec_wrap,
-                directory: dir,
-                additional_device_pubkeys: BTreeSet::new(),
-            })),
-        }
-        .sign(&self.owner_sk)
-        .unwrap()
     }
 
     fn embedded_hostd_config(&self) -> HostdConfig {
-        HostdConfig {
-            group_id: self.group_id,
-            pen_apex: TEST_APEX.to_owned(),
-            pinned_genesis_hash: Some(self.genesis_hash),
-            pinned_pk_owner: Some(self.owner_pk),
-            min_owner_epoch: 1,
-            allowed_relay_urls: Vec::new(),
-            allow_relay_disabled: true,
-            allow_insecure_http: true,
-            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            acme_storage_dir: None,
-            acme: None,
-            pen_slug_binding: None,
-            admission_voucher: None,
-            upstream_policy: UpstreamPolicy::default(),
-            shares: Vec::new(),
-            shares_file: None,
-            cert_status_file: None,
-            max_streams_per_peer: 16,
-            max_requests_per_share: 16,
-            tls_handshake_timeout_ms: 5_000,
-            http_header_timeout_ms: 5_000,
-        }
+        let mut cfg = base_hostd_config(&self.state, TEST_APEX);
+        cfg.allow_insecure_http = true;
+        cfg.http_header_timeout_ms = 5_000;
+        cfg
     }
 
     async fn bind_endpoint(&self, sk: &Ed25519SecretKey) -> Arc<ManagedPenEndpoint> {
-        let mut cfg = PenEndpointConfig::new(*self.group_id.as_bytes(), *sk.as_bytes(), Vec::new());
-        cfg.allow_relay_disabled = true;
-        cfg.https_probes = false;
-        cfg.alpns = Vec::new();
-        cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-        ManagedPenEndpoint::bind(cfg).await.unwrap()
+        bind_loopback_endpoint(self.group_id, sk).await
+    }
+
+    async fn start_stream_host(
+        &self,
+        host_ep: &Arc<ManagedPenEndpoint>,
+        dial_guard: DialGuard,
+        registry: Arc<StreamHostRegistry>,
+    ) -> Arc<HostdServer> {
+        let mut opts = EmbeddedHostdOptions::new(
+            Arc::clone(host_ep),
+            Ed25519SecretKey::from_bytes(*self.host_sk.as_bytes()),
+        );
+        opts.dial_guard = dial_guard;
+        opts.stream_registry = Some(registry);
+        HostdServer::start_embedded(
+            self.embedded_hostd_config(),
+            self.state.clone(),
+            ShareCertResolver::new(),
+            opts,
+        )
+        .await
+        .unwrap()
     }
 }
 
 fn dummy_web_share(port: u16) -> ShareConfig {
-    ShareConfig {
-        fqdn: format!("app--mypen.{TEST_APEX}"),
-        target: UpstreamTarget::Http {
-            url: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
-        },
-        direct_only: false,
-    }
+    web_share(
+        &format!("app--mypen.{TEST_APEX}"),
+        &format!("http://127.0.0.1:{port}"),
+    )
 }
 
 async fn wait_until_alpns(ep: &ManagedPenEndpoint, expected: &[&[u8]]) {
@@ -410,21 +241,9 @@ async fn recompute_endpoint_alpns_truth_table_and_dynamic_hostd_updates() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard.clone();
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&ep, dial_guard.clone(), Arc::clone(&registry))
+        .await;
 
     // Starting with 0 shares + 1 stream listener -> [ALPN_STREAM, ALPN_REVOCATION_PUSH].
     assert_eq!(
@@ -590,18 +409,11 @@ fn stream_host_registry_validation_duplicates_and_raii_lifecycle() {
             "/var/run/docker.sock must be rejected"
         );
 
-        let base = PathBuf::from("/tmp").join(format!(
-            "hm-stream-uds-val-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let bad_dir = base.join("wide");
-        let good_dir = base.join("priv");
+        let base = TempStateDir::new("st-uds-v");
+        let bad_dir = base.child("wide");
+        let good_dir = base.child("priv");
         std::fs::create_dir_all(&bad_dir).unwrap();
         std::fs::create_dir_all(&good_dir).unwrap();
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&good_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -629,7 +441,6 @@ fn stream_host_registry_validation_duplicates_and_raii_lifecycle() {
             )
             .expect("0700 owner-only UDS parent must succeed");
         drop(uds_reg);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     // 7. Duplicate registration fails closed; unregister cancels token; stale guard drop does NOT remove new registration.
@@ -739,18 +550,11 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
 
     // 3. Start local owner-only UDS echo server inside a 0700 directory (Unix).
     #[cfg(unix)]
-    let (uds_base, uds_path, uds_task) = {
+    let (_uds_base, uds_path, uds_task) = {
         use std::os::unix::fs::PermissionsExt;
-        let base = PathBuf::from("/tmp").join(format!(
-            "hm-stream-uds-e2e-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let sock_dir = base.join("s");
+        let base = TempStateDir::new("st-uds-e");
+        let sock_dir = base.child("s");
         std::fs::create_dir_all(&sock_dir).unwrap();
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock_path = sock_dir.join("echo.sock");
         let uds_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
@@ -777,21 +581,9 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
 
     let registry = StreamHostRegistry::new();
     let dial_guard = DialGuard::new();
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard.clone();
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard.clone(), Arc::clone(&registry))
+        .await;
 
     let host_cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
@@ -1197,10 +989,7 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
     tcp_task.abort();
     hold_task.abort();
     #[cfg(unix)]
-    {
-        uds_task.abort();
-        let _ = std::fs::remove_dir_all(&uds_base);
-    }
+    uds_task.abort();
     p2_conn.close(0u32.into(), b"done");
     peer1_ep.shutdown().await;
     peer2_ep.shutdown().await;
@@ -1232,21 +1021,9 @@ async fn alpn_stream_preamble_gossip_revocation_enforced_before_bind_ack() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
 
     let cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
@@ -1322,21 +1099,9 @@ async fn alpn_stream_unregister_cancels_active_stream_and_clears_alpn() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
 
     let cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
@@ -1424,16 +1189,9 @@ fn http_identity_validation_enforces_loopback_opt_in_and_bounds() {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let base = PathBuf::from("/tmp").join(format!(
-            "hm-id-uds-val-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let priv_dir = base.join("priv");
+        let base = TempStateDir::new("id-uds-v");
+        let priv_dir = base.child("priv");
         std::fs::create_dir_all(&priv_dir).unwrap();
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let mut uds_id = StreamServiceSpec::new(
@@ -1454,8 +1212,6 @@ fn http_identity_validation_enforces_loopback_opt_in_and_bounds() {
             validate_stream_service_spec(&uds_all, &dial_guard),
             Err(HostdError::Config(_))
         ));
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     // 4. Fixed internal defaults (32 concurrent / 8 per peer / 64 MiB body) and test override bounds.
@@ -1515,21 +1271,9 @@ async fn http_identity_rejects_malformed_and_smuggling_requests_before_upstream_
     spec.http_identity = true;
     let _reg = registry.register(spec, &dial_guard).unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
 
     let cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
@@ -1718,21 +1462,9 @@ async fn http_identity_enforces_max_body_bytes_413_declared_and_chunked_without_
     spec.http_identity = true;
     let _reg = registry.register(spec, &dial_guard).unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
 
     let cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
@@ -2000,19 +1732,12 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
 
     // Spawn UDS backend in a 0700 directory (Unix)
     #[cfg(unix)]
-    let (uds_base, uds_path, uds_task) = {
+    let (_uds_base, uds_path, uds_task) = {
         use std::os::unix::fs::PermissionsExt;
 
-        let base = PathBuf::from("/tmp").join(format!(
-            "hm-id-uds-e2e-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let sock_dir = base.join("s");
+        let base = TempStateDir::new("id-uds-e");
+        let sock_dir = base.child("s");
         std::fs::create_dir_all(&sock_dir).unwrap();
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock_path = sock_dir.join("app.sock");
         let uds_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
@@ -2073,21 +1798,9 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
         )
         .unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
 
     let cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
@@ -2472,10 +2185,7 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
     tcp_task.abort();
     raw_task.abort();
     #[cfg(unix)]
-    {
-        uds_task.abort();
-        let _ = std::fs::remove_dir_all(&uds_base);
-    }
+    uds_task.abort();
     p1_conn.close(0u32.into(), b"done");
     peer1_ep.shutdown().await;
     host_ep.shutdown().await;
@@ -2547,21 +2257,9 @@ async fn stream_host_log_requests_and_active_streams_observability() {
     http_spec.http_identity = true;
     let _reg_http = registry.register(http_spec, &dial_guard).unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
 
     let cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
@@ -2802,21 +2500,9 @@ async fn pr1_response_header_timeout_and_symmetric_stop_sending_preserve_413() {
     .with_response_header_timeout_for_test(Duration::from_secs(11));
     assert!(registry.register(spec_bad, &dial_guard).is_err());
 
-    let mut opts = EmbeddedHostdOptions::new(
-        Arc::clone(&host_ep),
-        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
-    );
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&registry));
-
-    let server = HostdServer::start_embedded(
-        pen.embedded_hostd_config(),
-        pen.state.clone(),
-        ShareCertResolver::new(),
-        opts,
-    )
-    .await
-    .unwrap();
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
     let cancel = CancellationToken::new();
     let run_srv = Arc::clone(&server);
     let run_cancel = cancel.clone();
@@ -2941,16 +2627,8 @@ async fn pr1_embedded_hostd_loads_streams_file_reconciles_live_and_toggles_relay
         }
     });
 
-    let mut rnd = [0u8; 6];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let dir = std::env::temp_dir().join(format!("hm-embedded-streams-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let streams_path = dir.join("streams.json");
+    let dir = TempStateDir::new("emb-str");
+    let streams_path = dir.child("streams.json");
 
     // 1. Initial streams.json v2 with one direct-only service.
     let mut initial = LocalStreamsFile::empty();
@@ -3056,5 +2734,4 @@ async fn pr1_embedded_hostd_loads_streams_file_reconciles_live_and_toggles_relay
     echo_task.abort();
     peer1_ep.shutdown().await;
     host_ep.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }

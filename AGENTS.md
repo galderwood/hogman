@@ -26,6 +26,12 @@ Agent operating map for `galderwood/hogman` (Hogman V2 client, host daemon, exte
 - **Pure-move test consolidation:** moving or refactoring tests must preserve total test count (record before/after counts); deleting or `#[ignore]`-ing any test requires a stated reason and `@swinherd` sign-off (enforced by `deploy/check-diff-guards.py`).
 - **Repository privacy:** zero personal names/usernames, local home paths, private overlay domains/IPs, or internal workspace names in tracked files, commits, or PR text; use generic examples only.
 
+## Architecture & Surface-Area Discipline
+
+- **Pure Decision Cores + Direct RAII Shells (Rule 3):** Keep snapshot, decision, and validation logic (`hogman-dag`, `share_resolve`, manifest/path validation) pure and zero-I/O. Keep async streaming and OS boundary shells (`cap_std::Dir`, `OwnedSemaphorePermit`, `ZeroizeOnDrop`, `DiskReservationGuard`) using direct RAII ownership — do not force `Vec<Effect>` or mini-VM indirection onto streaming or OS boundary shells.
+- **Reuse-Before-Writing:** Before adding private-file I/O, CBOR codecs, HTTP/1.1 parsers, QUIC stream pools, or test fixtures, reuse the canonical shared primitive (`fs_security`, `hyper`, Wave 2A `test_support` builders) instead of copy-pasting a second copy.
+- **Removal Discipline:** Before removing any public crate export, CLI subcommand, or persisted file, grep `hogman-ops` (`v2/` and `deploy/`) for callers and verify leftover on-disk secret files have a safe zero-wipe path.
+
 ## `@hogman` -> `@farmer` integration handoff
 
 - **Cohesive block PRs:** Land one cohesive PR per self-contained feature block instead of slicing a single feature into 3–4 serial micro-PRs. Split out a separate PR only when a `CODEOWNERS` path (`/.github/`, `/deploy/`, `/deny.toml`, `/formal/`, `/SECURITY.md`) requires isolated approval.

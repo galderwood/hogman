@@ -2173,3 +2173,162 @@ async fn decrypt_latest_directory_surfaces_canonical_cbor_upgrade_error_and_pres
 
     registry.shutdown().await;
 }
+
+#[test]
+fn i177_wipe_pen_local_state_never_follows_symlinks_or_junctions_in_pens_and_pobox() {
+    let work = TempDirGuard::new("i177-pen-wipe-symlink");
+    let state_dir = work.path().join("state");
+    let outside_dir = work.path().join("outside-canary");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let mut store = ClientStore::open(state_dir.clone()).expect("open client store");
+    let keychain = InMemoryKeychain::new();
+    let fix = build_active_host_pen_fixture(
+        &mut store,
+        &keychain,
+        Url::parse("https://registry.example.net").unwrap(),
+    );
+    let rec = store
+        .get_pen(&fix.group_id)
+        .expect("pen record exists")
+        .clone();
+    let gid_hex = fix.group_id.to_hex();
+
+    let pen_dir = state_dir.join("pens").join(&gid_hex);
+    let pen_nested = pen_dir.join("nested");
+    let pobox_dir = state_dir.join("pobox").join(&gid_hex);
+    let pobox_nested = pobox_dir.join("doors");
+    std::fs::create_dir_all(&pen_nested).expect("create pens/<gid>/nested");
+    std::fs::create_dir_all(&pobox_nested).expect("create pobox/<gid>/doors");
+
+    // Regular sibling files inside pens/<gid>/ and pobox/<gid>/ MUST be wiped & removed.
+    let pen_regular = pen_dir.join("shares.json");
+    let pen_nested_regular = pen_nested.join("cache.bin");
+    let pobox_regular = pobox_dir.join("inbox.json");
+    let pobox_nested_regular = pobox_nested.join("door.json");
+    std::fs::write(&pen_regular, b"sensitive-pen-share-config").expect("write pen regular");
+    std::fs::write(&pen_nested_regular, b"sensitive-nested-pen-cache")
+        .expect("write pen nested regular");
+    std::fs::write(&pobox_regular, b"sensitive-pobox-inbox").expect("write pobox regular");
+    std::fs::write(&pobox_nested_regular, b"sensitive-pobox-door")
+        .expect("write pobox nested regular");
+
+    // Outside canary targets that MUST remain completely untouched with identical bytes.
+    let canary_pen_bytes = b"CANARY-OUTSIDE-PEN-TARGET-DO-NOT-WIPE-0123456789";
+    let canary_pobox_bytes = b"CANARY-OUTSIDE-POBOX-TARGET-DO-NOT-WIPE-9876543210";
+    let outside_pen_dir = outside_dir.join("pen-target-dir");
+    let outside_pobox_dir = outside_dir.join("pobox-target-dir");
+    std::fs::create_dir_all(&outside_pen_dir).expect("create outside pen target dir");
+    std::fs::create_dir_all(&outside_pobox_dir).expect("create outside pobox target dir");
+    let outside_pen_dir_file = outside_pen_dir.join("secret.txt");
+    let outside_pobox_dir_file = outside_pobox_dir.join("secret.txt");
+    std::fs::write(&outside_pen_dir_file, canary_pen_bytes).expect("write outside pen dir canary");
+    std::fs::write(&outside_pobox_dir_file, canary_pobox_bytes)
+        .expect("write outside pobox dir canary");
+
+    #[cfg(unix)]
+    let (outside_pen_file, outside_pobox_file) = {
+        let outside_pen_file = outside_dir.join("outside-pen-file.txt");
+        let outside_pobox_file = outside_dir.join("outside-pobox-file.txt");
+        std::fs::write(&outside_pen_file, canary_pen_bytes).expect("write outside pen file canary");
+        std::fs::write(&outside_pobox_file, canary_pobox_bytes)
+            .expect("write outside pobox file canary");
+
+        std::os::unix::fs::symlink(&outside_pen_file, pen_dir.join("escape-file-link"))
+            .expect("create file symlink in pens/<gid>");
+        std::os::unix::fs::symlink(&outside_pen_dir, pen_dir.join("escape-dir-link"))
+            .expect("create dir symlink in pens/<gid>");
+        std::os::unix::fs::symlink(&outside_pobox_file, pobox_dir.join("escape-file-link"))
+            .expect("create file symlink in pobox/<gid>");
+        std::os::unix::fs::symlink(&outside_pobox_dir, pobox_dir.join("escape-dir-link"))
+            .expect("create dir symlink in pobox/<gid>");
+
+        (outside_pen_file, outside_pobox_file)
+    };
+
+    #[cfg(windows)]
+    let (pen_junction, pobox_junction) = {
+        let pen_junction = pen_dir.join("escape-dir-junction");
+        let pobox_junction = pobox_dir.join("escape-dir-junction");
+        for (link, target) in [
+            (&pen_junction, &outside_pen_dir),
+            (&pobox_junction, &outside_pobox_dir),
+        ] {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .expect("run cmd /C mklink /J");
+            assert!(
+                status.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        (pen_junction, pobox_junction)
+    };
+
+    let report = super::wipe_pen_local_state(&mut store, &keychain, &rec, false, true)
+        .expect("wipe_pen_local_state succeeds without following symlinks/junctions");
+    assert_eq!(report.group_id, fix.group_id);
+    assert_eq!(report.remaining_pens, 0);
+
+    // Regular sibling files inside BOTH pens/<gid>/ and pobox/<gid>/ MUST be wiped & removed.
+    assert!(
+        !pen_regular.exists(),
+        "regular sibling file in pens/<gid>/ must be wiped and removed"
+    );
+    assert!(
+        !pen_nested_regular.exists(),
+        "nested regular sibling file in pens/<gid>/nested/ must be wiped and removed"
+    );
+    assert!(
+        !pobox_regular.exists(),
+        "regular sibling file in pobox/<gid>/ must be wiped and removed"
+    );
+    assert!(
+        !pobox_nested_regular.exists(),
+        "nested regular sibling file in pobox/<gid>/doors/ must be wiped and removed"
+    );
+
+    // Outside targets pointed to by symlinks / NTFS junctions MUST remain intact with identical bytes!
+    assert_eq!(
+        std::fs::read(&outside_pen_dir_file).expect("outside pen dir canary must remain readable"),
+        canary_pen_bytes,
+        "wipe_pen_local_state must NEVER follow directory symlink/junction in pens/<gid>/ to outside target"
+    );
+    assert_eq!(
+        std::fs::read(&outside_pobox_dir_file)
+            .expect("outside pobox dir canary must remain readable"),
+        canary_pobox_bytes,
+        "wipe_pen_local_state must NEVER follow directory symlink/junction in pobox/<gid>/ to outside target"
+    );
+
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            std::fs::read(&outside_pen_file)
+                .expect("outside pen file canary must remain readable"),
+            canary_pen_bytes,
+            "wipe_pen_local_state must NEVER follow file symlink in pens/<gid>/ to outside target"
+        );
+        assert_eq!(
+            std::fs::read(&outside_pobox_file)
+                .expect("outside pobox file canary must remain readable"),
+            canary_pobox_bytes,
+            "wipe_pen_local_state must NEVER follow file symlink in pobox/<gid>/ to outside target"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // Clean up junctions explicitly before TempDirGuard drops.
+        let _ = std::fs::remove_dir(&pen_junction);
+        let _ = std::fs::remove_dir(&pobox_junction);
+    }
+}

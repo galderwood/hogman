@@ -30,10 +30,10 @@ use hogman_dag::{
     Ed25519PublicKey, Ed25519SecretKey, GroupId, HybridKemKeyPair, compute_owner_ek_hash,
 };
 
-use crate::{CliError, Result};
+use hogman_client_core::state::{decode_hybrid_kem_keypair, encode_hybrid_kem_keypair};
+use hogman_client_core::{CliError, Result};
 
-use super::keychain::HGO1_VAULT_MAGIC;
-use super::types::{decode_hybrid_kem_keypair, encode_hybrid_kem_keypair};
+use crate::owner_vault::{HGO1_VAULT_MAGIC, UnlockedOwnerKeys};
 
 /// `HGO1` envelope schema version.
 pub const HGO1_VERSION: u8 = 1;
@@ -74,16 +74,11 @@ pub const MAX_HGO1_CIPHERTEXT_BYTES: usize = 16 * 1024;
 pub const MIN_HGO1_CIPHERTEXT_BYTES: usize = 16;
 
 /// Build-channel environment tag bound into `HGO1` AAD so prod and `dev-client` vaults are
-/// cryptographically domain-separated.
-pub(crate) fn current_hgo1_env_tag() -> &'static str {
-    #[cfg(feature = "dev-client")]
-    {
-        "dev"
-    }
-    #[cfg(not(feature = "dev-client"))]
-    {
-        "prod"
-    }
+/// cryptographically domain-separated. Sourced directly from
+/// [`hogman_client_core::dev_guard::BUILD_CHANNEL_TAG`] so `hogman-owner-keys` defines zero
+/// `dev-client` feature flag of its own (`RT-2` / `RT-12`).
+pub const fn current_hgo1_env_tag() -> &'static str {
+    hogman_client_core::dev_guard::BUILD_CHANNEL_TAG
 }
 
 /// Logical bundle type encoded in `HGO1` key `1`.
@@ -665,7 +660,7 @@ pub fn unseal_active_hgo1_bundle(
     group_id: GroupId,
     bytes: &[u8],
     password: &str,
-) -> Result<super::keychain::UnlockedOwnerKeys> {
+) -> Result<UnlockedOwnerKeys> {
     unseal_active_hgo1_bundle_with_env(current_hgo1_env_tag(), group_id, bytes, password)
 }
 
@@ -674,11 +669,11 @@ pub(crate) fn unseal_active_hgo1_bundle_with_env(
     group_id: GroupId,
     bytes: &[u8],
     password: &str,
-) -> Result<super::keychain::UnlockedOwnerKeys> {
+) -> Result<UnlockedOwnerKeys> {
     let (header, plaintext) =
         unseal_hgo1_plaintext(env_tag, group_id, Hgo1BundleKind::Active, bytes, password)?;
     let mut val = decode_canonical_value_int_keys(&plaintext)?;
-    let res = (|| -> Result<super::keychain::UnlockedOwnerKeys> {
+    let res = (|| -> Result<UnlockedOwnerKeys> {
         let mut r = CborMapReader::new(&val)?;
         let sk_bytes = Zeroizing::new(expect_fixed_bytes::<32>(r.take_required(0)?)?);
         let owner_kem = match r.take_optional(1) {
@@ -703,7 +698,7 @@ pub(crate) fn unseal_active_hgo1_bundle_with_env(
                     .to_owned(),
             ));
         }
-        Ok(super::keychain::UnlockedOwnerKeys {
+        Ok(UnlockedOwnerKeys {
             sk_owner,
             owner_kem,
         })

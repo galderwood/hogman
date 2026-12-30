@@ -1,69 +1,207 @@
-//! Centralized keychain factory and compile-time custody split between hot daemon/device
-//! secrets ([`HotKeychain`]) and cold pen-owner key custody ([`OwnerKeyVault`]) (`I-137`).
-//!
-//! Architecture contract:
-//! - [`HotKeychain`] implements ONLY [`HotKeychainStore`] (strictly the 4 hot slots:
-//!   `DeviceTransportMasterSeed`, `DeviceHybridKem`, `PenGmk`, `DoorHybridKem`). It has zero
-//!   type-level access to `sk_owner`, `owner_dk`, or staged pending owner keys.
-//! - [`OwnerKeyVault`] implements ONLY [`OwnerKeyVaultStore`]. It supports non-decrypting
-//!   read-only inspection ([`OwnerKeyVaultStore::inspect_owner_state`]) for `status`/`doctor`/
-//!   daemon snapshots and non-prompting unattended access
-//!   ([`OwnerKeyVaultStore::try_load_unattended`]) for background daemon tasks.
-//! - [`DeviceKeychains`] explicitly bundles both handles for interactive CLI / TUI owner flows.
-//! - No production code outside `crate::state` constructs [`LocalFileKeychain`] directly or
-//!   reads `<state_dir>/keys/` paths directly.
+//! Cold pen-owner key slots, `OwnerKeyVault`, non-decrypting inspection, and sleep-safe
+//! in-memory `OwnerUnlockCache` (`I-137`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
-#[cfg(windows)]
-use subtle::ConstantTimeEq;
 
-#[cfg(any(windows, test))]
-use hogman_dag::pobox::DoorOpenPayload;
-#[cfg(any(windows, test))]
-use hogman_dag::CanonicalCbor;
+use hogman_client_core::state::{
+    KeySyncPolicy, MAX_KEYCHAIN_SECRET_FILE_BYTES, atomic_write_private,
+    decode_hybrid_kem_keypair, encode_hybrid_kem_keypair, ensure_private_dir,
+    read_private_file_bounded_readonly, wipe_and_remove_private_file,
+};
+use hogman_client_core::{CliError, Result, sanitize_cli_display};
 use hogman_dag::{
     Ed25519PublicKey, Ed25519SecretKey, GroupId, HybridKemKeyPair, compute_owner_ek_hash,
 };
 
-use crate::{CliError, Result};
-
-use super::fs_security::{
-    atomic_write_private, ensure_private_dir, read_private_file_bounded_readonly,
-    wipe_and_remove_private_file,
-};
-use super::hgo1::{
+use crate::hgo1::{
     Hgo1BundleKind, Hgo1Header, UnlockedPendingOwnerKeys, parse_hgo1_header,
     unseal_active_hgo1_bundle, unseal_pending_hgo1_bundle,
 };
-#[cfg(any(windows, test))]
-use super::pobox::StoredDoorSecret;
-use super::storage::{LocalFileKeychain, MAX_KEYCHAIN_SECRET_FILE_BYTES};
-use super::types::{
-    HotKeySlot, HotKeychainStore, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,
-    OwnerKeySlot, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
-};
+use crate::unified::{KeychainStore, LocalFileKeychain};
 
 /// Magic prefix identifying an `HGO1` password-sealed owner vault bundle (Phase 1).
 pub const HGO1_VAULT_MAGIC: &[u8; 4] = b"HGO1";
 
-/// Magic prefix identifying a Windows DPAPI-protected hot key envelope (`I-137` Phase 2A).
-pub const HGDP1_HOT_KEY_MAGIC: &[u8; 5] = b"HGDP1";
+/// Distinct logical key classes stored in [`KeychainStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KeyKind {
+    /// Cold primary Owner Ed25519 signing key (`sk_owner`), strictly separate from
+    /// per-pen HKDF transport keys.
+    OwnerSigningKey,
+    /// Staged replacement Owner Ed25519 signing key persisted BEFORE posting `RotateOwner`
+    /// and promoted to `OwnerSigningKey` only after registry acceptance.
+    PendingOwnerSigningKey,
+    /// Strictly owner-local hybrid `X25519 + ML-KEM-768` decapsulation keypair (`owner_dk` /
+    /// `owner_ek`) used exclusively to open member-initiated own-device add envelopes.
+    OwnerHybridKemKey,
+    /// Staged Owner hybrid `X25519 + ML-KEM-768` decapsulation keypair persisted BEFORE
+    /// posting `CommitOwnerEk` or `RotateOwner` and promoted only after registry acceptance.
+    PendingOwnerHybridKemKey,
+    /// Hot 32-byte device master seed used to HKDF-derive per-pen `sk_transport` keys.
+    DeviceTransportMasterSeed,
+    /// Device hybrid `X25519 + ML-KEM-768` decapsulation keypair for unwrapping `GMK`.
+    DeviceHybridKemKey,
+    /// Per-pen 32-byte Group Metadata Key (`GMK`), stored `0600` in keychain and wiped on quarantine.
+    PenGroupMetadataKey,
+    /// Ephemeral per-door hybrid `X25519 + ML-KEM-768` decapsulation keypair and
+    /// registry-invisible `door_secret`, wiped on close or startup sweep after expiry.
+    DoorHybridKem,
+}
 
-/// Canonical backend label for [`HotKeychain`] surfaced in `hogman status` and `hogman doctor`.
-pub const fn hot_key_backend_name() -> &'static str {
-    #[cfg(windows)]
-    {
-        "windows-dpapi"
+/// Keychain storage slot identifier scoping keys by kind, pen `GroupId`, or PO Box `door_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeychainSlot {
+    pub kind: KeyKind,
+    pub group_id: Option<GroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_id: Option<[u8; 16]>,
+}
+
+impl KeychainSlot {
+    /// Slot for a pen's cold `sk_owner` key (`kSecAttrSynchronizable = false` / `ThisDeviceOnly`).
+    pub const fn owner_key(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::OwnerSigningKey,
+            group_id: Some(group_id),
+            door_id: None,
+        }
     }
-    #[cfg(not(windows))]
-    {
-        "local-file"
+
+    /// Staged slot for a pending replacement `sk_owner` key prior to `RotateOwner` commit.
+    pub const fn pending_owner_key(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::PendingOwnerSigningKey,
+            group_id: Some(group_id),
+            door_id: None,
+        }
+    }
+
+    /// Slot for a pen Owner's local hybrid `X25519 + ML-KEM-768` KEM keypair (`owner_dk` /
+    /// `owner_ek`, strictly owner-local and never synchronized off-device).
+    pub const fn owner_kem_key(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::OwnerHybridKemKey,
+            group_id: Some(group_id),
+            door_id: None,
+        }
+    }
+
+    /// Staged slot for a pending Owner hybrid KEM keypair prior to `CommitOwnerEk`/`RotateOwner`.
+    pub const fn pending_owner_kem_key(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::PendingOwnerHybridKemKey,
+            group_id: Some(group_id),
+            door_id: None,
+        }
+    }
+
+    /// Slot for the device's transport master seed (HKDF input for per-pen `sk_transport`).
+    pub const fn device_transport_master_seed() -> Self {
+        Self {
+            kind: KeyKind::DeviceTransportMasterSeed,
+            group_id: None,
+            door_id: None,
+        }
+    }
+
+    /// Slot for a pen's hybrid KEM decapsulation keypair.
+    pub const fn device_hybrid_kem(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::DeviceHybridKemKey,
+            group_id: Some(group_id),
+            door_id: None,
+        }
+    }
+
+    /// Slot for a pen's current 32-byte Group Metadata Key (`GMK`).
+    pub const fn pen_gmk(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::PenGroupMetadataKey,
+            group_id: Some(group_id),
+            door_id: None,
+        }
+    }
+
+    /// Slot for an ephemeral PO Box public door's hybrid KEM keypair and local `door_secret`.
+    pub const fn door_hybrid_kem(door_id: [u8; 16]) -> Self {
+        Self {
+            kind: KeyKind::DoorHybridKem,
+            group_id: None,
+            door_id: Some(door_id),
+        }
+    }
+
+    /// Converts a hot-tier [`hogman_client_core::state::HotKeySlot`] into its corresponding
+    /// unified [`KeychainSlot`].
+    pub const fn from_hot_slot(slot: &hogman_client_core::state::HotKeySlot) -> Self {
+        match *slot {
+            hogman_client_core::state::HotKeySlot::DeviceTransportMasterSeed => {
+                Self::device_transport_master_seed()
+            }
+            hogman_client_core::state::HotKeySlot::DeviceHybridKem(gid) => {
+                Self::device_hybrid_kem(gid)
+            }
+            hogman_client_core::state::HotKeySlot::PenGmk(gid) => Self::pen_gmk(gid),
+            hogman_client_core::state::HotKeySlot::DoorHybridKem(did) => Self::door_hybrid_kem(did),
+        }
+    }
+
+    /// Canonical filename-safe identifier for this slot.
+    pub fn slot_id(&self) -> String {
+        let prefix = match self.kind {
+            KeyKind::OwnerSigningKey => "owner-sk",
+            KeyKind::PendingOwnerSigningKey => "pending-owner-sk",
+            KeyKind::OwnerHybridKemKey => "owner-hybrid-kem",
+            KeyKind::PendingOwnerHybridKemKey => "pending-owner-hybrid-kem",
+            KeyKind::DeviceTransportMasterSeed => "transport-master-seed",
+            KeyKind::DeviceHybridKemKey => "device-hybrid-kem",
+            KeyKind::PenGroupMetadataKey => "pen-gmk",
+            KeyKind::DoorHybridKem => "door-hybrid-kem",
+        };
+        match (self.group_id, self.door_id) {
+            (Some(gid), _) => format!("{prefix}-{}", gid.to_hex()),
+            (None, Some(did)) => format!("{prefix}-{}", hex::encode(did)),
+            (None, None) => prefix.to_string(),
+        }
+    }
+}
+
+/// Keychain slot strictly restricted to the 4 cold pen-owner key classes.
+///
+/// Disjoint from `HotKeySlot` so background daemon hot paths cannot reference owner slots.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OwnerKeySlot {
+    /// Cold primary Owner Ed25519 signing key (`sk_owner`).
+    OwnerSigningKey(GroupId),
+    /// Staged replacement Owner Ed25519 signing key prior to `RotateOwner` commit.
+    PendingOwnerSigningKey(GroupId),
+    /// Strictly owner-local hybrid `X25519 + ML-KEM-768` KEM keypair (`owner_dk` / `owner_ek`).
+    OwnerHybridKem(GroupId),
+    /// Staged Owner hybrid KEM keypair prior to `CommitOwnerEk` / `RotateOwner` commit.
+    PendingOwnerHybridKem(GroupId),
+}
+
+impl OwnerKeySlot {
+    /// Converts this owner slot into its underlying storage [`KeychainSlot`].
+    pub const fn to_keychain_slot(&self) -> KeychainSlot {
+        match *self {
+            Self::OwnerSigningKey(gid) => KeychainSlot::owner_key(gid),
+            Self::PendingOwnerSigningKey(gid) => KeychainSlot::pending_owner_key(gid),
+            Self::OwnerHybridKem(gid) => KeychainSlot::owner_kem_key(gid),
+            Self::PendingOwnerHybridKem(gid) => KeychainSlot::pending_owner_kem_key(gid),
+        }
+    }
+
+    /// Canonical filename-safe identifier for this owner slot.
+    pub fn slot_id(&self) -> String {
+        self.to_keychain_slot().slot_id()
     }
 }
 
@@ -266,7 +404,7 @@ impl fmt::Debug for OwnerKeyAccess {
 
 /// Narrow custody interface restricted strictly to cold pen-owner key slots and vaults.
 ///
-/// Disjoint from [`HotKeychainStore`] at compile time.
+/// Disjoint from `HotKeychainStore` at compile time.
 pub trait OwnerKeyVaultStore: fmt::Debug + Send + Sync {
     /// Reports the non-syncable device-local policy enforced by this backend.
     fn owner_sync_policy(&self) -> KeySyncPolicy {
@@ -372,407 +510,9 @@ pub trait OwnerKeyVaultStore: fmt::Debug + Send + Sync {
     }
 }
 
-/// Parses a `<state_dir>/keys/` filename into its exact [`HotKeySlot`], returning `None`
-/// for non-hot files (such as owner keys/vaults) or malformed hex identifiers.
-#[cfg(any(windows, test))]
-pub(crate) fn parse_hot_key_slot_filename(file_name: &str) -> Option<HotKeySlot> {
-    if file_name == "transport-master-seed.key" {
-        return Some(HotKeySlot::DeviceTransportMasterSeed);
-    }
-    let stem = file_name.strip_suffix(".key")?;
-    if let Some(hex_gid) = stem.strip_prefix("device-hybrid-kem-") {
-        return GroupId::from_hex(hex_gid)
-            .ok()
-            .map(HotKeySlot::DeviceHybridKem);
-    }
-    if let Some(hex_gid) = stem.strip_prefix("pen-gmk-") {
-        return GroupId::from_hex(hex_gid).ok().map(HotKeySlot::PenGmk);
-    }
-    if let Some(hex_did) = stem.strip_prefix("door-hybrid-kem-") {
-        let bytes = hex::decode(hex_did).ok()?;
-        let door_id: [u8; 16] = bytes.try_into().ok()?;
-        return Some(HotKeySlot::DoorHybridKem(door_id));
-    }
-    None
-}
-
-/// Strictly validates that non-`HGDP1` raw bytes match the exact legacy plaintext encoding for
-/// `slot` before permitting one-time Windows DPAPI migration or readonly legacy reads
-/// (`#6075`, `#6078`).
-///
-/// Always rejects any payload starting with [`HGDP1_HOT_KEY_MAGIC`] (corrupt `HGDP1` envelopes
-/// must fail closed and never fall through to legacy handling) and rejects wrong lengths,
-/// all-zero 32-byte keys, invalid KEM keypairs, or malformed/mismatched door-secret CBOR.
-#[cfg(any(windows, test))]
-pub(crate) fn validate_legacy_hot_key_format(slot: &HotKeySlot, raw: &[u8]) -> Result<()> {
-    let slot_id = slot.slot_id();
-    if raw.starts_with(HGDP1_HOT_KEY_MAGIC) {
-        return Err(CliError::Config(format!(
-            "refusing legacy migration for hot key slot '{slot_id}': payload carries HGDP1 magic header"
-        )));
-    }
-    match slot {
-        HotKeySlot::DeviceTransportMasterSeed => {
-            if raw.len() != 32 || !raw.iter().any(|&b| b != 0) {
-                return Err(CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': expected 32 non-zero bytes, got {} bytes",
-                    raw.len()
-                )));
-            }
-            Ok(())
-        }
-        HotKeySlot::PenGmk(_) => {
-            if raw.len() != 32 || !raw.iter().any(|&b| b != 0) {
-                return Err(CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': expected 32 non-zero bytes, got {} bytes",
-                    raw.len()
-                )));
-            }
-            Ok(())
-        }
-        HotKeySlot::DeviceHybridKem(_) => {
-            let kem = decode_hybrid_kem_keypair(raw).map_err(|err| {
-                CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': invalid hybrid KEM keypair ({err})"
-                ))
-            })?;
-            drop(kem);
-            Ok(())
-        }
-        HotKeySlot::DoorHybridKem(expected_door_id) => {
-            let secret = StoredDoorSecret::from_canonical_cbor(raw).map_err(|err| {
-                CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': invalid canonical door secret CBOR ({err})"
-                ))
-            })?;
-            if secret.door_id != *expected_door_id {
-                return Err(CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': door_id mismatch inside door secret"
-                )));
-            }
-            if !secret.door_secret.as_bytes().iter().any(|&b| b != 0) {
-                return Err(CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': all-zero door_secret"
-                )));
-            }
-            let kem = decode_hybrid_kem_keypair(&secret.door_dk).map_err(|err| {
-                CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': invalid door hybrid KEM keypair ({err})"
-                ))
-            })?;
-            drop(kem);
-            let payload =
-                DoorOpenPayload::from_canonical_cbor(&secret.door_open_payload_cbor).map_err(
-                    |err| {
-                        CliError::Config(format!(
-                            "corrupt legacy hot key slot '{slot_id}': invalid DoorOpenPayload CBOR ({err})"
-                        ))
-                    },
-                )?;
-            if payload.door_id != *expected_door_id || payload.group_id != secret.group_id {
-                return Err(CliError::Config(format!(
-                    "corrupt legacy hot key slot '{slot_id}': DoorOpenPayload door_id/group_id mismatch"
-                )));
-            }
-            drop(secret);
-            Ok(())
-        }
-    }
-}
-
-/// Minimum age before an interrupted stray `atomic_write_private` temp file for a legacy
-/// hot-key slot is eligible for cleanup during Windows migration (`60 s`), preventing any
-/// concurrent writer's in-flight temp file from being deleted (`#6088`).
-#[cfg(any(windows, test))]
-pub(crate) const STRAY_SLOT_TEMP_MIN_AGE: Duration = Duration::from_secs(60);
-
-/// Removes stray `atomic_write_private` temp files (`".<slot_id>.key.tmp-<hex>"`) left in
-/// `keys_dir` by an interrupted earlier write/migration for `slot` (`#6078`, `#6088`) that are
-/// at least [`STRAY_SLOT_TEMP_MIN_AGE`] (`60 s`) old, zero-wiping each regular file via
-/// [`wipe_and_remove_private_file`] without touching any fresh temp file or other slot.
-#[cfg(any(windows, test))]
-pub(crate) fn cleanup_stray_slot_temp_files(keys_dir: &Path, slot: &HotKeySlot) -> Result<usize> {
-    cleanup_stray_slot_temp_files_older_than(keys_dir, slot, STRAY_SLOT_TEMP_MIN_AGE)
-}
-
-/// Removes stray `atomic_write_private` temp files (`".<slot_id>.key.tmp-<hex>"`) for `slot`
-/// whose `modified()` timestamp is at least `min_age` older than [`SystemTime::now()`].
-///
-/// Fails safe by skipping non-regular files, symlinks/reparse points, missing/unreadable
-/// timestamps, future timestamps (clock skew), and files younger than `min_age`.
-#[cfg(any(windows, test))]
-pub(crate) fn cleanup_stray_slot_temp_files_older_than(
-    keys_dir: &Path,
-    slot: &HotKeySlot,
-    min_age: Duration,
-) -> Result<usize> {
-    let meta = match std::fs::symlink_metadata(keys_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(CliError::Io(err)),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(CliError::Config(format!(
-            "refusing non-directory or symlink keys directory '{}'",
-            keys_dir.display()
-        )));
-    }
-    let prefix = format!(".{}.key.tmp-", slot.slot_id());
-    let now = SystemTime::now();
-    let mut removed = 0usize;
-    for entry in std::fs::read_dir(keys_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let Some(suffix) = name_str.strip_prefix(&prefix) else {
-            continue;
-        };
-        if suffix.is_empty()
-            || suffix.len() > 64
-            || !suffix.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            continue;
-        }
-        let path = entry.path();
-        let entry_meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(CliError::Io(err)),
-        };
-        if entry_meta.file_type().is_symlink() || !entry_meta.file_type().is_file() {
-            continue;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (entry_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                continue;
-            }
-        }
-        let Ok(modified) = entry_meta.modified() else {
-            continue;
-        };
-        let Ok(age) = now.duration_since(modified) else {
-            continue;
-        };
-        if age < min_age {
-            continue;
-        }
-        wipe_and_remove_private_file(&path)?;
-        removed += 1;
-    }
-    Ok(removed)
-}
-
-/// Centralized production store for strictly hot daemon/device secrets.
-///
-/// Implements ONLY [`HotKeychainStore`] — never [`OwnerKeyVaultStore`] or [`KeychainStore`].
-#[derive(Debug, Clone)]
-pub struct HotKeychain {
-    inner: LocalFileKeychain,
-}
-
-impl HotKeychain {
-    /// Opens `<state_dir>/keys` (creating a `0700` private directory if needed) for hot keys.
-    pub fn open(state_dir: &Path) -> Result<Self> {
-        Ok(Self {
-            inner: LocalFileKeychain::open(state_dir.join("keys"))?,
-        })
-    }
-
-    /// Opens a read-only view of `<state_dir>/keys` for hot keys without creating directories.
-    pub fn open_readonly(state_dir: &Path) -> Self {
-        Self {
-            inner: LocalFileKeychain::open_readonly(state_dir.join("keys")),
-        }
-    }
-
-    /// Returns the active storage backend identifier (`"windows-dpapi"` on Windows,
-    /// `"local-file"` elsewhere).
-    pub const fn backend_name(&self) -> &'static str {
-        hot_key_backend_name()
-    }
-}
-
-impl HotKeychainStore for HotKeychain {
-    fn store_hot_secret(
-        &self,
-        slot: &HotKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        #[cfg(not(windows))]
-        {
-            self.inner
-                .store_secret(&slot.to_keychain_slot(), policy, secret)
-        }
-        #[cfg(windows)]
-        {
-            if policy != KeySyncPolicy::ThisDeviceOnlyNonSynchronizable {
-                return Err(CliError::Config(
-                    "refusing syncable keychain policy".to_owned(),
-                ));
-            }
-            let slot_id = slot.slot_id();
-            let entropy = hogman_win_proc::build_dpapi_entropy(
-                super::hgo1::current_hgo1_env_tag(),
-                &slot_id,
-            )
-            .map_err(|err| {
-                CliError::Config(format!(
-                    "failed building Windows DPAPI entropy for hot key slot '{slot_id}': {err}"
-                ))
-            })?;
-            let ct = hogman_win_proc::dpapi_protect(secret, &entropy).map_err(|err| {
-                CliError::Config(format!(
-                    "failed protecting hot key slot '{slot_id}' with Windows DPAPI: {err}"
-                ))
-            })?;
-            let total_len = HGDP1_HOT_KEY_MAGIC.len().saturating_add(ct.len());
-            if total_len > MAX_KEYCHAIN_SECRET_FILE_BYTES {
-                return Err(CliError::Config(format!(
-                    "Windows DPAPI envelope for hot key slot '{slot_id}' ({total_len} bytes) exceeds {MAX_KEYCHAIN_SECRET_FILE_BYTES}-byte limit"
-                )));
-            }
-            let mut framed = Vec::with_capacity(total_len);
-            framed.extend_from_slice(HGDP1_HOT_KEY_MAGIC);
-            framed.extend_from_slice(&ct);
-            self.inner
-                .store_secret(&slot.to_keychain_slot(), policy, &framed)
-        }
-    }
-
-    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        #[cfg(not(windows))]
-        {
-            self.inner.load_secret(&slot.to_keychain_slot())
-        }
-        #[cfg(windows)]
-        {
-            let Some(raw) = self.inner.load_secret(&slot.to_keychain_slot())? else {
-                return Ok(None);
-            };
-            let slot_id = slot.slot_id();
-            if let Some(ct) = raw.strip_prefix(HGDP1_HOT_KEY_MAGIC) {
-                // Corrupt/empty HGDP1 envelopes MUST ALWAYS fail closed — never fall through to
-                // legacy plaintext migration!
-                if ct.is_empty() {
-                    return Err(CliError::Config(format!(
-                        "corrupt Windows DPAPI hot key slot '{slot_id}': empty ciphertext payload"
-                    )));
-                }
-                let entropy = hogman_win_proc::build_dpapi_entropy(
-                    super::hgo1::current_hgo1_env_tag(),
-                    &slot_id,
-                )
-                .map_err(|err| {
-                    CliError::Config(format!(
-                        "failed building Windows DPAPI entropy for hot key slot '{slot_id}': {err}"
-                    ))
-                })?;
-                let plaintext = hogman_win_proc::dpapi_unprotect(ct, &entropy).map_err(|err| {
-                    CliError::Config(format!(
-                        "failed decrypting hot key slot '{slot_id}' with Windows DPAPI: {err}"
-                    ))
-                })?;
-                return Ok(Some(plaintext));
-            }
-
-            // Strictly validate exact per-slot legacy raw format before allowing readonly load or
-            // one-time migration (`#6075`, `#6078`). Any unrecognized/corrupt bytes fail closed.
-            validate_legacy_hot_key_format(slot, &raw)?;
-
-            if self.inner.is_readonly() {
-                // Readonly HotKeychain: never mutate disk or touch temp files.
-                return Ok(Some(raw));
-            }
-
-            // Crash-safe, lock-free one-time migration to Windows DPAPI (`HGDP1`):
-            // discard any stray temp files from an interrupted earlier run, seal with DPAPI,
-            // atomically replace `<slot_id>.key`, then re-read + decrypt + constant-time verify.
-            cleanup_stray_slot_temp_files(self.inner.dir(), slot)?;
-
-            let entropy = hogman_win_proc::build_dpapi_entropy(
-                super::hgo1::current_hgo1_env_tag(),
-                &slot_id,
-            )
-            .map_err(|err| {
-                CliError::Config(format!(
-                    "failed building Windows DPAPI entropy for hot key slot '{slot_id}': {err}"
-                ))
-            })?;
-            let ct = hogman_win_proc::dpapi_protect(&raw, &entropy).map_err(|err| {
-                CliError::Config(format!(
-                    "failed protecting legacy hot key slot '{slot_id}' with Windows DPAPI during migration: {err}"
-                ))
-            })?;
-            let total_len = HGDP1_HOT_KEY_MAGIC.len().saturating_add(ct.len());
-            if total_len > MAX_KEYCHAIN_SECRET_FILE_BYTES {
-                return Err(CliError::Config(format!(
-                    "Windows DPAPI envelope for migrated hot key slot '{slot_id}' ({total_len} bytes) exceeds {MAX_KEYCHAIN_SECRET_FILE_BYTES}-byte limit"
-                )));
-            }
-            let mut framed = Vec::with_capacity(total_len);
-            framed.extend_from_slice(HGDP1_HOT_KEY_MAGIC);
-            framed.extend_from_slice(&ct);
-
-            self.inner.store_secret(
-                &slot.to_keychain_slot(),
-                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                &framed,
-            )?;
-
-            let reread = self
-                .inner
-                .load_secret(&slot.to_keychain_slot())?
-                .ok_or_else(|| {
-                    CliError::Config(format!(
-                        "migrated Windows DPAPI hot key slot '{slot_id}' disappeared on verification re-read"
-                    ))
-                })?;
-            let reread_ct = reread.strip_prefix(HGDP1_HOT_KEY_MAGIC).ok_or_else(|| {
-                CliError::Config(format!(
-                    "migrated Windows DPAPI hot key slot '{slot_id}' missing HGDP1 header on verification re-read"
-                ))
-            })?;
-            if reread_ct.is_empty() {
-                return Err(CliError::Config(format!(
-                    "migrated Windows DPAPI hot key slot '{slot_id}' had empty ciphertext on verification re-read"
-                )));
-            }
-            let verified_plaintext =
-                hogman_win_proc::dpapi_unprotect(reread_ct, &entropy).map_err(|err| {
-                    CliError::Config(format!(
-                        "failed verifying migrated Windows DPAPI hot key slot '{slot_id}': {err}"
-                    ))
-                })?;
-            let matches = verified_plaintext.len() == raw.len()
-                && bool::from(verified_plaintext.as_slice().ct_eq(raw.as_slice()));
-            drop(raw);
-            if !matches {
-                return Err(CliError::Config(format!(
-                    "migrated Windows DPAPI hot key slot '{slot_id}' failed byte-for-byte verification"
-                )));
-            }
-            tracing::info!(
-                slot_id = %slot_id,
-                "migrated legacy Windows hot key slot to DPAPI (HGDP1)"
-            );
-            Ok(Some(verified_plaintext))
-        }
-    }
-
-    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
-        self.inner.delete_secret(&slot.to_keychain_slot())
-    }
-}
-
 /// Centralized production store for cold pen-owner key material and sealed `HGO1` vaults.
 ///
-/// Implements ONLY [`OwnerKeyVaultStore`] — never [`HotKeychainStore`] or [`KeychainStore`].
+/// Implements ONLY [`OwnerKeyVaultStore`] — never `HotKeychainStore` or [`KeychainStore`].
 #[derive(Debug, Clone)]
 pub struct OwnerKeyVault {
     dir: PathBuf,
@@ -800,12 +540,12 @@ impl OwnerKeyVault {
     }
 
     /// Canonical path for the Phase 1 active `HGO1` sealed owner vault bundle.
-    pub(crate) fn active_vault_path(&self, group_id: GroupId) -> PathBuf {
+    pub fn active_vault_path(&self, group_id: GroupId) -> PathBuf {
         self.dir.join(format!("owner-vault-{}.key", group_id.to_hex()))
     }
 
     /// Canonical path for the Phase 1 staged `HGO1` pending owner vault bundle.
-    pub(crate) fn pending_vault_path(&self, group_id: GroupId) -> PathBuf {
+    pub fn pending_vault_path(&self, group_id: GroupId) -> PathBuf {
         self.dir
             .join(format!("pending-owner-vault-{}.key", group_id.to_hex()))
     }
@@ -1071,18 +811,13 @@ pub fn owner_store_has_local_custody(
 
 /// Checks via non-decrypting [`OwnerKeyVaultStore::inspect_owner_state`] whether this device
 /// holds local owner custody for `group_id` under `state_dir`.
-///
-/// Delegates through `open_owner_vault_readonly(state_dir)` + [`owner_store_has_local_custody`]
-/// instead of hard-coding `keys/` filenames so future storage backends (e.g., OS keychain)
-/// automatically honor the owner-device `accept_incoming_sends` warning/elevation gate without
-/// decrypting `sk_owner` (`#5608`, `@swinherd` `#6272` Must-Fix #1 / `#6294` Nit 2).
 pub fn pen_has_local_owner_custody(state_dir: &Path, group_id: &GroupId) -> bool {
     let vault = open_owner_vault_readonly(state_dir);
     owner_store_has_local_custody(&vault, group_id)
 }
 
 fn sanitize_err_display(raw: &str) -> String {
-    crate::cli::sanitize_cli_display(raw)
+    sanitize_cli_display(raw)
 }
 
 impl OwnerKeyVaultStore for OwnerKeyVault {
@@ -1463,8 +1198,8 @@ impl OwnerKeyVaultStore for OwnerKeyVault {
 }
 
 /// Shared helper implementing [`OwnerKeyVaultStore::inspect_owner_state`] over slot-backed stores
-/// (such as [`crate::state::InMemoryKeychain`] and [`LocalFileKeychain`] in tests).
-pub(crate) fn inspect_owner_state_from_owner_slots<S: OwnerKeyVaultStore + ?Sized>(
+/// (such as [`crate::InMemoryKeychain`] and [`crate::LocalFileKeychain`] in tests).
+pub fn inspect_owner_state_from_owner_slots<S: OwnerKeyVaultStore + ?Sized>(
     store: &S,
     group_id: GroupId,
 ) -> Result<OwnerVaultInspection> {
@@ -1569,7 +1304,7 @@ pub(crate) fn inspect_owner_state_from_owner_slots<S: OwnerKeyVaultStore + ?Size
 }
 
 /// Shared helper implementing [`OwnerKeyVaultStore::try_load_unattended`] over plaintext owner slots.
-pub(crate) fn try_load_unattended_from_owner_slots<S: OwnerKeyVaultStore + ?Sized>(
+pub fn try_load_unattended_from_owner_slots<S: OwnerKeyVaultStore + ?Sized>(
     store: &S,
     group_id: GroupId,
 ) -> Result<OwnerKeyAccess> {
@@ -1589,213 +1324,6 @@ pub(crate) fn try_load_unattended_from_owner_slots<S: OwnerKeyVaultStore + ?Size
         sk_owner,
         owner_kem,
     })))
-}
-
-/// Explicit bundle combining a [`HotKeychain`] and [`OwnerKeyVault`] for interactive CLI / TUI
-/// commands that legitimately need both hot device secrets and cold owner custody.
-///
-/// Background daemon hot paths (`api_pobox.rs`, `hosting.rs`, `runtime.rs`, etc.) MUST use
-/// [`open_hot_keychain`] instead and MUST NOT construct `DeviceKeychains`.
-#[derive(Debug, Clone)]
-pub struct DeviceKeychains {
-    hot: HotKeychain,
-    owner: OwnerKeyVault,
-}
-
-impl DeviceKeychains {
-    /// Opens both hot and owner custody stores under `<state_dir>/keys`.
-    pub fn open(state_dir: &Path) -> Result<Self> {
-        let hot = HotKeychain::open(state_dir)?;
-        let owner = OwnerKeyVault::open(state_dir)?;
-        Ok(Self { hot, owner })
-    }
-
-    /// Returns the strictly hot keychain handle (cannot access owner slots).
-    pub fn hot(&self) -> &HotKeychain {
-        &self.hot
-    }
-
-    /// Returns the strictly owner vault handle (cannot access hot slots).
-    pub fn owner(&self) -> &OwnerKeyVault {
-        &self.owner
-    }
-}
-
-impl HotKeychainStore for DeviceKeychains {
-    fn store_hot_secret(
-        &self,
-        slot: &HotKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.hot.store_hot_secret(slot, policy, secret)
-    }
-
-    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.hot.load_hot_secret(slot)
-    }
-
-    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
-        self.hot.delete_hot_secret(slot)
-    }
-}
-
-impl OwnerKeyVaultStore for DeviceKeychains {
-    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
-        self.owner.inspect_owner_state(group_id)
-    }
-
-    fn has_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<bool> {
-        self.owner.has_sealed_pending_owner_vault(group_id)
-    }
-
-    fn inspect_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<Option<Hgo1Header>> {
-        self.owner.inspect_sealed_pending_owner_vault(group_id)
-    }
-
-    fn delete_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<()> {
-        self.owner.delete_sealed_pending_owner_vault(group_id)
-    }
-
-    fn write_sealed_active_owner_vault(
-        &self,
-        group_id: GroupId,
-        sealed_bytes: &[u8],
-    ) -> Result<()> {
-        self.owner
-            .write_sealed_active_owner_vault(group_id, sealed_bytes)
-    }
-
-    fn write_sealed_pending_owner_vault(
-        &self,
-        group_id: GroupId,
-        sealed_bytes: &[u8],
-    ) -> Result<()> {
-        self.owner
-            .write_sealed_pending_owner_vault(group_id, sealed_bytes)
-    }
-
-    fn delete_sealed_active_owner_vault(&self, group_id: GroupId) -> Result<()> {
-        self.owner.delete_sealed_active_owner_vault(group_id)
-    }
-
-    fn wipe_legacy_plaintext_owner_files(&self, group_id: GroupId) -> Result<bool> {
-        self.owner.wipe_legacy_plaintext_owner_files(group_id)
-    }
-
-    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
-        self.owner.try_load_unattended(group_id)
-    }
-
-    fn store_owner_secret(
-        &self,
-        slot: &OwnerKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.owner.store_owner_secret(slot, policy, secret)
-    }
-
-    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.owner.load_owner_secret(slot)
-    }
-
-    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
-        self.owner.delete_owner_secret(slot)
-    }
-
-    fn delete_all_owner_keys_for_pen(&self, group_id: GroupId) -> Result<()> {
-        self.owner.delete_all_owner_keys_for_pen(group_id)
-    }
-}
-
-fn split_slot(slot: &KeychainSlot) -> Result<std::result::Result<HotKeySlot, OwnerKeySlot>> {
-    match slot.kind {
-        KeyKind::DeviceTransportMasterSeed => Ok(Ok(HotKeySlot::DeviceTransportMasterSeed)),
-        KeyKind::DeviceHybridKemKey => {
-            let gid = slot.group_id.ok_or_else(|| {
-                CliError::Config("DeviceHybridKemKey slot missing group_id".to_owned())
-            })?;
-            Ok(Ok(HotKeySlot::DeviceHybridKem(gid)))
-        }
-        KeyKind::PenGroupMetadataKey => {
-            let gid = slot.group_id.ok_or_else(|| {
-                CliError::Config("PenGroupMetadataKey slot missing group_id".to_owned())
-            })?;
-            Ok(Ok(HotKeySlot::PenGmk(gid)))
-        }
-        KeyKind::DoorHybridKem => {
-            let door_id = slot
-                .door_id
-                .ok_or_else(|| CliError::Config("DoorHybridKem slot missing door_id".to_owned()))?;
-            Ok(Ok(HotKeySlot::DoorHybridKem(door_id)))
-        }
-        KeyKind::OwnerSigningKey => {
-            let gid = slot.group_id.ok_or_else(|| {
-                CliError::Config("OwnerSigningKey slot missing group_id".to_owned())
-            })?;
-            Ok(Err(OwnerKeySlot::OwnerSigningKey(gid)))
-        }
-        KeyKind::PendingOwnerSigningKey => {
-            let gid = slot.group_id.ok_or_else(|| {
-                CliError::Config("PendingOwnerSigningKey slot missing group_id".to_owned())
-            })?;
-            Ok(Err(OwnerKeySlot::PendingOwnerSigningKey(gid)))
-        }
-        KeyKind::OwnerHybridKemKey => {
-            let gid = slot.group_id.ok_or_else(|| {
-                CliError::Config("OwnerHybridKemKey slot missing group_id".to_owned())
-            })?;
-            Ok(Err(OwnerKeySlot::OwnerHybridKem(gid)))
-        }
-        KeyKind::PendingOwnerHybridKemKey => {
-            let gid = slot.group_id.ok_or_else(|| {
-                CliError::Config("PendingOwnerHybridKemKey slot missing group_id".to_owned())
-            })?;
-            Ok(Err(OwnerKeySlot::PendingOwnerHybridKem(gid)))
-        }
-    }
-}
-
-impl KeychainStore for DeviceKeychains {
-    fn store_secret(
-        &self,
-        slot: &KeychainSlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        match split_slot(slot)? {
-            Ok(hot) => self.hot.store_hot_secret(&hot, policy, secret),
-            Err(owner) => self.owner.store_owner_secret(&owner, policy, secret),
-        }
-    }
-
-    fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        match split_slot(slot)? {
-            Ok(hot) => self.hot.load_hot_secret(&hot),
-            Err(owner) => self.owner.load_owner_secret(&owner),
-        }
-    }
-
-    fn delete_secret(&self, slot: &KeychainSlot) -> Result<()> {
-        match split_slot(slot)? {
-            Ok(hot) => self.hot.delete_hot_secret(&hot),
-            Err(owner) => self.owner.delete_owner_secret(&owner),
-        }
-    }
-}
-
-/// Centralized factory opening the hot daemon/device keychain for `state_dir`.
-///
-/// The returned [`HotKeychain`] implements ONLY [`HotKeychainStore`] and cannot access any
-/// `sk_owner` or `owner_dk` slot at compile time.
-pub fn open_hot_keychain(state_dir: &Path) -> Result<HotKeychain> {
-    HotKeychain::open(state_dir)
-}
-
-/// Centralized factory opening a read-only hot daemon/device keychain view for `state_dir`.
-pub fn open_hot_keychain_readonly(state_dir: &Path) -> HotKeychain {
-    HotKeychain::open_readonly(state_dir)
 }
 
 /// Centralized factory opening the cold pen-owner key vault for `state_dir`.
@@ -1905,7 +1433,7 @@ impl OwnerUnlockCache {
         self.insert_unlocked_at(group_id, keys, Instant::now(), SystemTime::now());
     }
 
-    pub(crate) fn insert_unlocked_at(
+    pub fn insert_unlocked_at(
         &self,
         group_id: GroupId,
         keys: UnlockedOwnerKeys,
@@ -1931,7 +1459,7 @@ impl OwnerUnlockCache {
         self.get_unlocked_at(group_id, Instant::now(), SystemTime::now())
     }
 
-    pub(crate) fn get_unlocked_at(
+    pub fn get_unlocked_at(
         &self,
         group_id: GroupId,
         now_mono: Instant,
@@ -1983,7 +1511,7 @@ impl OwnerUnlockCache {
         self.touch_activity_at(Instant::now(), SystemTime::now());
     }
 
-    pub(crate) fn touch_activity_at(&self, now_mono: Instant, now_wall: SystemTime) {
+    pub fn touch_activity_at(&self, now_mono: Instant, now_wall: SystemTime) {
         if let Ok(mut guard) = self.entries.write() {
             guard.retain(|_, entry| !self.is_expired(entry, now_mono, now_wall));
             for entry in guard.values_mut() {
@@ -1998,7 +1526,7 @@ impl OwnerUnlockCache {
         self.purge_if_expired_at(Instant::now(), SystemTime::now())
     }
 
-    pub(crate) fn purge_if_expired_at(&self, now_mono: Instant, now_wall: SystemTime) -> usize {
+    pub fn purge_if_expired_at(&self, now_mono: Instant, now_wall: SystemTime) -> usize {
         let Ok(mut guard) = self.entries.write() else {
             return 0;
         };
@@ -2026,209 +1554,4 @@ impl OwnerUnlockCache {
             })
             .unwrap_or(0)
     }
-}
-
-/// Interactive CLI / TUI keychain wrapper combining [`DeviceKeychains`] with a shared
-/// [`OwnerUnlockCache`] so sealed `HGO1` vaults unlock once per command or TUI session.
-#[derive(Debug, Clone)]
-pub struct SessionDeviceKeychains {
-    inner: DeviceKeychains,
-    cache: Arc<OwnerUnlockCache>,
-}
-
-impl SessionDeviceKeychains {
-    /// Wraps an existing [`DeviceKeychains`] and [`OwnerUnlockCache`].
-    pub fn new(inner: DeviceKeychains, cache: Arc<OwnerUnlockCache>) -> Self {
-        Self { inner, cache }
-    }
-
-    /// Opens [`DeviceKeychains`] for `state_dir` paired with a fresh [`OwnerUnlockCache`].
-    pub fn open(state_dir: &Path) -> Result<Self> {
-        Ok(Self {
-            inner: DeviceKeychains::open(state_dir)?,
-            cache: Arc::new(OwnerUnlockCache::new()),
-        })
-    }
-
-    /// Opens [`DeviceKeychains`] for `state_dir` paired with an existing shared [`OwnerUnlockCache`].
-    pub fn open_with_cache(state_dir: &Path, cache: Arc<OwnerUnlockCache>) -> Result<Self> {
-        Ok(Self {
-            inner: DeviceKeychains::open(state_dir)?,
-            cache,
-        })
-    }
-
-    /// Returns the strictly hot keychain handle.
-    pub fn hot(&self) -> &HotKeychain {
-        self.inner.hot()
-    }
-
-    /// Returns the underlying cold owner vault handle.
-    pub fn owner(&self) -> &OwnerKeyVault {
-        self.inner.owner()
-    }
-
-    /// Returns the shared process-local [`OwnerUnlockCache`].
-    pub fn cache(&self) -> &Arc<OwnerUnlockCache> {
-        &self.cache
-    }
-}
-
-impl HotKeychainStore for SessionDeviceKeychains {
-    fn store_hot_secret(
-        &self,
-        slot: &HotKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.inner.store_hot_secret(slot, policy, secret)
-    }
-
-    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.inner.load_hot_secret(slot)
-    }
-
-    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
-        self.inner.delete_hot_secret(slot)
-    }
-}
-
-impl OwnerKeyVaultStore for SessionDeviceKeychains {
-    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
-        self.inner.inspect_owner_state(group_id)
-    }
-
-    fn has_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<bool> {
-        self.inner.has_sealed_pending_owner_vault(group_id)
-    }
-
-    fn inspect_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<Option<Hgo1Header>> {
-        self.inner.inspect_sealed_pending_owner_vault(group_id)
-    }
-
-    fn delete_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<()> {
-        self.inner.delete_sealed_pending_owner_vault(group_id)
-    }
-
-    fn write_sealed_active_owner_vault(
-        &self,
-        group_id: GroupId,
-        sealed_bytes: &[u8],
-    ) -> Result<()> {
-        let _ = self.cache.lock_pen(group_id);
-        self.inner
-            .write_sealed_active_owner_vault(group_id, sealed_bytes)
-    }
-
-    fn write_sealed_pending_owner_vault(
-        &self,
-        group_id: GroupId,
-        sealed_bytes: &[u8],
-    ) -> Result<()> {
-        self.inner
-            .write_sealed_pending_owner_vault(group_id, sealed_bytes)
-    }
-
-    fn delete_sealed_active_owner_vault(&self, group_id: GroupId) -> Result<()> {
-        let _ = self.cache.lock_pen(group_id);
-        self.inner.delete_sealed_active_owner_vault(group_id)
-    }
-
-    fn wipe_legacy_plaintext_owner_files(&self, group_id: GroupId) -> Result<bool> {
-        self.inner.wipe_legacy_plaintext_owner_files(group_id)
-    }
-
-    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
-        if let Some(keys) = self.cache.get_unlocked(group_id) {
-            return Ok(OwnerKeyAccess::Unlocked(Box::new(keys)));
-        }
-        self.inner.try_load_unattended(group_id)
-    }
-
-    fn store_owner_secret(
-        &self,
-        slot: &OwnerKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.inner.store_owner_secret(slot, policy, secret)
-    }
-
-    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        match slot {
-            OwnerKeySlot::OwnerSigningKey(gid) => {
-                if let Some(keys) = self.cache.get_unlocked(*gid) {
-                    return Ok(Some(Zeroizing::new(keys.sk_owner.as_bytes().to_vec())));
-                }
-            }
-            OwnerKeySlot::OwnerHybridKem(gid) => {
-                if let Some(keys) = self.cache.get_unlocked(*gid) {
-                    return match keys.owner_kem {
-                        Some(ref kem) => Ok(Some(encode_hybrid_kem_keypair(kem)?)),
-                        None => Ok(None),
-                    };
-                }
-            }
-            OwnerKeySlot::PendingOwnerSigningKey(_) | OwnerKeySlot::PendingOwnerHybridKem(_) => {}
-        }
-        self.inner.load_owner_secret(slot)
-    }
-
-    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
-        match slot {
-            OwnerKeySlot::OwnerSigningKey(gid) | OwnerKeySlot::OwnerHybridKem(gid) => {
-                let _ = self.cache.lock_pen(*gid);
-            }
-            OwnerKeySlot::PendingOwnerSigningKey(_) | OwnerKeySlot::PendingOwnerHybridKem(_) => {}
-        }
-        self.inner.delete_owner_secret(slot)
-    }
-
-    fn delete_all_owner_keys_for_pen(&self, group_id: GroupId) -> Result<()> {
-        let _ = self.cache.lock_pen(group_id);
-        self.inner.delete_all_owner_keys_for_pen(group_id)
-    }
-}
-
-impl KeychainStore for SessionDeviceKeychains {
-    fn store_secret(
-        &self,
-        slot: &KeychainSlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        match split_slot(slot)? {
-            Ok(hot) => self.store_hot_secret(&hot, policy, secret),
-            Err(owner) => self.store_owner_secret(&owner, policy, secret),
-        }
-    }
-
-    fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        match split_slot(slot)? {
-            Ok(hot) => self.load_hot_secret(&hot),
-            Err(owner) => self.load_owner_secret(&owner),
-        }
-    }
-
-    fn delete_secret(&self, slot: &KeychainSlot) -> Result<()> {
-        match split_slot(slot)? {
-            Ok(hot) => self.delete_hot_secret(&hot),
-            Err(owner) => self.delete_owner_secret(&owner),
-        }
-    }
-}
-
-/// Centralized factory opening both hot and owner custody stores for interactive CLI / TUI
-/// commands that genuinely need both.
-pub fn open_device_keychains(state_dir: &Path) -> Result<DeviceKeychains> {
-    DeviceKeychains::open(state_dir)
-}
-
-/// Centralized factory opening interactive session keychains paired with a shared
-/// [`OwnerUnlockCache`].
-pub fn open_session_keychains(
-    state_dir: &Path,
-    cache: Arc<OwnerUnlockCache>,
-) -> Result<SessionDeviceKeychains> {
-    SessionDeviceKeychains::open_with_cache(state_dir, cache)
 }

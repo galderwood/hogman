@@ -69,18 +69,22 @@ impl crate::state::HotKeychainStore for SpyKeychain {
         policy: KeySyncPolicy,
         secret: &[u8],
     ) -> crate::Result<()> {
-        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+        self.store_secret(
+            &crate::state::KeychainSlot::from_hot_slot(slot),
+            policy,
+            secret,
+        )
     }
 
     fn load_hot_secret(
         &self,
         slot: &crate::state::HotKeySlot,
     ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&slot.to_keychain_slot())
+        self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
     }
 
     fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-        self.delete_secret(&slot.to_keychain_slot())
+        self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
     }
 }
 

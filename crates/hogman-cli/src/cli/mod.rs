@@ -32,7 +32,6 @@ pub(crate) mod wake;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -86,19 +85,11 @@ pub use terminal::{
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 
-/// Dedicated pen apex domain (`p.hogpen.network` in prod; `p.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub use hogman_dag::DEFAULT_PEN_APEX;
-/// Dedicated pen apex domain (`p.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_PEN_APEX: &str = crate::dev_guard::DEV_DEFAULT_PEN_APEX;
-
-/// Default registry URL used when `--registry` is omitted.
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
-/// Default registry URL used when `--registry` is omitted (`hogman-v2-dev` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_REGISTRY_URL: &str = crate::dev_guard::DEV_DEFAULT_REGISTRY_URL;
+pub use hogman_client_core::dev_guard::{
+    DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, default_state_dir,
+};
+#[cfg(test)]
+use hogman_client_core::dev_guard::resolve_default_state_dir;
 
 /// Formats the canonical Design v2.1 §4.2 operator warning for a revoked previously authorized
 /// wake publisher (`stderr` only; every string sanitized through [`sanitize_cli_display`]).
@@ -287,71 +278,6 @@ fn format_error_block(
         }
     }
     rendered
-}
-
-fn resolve_default_state_dir(
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> anyhow::Result<PathBuf> {
-    #[cfg(not(feature = "dev-client"))]
-    const XDG_DIR_NAME: &str = "hogman";
-    #[cfg(feature = "dev-client")]
-    const XDG_DIR_NAME: &str = "hogman-dev";
-
-    #[cfg(not(feature = "dev-client"))]
-    const HOME_DIR_NAME: &str = ".hogman";
-    #[cfg(feature = "dev-client")]
-    const HOME_DIR_NAME: &str = ".hogman-dev";
-
-    if let Some(xdg) = xdg_state_home
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join(XDG_DIR_NAME));
-    }
-    if let Some(home) = home
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home).join(HOME_DIR_NAME));
-    }
-    bail!(
-        "cannot determine local Hogman state directory: neither XDG_STATE_HOME nor HOME is set \
-         (pass --state-dir or set HOGMAN_STATE_DIR explicitly)"
-    )
-}
-
-/// Resolves the default local state directory cleanly without embedding personal paths
-/// or falling back to world-shared `/tmp`.
-pub fn default_state_dir() -> anyhow::Result<PathBuf> {
-    let xdg = std::env::var_os("XDG_STATE_HOME");
-    let home = std::env::var_os("HOME");
-    #[cfg(windows)]
-    {
-        #[cfg(not(feature = "dev-client"))]
-        const WIN_LOCAL_DIR_NAME: &str = "hogman";
-        #[cfg(feature = "dev-client")]
-        const WIN_LOCAL_DIR_NAME: &str = "hogman-dev";
-
-        #[cfg(not(feature = "dev-client"))]
-        const WIN_PROFILE_DIR_NAME: &str = ".hogman";
-        #[cfg(feature = "dev-client")]
-        const WIN_PROFILE_DIR_NAME: &str = ".hogman-dev";
-
-        if xdg.as_deref().is_none_or(|v| v.is_empty())
-            && home.as_deref().is_none_or(|v| v.is_empty())
-        {
-            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-                && !local_app_data.is_empty()
-            {
-                return Ok(PathBuf::from(local_app_data).join(WIN_LOCAL_DIR_NAME));
-            }
-            if let Some(user_profile) = std::env::var_os("USERPROFILE")
-                && !user_profile.is_empty()
-            {
-                return Ok(PathBuf::from(user_profile).join(WIN_PROFILE_DIR_NAME));
-            }
-        }
-    }
-    resolve_default_state_dir(xdg.as_deref(), home.as_deref())
 }
 
 /// Executes a parsed [`Cli`] invocation.

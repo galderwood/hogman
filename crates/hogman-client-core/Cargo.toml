@@ -1,0 +1,55 @@
+[package]
+name = "hogman-client-core"
+description = "Hogman V2 hot-only client state, config, registry HTTP client, loopback peer verification, PAC, and dev-client guards"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Sole compile-time `dev-client` (`hogman-dev`, D-117) feature root for all client crates.
+dev-client = []
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs.workspace = true
+blake3.workspace = true
+ciborium.workspace = true
+data-encoding.workspace = true
+hex.workspace = true
+hogman-dag.workspace = true
+hogman-net.workspace = true
+http.workspace = true
+hyper.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "fs"] }
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hogman-darwin-proc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+hogman-win-proc.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true

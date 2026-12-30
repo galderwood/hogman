@@ -112,7 +112,7 @@ fn verify_windows_owner_only_path(path: &Path, expect_dir: bool) -> Result<()> {
             path.display()
         )));
     }
-    crate::service::windows_acl::verify_windows_owner_only_dacl(path)
+    crate::windows_acl::verify_windows_owner_only_dacl(path)
         .map_err(|err| CliError::Config(format!("{err:#}")))
 }
 
@@ -133,7 +133,7 @@ fn verify_existing_state_dir_other(state_dir: &Path) -> Result<()> {
 /// on `path` without `unsafe` code (`#4651` #1, `N6`).
 #[cfg(windows)]
 fn apply_windows_owner_only_dacl(path: &Path) -> Result<()> {
-    crate::service::windows_acl::apply_windows_owner_only_dacl(path)
+    crate::windows_acl::apply_windows_owner_only_dacl(path)
         .map_err(|err| CliError::Config(err.to_string()))
 }
 
@@ -583,7 +583,7 @@ fn save_config_bytes_locked(
 impl HogmanConfig {
     /// Same as [`clear_default_pen_if_matches`] for callers ALREADY holding exclusive
     /// `<state_dir>/.state.lock` (never re-acquires `.state.lock`).
-    pub(crate) fn clear_default_pen_if_matches_locked(
+    pub fn clear_default_pen_if_matches_locked(
         state_dir: &Path,
         pen_slug: &str,
         allow_insecure_http: bool,

@@ -76,32 +76,6 @@ pub enum KeySyncPolicy {
     ThisDeviceOnlyNonSynchronizable,
 }
 
-/// Distinct logical key classes stored in [`KeychainStore`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum KeyKind {
-    /// Cold primary Owner Ed25519 signing key (`sk_owner`), strictly separate from
-    /// per-pen HKDF transport keys.
-    OwnerSigningKey,
-    /// Staged replacement Owner Ed25519 signing key persisted BEFORE posting `RotateOwner`
-    /// and promoted to `OwnerSigningKey` only after registry acceptance.
-    PendingOwnerSigningKey,
-    /// Strictly owner-local hybrid `X25519 + ML-KEM-768` decapsulation keypair (`owner_dk` /
-    /// `owner_ek`) used exclusively to open member-initiated own-device add envelopes.
-    OwnerHybridKemKey,
-    /// Staged Owner hybrid `X25519 + ML-KEM-768` decapsulation keypair persisted BEFORE
-    /// posting `CommitOwnerEk` or `RotateOwner` and promoted only after registry acceptance.
-    PendingOwnerHybridKemKey,
-    /// Hot 32-byte device master seed used to HKDF-derive per-pen `sk_transport` keys.
-    DeviceTransportMasterSeed,
-    /// Device hybrid `X25519 + ML-KEM-768` decapsulation keypair for unwrapping `GMK`.
-    DeviceHybridKemKey,
-    /// Per-pen 32-byte Group Metadata Key (`GMK`), stored `0600` in keychain and wiped on quarantine.
-    PenGroupMetadataKey,
-    /// Ephemeral per-door hybrid `X25519 + ML-KEM-768` decapsulation keypair and
-    /// registry-invisible `door_secret`, wiped on close or startup sweep after expiry.
-    DoorHybridKem,
-}
-
 /// Exact serialized byte length of a persisted [`HybridKemKeyPair`]:
 /// `wrap_alg(2) + dk_mlkem(2400) + ek_mlkem(1184) + sk_x25519(32) + ek_x25519(32)`.
 pub const ENCODED_HYBRID_KEM_KEYPAIR_LEN: usize =
@@ -151,109 +125,6 @@ pub fn decode_hybrid_kem_keypair(bytes: &[u8]) -> Result<HybridKemKeyPair> {
     )?)
 }
 
-/// Keychain storage slot identifier scoping keys by kind, pen `GroupId`, or PO Box `door_id`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct KeychainSlot {
-    pub kind: KeyKind,
-    pub group_id: Option<GroupId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub door_id: Option<[u8; 16]>,
-}
-
-impl KeychainSlot {
-    /// Slot for a pen's cold `sk_owner` key (`kSecAttrSynchronizable = false` / `ThisDeviceOnly`).
-    pub const fn owner_key(group_id: GroupId) -> Self {
-        Self {
-            kind: KeyKind::OwnerSigningKey,
-            group_id: Some(group_id),
-            door_id: None,
-        }
-    }
-
-    /// Staged slot for a pending replacement `sk_owner` key prior to `RotateOwner` commit.
-    pub const fn pending_owner_key(group_id: GroupId) -> Self {
-        Self {
-            kind: KeyKind::PendingOwnerSigningKey,
-            group_id: Some(group_id),
-            door_id: None,
-        }
-    }
-
-    /// Slot for a pen Owner's local hybrid `X25519 + ML-KEM-768` KEM keypair (`owner_dk` /
-    /// `owner_ek`, strictly owner-local and never synchronized off-device).
-    pub const fn owner_kem_key(group_id: GroupId) -> Self {
-        Self {
-            kind: KeyKind::OwnerHybridKemKey,
-            group_id: Some(group_id),
-            door_id: None,
-        }
-    }
-
-    /// Staged slot for a pending Owner hybrid KEM keypair prior to `CommitOwnerEk`/`RotateOwner`.
-    pub const fn pending_owner_kem_key(group_id: GroupId) -> Self {
-        Self {
-            kind: KeyKind::PendingOwnerHybridKemKey,
-            group_id: Some(group_id),
-            door_id: None,
-        }
-    }
-
-    /// Slot for the device's transport master seed (HKDF input for per-pen `sk_transport`).
-    pub const fn device_transport_master_seed() -> Self {
-        Self {
-            kind: KeyKind::DeviceTransportMasterSeed,
-            group_id: None,
-            door_id: None,
-        }
-    }
-
-    /// Slot for a pen's hybrid KEM decapsulation keypair.
-    pub const fn device_hybrid_kem(group_id: GroupId) -> Self {
-        Self {
-            kind: KeyKind::DeviceHybridKemKey,
-            group_id: Some(group_id),
-            door_id: None,
-        }
-    }
-
-    /// Slot for a pen's current 32-byte Group Metadata Key (`GMK`).
-    pub const fn pen_gmk(group_id: GroupId) -> Self {
-        Self {
-            kind: KeyKind::PenGroupMetadataKey,
-            group_id: Some(group_id),
-            door_id: None,
-        }
-    }
-
-    /// Slot for an ephemeral PO Box public door's hybrid KEM keypair and local `door_secret`.
-    pub const fn door_hybrid_kem(door_id: [u8; 16]) -> Self {
-        Self {
-            kind: KeyKind::DoorHybridKem,
-            group_id: None,
-            door_id: Some(door_id),
-        }
-    }
-
-    /// Canonical filename-safe identifier for this slot.
-    pub fn slot_id(&self) -> String {
-        let prefix = match self.kind {
-            KeyKind::OwnerSigningKey => "owner-sk",
-            KeyKind::PendingOwnerSigningKey => "pending-owner-sk",
-            KeyKind::OwnerHybridKemKey => "owner-hybrid-kem",
-            KeyKind::PendingOwnerHybridKemKey => "pending-owner-hybrid-kem",
-            KeyKind::DeviceTransportMasterSeed => "transport-master-seed",
-            KeyKind::DeviceHybridKemKey => "device-hybrid-kem",
-            KeyKind::PenGroupMetadataKey => "pen-gmk",
-            KeyKind::DoorHybridKem => "door-hybrid-kem",
-        };
-        match (self.group_id, self.door_id) {
-            (Some(gid), _) => format!("{prefix}-{}", gid.to_hex()),
-            (None, Some(did)) => format!("{prefix}-{}", hex::encode(did)),
-            (None, None) => prefix.to_string(),
-        }
-    }
-}
-
 /// Keychain slot strictly restricted to the 4 hot daemon/device key classes.
 ///
 /// Cannot represent or address any cold `sk_owner` / `owner_dk` / `pending_owner_*` key at
@@ -271,60 +142,23 @@ pub enum HotKeySlot {
 }
 
 impl HotKeySlot {
-    /// Converts this hot slot into its underlying storage [`KeychainSlot`].
-    pub(crate) const fn to_keychain_slot(&self) -> KeychainSlot {
-        match *self {
-            Self::DeviceTransportMasterSeed => KeychainSlot::device_transport_master_seed(),
-            Self::DeviceHybridKem(gid) => KeychainSlot::device_hybrid_kem(gid),
-            Self::PenGmk(gid) => KeychainSlot::pen_gmk(gid),
-            Self::DoorHybridKem(door_id) => KeychainSlot::door_hybrid_kem(door_id),
-        }
-    }
-
-    /// Canonical filename-safe identifier for this hot slot.
+    /// Canonical filename-safe identifier for this hot slot (byte-identical to the legacy
+    /// `KeychainSlot::slot_id()` prefixes).
     pub fn slot_id(&self) -> String {
-        self.to_keychain_slot().slot_id()
-    }
-}
-
-/// Keychain slot strictly restricted to the 4 cold pen-owner key classes.
-///
-/// Disjoint from [`HotKeySlot`] so background daemon hot paths cannot reference owner slots.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum OwnerKeySlot {
-    /// Cold primary Owner Ed25519 signing key (`sk_owner`).
-    OwnerSigningKey(GroupId),
-    /// Staged replacement Owner Ed25519 signing key prior to `RotateOwner` commit.
-    PendingOwnerSigningKey(GroupId),
-    /// Strictly owner-local hybrid `X25519 + ML-KEM-768` KEM keypair (`owner_dk` / `owner_ek`).
-    OwnerHybridKem(GroupId),
-    /// Staged Owner hybrid KEM keypair prior to `CommitOwnerEk` / `RotateOwner` commit.
-    PendingOwnerHybridKem(GroupId),
-}
-
-impl OwnerKeySlot {
-    /// Converts this owner slot into its underlying storage [`KeychainSlot`].
-    pub(crate) const fn to_keychain_slot(&self) -> KeychainSlot {
         match *self {
-            Self::OwnerSigningKey(gid) => KeychainSlot::owner_key(gid),
-            Self::PendingOwnerSigningKey(gid) => KeychainSlot::pending_owner_key(gid),
-            Self::OwnerHybridKem(gid) => KeychainSlot::owner_kem_key(gid),
-            Self::PendingOwnerHybridKem(gid) => KeychainSlot::pending_owner_kem_key(gid),
+            Self::DeviceTransportMasterSeed => "transport-master-seed".to_string(),
+            Self::DeviceHybridKem(gid) => format!("device-hybrid-kem-{}", gid.to_hex()),
+            Self::PenGmk(gid) => format!("pen-gmk-{}", gid.to_hex()),
+            Self::DoorHybridKem(door_id) => format!("door-hybrid-kem-{}", hex::encode(door_id)),
         }
-    }
-
-    /// Canonical filename-safe identifier for this owner slot.
-    pub fn slot_id(&self) -> String {
-        self.to_keychain_slot().slot_id()
     }
 }
 
 /// Narrow keychain interface restricted strictly to the 4 hot daemon/device slots
 /// ([`HotKeySlot`]).
 ///
-/// [`crate::state::HotKeychain`] implements ONLY this trait (never [`KeychainStore`] or
-/// [`crate::state::OwnerKeyVaultStore`]), enforcing compile-time `sk_owner` exclusion on
-/// daemon hot paths (`api_pobox.rs`, `hosting.rs`, `runtime.rs`, `ops/pobox.rs`,
+/// [`crate::state::HotKeychain`] implements ONLY this trait, enforcing compile-time `sk_owner`
+/// exclusion on daemon hot paths (`api_pobox.rs`, `hosting.rs`, `runtime.rs`, `ops/pobox.rs`,
 /// `ops/sync/prepare.rs`, etc.).
 pub trait HotKeychainStore: fmt::Debug + Send + Sync {
     /// Reports the non-syncable device-local policy enforced by this backend.
@@ -346,32 +180,6 @@ pub trait HotKeychainStore: fmt::Debug + Send + Sync {
 
     /// Deletes hot secret bytes from `slot`.
     fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()>;
-}
-
-/// Abstract OS Keychain interface enforcing [`KeySyncPolicy::ThisDeviceOnlyNonSynchronizable`].
-///
-/// Supertraits [`HotKeychainStore`] and [`crate::state::OwnerKeyVaultStore`] allow unified
-/// device keychains and test stores (`InMemoryKeychain`, `DeviceKeychains`) to upcast cleanly
-/// into either narrow view while [`crate::state::HotKeychain`] and
-/// [`crate::state::OwnerKeyVault`] remain strictly disjoint at compile time.
-pub trait KeychainStore:
-    HotKeychainStore + super::keychain::OwnerKeyVaultStore + fmt::Debug + Send + Sync
-{
-    /// Reports the non-syncable device-local policy enforced by this backend.
-    fn sync_policy(&self) -> KeySyncPolicy {
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable
-    }
-
-    /// Stores secret bytes in `slot`, failing closed unless `policy` is
-    /// [`KeySyncPolicy::ThisDeviceOnlyNonSynchronizable`].
-    fn store_secret(&self, slot: &KeychainSlot, policy: KeySyncPolicy, secret: &[u8])
-    -> Result<()>;
-
-    /// Loads secret bytes from `slot` wrapped in [`Zeroizing`].
-    fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>>;
-
-    /// Deletes secret bytes from `slot`.
-    fn delete_secret(&self, slot: &KeychainSlot) -> Result<()>;
 }
 
 /// Verifies strict cryptographic separation between cold `sk_owner` and hot per-pen
@@ -886,7 +694,7 @@ impl PenClientRecord {
             genesis_hash,
             genesis_pk_owner,
             pen_slug: placeholder_slug,
-            pen_apex: crate::cli::DEFAULT_PEN_APEX.to_string(),
+            pen_apex: crate::dev_guard::DEFAULT_PEN_APEX.to_string(),
             device_pubkey,
             is_host: false,
             pk_owner: genesis_pk_owner,
@@ -905,7 +713,7 @@ impl PenClientRecord {
             min_wrap_alg: None,
             revoked_pubkeys: BTreeSet::new(),
             revoked_grants: BTreeSet::new(),
-            registry_url: Url::parse(crate::cli::DEFAULT_REGISTRY_URL)
+            registry_url: Url::parse(crate::dev_guard::DEFAULT_REGISTRY_URL)
                 .expect("default registry URL is valid"),
             allowed_relay_urls: Vec::new(),
             owner_signed_relay_urls: Vec::new(),

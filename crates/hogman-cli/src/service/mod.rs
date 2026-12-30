@@ -13,7 +13,8 @@
 pub mod launchd;
 pub mod systemd;
 pub mod windows;
-pub mod windows_acl;
+
+pub use hogman_client_core::windows_acl;
 
 #[cfg(test)]
 mod tests;
@@ -53,54 +54,45 @@ impl ServiceKind {
     /// Short CLI/service identifier (`hogman-daemon`/`hogman-hostd` in prod;
     /// `hogman-dev-daemon`/`hogman-dev-hostd` under `--features dev-client`).
     pub const fn service_name(self) -> &'static str {
-        #[cfg(not(feature = "dev-client"))]
-        {
-            match self {
-                Self::Daemon => "hogman-daemon",
-                Self::Hostd => "hogman-hostd",
-            }
-        }
-        #[cfg(feature = "dev-client")]
-        {
+        if hogman_client_core::dev_guard::IS_DEV_CLIENT {
             match self {
                 Self::Daemon => "hogman-dev-daemon",
                 Self::Hostd => "hogman-dev-hostd",
+            }
+        } else {
+            match self {
+                Self::Daemon => "hogman-daemon",
+                Self::Hostd => "hogman-hostd",
             }
         }
     }
 
     /// Human-readable description embedded in service descriptors.
     pub const fn description(self) -> &'static str {
-        #[cfg(not(feature = "dev-client"))]
-        {
-            match self {
-                Self::Daemon => "Hogman V2 background client daemon",
-                Self::Hostd => "Hogman V2 host share daemon",
-            }
-        }
-        #[cfg(feature = "dev-client")]
-        {
+        if hogman_client_core::dev_guard::IS_DEV_CLIENT {
             match self {
                 Self::Daemon => "Hogman V2 dev-client background daemon (non-prod)",
                 Self::Hostd => "Hogman V2 dev-client host share daemon (non-prod)",
+            }
+        } else {
+            match self {
+                Self::Daemon => "Hogman V2 background client daemon",
+                Self::Hostd => "Hogman V2 host share daemon",
             }
         }
     }
 
     /// Foreground fallback command shown when no per-user service manager is active.
     pub const fn foreground_command(self) -> &'static str {
-        #[cfg(not(feature = "dev-client"))]
-        {
-            match self {
-                Self::Daemon => "hogman daemon",
-                Self::Hostd => "hogman hostd serve",
-            }
-        }
-        #[cfg(feature = "dev-client")]
-        {
+        if hogman_client_core::dev_guard::IS_DEV_CLIENT {
             match self {
                 Self::Daemon => "hogman-dev daemon",
                 Self::Hostd => "hogman-dev hostd serve",
+            }
+        } else {
+            match self {
+                Self::Daemon => "hogman daemon",
+                Self::Hostd => "hogman hostd serve",
             }
         }
     }
@@ -1016,14 +1008,10 @@ pub const LEGACY_HOSTD_BINARY_NAME: &str = if cfg!(windows) {
 /// has stopped (`S6`, `#5413`).
 pub fn remove_stale_sibling_hostd_binary(hogman_binary: &Path) -> anyhow::Result<Option<PathBuf>> {
     // Under `dev-client`, never remove a user's side-by-side prod `hogman-hostd` binary.
-    #[cfg(feature = "dev-client")]
-    {
-        let _ = hogman_binary;
-        Ok(None)
+    if hogman_client_core::dev_guard::IS_DEV_CLIENT {
+        return Ok(None);
     }
 
-    #[cfg(not(feature = "dev-client"))]
-    {
     let Some(parent) = hogman_binary.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(None);
     };
@@ -1140,7 +1128,6 @@ pub fn remove_stale_sibling_hostd_binary(hogman_binary: &Path) -> anyhow::Result
                 candidate.display()
             )
         }),
-    }
     }
 }
 

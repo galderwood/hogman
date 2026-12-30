@@ -1,4 +1,4 @@
-use http::{StatusCode, header};
+use http::StatusCode;
 use url::Url;
 
 use super::client::{MAX_ERROR_BODY_BYTES, ensure_success_status};
@@ -172,22 +172,17 @@ fn ensure_success_status_sanitizes_control_chars_and_oversized_error_bodies() {
 
 #[tokio::test]
 async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
-    use std::collections::HashMap;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
-    use axum::Router;
-    use axum::extract::{Query, State};
-    use axum::response::IntoResponse;
-    use axum::routing::get;
     use hogman_dag::{
         AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
         GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp,
         LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
         encrypt_directory, sign_acme_root_grant, sign_device_pop, wrap_gmk,
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio_util::sync::CancellationToken;
 
     assert_eq!(MAX_TOTAL_SYNC_BYTES, 32 * 1024 * 1024);
     assert_eq!(MAX_TOTAL_SYNC_ENTRIES, 100_000);
@@ -328,51 +323,89 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
         pad_page_bytes: usize,
     }
 
-    let serve_pages = |State(st): State<MockState>,
-                       Query(params): Query<HashMap<String, String>>| async move {
-        let since_seq: u64 = params
-            .get("since_seq")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let limit: usize = params
-            .get("limit")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
-        let start = since_seq as usize;
-        let end = (start + limit).min(st.entries.len());
-        let slice = if start < st.entries.len() {
-            st.entries[start..end].to_vec()
-        } else {
-            Vec::new()
-        };
-        let has_more = end < st.entries.len();
-        let next_since_seq = end as u64;
-        let body_val = serde_json::json!({
-            "group_id": st.group_id_hex,
-            "head_seq": st.head_seq,
-            "head_hash": st.head_hash_hex,
-            "owner_epoch": 1,
-            "recovery_epoch": 1,
-            "gmk_epoch": 1,
-            "frozen": false,
-            "plan_tier": "free",
-            "pinned_relay_url": "https://relay.example.net",
-            "allowed_relay_urls": ["https://relay.example.net"],
-            "entries": slice,
-            "has_more": has_more,
-            "next_since_seq": next_since_seq,
-        });
-        let mut body = serde_json::to_vec(&body_val).unwrap();
-        if st.pad_page_bytes > body.len() {
-            body.resize(st.pad_page_bytes, b' ');
-        }
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response()
-    };
+    fn spawn_paginated_entries_server(
+        listener: TcpListener,
+        st: MockState,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = st.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if req_buf.len() > 16 * 1024 {
+                            return;
+                        }
+                    }
+                    let req_head = String::from_utf8_lossy(&req_buf);
+                    let path_and_query = req_head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let mut since_seq: u64 = 0;
+                    let mut limit: usize = 2;
+                    if let Some((_, query)) = path_and_query.split_once('?') {
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                if k == "since_seq" {
+                                    since_seq = v.parse().unwrap_or(0);
+                                } else if k == "limit" {
+                                    limit = v.parse().unwrap_or(2);
+                                }
+                            }
+                        }
+                    }
+                    let start = since_seq as usize;
+                    let end = (start + limit).min(st.entries.len());
+                    let slice = if start < st.entries.len() {
+                        st.entries[start..end].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let has_more = end < st.entries.len();
+                    let next_since_seq = end as u64;
+                    let body_val = serde_json::json!({
+                        "group_id": st.group_id_hex,
+                        "head_seq": st.head_seq,
+                        "head_hash": st.head_hash_hex,
+                        "owner_epoch": 1,
+                        "recovery_epoch": 1,
+                        "gmk_epoch": 1,
+                        "frozen": false,
+                        "plan_tier": "free",
+                        "pinned_relay_url": "https://relay.example.net",
+                        "allowed_relay_urls": ["https://relay.example.net"],
+                        "entries": slice,
+                        "has_more": has_more,
+                        "next_since_seq": next_since_seq,
+                    });
+                    let mut body = serde_json::to_vec(&body_val).unwrap();
+                    if st.pad_page_bytes > body.len() {
+                        body.resize(st.pad_page_bytes, b' ');
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        })
+    }
 
     // 1. Entry count cap: 6 entries across pages of 2 -> cap 3 MUST fail closed; cap 6 succeeds.
     let entry_cap_state = MockState {
@@ -382,18 +415,9 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
         entries: Arc::new(wire_entries.clone()),
         pad_page_bytes: 0,
     };
-    let app1 = Router::new()
-        .route("/v2/pens/{group_id}/entries", get(serve_pages))
-        .with_state(entry_cap_state);
     let l1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr1 = l1.local_addr().unwrap();
-    let cancel1 = CancellationToken::new();
-    let c1 = cancel1.clone();
-    let t1 = tokio::spawn(async move {
-        let _ = axum::serve(l1, app1)
-            .with_graceful_shutdown(async move { c1.cancelled().await })
-            .await;
-    });
+    let t1 = spawn_paginated_entries_server(l1, entry_cap_state);
 
     let client1 =
         RegistryClient::new(Url::parse(&format!("http://{addr1}")).unwrap(), true).unwrap();
@@ -410,8 +434,7 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
         .await
         .expect("sync within cumulative entry limit must succeed");
     assert_eq!(ok_entries.len(), 6);
-    cancel1.cancel();
-    let _ = t1.await;
+    t1.abort();
 
     // 2. Real 32 MiB MAX_TOTAL_SYNC_BYTES cap: 6 pages x 7 MiB = 42 MiB (> 32 MiB),
     //    each page individually < 8 MiB MAX_RESPONSE_BYTES -> MUST fail closed on page 5!
@@ -422,18 +445,9 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
         entries: Arc::new(wire_entries),
         pad_page_bytes: 7 * 1024 * 1024,
     };
-    let app2 = Router::new()
-        .route("/v2/pens/{group_id}/entries", get(serve_pages))
-        .with_state(byte_cap_state);
     let l2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr2 = l2.local_addr().unwrap();
-    let cancel2 = CancellationToken::new();
-    let c2 = cancel2.clone();
-    let t2 = tokio::spawn(async move {
-        let _ = axum::serve(l2, app2)
-            .with_graceful_shutdown(async move { c2.cancelled().await })
-            .await;
-    });
+    let t2 = spawn_paginated_entries_server(l2, byte_cap_state);
 
     let client2 =
         RegistryClient::new(Url::parse(&format!("http://{addr2}")).unwrap(), true).unwrap();
@@ -445,155 +459,7 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
         byte_err.to_string().contains("cumulative byte limit"),
         "expected cumulative byte limit error, got: {byte_err}"
     );
-    cancel2.cancel();
-    let _ = t2.await;
-}
-
-#[tokio::test]
-async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
-    use hogman_dag::{
-        DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol, GeneratedRecoveryBundle,
-        GenesisOp, Gmk, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, LogOp,
-        PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
-        encrypt_and_sign_host_shares, encrypt_directory, sign_device_pop,
-        verify_and_decrypt_host_shares, wrap_gmk,
-    };
-
-    let registry = crate::mock_registry::MockRegistry::start().await;
-    let client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
-
-    let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &sk_owner.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let host_sk = Ed25519SecretKey::generate().unwrap();
-    let host_kem = HybridKemKeyPair::generate().unwrap();
-    let host_ek = host_kem.public_key().unwrap();
-    let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
-    let gmk = Gmk::generate().unwrap();
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let host_wrap = wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_sk.public_key()).unwrap();
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )
-    .unwrap();
-    let enc_dir = encrypt_directory(
-        &gmk,
-        &group_id,
-        1,
-        1,
-        1,
-        &sk_owner.public_key(),
-        &DirectorySnapshot {
-            pen_name: "Shares Pen".to_owned(),
-            pen_slug: "sharespen".to_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: sk_owner.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery,
-            enc_dk_recovery: rec_bundle.enc_dk_recovery,
-            initial_device_pubkey: host_sk.public_key(),
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: host_ek,
-            initial_device_pop: host_pop,
-            initial_device_is_host: true,
-            initial_device_wrap: host_wrap,
-            recovery_wrap: rec_wrap,
-            key_commit,
-            directory: enc_dir,
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-
-    client
-        .create_pen(&sk_owner, &genesis, &[], None)
-        .await
-        .unwrap();
-
-    let payload = HostSharesPayload {
-        group_id,
-        host_pubkey: host_sk.public_key(),
-        gmk_epoch: 1,
-        shares_seq: 1,
-        shares: vec![HostShareEntry {
-            slug: "valheim".to_owned(),
-            kind: HostShareKind::Game,
-            display_name: Some("Valheim".to_owned()),
-            game_proto: Some(GameProtocol::TcpUdp),
-            default_port: Some(2456),
-            stream_http_identity: false,
-            stream_allow_relay: false,
-        }],
-    };
-    let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &payload).unwrap();
-    let put_resp = client
-        .put_host_shares(&host_sk, &group_id, &signed)
-        .await
-        .expect("put_host_shares should succeed");
-    assert!(put_resp.ok);
-    assert_eq!(put_resp.shares_seq, 1);
-
-    // Non-monotonic replay must fail with 409 Conflict.
-    let replay_err = client
-        .put_host_shares(&host_sk, &group_id, &signed)
-        .await
-        .unwrap_err();
-    assert_eq!(replay_err.http_status(), Some(409));
-
-    let list_resp = client
-        .get_host_shares(&host_sk, &group_id)
-        .await
-        .expect("get_host_shares should succeed");
-    assert_eq!(list_resp.group_id, group_id);
-    assert_eq!(list_resp.hosts.len(), 1);
-    let dec = verify_and_decrypt_host_shares(
-        &gmk,
-        &group_id,
-        &host_sk.public_key(),
-        &list_resp.hosts[0].signed,
-    )
-    .unwrap();
-    assert_eq!(dec, payload);
-
-    registry.shutdown().await;
+    t2.abort();
 }
 
 fn assert_clean_transport_error(msg: &str, group_id_hex: &str) {
@@ -659,15 +525,13 @@ async fn format_http_transport_error_hanging_server_reports_timed_out() {
 
     use hogman_dag::GroupId;
     use tokio::net::TcpListener;
-    use tokio_util::sync::CancellationToken;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let cancel = CancellationToken::new();
-    let srv_cancel = cancel.clone();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let srv = tokio::spawn(async move {
         if let Ok((_stream, _)) = listener.accept().await {
-            srv_cancel.cancelled().await;
+            let _ = cancel_rx.await;
         }
     });
 
@@ -687,7 +551,7 @@ async fn format_http_transport_error_hanging_server_reports_timed_out() {
     assert_eq!(msg, format!("{addr}: timed out"));
     assert_clean_transport_error(&msg, &gid_hex);
 
-    cancel.cancel();
+    let _ = cancel_tx.send(());
     let _ = srv.await;
 }
 

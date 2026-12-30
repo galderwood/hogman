@@ -17,9 +17,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
-    DefaultDeviceNameProposal, MAX_DEVICE_NAME_LEN, is_forbidden_display_char,
-    RESERVED_OWN_DEVICE_HANDLE, normalize_and_validate_device_name, normalize_member_handle,
-    normalize_member_handle_for_write,
+    DefaultDeviceNameProposal, MAX_DEVICE_NAME_LEN, RESERVED_OWN_DEVICE_HANDLE,
+    normalize_and_validate_device_name, normalize_member_handle, normalize_member_handle_for_write,
     propose_default_device_name_from_hostname,
 };
 
@@ -1132,20 +1131,7 @@ pub async fn read_structured_secret_line_masked(
     outcome
 }
 
-/// Escapes any forbidden control, BiDi, zero-width, variation-selector, or Unicode tag
-/// character via the shared [`hogman_dag::is_forbidden_display_char`] predicate before writing
-/// untrusted metadata to a terminal.
-pub fn sanitize_cli_display(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if is_forbidden_display_char(ch) {
-            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+pub use hogman_client_core::sanitize_cli_display;
 
 #[cfg(test)]
 mod tests {

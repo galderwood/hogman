@@ -653,7 +653,7 @@ fn verify_optional_regular_owner_file(path: &Path) -> anyhow::Result<()> {
                 if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                     bail!("refusing reparse point file '{}'", path.display());
                 }
-                crate::service::windows_acl::verify_windows_owner_only_dacl(path)?;
+                crate::windows_acl::verify_windows_owner_only_dacl(path)?;
             }
             #[cfg(unix)]
             {
@@ -724,9 +724,9 @@ fn open_verified_owner_0600_file(path: &Path, create: bool, append: bool) -> any
             bail!("refusing reparse point file '{}'", path.display());
         }
         if !existed_before {
-            crate::service::windows_acl::apply_windows_owner_only_dacl(path)?;
+            crate::windows_acl::apply_windows_owner_only_dacl(path)?;
         }
-        crate::service::windows_acl::verify_windows_owner_only_dacl(path)?;
+        crate::windows_acl::verify_windows_owner_only_dacl(path)?;
     }
     #[cfg(unix)]
     {

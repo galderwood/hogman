@@ -51,19 +51,26 @@
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
+use anyhow::bail;
 use data_encoding::BASE64;
 use http::HeaderMap;
 use url::Url;
 
-use crate::update::{
-    PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64, PINNED_PROMOTION_ED25519_SPKI_B64,
-    PINNED_PROMOTION_MLDSA87_PUB_B64, parse_ed25519_spki_b64,
-};
 use crate::{CliError, Result};
 
 /// `true` when compiled with `--features dev-client`.
 pub const IS_DEV_CLIENT: bool = cfg!(feature = "dev-client");
+
+/// Canonical build-channel environment tag (`"prod"` in prod builds, `"dev"` under
+/// `--features dev-client`), used for cryptographic domain separation (`HGO1` vault AAD and
+/// Windows DPAPI entropy) so downstream crates never need their own `dev-client` feature flag.
+#[cfg(not(feature = "dev-client"))]
+pub const BUILD_CHANNEL_TAG: &str = "prod";
+/// Canonical build-channel environment tag (`"dev"` under `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const BUILD_CHANNEL_TAG: &str = "dev";
 
 /// Default `hogman-v2-dev` registry base URL for `dev-client` builds.
 pub const DEV_DEFAULT_REGISTRY_URL: &str = "https://registry.dev.hogman-test.jp.net";
@@ -76,6 +83,73 @@ pub const DEV_DEFAULT_PEN_APEX: &str = "p.dev.hogman-test.jp.net";
 
 /// Default `hogman-v2-dev` ACME DNS-01 `ns1` base URL for `dev-client` builds.
 pub const DEV_DEFAULT_ACME_NS1_URL: &str = "https://acme.dev.hogman-test.jp.net";
+
+/// Dedicated pen apex domain (`p.hogpen.network` in prod; `p.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(not(feature = "dev-client"))]
+pub const DEFAULT_PEN_APEX: &str = hogman_dag::DEFAULT_PEN_APEX;
+/// Dedicated pen apex domain (`p.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_PEN_APEX: &str = DEV_DEFAULT_PEN_APEX;
+
+/// Default registry URL used when `--registry` is omitted.
+#[cfg(not(feature = "dev-client"))]
+pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
+/// Default registry URL used when `--registry` is omitted (`hogman-v2-dev` under `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_REGISTRY_URL: &str = DEV_DEFAULT_REGISTRY_URL;
+
+/// Default Hogman V2 signup admission base URL (`https://get.hogman.network` in prod;
+/// `https://get.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(not(feature = "dev-client"))]
+pub const DEFAULT_SIGNUP_URL: &str = "https://get.hogman.network";
+/// Default Hogman V2 signup admission base URL (`hogman-v2-dev` under `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_SIGNUP_URL: &str = DEV_DEFAULT_SIGNUP_URL;
+
+/// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`https://acme.hogman.network`
+/// in prod; `https://acme.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(not(feature = "dev-client"))]
+pub const DEFAULT_ACME_NS1_URL: &str = "https://acme.hogman.network";
+/// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`hogman-v2-dev` under
+/// `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_ACME_NS1_URL: &str = DEV_DEFAULT_ACME_NS1_URL;
+
+/// References to compiled-in production release and promotion signing public key pins
+/// passed in by `hogman-cli` (keeping the single source of truth in
+/// `crates/hogman-cli/src/update/verifier.rs` with zero duplication).
+#[derive(Debug, Clone, Copy)]
+pub struct ReleasePinRefs<'a> {
+    pub ed25519_spki_b64: &'a [&'a str],
+    pub promotion_ed25519_spki_b64: &'a [&'a str],
+    pub mldsa87_pub_b64: &'a [&'a str],
+    pub promotion_mldsa87_pub_b64: &'a [&'a str],
+}
+
+static REGISTERED_RELEASE_PINS: OnceLock<ReleasePinRefs<'static>> = OnceLock::new();
+
+/// Registers the compiled-in production release and promotion signing key pins once at
+/// `hogman-cli` startup so `RegistryClient` and response-header guards inside
+/// `hogman-client-core` enforce anti-DNS-alias signing-key checks without duplicating pins.
+pub fn register_prod_release_pins(pins: ReleasePinRefs<'static>) {
+    let _ = REGISTERED_RELEASE_PINS.set(pins);
+}
+
+/// Fixed 12-byte RFC 8410 SubjectPublicKeyInfo prefix for Ed25519 (`OID 1.3.101.112`).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+fn decode_ed25519_spki_raw(spki_b64: &str) -> Option<[u8; 32]> {
+    let compact: String = spki_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let der = BASE64.decode(compact.as_bytes()).ok()?;
+    if der.len() != 44 || der[..12] != ED25519_SPKI_PREFIX {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&der[12..]);
+    Some(raw)
+}
 
 /// Binary name shown by `clap` (`hogman` in prod builds, `hogman-dev` in `dev-client` builds).
 #[cfg(not(feature = "dev-client"))]
@@ -218,25 +292,24 @@ fn strip_pem_and_whitespace(raw: &str) -> String {
     out
 }
 
-/// Returns `true` iff `raw` matches any compiled-in production signing public key pin
-/// (`PINNED_ED25519_SPKI_B64`, `PINNED_PROMOTION_ED25519_SPKI_B64`, `PINNED_MLDSA87_PUB_B64`,
-/// or `PINNED_PROMOTION_MLDSA87_PUB_B64`) in SPKI base64, PEM, raw 32-byte base64, or raw
-/// 64-char hex form.
-pub fn is_pinned_prod_signing_key(raw: &str) -> bool {
+/// Returns `true` iff `raw` matches any supplied production signing public key pin in `pins`
+/// in SPKI base64, PEM, raw 32-byte base64, or raw 64-char hex form.
+pub fn is_pinned_prod_signing_key_with_pins(raw: &str, pins: ReleasePinRefs<'_>) -> bool {
     let compact = strip_pem_and_whitespace(raw);
     if compact.is_empty() {
         return false;
     }
     let compact_lower = compact.to_ascii_lowercase();
 
-    for spki_b64 in PINNED_ED25519_SPKI_B64
+    for spki_b64 in pins
+        .ed25519_spki_b64
         .iter()
-        .chain(PINNED_PROMOTION_ED25519_SPKI_B64.iter())
+        .chain(pins.promotion_ed25519_spki_b64.iter())
     {
         if compact == *spki_b64 {
             return true;
         }
-        if let Ok(raw_pk) = parse_ed25519_spki_b64(spki_b64) {
+        if let Some(raw_pk) = decode_ed25519_spki_raw(spki_b64) {
             if compact_lower == hex::encode(raw_pk) {
                 return true;
             }
@@ -246,9 +319,10 @@ pub fn is_pinned_prod_signing_key(raw: &str) -> bool {
         }
     }
 
-    for pq_b64 in PINNED_MLDSA87_PUB_B64
+    for pq_b64 in pins
+        .mldsa87_pub_b64
         .iter()
-        .chain(PINNED_PROMOTION_MLDSA87_PUB_B64.iter())
+        .chain(pins.promotion_mldsa87_pub_b64.iter())
     {
         if compact == *pq_b64 {
             return true;
@@ -258,10 +332,22 @@ pub fn is_pinned_prod_signing_key(raw: &str) -> bool {
     false
 }
 
-/// Rejects any server-provided signing key or public key that matches a compiled-in production
-/// release or promotion signing key pin (`#5781`).
-pub fn check_not_prod_signing_key(label: &str, raw: &str) -> Result<()> {
-    if is_pinned_prod_signing_key(raw) {
+/// Returns `true` iff `raw` matches any registered production signing public key pin.
+pub fn is_pinned_prod_signing_key(raw: &str) -> bool {
+    match REGISTERED_RELEASE_PINS.get() {
+        Some(&pins) => is_pinned_prod_signing_key_with_pins(raw, pins),
+        None => false,
+    }
+}
+
+/// Rejects any server-provided signing key or public key that matches a production release or
+/// promotion signing key pin in `pins` (`#5781`).
+pub fn check_not_prod_signing_key_with_pins(
+    label: &str,
+    raw: &str,
+    pins: ReleasePinRefs<'_>,
+) -> Result<()> {
+    if is_pinned_prod_signing_key_with_pins(raw, pins) {
         return Err(CliError::Config(format!(
             "refusing production pinned signing key in {label} under hogman-dev \
              (possible DNS alias or proxy pointing at production)"
@@ -270,11 +356,47 @@ pub fn check_not_prod_signing_key(label: &str, raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rejects any server-provided signing key or public key that matches a registered production
+/// release or promotion signing key pin (`#5781`), failing closed if a non-empty key arrives
+/// before production pins were registered.
+pub fn check_not_prod_signing_key(label: &str, raw: &str) -> Result<()> {
+    let Some(&pins) = REGISTERED_RELEASE_PINS.get() else {
+        if !strip_pem_and_whitespace(raw).is_empty() {
+            return Err(CliError::Config(format!(
+                "refusing server signing key in {label} under hogman-dev: production release pins not registered"
+            )));
+        }
+        return Ok(());
+    };
+    check_not_prod_signing_key_with_pins(label, raw, pins)
+}
+
 /// Inspects HTTP response headers from a control-plane server (`registry`, `signup`, or
-/// `registry-sse`) and fails closed if any server-identity header advertises production
-/// environment markers, a forbidden `hogman.network` / `hogpen.network` host/apex, or a
-/// compiled-in production pinned signing key (`#5781`).
-pub fn check_not_prod_http_response_headers(label: &str, headers: &HeaderMap) -> Result<()> {
+/// `registry-sse`) against explicit `pins` and fails closed if any server-identity header
+/// advertises production environment markers, a forbidden `hogman.network` / `hogpen.network`
+/// host/apex, or a production pinned signing key (`#5781`).
+pub fn check_not_prod_http_response_headers_with_pins(
+    label: &str,
+    headers: &HeaderMap,
+    pins: ReleasePinRefs<'_>,
+) -> Result<()> {
+    check_env_and_domain_response_headers(label, headers)?;
+    for &hdr_name in SIGNING_KEY_IDENTITY_HEADERS {
+        for value in headers.get_all(hdr_name) {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            check_not_prod_signing_key_with_pins(
+                &format!("{label} response header {hdr_name}"),
+                text,
+                pins,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_env_and_domain_response_headers(label: &str, headers: &HeaderMap) -> Result<()> {
     for &hdr_name in ENV_IDENTITY_HEADERS {
         for value in headers.get_all(hdr_name) {
             let Ok(text) = value.to_str() else {
@@ -307,6 +429,15 @@ pub fn check_not_prod_http_response_headers(label: &str, headers: &HeaderMap) ->
         }
     }
 
+    Ok(())
+}
+
+/// Inspects HTTP response headers from a control-plane server (`registry`, `signup`, or
+/// `registry-sse`) and fails closed if any server-identity header advertises production
+/// environment markers, a forbidden `hogman.network` / `hogpen.network` host/apex, or a
+/// registered production pinned signing key (`#5781`).
+pub fn check_not_prod_http_response_headers(label: &str, headers: &HeaderMap) -> Result<()> {
+    check_env_and_domain_response_headers(label, headers)?;
     for &hdr_name in SIGNING_KEY_IDENTITY_HEADERS {
         for value in headers.get_all(hdr_name) {
             let Ok(text) = value.to_str() else {
@@ -426,9 +557,114 @@ pub fn reject_prod_registry_metadata_in_dev_client(
     }
 }
 
+/// Feature-gated wrapper around [`check_not_prod_signing_key_with_pins`] (active ONLY under
+/// `--features dev-client`).
+#[inline]
+pub fn reject_prod_signing_key_in_dev_client_with_pins(
+    label: &str,
+    raw: &str,
+    pins: ReleasePinRefs<'_>,
+) -> Result<()> {
+    #[cfg(feature = "dev-client")]
+    {
+        check_not_prod_signing_key_with_pins(label, raw, pins)
+    }
+    #[cfg(not(feature = "dev-client"))]
+    {
+        let _ = (label, raw, pins);
+        Ok(())
+    }
+}
+
+/// Feature-gated wrapper around [`check_not_prod_http_response_headers_with_pins`] (active ONLY
+/// under `--features dev-client`).
+#[inline]
+pub fn reject_prod_http_response_headers_in_dev_client_with_pins(
+    label: &str,
+    headers: &HeaderMap,
+    pins: ReleasePinRefs<'_>,
+) -> Result<()> {
+    #[cfg(feature = "dev-client")]
+    {
+        check_not_prod_http_response_headers_with_pins(label, headers, pins)
+    }
+    #[cfg(not(feature = "dev-client"))]
+    {
+        let _ = (label, headers, pins);
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
-// State-dir isolation guard (`#5779` #3)
+// Default state directory resolution & state-dir isolation guard (`#5779` #3)
 // ---------------------------------------------------------------------------
+
+/// Resolves the default local state directory from explicit `XDG_STATE_HOME` / `HOME` values
+/// cleanly without embedding personal paths or falling back to world-shared `/tmp`.
+pub fn resolve_default_state_dir(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> anyhow::Result<PathBuf> {
+    #[cfg(not(feature = "dev-client"))]
+    const XDG_DIR_NAME: &str = "hogman";
+    #[cfg(feature = "dev-client")]
+    const XDG_DIR_NAME: &str = "hogman-dev";
+
+    #[cfg(not(feature = "dev-client"))]
+    const HOME_DIR_NAME: &str = ".hogman";
+    #[cfg(feature = "dev-client")]
+    const HOME_DIR_NAME: &str = ".hogman-dev";
+
+    if let Some(xdg) = xdg_state_home
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join(XDG_DIR_NAME));
+    }
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(HOME_DIR_NAME));
+    }
+    bail!(
+        "cannot determine local Hogman state directory: neither XDG_STATE_HOME nor HOME is set \
+         (pass --state-dir or set HOGMAN_STATE_DIR explicitly)"
+    )
+}
+
+/// Resolves the default local state directory cleanly without embedding personal paths
+/// or falling back to world-shared `/tmp`.
+pub fn default_state_dir() -> anyhow::Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_STATE_HOME");
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    {
+        #[cfg(not(feature = "dev-client"))]
+        const WIN_LOCAL_DIR_NAME: &str = "hogman";
+        #[cfg(feature = "dev-client")]
+        const WIN_LOCAL_DIR_NAME: &str = "hogman-dev";
+
+        #[cfg(not(feature = "dev-client"))]
+        const WIN_PROFILE_DIR_NAME: &str = ".hogman";
+        #[cfg(feature = "dev-client")]
+        const WIN_PROFILE_DIR_NAME: &str = ".hogman-dev";
+
+        if xdg.as_deref().is_none_or(|v| v.is_empty())
+            && home.as_deref().is_none_or(|v| v.is_empty())
+        {
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+                && !local_app_data.is_empty()
+            {
+                return Ok(PathBuf::from(local_app_data).join(WIN_LOCAL_DIR_NAME));
+            }
+            if let Some(user_profile) = std::env::var_os("USERPROFILE")
+                && !user_profile.is_empty()
+            {
+                return Ok(PathBuf::from(user_profile).join(WIN_PROFILE_DIR_NAME));
+            }
+        }
+    }
+    resolve_default_state_dir(xdg.as_deref(), home.as_deref())
+}
 
 /// Collects all production default state directory roots for the supplied environment variables
 /// (`$HOME/.hogman`, `$XDG_STATE_HOME/hogman`, and Windows `%LOCALAPPDATA%\hogman` /
@@ -740,49 +976,69 @@ mod tests {
             .is_ok()
         );
 
-        // Compiled-in production signing key pin checks (SPKI b64, raw hex, raw b64, PEM, ML-DSA-87)
-        let rel_ed = PINNED_ED25519_SPKI_B64[0];
-        let rel_ed_raw = parse_ed25519_spki_b64(rel_ed).expect("parse pinned ed25519");
-        let promo_ed = PINNED_PROMOTION_ED25519_SPKI_B64[0];
-        let rel_pq = PINNED_MLDSA87_PUB_B64[0];
-        let promo_pq = PINNED_PROMOTION_MLDSA87_PUB_B64[0];
+        // Production signing key pin checks (SPKI b64, raw hex, raw b64, PEM, ML-DSA-87)
+        let rel_ed_raw = [0x11u8; 32];
+        let promo_ed_raw = [0x22u8; 32];
+        let mut rel_der = Vec::with_capacity(44);
+        rel_der.extend_from_slice(&ED25519_SPKI_PREFIX);
+        rel_der.extend_from_slice(&rel_ed_raw);
+        let rel_ed = BASE64.encode(&rel_der);
+        let mut promo_der = Vec::with_capacity(44);
+        promo_der.extend_from_slice(&ED25519_SPKI_PREFIX);
+        promo_der.extend_from_slice(&promo_ed_raw);
+        let promo_ed = BASE64.encode(&promo_der);
+        let rel_pq = BASE64.encode(&[0x33u8; 64]);
+        let promo_pq = BASE64.encode(&[0x44u8; 64]);
+        let rel_ed_slice = [rel_ed.as_str()];
+        let promo_ed_slice = [promo_ed.as_str()];
+        let rel_pq_slice = [rel_pq.as_str()];
+        let promo_pq_slice = [promo_pq.as_str()];
+        let test_pins = ReleasePinRefs {
+            ed25519_spki_b64: &rel_ed_slice,
+            promotion_ed25519_spki_b64: &promo_ed_slice,
+            mldsa87_pub_b64: &rel_pq_slice,
+            promotion_mldsa87_pub_b64: &promo_pq_slice,
+        };
         let rel_pem = format!("-----BEGIN PUBLIC KEY-----\n{rel_ed}\n-----END PUBLIC KEY-----\n");
 
         for key_str in [
-            rel_ed.to_owned(),
+            rel_ed.clone(),
             hex::encode(rel_ed_raw),
             hex::encode_upper(rel_ed_raw),
             BASE64.encode(&rel_ed_raw),
             rel_pem,
-            promo_ed.to_owned(),
-            rel_pq.to_owned(),
-            promo_pq.to_owned(),
+            promo_ed.clone(),
+            rel_pq.clone(),
+            promo_pq.clone(),
         ] {
             assert!(
-                is_pinned_prod_signing_key(&key_str),
+                is_pinned_prod_signing_key_with_pins(&key_str, test_pins),
                 "expected prod pinned signing key match"
             );
-            assert!(check_not_prod_signing_key("header", &key_str).is_err());
+            assert!(check_not_prod_signing_key_with_pins("header", &key_str, test_pins).is_err());
         }
-        assert!(!is_pinned_prod_signing_key("0000000000000000000000000000000000000000000000000000000000000000"));
+        assert!(!is_pinned_prod_signing_key_with_pins(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            test_pins
+        ));
 
         // Response header identity checks
         let mut h_env = HeaderMap::new();
         h_env.insert("x-hogman-env", "production".parse().unwrap());
-        assert!(check_not_prod_http_response_headers("registry", &h_env).is_err());
+        assert!(check_not_prod_http_response_headers_with_pins("registry", &h_env, test_pins).is_err());
 
         let mut h_apex = HeaderMap::new();
         h_apex.insert("x-hogman-pen-apex", "p.hogpen.network".parse().unwrap());
-        assert!(check_not_prod_http_response_headers("registry", &h_apex).is_err());
+        assert!(check_not_prod_http_response_headers_with_pins("registry", &h_apex, test_pins).is_err());
 
         let mut h_key = HeaderMap::new();
         h_key.insert("x-hogman-signing-key", rel_ed.parse().unwrap());
-        assert!(check_not_prod_http_response_headers("registry", &h_key).is_err());
+        assert!(check_not_prod_http_response_headers_with_pins("registry", &h_key, test_pins).is_err());
 
         let mut h_dev = HeaderMap::new();
         h_dev.insert("x-hogman-env", "dev".parse().unwrap());
         h_dev.insert("x-hogman-pen-apex", "p.dev.hogman-test.jp.net".parse().unwrap());
-        assert!(check_not_prod_http_response_headers("registry", &h_dev).is_ok());
+        assert!(check_not_prod_http_response_headers_with_pins("registry", &h_dev, test_pins).is_ok());
     }
 
     #[test]

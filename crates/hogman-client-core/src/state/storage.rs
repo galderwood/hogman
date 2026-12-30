@@ -1,5 +1,5 @@
-//! Local keychain backends (`InMemoryKeychain`, `LocalFileKeychain`) and `ClientStore`
-//! persistence for pen records, quarantine transitions, pending signed ops, and invite `bind_key`s.
+//! Hot in-memory keychain backend (`InMemoryHotKeychain`) and `ClientStore` persistence for
+//! pen records, quarantine transitions, and exact-byte pending signed ops.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -24,88 +24,38 @@ use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
 };
-use super::keychain::{
-    OwnerKeyAccess, OwnerKeyVaultStore, OwnerVaultInspection,
-    inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
-};
 use super::types::{
-    HotKeySlot, HotKeychainStore, KeySyncPolicy, KeychainSlot, KeychainStore, OwnerKeySlot,
-    PenClientRecord, PenLifecycleStatus, PendingSignedOp,
+    HotKeySlot, HotKeychainStore, KeySyncPolicy, PenClientRecord, PenLifecycleStatus,
+    PendingSignedOp,
 };
 
-/// In-memory zeroizing [`KeychainStore`] for deterministic unit and integration tests.
+/// In-memory zeroizing [`HotKeychainStore`] for deterministic hot-path unit tests.
 #[derive(Default)]
-pub struct InMemoryKeychain {
+pub struct InMemoryHotKeychain {
     entries: Mutex<HashMap<String, Zeroizing<Vec<u8>>>>,
 }
 
-impl fmt::Debug for InMemoryKeychain {
+impl fmt::Debug for InMemoryHotKeychain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let count = self.entries.lock().expect("keychain mutex poisoned").len();
-        f.debug_struct("InMemoryKeychain")
-            .field("policy", &self.sync_policy())
+        f.debug_struct("InMemoryHotKeychain")
+            .field("policy", &self.hot_sync_policy())
             .field("entry_count", &count)
             .finish()
     }
 }
 
-impl InMemoryKeychain {
-    /// Creates an empty in-memory keychain.
+impl InMemoryHotKeychain {
+    /// Creates an empty in-memory hot keychain.
     pub fn new() -> Self {
         Self::default()
     }
 }
 
-impl HotKeychainStore for InMemoryKeychain {
+impl HotKeychainStore for InMemoryHotKeychain {
     fn store_hot_secret(
         &self,
         slot: &HotKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.store_secret(&slot.to_keychain_slot(), policy, secret)
-    }
-
-    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&slot.to_keychain_slot())
-    }
-
-    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
-        self.delete_secret(&slot.to_keychain_slot())
-    }
-}
-
-impl OwnerKeyVaultStore for InMemoryKeychain {
-    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
-        inspect_owner_state_from_owner_slots(self, group_id)
-    }
-
-    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
-        try_load_unattended_from_owner_slots(self, group_id)
-    }
-
-    fn store_owner_secret(
-        &self,
-        slot: &OwnerKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.store_secret(&slot.to_keychain_slot(), policy, secret)
-    }
-
-    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&slot.to_keychain_slot())
-    }
-
-    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
-        self.delete_secret(&slot.to_keychain_slot())
-    }
-}
-
-impl KeychainStore for InMemoryKeychain {
-    fn store_secret(
-        &self,
-        slot: &KeychainSlot,
         policy: KeySyncPolicy,
         secret: &[u8],
     ) -> Result<()> {
@@ -121,7 +71,7 @@ impl KeychainStore for InMemoryKeychain {
         Ok(())
     }
 
-    fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
         Ok(self
             .entries
             .lock()
@@ -130,7 +80,7 @@ impl KeychainStore for InMemoryKeychain {
             .cloned())
     }
 
-    fn delete_secret(&self, slot: &KeychainSlot) -> Result<()> {
+    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
         self.entries
             .lock()
             .expect("keychain mutex poisoned")
@@ -139,129 +89,8 @@ impl KeychainStore for InMemoryKeychain {
     }
 }
 
-/// Plain-file local-only [`KeychainStore`] storing `0600` non-synced key files inside a
-/// `0700` device-local directory (headless Linux / CLI local fallback).
-#[derive(Debug, Clone)]
-pub struct LocalFileKeychain {
-    dir: PathBuf,
-    readonly: bool,
-}
-
-impl LocalFileKeychain {
-    /// Initializes a `0700` local key directory.
-    pub fn open(dir: PathBuf) -> Result<Self> {
-        ensure_private_dir(&dir)?;
-        Ok(Self {
-            dir,
-            readonly: false,
-        })
-    }
-
-    /// Opens a read-only view of `dir` without creating or chmod-ing directories on disk.
-    ///
-    /// [`KeychainStore::load_secret`] returns `Ok(None)` when `dir` or a slot file does not
-    /// exist, avoiding recreating a concurrently wiped `<state_dir>/keys` directory.
-    pub fn open_readonly(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            readonly: true,
-        }
-    }
-
-    /// Returns `true` when this keychain handle was opened read-only and must not mutate disk.
-    pub fn is_readonly(&self) -> bool {
-        self.readonly
-    }
-
-    #[cfg(windows)]
-    pub(super) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub(super) fn slot_path(&self, slot: &KeychainSlot) -> PathBuf {
-        self.dir.join(format!("{}.key", slot.slot_id()))
-    }
-}
-
-/// Maximum permitted byte size of a single local keychain secret file (`64 KiB`).
-pub(super) const MAX_KEYCHAIN_SECRET_FILE_BYTES: usize = 64 * 1024;
-
 /// Maximum permitted byte size of a persisted pending signed op file (`2 MiB`).
 const MAX_PENDING_OP_FILE_BYTES: usize = 2 * 1024 * 1024;
-
-impl HotKeychainStore for LocalFileKeychain {
-    fn store_hot_secret(
-        &self,
-        slot: &HotKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.store_secret(&slot.to_keychain_slot(), policy, secret)
-    }
-
-    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&slot.to_keychain_slot())
-    }
-
-    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
-        self.delete_secret(&slot.to_keychain_slot())
-    }
-}
-
-impl OwnerKeyVaultStore for LocalFileKeychain {
-    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
-        inspect_owner_state_from_owner_slots(self, group_id)
-    }
-
-    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
-        try_load_unattended_from_owner_slots(self, group_id)
-    }
-
-    fn store_owner_secret(
-        &self,
-        slot: &OwnerKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        self.store_secret(&slot.to_keychain_slot(), policy, secret)
-    }
-
-    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&slot.to_keychain_slot())
-    }
-
-    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
-        self.delete_secret(&slot.to_keychain_slot())
-    }
-}
-
-impl KeychainStore for LocalFileKeychain {
-    fn store_secret(
-        &self,
-        slot: &KeychainSlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> Result<()> {
-        if policy != KeySyncPolicy::ThisDeviceOnlyNonSynchronizable {
-            return Err(CliError::Config(
-                "refusing syncable keychain policy".to_string(),
-            ));
-        }
-        ensure_private_dir(&self.dir)?;
-        atomic_write_private(&self.slot_path(slot), secret)?;
-        Ok(())
-    }
-
-    fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        let path = self.slot_path(slot);
-        read_private_file_bounded_readonly(&path, MAX_KEYCHAIN_SECRET_FILE_BYTES)
-    }
-
-    fn delete_secret(&self, slot: &KeychainSlot) -> Result<()> {
-        let path = self.slot_path(slot);
-        wipe_and_remove_private_file(&path)
-    }
-}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedStoreFile {
@@ -842,7 +671,7 @@ impl ClientStore {
     /// ahead of `logs/<group_id>.json` or missing key material.
     ///
     /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` inside `post_commit`.
-    pub(crate) fn insert_pen_with_authority_log_and_post_commit<T, FPost>(
+    pub fn insert_pen_with_authority_log_and_post_commit<T, FPost>(
         &mut self,
         record: PenClientRecord,
         authority_log: &AuthorityState,
@@ -905,7 +734,7 @@ impl ClientStore {
     /// Used when an operation must read consistent local state and prepare an outbound signed
     /// payload before performing async network I/O outside `.state.lock`, deferring all disk
     /// mutations until the remote call succeeds (`CC-10`).
-    pub(crate) fn inspect_pen_locked<T, F>(&self, group_id: &GroupId, inspect: F) -> Result<T>
+    pub fn inspect_pen_locked<T, F>(&self, group_id: &GroupId, inspect: F) -> Result<T>
     where
         F: FnOnce(&PenClientRecord, &Path) -> Result<T>,
     {
@@ -930,7 +759,7 @@ impl ClientStore {
     ///
     /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` (nor perform
     /// async network I/O or OS service-manager subprocesses) inside `mutate` or `post_commit`.
-    pub(crate) fn mutate_pen_with_locked_post_commit<T, FMut, FPost>(
+    pub fn mutate_pen_with_locked_post_commit<T, FMut, FPost>(
         &mut self,
         group_id: &GroupId,
         authority_log: Option<&AuthorityState>,
@@ -957,7 +786,7 @@ impl ClientStore {
     /// so a concurrent Layer-0 sync advancing `head_seq` does not falsely fail an already-uploaded
     /// share or directory update while still keeping `logs/<gid>.json` strictly ahead of
     /// `client_state.json` under ONE exclusive `.state.lock`.
-    pub(crate) fn mutate_pen_with_log_if_current_and_locked_post_commit<T, FMut, FPost>(
+    pub fn mutate_pen_with_log_if_current_and_locked_post_commit<T, FMut, FPost>(
         &mut self,
         group_id: &GroupId,
         authority_log: &AuthorityState,
@@ -1077,7 +906,7 @@ impl ClientStore {
     ///
     /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` (nor perform
     /// async network I/O or OS service-manager subprocesses) inside `mutate` or `after_commit`.
-    pub(crate) fn commit_pen_then_run_locked<T, FMut, FAfter>(
+    pub fn commit_pen_then_run_locked<T, FMut, FAfter>(
         &mut self,
         group_id: &GroupId,
         authority_log: Option<&AuthorityState>,
@@ -1208,7 +1037,7 @@ impl ClientStore {
     ///
     /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` (nor spawn
     /// OS service-manager subprocesses) inside `f`.
-    pub(crate) fn remove_pen_and_run_locked<T, F>(
+    pub fn remove_pen_and_run_locked<T, F>(
         &mut self,
         group_id: &GroupId,
         f: F,
@@ -1273,7 +1102,7 @@ impl ClientStore {
 
     /// Writes a pre-validated pending signed op while the caller ALREADY holds exclusive
     /// `.state.lock` on `root_dir` (e.g. inside `insert_pen_with_authority_log_and_post_commit`).
-    pub(crate) fn write_pending_op_locked(
+    pub fn write_pending_op_locked(
         root_dir: &Path,
         entry: &SignedLogEntry,
     ) -> Result<PendingSignedOp> {
@@ -1307,7 +1136,7 @@ impl ClientStore {
     /// status (such as `PendingDelete`, `Quarantined`, or `Frozen` during `cancel-delete` or
     /// `recover`) while still requiring the pen to exist in `client_state.json` under `.state.lock`
     /// so a concurrent `hogman pen leave` cannot have a stale pending op written back.
-    pub(crate) fn persist_pending_op_if_pen_exists(
+    pub fn persist_pending_op_if_pen_exists(
         &mut self,
         entry: &SignedLogEntry,
     ) -> Result<PendingSignedOp> {

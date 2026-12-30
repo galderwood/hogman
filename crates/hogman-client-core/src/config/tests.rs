@@ -6,11 +6,7 @@ use url::Url;
 
 use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId, MAX_DIRECTORY_RELAY_URLS};
 
-use crate::cli::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
-use crate::doctor::{
-    CheckStatus, DoctorConfig, PrivateRelayObservation, PrivateRelayProbe, run_doctor,
-};
-use crate::mock_registry::MockRegistry;
+use crate::dev_guard::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
 use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
@@ -33,18 +29,6 @@ impl TempDirGuard {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-#[derive(Debug)]
-struct StaticRelayProbe;
-
-impl PrivateRelayProbe for StaticRelayProbe {
-    fn probe(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PrivateRelayObservation> + Send + '_>>
-    {
-        Box::pin(async { PrivateRelayObservation::NotApplicable })
     }
 }
 
@@ -444,57 +428,6 @@ async fn invariant6_non_default_endpoint_notice_and_doctor_visibility() {
         !notice.contains('\n'),
         "notice must be a concise 1-line message"
     );
-
-    let report = run_doctor(&DoctorConfig {
-        state_dir: Some(state_dir.clone()),
-        private_relay_probe: Arc::new(StaticRelayProbe),
-        ..Default::default()
-    })
-    .await;
-    let ep_check = report
-        .checks
-        .iter()
-        .find(|c| c.name == "config_endpoints")
-        .expect("doctor must display non-default config endpoints");
-    assert_eq!(ep_check.status, CheckStatus::Warn);
-    assert!(ep_check.detail.contains("custom-reg.hogman.example"));
-    assert!(ep_check.detail.contains("p.custom.example"));
-    assert!(ep_check.detail.contains(&format!("socket={custom_sock_str}")));
-    assert!(
-        ep_check
-            .detail
-            .contains("relays=https://relay-custom.hogman.example")
-    );
-    assert!(
-        ep_check
-            .detail
-            .contains("proxy=https://***@proxy.custom.example:8443")
-    );
-    assert!(!ep_check.detail.contains("SUPERSECRET_PASS"));
-
-    // Verify doctor fails closed on insecure state_dir WITHOUT silently chmodding it!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bad_report = run_doctor(&DoctorConfig {
-            state_dir: Some(state_dir.clone()),
-            private_relay_probe: Arc::new(StaticRelayProbe),
-            ..Default::default()
-        })
-        .await;
-        let cfg_check = bad_report
-            .checks
-            .iter()
-            .find(|c| c.name == "config")
-            .expect("doctor must report config FAIL");
-        assert_eq!(cfg_check.status, CheckStatus::Fail);
-        let mode_after = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode_after, 0o755,
-            "hogman doctor MUST NOT silently chmod state_dir"
-        );
-    }
 }
 
 #[tokio::test]
@@ -560,36 +493,6 @@ async fn invariant7_proxy_validation_redaction_and_upstream_only_scoping() {
         "{dbg}"
     );
 
-    let work = TempDirGuard::new("proxy-doc");
-    let state_dir = work.path().join("state");
-    save_config(&state_dir, &cfg, false).unwrap();
-    let doc_cfg = DoctorConfig {
-        state_dir: Some(state_dir),
-        private_relay_probe: Arc::new(StaticRelayProbe),
-        ..Default::default()
-    };
-    let doc_dbg = format!("{doc_cfg:?}");
-    assert!(!doc_dbg.contains(secret_pass), "{doc_dbg}");
-    let report = run_doctor(&doc_cfg).await;
-    let plain = report.render_plain();
-    let json = serde_json::to_string_pretty(&report).unwrap();
-    assert!(
-        plain.contains("https://***@proxy.corp.example:8443"),
-        "{plain}"
-    );
-    assert!(
-        json.contains("https://***@proxy.corp.example:8443"),
-        "{json}"
-    );
-    assert!(
-        !plain.contains(secret_user) && !plain.contains(secret_pass),
-        "{plain}"
-    );
-    assert!(
-        !json.contains(secret_user) && !json.contains(secret_pass),
-        "{json}"
-    );
-
     // Scoping: loopback target NEVER hits the configured proxy; non-loopback HTTPS DOES!
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
@@ -621,16 +524,41 @@ async fn invariant7_proxy_validation_redaction_and_upstream_only_scoping() {
     let proxy_url = Url::parse(&format!("http://{proxy_addr}")).unwrap();
 
     // 1. Loopback registry MUST bypass the proxy completely!
-    let mock_reg = MockRegistry::start().await;
-    let loopback_client =
-        RegistryClient::new_with_proxy(mock_reg.public_url().clone(), true, Some(&proxy_url))
-            .expect("loopback client with proxy configured");
+    let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+    let direct_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let direct_hits_bg = Arc::clone(&direct_hits);
+    let direct_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = direct_listener.accept().await else {
+                break;
+            };
+            direct_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    let loopback_client = RegistryClient::new_with_proxy(
+        Url::parse(&format!("http://{direct_addr}")).unwrap(),
+        true,
+        Some(&proxy_url),
+    )
+    .expect("loopback client with proxy configured");
     let sk = Ed25519SecretKey::generate().unwrap();
     let gid = GroupId::from_bytes([0x11; 32]);
     let probe_res = loopback_client.probe_pen_exists(&sk, &gid).await;
     assert!(
         probe_res.is_ok(),
         "loopback request must reach local registry directly: {probe_res:?}"
+    );
+    assert_eq!(
+        direct_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "loopback target must reach direct loopback responder"
     );
     assert_eq!(
         proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -655,7 +583,7 @@ async fn invariant7_proxy_validation_redaction_and_upstream_only_scoping() {
     );
 
     proxy_task.abort();
-    mock_reg.shutdown().await;
+    direct_task.abort();
 }
 
 #[test]
@@ -762,7 +690,7 @@ fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_lo
             pipe_str.starts_with(r"\\.\pipe\hogman-daemon-"),
             "unexpected Windows default daemon pipe: {pipe_str}"
         );
-        crate::native_host::validate_windows_pipe_name(&pipe_str)
+        hogman_win_proc::validate_windows_pipe_name(&pipe_str)
             .expect("Windows default daemon pipe name must pass validation");
     }
 
@@ -794,10 +722,10 @@ fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_lo
         );
     }
 
-    // 3. `run_native_host_multicall` socket resolution defaults cleanly when config.json/state_dir
+    // 3. `resolve_daemon_socket_path_from_config` defaults cleanly when config.json/state_dir
     //    is absent without creating files.
     let absent_resolved =
-        crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+        resolve_daemon_socket_path_from_config(&state_dir)
             .expect("absent config defaults cleanly");
     assert_eq!(absent_resolved, expected_default);
     assert!(
@@ -805,10 +733,10 @@ fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_lo
         "multicall socket resolution must remain read-only when state_dir is absent"
     );
 
-    // 4. Persisted custom `config.socket` is honored by `resolve_native_host_multicall_socket_path`.
+    // 4. Persisted custom `config.socket` is honored by `resolve_daemon_socket_path_from_config`.
     save_config(&state_dir, &custom_cfg, false).expect("save custom config.json");
     let resolved_custom =
-        crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+        resolve_daemon_socket_path_from_config(&state_dir)
             .expect("resolve custom socket from config.json");
     assert_eq!(resolved_custom, custom_sock);
 
@@ -818,7 +746,7 @@ fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_lo
         use std::os::unix::fs::PermissionsExt;
         let cfg_file = config_path(&state_dir);
         std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+        let err = resolve_daemon_socket_path_from_config(&state_dir)
             .expect_err("insecure config.json must fail closed in multicall socket resolution");
         assert!(err.to_string().contains("insecure mode"), "{err:#}");
     }

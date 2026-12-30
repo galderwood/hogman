@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+
 use clap::Parser;
 use hogman_dag::{
     AddDeviceOp, CanonicalCbor, EntryHash, GenesisOp, HybridKemKeyPair, LogOp, MemberProfile,

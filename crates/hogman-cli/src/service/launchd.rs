@@ -16,18 +16,15 @@ const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 /// LaunchAgent job label (`network.hogman.{daemon,hostd}` in prod;
 /// `network.hogman.dev.{daemon,hostd}` under `--features dev-client`).
 pub const fn launchd_label(kind: ServiceKind) -> &'static str {
-    #[cfg(not(feature = "dev-client"))]
-    {
-        match kind {
-            ServiceKind::Daemon => "network.hogman.daemon",
-            ServiceKind::Hostd => "network.hogman.hostd",
-        }
-    }
-    #[cfg(feature = "dev-client")]
-    {
+    if hogman_client_core::dev_guard::IS_DEV_CLIENT {
         match kind {
             ServiceKind::Daemon => "network.hogman.dev.daemon",
             ServiceKind::Hostd => "network.hogman.dev.hostd",
+        }
+    } else {
+        match kind {
+            ServiceKind::Daemon => "network.hogman.daemon",
+            ServiceKind::Hostd => "network.hogman.hostd",
         }
     }
 }

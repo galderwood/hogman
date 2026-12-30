@@ -66,7 +66,6 @@ use super::snapshots::{
     AdminDashboardSnapshot, build_admin_dashboard_snapshot_with_cache,
     build_native_host_snapshot_with_cache,
 };
-use super::wake_dispatch::WakeDispatcher;
 
 pub(super) struct RunningPen {
     pub(super) pen_slug: String,
@@ -128,10 +127,7 @@ pub(crate) struct DaemonInner {
     pub(super) endpoint_mgr: Arc<PenEndpointManager>,
     pub(super) dial_guard: DialGuard,
     pub(super) event_bus: DaemonEventBus,
-    pub(super) wake_dispatcher: Arc<WakeDispatcher>,
     pub(super) transfer_manager: Arc<PenTransferManager>,
-    pub(super) emitted_wake_rotation_warnings:
-        std::sync::Mutex<HashSet<(GroupId, String, String, u64)>>,
     pub(super) pen_event_state: std::sync::Mutex<HashMap<GroupId, PenEventSnapshot>>,
     pub(super) port_refcounts: std::sync::Mutex<HashMap<u16, usize>>,
     pub(super) claimed_connect_tcp_binds: std::sync::Mutex<HashSet<SocketAddr>>,
@@ -205,12 +201,6 @@ impl DaemonInner {
         let authority_cache = Arc::new(ValidatedAuthorityCache::new());
         let event_bus = DaemonEventBus::new();
         let cancel = CancellationToken::new();
-        let wake_dispatcher = Arc::new(WakeDispatcher::new(
-            state_dir.clone(),
-            Arc::clone(&authority_cache),
-            event_bus.clone(),
-            cancel.child_token(),
-        ));
         let transfer_manager = PenTransferManager::new(
             state_dir.clone(),
             event_bus.clone(),
@@ -230,9 +220,7 @@ impl DaemonInner {
             endpoint_mgr: Arc::new(PenEndpointManager::new()),
             dial_guard: DialGuard::new(),
             event_bus,
-            wake_dispatcher,
             transfer_manager,
-            emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
             claimed_connect_tcp_binds: std::sync::Mutex::new(HashSet::new()),
@@ -289,37 +277,6 @@ impl DaemonRuntime {
         config: DaemonConfig,
         daemon_lock: DaemonLockGuard,
     ) -> anyhow::Result<Self> {
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            Self::start_with_lock_inner(config, daemon_lock, None).await
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        {
-            Self::start_with_lock_inner(config, daemon_lock).await
-        }
-    }
-
-    /// Starts [`DaemonRuntime`] with a caller-supplied [`crate::ops::WakeHttpExecutor`] (used by
-    /// integration tests injecting a mock wake HTTP executor without live network calls).
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub async fn start_with_wake_executor(
-        config: DaemonConfig,
-        wake_executor: Arc<dyn crate::ops::WakeHttpExecutor>,
-    ) -> anyhow::Result<Self> {
-        let state_dir = config.state_dir.clone();
-        let daemon_lock = tokio::task::spawn_blocking(move || DaemonLockGuard::acquire(&state_dir))
-            .await
-            .map_err(|err| anyhow::anyhow!("daemon lock acquisition task panicked: {err}"))??;
-        Self::start_with_lock_inner(config, daemon_lock, Some(wake_executor)).await
-    }
-
-    async fn start_with_lock_inner(
-        config: DaemonConfig,
-        daemon_lock: DaemonLockGuard,
-        #[cfg(any(test, feature = "test-support"))]
-        wake_executor_override: Option<Arc<dyn crate::ops::WakeHttpExecutor>>,
-    ) -> anyhow::Result<Self> {
         crate::dev_guard::ensure_not_prod_state_dir(&config.state_dir)?;
         hogman_net::ensure_crypto_provider();
         let authority_cache = Arc::new(ValidatedAuthorityCache::new());
@@ -335,6 +292,7 @@ impl DaemonRuntime {
                     ops::unix_now_secs(),
                 );
                 super::sync_loop::sweep_non_active_pen_gmks_on_startup(&state_dir_for_prep);
+                super::sync_loop::sweep_retired_wakes_files_on_startup(&state_dir_for_prep);
 
                 // Condition 3 (`@swinherd` #5425) + Step 2 §3.2 + Compute Substrate v4 §4.1:
                 // block daemon <state_dir>, <state_dir>/api, api.sock, dial.sock, daemon.sock,
@@ -434,31 +392,6 @@ impl DaemonRuntime {
         let direct_hints = config.direct_addrs.clone();
         let cancel = CancellationToken::new();
         let event_bus = DaemonEventBus::new();
-        #[cfg(any(test, feature = "test-support"))]
-        let wake_dispatcher = match wake_executor_override {
-            Some(exec) => Arc::new(WakeDispatcher::new_with_executor(
-                config.state_dir.clone(),
-                Arc::clone(&authority_cache),
-                event_bus.clone(),
-                exec,
-                cancel.child_token(),
-                0,
-                Duration::from_millis(50),
-            )),
-            None => Arc::new(WakeDispatcher::new(
-                config.state_dir.clone(),
-                Arc::clone(&authority_cache),
-                event_bus.clone(),
-                cancel.child_token(),
-            )),
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let wake_dispatcher = Arc::new(WakeDispatcher::new(
-            config.state_dir.clone(),
-            Arc::clone(&authority_cache),
-            event_bus.clone(),
-            cancel.child_token(),
-        ));
         let transfer_manager = PenTransferManager::new(
             config.state_dir.clone(),
             event_bus.clone(),
@@ -481,9 +414,7 @@ impl DaemonRuntime {
             endpoint_mgr: Arc::new(PenEndpointManager::new()),
             dial_guard,
             event_bus,
-            wake_dispatcher,
             transfer_manager,
-            emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
             claimed_connect_tcp_binds: std::sync::Mutex::new(HashSet::new()),
@@ -565,17 +496,6 @@ impl DaemonRuntime {
                                 "daemon initial sync: pending join awaiting owner approval"
                             );
                         } else {
-                            if !out.revoked
-                                && !out.frozen
-                                && !out.pending_delete
-                                && !out.registry_access_denied
-                            {
-                                inner_sync.emit_wake_rotation_required_events(
-                                    group_id,
-                                    &out.pen_slug,
-                                    &out.revoked_published_wakers,
-                                );
-                            }
                             debug!(
                                 pen = %out.pen_slug,
                                 head_seq = out.head_seq,
@@ -694,7 +614,6 @@ impl DaemonRuntime {
                             runtime.inner.config.state_dir.clone(),
                             Arc::clone(&runtime.inner.store_lock),
                             Arc::clone(&runtime.inner.authority_cache),
-                            Arc::clone(&runtime.inner.wake_dispatcher),
                             runtime.inner.config.allow_insecure_http,
                         )),
                         Arc::new(DaemonApiProxyPorts::new(Arc::downgrade(
@@ -1023,11 +942,6 @@ impl DaemonInner {
             }
             self.publish_snapshots().await;
         } else {
-            self.emit_wake_rotation_required_events(
-                *group_id,
-                &outcome.pen_slug,
-                &outcome.revoked_published_wakers,
-            );
             self.refresh_from_store().await?;
         }
         Ok(outcome)
@@ -1304,10 +1218,6 @@ impl DaemonInner {
                 srv.shutdown().await;
             }
         }
-
-        // Stop outbound wake dispatcher strictly after api.sock and ipc.sock stop accepting
-        // new post-upload wake notifications (bounded 2 s drain).
-        self.wake_dispatcher.shutdown().await;
 
         // Fence against any in-flight reconcile or embedded-host startup BEFORE tearing down
         // endpoints and releasing `daemon.lock` (preserving acyclic lock order:

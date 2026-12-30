@@ -1,5 +1,5 @@
 //! Hot-only local client state store, Quarantined revocation handling, exact-byte pending
-//! signed-op retry persistence, PO Box local persistence, wake store, and non-syncable
+//! signed-op retry persistence, PO Box local persistence, and non-syncable
 //! hot daemon/device keychain ([`HotKeychain`]).
 //!
 //! Strictly excludes cold `sk_owner` custody, `HGO1` vaults, `OwnerKeyVault`, `KeychainStore`,
@@ -11,7 +11,6 @@ mod hot_keychain;
 mod pobox;
 mod storage;
 mod types;
-mod wakes;
 
 #[cfg(test)]
 mod tests;
@@ -27,7 +26,8 @@ pub use fs_security::{
 };
 pub use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    atomic_write_public_utf8, ensure_private_dir, read_private_file_bounded_readonly,
+    atomic_write_public_utf8, cleanup_retired_wakes_file, cleanup_retired_wakes_file_in_pen_dir,
+    ensure_private_dir, read_private_file_bounded_readonly,
     read_regular_file_nofollow_bounded_optional, read_regular_file_owner_nofollow_bounded_optional,
     read_strict_owner_file_optional, wipe_and_remove_private_file,
 };
@@ -71,23 +71,4 @@ pub use types::{
     PenClientRecord, PenLifecycleStatus, PendingMemberRestore, PendingNotice, PendingSignedOp,
     assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
     encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
-};
-pub use wakes::{
-    LocalManualWakeInput, MAX_PUBLISHED_WAKERS_PER_PEN, MAX_WAKE_BINDINGS_PER_PEN,
-    MAX_WAKES_FILE_BYTES, PenWakesFile, PenWakesSummary, PublishedWakerRecord,
-    RevokedPublishedWaker, WAKE_CIRCUIT_BREAKER_4XX_THRESHOLD,
-    WAKE_CIRCUIT_BREAKER_TRANSIENT_THRESHOLD, WAKE_RETRY_AFTER_DEFAULT_SECS,
-    WAKE_RETRY_AFTER_MAX_SECS, WAKE_RETRY_AFTER_MIN_SECS, WAKES_FILE_VERSION,
-    WakeAuthorityReconcileReport, WakeBindingRecord, WakeBindingSource, WakeBindingState,
-    WakeBindingSummary, WakeErrorClass, WakeHookSecrets, WakeHttpOutcome, WakeIngestApplied,
-    WakeIngestResult, WakeReservation, WakeResultRecorded, WakeSlotMode, WakeSlotRejection,
-    WakeSlotReservation, allocate_next_publish_config_seq_atomic,
-    detect_revoked_published_wakers_readonly, ingest_signed_wake_config_atomic,
-    load_pen_wakes_readonly, load_pen_wakes_summary_readonly, pen_wakes_file_path,
-    prune_revoked_published_wakers_atomic, purge_revoked_bot_wakes_locked,
-    reconcile_wakes_with_authority_atomic, reconcile_wakes_with_authority_locked,
-    record_published_waker_atomic, record_wake_result_atomic, remove_all_wake_bindings_atomic,
-    remove_published_wakers_atomic, remove_wake_binding_atomic, reserve_wake_slot_atomic,
-    reserve_wake_slot_with_authority_atomic, set_local_manual_wake_atomic,
-    trust_wake_binding_atomic, wipe_pen_wakes_file_locked,
 };

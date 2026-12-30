@@ -1,4 +1,4 @@
-//! Hogman V2 reusable pen, membership, directory, share, PO Box, wake, recovery, sync, and
+//! Hogman V2 reusable pen, membership, directory, share, PO Box, recovery, sync, and
 //! per-user background service operations shared between the `hogman` CLI, `DaemonRuntime`, and
 //! `hogman vt100`.
 //!

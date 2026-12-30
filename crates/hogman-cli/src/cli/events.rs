@@ -174,64 +174,6 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
                 sanitize_cli_display(state),
             )
         }
-        DaemonEvent::WakeConfigReceived {
-            pen,
-            group_id: _,
-            bot_peer_id,
-            config_seq,
-            state,
-            url_host,
-            path_fp,
-        } => {
-            let host_part = url_host
-                .as_deref()
-                .map(|h| format!(" host={}", sanitize_cli_display(h)))
-                .unwrap_or_default();
-            let path_part = path_fp
-                .as_deref()
-                .map(|fp| format!(" path#{}", sanitize_cli_display(fp)))
-                .unwrap_or_default();
-            format!(
-                "[{}] wake_config_received bot=[{}] seq={config_seq} state={}{host_part}{path_part}",
-                sanitize_cli_display(pen),
-                short_peer_id(bot_peer_id),
-                sanitize_cli_display(state),
-            )
-        }
-        DaemonEvent::WakeConfigRotated {
-            pen,
-            group_id: _,
-            bot_peer_id,
-            config_seq,
-            path_changed,
-        } => format!(
-            "[{}] wake_config_rotated bot=[{}] seq={config_seq} path_changed={path_changed}",
-            sanitize_cli_display(pen),
-            short_peer_id(bot_peer_id),
-        ),
-        DaemonEvent::WakeCircuitBreakerTripped {
-            pen,
-            group_id: _,
-            bot_peer_id,
-            reason,
-        } => format!(
-            "[{}] wake_circuit_breaker_tripped bot=[{}] reason={}",
-            sanitize_cli_display(pen),
-            short_peer_id(bot_peer_id),
-            sanitize_cli_display(reason),
-        ),
-        DaemonEvent::WakeRotationRequired {
-            pen,
-            group_id: _,
-            waker_peer_id,
-            url_host,
-            config_seq,
-        } => format!(
-            "[{}] wake_rotation_required waker=[{}] host={} seq={config_seq}",
-            sanitize_cli_display(pen),
-            short_peer_id(waker_peer_id),
-            sanitize_cli_display(url_host),
-        ),
         DaemonEvent::TransferOfferReceived {
             pen,
             group_id: _,
@@ -587,47 +529,6 @@ mod tests {
                     reason: Some("peer_revoked\x1b[31m".to_owned()),
                 },
             ),
-            (
-                "wake_config_received",
-                DaemonEvent::WakeConfigReceived {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    bot_peer_id: "ab".repeat(32),
-                    config_seq: 1,
-                    state: "pending_consent\x1b[31m".to_owned(),
-                    url_host: Some("hooks.example.com".to_owned()),
-                    path_fp: Some("deadbeef".to_owned()),
-                },
-            ),
-            (
-                "wake_config_rotated",
-                DaemonEvent::WakeConfigRotated {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    bot_peer_id: "cd".repeat(32),
-                    config_seq: 2,
-                    path_changed: true,
-                },
-            ),
-            (
-                "wake_circuit_breaker_tripped",
-                DaemonEvent::WakeCircuitBreakerTripped {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    bot_peer_id: "ef".repeat(32),
-                    reason: "consecutive_4xx\r\nfake".to_owned(),
-                },
-            ),
-            (
-                "wake_rotation_required",
-                DaemonEvent::WakeRotationRequired {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    waker_peer_id: "99".repeat(32),
-                    url_host: "hooks.example.com\x07".to_owned(),
-                    config_seq: 4,
-                },
-            ),
         ]
     }
 
@@ -636,14 +537,7 @@ mod tests {
         let gid = "11".repeat(32);
         for (expected_type, ev) in all_sample_events(&gid) {
             assert_eq!(ev.event_type(), expected_type);
-            if matches!(
-                expected_type,
-                "dial_state_changed"
-                    | "wake_config_received"
-                    | "wake_config_rotated"
-                    | "wake_circuit_breaker_tripped"
-                    | "wake_rotation_required"
-            ) {
+            if expected_type == "dial_state_changed" {
                 assert!(
                     !ev.is_api_visible(),
                     "{expected_type} must be hidden from api.sock (#5608)"

@@ -24,7 +24,6 @@ mod revocation;
 mod runtime;
 mod snapshots;
 mod sync_loop;
-mod wake_dispatch;
 
 #[cfg(test)]
 mod ops_daemon_tests;
@@ -89,16 +88,15 @@ pub use ipc::{
     MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
     MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_CONCURRENT_TUI_EVENT_STREAMS,
     MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
-    MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry, ValidatedWakeNotifyRequest,
-    connect_game_via_daemon_ipc,
+    StreamServiceListEntry, connect_game_via_daemon_ipc,
     connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
     connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
-    list_connects_via_daemon_ipc, list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc,
+    list_connects_via_daemon_ipc, list_stream_services_via_daemon_ipc,
     receive_accept_via_daemon_ipc, receive_clean_via_daemon_ipc, receive_decline_via_daemon_ipc,
     receive_list_via_daemon_ipc, receive_listen_via_daemon_ipc, receive_set_enabled_via_daemon_ipc,
     reload_connects_via_daemon_ipc, reload_pen_config_via_daemon_ipc,
     reload_streams_via_daemon_ipc, start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc,
-    validate_pen_config_via_daemon_ipc, validate_wake_notify_fields,
+    validate_pen_config_via_daemon_ipc,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use inbound_router::{
@@ -128,10 +126,6 @@ pub use sync_loop::{
     PoboxWake, SseEvent, SseLineParser, handle_pobox_wake_with_bus, spawn_pen_sse_watcher,
 };
 pub use sync_loop::{StandalonePoboxSyncHandle, start_standalone_pobox_sync};
-pub use wake_dispatch::{
-    MAX_WAKE_CONCURRENT_TASKS, MAX_WAKE_QUEUE_ENTRIES, MAX_WAKE_TIMERS,
-    WAKE_TRAILING_JITTER_MAX_SECS, WAKE_TRANSIENT_RETRY_DELAY, WakeDispatcher,
-};
 
 /// Default background reconciliation interval for each active pen (30 seconds).
 pub const DEFAULT_DAEMON_SYNC_INTERVAL: Duration = Duration::from_secs(30);

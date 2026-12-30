@@ -27,6 +27,16 @@ use super::{
     FetchedActivePenSync, FetchedPenSync, NewMemberDeviceNotice, PreparedPenSync, SyncPenOutcome,
 };
 
+fn cleanup_retired_wakes_best_effort(root_dir: &std::path::Path, group_id: &GroupId) {
+    if let Err(err) = crate::state::cleanup_retired_wakes_file(root_dir, group_id) {
+        warn!(
+            group_id = %group_id.to_hex(),
+            %err,
+            "refused or failed cleaning up retired wakes.json during pen sync"
+        );
+    }
+}
+
 /// Stage 3 of lock-free sync (`C5`): re-verifies monotonic pins (`R8-82-1` + `directory_seq`)
 /// against the latest on-disk [`PenClientRecord`] and persists atomically under brief `store_lock`.
 pub fn apply_pen_sync_result(
@@ -96,7 +106,7 @@ pub fn apply_pen_sync_result_split(
                 },
                 |q_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
-                    let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &group_id);
+                    cleanup_retired_wakes_best_effort(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
@@ -105,7 +115,6 @@ pub fn apply_pen_sync_result_split(
                         prepared.allow_insecure_http,
                     );
                     delete_res?;
-                    wakes_res?;
                     pending_res?;
                     Ok(())
                 },
@@ -130,7 +139,6 @@ pub fn apply_pen_sync_result_split(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
-                revoked_published_wakers: Vec::new(),
                 directory: None,
             };
             Ok((outcome, Some(*state)))
@@ -148,8 +156,9 @@ pub fn apply_pen_sync_result_split(
                     };
                     Ok(())
                 },
-                |_, _| {
+                |_, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
+                    cleanup_retired_wakes_best_effort(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     delete_res?;
@@ -177,7 +186,6 @@ pub fn apply_pen_sync_result_split(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
-                revoked_published_wakers: Vec::new(),
                 directory: None,
             };
             Ok((outcome, Some(*state)))
@@ -223,7 +231,7 @@ pub fn apply_pen_sync_result_split(
                 },
                 |pd_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
-                    let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &group_id);
+                    cleanup_retired_wakes_best_effort(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
@@ -232,7 +240,6 @@ pub fn apply_pen_sync_result_split(
                         prepared.allow_insecure_http,
                     );
                     delete_res?;
-                    wakes_res?;
                     pending_res?;
                     Ok(())
                 },
@@ -257,7 +264,6 @@ pub fn apply_pen_sync_result_split(
                 hosting_enabled_notice: false,
                 pending_notices: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
-                revoked_published_wakers: Vec::new(),
                 directory: None,
             };
             Ok((outcome, Some(*state)))
@@ -288,9 +294,6 @@ pub fn apply_pen_sync_result_split(
             let target_registry = prepared.target_registry.clone();
             let mut outcome_dir = None;
             let mut outcome_dir_seq = 0u64;
-            let revoked_published_wakers: std::cell::RefCell<
-                Vec<crate::state::RevokedPublishedWaker>,
-            > = std::cell::RefCell::new(Vec::new());
             let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
             let mut hosting_enabled_notice = false;
             let prev_is_host_in_lock = std::cell::Cell::new(false);
@@ -496,21 +499,18 @@ pub fn apply_pen_sync_result_split(
                         Ok(())
                     },
                     |_validated_rec, root_dir| {
+                        // #6610: One-time zero-wipe of retired pre-Wave-4C-1 `pens/<gid>/wakes.json`
+                        // on active pen sync (best-effort so a refused symlink never bricks sync).
+                        cleanup_retired_wakes_best_effort(root_dir, &group_id);
+
                         // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key`
                         // against verified Layer-0 state ONLY after pen presence + monotonic pins
                         // pass under exclusive `.state.lock` (so a concurrent wipe cannot have
                         // owner keys or GMK re-created).
                         reconcile_staged_pending_owner_keys(owner, group_id, &state)
                             .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                        let gmk_res = store_pen_gmk(hot, group_id, &gmk)
-                            .map_err(|e| crate::CliError::Config(e.to_string()));
-                        let wakes_res = crate::state::reconcile_wakes_with_authority_locked(
-                            root_dir, &group_id, &state,
-                        );
-                        gmk_res?;
-                        let wakes_report = wakes_res?;
-                        *revoked_published_wakers.borrow_mut() =
-                            wakes_report.revoked_published_wakers;
+                        store_pen_gmk(hot, group_id, &gmk)
+                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
 
                         Ok(())
                     },
@@ -572,7 +572,6 @@ pub fn apply_pen_sync_result_split(
                 hosting_enabled_notice,
                 pending_notices: persisted_pending_notices,
                 self_revokes_since_gmk_rotation,
-                revoked_published_wakers: revoked_published_wakers.into_inner(),
                 directory: outcome_dir,
             };
             Ok((outcome, Some(state)))

@@ -34,7 +34,6 @@ use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, HotKeychain, ValidatedAuthorityCache, open_hot_keychain};
 
 use super::runtime::DaemonInner;
-use super::wake_dispatch::WakeDispatcher;
 
 /// Live [`ApiProxyPortLookup`] backed by a weak reference to [`DaemonInner`].
 pub(crate) struct DaemonApiProxyPorts {
@@ -74,7 +73,6 @@ pub(crate) struct DaemonApiPoboxSender {
     state_dir: PathBuf,
     store_lock: Arc<Mutex<()>>,
     authority_cache: Arc<ValidatedAuthorityCache>,
-    wake_dispatcher: Arc<WakeDispatcher>,
     allow_insecure_http: bool,
 }
 
@@ -83,14 +81,12 @@ impl DaemonApiPoboxSender {
         state_dir: PathBuf,
         store_lock: Arc<Mutex<()>>,
         authority_cache: Arc<ValidatedAuthorityCache>,
-        wake_dispatcher: Arc<WakeDispatcher>,
         allow_insecure_http: bool,
     ) -> Self {
         Self {
             state_dir,
             store_lock,
             authority_cache,
-            wake_dispatcher,
             allow_insecure_http,
         }
     }
@@ -159,7 +155,7 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
             let dir =
                 load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
                     .await?;
-            let outcome = send_direct_message(
+            send_direct_message(
                 &client,
                 &sk_device,
                 &state,
@@ -168,12 +164,7 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 MailBody::TextMessage(text),
                 unix_now_secs(),
             )
-            .await?;
-            if !outcome.accepted_devices.is_empty() {
-                self.wake_dispatcher
-                    .notify(group_id, &outcome.accepted_devices);
-            }
-            Ok(outcome)
+            .await
         })
     }
 
@@ -196,7 +187,7 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 local_state,
             )
             .await?;
-            let outcome = send_agent_result(
+            send_agent_result(
                 &client,
                 &sk_device,
                 &state,
@@ -206,12 +197,7 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 &body,
                 unix_now_secs(),
             )
-            .await?;
-            if !outcome.accepted_devices.is_empty() {
-                self.wake_dispatcher
-                    .notify(group_id, &outcome.accepted_devices);
-            }
-            Ok(outcome)
+            .await
         })
     }
 
@@ -327,20 +313,6 @@ mod tests {
             assert!(
                 !prod_dial_adapter_code.contains(forbidden),
                 "api_dial_adapter.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
-            );
-        }
-
-        // 3. `daemon/wake_dispatch.rs` (zero keychain handles, zero DaemonInner, zero
-        //    ClientStore::open, zero store_lock, zero Owner ops)
-        let prod_wake_dispatch_code =
-            strip_tests_and_comments(include_str!("wake_dispatch.rs"));
-        for forbidden in strict_forbidden
-            .into_iter()
-            .chain(["DaemonInner", "store_lock"])
-        {
-            assert!(
-                !prod_wake_dispatch_code.contains(forbidden),
-                "wake_dispatch.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
     }

@@ -36,7 +36,7 @@ const fn default_true() -> bool {
 /// Top-level `hogman.toml` (`version = 1`) manifest.
 ///
 /// Structurally secret-free: never carries keys, secrets, `group_id`s, `grant_id`s,
-/// `device_pubkey`s, or webhook credentials.
+/// or `device_pubkey`s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HogmanManifest {

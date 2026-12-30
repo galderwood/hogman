@@ -17,14 +17,11 @@ mod share_resolve;
 mod share_target_validation;
 mod sync;
 mod sync_reconstruct;
-pub mod wake_http;
 
 #[cfg(test)]
 mod phase_b1_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod wakes_wipe_tests;
 
 use anyhow::{Context, bail};
 use url::Url;
@@ -130,13 +127,6 @@ pub use sync::{
     map_canonical_cbor_upgrade_error, prepare_pen_sync, prepare_pen_sync_with_cache,
     sync_authority_state_from_registry, sync_authority_state_from_registry_with_local,
     sync_owner_log_or_local, sync_pen_once,
-};
-pub use wake_http::{
-    InlineWakeNotice, LiveWakeHttpExecutor, WAKE_CONNECT_TIMEOUT, WAKE_RETRY_AFTER_DEFAULT_SECS,
-    WAKE_RETRY_AFTER_MAX_SECS, WAKE_RETRY_AFTER_MIN_SECS, WAKE_TOTAL_TIMEOUT, WAKE_USER_AGENT,
-    WakeErrorClass, WakeHttpBoxFuture, WakeHttpExecutor, WakeHttpOutcome,
-    dispatch_inline_wakes_best_effort, dispatch_inline_wakes_best_effort_with_executor,
-    execute_wake_post,
 };
 
 pub use hogman_client_core::{canonical_relay_url_str, unix_now_secs};

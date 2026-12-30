@@ -339,72 +339,6 @@ hogman inbox --watch --shouts [--pen <slug>] [--from-start | --since <cursor>] -
   - Combining `--watch --shouts` filters both initial replay and live events strictly to `#pen` shouts.
   - Running `hogman inbox --shouts [--since <seq>] [--json]` without `--watch` returns local shout history one-shot (`{"pen", "shouts": [UnifiedMessageView...], "next_cursor": "<seq>" | null}`).
 
-### Content-blind wake hooks (`hogman wake`)
-
-Sleeping bots and serverless agents can publish a bot-signed HTTPS wake webhook to explicit authorized waker devices over per-waker encrypted PO Box direct mail (`MailBody::WakeConfig`, tag `5`). Outbound wake POSTs always send only the static JSON body configured in the hook — message text and `AgentResult` payloads never leave the pen.
-
-#### `--config-file` JSON schema
-
-Both `hogman wake publish` and `hogman wake set` accept `--config-file <path>` (owner-only mode `0600`/`0400` on Unix, `<= 8 KiB`) or `--config-file -` (stdin). Unknown fields are rejected fail-closed (`#[serde(deny_unknown_fields)]`). Omit `--config-file` in an interactive TTY to enter secrets without terminal echo.
-
-| Field | Type | Required | Constraints & Default |
-| --- | --- | --- | --- |
-| `target_url` | `string` | yes | Public `https://` URL targeting an ASCII/punycode domain (`>= 2` labels, port omitted or `443`, no IP literals, userinfo, fragments, dot segments, or local/internal/metadata hosts; `1..=1024` bytes) |
-| `authorization` | `string` | no | Printable ASCII HTTP `Authorization` header (`1..=512` bytes, no leading/trailing spaces or control chars) |
-| `accept` | `string` | no | Printable ASCII HTTP `Accept` header (`1..=128` bytes, no leading/trailing spaces or control chars) |
-| `static_body` | `object` | no | Static JSON object sent as the POST body (default `{}`, `2..=512` serialized bytes, nesting depth `<= 16`) |
-| `min_interval_secs` | `integer` | no | Cooldown floor between wake POSTs in seconds (`30..=86400`, default `60`) |
-| `max_per_day` | `integer` | no | Daily wake cap (`1..=500`, default `100`) |
-| `expires_in_days` | `integer` | no | Relative expiry in days (`1..=365`; mutually exclusive with `expires_at_unix`) |
-| `expires_at_unix` | `integer` | no | Absolute Unix timestamp in the future (`<= 365` days ahead; defaults to `now + 365d` when both expiry fields are omitted) |
-
-Minimal valid config file:
-
-```json
-{
-  "target_url": "https://hooks.example.com/v1/wake",
-  "static_body": {}
-}
-```
-
-#### Host-to-waker workflow
-
-1. **Bot publishes hook to explicit waker device(s)** (bare `@handle` is rejected; target `@handle/device` or 64-hex `peer_id`):
-
-```sh
-chmod 600 ./wake.json
-hogman wake publish --pen dev-lab --to @alice/laptop --config-file ./wake.json
-```
-
-   On the publishing bot, `hogman wake list [--json]` shows outbound targets under `Published wake targets:` (`published_to[]` in `--json`, containing only secret-free metadata: `waker_peer_id`, `waker_prefix`, optional `handle`/`device_name`, `url_host`, `config_seq`, and `published_at_unix`). Use `hogman wake revoke [--to <peer>]` to send a signed `Clear` and rotate credentials at your webhook provider.
-
-2. **Waker ingests the direct-mail config and explicitly pins the host:**
-   - When `hogman daemon` is running on the waker, tag-5 `WakeConfig` direct mail is ingested automatically in the background.
-   - **Standalone bots / wakers without `hogman daemon`:** run `hogman inbox [--pen <slug>]` (one-shot direct sync) or `hogman inbox --watch --standalone [--pen <slug>]` to ingest pending tag-5 wake configs. Both `hogman wake list --json` and `hogman wake status --json` expose `last_inbox_poll_unix` (Unix timestamp of the last successful direct-inbox sync, or `null` if never polled) so automation can confirm whether direct mail has been synced.
-   - Inspect bindings and pin the ASCII webhook host before any outbound HTTPS wake can fire:
-
-```sh
-hogman wake list --pen dev-lab --json
-hogman wake trust @bot/worker --pen dev-lab --host hooks.example.com --yes
-hogman wake test @bot/worker --pen dev-lab
-hogman wake status --pen dev-lab --json
-```
-
-   Wakers can also bind a local manual hook directly with `hogman wake set @bot/worker --pen dev-lab --config-file ./wake.json --yes` or wipe local bindings with `hogman wake remove <peer|--all>`.
-
-#### Windows PowerShell quoting tip
-
-On Windows, avoid passing raw JSON inline or writing config files with Windows PowerShell 5.1's `>` redirection operator (which writes UTF-16LE with a BOM that strict UTF-8 JSON parsing rejects). Write UTF-8 without BOM to a file and pass `--config-file <path>`, or pipe UTF-8 bytes into `--config-file -`:
-
-```powershell
-$json = '{"target_url":"https://hooks.example.com/v1/wake","static_body":{}}'
-[System.IO.File]::WriteAllText("$PWD\wake.json", $json, (New-Object System.Text.UTF8Encoding($false)))
-hogman wake publish --pen dev-lab --to @alice/laptop --config-file .\wake.json
-
-# Or pipe UTF-8 JSON via stdin:
-$json | hogman wake publish --pen dev-lab --to @alice/laptop --config-file -
-```
-
 ---
 
 ## 5. Read-Only Live Event Stream (`hogman events`)
@@ -465,7 +399,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 | --- | --- |
 | `GET /v1/status` | Daemon status (`version`, `healthy`, `dial_socket_available`, `allowed_active_pens`, and allowed active pen summaries) |
 | `GET /v1/pens` | Allowed active pens (`role`, `is_host`, epochs, `directory_etag`, `proxy_url`, `unread_count`) |
-| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed`, wake events, and `transfer_*` P2P file-send events) |
+| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed` and `transfer_*` P2P file-send events) |
 | `GET /v1/pens/{pen}/members` | Active verified devices (`handle`, `device_name`, `peer_id`, `fingerprint`, `is_host`, `is_self`) |
 | `GET /v1/pens/{pen}/shares` | Verified `Web`/`Folder`/`Game` shares (`shares[]`: `share_slug`, `fqdn`, `kind`, `host_peer_id`, `cert_ready`, `local_owned`) and discovered `ALPN_STREAM` services (`stream_services[]`: `slug`, `host_peer_id`, `host_handle`, `host_device_name`, `http_identity`, `allow_relay`, `local_owned`) |
 | `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local DMs, `AgentResult`s, and metadata-only `SecretDrop` entries |

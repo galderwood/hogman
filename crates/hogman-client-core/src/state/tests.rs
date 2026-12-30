@@ -4218,3 +4218,203 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
         }
     }
 }
+
+#[test]
+fn cleanup_retired_wakes_file_zero_wipes_regular_refuses_symlink_and_ignores_missing() {
+    let state_dir = temp_dir("retired-wakes-cleanup");
+    std::fs::create_dir_all(&state_dir).expect("create temp state dir");
+    let gid = GroupId::generate().expect("gid");
+
+    // 1. Missing `pens/` directory and missing `wakes.json` -> clean Ok(false) no-op.
+    assert!(
+        !cleanup_retired_wakes_file(&state_dir, &gid)
+            .expect("missing pens dir must return Ok(false)")
+    );
+    let pen_dir = state_dir.join("pens").join(gid.to_hex());
+    std::fs::create_dir_all(&pen_dir).expect("create pen dir");
+    assert!(
+        !cleanup_retired_wakes_file(&state_dir, &gid)
+            .expect("missing wakes.json must return Ok(false)")
+    );
+
+    // 2. Regular owner-owned `wakes.json` containing canary secrets -> zero-overwritten
+    //    (proven via hard link to the same inode/file) and removed, returning Ok(true).
+    let canary = br#"{"version":1,"target_url":"https://hooks.example.com/secret-wake-canary","authorization":"Bearer canary-hmac-secret"}"#;
+    let wakes_path = pen_dir.join("wakes.json");
+    std::fs::write(&wakes_path, canary).expect("write regular wakes.json");
+    let observer_path = state_dir.join("wakes-hardlink-observer");
+    std::fs::hard_link(&wakes_path, &observer_path).expect("create hard link observer");
+
+    assert!(
+        cleanup_retired_wakes_file(&state_dir, &gid)
+            .expect("regular owner-owned wakes.json must be zero-wiped")
+    );
+    assert!(
+        std::fs::symlink_metadata(&wakes_path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "wakes.json must be removed after zero-wipe"
+    );
+    let observed = std::fs::read(&observer_path).expect("read hardlink observer");
+    assert_eq!(observed.len(), canary.len());
+    assert!(
+        observed.iter().all(|&b| b == 0),
+        "wakes.json inode must be overwritten with zeroes before unlink, got: {observed:?}"
+    );
+    // Repeat call is idempotent Ok(false).
+    assert!(
+        !cleanup_retired_wakes_file(&state_dir, &gid)
+            .expect("repeat cleanup after removal must return Ok(false)")
+    );
+
+    // 3. Symlink (and on Windows also NTFS reparse-point junction) -> refused with Err,
+    //    never followed, and outside target remains untouched with canary bytes intact!
+    let outside_target = state_dir.join("outside-target.json");
+    let outside_canary = b"OUTSIDE-TARGET-MUST-REMAIN-UNTOUCHED-CANARY";
+    std::fs::write(&outside_target, outside_canary).expect("write outside target");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_target, &wakes_path).expect("create wakes.json symlink");
+        let err = cleanup_retired_wakes_file(&state_dir, &gid)
+            .expect_err("symlink wakes.json must be refused");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("symlink"),
+            "expected symlink refusal error, got: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&wakes_path)
+                .expect("symlink itself must remain untouched")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(&outside_target).expect("read outside target"),
+            outside_canary,
+            "outside symlink target must remain untouched"
+        );
+        std::fs::remove_file(&wakes_path).expect("remove test symlink");
+
+        // Also refuse a symlinked `pens/<gid>` directory pointing outside.
+        let gid_sym_dir = GroupId::generate().expect("gid_sym_dir");
+        let outside_dir = state_dir.join("outside-pen-dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside pen dir");
+        let outside_dir_wakes = outside_dir.join("wakes.json");
+        std::fs::write(&outside_dir_wakes, outside_canary).expect("write outside dir wakes.json");
+        let linked_pen_dir = state_dir.join("pens").join(gid_sym_dir.to_hex());
+        std::os::unix::fs::symlink(&outside_dir, &linked_pen_dir)
+            .expect("create symlinked pen dir");
+        assert!(
+            cleanup_retired_wakes_file(&state_dir, &gid_sym_dir).is_err(),
+            "symlinked pens/<gid> directory must be refused"
+        );
+        assert_eq!(
+            std::fs::read(&outside_dir_wakes).expect("read outside dir wakes.json"),
+            outside_canary
+        );
+        std::fs::remove_file(&linked_pen_dir).expect("remove symlinked pen dir");
+    }
+
+    #[cfg(windows)]
+    {
+        // Try a real file symlink when Developer Mode / SeCreateSymbolicLinkPrivilege is enabled.
+        if std::os::windows::fs::symlink_file(&outside_target, &wakes_path).is_ok() {
+            let err = cleanup_retired_wakes_file(&state_dir, &gid)
+                .expect_err("Windows symlink wakes.json must be refused");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("symlink"),
+                "expected symlink refusal error, got: {err}"
+            );
+            assert_eq!(
+                std::fs::read(&outside_target).expect("read outside target"),
+                outside_canary,
+                "outside symlink target must remain untouched on Windows"
+            );
+            std::fs::remove_file(&wakes_path).expect("remove test file symlink");
+        }
+
+        // Unconditionally test real NTFS reparse-point directory junctions (no admin needed):
+        // (a) `wakes.json` as an NTFS junction, and (b) `pens/<gid>` as an NTFS junction.
+        let outside_dir = state_dir.join("outside-win-dir");
+        std::fs::create_dir_all(&outside_dir).expect("create outside win dir");
+        let outside_dir_wakes = outside_dir.join("wakes.json");
+        std::fs::write(&outside_dir_wakes, outside_canary).expect("write outside win wakes.json");
+
+        let mklink_leaf = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &wakes_path.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J for wakes.json");
+        assert!(
+            mklink_leaf.status.success(),
+            "mklink /J leaf failed: {}",
+            String::from_utf8_lossy(&mklink_leaf.stderr)
+        );
+        assert!(
+            cleanup_retired_wakes_file(&state_dir, &gid).is_err(),
+            "NTFS junction at wakes.json must be refused"
+        );
+        assert_eq!(
+            std::fs::read(&outside_dir_wakes).expect("read outside win wakes.json"),
+            outside_canary
+        );
+        std::fs::remove_dir(&wakes_path).expect("remove leaf junction");
+
+        let gid_junc_dir = GroupId::generate().expect("gid_junc_dir");
+        let linked_pen_dir = state_dir.join("pens").join(gid_junc_dir.to_hex());
+        let mklink_dir = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &linked_pen_dir.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J for pen dir");
+        assert!(
+            mklink_dir.status.success(),
+            "mklink /J pen dir failed: {}",
+            String::from_utf8_lossy(&mklink_dir.stderr)
+        );
+        assert!(
+            cleanup_retired_wakes_file(&state_dir, &gid_junc_dir).is_err(),
+            "NTFS junction at pens/<gid> must be refused"
+        );
+        assert_eq!(
+            std::fs::read(&outside_dir_wakes).expect("read outside win wakes.json"),
+            outside_canary
+        );
+        std::fs::remove_dir(&linked_pen_dir).expect("remove dir junction");
+    }
+
+    // 4. Non-regular path (directory named `wakes.json`) -> refused and left untouched.
+    std::fs::create_dir(&wakes_path).expect("create dir named wakes.json");
+    assert!(
+        cleanup_retired_wakes_file(&state_dir, &gid).is_err(),
+        "directory named wakes.json must be refused"
+    );
+    assert!(wakes_path.is_dir());
+
+    // 5. Pure-Rust Windows private owner SDDL check (runs on all platforms).
+    const OWNER_SID: &str = "S-1-5-21-1000-2000-3000-1001";
+    crate::windows_acl::verify_windows_private_owner_sddl(
+        &format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})"),
+        OWNER_SID,
+    )
+    .expect("owner-owned SDDL must pass");
+    assert!(
+        crate::windows_acl::verify_windows_private_owner_sddl(
+            "O:S-1-5-21-999-888-777-1002D:P(A;;FA;;;S-1-5-21-999-888-777-1002)",
+            OWNER_SID,
+        )
+        .is_err(),
+        "foreign owner SID must be refused"
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

@@ -2,7 +2,7 @@
 //!
 //! Security & truthfulness invariants:
 //! - Performs ZERO network calls (no `RegistryClient`, no `iroh::Endpoint`).
-//! - Opens ZERO secret stores (no `HotKeychain`, no `OwnerKeyVault`, no `wakes.json`,
+//! - Opens ZERO secret stores (no `HotKeychain`, no `OwnerKeyVault`,
 //!   no `developer_api.json`, no ACME key files).
 //! - ALWAYS prints `direct_only = true|false` explicitly on every exported listener.
 //! - `-o/--out` writes clean BOM-free UTF-8 atomically with normal umask/user permissions

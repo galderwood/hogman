@@ -18,7 +18,6 @@ pub mod send;
 pub mod stream;
 pub mod target_validation;
 pub mod transport;
-pub mod webhook_validation;
 
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
@@ -39,9 +38,6 @@ pub use target_validation::{
     validate_game_port, validate_game_target, validate_resolved_addrs, validate_target_ip,
     validate_upstream_hostname, validate_upstream_ip, validate_web_target,
     validate_windows_folder_path_policy_str,
-};
-pub use webhook_validation::{
-    validate_public_webhook_ip, validate_resolved_public_webhook_addrs, validate_webhook_url,
 };
 
 /// Crate semantic version.

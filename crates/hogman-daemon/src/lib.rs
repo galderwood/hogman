@@ -16,9 +16,9 @@ pub mod send;
 pub mod stream_forward;
 
 #[cfg(test)]
-pub(crate) use hogman_client_core::CliError;
+pub(crate) use hogman_client_core::{CliError, Result};
 pub(crate) use hogman_client_core::{
-    Result, config, dev_guard, net_bind, peer_uid, registry_client, sanitize_cli_display,
+    config, dev_guard, net_bind, peer_uid, registry_client, sanitize_cli_display,
 };
 pub(crate) use hogman_client_ops::{ops, service};
 

@@ -143,9 +143,6 @@ pub const MAX_GAME_IPC_DIRECT_ADDRS: usize = 16;
 /// Maximum number of explicit `allowed_peer_ids_hex` accepted in a `stream_listen` request.
 pub const MAX_STREAM_LISTEN_ALLOWED_PEERS: usize = 128;
 
-/// Maximum number of `recipient_device_pubkeys_hex` accepted in a single `wake_notify` request.
-pub const MAX_WAKE_NOTIFY_DEVICES: usize = 64;
-
 /// Server-side timeout for reading a single newline-delimited [`DaemonIpcRequest`].
 pub const IPC_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -375,13 +372,6 @@ pub enum DaemonIpcRequest {
     /// re-validates via `validate_pen_config_candidate`, reconciles in `RT-5` order
     /// (`connects -> shares -> streams`), and refreshes `LivePenRouteTable` + `NativeHostSnapshot`.
     ReloadPenConfig { group_id_hex: String },
-    /// Post-upload wake handoff from `hogman msg` CLI to the running daemon's `WakeDispatcher`
-    /// (Design v2.1 §7.1). Carries ONLY `group_id_hex` and accepted recipient device pubkeys —
-    /// zero webhook URLs, headers, tokens, or message payloads.
-    WakeNotify {
-        group_id_hex: String,
-        recipient_device_pubkeys_hex: Vec<String>,
-    },
     /// Host-only read-only subscription to the daemon's in-memory metadata event bus
     /// (used by `hogman inbox --watch` and `hogman events` with partitioned permit pools,
     /// without requiring `api.sock` or `daemon.lock`).
@@ -525,11 +515,6 @@ impl DaemonIpcResponse {
         Self::ok_empty()
     }
 
-    /// Constructs a successful `wake_notify` ack (`{"ok":true}`).
-    pub fn ok_wake_notify() -> Self {
-        Self::ok_empty()
-    }
-
     /// Constructs a successful `events` subscription ack (`{"ok":true}`).
     pub fn ok_events() -> Self {
         Self::ok_empty()
@@ -655,46 +640,6 @@ pub(crate) struct ValidatedStreamDialRequest {
     pub bind_unix: Option<PathBuf>,
     pub http_mode: bool,
     pub allow_relay: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedWakeNotifyRequest {
-    pub group_id: GroupId,
-    pub recipient_devices: Vec<Ed25519PublicKey>,
-}
-
-pub fn validate_wake_notify_fields(
-    group_id_hex: String,
-    recipient_device_pubkeys_hex: Vec<String>,
-) -> Result<ValidatedWakeNotifyRequest, String> {
-    let group_id =
-        GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
-    if recipient_device_pubkeys_hex.is_empty() {
-        return Err(
-            "wake_notify requires at least one device in recipient_device_pubkeys_hex".to_owned(),
-        );
-    }
-    if recipient_device_pubkeys_hex.len() > MAX_WAKE_NOTIFY_DEVICES {
-        return Err(format!(
-            "recipient_device_pubkeys_hex count {} exceeds maximum ({MAX_WAKE_NOTIFY_DEVICES})",
-            recipient_device_pubkeys_hex.len()
-        ));
-    }
-    let mut recipient_devices = Vec::with_capacity(recipient_device_pubkeys_hex.len());
-    let mut seen = std::collections::BTreeSet::new();
-    for raw_hex in recipient_device_pubkeys_hex {
-        let pk = Ed25519PublicKey::from_hex(&raw_hex)
-            .map_err(|err| format!("invalid recipient_device_pubkeys_hex entry: {err}"))?;
-        pk.validate()
-            .map_err(|err| format!("invalid recipient device pubkey: {err}"))?;
-        if seen.insert(pk) {
-            recipient_devices.push(pk);
-        }
-    }
-    Ok(ValidatedWakeNotifyRequest {
-        group_id,
-        recipient_devices,
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1777,20 +1722,6 @@ async fn handle_ipc_connection(
             handle_reload_pen_config(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
-        DaemonIpcRequest::WakeNotify {
-            group_id_hex,
-            recipient_device_pubkeys_hex,
-        } => {
-            handle_wake_notify(
-                group_id_hex,
-                recipient_device_pubkeys_hex,
-                reader,
-                write_half,
-                inner,
-            )
-            .await;
-            drop(handshake_permit);
-        }
         DaemonIpcRequest::StreamDial {
             group_id_hex,
             service,
@@ -2581,49 +2512,6 @@ async fn handle_reload_pen_config(
             send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
         }
     }
-}
-
-async fn handle_wake_notify(
-    group_id_hex: String,
-    recipient_device_pubkeys_hex: Vec<String>,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-) {
-    let validated = match validate_wake_notify_fields(group_id_hex, recipient_device_pubkeys_hex) {
-        Ok(v) => v,
-        Err(err) => {
-            send_error_and_drain(&mut write_half, &mut reader, &err).await;
-            return;
-        }
-    };
-    let is_active = inner
-        .active_pens
-        .lock()
-        .await
-        .contains_key(&validated.group_id);
-    if !is_active {
-        send_error_and_drain(
-            &mut write_half,
-            &mut reader,
-            &format!(
-                "pen {} is not active in hogman daemon",
-                validated.group_id.to_hex()
-            ),
-        )
-        .await;
-        return;
-    }
-    inner
-        .wake_dispatcher
-        .notify(validated.group_id, &validated.recipient_devices);
-    let _ = write_json_line(
-        &mut write_half,
-        &DaemonIpcResponse::ok_wake_notify(),
-        IPC_CONNECT_TIMEOUT,
-    )
-    .await;
-    let _ = write_half.shutdown().await;
 }
 
 async fn handle_stream_listen(
@@ -4720,40 +4608,6 @@ pub async fn reload_pen_config_via_daemon_ipc(
     group_id_hex: String,
 ) -> Result<(), DaemonIpcError> {
     let req = DaemonIpcRequest::ReloadPenConfig { group_id_hex };
-    let (_resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(())
-}
-
-/// Hands off post-upload wake notifications for `recipient_devices` to the running
-/// `hogman daemon`'s bounded [`super::wake_dispatch::WakeDispatcher`] over host-only `ipc.sock`.
-pub async fn notify_wake_via_daemon_ipc(
-    socket_path: &Path,
-    group_id: &GroupId,
-    recipient_devices: &[Ed25519PublicKey],
-) -> Result<(), DaemonIpcError> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut hex_devices = Vec::with_capacity(recipient_devices.len());
-    for &pk in recipient_devices {
-        if seen.insert(pk) {
-            hex_devices.push(pk.to_hex());
-        }
-    }
-    if hex_devices.is_empty() {
-        return Err(DaemonIpcError::LocalIpc(
-            "wake_notify requires at least one recipient device".to_owned(),
-        ));
-    }
-    if hex_devices.len() > MAX_WAKE_NOTIFY_DEVICES {
-        return Err(DaemonIpcError::LocalIpc(format!(
-            "wake_notify device count {} exceeds maximum ({MAX_WAKE_NOTIFY_DEVICES})",
-            hex_devices.len()
-        )));
-    }
-    let req = DaemonIpcRequest::WakeNotify {
-        group_id_hex: group_id.to_hex(),
-        recipient_device_pubkeys_hex: hex_devices,
-    };
     let (_resp, _reader, _write_half) =
         send_ipc_request_and_read_response(socket_path, &req).await?;
     Ok(())

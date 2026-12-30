@@ -8,7 +8,6 @@ use data_encoding::BASE64URL_NOPAD;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::wake::MAX_WAKE_CONFIG_BYTES;
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
     cbor_u64, decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array,
@@ -1052,7 +1051,7 @@ impl CanonicalCbor for MailScope {
     }
 }
 
-/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, agent, wake, and async
+/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, agent, and async
 /// send buffers on drop.
 ///
 /// `Debug` is manually redacted to emit only the variant name and byte length (or `pk_device`
@@ -1063,7 +1062,6 @@ pub enum MailBody {
     SecretDrop(Vec<u8>),
     AgentResult(Vec<u8>),
     DeviceAddRequest(Box<DeviceAddBody>),
-    WakeConfig(Vec<u8>),
     SendOffer(Vec<u8>),
     SendDecision(Vec<u8>),
 }
@@ -1078,7 +1076,6 @@ impl std::fmt::Debug for MailBody {
                 .debug_struct("DeviceAddRequest")
                 .field("pk_device", &body.knock_payload.pk_device)
                 .finish_non_exhaustive(),
-            Self::WakeConfig(b) => write!(f, "WakeConfig(len={})", b.len()),
             Self::SendOffer(b) => write!(f, "SendOffer(len={})", b.len()),
             Self::SendDecision(b) => write!(f, "SendDecision(len={})", b.len()),
         }
@@ -1091,7 +1088,6 @@ impl Zeroize for MailBody {
             Self::TextMessage(s) => s.zeroize(),
             Self::SecretDrop(b)
             | Self::AgentResult(b)
-            | Self::WakeConfig(b)
             | Self::SendOffer(b)
             | Self::SendDecision(b) => b.zeroize(),
             Self::DeviceAddRequest(_) => {}
@@ -1138,15 +1134,6 @@ impl MailBody {
                 Ok(())
             }
             Self::DeviceAddRequest(body) => body.validate(),
-            Self::WakeConfig(b) => {
-                if b.is_empty() || b.len() > MAX_WAKE_CONFIG_BYTES {
-                    return Err(DagError::Crypto(format!(
-                        "WakeConfig length {} must be in 1..={MAX_WAKE_CONFIG_BYTES}",
-                        b.len()
-                    )));
-                }
-                Ok(())
-            }
             Self::SendOffer(b) => {
                 if b.is_empty() || b.len() > MAX_SEND_OFFER_BYTES {
                     return Err(DagError::Crypto(format!(
@@ -1188,10 +1175,7 @@ impl CanonicalCbor for MailBody {
             Self::DeviceAddRequest(body) => {
                 map.insert(0, cbor_u16(4)).insert(1, body.to_cbor_value()?);
             }
-            Self::WakeConfig(b) => {
-                map.insert(0, cbor_u16(5))
-                    .insert(1, cbor_bytes(b.as_slice()));
-            }
+            // Tag 5 (`MailBody::WakeConfig`) is retired and permanently reserved fail-closed.
             Self::SendOffer(b) => {
                 map.insert(0, cbor_u16(6))
                     .insert(1, cbor_bytes(b.as_slice()));
@@ -1214,7 +1198,7 @@ impl CanonicalCbor for MailBody {
             4 => Self::DeviceAddRequest(Box::new(DeviceAddBody::from_cbor_value(
                 r.take_required(1)?,
             )?)),
-            5 => Self::WakeConfig(expect_bytes(r.take_required(1)?)?.to_vec()),
+            // Tag 5 was formerly `MailBody::WakeConfig`; retired and permanently reserved fail-closed.
             6 => Self::SendOffer(expect_bytes(r.take_required(1)?)?.to_vec()),
             7 => Self::SendDecision(expect_bytes(r.take_required(1)?)?.to_vec()),
             other => {
@@ -1342,12 +1326,6 @@ impl SignedMailPayload {
                 MailScope::Direct {
                     recipient_device_pubkey,
                 },
-                MailBody::WakeConfig(_),
-            )
-            | (
-                MailScope::Direct {
-                    recipient_device_pubkey,
-                },
                 MailBody::SendOffer(_),
             )
             | (
@@ -1364,11 +1342,6 @@ impl SignedMailPayload {
                         "Owner scope owner_epoch must be >= 1".to_owned(),
                     ));
                 }
-            }
-            (MailScope::Owner { .. }, MailBody::WakeConfig(_)) => {
-                return Err(DagError::Unauthorized(
-                    "WakeConfig is forbidden on the owner lane (Direct only)".to_owned(),
-                ));
             }
             (MailScope::Owner { .. }, MailBody::SendOffer(_) | MailBody::SendDecision(_)) => {
                 return Err(DagError::Unauthorized(
@@ -1391,11 +1364,6 @@ impl SignedMailPayload {
             (MailScope::Shout { .. }, MailBody::AgentResult(_)) => {
                 return Err(DagError::Unauthorized(
                     "AgentResult is forbidden in #pen shouts (Direct only)".to_owned(),
-                ));
-            }
-            (MailScope::Shout { .. }, MailBody::WakeConfig(_)) => {
-                return Err(DagError::Unauthorized(
-                    "WakeConfig is forbidden in #pen shouts (Direct only)".to_owned(),
                 ));
             }
             (MailScope::Shout { .. }, MailBody::SendOffer(_) | MailBody::SendDecision(_)) => {
@@ -1748,10 +1716,18 @@ mod tests {
         body.zeroize();
         assert!(matches!(&body, MailBody::SecretDrop(b) if b.is_empty()));
 
-        let mut wake_body = MailBody::WakeConfig(b"wake-config-cbor-bytes".to_vec());
-        assert_eq!(format!("{wake_body:?}"), "WakeConfig(len=22)");
-        wake_body.zeroize();
-        assert!(matches!(&wake_body, MailBody::WakeConfig(b) if b.is_empty()));
+        // Retired wire tag 5 (former WakeConfig) must remain reserved fail-closed.
+        let mut retired_tag5 = CborMapBuilder::new();
+        retired_tag5
+            .insert(0, cbor_u16(5))
+            .insert(1, cbor_bytes(b"retired-tag5-payload"));
+        let err = MailBody::from_cbor_value(&retired_tag5.build())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid PO Box MailBody tag 5"),
+            "retired tag 5 must fail closed, got: {err}"
+        );
 
         let mut offer_body = MailBody::SendOffer(b"send-offer-secret-cbor".to_vec());
         assert_eq!(format!("{offer_body:?}"), "SendOffer(len=22)");
@@ -1782,22 +1758,5 @@ mod tests {
         assert_eq!(cloned.msg_id, [0x55; POBOX_ID_LEN]);
         drop(payload);
         drop(cloned);
-
-        let wake_payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id: GroupId::generate().unwrap(),
-            msg_id: [0x66; POBOX_ID_LEN],
-            sent_at_unix: 1_750_000_000,
-            sender_pubkey: sk.public_key(),
-            scope: MailScope::Direct {
-                recipient_device_pubkey: sk.public_key(),
-            },
-            body: MailBody::WakeConfig(b"wake-payload-zeroize-canary".to_vec()),
-            sig: Ed25519Signature([0xBB; 64]),
-        };
-        let wake_dbg = format!("{wake_payload:?}");
-        assert!(wake_dbg.contains("WakeConfig(len=27)"));
-        assert!(!wake_dbg.contains("wake-payload-zeroize-canary"));
-        drop(wake_payload);
     }
 }

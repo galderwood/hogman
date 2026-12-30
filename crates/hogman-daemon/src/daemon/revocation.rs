@@ -415,19 +415,17 @@ pub(super) fn evaluate_local_state_transition(
                 Ok(())
             },
             |q_rec, root_dir| {
-                // Commit `Quarantined` first and wipe GMK + wakes.json while still holding exclusive
+                // Commit `Quarantined` first and wipe GMK while still holding exclusive
                 // `.state.lock` so concurrent PO Box / sync tasks cannot resurrect GMK on disk
                 // (`I-158`) and any delete failure still leaves the pen safely non-`Active` for
-                // subsequent startup/sync GMK/wakes sweeps.
+                // subsequent startup/sync GMK sweeps.
                 let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
-                let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id);
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &q_rec.pen_slug,
                     allow_insecure_http,
                 );
-                delete_res?;
-                wakes_res
+                delete_res
             },
         )?;
         return Ok(SyncPenOutcome {
@@ -450,7 +448,6 @@ pub(super) fn evaluate_local_state_transition(
             hosting_enabled_notice: false,
             pending_notices: Vec::new(),
             self_revokes_since_gmk_rotation: 0,
-            revoked_published_wakers: Vec::new(),
             directory: None,
         });
     }
@@ -495,7 +492,6 @@ pub(super) fn evaluate_local_state_transition(
             hosting_enabled_notice: false,
             pending_notices: Vec::new(),
             self_revokes_since_gmk_rotation: 0,
-            revoked_published_wakers: Vec::new(),
             directory: None,
         });
     }
@@ -522,14 +518,12 @@ pub(super) fn evaluate_local_state_transition(
             },
             |pd_rec, root_dir| {
                 let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
-                let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id);
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &pd_rec.pen_slug,
                     allow_insecure_http,
                 );
-                delete_res?;
-                wakes_res
+                delete_res
             },
         )?;
         return Ok(SyncPenOutcome {
@@ -552,12 +546,9 @@ pub(super) fn evaluate_local_state_transition(
             hosting_enabled_notice: false,
             pending_notices: Vec::new(),
             self_revokes_since_gmk_rotation: 0,
-            revoked_published_wakers: Vec::new(),
             directory: None,
         });
     }
-    let wakes_report =
-        crate::state::reconcile_wakes_with_authority_atomic(store.root_dir(), &rec.group_id, state)?;
     Ok(SyncPenOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug.clone(),
@@ -578,7 +569,6 @@ pub(super) fn evaluate_local_state_transition(
         hosting_enabled_notice: false,
         pending_notices: rec.pending_notices.clone(),
         self_revokes_since_gmk_rotation: 0,
-        revoked_published_wakers: wakes_report.revoked_published_wakers,
         directory: rec.directory.clone(),
     })
 }

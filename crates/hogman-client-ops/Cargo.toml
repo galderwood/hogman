@@ -1,6 +1,6 @@
 [package]
 name = "hogman-client-ops"
-description = "Hogman V2 pen, membership, directory, share, PO Box, wake, recovery, sync, and per-user background service operations"
+description = "Hogman V2 pen, membership, directory, share, PO Box, recovery, sync, and per-user background service operations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,6 @@ workspace = true
 
 [features]
 default = []
-# Strictly dev-only test hooks (e.g. loopback HTTPS wake override); never enabled in normal deps.
-test-support = []
 
 [dependencies]
 anyhow.workspace = true
@@ -28,8 +26,6 @@ hogman-hostd = { path = "../hogman-hostd" }
 hogman-net.workspace = true
 hogman-owner-keys.workspace = true
 rand.workspace = true
-reqwest.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
@@ -44,16 +40,9 @@ libc.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-bytes.workspace = true
 chacha20poly1305.workspace = true
 ciborium.workspace = true
 hogman-test-support.workspace = true
 http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-rcgen.workspace = true
-rustls-pki-types.workspace = true
-tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing-subscriber.workspace = true

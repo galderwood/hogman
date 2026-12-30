@@ -26,7 +26,7 @@ use crate::registry_client::{
     RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
 use crate::state::{
-    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, WakeBindingState, open_hot_keychain,
+    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, open_hot_keychain,
     sweep_expired_door_keys, validate_control_plane_url,
 };
 
@@ -460,6 +460,83 @@ pub(super) fn sweep_non_active_pen_gmks_on_startup(state_dir: &std::path::Path) 
     }
 }
 
+/// Best-effort idempotent startup sweep zero-wiping any leftover retired
+/// `<state_dir>/pens/<gid>/wakes.json` files left on disk by pre-Wave-4C-1 versions (`#6610`).
+/// Never panics or crashes the daemon on error; logs warnings if a leftover entry is refused
+/// (e.g., symlink, reparse point, or non-owner-owned).
+pub(super) fn sweep_retired_wakes_files_on_startup(state_dir: &std::path::Path) {
+    let mut wiped = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) {
+        for pen in store.list_pens() {
+            seen.insert(pen.group_id.to_hex());
+            match crate::state::cleanup_retired_wakes_file(state_dir, &pen.group_id) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    group_id = %pen.group_id.to_hex(),
+                    %err,
+                    "daemon startup retired wakes.json cleanup refused/failed"
+                ),
+            }
+        }
+    }
+
+    let pens_dir = state_dir.join("pens");
+    let pens_meta = match std::fs::symlink_metadata(&pens_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if wiped > 0 {
+                debug!(wiped, "daemon startup zero-wiped retired wakes.json files");
+            }
+            return;
+        }
+        Err(err) => {
+            warn!(%err, "daemon startup retired wakes.json sweep failed inspecting pens dir");
+            return;
+        }
+    };
+    #[cfg(windows)]
+    let pens_is_reparse = {
+        use std::os::windows::fs::MetadataExt;
+        (pens_meta.file_attributes() & 0x0400) != 0
+    };
+    #[cfg(not(windows))]
+    let pens_is_reparse = false;
+    if pens_meta.file_type().is_symlink() || pens_is_reparse || !pens_meta.file_type().is_dir() {
+        warn!(
+            path = %pens_dir.display(),
+            "daemon startup retired wakes.json sweep refused symlink or non-directory pens dir"
+        );
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&pens_dir) {
+        for entry in entries.flatten().take(1024) {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if seen.contains(name_str) {
+                continue;
+            }
+            let pen_dir = entry.path();
+            match crate::state::cleanup_retired_wakes_file_in_pen_dir(&pen_dir) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    path = %pen_dir.display(),
+                    %err,
+                    "daemon startup retired wakes.json cleanup refused/failed"
+                ),
+            }
+        }
+    }
+    if wiped > 0 {
+        debug!(wiped, "daemon startup zero-wiped retired wakes.json files");
+    }
+}
+
 /// Coalescing signal handle triggering a pen's background PO Box sync worker (`DX-07`/`RT-04`).
 #[derive(Debug, Clone)]
 pub(super) struct PoboxWakeSignal {
@@ -797,45 +874,6 @@ async fn handle_pobox_wake_with_bus_inner(
                                     app: item.app,
                                     received_at_unix: item.received_at_unix,
                                 });
-                            }
-                            for upd in out.wake_updates {
-                                // CRITICAL (#5608): WakeConfig updates emit ONLY host-only
-                                // `WakeConfigRotated` / `WakeConfigReceived` events
-                                // (`is_api_visible() == false`) — NEVER `MessageReceived`.
-                                if !upd.is_clear
-                                    && matches!(
-                                        upd.new_state,
-                                        WakeBindingState::Trusted | WakeBindingState::HalfOpenProbe
-                                    )
-                                {
-                                    bus.publish(DaemonEvent::WakeConfigRotated {
-                                        pen: pen_slug.clone(),
-                                        group_id: group_id_hex.clone(),
-                                        bot_peer_id: upd.bot_peer_id,
-                                        config_seq: upd.config_seq,
-                                        path_changed: upd.path_changed,
-                                    });
-                                } else {
-                                    let state_str = match upd.new_state {
-                                        WakeBindingState::PendingConsent => "pending_consent",
-                                        WakeBindingState::ReconsentRequired => "reconsent_required",
-                                        WakeBindingState::Cleared => "cleared",
-                                        WakeBindingState::Trusted => "trusted",
-                                        WakeBindingState::HalfOpenProbe => "half_open_probe",
-                                        WakeBindingState::PausedCircuitBreaker => {
-                                            "paused_circuit_breaker"
-                                        }
-                                    };
-                                    bus.publish(DaemonEvent::WakeConfigReceived {
-                                        pen: pen_slug.clone(),
-                                        group_id: group_id_hex.clone(),
-                                        bot_peer_id: upd.bot_peer_id,
-                                        config_seq: upd.config_seq,
-                                        state: state_str.to_owned(),
-                                        url_host: upd.url_host,
-                                        path_fp: upd.path_fp,
-                                    });
-                                }
                             }
                         }
                     }

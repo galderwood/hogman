@@ -1,25 +1,20 @@
 use std::fmt;
 
+use ciborium::Value;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 
 use super::hybrid_kem::validate_mlkem_ek;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
+use crate::cbor::{CborField, cbor_bytes, cbor_u16, expect_fixed_bytes, expect_u16};
 use crate::{
     DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN, ML_KEM_768_EK_LEN,
     Result, X25519_KEY_LEN,
 };
 
-macro_rules! define_fixed_bytes {
-    ($(#[$meta:meta])* $name:ident, $len:expr) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub [u8; $len]);
-
+macro_rules! define_fixed_bytes_common {
+    ($name:ident, $len:expr) => {
         impl $name {
-            /// Zero-filled constant value.
-            pub const ZERO: Self = Self([0u8; $len]);
-
             /// Constructs from raw fixed-size bytes.
             #[inline]
             pub const fn from_bytes(bytes: [u8; $len]) -> Self {
@@ -44,6 +39,57 @@ macro_rules! define_fixed_bytes {
             pub const fn as_bytes(&self) -> &[u8; $len] {
                 &self.0
             }
+        }
+
+        impl AsRef<[u8]> for $name {
+            #[inline]
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serialize_fixed_bytes(&self.0, serializer)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                deserialize_fixed_bytes::<$len, D>(deserializer).map(Self)
+            }
+        }
+
+        impl CborField for $name {
+            #[inline]
+            fn to_cbor_field(&self) -> Result<Value> {
+                Ok(cbor_bytes(self.0.as_slice()))
+            }
+
+            #[inline]
+            fn from_cbor_field(value: &Value) -> Result<Self> {
+                Ok(Self(expect_fixed_bytes::<$len>(value)?))
+            }
+        }
+    };
+}
+
+macro_rules! define_fixed_bytes {
+    ($(#[$meta:meta])* $name:ident, $len:expr) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub [u8; $len]);
+
+        define_fixed_bytes_common!($name, $len);
+
+        impl $name {
+            /// Zero-filled constant value.
+            pub const ZERO: Self = Self([0u8; $len]);
 
             /// Constant-time equality comparison.
             #[inline]
@@ -65,13 +111,6 @@ macro_rules! define_fixed_bytes {
             }
         }
 
-        impl AsRef<[u8]> for $name {
-            #[inline]
-            fn as_ref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-
         impl From<[u8; $len]> for $name {
             #[inline]
             fn from(bytes: [u8; $len]) -> Self {
@@ -90,20 +129,97 @@ macro_rules! define_fixed_bytes {
                 write!(f, "{}({})", stringify!($name), hex::encode(self.0))
             }
         }
+    };
+    ($(#[$meta:meta])* abbreviated copy $name:ident, $len:expr) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub [u8; $len]);
 
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-                serialize_fixed_bytes(&self.0, serializer)
+        define_fixed_bytes_common!($name, $len);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "{}({}..{}B)",
+                    stringify!($name),
+                    hex::encode(&self.0[..8]),
+                    $len
+                )
             }
         }
+    };
+    ($(#[$meta:meta])* abbreviated $name:ident, $len:expr) => {
+        $(#[$meta])*
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub [u8; $len]);
 
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-                deserialize_fixed_bytes::<$len, D>(deserializer).map(Self)
+        define_fixed_bytes_common!($name, $len);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "{}({}..{}B)",
+                    stringify!($name),
+                    hex::encode(&self.0[..8]),
+                    $len
+                )
             }
         }
     };
 }
+
+macro_rules! define_secret_bytes {
+    ($(#[$meta:meta])* $name:ident, $len:expr) => {
+        $(#[$meta])*
+        #[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+        pub struct $name([u8; $len]);
+
+        impl $name {
+            /// Generates a fresh random secret from the OS CSPRNG.
+            pub fn generate() -> $crate::Result<Self> {
+                Ok(Self($crate::crypto::random_bytes()?))
+            }
+
+            /// Wraps raw fixed-size secret bytes.
+            #[inline]
+            pub const fn from_bytes(bytes: [u8; $len]) -> Self {
+                Self(bytes)
+            }
+
+            /// Returns the raw fixed-size secret byte array.
+            #[inline]
+            pub const fn as_bytes(&self) -> &[u8; $len] {
+                &self.0
+            }
+        }
+
+        impl subtle::ConstantTimeEq for $name {
+            #[inline]
+            fn ct_eq(&self, other: &Self) -> subtle::Choice {
+                self.0.ct_eq(&other.0)
+            }
+        }
+
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                bool::from(subtle::ConstantTimeEq::ct_eq(self, other))
+            }
+        }
+
+        impl Eq for $name {}
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+pub(crate) use define_secret_bytes;
 
 define_fixed_bytes!(
     /// 32-byte unique pen identifier (`GroupID`).
@@ -141,6 +257,18 @@ define_fixed_bytes!(
     X25519_KEY_LEN
 );
 
+define_fixed_bytes!(
+    /// 64-byte Ed25519 signature.
+    abbreviated copy Ed25519Signature,
+    ED25519_SIG_LEN
+);
+
+define_fixed_bytes!(
+    /// 1184-byte NIST FIPS 203 ML-KEM-768 encapsulation key.
+    abbreviated MlKem768EncapsulationKey,
+    ML_KEM_768_EK_LEN
+);
+
 impl GroupId {
     /// Generates a fresh random 32-byte `GroupId`.
     pub fn generate() -> Result<Self> {
@@ -155,121 +283,10 @@ impl GrantId {
     }
 }
 
-/// 64-byte Ed25519 signature.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Ed25519Signature(pub [u8; ED25519_SIG_LEN]);
-
-impl Ed25519Signature {
-    /// Constructs from raw 64-byte signature.
-    #[inline]
-    pub const fn from_bytes(bytes: [u8; ED25519_SIG_LEN]) -> Self {
-        Self(bytes)
-    }
-
-    /// Constructs from a byte slice, checking exact 64-byte length.
-    pub fn from_slice(slice: &[u8]) -> Result<Self> {
-        let arr: [u8; ED25519_SIG_LEN] = slice.try_into().map_err(|_| {
-            DagError::InvalidKey(format!(
-                "Ed25519Signature must be {ED25519_SIG_LEN} bytes, got {}",
-                slice.len()
-            ))
-        })?;
-        Ok(Self(arr))
-    }
-
-    /// Returns the underlying 64-byte slice.
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8; ED25519_SIG_LEN] {
-        &self.0
-    }
-}
-
-impl AsRef<[u8]> for Ed25519Signature {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Ed25519Signature {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Ed25519Signature({}..64B)", hex::encode(&self.0[..8]))
-    }
-}
-
-impl Serialize for Ed25519Signature {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serialize_fixed_bytes(&self.0, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Ed25519Signature {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        deserialize_fixed_bytes::<ED25519_SIG_LEN, D>(deserializer).map(Self)
-    }
-}
-
-/// 1184-byte NIST FIPS 203 ML-KEM-768 encapsulation key.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MlKem768EncapsulationKey(pub [u8; ML_KEM_768_EK_LEN]);
-
 impl MlKem768EncapsulationKey {
-    /// Constructs from raw 1184-byte encapsulation key.
-    #[inline]
-    pub const fn from_bytes(bytes: [u8; ML_KEM_768_EK_LEN]) -> Self {
-        Self(bytes)
-    }
-
-    /// Constructs from a byte slice, checking exact 1184-byte length.
-    pub fn from_slice(slice: &[u8]) -> Result<Self> {
-        let arr: [u8; ML_KEM_768_EK_LEN] = slice.try_into().map_err(|_| {
-            DagError::InvalidKey(format!(
-                "MlKem768EncapsulationKey must be {ML_KEM_768_EK_LEN} bytes, got {}",
-                slice.len()
-            ))
-        })?;
-        Ok(Self(arr))
-    }
-
-    /// Returns the underlying 1184-byte slice.
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8; ML_KEM_768_EK_LEN] {
-        &self.0
-    }
-
     /// Validates this encapsulation key against FIPS 203 (`aws-lc-rs` `EncapsulationKey::new`).
     pub fn validate(&self) -> Result<()> {
         validate_mlkem_ek(self)
-    }
-}
-
-impl AsRef<[u8]> for MlKem768EncapsulationKey {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for MlKem768EncapsulationKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "MlKem768EncapsulationKey({}..{}B)",
-            hex::encode(&self.0[..8]),
-            ML_KEM_768_EK_LEN
-        )
-    }
-}
-
-impl Serialize for MlKem768EncapsulationKey {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serialize_fixed_bytes(&self.0, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for MlKem768EncapsulationKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        deserialize_fixed_bytes::<ML_KEM_768_EK_LEN, D>(deserializer).map(Self)
     }
 }
 
@@ -311,6 +328,18 @@ impl SigAlg {
     }
 }
 
+impl CborField for SigAlg {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u16(self.as_u16()))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        Self::from_u16(expect_u16(value)?)
+    }
+}
+
 /// Per-key hybrid KEM wrapping algorithm tier (monotonically enforceable via `RaiseAlgFloor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u16)]
@@ -346,5 +375,17 @@ impl WrapAlg {
     #[inline]
     pub const fn is_implemented_v2_0(self) -> bool {
         matches!(self, Self::X25519MlKem768)
+    }
+}
+
+impl CborField for WrapAlg {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u16(self.as_u16()))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        Self::from_u16(expect_u16(value)?)
     }
 }

@@ -7,11 +7,8 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use url::Url;
-use zeroize::Zeroizing;
 
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
@@ -29,126 +26,10 @@ use crate::ops::{
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
-    ClientStore, InMemoryKeychain, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
+    ClientStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
+    open_hot_keychain, open_owner_vault,
 };
-
-
-#[derive(Debug)]
-struct SpyKeychain {
-    inner: InMemoryKeychain,
-    loaded_slots: Mutex<Vec<KeychainSlot>>,
-}
-
-impl SpyKeychain {
-    fn new() -> Self {
-        Self {
-            inner: InMemoryKeychain::new(),
-            loaded_slots: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn owner_key_loads(&self, group_id: GroupId) -> usize {
-        let target = KeychainSlot::owner_key(group_id);
-        self.loaded_slots
-            .lock()
-            .expect("spy mutex poisoned")
-            .iter()
-            .filter(|slot| *slot == &target)
-            .count()
-    }
-
-    fn reset_counts(&self) {
-        self.loaded_slots
-            .lock()
-            .expect("spy mutex poisoned")
-            .clear();
-    }
-}
-
-impl crate::state::HotKeychainStore for SpyKeychain {
-    fn store_hot_secret(
-        &self,
-        slot: &crate::state::HotKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> crate::Result<()> {
-        self.store_secret(
-            &crate::state::KeychainSlot::from_hot_slot(slot),
-            policy,
-            secret,
-        )
-    }
-
-    fn load_hot_secret(
-        &self,
-        slot: &crate::state::HotKeySlot,
-    ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-    }
-
-    fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-        self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-    }
-}
-
-impl crate::state::OwnerKeyVaultStore for SpyKeychain {
-    fn inspect_owner_state(
-        &self,
-        group_id: GroupId,
-    ) -> crate::Result<crate::state::OwnerVaultInspection> {
-        crate::state::inspect_owner_state_from_owner_slots(self, group_id)
-    }
-
-    fn try_load_unattended(
-        &self,
-        group_id: GroupId,
-    ) -> crate::Result<crate::state::OwnerKeyAccess> {
-        crate::state::try_load_unattended_from_owner_slots(self, group_id)
-    }
-
-    fn store_owner_secret(
-        &self,
-        slot: &crate::state::OwnerKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> crate::Result<()> {
-        self.store_secret(&slot.to_keychain_slot(), policy, secret)
-    }
-
-    fn load_owner_secret(
-        &self,
-        slot: &crate::state::OwnerKeySlot,
-    ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&slot.to_keychain_slot())
-    }
-
-    fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
-        self.delete_secret(&slot.to_keychain_slot())
-    }
-}
-
-impl KeychainStore for SpyKeychain {
-    fn store_secret(
-        &self,
-        slot: &KeychainSlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> crate::Result<()> {
-        self.inner.store_secret(slot, policy, secret)
-    }
-
-    fn load_secret(&self, slot: &KeychainSlot) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.loaded_slots
-            .lock()
-            .expect("spy mutex poisoned")
-            .push(slot.clone());
-        self.inner.load_secret(slot)
-    }
-
-    fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
-        self.inner.delete_secret(slot)
-    }
-}
+use hogman_test_support::{SpyHotKeychain, SpyOwnerVault};
 
 fn unique_tmp_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
@@ -163,7 +44,8 @@ struct OwnerSyncFixture {
     registry: MockRegistry,
     reg_url: Url,
     store: ClientStore,
-    spy: SpyKeychain,
+    hot: SpyHotKeychain,
+    owner: SpyOwnerVault,
     group_id: GroupId,
     sk_owner: Ed25519SecretKey,
     rec_ek: hogman_dag::HybridKemPublicKey,
@@ -181,7 +63,8 @@ impl OwnerSyncFixture {
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(root.join("owner")).unwrap();
-        let spy = SpyKeychain::new();
+        let hot = SpyHotKeychain::new();
+        let owner = SpyOwnerVault::new();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -189,23 +72,23 @@ impl OwnerSyncFixture {
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        store_owner_secret_key(&spy, group_id, &sk_owner).unwrap();
+        store_owner_secret_key(&owner, group_id, &sk_owner).unwrap();
 
         let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_owner_kem_keypair(&spy, group_id, &owner_kem).unwrap();
+        store_owner_kem_keypair(&owner, group_id, &owner_kem).unwrap();
         let owner_ek = owner_kem.public_key().unwrap();
         let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
 
-        let master_seed = load_or_init_master_seed(&spy).unwrap();
+        let master_seed = load_or_init_master_seed(&hot).unwrap();
         let sk_dev = derive_pen_transport_key(&master_seed, &group_id);
         let dev_pk = sk_dev.public_key();
         let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&spy, group_id, &dev_kem).unwrap();
+        store_device_hybrid_kem(&hot, group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
         let dev_pop = sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap();
 
         let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&spy, group_id, &gmk).unwrap();
+        store_pen_gmk(&hot, group_id, &gmk).unwrap();
         let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
         let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
         let rec_wrap = wrap_gmk(
@@ -319,7 +202,8 @@ impl OwnerSyncFixture {
             registry,
             reg_url,
             store,
-            spy,
+            hot,
+            owner,
             group_id,
             sk_owner,
             rec_ek: rec_bundle.ek_recovery,
@@ -340,7 +224,7 @@ impl OwnerSyncFixture {
 use crate::ops::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, load_verified_pen_gmk, sync_pen_once, unix_now_secs,
 };
-use crate::state::{AutoRenewGrantRecord, AutoRenewScope, open_device_keychains};
+use crate::state::{AutoRenewGrantRecord, AutoRenewScope};
 
 #[derive(Debug, Default, Clone, Copy)]
 struct ApproveCommitOptions {
@@ -365,31 +249,32 @@ impl LivePenFixture {
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&owner_dir).unwrap();
+        let hot = open_hot_keychain(&owner_dir).unwrap();
+        let owner = open_owner_vault(&owner_dir).unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &owner_sk.public_key(),
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(group_id),
+        owner
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(group_id),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 owner_sk.as_bytes(),
             )
             .unwrap();
 
-        let seed = load_or_init_master_seed(&keychain).unwrap();
+        let seed = load_or_init_master_seed(&hot).unwrap();
         let owner_dev_sk = derive_pen_transport_key(&seed, &group_id);
         let owner_dev_pk = owner_dev_sk.public_key();
         let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&keychain, group_id, &owner_kem).unwrap();
+        store_device_hybrid_kem(&hot, group_id, &owner_kem).unwrap();
         let owner_ek = owner_kem.public_key().unwrap();
         let owner_pop = sign_device_pop(&owner_dev_sk, &group_id, &owner_ek).unwrap();
 
         let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&keychain, group_id, &gmk).unwrap();
+        store_pen_gmk(&hot, group_id, &gmk).unwrap();
         let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
         let dev_wrap = wrap_gmk(&gmk, &owner_ek, &group_id, 1, 1, &owner_dev_pk).unwrap();
         let rec_wrap = wrap_gmk(
@@ -403,7 +288,7 @@ impl LivePenFixture {
         .unwrap();
 
         let owner_kem_for_pen = HybridKemKeyPair::generate().unwrap();
-        store_owner_kem_keypair(&keychain, group_id, &owner_kem_for_pen).unwrap();
+        store_owner_kem_keypair(&owner, group_id, &owner_kem_for_pen).unwrap();
         let owner_pen_ek = owner_kem_for_pen.public_key().unwrap();
         let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_pen_ek).unwrap();
 
@@ -514,20 +399,21 @@ impl LivePenFixture {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = open_device_keychains(&self.owner_dir).unwrap();
+        let owner_hot = open_hot_keychain(&self.owner_dir).unwrap();
         let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
         let mut state = owner_store
             .load_pen_authority_log(&self.group_id)
             .unwrap()
             .unwrap();
-        let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+        let gmk = load_verified_pen_gmk(&owner_hot, &state).unwrap();
 
-        let dev_kc = open_device_keychains(&dev_dir).unwrap();
-        let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
+        let dev_hot = open_hot_keychain(&dev_dir).unwrap();
+        let dev_owner = open_owner_vault(&dev_dir).unwrap();
+        let dev_seed = load_or_init_master_seed(&dev_hot).unwrap();
         let dev_sk = derive_pen_transport_key(&dev_seed, &self.group_id);
         let dev_pk = dev_sk.public_key();
         let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
+        store_device_hybrid_kem(&dev_hot, self.group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
         let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
         let wrap = wrap_gmk(
@@ -672,7 +558,15 @@ impl LivePenFixture {
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
 
-        sync_pen_once(&mut dev_store, &dev_kc, "myfarm", None, false, true)
+        sync_pen_once(
+            &mut dev_store,
+            &dev_hot,
+            &dev_owner,
+            "myfarm",
+            None,
+            false,
+            true,
+        )
             .await
             .unwrap();
 
@@ -723,9 +617,10 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
         .await;
 
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = open_device_keychains(&host_dir).unwrap();
+    let host_kc = open_hot_keychain(&host_dir).unwrap();
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = open_device_keychains(&member_dir).unwrap();
+    let member_hot = open_hot_keychain(&member_dir).unwrap();
+    let member_owner = open_owner_vault(&member_dir).unwrap();
     let pen_target = crate::ops::parse_pen_target("myfarm").unwrap();
 
     // 1. Publish Web share `webapp` into shares.json + SignedHostShares.
@@ -887,9 +782,17 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
     // 6. Member syncs -> discovers `tickets` ONLY in `resolve_effective_stream_services`,
     //    and ONLY `docs` + `webapp` in `list_effective_shares`, `pinned_share_hosts`, and
     //    browser extension `NativeHostSnapshot` (`RT-4`)!
-    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
-        .await
-        .expect("member sync");
+    sync_pen_once(
+        &mut member_store,
+        &member_hot,
+        &member_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("member sync");
     let member_rec = member_store.get_pen(&fx.group_id).unwrap().clone();
     let member_state = member_store
         .load_pen_authority_log(&fx.group_id)
@@ -945,9 +848,17 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
     assert_eq!(rem_st.shares_seq, 4);
     assert!(!default_streams_file_path(&host_dir, &fx.group_id).exists());
 
-    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
-        .await
-        .expect("member sync after stream removal");
+    sync_pen_once(
+        &mut member_store,
+        &member_hot,
+        &member_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("member sync after stream removal");
     let member_rec2 = member_store.get_pen(&fx.group_id).unwrap().clone();
     let member_state2 = member_store
         .load_pen_authority_log(&fx.group_id)
@@ -1021,7 +932,7 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
         resolve_effective_connect_services, resolve_effective_pen_shares,
         save_local_shares_file, sync_pen_once, unix_now_secs,
     };
-    use crate::state::open_device_keychains;
+    use crate::state::{open_hot_keychain, open_owner_vault};
 
     let mut fx = OwnerSyncFixture::setup().await;
     let now = unix_now_secs();
@@ -1033,12 +944,13 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     std::fs::create_dir_all(&peer_d_dir).unwrap();
 
     // Host B uses real on-disk HotKeychain (ZERO owner key!).
-    let host_b_kc = open_device_keychains(&host_b_dir).unwrap();
-    let host_b_seed = load_or_init_master_seed(&host_b_kc).unwrap();
+    let host_b_hot = open_hot_keychain(&host_b_dir).unwrap();
+    let host_b_owner = open_owner_vault(&host_b_dir).unwrap();
+    let host_b_seed = load_or_init_master_seed(&host_b_hot).unwrap();
     let host_b_sk = derive_pen_transport_key(&host_b_seed, &fx.group_id);
     let host_b_pk = host_b_sk.public_key();
     let host_b_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&host_b_kc, fx.group_id, &host_b_kem).unwrap();
+    store_device_hybrid_kem(&host_b_hot, fx.group_id, &host_b_kem).unwrap();
     let host_b_ek = host_b_kem.public_key().unwrap();
 
     let victim_sk = Ed25519SecretKey::generate().unwrap();
@@ -1046,12 +958,13 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     let victim_kem = HybridKemKeyPair::generate().unwrap();
     let victim_ek = victim_kem.public_key().unwrap();
 
-    let peer_d_kc = SpyKeychain::new();
-    let peer_d_seed = load_or_init_master_seed(&peer_d_kc).unwrap();
+    let peer_d_hot = SpyHotKeychain::new();
+    let peer_d_owner = SpyOwnerVault::new();
+    let peer_d_seed = load_or_init_master_seed(&peer_d_hot).unwrap();
     let peer_d_sk = derive_pen_transport_key(&peer_d_seed, &fx.group_id);
     let peer_d_pk = peer_d_sk.public_key();
     let peer_d_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&peer_d_kc, fx.group_id, &peer_d_kem).unwrap();
+    store_device_hybrid_kem(&peer_d_hot, fx.group_id, &peer_d_kem).unwrap();
     let peer_d_ek = peer_d_kem.public_key().unwrap();
 
     for (dev_sk, dev_ek, is_host, handle, dev_name) in [
@@ -1153,7 +1066,7 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     host_b_rec.is_host = true;
     host_b_store.upsert_pen(host_b_rec).unwrap();
     host_b_store.save_pen_authority_log(&fx.state).unwrap();
-    store_pen_gmk(&host_b_kc, fx.group_id, &fx.gmk).unwrap();
+    store_pen_gmk(&host_b_hot, fx.group_id, &fx.gmk).unwrap();
 
     let mut peer_d_store = ClientStore::open(peer_d_dir.clone()).unwrap();
     let peer_d_rec = PenClientRecord::new_active(
@@ -1175,7 +1088,7 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     );
     peer_d_store.upsert_pen(peer_d_rec).unwrap();
     peer_d_store.save_pen_authority_log(&fx.state).unwrap();
-    store_pen_gmk(&peer_d_kc, fx.group_id, &fx.gmk).unwrap();
+    store_pen_gmk(&peer_d_hot, fx.group_id, &fx.gmk).unwrap();
 
     // Populate Host B's local `shares.json` + `streams.json` and pre-publish epoch 1.
     let shares_file = LocalSharesFile::new(
@@ -1210,7 +1123,15 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
         .unwrap();
 
     // Initial epoch-1 publish so epoch-1 baseline is clean before starting DaemonRuntime.
-    let _ = sync_pen_once(&mut host_b_store, &host_b_kc, "g5pen", None, false, true)
+    let _ = sync_pen_once(
+        &mut host_b_store,
+        &host_b_hot,
+        &host_b_owner,
+        "g5pen",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     let baseline_puts = fx.registry.put_host_shares_attempts(fx.group_id);
@@ -1311,7 +1232,15 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     );
 
     // Peer D syncs and discovers BOTH `dash` (Web) and `rpc` (Stream) automatically!
-    sync_pen_once(&mut peer_d_store, &peer_d_kc, "g5pen", None, false, true)
+    sync_pen_once(
+        &mut peer_d_store,
+        &peer_d_hot,
+        &peer_d_owner,
+        "g5pen",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     let d_state = peer_d_store

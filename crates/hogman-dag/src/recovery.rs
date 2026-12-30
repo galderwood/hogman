@@ -14,13 +14,9 @@ use std::fmt;
 use bip39::{Language, Mnemonic};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ciborium::Value;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, expect_bytes, expect_fixed_bytes,
-};
 use crate::crypto::{
     Ed25519PublicKey, Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, HybridKemPublicKey,
     WrapAlg, random_bytes, unwrap_gmk,
@@ -237,34 +233,22 @@ mod nonce_serde_owned {
     }
 }
 
-impl CanonicalCbor for EncryptedRecoveryDk {
-    fn to_cbor_value(&self) -> Result<Value> {
+impl EncryptedRecoveryDk {
+    fn validate_ciphertext_len(&self) -> Result<()> {
         if self.ciphertext.len() != RECOVERY_DK_CIPHERTEXT_LEN {
             return Err(DagError::InvalidRecovery(format!(
                 "enc_dk_recovery ciphertext must be {RECOVERY_DK_CIPHERTEXT_LEN} bytes, got {}",
                 self.ciphertext.len()
             )));
         }
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.nonce.as_slice()))
-            .insert(1, cbor_bytes(self.ciphertext.as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let nonce = expect_fixed_bytes::<XCHACHA20_NONCE_LEN>(r.take_required(0)?)?;
-        let ciphertext = expect_bytes(r.take_required(1)?)?.to_vec();
-        r.finish()?;
-        if ciphertext.len() != RECOVERY_DK_CIPHERTEXT_LEN {
-            return Err(DagError::InvalidRecovery(format!(
-                "enc_dk_recovery ciphertext must be {RECOVERY_DK_CIPHERTEXT_LEN} bytes, got {}",
-                ciphertext.len()
-            )));
-        }
-        Ok(Self { nonce, ciphertext })
+        Ok(())
     }
 }
+
+crate::cbor_map!(EncryptedRecoveryDk, validate = Self::validate_ciphertext_len {
+    0 => nonce,
+    1 => ciphertext,
+});
 
 fn recovery_dk_aad(
     group_id: &GroupId,

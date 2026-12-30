@@ -52,7 +52,7 @@ pub use fs_helpers::{
 pub use fs_helpers::{current_effective_uid, unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 #[cfg(target_os = "linux")]
 pub use fs_helpers::unix_o_path;
-pub use lock::{LockMode, STALE_LOCK_TIMEOUT, StorageLockGuard, is_lock_unsupported};
+pub use lock::StorageLockGuard;
 pub use types::{
     CertMetadata, DEFAULT_RETRY_BACKOFF_SECS, RetryEntry, RetryStateFile, StoragePersistenceStatus,
     StoredAccount, StoredCertificate,
@@ -98,8 +98,6 @@ struct CertBundleFileRef<'a> {
 pub struct AcmeStorage {
     root_dir: PathBuf,
     persistence_status: StoragePersistenceStatus,
-    lock_mode: LockMode,
-    stale_lock_timeout: Duration,
     clock: ClockFn,
 }
 
@@ -108,8 +106,6 @@ impl fmt::Debug for AcmeStorage {
         f.debug_struct("AcmeStorage")
             .field("root_dir", &self.root_dir)
             .field("persistence_status", &self.persistence_status)
-            .field("lock_mode", &self.lock_mode)
-            .field("stale_lock_timeout", &self.stale_lock_timeout)
             .finish()
     }
 }
@@ -119,21 +115,13 @@ impl AcmeStorage {
     /// checking whether `root_dir` sits on an ephemeral filesystem (`tmpfs`/`ramfs`)
     /// and logging a warning if so.
     pub fn open(root_dir: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_options(
-            root_dir,
-            LockMode::Auto,
-            STALE_LOCK_TIMEOUT,
-            Arc::new(system_unix_secs),
-            None,
-        )
+        Self::open_with_options(root_dir, Arc::new(system_unix_secs), None)
     }
 
-    /// Opens storage with configurable lock mode, stale-lock timeout, clock, and optional
-    /// ephemeral-warning callback (useful for diagnostics and tests).
+    /// Opens storage with a custom clock and optional ephemeral-filesystem override
+    /// (useful for diagnostics and deterministic tests).
     pub fn open_with_options(
         root_dir: impl Into<PathBuf>,
-        lock_mode: LockMode,
-        stale_lock_timeout: Duration,
         clock: ClockFn,
         ephemeral_override: Option<StoragePersistenceStatus>,
     ) -> Result<Self> {
@@ -155,8 +143,6 @@ impl AcmeStorage {
         Ok(Self {
             root_dir,
             persistence_status,
-            lock_mode,
-            stale_lock_timeout,
             clock,
         })
     }

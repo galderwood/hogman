@@ -1,4 +1,3 @@
-use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::directory::{
@@ -8,11 +7,8 @@ use super::directory::{
 use super::keys::Ed25519SecretKey;
 use super::types::{Ed25519PublicKey, Ed25519Signature, GroupId};
 use super::wrap::Gmk;
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u64, expect_fixed_bytes,
-    expect_u64,
-};
-use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result};
+use crate::cbor::CanonicalCbor;
+use crate::{DagError, Result};
 
 /// Unsigned canonical body of an out-of-log owner-signed directory snapshot.
 ///
@@ -45,47 +41,25 @@ impl DirectorySnapshotBody {
     }
 }
 
-impl CanonicalCbor for DirectorySnapshotBody {
-    fn to_cbor_value(&self) -> Result<Value> {
+impl DirectorySnapshotBody {
+    fn validate_dir_seq(&self) -> Result<()> {
         if self.dir_seq == 0 {
             return Err(DagError::CanonicalCbor(
                 "DirectorySnapshotBody dir_seq must be >= 1".to_owned(),
             ));
         }
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(1, cbor_u64(self.owner_epoch))
-            .insert(2, cbor_u64(self.gmk_epoch))
-            .insert(3, cbor_u64(self.dir_seq))
-            .insert(4, cbor_bytes(self.author.as_bytes().as_slice()))
-            .insert(5, self.directory.to_cbor_value()?);
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
-        let owner_epoch = expect_u64(r.take_required(1)?)?;
-        let gmk_epoch = expect_u64(r.take_required(2)?)?;
-        let dir_seq = expect_u64(r.take_required(3)?)?;
-        if dir_seq == 0 {
-            return Err(DagError::CanonicalCbor(
-                "DirectorySnapshotBody dir_seq must be >= 1".to_owned(),
-            ));
-        }
-        let author = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(4)?)?);
-        let directory = EncryptedDirectory::from_cbor_value(r.take_required(5)?)?;
-        r.finish()?;
-        Ok(Self {
-            group_id,
-            owner_epoch,
-            gmk_epoch,
-            dir_seq,
-            author,
-            directory,
-        })
+        Ok(())
     }
 }
+
+crate::cbor_map!(DirectorySnapshotBody, validate = Self::validate_dir_seq {
+    0 => group_id,
+    1 => owner_epoch,
+    2 => gmk_epoch,
+    3 => dir_seq,
+    4 => author,
+    5 => directory,
+});
 
 /// Owner-signed out-of-log encrypted pen directory snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,20 +167,7 @@ impl SignedDirectorySnapshot {
     }
 }
 
-impl CanonicalCbor for SignedDirectorySnapshot {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, self.body.to_cbor_value()?)
-            .insert(1, cbor_bytes(self.signature.as_bytes().as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let body = DirectorySnapshotBody::from_cbor_value(r.take_required(0)?)?;
-        let signature =
-            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(1)?)?);
-        r.finish()?;
-        Ok(Self { body, signature })
-    }
-}
+crate::cbor_map!(SignedDirectorySnapshot {
+    0 => body,
+    1 => signature,
+});

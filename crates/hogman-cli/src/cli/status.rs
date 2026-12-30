@@ -1255,7 +1255,10 @@ mod tests {
     };
     use url::Url;
 
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains};
+    use crate::state::{
+        HotKeySlot, HotKeychainStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore,
+        open_hot_keychain, open_owner_vault,
+    };
 
     struct TempDirGuard(PathBuf);
 
@@ -1326,7 +1329,8 @@ mod tests {
         let work = TempDirGuard::new("secrets");
         let state_dir = work.path().join("state");
         let mut store = ClientStore::open(state_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&state_dir).unwrap();
+        let hot = open_hot_keychain(&state_dir).unwrap();
+        let owner = open_owner_vault(&state_dir).unwrap();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1343,16 +1347,16 @@ mod tests {
         let gmk = Gmk::generate().unwrap();
         let now = crate::ops::unix_now_secs();
 
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(gid),
+        owner
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(gid),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 sk_owner.as_bytes(),
             )
             .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::pen_gmk(gid),
+        hot
+            .store_hot_secret(
+                &HotKeySlot::PenGmk(gid),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 gmk.as_bytes(),
             )
@@ -1680,7 +1684,7 @@ mod tests {
         let work = TempDirGuard::new("staged");
         let state_dir = work.path().join("state");
         let mut store = ClientStore::open(state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&state_dir).unwrap();
+        let kc = open_owner_vault(&state_dir).unwrap();
 
         let gid = GroupId::generate().unwrap();
         let pk = hogman_dag::Ed25519SecretKey::generate()
@@ -1784,7 +1788,7 @@ mod tests {
 
         let sk_path = keys_dir.join(format!(
             "{}.key",
-            KeychainSlot::pending_owner_key(gid).slot_id()
+            OwnerKeySlot::PendingOwnerSigningKey(gid).slot_id()
         ));
         std::fs::write(&sk_path, [0xde, 0xad]).unwrap();
         #[cfg(unix)]
@@ -1797,7 +1801,7 @@ mod tests {
         {
             let kem_path = keys_dir.join(format!(
                 "{}.key",
-                KeychainSlot::pending_owner_kem_key(gid).slot_id()
+                OwnerKeySlot::PendingOwnerHybridKem(gid).slot_id()
             ));
             let target = state_dir.join("missing-target");
             std::os::unix::fs::symlink(&target, &kem_path).unwrap();
@@ -1867,8 +1871,10 @@ mod tests {
 
         let log_path = store.authority_log_path(&gid);
         std::fs::write(&log_path, b"not-valid-cbor").unwrap();
-        let owner_key_path =
-            keys_dir.join(format!("{}.key", KeychainSlot::owner_key(gid).slot_id()));
+        let owner_key_path = keys_dir.join(format!(
+            "{}.key",
+            OwnerKeySlot::OwnerSigningKey(gid).slot_id()
+        ));
         std::fs::write(&owner_key_path, [0x11, 0x22, 0x33]).unwrap();
         #[cfg(unix)]
         {

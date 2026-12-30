@@ -27,8 +27,8 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    open_device_keychains, PenClientRecord,
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, OwnerKeySlot,
+    OwnerKeyVaultStore, PenClientRecord, open_hot_keychain, open_owner_vault,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -71,31 +71,32 @@ impl LivePenFixture {
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&owner_dir).unwrap();
+        let hot = open_hot_keychain(&owner_dir).unwrap();
+        let owner = open_owner_vault(&owner_dir).unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &owner_sk.public_key(),
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(group_id),
+        owner
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(group_id),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 owner_sk.as_bytes(),
             )
             .unwrap();
 
-        let seed = load_or_init_master_seed(&keychain).unwrap();
+        let seed = load_or_init_master_seed(&hot).unwrap();
         let owner_dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
         let owner_dev_pk = owner_dev_sk.public_key();
         let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&keychain, group_id, &owner_kem).unwrap();
+        store_device_hybrid_kem(&hot, group_id, &owner_kem).unwrap();
         let owner_ek = owner_kem.public_key().unwrap();
         let owner_pop = sign_device_pop(&owner_dev_sk, &group_id, &owner_ek).unwrap();
 
         let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&keychain, group_id, &gmk).unwrap();
+        store_pen_gmk(&hot, group_id, &gmk).unwrap();
         let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
         let dev_wrap = wrap_gmk(&gmk, &owner_ek, &group_id, 1, 1, &owner_dev_pk).unwrap();
         let rec_wrap = wrap_gmk(
@@ -109,7 +110,7 @@ impl LivePenFixture {
         .unwrap();
 
         let owner_kem_for_pen = HybridKemKeyPair::generate().unwrap();
-        store_owner_kem_keypair(&keychain, group_id, &owner_kem_for_pen).unwrap();
+        store_owner_kem_keypair(&owner, group_id, &owner_kem_for_pen).unwrap();
         let owner_pen_ek = owner_kem_for_pen.public_key().unwrap();
         let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_pen_ek).unwrap();
 
@@ -225,20 +226,21 @@ impl LivePenFixture {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = open_device_keychains(&self.owner_dir).unwrap();
+        let owner_hot = open_hot_keychain(&self.owner_dir).unwrap();
         let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
         let mut state = owner_store
             .load_pen_authority_log(&self.group_id)
             .unwrap()
             .unwrap();
-        let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+        let gmk = load_verified_pen_gmk(&owner_hot, &state).unwrap();
 
-        let dev_kc = open_device_keychains(&dev_dir).unwrap();
-        let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
+        let dev_hot = open_hot_keychain(&dev_dir).unwrap();
+        let dev_owner = open_owner_vault(&dev_dir).unwrap();
+        let dev_seed = load_or_init_master_seed(&dev_hot).unwrap();
         let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &self.group_id);
         let dev_pk = dev_sk.public_key();
         let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
+        store_device_hybrid_kem(&dev_hot, self.group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
         let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
         let wrap = wrap_gmk(
@@ -387,7 +389,15 @@ impl LivePenFixture {
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
 
-        sync_pen_once(&mut dev_store, &dev_kc, "myfarm", None, false, true)
+        sync_pen_once(
+            &mut dev_store,
+            &dev_hot,
+            &dev_owner,
+            "myfarm",
+            None,
+            false,
+            true,
+        )
             .await
             .unwrap();
 
@@ -805,10 +815,11 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
 
     // 1. Personal device (owner_dir has is_host=false) MUST be rejected from publish_host_share!
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
     let personal_err = publish_host_share(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
         PublishHostShareRequest {
             pen_target: parse_pen_target("myfarm").unwrap(),
             slug: "bad".to_owned(),
@@ -836,7 +847,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     // 2. Server publishes a Web share, a Folder share (cross-platform Unix+Windows `#6472`),
     //    and a UDP listener (`streams.json` v2 -> `HostShareKind::Game`).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
-    let srv_kc = open_device_keychains(&server_dir).unwrap();
+    let srv_kc = open_hot_keychain(&server_dir).unwrap();
     let web_out = publish_host_share(
         &mut srv_store,
         &srv_kc,
@@ -904,7 +915,15 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     assert_eq!(game_out.service, "minecraft");
 
     // 3. Owner syncs -> receives verified SignedHostShares, pins host, and resolves UDP listener!
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     let owner_rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
@@ -950,9 +969,17 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     assert_eq!(rm.shares_seq, 4);
     assert!(rm.registry_synced);
 
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let owner_rec2 = owner_store.get_pen(&fx.group_id).unwrap().clone();
     let state2 = owner_store
         .load_pen_authority_log(&fx.group_id)
@@ -1249,7 +1276,7 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
         )
         .await;
     let mut srv_store = ClientStore::open(srv_dir.clone()).unwrap();
-    let srv_kc = open_device_keychains(&srv_dir).unwrap();
+    let srv_kc = open_hot_keychain(&srv_dir).unwrap();
 
     for bad_root in [
         srv_dir.clone(),
@@ -1332,7 +1359,8 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
         .await;
 
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
 
     // Manually commit ONLY `SetDeviceHost(true)` without `IssueCertGrant` (half-failure!).
     let mut state = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
@@ -1370,9 +1398,12 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
     let seq_after_half_fail = state.head_seq();
 
     // Retry `server_enable`: MUST skip SetDeviceHost(true) and issue ONLY the missing 90-day grant!
-    let retry_out = crate::ops::server_enable(&mut store, &kc, "myfarm", dev_pk, false, true)
-        .await
-        .expect("S7: retrying server_enable after half-failure must issue missing Root-Pen grant");
+    let retry_out =
+        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, false, true)
+            .await
+            .expect(
+                "S7: retrying server_enable after half-failure must issue missing Root-Pen grant",
+            );
     assert_eq!(retry_out.set_host_seq, seq_after_half_fail);
     assert_eq!(retry_out.cert_grant_seq, seq_after_half_fail + 1);
     assert!(retry_out.auto_renew_enabled);
@@ -1398,7 +1429,8 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
     );
 
     // Calling `server_enable` again when BOTH `is_host` AND valid Root-Pen grant exist must report already enabled!
-    let already_err = crate::ops::server_enable(&mut store, &kc, "myfarm", dev_pk, false, true)
+    let already_err =
+        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, false, true)
         .await
         .expect_err(
             "server_enable with active host + valid Root-Pen grant must report already enabled",
@@ -1500,7 +1532,8 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
+    let hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner = open_owner_vault(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
@@ -1508,23 +1541,24 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     )
     .unwrap();
     let phrase = rec_bundle.phrase.clone();
-    kc.store_secret(
-        &KeychainSlot::owner_key(group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        owner_sk.as_bytes(),
-    )
-    .unwrap();
-    let seed = load_or_init_master_seed(&kc).unwrap();
+    owner
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            owner_sk.as_bytes(),
+        )
+        .unwrap();
+    let seed = load_or_init_master_seed(&hot).unwrap();
     let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
     let dev_pk = dev_sk.public_key();
     let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
+    store_device_hybrid_kem(&hot, group_id, &dev_kem).unwrap();
     let dev_ek = dev_kem.public_key().unwrap();
     let dev_pop = sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
-    store_pen_gmk(&kc, group_id, &gmk).unwrap();
+    store_pen_gmk(&hot, group_id, &gmk).unwrap();
     let owner_kem = HybridKemKeyPair::generate().unwrap();
-    store_owner_kem_keypair(&kc, group_id, &owner_kem).unwrap();
+    store_owner_kem_keypair(&owner, group_id, &owner_kem).unwrap();
     let orig_owner_ek_hash =
         hogman_dag::compute_owner_ek_hash(&owner_kem.public_key().unwrap()).unwrap();
     let mut dir = DirectorySnapshot {
@@ -1646,7 +1680,8 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
 
     let fail_err = crate::ops::recover_rotate_owner(
         &mut store,
-        &kc,
+        &hot,
+        &owner,
         "recpen",
         &phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -1660,26 +1695,27 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
 
     // Active owner_key and owner_kem_key MUST be completely untouched!
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         owner_sk.public_key(),
         "active owner_key must NOT be overwritten before RotateOwner is accepted"
     );
-    let active_kem_after_fail = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
+    let active_kem_after_fail = crate::ops::load_owner_kem_keypair(&owner, group_id).unwrap();
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(&active_kem_after_fail.public_key().unwrap()).unwrap(),
         orig_owner_ek_hash,
         "active owner_kem_key must NOT be overwritten before RotateOwner is accepted"
     );
     assert!(
-        kc.load_secret(&KeychainSlot::pending_owner_key(group_id))
+        owner
+            .load_owner_secret(&OwnerKeySlot::PendingOwnerSigningKey(group_id))
             .unwrap()
             .is_some(),
         "pending_owner_key must be staged before POST"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_some(),
         "pending_owner_kem_key must be staged before POST"
@@ -1689,7 +1725,8 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     fault_on.store(false, Ordering::SeqCst);
     let rec_out = crate::ops::recover_rotate_owner(
         &mut store,
-        &kc,
+        &hot,
+        &owner,
         "recpen",
         &phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -1701,23 +1738,24 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     .expect("RotateOwner must succeed once registry is reachable");
     assert_eq!(rec_out.new_owner_epoch, 2);
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         rec_out.pk_owner_new
     );
-    let promoted_kem = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
+    let promoted_kem = crate::ops::load_owner_kem_keypair(&owner, group_id).unwrap();
     let reg_st = registry.authority_state(group_id).unwrap();
     let promoted_hash =
         hogman_dag::compute_owner_ek_hash(&promoted_kem.public_key().unwrap()).unwrap();
     assert_eq!(reg_st.owner_ek_hash(), Some(&promoted_hash));
     assert!(
-        kc.load_secret(&KeychainSlot::pending_owner_key(group_id))
+        owner
+            .load_owner_secret(&OwnerKeySlot::PendingOwnerSigningKey(group_id))
             .unwrap()
             .is_none()
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none()
     );
@@ -1744,8 +1782,9 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
     // Sync alice initially.
     {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
-        let kc = open_device_keychains(&alice_dir).unwrap();
-        let _ = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
+        let hot = open_hot_keychain(&alice_dir).unwrap();
+        let owner = open_owner_vault(&alice_dir).unwrap();
+        let _ = sync_pen_once(&mut s, &hot, &owner, "myfarm", None, false, true)
             .await
             .unwrap();
     }
@@ -1764,8 +1803,9 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
     // Owner kicks alice.
     {
         let mut os = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let okc = open_device_keychains(&fx.owner_dir).unwrap();
-        let _ = crate::ops::kick_devices(&mut os, &okc, "myfarm", &[alice_pk], true)
+        let ohot = open_hot_keychain(&fx.owner_dir).unwrap();
+        let oowner = open_owner_vault(&fx.owner_dir).unwrap();
+        let _ = crate::ops::kick_devices(&mut os, &ohot, &oowner, "myfarm", &[alice_pk], true)
             .await
             .unwrap();
     }
@@ -1781,8 +1821,9 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
         let verified_st = s.verify_and_sync_entries(&fx.group_id, entries).unwrap();
         s.save_pen_authority_log(&verified_st).unwrap();
-        let kc = open_device_keychains(&alice_dir).unwrap();
-        let out = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
+        let hot = open_hot_keychain(&alice_dir).unwrap();
+        let owner = open_owner_vault(&alice_dir).unwrap();
+        let out = sync_pen_once(&mut s, &hot, &owner, "myfarm", None, false, true)
             .await
             .unwrap();
         assert!(out.layer0_revocation_confirmed);
@@ -1839,28 +1880,29 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
 
     // Bootstrap pen with known RecoveryBundle so we can test RotateOwner after Frozen too!
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
         WrapAlg::X25519MlKem768,
     )
     .unwrap();
-    owner_kc
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
+    owner_vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             owner_sk.as_bytes(),
         )
         .unwrap();
-    let owner_seed = load_or_init_master_seed(&owner_kc).unwrap();
+    let owner_seed = load_or_init_master_seed(&owner_hot).unwrap();
     let owner_dev_sk = hogman_dag::derive_pen_transport_key(&owner_seed, &group_id);
     let owner_dev_pk = owner_dev_sk.public_key();
     let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&owner_kc, group_id, &owner_dev_kem).unwrap();
+    store_device_hybrid_kem(&owner_hot, group_id, &owner_dev_kem).unwrap();
     let owner_dev_ek = owner_dev_kem.public_key().unwrap();
     let gmk1 = Gmk::generate().unwrap();
-    store_pen_gmk(&owner_kc, group_id, &gmk1).unwrap();
+    store_pen_gmk(&owner_hot, group_id, &gmk1).unwrap();
 
     let mut dir1 = DirectorySnapshot {
         pen_name: "N4 Pen".to_owned(),
@@ -1933,12 +1975,13 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
 
     // Add alice1 (seq=2) and publish dir_seq=1 containing {owner, alice1}.
     let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let alice1_kc = open_device_keychains(&alice1_dir).unwrap();
-    let alice1_seed = load_or_init_master_seed(&alice1_kc).unwrap();
+    let alice1_hot = open_hot_keychain(&alice1_dir).unwrap();
+    let alice1_owner = open_owner_vault(&alice1_dir).unwrap();
+    let alice1_seed = load_or_init_master_seed(&alice1_hot).unwrap();
     let alice1_sk = hogman_dag::derive_pen_transport_key(&alice1_seed, &group_id);
     let alice1_pk = alice1_sk.public_key();
     let alice1_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&alice1_kc, group_id, &alice1_kem).unwrap();
+    store_device_hybrid_kem(&alice1_hot, group_id, &alice1_kem).unwrap();
     let alice1_ek = alice1_kem.public_key().unwrap();
     let add_a1 = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -1997,7 +2040,15 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
     alice1_store.upsert_pen(alice1_pin).unwrap();
 
     // Baseline sync for alice1: seeds `notified_member_devices = {alice1}` with 0 notices.
-    let base_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
+    let base_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     assert!(base_out.pending_notices.is_empty());
@@ -2032,7 +2083,15 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
 
     // Sync #1 while log is 1 entry behind: directory saved with alice2_pk, ZERO notice yet,
     // and alice2_pk is NOT recorded in `notified_member_devices`!
-    let behind_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
+    let behind_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     assert!(
@@ -2084,7 +2143,15 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         .unwrap();
 
     // Sync #2: log caught up -> MUST detect and enqueue NewMemberDevice for alice2_pk!
-    let caught_up_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
+    let caught_up_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     assert_eq!(
@@ -2264,7 +2331,15 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         .unwrap();
 
     // Sync alice1 after Frozen recovery: MUST detect ONLY `alice3_pk` (not already-notified `alice2_pk`)!
-    let recovered_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
+    let recovered_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     assert_eq!(recovered_out.owner_epoch, 2);
@@ -2302,7 +2377,8 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
+    let hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner = open_owner_vault(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
@@ -2310,25 +2386,26 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     )
     .unwrap();
     let phrase = rec_bundle.phrase.clone();
-    kc.store_secret(
-        &KeychainSlot::owner_key(group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        owner_sk.as_bytes(),
-    )
-    .unwrap();
+    owner
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            owner_sk.as_bytes(),
+        )
+        .unwrap();
     let owner_kem = HybridKemKeyPair::generate().unwrap();
-    store_owner_kem_keypair(&kc, group_id, &owner_kem).unwrap();
+    store_owner_kem_keypair(&owner, group_id, &owner_kem).unwrap();
     let owner_ek = owner_kem.public_key().unwrap();
     let orig_owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_ek).unwrap();
 
-    let seed = load_or_init_master_seed(&kc).unwrap();
+    let seed = load_or_init_master_seed(&hot).unwrap();
     let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
     let dev_pk = dev_sk.public_key();
     let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
+    store_device_hybrid_kem(&hot, group_id, &dev_kem).unwrap();
     let dev_ek = dev_kem.public_key().unwrap();
     let gmk = Gmk::generate().unwrap();
-    store_pen_gmk(&kc, group_id, &gmk).unwrap();
+    store_pen_gmk(&hot, group_id, &gmk).unwrap();
 
     let mut dir = DirectorySnapshot {
         pen_name: "N5 Pen".to_owned(),
@@ -2499,7 +2576,8 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     // 1. Run `recover_rotate_owner` -> registry commits epoch 2, client sees dropped HTTP error!
     let _drop_err = crate::ops::recover_rotate_owner(
         &mut store,
-        &kc,
+        &hot,
+        &owner,
         "n5pen",
         &phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -2518,19 +2596,20 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         .owner_ek_hash()
         .expect("RotateOwner committed owner_ek_hash");
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         owner_sk.public_key(),
         "active owner_key must still be epoch 1 before sync promotion"
     );
-    let (staged_sk_epoch, staged_sk) = crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
-        .unwrap()
-        .expect("pending_owner_key must be staged");
+    let (staged_sk_epoch, staged_sk) =
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
+            .unwrap()
+            .expect("pending_owner_key must be staged");
     assert_eq!(staged_sk_epoch, 2);
     assert_eq!(staged_sk.public_key(), expected_new_pk);
     let (staged_kem_epoch, _staged_kem) =
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .expect("pending_owner_kem_key must be staged");
     assert_eq!(staged_kem_epoch, 2);
@@ -2543,31 +2622,31 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
             Ok(())
         })
         .unwrap();
-    let sync_out = sync_pen_once(&mut store, &kc, "n5pen", None, false, true)
+    let sync_out = sync_pen_once(&mut store, &hot, &owner, "n5pen", None, false, true)
         .await
         .expect("sync after dropped RotateOwner response must succeed");
     assert_eq!(sync_out.owner_epoch, 2);
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         expected_new_pk,
         "N5: sync must promote pending_owner_key -> owner_key"
     );
-    let promoted_kem = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
+    let promoted_kem = crate::ops::load_owner_kem_keypair(&owner, group_id).unwrap();
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(&promoted_kem.public_key().unwrap()).unwrap(),
         expected_new_ek_hash,
         "N5: sync must promote pending_owner_kem_key -> owner_kem_key"
     );
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: pending_owner_key must be cleared after promotion"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: pending_owner_kem_key must be cleared after promotion"
@@ -2576,19 +2655,19 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     // 3. Definitively stale pending keys (mismatched with active epoch 2) are deleted on sync!
     let stale_sk = Ed25519SecretKey::generate().unwrap();
     let stale_kem = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_secret_key(&kc, group_id, 2, &stale_sk).unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 2, &stale_kem).unwrap();
-    let _ = sync_pen_once(&mut store, &kc, "n5pen", None, false, true)
+    crate::ops::store_pending_owner_secret_key(&owner, group_id, 2, &stale_sk).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 2, &stale_kem).unwrap();
+    let _ = sync_pen_once(&mut store, &hot, &owner, "n5pen", None, false, true)
         .await
         .unwrap();
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: stale pending_owner_key must be deleted when active owner_key already matches state"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: stale pending_owner_kem_key must be deleted when current epoch committed a different owner_ek_hash"
@@ -2619,27 +2698,28 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
+    let hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner = open_owner_vault(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
         WrapAlg::X25519MlKem768,
     )
     .unwrap();
-    crate::ops::store_owner_secret_key(&kc, group_id, &owner_sk).unwrap();
+    crate::ops::store_owner_secret_key(&owner, group_id, &owner_sk).unwrap();
     let orig_owner_kem = HybridKemKeyPair::generate().unwrap();
     let orig_owner_ek = orig_owner_kem.public_key().unwrap();
     let orig_owner_ek_hash = hogman_dag::compute_owner_ek_hash(&orig_owner_ek).unwrap();
-    store_owner_kem_keypair(&kc, group_id, &orig_owner_kem).unwrap();
+    store_owner_kem_keypair(&owner, group_id, &orig_owner_kem).unwrap();
 
-    let seed = load_or_init_master_seed(&kc).unwrap();
+    let seed = load_or_init_master_seed(&hot).unwrap();
     let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
     let dev_pk = dev_sk.public_key();
     let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
+    store_device_hybrid_kem(&hot, group_id, &dev_kem).unwrap();
     let dev_ek = dev_kem.public_key().unwrap();
     let gmk1 = Gmk::generate().unwrap();
-    store_pen_gmk(&kc, group_id, &gmk1).unwrap();
+    store_pen_gmk(&hot, group_id, &gmk1).unwrap();
 
     let mut dir1 = DirectorySnapshot {
         pen_name: "SF1 Pen".to_owned(),
@@ -2735,22 +2815,23 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     let staged_kem_e2 = HybridKemKeyPair::generate().unwrap();
     let staged_ek_e2 = staged_kem_e2.public_key().unwrap();
     let staged_ek_hash_e2 = hogman_dag::compute_owner_ek_hash(&staged_ek_e2).unwrap();
-    crate::ops::store_pending_owner_secret_key(&kc, group_id, 2, &staged_sk_e2).unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 2, &staged_kem_e2).unwrap();
+    crate::ops::store_pending_owner_secret_key(&owner, group_id, 2, &staged_sk_e2).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 2, &staged_kem_e2).unwrap();
 
     // 2. Sync against pre-rotate state (`owner_epoch = 1`) -> BOTH pending slots MUST survive!
-    let pre_sync = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+    let pre_sync = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("pre-rotate sync must succeed");
     assert_eq!(pre_sync.owner_epoch, 1);
-    let (surv_sk_epoch, surv_sk) = crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+    let (surv_sk_epoch, surv_sk) = crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
         .unwrap()
         .expect("SF1: pending_owner_key for future epoch 2 must survive pre-rotate sync");
     assert_eq!(surv_sk_epoch, 2);
     assert_eq!(surv_sk.public_key(), staged_sk_e2.public_key());
-    let (surv_kem_epoch, surv_kem) = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
-        .unwrap()
-        .expect("SF1: pending_owner_kem_key for future epoch 2 must survive pre-rotate sync");
+    let (surv_kem_epoch, surv_kem) =
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
+            .unwrap()
+            .expect("SF1: pending_owner_kem_key for future epoch 2 must survive pre-rotate sync");
     assert_eq!(surv_kem_epoch, 2);
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(&surv_kem.public_key().unwrap()).unwrap(),
@@ -2830,12 +2911,12 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         .await
         .unwrap();
 
-    let post_e2 = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+    let post_e2 = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("sync after matching RotateOwner must succeed");
     assert_eq!(post_e2.owner_epoch, 2);
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         staged_sk_e2.public_key(),
@@ -2843,7 +2924,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     );
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(
-            &crate::ops::load_owner_kem_keypair(&kc, group_id)
+            &crate::ops::load_owner_kem_keypair(&owner, group_id)
                 .unwrap()
                 .public_key()
                 .unwrap()
@@ -2853,12 +2934,12 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         "SF1: pending_owner_kem_key must promote when RotateOwner(2) matches"
     );
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none()
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none()
     );
@@ -2867,8 +2948,8 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     //    BOTH mismatched pending slots MUST be deleted on sync!
     let wrong_sk_e3 = Ed25519SecretKey::generate().unwrap();
     let wrong_kem_e3 = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_secret_key(&kc, group_id, 3, &wrong_sk_e3).unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 3, &wrong_kem_e3).unwrap();
+    crate::ops::store_pending_owner_secret_key(&owner, group_id, 3, &wrong_sk_e3).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 3, &wrong_kem_e3).unwrap();
 
     let actual_sk_e3 = Ed25519SecretKey::generate().unwrap();
     let actual_kem_e3 = HybridKemKeyPair::generate().unwrap();
@@ -2946,18 +3027,18 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         .await
         .unwrap();
 
-    let post_e3 = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+    let post_e3 = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("sync after mismatched RotateOwner(3) must succeed");
     assert_eq!(post_e3.owner_epoch, 3);
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "SF1: mismatched pending_owner_key must be deleted once staged_epoch is reached"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "SF1: mismatched pending_owner_kem_key must be deleted once staged_epoch committed a different hash"
@@ -2987,10 +3068,19 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         .await;
 
     let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let alice1_kc = open_device_keychains(&alice1_dir).unwrap();
-    let _ = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    let alice1_hot = open_hot_keychain(&alice1_dir).unwrap();
+    let alice1_owner = open_owner_vault(&alice1_dir).unwrap();
+    let _ = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
 
     // Simulate a pre-v0.2.2 ClientStore upgrade: existing `directory` (`prev_dir`) is present,
     // while `notified_member_devices` is empty and `notified_member_devices_seeded` is `false`.
@@ -3010,9 +3100,17 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         .await;
 
     // First v0.2.2 sync on `alice1` MUST seed from `prev_dir` and announce `alice2_pk`!
-    let upgrade_sync = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    let upgrade_sync = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         upgrade_sync.new_member_devices.len(),
         1,
@@ -3039,10 +3137,12 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
 
     // Now revoke `alice2_pk` and sync `alice1` -> `alice2_pk` MUST be pruned from `notified_member_devices`!
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
     let _ = crate::ops::kick_device(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &alice2_pk.to_hex(),
         true,
@@ -3050,7 +3150,15 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
     .await
     .unwrap();
 
-    let _ = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
+    let _ = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     let rec_after_kick = alice1_store.get_pen(&fx.group_id).unwrap();
@@ -3120,7 +3228,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     let mid_former = [0x44u8; MEMBER_ID_LEN];
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
     let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
     let st1 = fx.registry.authority_state(fx.group_id).unwrap();
@@ -3169,7 +3278,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
 
     let out1 = Box::pin(recover_rotate_owner(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
         RecoveryRevocationPolicy::RevokeAllOthers {
@@ -3185,8 +3295,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     assert_eq!(out1.new_owner_epoch, 2);
 
     let st2 = fx.registry.authority_state(fx.group_id).unwrap();
-    let gmk2 = load_verified_pen_gmk(&owner_kc, &st2).unwrap();
-    let owner_sk_2 = crate::ops::load_owner_secret_key(&owner_kc, fx.group_id).unwrap();
+    let gmk2 = load_verified_pen_gmk(&owner_hot, &st2).unwrap();
+    let owner_sk_2 = crate::ops::load_owner_secret_key(&owner_vault, fx.group_id).unwrap();
     let inline_dir_2 = decrypt_latest_directory(&st2, &gmk2)
         .unwrap()
         .expect("inline RotateOwner directory must decrypt");
@@ -3296,7 +3406,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
 
     let out2 = Box::pin(recover_rotate_owner(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
         RecoveryRevocationPolicy::default(), // strips alice1_pk, keeps owner_dev_pk
@@ -3328,7 +3439,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     // Subsequent recover preserves both the 512 retired_handles AND exact handles_exhausted_at_unix!
     let out3 = Box::pin(recover_rotate_owner(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
         RecoveryRevocationPolicy::default(),
@@ -3406,11 +3518,13 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     // 1. Open JoinPen door and submit two default desktop knocks (`alice`, `bob`) + one
     //    `--client-only` knock (`carol`).
     let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let o_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let o_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let o_owner = open_owner_vault(&fx.owner_dir).unwrap();
     let o_rec = o_store.get_pen(&fx.group_id).unwrap().clone();
     let join_door = open_pobox_door_with_client(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &o_rec,
         3600,
@@ -3423,7 +3537,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let alice_dir = fx._root.join("alice-default");
     std::fs::create_dir_all(&alice_dir).unwrap();
     let mut alice_store = ClientStore::open(alice_dir.clone()).unwrap();
-    let alice_kc = open_device_keychains(&alice_dir).unwrap();
+    let alice_kc = open_hot_keychain(&alice_dir).unwrap();
     let alice_sub = submit_pobox_knock(
         &mut alice_store,
         &alice_kc,
@@ -3441,7 +3555,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let bob_dir = fx._root.join("bob-client-only-approve");
     std::fs::create_dir_all(&bob_dir).unwrap();
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
+    let bob_kc = open_hot_keychain(&bob_dir).unwrap();
     let bob_sub = submit_pobox_knock(
         &mut bob_store,
         &bob_kc,
@@ -3458,7 +3572,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let carol_dir = fx._root.join("carol-client-only-knock");
     std::fs::create_dir_all(&carol_dir).unwrap();
     let mut carol_store = ClientStore::open(carol_dir.clone()).unwrap();
-    let carol_kc = open_device_keychains(&carol_dir).unwrap();
+    let carol_kc = open_hot_keychain(&carol_dir).unwrap();
     let carol_sub = submit_pobox_knock(
         &mut carol_store,
         &carol_kc,
@@ -3473,7 +3587,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     .unwrap();
     assert!(!carol_sub.wants_host);
 
-    let batch = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     assert_eq!(batch.drops.len(), 3);
@@ -3486,7 +3600,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let alice_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         alice_drop,
@@ -3512,7 +3627,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let bob_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         bob_drop,
@@ -3537,7 +3653,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let carol_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol_drop,
@@ -3555,9 +3672,10 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     assert!(carol_appr.auto_cert_grant_id.is_none());
 
     // 2. Flip `members_can_host = false` via `set_pen_members_can_host`.
-    let off_out = set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", false, false, true)
-        .await
-        .unwrap();
+    let off_out =
+        set_pen_members_can_host(&mut o_store, &o_hot, &o_owner, "myfarm", false, false, true)
+            .await
+            .unwrap();
     assert!(!off_out.members_can_host);
     assert_eq!(off_out.existing_non_owner_hosts.len(), 1);
     assert_eq!(off_out.existing_non_owner_hosts[0].handle, "alice");
@@ -3581,7 +3699,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let dave_dir = fx._root.join("dave-policy-off");
     std::fs::create_dir_all(&dave_dir).unwrap();
     let mut dave_store = ClientStore::open(dave_dir.clone()).unwrap();
-    let dave_kc = open_device_keychains(&dave_dir).unwrap();
+    let dave_kc = open_hot_keychain(&dave_dir).unwrap();
     let dave_sub = submit_pobox_knock(
         &mut dave_store,
         &dave_kc,
@@ -3594,7 +3712,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     )
     .await
     .unwrap();
-    let batch2 = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch2 = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     let dave_drop = batch2
@@ -3604,7 +3722,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let dave_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         dave_drop,
@@ -3628,7 +3747,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let o_rec_now = o_store.get_pen(&fx.group_id).unwrap().clone();
     let owner_own_door = open_pobox_door_with_client(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &o_rec_now,
         3600,
@@ -3640,7 +3760,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let owner2_dir = fx._root.join("owner2-desktop");
     std::fs::create_dir_all(&owner2_dir).unwrap();
     let mut owner2_store = ClientStore::open(owner2_dir.clone()).unwrap();
-    let owner2_kc = open_device_keychains(&owner2_dir).unwrap();
+    let owner2_kc = open_hot_keychain(&owner2_dir).unwrap();
     let _owner2_sub = submit_pobox_knock(
         &mut owner2_store,
         &owner2_kc,
@@ -3653,14 +3773,16 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     )
     .await
     .unwrap();
-    let sk_opener = resolve_door_opener_key(&o_kc, fx.group_id, &owner_own_door.door_id).unwrap();
+    let sk_opener =
+        resolve_door_opener_key(&o_hot, &o_owner, fx.group_id, &owner_own_door.door_id).unwrap();
     let o2_batch =
-        fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &owner_own_door.door_id)
+        fetch_and_verify_door_drops(&o_hot, &client, &sk_opener, &owner_own_door.door_id)
             .await
             .unwrap();
     let owner2_appr = approve_pobox_owner_own_device_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         &sk_opener,
@@ -3680,7 +3802,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     // 6. Explicit `server_enable` while `members_can_host=false` succeeds and reports `pen_members_can_host=false`.
     let en_out = server_enable(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         "myfarm",
         bob_sub.device_pubkey,
         false,
@@ -3691,7 +3814,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     assert!(!en_out.pen_members_can_host);
 
     // 7. Flip `members_can_host = true` back on -> CBOR key `10` omitted again!
-    let on_out = set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", true, false, true)
+    let on_out =
+        set_pen_members_can_host(&mut o_store, &o_hot, &o_owner, "myfarm", true, false, true)
         .await
         .unwrap();
     assert!(on_out.members_can_host);
@@ -3752,7 +3876,8 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         .await;
 
     let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let o_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let o_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let o_owner = open_owner_vault(&fx.owner_dir).unwrap();
     {
         let mut dir0 = o_store
             .get_pen(&fx.group_id)
@@ -3768,7 +3893,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
                 other => panic!("unexpected handle in fixture: {other}"),
             });
         }
-        publish_directory(&mut o_store, &o_kc, "myfarm", dir0, false, true)
+        publish_directory(&mut o_store, &o_hot, &o_owner, "myfarm", dir0, false, true)
             .await
             .unwrap();
     }
@@ -3785,9 +3910,18 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     assert_ne!(alice_mid, bobby_mid);
 
     // 3. Phase-B `rename_member` preserves member_id across BOTH alice devices and retires `"alice"`.
-    rename_member(&mut o_store, &o_kc, "myfarm", "alice", "alicia", false, true)
-        .await
-        .unwrap();
+    rename_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "alice",
+        "alicia",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let dir_ren = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
     assert_eq!(dir_ren.members[&alice1_pk].handle, "alicia");
     assert_eq!(dir_ren.members[&alice2_pk].handle, "alicia");
@@ -3796,22 +3930,40 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     assert_eq!(dir_ren.retired_handles.get("alice"), Some(&alice_mid));
 
     // Reusing retired handle `"alice"` via rename fails closed!
-    let ren_retired_err = rename_member(&mut o_store, &o_kc, "myfarm", "bobby", "alice", false, true)
-        .await
-        .expect_err("renaming into retired handle must fail closed");
+    let ren_retired_err = rename_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "bobby",
+        "alice",
+        false,
+        true,
+    )
+    .await
+    .expect_err("renaming into retired handle must fail closed");
     assert!(ren_retired_err.to_string().contains("previously retired"));
 
     // Restoring renamed alias `"alice"` (whose `alice_mid` is STILL active under `"alicia"`) MUST fail closed!
-    let split_err = plan_restore_member(&mut o_store, &o_kc, "myfarm", "alice", false, true)
-        .await
-        .expect_err("restoring renamed alias whose member_id is still active must fail closed");
+    let split_err = plan_restore_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "alice",
+        false,
+        true,
+    )
+    .await
+    .expect_err("restoring renamed alias whose member_id is still active must fail closed");
     assert!(split_err.to_string().contains("currently active under handle '@alicia'"));
 
     // 4. Phase-B `JoinPen` approve mints a fresh unique `member_id` for `carol`, and rejects retired `"alice"`.
     let o_rec_pb = o_store.get_pen(&fx.group_id).unwrap().clone();
     let join_door = open_pobox_door_with_client(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &o_rec_pb,
         3600,
@@ -3824,7 +3976,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     let carol_dir = fx._root.join("pb-carol");
     std::fs::create_dir_all(&carol_dir).unwrap();
     let mut carol_store = ClientStore::open(carol_dir.clone()).unwrap();
-    let carol_kc = open_device_keychains(&carol_dir).unwrap();
+    let carol_kc = open_hot_keychain(&carol_dir).unwrap();
     let carol_sub = submit_pobox_knock(
         &mut carol_store,
         &carol_kc,
@@ -3841,7 +3993,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     let imposter_dir = fx._root.join("pb-imposter-alice");
     std::fs::create_dir_all(&imposter_dir).unwrap();
     let mut imp_store = ClientStore::open(imposter_dir.clone()).unwrap();
-    let imp_kc = open_device_keychains(&imposter_dir).unwrap();
+    let imp_kc = open_hot_keychain(&imposter_dir).unwrap();
     let imp_sub = submit_pobox_knock(
         &mut imp_store,
         &imp_kc,
@@ -3855,7 +4007,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     .await
     .unwrap();
 
-    let batch = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     let carol_drop = batch
@@ -3865,7 +4017,8 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         .unwrap();
     approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol_drop,
@@ -3894,7 +4047,8 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         .unwrap();
     let retired_join_err = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         imp_drop,
@@ -3916,7 +4070,8 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     // 5. Kick `carol` (single device) -> retires `("carol", carol_mid)`!
     kick_devices(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         "myfarm",
         &[carol_sub.device_pubkey],
         true,
@@ -3928,15 +4083,32 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
 
     // 6. Self-revoke `bobby`'s last device -> next owner directory publish reconciles & retires `("bobby", bobby_mid)`!
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
-    sync_pen_once(&mut bob_store, &bob_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
-    execute_leave_pen(&mut bob_store, &bob_kc, "myfarm", false, false, true)
-        .await
-        .unwrap();
+    let bob_hot = open_hot_keychain(&bob_dir).unwrap();
+    let bob_owner = open_owner_vault(&bob_dir).unwrap();
+    sync_pen_once(
+        &mut bob_store,
+        &bob_hot,
+        &bob_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    execute_leave_pen(
+        &mut bob_store,
+        &bob_hot,
+        &bob_owner,
+        "myfarm",
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     // Trigger any owner directory publish (toggling members_can_host=true is a no-op publish).
-    set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", true, false, true)
+    set_pen_members_can_host(&mut o_store, &o_hot, &o_owner, "myfarm", true, false, true)
         .await
         .unwrap();
     let dir_after_sr = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
@@ -3949,13 +4121,29 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     // 7. Restore `carol` via `restore_member`: keeps `"carol"` inside `dir.retired_handles` while
     //    pending, requires explicit handle confirmation at approve, and atomically removes `"carol"`
     //    from `dir.retired_handles` + binds exact `carol_mid` + deletes pending entry!
-    let rest_plan = plan_restore_member(&mut o_store, &o_kc, "myfarm", "carol", false, true)
-        .await
-        .unwrap();
+    let rest_plan = plan_restore_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "carol",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(rest_plan.original_member_id, hex::encode(carol_mid));
-    let rest_out = restore_member(&mut o_store, &o_kc, "myfarm", "carol", false, true)
-        .await
-        .unwrap();
+    let rest_out = restore_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "carol",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(rest_out.original_member_id, hex::encode(carol_mid));
     assert_eq!(
         rest_out.expires_at_unix - rest_out.created_at_unix,
@@ -3977,7 +4165,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     let carol2_dir = fx._root.join("pb-carol-returned");
     std::fs::create_dir_all(&carol2_dir).unwrap();
     let mut carol2_store = ClientStore::open(carol2_dir.clone()).unwrap();
-    let carol2_kc = open_device_keychains(&carol2_dir).unwrap();
+    let carol2_kc = open_hot_keychain(&carol2_dir).unwrap();
     let carol2_sub = submit_pobox_knock(
         &mut carol2_store,
         &carol2_kc,
@@ -3990,7 +4178,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     )
     .await
     .unwrap();
-    let batch_ret = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch_ret = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     let carol2_drop = batch_ret
@@ -4001,7 +4189,8 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     // Approving without explicit handle confirmation fails closed!
     let unconfirmed_err = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol2_drop,
@@ -4023,7 +4212,8 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     );
     approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol2_drop,
@@ -4104,7 +4294,13 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     assert!(rec_plan.clear_retired_handles);
     assert!(rec_plan.retired_handles_count >= 2); // alice + bobby
 
-    let rec_out = execute_recover_rotate_owner(&mut o_store, &o_kc, &fx.recovery_phrase, rec_plan)
+    let rec_out = execute_recover_rotate_owner(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        &fx.recovery_phrase,
+        rec_plan,
+    )
         .await
         .unwrap();
     assert!(rec_out.retired_handles_cleared >= 2);

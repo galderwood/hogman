@@ -53,6 +53,7 @@ pub use types::{
     Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, KeyCommit,
     MlKem768EncapsulationKey, SigAlg, WrapAlg, X25519PublicKey,
 };
+pub(crate) use types::define_secret_bytes;
 pub use wrap::{Gmk, WRAPPED_GMK_CT_LEN, WrappedGmk, compute_key_commit, unwrap_gmk, wrap_gmk};
 
 /// Fills a fixed-size byte array from the OS CSPRNG (`aws-lc-rs::rand::SystemRandom`).

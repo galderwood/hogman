@@ -11,8 +11,7 @@ use hogman_dag::{Ed25519PublicKey, GroupId};
 
 use crate::CliError;
 use crate::state::{
-    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, SessionDeviceKeychains,
-    seal_active_hgo1_bundle,
+    ClientStore, OwnerCustodyKind, OwnerKeyVault, OwnerKeyVaultStore, seal_active_hgo1_bundle,
 };
 
 use super::terminal::{
@@ -65,11 +64,11 @@ pub(crate) enum OwnerUnlockOutcome {
 ///    (never touching any old forgotten active vault!), atomically re-seals into active
 ///    `owner-vault-<gid>.key` under `.state.lock`, wipes `pending-owner-vault` and any legacy
 ///    plaintext files, sets `owner_vault_sealed = true`, and caches the unlocked bundle.
-/// 5. Otherwise unlocks `owner-vault-<gid>.key` ONCE and caches it in `session.cache()`.
+/// 5. Otherwise unlocks `owner-vault-<gid>.key` ONCE and caches it in `vault.cache()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_and_unlock_owner_vault(
     store: &mut ClientStore,
-    session: &SessionDeviceKeychains,
+    vault: &OwnerKeyVault,
     group_id: GroupId,
     pen_slug: &str,
     rec_owner_vault_sealed: bool,
@@ -78,7 +77,9 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
     require_active_owner: bool,
     pw_source: &PasswordSource<'_>,
 ) -> anyhow::Result<OwnerUnlockOutcome> {
-    let vault = session.owner();
+    let cache = vault
+        .cache()
+        .ok_or_else(|| anyhow::anyhow!("owner vault opened without interactive unlock cache"))?;
     let info = vault.inspect_owner_state(group_id)?;
     info.verify_custody_consistency(pen_slug, rec_owner_vault_sealed)?;
 
@@ -133,15 +134,14 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
                 Ok(())
             },
             |_, _| {
-                vault.write_sealed_active_vault(group_id, &active_sealed)?;
-                vault.delete_sealed_pending_vault(group_id)?;
-                let _ = vault.wipe_legacy_plaintext_active_owner_files(group_id)?;
-                let _ = vault.wipe_legacy_plaintext_pending_owner_files(group_id)?;
+                vault.write_sealed_active_owner_vault(group_id, &active_sealed)?;
+                vault.delete_sealed_pending_owner_vault(group_id)?;
+                let _ = vault.wipe_legacy_plaintext_owner_files(group_id)?;
                 Ok(())
             },
         )?;
 
-        session.cache().insert_unlocked(
+        cache.insert_unlocked(
             group_id,
             crate::state::UnlockedOwnerKeys {
                 sk_owner,
@@ -187,13 +187,13 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
                 Ok(())
             },
             |_, _| {
-                vault.write_sealed_active_vault(group_id, &active_sealed)?;
-                vault.delete_sealed_pending_vault(group_id)?;
+                vault.write_sealed_active_owner_vault(group_id, &active_sealed)?;
+                vault.delete_sealed_pending_owner_vault(group_id)?;
                 let _ = vault.wipe_legacy_plaintext_pending_owner_files(group_id)?;
                 Ok(())
             },
         )?;
-        session.cache().insert_unlocked(
+        cache.insert_unlocked(
             group_id,
             crate::state::UnlockedOwnerKeys {
                 sk_owner: active_keys.sk_owner,
@@ -209,7 +209,7 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
     }
 
     // 4. Already unlocked in this process session? Zero prompts & zero Argon2id!
-    if session.cache().is_unlocked(group_id) {
+    if cache.is_unlocked(group_id) {
         return Ok(OwnerUnlockOutcome::AlreadyUnlocked);
     }
 
@@ -229,7 +229,7 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
                 ))
             })
     })?;
-    session.cache().insert_unlocked(group_id, unlocked);
+    cache.insert_unlocked(group_id, unlocked);
     Ok(OwnerUnlockOutcome::Unlocked)
 }
 
@@ -238,7 +238,7 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
 /// calling [`reconcile_and_unlock_owner_vault`].
 pub(crate) fn reconcile_and_unlock_pen_record(
     store: &mut ClientStore,
-    session: &SessionDeviceKeychains,
+    vault: &OwnerKeyVault,
     group_id: GroupId,
     require_active_owner: bool,
     pw_source: &PasswordSource<'_>,
@@ -259,7 +259,7 @@ pub(crate) fn reconcile_and_unlock_pen_record(
         .and_then(|st| st.owner_ek_hash().copied());
     reconcile_and_unlock_owner_vault(
         store,
-        session,
+        vault,
         group_id,
         &rec.pen_slug,
         rec.owner_vault_sealed,

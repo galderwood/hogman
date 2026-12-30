@@ -21,7 +21,8 @@ use hogman_cli::cli::{
 };
 use hogman_cli::config::{load_config, save_config};
 use hogman_cli::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains, PenLifecycleStatus,
+    ClientStore, HotKeySlot, HotKeychainStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore,
+    PenLifecycleStatus, open_hot_keychain, open_owner_vault,
     StoredDoorSecret, list_door_index, load_door_secret, save_door_secret,
 };
 use hogman_dag::GroupId;
@@ -191,19 +192,26 @@ async fn enroll_member(
 }
 
 fn assert_all_six_pen_slots_wiped(state_dir: &Path, gid: GroupId) {
-    let kc = open_device_keychains(state_dir).unwrap();
-    let slots = [
-        KeychainSlot::owner_key(gid),
-        KeychainSlot::pending_owner_key(gid),
-        KeychainSlot::owner_kem_key(gid),
-        KeychainSlot::pending_owner_kem_key(gid),
-        KeychainSlot::device_hybrid_kem(gid),
-        KeychainSlot::pen_gmk(gid),
+    let hot = open_hot_keychain(state_dir).unwrap();
+    let vault = open_owner_vault(state_dir).unwrap();
+    let owner_slots = [
+        OwnerKeySlot::OwnerSigningKey(gid),
+        OwnerKeySlot::PendingOwnerSigningKey(gid),
+        OwnerKeySlot::OwnerHybridKem(gid),
+        OwnerKeySlot::PendingOwnerHybridKem(gid),
     ];
-    for slot in &slots {
+    for slot in &owner_slots {
         assert!(
-            kc.load_secret(slot).unwrap().is_none(),
-            "expected keychain slot {} to be wiped",
+            vault.load_owner_secret(slot).unwrap().is_none(),
+            "expected owner vault slot {} to be wiped",
+            slot.slot_id()
+        );
+    }
+    let hot_slots = [HotKeySlot::DeviceHybridKem(gid), HotKeySlot::PenGmk(gid)];
+    for slot in &hot_slots {
+        assert!(
+            hot.load_hot_secret(slot).unwrap().is_none(),
+            "expected hot keychain slot {} to be wiped",
             slot.slot_id()
         );
     }
@@ -393,9 +401,9 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
         let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
         let rec = store.get_pen(&pen.group_id).unwrap();
         assert!(matches!(rec.status, PenLifecycleStatus::Active));
-        let kc = open_device_keychains(&owner_dir).unwrap();
+        let hot = open_hot_keychain(&owner_dir).unwrap();
         assert!(
-            kc.load_secret(&KeychainSlot::pen_gmk(pen.group_id))
+            hot.load_hot_secret(&HotKeySlot::PenGmk(pen.group_id))
                 .unwrap()
                 .is_some(),
             "GMK must remain intact after refused paid-pen delete"
@@ -433,9 +441,9 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
             rec.status,
             PenLifecycleStatus::PendingDelete { .. }
         ));
-        let kc = open_device_keychains(&owner_dir).unwrap();
+        let hot = open_hot_keychain(&owner_dir).unwrap();
         assert!(
-            kc.load_secret(&KeychainSlot::pen_gmk(pen.group_id))
+            hot.load_hot_secret(&HotKeySlot::PenGmk(pen.group_id))
                 .unwrap()
                 .is_none(),
             "owner GMK must be wiped when entering PendingDelete"
@@ -470,9 +478,9 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
             rec.status,
             PenLifecycleStatus::PendingDelete { .. }
         ));
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let hot = open_hot_keychain(&member_dir).unwrap();
         assert!(
-            kc.load_secret(&KeychainSlot::pen_gmk(pen.group_id))
+            hot.load_hot_secret(&HotKeySlot::PenGmk(pen.group_id))
                 .unwrap()
                 .is_none(),
             "member GMK must be wiped when syncing PendingDelete"
@@ -756,10 +764,10 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     let door_b_id = [0xB2u8; 16];
     {
         let st = ClientStore::open(member_dir.clone()).unwrap();
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let hot = open_hot_keychain(&member_dir).unwrap();
         save_door_secret(
             &st,
-            &kc,
+            &hot,
             &StoredDoorSecret {
                 door_id: door_a_id,
                 group_id: pen_a.group_id,
@@ -772,7 +780,7 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
         .unwrap();
         save_door_secret(
             &st,
-            &kc,
+            &hot,
             &StoredDoorSecret {
                 door_id: door_b_id,
                 group_id: pen_b.group_id,
@@ -787,17 +795,18 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     // Also populate pending owner slots on pen-alpha: a staged pending_owner_key MUST block
     // leave as defense-in-depth, and pending_owner_kem_key MUST be wiped once cleared.
     {
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let vault = open_owner_vault(&member_dir).unwrap();
         for slot in [
-            KeychainSlot::pending_owner_key(pen_a.group_id),
-            KeychainSlot::pending_owner_kem_key(pen_a.group_id),
+            OwnerKeySlot::PendingOwnerSigningKey(pen_a.group_id),
+            OwnerKeySlot::PendingOwnerHybridKem(pen_a.group_id),
         ] {
-            kc.store_secret(
-                &slot,
-                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                &[0x11; 32],
-            )
-            .unwrap();
+            vault
+                .store_owner_secret(
+                    &slot,
+                    KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                    &[0x11; 32],
+                )
+                .unwrap();
         }
     }
     let mut io = MockIo::new([]);
@@ -819,8 +828,9 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
         "cannot leave pen 'pen-alpha' because you are the pen owner; use `hogman pen delete pen-alpha` (or rotate ownership first)"
     );
     {
-        let kc = open_device_keychains(&member_dir).unwrap();
-        kc.delete_secret(&KeychainSlot::pending_owner_key(pen_a.group_id))
+        let vault = open_owner_vault(&member_dir).unwrap();
+        vault
+            .delete_owner_secret(&OwnerKeySlot::PendingOwnerSigningKey(pen_a.group_id))
             .unwrap();
     }
     let mut cfg = load_config(&member_dir, true).unwrap_or_default();
@@ -855,13 +865,13 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     );
     {
         let st = ClientStore::open_readonly(member_dir.clone()).unwrap();
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let hot = open_hot_keychain(&member_dir).unwrap();
         assert!(
-            load_door_secret(&kc, &door_a_id).unwrap().is_none(),
+            load_door_secret(&hot, &door_a_id).unwrap().is_none(),
             "pen-alpha door secret must be wiped"
         );
         assert!(
-            load_door_secret(&kc, &door_b_id).unwrap().is_some(),
+            load_door_secret(&hot, &door_b_id).unwrap().is_some(),
             "pen-beta door secret must survive"
         );
         let idx = list_door_index(&st).unwrap();
@@ -870,9 +880,9 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     }
     assert!(pen_b_acme_dir.exists(), "pen-beta acme/ must survive");
     {
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let hot = open_hot_keychain(&member_dir).unwrap();
         assert!(
-            kc.load_secret(&KeychainSlot::device_transport_master_seed())
+            hot.load_hot_secret(&HotKeySlot::DeviceTransportMasterSeed)
                 .unwrap()
                 .is_some(),
             "master seed must survive while pen-beta remains"
@@ -903,9 +913,9 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
 
     assert_all_six_pen_slots_wiped(&member_dir, pen_b.group_id);
     {
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let hot = open_hot_keychain(&member_dir).unwrap();
         assert!(
-            load_door_secret(&kc, &door_b_id).unwrap().is_none(),
+            load_door_secret(&hot, &door_b_id).unwrap().is_none(),
             "pen-beta door secret must be wiped when leaving pen-beta"
         );
         assert!(
@@ -915,9 +925,9 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     }
     assert!(!pen_b_acme_dir.exists());
     {
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let hot = open_hot_keychain(&member_dir).unwrap();
         assert!(
-            kc.load_secret(&KeychainSlot::device_transport_master_seed())
+            hot.load_hot_secret(&HotKeySlot::DeviceTransportMasterSeed)
                 .unwrap()
                 .is_none(),
             "master seed must be wiped when 0 pens remain"
@@ -1280,14 +1290,15 @@ async fn d100_leave_allows_retired_owner_key_and_warns_on_unsigned_403() {
 
     // Seed a retired (non-matching) sk_owner in member's keychain to simulate post-RotateOwner.
     {
-        let kc = open_device_keychains(&member_dir).unwrap();
+        let vault = open_owner_vault(&member_dir).unwrap();
         let retired_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
-        kc.store_secret(
-            &KeychainSlot::owner_key(pen.group_id),
-            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-            retired_sk.as_bytes(),
-        )
-        .unwrap();
+        vault
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(pen.group_id),
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                retired_sk.as_bytes(),
+            )
+            .unwrap();
     }
 
     // Leave interactively must prompt and succeed cleanly (not rejected post-prompt).
@@ -1412,24 +1423,27 @@ async fn d100_inflight_sync_after_wipe_fails_closed_without_resurrecting_state()
 
     let mut store_sync = ClientStore::open(member_dir.clone()).unwrap();
     let mut store_wipe = ClientStore::open(member_dir.clone()).unwrap();
-    let kc = open_device_keychains(&member_dir).unwrap();
+    let hot = open_hot_keychain(&member_dir).unwrap();
+    let vault = open_owner_vault(&member_dir).unwrap();
     let rec = store_wipe.get_pen(&pen.group_id).unwrap().clone();
 
     let prepared =
-        hogman_cli::ops::prepare_pen_sync(&store_sync, &kc, "race-sync", None, true).unwrap();
+        hogman_cli::ops::prepare_pen_sync(&store_sync, &hot, "race-sync", None, true).unwrap();
     let fetched = hogman_cli::ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || None)
         .await
         .unwrap();
 
     // Concurrent wipe runs after fetch returns and before apply acquires `.state.lock`.
-    let report = hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &kc, &rec, false, true)
-        .expect("wipe should succeed");
+    let report =
+        hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &hot, &vault, &rec, false, true)
+            .expect("wipe should succeed");
     assert_eq!(report.remaining_pens, 0);
     assert!(report.master_seed_wiped);
 
     let err = hogman_cli::ops::apply_pen_sync_result(
         &mut store_sync,
-        &kc,
+        &hot,
+        &vault,
         &prepared,
         fetched,
         false,
@@ -1443,7 +1457,7 @@ async fn d100_inflight_sync_after_wipe_fails_closed_without_resurrecting_state()
 
     assert_all_six_pen_slots_wiped(&member_dir, pen.group_id);
     assert!(
-        kc.load_secret(&KeychainSlot::device_transport_master_seed())
+        hot.load_hot_secret(&HotKeySlot::DeviceTransportMasterSeed)
             .unwrap()
             .is_none(),
         "device transport master seed must NOT be regenerated after wipe"
@@ -1499,18 +1513,24 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
 
     // Stage real owner_key + owner_kem_key in server_dir's pending slots so a buggy
     // reconcile_staged_pending_owner_keys call would promote them.
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
-    let server_kc = open_device_keychains(&server_dir).unwrap();
-    let owner_sk = hogman_cli::ops::load_owner_secret_key_opt(&owner_kc, pen.group_id)
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
+    let server_hot = open_hot_keychain(&server_dir).unwrap();
+    let server_vault = open_owner_vault(&server_dir).unwrap();
+    let owner_sk = hogman_cli::ops::load_owner_secret_key_opt(&owner_vault, pen.group_id)
         .unwrap()
         .expect("owner_sk present");
-    hogman_cli::ops::store_pending_owner_secret_key(&server_kc, pen.group_id, 1, &owner_sk)
+    hogman_cli::ops::store_pending_owner_secret_key(&server_vault, pen.group_id, 1, &owner_sk)
         .unwrap();
     if let Some(owner_kem) =
-        hogman_cli::ops::load_owner_kem_keypair_opt(&owner_kc, pen.group_id).unwrap()
+        hogman_cli::ops::load_owner_kem_keypair_opt(&owner_vault, pen.group_id).unwrap()
     {
-        hogman_cli::ops::store_pending_owner_kem_keypair(&server_kc, pen.group_id, 1, &owner_kem)
-            .unwrap();
+        hogman_cli::ops::store_pending_owner_kem_keypair(
+            &server_vault,
+            pen.group_id,
+            1,
+            &owner_kem,
+        )
+        .unwrap();
     }
 
     let mut store_sync = ClientStore::open(server_dir.clone()).unwrap();
@@ -1520,19 +1540,27 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
     assert_eq!(rec.head_seq, 0, "server joiner should not have synced yet");
 
     let prepared =
-        hogman_cli::ops::prepare_pen_sync(&store_sync, &server_kc, "race-srv", None, true).unwrap();
+        hogman_cli::ops::prepare_pen_sync(&store_sync, &server_hot, "race-srv", None, true)
+            .unwrap();
     let fetched = hogman_cli::ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || None)
         .await
         .unwrap();
 
-    let report =
-        hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &server_kc, &rec, false, true)
-            .expect("wipe should succeed");
+    let report = hogman_cli::ops::wipe_pen_local_state(
+        &mut store_wipe,
+        &server_hot,
+        &server_vault,
+        &rec,
+        false,
+        true,
+    )
+    .expect("wipe should succeed");
     assert_eq!(report.remaining_pens, 0);
 
     let err = hogman_cli::ops::apply_pen_sync_result(
         &mut store_sync,
-        &server_kc,
+        &server_hot,
+        &server_vault,
         &prepared,
         fetched,
         false,
@@ -1546,8 +1574,8 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
 
     assert_all_six_pen_slots_wiped(&server_dir, pen.group_id);
     assert!(
-        server_kc
-            .load_secret(&KeychainSlot::device_transport_master_seed())
+        server_hot
+            .load_hot_secret(&HotKeySlot::DeviceTransportMasterSeed)
             .unwrap()
             .is_none(),
         "master seed must NOT be regenerated after wipe"
@@ -1582,7 +1610,8 @@ async fn d100_persist_pending_op_if_pen_active_after_wipe_fails_closed() {
     let pen = init_pen(&owner_dir, &reg_url, "race-pending", "alice").await;
     let mut store_stale = ClientStore::open(owner_dir.clone()).unwrap();
     let mut store_wipe = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
+    let hot = open_hot_keychain(&owner_dir).unwrap();
+    let vault = open_owner_vault(&owner_dir).unwrap();
     let rec = store_wipe.get_pen(&pen.group_id).unwrap().clone();
 
     let state = store_stale
@@ -1591,7 +1620,7 @@ async fn d100_persist_pending_op_if_pen_active_after_wipe_fails_closed() {
         .expect("authority log present");
     let entry = state.entry(1).expect("genesis entry present").clone();
 
-    hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &kc, &rec, false, true)
+    hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &hot, &vault, &rec, false, true)
         .expect("wipe should succeed");
 
     let err = store_stale

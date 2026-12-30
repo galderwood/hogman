@@ -23,7 +23,7 @@ use crate::state::load_door_secret;
 
 use super::*;
 use crate::ops::{store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk};
-use crate::state::InMemoryKeychain;
+use hogman_test_support::{InMemoryHotKeychain, InMemoryOwnerVault};
 
 mod tempfile_like {
     use std::path::PathBuf;
@@ -60,7 +60,8 @@ mod tempfile_like {
 struct PenFixture {
     _owner_dir: TestDir,
     owner_store: ClientStore,
-    owner_kc: InMemoryKeychain,
+    owner_hot: InMemoryHotKeychain,
+    owner_vault: InMemoryOwnerVault,
     sk_owner: Ed25519SecretKey,
     owner_kp: HybridKemKeyPair,
     sk_member: Ed25519SecretKey,
@@ -77,7 +78,8 @@ struct PenFixture {
 async fn setup_pen_fixture() -> PenFixture {
     let owner_dir = TestDir::new("owner");
     let mut owner_store = ClientStore::open(owner_dir.path().to_path_buf()).unwrap();
-    let owner_kc = InMemoryKeychain::new();
+    let owner_hot = InMemoryHotKeychain::new();
+    let owner_vault = InMemoryOwnerVault::new();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -90,7 +92,7 @@ async fn setup_pen_fixture() -> PenFixture {
     let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
 
-    let owner_master_seed = load_or_init_master_seed(&owner_kc).unwrap();
+    let owner_master_seed = load_or_init_master_seed(&owner_hot).unwrap();
     let sk_owner_dev = derive_pen_transport_key(&owner_master_seed, &group_id);
     let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
     let owner_dev_ek = owner_dev_kem.public_key().unwrap();
@@ -245,15 +247,16 @@ async fn setup_pen_fixture() -> PenFixture {
     rec.record_verified_authority_head(&state);
     owner_store.upsert_pen(rec).unwrap();
     owner_store.save_pen_authority_log(&state).unwrap();
-    store_owner_secret_key(&owner_kc, group_id, &sk_owner).unwrap();
-    store_owner_kem_keypair(&owner_kc, group_id, &owner_kp).unwrap();
-    store_pen_gmk(&owner_kc, group_id, &gmk).unwrap();
-    store_device_hybrid_kem(&owner_kc, group_id, &owner_dev_kem).unwrap();
+    store_owner_secret_key(&owner_vault, group_id, &sk_owner).unwrap();
+    store_owner_kem_keypair(&owner_vault, group_id, &owner_kp).unwrap();
+    store_pen_gmk(&owner_hot, group_id, &gmk).unwrap();
+    store_device_hybrid_kem(&owner_hot, group_id, &owner_dev_kem).unwrap();
 
     PenFixture {
         _owner_dir: owner_dir,
         owner_store,
-        owner_kc,
+        owner_hot,
+        owner_vault,
         sk_owner,
         owner_kp,
         sk_member,
@@ -354,7 +357,8 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
     let opened = open_pobox_door(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "farm",
         600,
         Some(10),
@@ -366,7 +370,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
 
     let joiner_dir = TestDir::new("joiner-server");
     let mut joiner_store = ClientStore::open(joiner_dir.path().to_path_buf()).unwrap();
-    let joiner_kc = InMemoryKeychain::new();
+    let joiner_kc = InMemoryHotKeychain::new();
     let knocked = submit_pobox_knock(
         &mut joiner_store,
         &joiner_kc,
@@ -381,7 +385,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     .unwrap();
     assert!(knocked.wants_host);
 
-    let batch = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+    let batch = fetch_and_verify_door_drops(&fx.owner_hot, &client, &fx.sk_owner, &opened.door_id)
         .await
         .unwrap();
     assert_eq!(batch.drops.len(), 1);
@@ -391,7 +395,8 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     assert!(
         approve_pobox_join_drop(
             &mut fx.owner_store,
-            &fx.owner_kc,
+            &fx.owner_hot,
+            &fx.owner_vault,
             &client,
             &fx.sk_owner,
             drop,
@@ -411,7 +416,8 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     // and issues auto 90-day CertGrant!
     let approved = approve_pobox_join_drop(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         drop,
@@ -467,7 +473,7 @@ async fn forward_device_add_rejects_wants_host_and_keeps_door_open_on_send_failu
 
     let member_dir = TestDir::new("member");
     let mut member_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
-    let member_kc = InMemoryKeychain::new();
+    let member_kc = InMemoryHotKeychain::new();
     let mut member_rec = fx.owner_store.get_pen(&fx.group_id).unwrap().clone();
     member_rec.device_pubkey = fx.sk_member.public_key();
     member_store.upsert_pen(member_rec).unwrap();
@@ -613,7 +619,8 @@ async fn approve_pobox_owner_requests_uses_directory_handle_and_backfills_before
 
     let (actions, invalid) = approve_pobox_owner_requests(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -707,7 +714,8 @@ async fn approve_pobox_owner_requests_uses_directory_handle_and_backfills_before
 
     let (actions2, _) = approve_pobox_owner_requests(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -809,7 +817,8 @@ async fn list_pobox_owner_requests_acks_invalid_envelope() {
 
     let batch = list_pobox_owner_requests(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -913,7 +922,8 @@ async fn list_pobox_owner_requests_skips_ack_on_freshness_error_but_acks_rogue()
 
     let batch = list_pobox_owner_requests(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -987,7 +997,7 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
 
     let mut hydrated = load_or_hydrate_directory(
         &fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
         &state,
         Some(&client),
         &fx.sk_owner,
@@ -998,7 +1008,8 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
     // Owner handle collision refused.
     let owner_err = backfill_join_drop_directory_if_missing(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &state,
@@ -1020,7 +1031,8 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
     // Active member handle collision refused.
     let member_err = backfill_join_drop_directory_if_missing(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &state,
@@ -1048,7 +1060,8 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
     // Distinct non-colliding handle succeeds.
     let dir_seq = backfill_join_drop_directory_if_missing(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &state,
@@ -1080,7 +1093,8 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
     // Open a JoinPen door with pending buffer cap = 2.
     let opened = open_pobox_door(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "farm",
         600,
         Some(2),
@@ -1102,7 +1116,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
     // 1. Fill buffer with 2 knocks (`bob`, `carol`).
     let j1_dir = TestDir::new("stream-j1");
     let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
-    let j1_kc = InMemoryKeychain::new();
+    let j1_kc = InMemoryHotKeychain::new();
     let k1 = submit_pobox_knock(
         &mut j1_store,
         &j1_kc,
@@ -1118,7 +1132,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
 
     let j2_dir = TestDir::new("stream-j2");
     let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
-    let j2_kc = InMemoryKeychain::new();
+    let j2_kc = InMemoryHotKeychain::new();
     let k2 = submit_pobox_knock(
         &mut j2_store,
         &j2_kc,
@@ -1135,7 +1149,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
     // 2. While pending buffer is full (2/2), a 3rd knock (`dave`) MUST fail with uniform 404.
     let j3_dir = TestDir::new("stream-j3");
     let mut j3_store = ClientStore::open(j3_dir.path().to_path_buf()).unwrap();
-    let j3_kc = InMemoryKeychain::new();
+    let j3_kc = InMemoryHotKeychain::new();
     assert!(
         submit_pobox_knock(
             &mut j3_store,
@@ -1155,7 +1169,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
     // 3. Approve `bob` (`close_door_after = false`) -> commits Layer-0 + directory, then acks
     //    `bob`'s drop_id to free 1 buffer slot!
     fx.mock.lock().unwrap().event_log.clear();
-    let batch1 = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+    let batch1 = fetch_and_verify_door_drops(&fx.owner_hot, &client, &fx.sk_owner, &opened.door_id)
         .await
         .unwrap();
     assert_eq!(batch1.door_kind, DoorKind::JoinPen);
@@ -1169,7 +1183,8 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
         .clone();
     approve_pobox_join_drop(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &bob_drop,
@@ -1224,7 +1239,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
 
     // Approve `carol` and `dave`, and verify corrupt raw drops are captured in `invalid_drop_ids`
     // and deleted via `ack_pobox_door_drops`.
-    let batch2 = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+    let batch2 = fetch_and_verify_door_drops(&fx.owner_hot, &client, &fx.sk_owner, &opened.door_id)
         .await
         .unwrap();
     assert_eq!(batch2.drops.len(), 2);
@@ -1236,7 +1251,8 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
             .unwrap();
         approve_pobox_join_drop(
             &mut fx.owner_store,
-            &fx.owner_kc,
+            &fx.owner_hot,
+            &fx.owner_vault,
             &client,
             &fx.sk_owner,
             drop,
@@ -1276,7 +1292,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
         .unwrap()
         .1
         .push(junk);
-    let batch3 = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+    let batch3 = fetch_and_verify_door_drops(&fx.owner_hot, &client, &fx.sk_owner, &opened.door_id)
         .await
         .unwrap();
     assert_eq!(batch3.invalid_drop_count, 1);
@@ -1305,7 +1321,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
     // Closing the door and acking afterwards returns Ok(0) cleanly on 404.
     close_pobox_door(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -1340,7 +1356,8 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
     // Enroll a separate non-owner member directory/store with its own derived transport key.
     let member_dir = TestDir::new("member-p1-3");
     let mut member_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
-    let member_kc = InMemoryKeychain::new();
+    let member_kc = InMemoryHotKeychain::new();
+    let member_vault = InMemoryOwnerVault::new();
     let member_seed = load_or_init_master_seed(&member_kc).unwrap();
     let sk_bob = derive_pen_transport_key(&member_seed, &fx.group_id);
     let bob_kem = HybridKemKeyPair::generate().unwrap();
@@ -1398,6 +1415,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
     let bare_err = open_pobox_door_with_client(
         &mut member_store,
         &member_kc,
+        &member_vault,
         &dead_client,
         &member_rec,
         600,
@@ -1416,6 +1434,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
         let err = open_pobox_door_with_client(
             &mut member_store,
             &member_kc,
+            &member_vault,
             &client,
             &member_rec,
             600,
@@ -1436,6 +1455,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
     let opened = open_pobox_door_with_client(
         &mut member_store,
         &member_kc,
+        &member_vault,
         &client,
         &member_rec,
         600,
@@ -1521,7 +1541,8 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
 
     let err = open_pobox_door_with_client(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &owner_rec,
         600,
@@ -1545,7 +1566,8 @@ async fn reconstruct_persisted_door_reproduces_exact_key_and_fails_closed() {
 
     let opened = open_pobox_door_with_client(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &owner_rec,
         600,
@@ -1563,7 +1585,7 @@ async fn reconstruct_persisted_door_reproduces_exact_key_and_fails_closed() {
 
     // On-demand reconstruction reproduces the exact `hgd1.` key and metadata.
     let reconstructed =
-        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &opened.door_id)
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_hot, fx.group_id, &opened.door_id)
             .unwrap()
             .expect("expected reconstructed door");
     assert_eq!(reconstructed.door_id, opened.door_id);
@@ -1578,7 +1600,7 @@ async fn reconstruct_persisted_door_reproduces_exact_key_and_fails_closed() {
 
     // Absent door returns `Ok(None)`.
     assert!(
-        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &[0xEE; 16])
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_hot, fx.group_id, &[0xEE; 16])
             .unwrap()
             .is_none()
     );
@@ -1586,25 +1608,25 @@ async fn reconstruct_persisted_door_reproduces_exact_key_and_fails_closed() {
     // Group ID mismatch fails closed.
     let wrong_gid = GroupId([0x99; 32]);
     assert!(
-        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, wrong_gid, &opened.door_id)
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_hot, wrong_gid, &opened.door_id)
             .is_err()
     );
 
     // Tampered payload CBOR fails closed.
-    let mut tampered = load_door_secret(&fx.owner_kc, &opened.door_id)
+    let mut tampered = load_door_secret(&fx.owner_hot, &opened.door_id)
         .unwrap()
         .unwrap();
     tampered.door_open_payload_cbor.push(0xFF);
-    save_door_secret(&fx.owner_store, &fx.owner_kc, &tampered).unwrap();
+    save_door_secret(&fx.owner_store, &fx.owner_hot, &tampered).unwrap();
     assert!(
-        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &opened.door_id)
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_hot, fx.group_id, &opened.door_id)
             .is_err()
     );
 
     // After deletion, reconstruction returns `Ok(None)`.
-    delete_door_secret(&fx.owner_store, &fx.owner_kc, &opened.door_id).unwrap();
+    delete_door_secret(&fx.owner_store, &fx.owner_hot, &opened.door_id).unwrap();
     assert!(
-        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &opened.door_id)
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_hot, fx.group_id, &opened.door_id)
             .unwrap()
             .is_none()
     );
@@ -1618,7 +1640,8 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
     // 1. Open single-use JoinPen door, submit knock, and inject HTTP 500 on close_door.
     let opened = open_pobox_door(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         "farm",
         600,
         Some(1),
@@ -1629,7 +1652,7 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
     .unwrap();
     let bob_dir = TestDir::new("cc09b-bob");
     let mut bob_store = ClientStore::open(bob_dir.path().to_path_buf()).unwrap();
-    let bob_kc = InMemoryKeychain::new();
+    let bob_kc = InMemoryHotKeychain::new();
     submit_pobox_knock(
         &mut bob_store,
         &bob_kc,
@@ -1643,7 +1666,7 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
     .await
     .unwrap();
 
-    let batch = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+    let batch = fetch_and_verify_door_drops(&fx.owner_hot, &client, &fx.sk_owner, &opened.door_id)
         .await
         .unwrap();
     assert_eq!(batch.drops.len(), 1);
@@ -1651,7 +1674,8 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
     fx.mock.lock().unwrap().fail_close_door = true;
     let approved = approve_pobox_join_drop(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &batch.drops[0],
@@ -1670,7 +1694,7 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
         "HTTP 500 on pobox_close_door must report door_closed=false"
     );
     assert!(
-        load_door_secret(&fx.owner_kc, &opened.door_id)
+        load_door_secret(&fx.owner_hot, &opened.door_id)
             .unwrap()
             .is_some(),
         "local door secret MUST be preserved when remote close failed with non-404 error"
@@ -1724,7 +1748,8 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
 
     let owner_batch = list_pobox_owner_requests(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -1788,7 +1813,8 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
     // List the pending request at owner_epoch == 1.
     let batch = list_pobox_owner_requests(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -1804,7 +1830,8 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
     stale_epoch_req.owner_epoch = 99;
     let epoch_err = process_pobox_owner_request(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &stale_epoch_req,
@@ -1882,7 +1909,8 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
 
     let rev_err = process_pobox_owner_request(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &listed,
@@ -1978,7 +2006,8 @@ async fn v0215_process_pobox_owner_request_respects_members_can_host_off_and_cli
 
     let batch = list_pobox_owner_requests(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &fx.group_id,
@@ -1990,7 +2019,8 @@ async fn v0215_process_pobox_owner_request_respects_members_can_host_off_and_cli
     // Because `members_can_host == false`, approving even with `client_only = false` yields `is_host = false`!
     let action = process_pobox_owner_request(
         &mut fx.owner_store,
-        &fx.owner_kc,
+        &fx.owner_hot,
+        &fx.owner_vault,
         &client,
         &fx.sk_owner,
         &batch.requests[0],

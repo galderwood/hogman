@@ -764,7 +764,7 @@ async fn staged_recovery_keys_passes_when_clean_and_warns_when_present() {
     use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId, HybridKemKeyPair};
     use url::Url;
 
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_owner_vault};
 
     let state_dir = std::env::temp_dir().join(format!(
         "hm-doctor-staged-{}",
@@ -810,7 +810,7 @@ async fn staged_recovery_keys_passes_when_clean_and_warns_when_present() {
         .expect("expected staged_recovery_keys check");
     assert_eq!(check_clean.status, CheckStatus::Pass);
 
-    let kc = open_device_keychains(&state_dir).unwrap();
+    let kc = open_owner_vault(&state_dir).unwrap();
     let staged_sk = Ed25519SecretKey::generate().unwrap();
     let staged_kem = HybridKemKeyPair::generate().unwrap();
     crate::ops::store_pending_owner_secret_key(&kc, gid, 2, &staged_sk).unwrap();
@@ -858,7 +858,7 @@ async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
     use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
     use url::Url;
 
-    use crate::state::{ClientStore, KeychainSlot, PenClientRecord};
+    use crate::state::{ClientStore, OwnerKeySlot, PenClientRecord};
 
     let state_dir = std::env::temp_dir().join(format!(
         "hm-doctor-staged-corrupt-{}",
@@ -898,7 +898,7 @@ async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
 
     let sk_path = keys_dir.join(format!(
         "{}.key",
-        KeychainSlot::pending_owner_key(gid).slot_id()
+        OwnerKeySlot::PendingOwnerSigningKey(gid).slot_id()
     ));
     std::fs::write(&sk_path, [0x01, 0x02, 0x03]).unwrap();
     #[cfg(unix)]
@@ -911,7 +911,7 @@ async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
     {
         let kem_path = keys_dir.join(format!(
             "{}.key",
-            KeychainSlot::pending_owner_kem_key(gid).slot_id()
+            OwnerKeySlot::PendingOwnerHybridKem(gid).slot_id()
         ));
         let target = state_dir.join("nonexistent-target");
         std::os::unix::fs::symlink(&target, &kem_path).unwrap();

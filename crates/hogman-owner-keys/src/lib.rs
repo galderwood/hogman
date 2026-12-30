@@ -1,9 +1,10 @@
-//! Hogman V2 cold pen-owner key custody, `HGO1` Argon2id password-sealed vaults, and unified
-//! device keychains (`RT-15` / `#5608` / `I-137`).
+//! Hogman V2 cold pen-owner key custody and `HGO1` Argon2id password-sealed vaults
+//! (`RT-15` / `#5608` / `I-137`).
 //!
 //! Strictly separated from hot-only `hogman-client-core` so background daemon hot paths and
-//! API servers cannot reach `sk_owner`, `owner_dk`, `OwnerKeyVault`, `KeychainStore`,
-//! `LocalFileKeychain`, `HGO1`, or `argon2` at the Cargo crate boundary.
+//! API servers cannot reach `sk_owner`, `owner_dk`, `OwnerKeyVault`, `HGO1`, or `argon2` at
+//! the Cargo crate boundary, and hot (`HotKeychainStore`) vs cold (`OwnerKeyVaultStore`)
+//! custody remain disjoint everywhere.
 //!
 //! Defines NO `dev-client` feature flag (`RT-2` / `RT-12`); reads
 //! `hogman_client_core::dev_guard::BUILD_CHANNEL_TAG` directly for `HGO1` AAD channel binding.
@@ -12,7 +13,6 @@
 
 mod hgo1;
 mod owner_vault;
-mod unified;
 
 #[cfg(test)]
 mod tests;
@@ -28,14 +28,9 @@ pub use hgo1::{
     validate_unlock_owner_password,
 };
 pub use owner_vault::{
-    HGO1_VAULT_MAGIC, KeyKind, KeychainSlot, OWNER_UNLOCK_ABSOLUTE_CAP, OWNER_UNLOCK_IDLE_TIMEOUT,
-    OwnerCustodyKind, OwnerKeyAccess, OwnerKeySlot, OwnerKeyVault, OwnerKeyVaultStore,
-    OwnerUnlockCache, OwnerVaultInspection, StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo,
-    UnlockedOwnerKeys, inspect_owner_state_from_owner_slots, open_owner_vault,
-    open_owner_vault_readonly, owner_store_has_local_custody, pen_has_local_owner_custody,
-    try_load_unattended_from_owner_slots,
-};
-pub use unified::{
-    DeviceKeychains, InMemoryKeychain, KeychainStore, LocalFileKeychain, SessionDeviceKeychains,
-    open_device_keychains, open_session_keychains,
+    HGO1_VAULT_MAGIC, OWNER_UNLOCK_ABSOLUTE_CAP, OWNER_UNLOCK_IDLE_TIMEOUT, OwnerCustodyKind,
+    OwnerKeyAccess, OwnerKeySlot, OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache,
+    OwnerVaultInspection, StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo, UnlockedOwnerKeys,
+    open_owner_vault, open_owner_vault_readonly, open_owner_vault_with_cache,
+    owner_store_has_local_custody, pen_has_local_owner_custody,
 };

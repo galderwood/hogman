@@ -19,8 +19,9 @@ use hogman_dag::{
 
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
-    load_authority_state_from_file_with_pin, load_authority_state_from_user_file_with_pin,
+    ClientStore, HotKeychainStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore,
+    PenClientRecord, PenLifecycleStatus, load_authority_state_from_file_with_pin,
+    load_authority_state_from_user_file_with_pin,
 };
 
 use super::directory::publish_directory_with_state;
@@ -684,11 +685,12 @@ pub async fn plan_recover_rotate_owner_with_options(
 /// and publishes a clean rebuilt `DirectorySnapshot`.
 pub async fn execute_recover_rotate_owner(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     phrase: &RecoveryPhrase,
     plan: RecoverRotateOwnerPlan,
 ) -> anyhow::Result<RecoverRotateOwnerOutcome> {
-    execute_recover_rotate_owner_with_vault_password(store, keychain, phrase, plan, None).await
+    execute_recover_rotate_owner_with_vault_password(store, hot, owner, phrase, plan, None).await
 }
 
 /// Same as [`execute_recover_rotate_owner`], optionally sealing the staged and promoted
@@ -697,7 +699,8 @@ pub async fn execute_recover_rotate_owner(
 /// when `seal_password` is `None`.
 pub async fn execute_recover_rotate_owner_with_vault_password(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     phrase: &RecoveryPhrase,
     plan: RecoverRotateOwnerPlan,
     seal_password: Option<&str>,
@@ -899,22 +902,22 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         |_| Ok(()),
         |_rec, root_dir| {
             if let Some((ref pending_sealed, _)) = pre_sealed_bundles {
-                keychain.write_sealed_pending_owner_vault(rec.group_id, pending_sealed)?;
-                delete_pending_owner_secret_key(keychain, rec.group_id)
+                owner.write_sealed_pending_owner_vault(rec.group_id, pending_sealed)?;
+                delete_pending_owner_secret_key(owner, rec.group_id)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                delete_pending_owner_kem_keypair(keychain, rec.group_id)
+                delete_pending_owner_kem_keypair(owner, rec.group_id)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
             } else {
-                keychain.delete_sealed_pending_owner_vault(rec.group_id)?;
+                owner.delete_sealed_pending_owner_vault(rec.group_id)?;
                 store_pending_owner_secret_key(
-                    keychain,
+                    owner,
                     rec.group_id,
                     new_owner_epoch,
                     &sk_owner_new,
                 )
                 .map_err(|e| crate::CliError::Config(e.to_string()))?;
                 store_pending_owner_kem_keypair(
-                    keychain,
+                    owner,
                     rec.group_id,
                     new_owner_epoch,
                     &owner_kem_new,
@@ -993,27 +996,27 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         },
         |_updated_rec, _root_dir| {
             if let Some((_, ref active_sealed)) = pre_sealed_bundles {
-                keychain.write_sealed_active_owner_vault(rec.group_id, active_sealed)?;
-                keychain.delete_sealed_pending_owner_vault(rec.group_id)?;
-                let _ = keychain.wipe_legacy_plaintext_owner_files(rec.group_id)?;
+                owner.write_sealed_active_owner_vault(rec.group_id, active_sealed)?;
+                owner.delete_sealed_pending_owner_vault(rec.group_id)?;
+                let _ = owner.wipe_legacy_plaintext_owner_files(rec.group_id)?;
             } else {
                 // Explicitly wipe any stale sealed active/pending vaults BEFORE writing new
                 // plaintext owner slots so an old vault never shadows the rotated key (`I-137`).
-                keychain.delete_sealed_active_owner_vault(rec.group_id)?;
-                keychain.delete_sealed_pending_owner_vault(rec.group_id)?;
-                keychain.store_secret(
-                    &KeychainSlot::owner_key(rec.group_id),
+                owner.delete_sealed_active_owner_vault(rec.group_id)?;
+                owner.delete_sealed_pending_owner_vault(rec.group_id)?;
+                owner.store_owner_secret(
+                    &OwnerKeySlot::OwnerSigningKey(rec.group_id),
                     KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                     sk_owner_new.as_bytes(),
                 )?;
-                store_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)
+                store_owner_kem_keypair(owner, rec.group_id, &owner_kem_new)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                delete_pending_owner_secret_key(keychain, rec.group_id)
+                delete_pending_owner_secret_key(owner, rec.group_id)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                delete_pending_owner_kem_keypair(keychain, rec.group_id)
+                delete_pending_owner_kem_keypair(owner, rec.group_id)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
             }
-            store_pen_gmk(keychain, rec.group_id, &new_gmk)
+            store_pen_gmk(hot, rec.group_id, &new_gmk)
                 .map_err(|e| crate::CliError::Config(e.to_string()))?;
             Ok(())
         },
@@ -1031,7 +1034,8 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
 
     let pub_out = publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner_new,
@@ -1082,7 +1086,8 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
 #[allow(clippy::too_many_arguments)]
 pub async fn recover_rotate_owner(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     phrase: &RecoveryPhrase,
     policy: RecoveryRevocationPolicy,
@@ -1100,7 +1105,7 @@ pub async fn recover_rotate_owner(
         allow_insecure_http,
     )
     .await?;
-    execute_recover_rotate_owner(store, keychain, phrase, plan).await
+    execute_recover_rotate_owner(store, hot, owner, phrase, plan).await
 }
 
 /// Mints and self-verifies a 90-day recovery-signed [`FreshnessAttestation`] (`M1`)

@@ -17,8 +17,11 @@ use crate::ops::{
     list_effective_shares, list_shares, load_cert_status_file_optional, parse_pen_target,
     poll_share_cert_status, publish_host_share, remove_host_share, resolve_pen, unix_now_secs,
 };
+use std::sync::Arc;
+
 use crate::state::{
-    ClientStore, SessionDeviceKeychains, canonical_share_scope_key, open_hot_keychain,
+    ClientStore, OwnerUnlockCache, canonical_share_scope_key, open_hot_keychain,
+    open_owner_vault_with_cache,
 };
 
 use super::args::ShareArgs;
@@ -392,7 +395,9 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
@@ -403,7 +408,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 );
                 super::owner_unlock::reconcile_and_unlock_pen_record(
                     &mut store,
-                    &keychain,
+                    &owner,
                     gid,
                     true,
                     &pw_source,
@@ -411,7 +416,8 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             }
             let out = assign_share(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &slug,
                 &device,

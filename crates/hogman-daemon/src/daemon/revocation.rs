@@ -240,7 +240,7 @@ impl Layer0RevocationVerifier {
                     }
                 };
                 let device_pubkey = prepared.rec.device_pubkey;
-                match ops::apply_pen_sync_result_split(
+                match ops::apply_pen_sync_result(
                     &mut store, &hot, &owner, &prepared, fetched, false, false,
                 ) {
                     Ok((outcome, _)) => {

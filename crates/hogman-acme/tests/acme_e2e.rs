@@ -17,7 +17,7 @@ use hogman_acme::test_support::{
 };
 use hogman_acme::{
     AcmeConfig, AcmeError, AcmeProvider, CertManager, Dns01Client, Ed25519HostSigner,
-    HostKeySigner, LockMode, MAX_JSON_RESPONSE_BYTES, Ns1ClientConfig, Ns1HttpClient,
+    HostKeySigner, MAX_JSON_RESPONSE_BYTES, Ns1ClientConfig, Ns1HttpClient,
     RenewalDecision,
 };
 use instant_acme::RetryPolicy;
@@ -41,7 +41,6 @@ fn build_test_manager(
     ns1_url: &str,
     signer: Arc<Ed25519HostSigner>,
     clock_val: Arc<AtomicI64>,
-    lock_mode: LockMode,
 ) -> CertManager {
     let c1 = Arc::clone(&clock_val);
     let c2 = Arc::clone(&clock_val);
@@ -71,7 +70,6 @@ fn build_test_manager(
         .initial_delay(Duration::from_millis(5))
         .backoff(1.2)
         .timeout(Duration::from_secs(5));
-    cfg.lock_mode = lock_mode;
     cfg.clock = Some(Arc::new(move || c2.load(Ordering::SeqCst)));
 
     CertManager::new(cfg, dns_client).unwrap()
@@ -108,7 +106,6 @@ async fn e2e_le_happy_path_pop_signing_immediate_delete_and_certified_key() {
         stack.ns1_base_url(),
         signer,
         now,
-        LockMode::Auto,
     );
 
     // Issue 2-part share cert
@@ -173,7 +170,6 @@ async fn e2e_immediate_delete_on_validation_failure_and_no_failover_on_dns_or_40
         stack.ns1_base_url(),
         signer,
         now,
-        LockMode::Auto,
     );
 
     // 1. DNS validation failure -> immediate DELETE runs AND ZERO failover to GTS!
@@ -246,7 +242,6 @@ async fn e2e_failover_le_to_lazy_gts_on_429_and_503_reuses_single_gts_account() 
         stack.ns1_base_url(),
         Arc::clone(&signer),
         Arc::clone(&now),
-        LockMode::Auto,
     );
 
     // Share #1: LE returns 429 rateLimited -> lazy GTS account created with 1 EAB mint + mailto:
@@ -292,7 +287,6 @@ async fn e2e_failover_le_to_lazy_gts_on_429_and_503_reuses_single_gts_account() 
         stack.ns1_base_url(),
         signer,
         now,
-        LockMode::Auto,
     );
     let cert3 = mgr_restarted
         .ensure_certificate("app3--pen.hogmanpens.example")
@@ -330,7 +324,6 @@ async fn e2e_ari_replaces_matching_account_and_one_shot_retry_on_409_and_403() {
         stack.ns1_base_url(),
         signer,
         now,
-        LockMode::Auto,
     );
 
     let fqdn = "ariapp--pen.hogmanpens.example";
@@ -465,7 +458,6 @@ async fn e2e_failover_on_le_transport_outage_and_no_failover_on_duplicate_cert_4
         stack.ns1_base_url(),
         Arc::clone(&signer),
         Arc::clone(&now),
-        LockMode::Auto,
     );
     let err = mgr_dup
         .ensure_certificate("dup--pen.hogmanpens.example")
@@ -495,7 +487,6 @@ async fn e2e_failover_on_le_transport_outage_and_no_failover_on_duplicate_cert_4
         stack.ns1_base_url(),
         signer,
         now,
-        LockMode::Auto,
     );
     let cert = mgr_outage
         .ensure_certificate("outage--pen.hogmanpens.example")
@@ -532,7 +523,6 @@ async fn e2e_no_ari_queries_or_replaces_when_ca_directory_lacks_renewal_info() {
         stack.ns1_base_url(),
         signer,
         now,
-        LockMode::Auto,
     );
 
     let fqdn = "noari--pen.hogmanpens.example";
@@ -574,7 +564,6 @@ async fn e2e_rejects_wildcard_leaf_cert_and_runs_nfs_fallback_plus_gc() {
         stack.ns1_base_url(),
         signer,
         now,
-        LockMode::ForceExclusiveFallback,
     );
 
     // 1. CA returns a wildcard cert -> SingleSanViolation, NOT stored, NO failover
@@ -848,7 +837,6 @@ async fn e2e_acme_directory_and_ari_redirects_fail_closed_without_following() {
         &ns1.base_url,
         signer,
         now,
-        LockMode::Auto,
     );
 
     let err = mgr

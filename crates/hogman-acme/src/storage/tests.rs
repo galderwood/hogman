@@ -1,17 +1,14 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 use crate::AcmeProvider;
-use crate::ns1::{ClockFn, random_bytes};
+use crate::ns1::random_bytes;
 
 fn temp_dir(name: &str) -> PathBuf {
     let nonce = hex::encode(random_bytes(6).unwrap());
@@ -103,83 +100,19 @@ fn atomic_write_sets_0600_and_persists_certs_and_retry() {
 }
 
 #[test]
-fn flock_and_nfs_exclusive_fallback_with_five_minute_stale_takeover() {
+fn file_try_lock_prevents_concurrent_lock_acquisition() {
     let dir = temp_dir("locks");
-    let now = Arc::new(AtomicI64::new(1_750_000_000));
-    let now_clone = Arc::clone(&now);
-    let clock: ClockFn = Arc::new(move || now_clone.load(Ordering::SeqCst));
+    let storage = AcmeStorage::open(&dir).unwrap();
 
-    // 1. Standard Rust safe File::try_lock() prevents concurrent lock acquisition
-    let storage_flock = AcmeStorage::open_with_options(
-        &dir,
-        LockMode::Auto,
-        STALE_LOCK_TIMEOUT,
-        Arc::clone(&clock),
-        None,
-    )
-    .unwrap();
-    let guard = storage_flock
-        .try_lock("app--pen.hogmanpens.example")
-        .unwrap();
-    assert!(!guard.is_exclusive_file_fallback());
+    let guard = storage.try_lock("app--pen.hogmanpens.example").unwrap();
     assert!(
-        storage_flock
-            .try_lock("app--pen.hogmanpens.example")
-            .is_err()
+        storage.try_lock("app--pen.hogmanpens.example").is_err(),
+        "concurrent try_lock on held key must fail"
     );
     drop(guard);
-    let guard2 = storage_flock
-        .try_lock("app--pen.hogmanpens.example")
-        .unwrap();
+
+    let guard2 = storage.try_lock("app--pen.hogmanpens.example").unwrap();
     drop(guard2);
-
-    // 2. Simulated NFS/SMB ENOLCK/EOPNOTSUPP -> O_CREAT|O_EXCL fallback + 5-min stale takeover
-    let storage_nfs = AcmeStorage::open_with_options(
-        &dir,
-        LockMode::ForceExclusiveFallback,
-        STALE_LOCK_TIMEOUT,
-        Arc::clone(&clock),
-        None,
-    )
-    .unwrap();
-    let g1 = storage_nfs.try_lock("share-lock").unwrap();
-    assert!(g1.is_exclusive_file_fallback());
-
-    // Still fresh at +299s -> must NOT take over!
-    now.fetch_add(299, Ordering::SeqCst);
-    assert!(storage_nfs.try_lock("share-lock").is_err());
-
-    // At +300s (5 minutes) -> stale lock takeover succeeds!
-    now.fetch_add(1, Ordering::SeqCst);
-    let g2 = storage_nfs.try_lock("share-lock").unwrap();
-    assert!(g2.is_exclusive_file_fallback());
-
-    // Dropping the old timed-out guard g1 must NOT unlink g2's live lockfile!
-    drop(g1);
-    assert!(
-        storage_nfs.try_lock("share-lock").is_err(),
-        "old guard drop must not delete new owner's lockfile"
-    );
-
-    // Dropping g2 releases the lock cleanly
-    drop(g2);
-    let g3 = storage_nfs.try_lock("share-lock").unwrap();
-    drop(g3);
-
-    // Verify ENOLCK / EOPNOTSUPP classifier
-    assert!(is_lock_unsupported(&io::Error::from(
-        io::ErrorKind::Unsupported
-    )));
-    #[cfg(target_os = "macos")]
-    {
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(77))); // ENOLCK
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(45))); // EOPNOTSUPP
-    }
-    #[cfg(target_os = "linux")]
-    {
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(37))); // ENOLCK
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(95))); // EOPNOTSUPP
-    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -284,90 +217,6 @@ fn gc_deleted_shares_removes_stale_certs_and_retries_but_keeps_accounts() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn concurrent_stale_exclusive_lockfile_reclaim_never_allows_two_holders() {
-    use std::sync::Barrier;
-    use std::sync::atomic::AtomicUsize;
-
-    let dir = temp_dir("stale-race");
-    let now = Arc::new(AtomicI64::new(1_750_000_000));
-    let now_clone = Arc::clone(&now);
-    let clock: ClockFn = Arc::new(move || now_clone.load(Ordering::SeqCst));
-
-    let storage = AcmeStorage::open_with_options(
-        &dir,
-        LockMode::ForceExclusiveFallback,
-        STALE_LOCK_TIMEOUT,
-        clock,
-        None,
-    )
-    .unwrap();
-
-    const CONTENDERS: usize = 8;
-    const ROUNDS: usize = 20;
-
-    for _round in 0..ROUNDS {
-        // Seed a lockfile and simulate a crashed holder by forgetting its guard
-        // and advancing the clock past STALE_LOCK_TIMEOUT.
-        let abandoned = storage.try_lock("contended-share").unwrap();
-        std::mem::forget(abandoned);
-        now.fetch_add(STALE_LOCK_TIMEOUT.as_secs() as i64 + 1, Ordering::SeqCst);
-
-        let start_barrier = Arc::new(Barrier::new(CONTENDERS));
-        let done_barrier = Arc::new(Barrier::new(CONTENDERS));
-        let active_in_cs = Arc::new(AtomicUsize::new(0));
-        let winners = Arc::new(AtomicUsize::new(0));
-
-        std::thread::scope(|s| {
-            for _ in 0..CONTENDERS {
-                let st = storage.clone();
-                let sb = Arc::clone(&start_barrier);
-                let db = Arc::clone(&done_barrier);
-                let active = Arc::clone(&active_in_cs);
-                let wins = Arc::clone(&winners);
-                s.spawn(move || {
-                    sb.wait();
-                    let acquired = st.try_lock("contended-share");
-                    if let Ok(_guard) = acquired {
-                        let prev = active.fetch_add(1, Ordering::SeqCst);
-                        assert_eq!(
-                            prev, 0,
-                            "two contending reclaimers entered critical section!"
-                        );
-                        wins.fetch_add(1, Ordering::SeqCst);
-                        // Keep holding the lock while every other contender finishes trying.
-                        std::thread::sleep(Duration::from_millis(2));
-                        db.wait();
-                        assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
-                        // `_guard` drops here, cleanly releasing the lockfile.
-                    } else {
-                        db.wait();
-                    }
-                });
-            }
-        });
-
-        assert_eq!(
-            winners.load(Ordering::SeqCst),
-            1,
-            "exactly one contender must win each stale takeover round"
-        );
-        assert_eq!(active_in_cs.load(Ordering::SeqCst), 0);
-
-        // Confirm no leaked lockfiles or reclaim artifacts remain in `locks/`.
-        let stray: Vec<_> = fs::read_dir(dir.join("locks"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            stray.is_empty(),
-            "expected clean locks/ dir after guard drop, found {stray:?}"
-        );
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
 fn sample_meta(fqdn: &str) -> CertMetadata {
     CertMetadata {
         fqdn: fqdn.to_owned(),
@@ -462,50 +311,39 @@ fn gc_deleted_shares_skips_actively_locked_fqdn_and_preserves_retry() {
 fn concurrent_retry_state_updates_serialize_without_would_block_drops() {
     use std::sync::Barrier;
 
-    for mode in [LockMode::Auto, LockMode::ForceExclusiveFallback] {
-        let dir = temp_dir(&format!("retry-contend-{mode:?}"));
-        let storage = AcmeStorage::open_with_options(
-            &dir,
-            mode,
-            STALE_LOCK_TIMEOUT,
-            Arc::new(|| 1_750_000_000),
-            None,
-        )
-        .unwrap();
+    let dir = temp_dir("retry-contend");
+    let storage = AcmeStorage::open_with_options(&dir, Arc::new(|| 1_750_000_000), None).unwrap();
 
-        const WORKERS: usize = 6;
-        const UPDATES_PER_WORKER: u32 = 5;
-        let barrier = Arc::new(Barrier::new(WORKERS));
+    const WORKERS: usize = 6;
+    const UPDATES_PER_WORKER: u32 = 5;
+    let barrier = Arc::new(Barrier::new(WORKERS));
 
-        std::thread::scope(|s| {
-            for worker_id in 0..WORKERS {
-                let st = storage.clone();
-                let b = Arc::clone(&barrier);
-                s.spawn(move || {
-                    let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
-                    b.wait();
-                    for _ in 0..UPDATES_PER_WORKER {
-                        st.record_failure_with_scope(&fqdn, "rate-limited", Some(120), Some("pen"))
-                            .expect(
-                                "bounded retry-state lock must not drop updates with WouldBlock",
-                            );
-                    }
-                });
-            }
-        });
-
-        let state = storage.load_retry_state().unwrap();
-        assert_eq!(state.entries.len(), WORKERS);
+    std::thread::scope(|s| {
         for worker_id in 0..WORKERS {
-            let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
-            let entry = &state.entries[&fqdn];
-            assert_eq!(entry.failures, UPDATES_PER_WORKER);
-            assert!(entry.explicit_retry_after);
-            assert_eq!(entry.rate_limit_scope.as_deref(), Some("pen"));
+            let st = storage.clone();
+            let b = Arc::clone(&barrier);
+            s.spawn(move || {
+                let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
+                b.wait();
+                for _ in 0..UPDATES_PER_WORKER {
+                    st.record_failure_with_scope(&fqdn, "rate-limited", Some(120), Some("pen"))
+                        .expect("bounded retry-state lock must not drop updates with WouldBlock");
+                }
+            });
         }
+    });
 
-        let _ = fs::remove_dir_all(&dir);
+    let state = storage.load_retry_state().unwrap();
+    assert_eq!(state.entries.len(), WORKERS);
+    for worker_id in 0..WORKERS {
+        let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
+        let entry = &state.entries[&fqdn];
+        assert_eq!(entry.failures, UPDATES_PER_WORKER);
+        assert!(entry.explicit_retry_after);
+        assert_eq!(entry.rate_limit_scope.as_deref(), Some("pen"));
     }
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]

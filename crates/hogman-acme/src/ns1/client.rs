@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
 use reqwest::Certificate;
+use serde::Serialize;
 use tracing::warn;
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::pop::{Ns1Action, sign_host_pop};
+use super::pop::{HostPoP, Ns1Action, sign_host_pop};
 use super::signer::HostKeySigner;
 use super::types::{
     CheckTxtRequest, Dns01Client, EabRequest, EabResponse, GtsEabCredentials, IssuedCertRequest,
@@ -246,6 +247,61 @@ impl Ns1HttpClient {
         Ok(base)
     }
 
+    fn verify_pen_slug_matches(&self, pen: &str) -> Result<()> {
+        if let Some(ref binding) = self.pen_slug_binding
+            && pen != binding.pen_slug
+        {
+            return Err(AcmeError::DnsChallenge(format!(
+                "challenge FQDN pen {pen:?} does not match pen_slug_binding.pen_slug {:?}",
+                binding.pen_slug
+            )));
+        }
+        if let Some(ref voucher) = self.admission_voucher
+            && pen != voucher.pen_slug
+        {
+            return Err(AcmeError::DnsChallenge(format!(
+                "challenge FQDN pen {pen:?} does not match admission_voucher.pen_slug {:?}",
+                voucher.pen_slug
+            )));
+        }
+        Ok(())
+    }
+
+    fn sign_pop(&self, action: Ns1Action, challenge_fqdn: &str, value: &str) -> Result<HostPoP> {
+        sign_host_pop(
+            self.host_signer.as_ref(),
+            action,
+            challenge_fqdn,
+            value,
+            &self.group_id,
+            &self.signer_pubkey,
+            &self.grant_id,
+            (self.clock)(),
+        )
+    }
+
+    async fn send_signed_json<T: Serialize>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        action_label: &str,
+        req_body: &T,
+    ) -> Result<reqwest::Response> {
+        let url = self.endpoint(path)?;
+        let resp = self
+            .http
+            .request(method, url)
+            .json(req_body)
+            .send()
+            .await
+            .map_err(|e| AcmeError::DnsChallenge(format!("ns1 {action_label} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(classify_ns1_error_response(action_label, resp, (self.clock)()).await);
+        }
+        Ok(resp)
+    }
+
     async fn send_txt_op(
         &self,
         method: reqwest::Method,
@@ -257,68 +313,23 @@ impl Ns1HttpClient {
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let canonical_challenge = parsed.challenge_fqdn();
         validate_txt_value(txt_value)?;
-        if matches!(action, Ns1Action::PutTxt)
-            && let Some(ref binding) = self.pen_slug_binding
-            && parsed.pen() != binding.pen_slug
-        {
-            return Err(AcmeError::DnsChallenge(format!(
-                "challenge FQDN pen {:?} does not match pen_slug_binding.pen_slug {:?}",
-                parsed.pen(),
-                binding.pen_slug
-            )));
-        }
-        if matches!(action, Ns1Action::PutTxt)
-            && let Some(ref voucher) = self.admission_voucher
-            && parsed.pen() != voucher.pen_slug
-        {
-            return Err(AcmeError::DnsChallenge(format!(
-                "challenge FQDN pen {:?} does not match admission_voucher.pen_slug {:?}",
-                parsed.pen(),
-                voucher.pen_slug
-            )));
+        let is_put = matches!(action, Ns1Action::PutTxt);
+        if is_put {
+            self.verify_pen_slug_matches(parsed.pen())?;
         }
 
-        let ts = (self.clock)();
-        let auth = sign_host_pop(
-            self.host_signer.as_ref(),
-            action,
-            &canonical_challenge,
-            txt_value,
-            &self.group_id,
-            &self.signer_pubkey,
-            &self.grant_id,
-            ts,
-        )?;
-
-        let url = self.endpoint("/v1/txt")?;
+        let auth = self.sign_pop(action, &canonical_challenge, txt_value)?;
         let req_body = TxtRecordRequest {
             fqdn: canonical_challenge,
             value: txt_value.to_owned(),
             auth,
-            admission_voucher: if matches!(action, Ns1Action::PutTxt) {
-                self.admission_voucher.clone()
-            } else {
-                None
-            },
-            pen_slug_binding: if matches!(action, Ns1Action::PutTxt) {
-                self.pen_slug_binding.clone()
-            } else {
-                None
-            },
+            admission_voucher: is_put.then(|| self.admission_voucher.clone()).flatten(),
+            pen_slug_binding: is_put.then(|| self.pen_slug_binding.clone()).flatten(),
         };
 
-        let resp = self
-            .http
-            .request(method, url)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| AcmeError::DnsChallenge(format!("ns1 {} failed: {e}", action.as_str())))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(classify_ns1_error_response(action.as_str(), resp, (self.clock)()).await);
-        }
+        let _ = self
+            .send_signed_json(method, "/v1/txt", action.as_str(), &req_body)
+            .await?;
         Ok(())
     }
 
@@ -327,38 +338,9 @@ impl Ns1HttpClient {
         let parsed = ShareFqdn::parse_challenge_fqdn(challenge_fqdn, &self.pen_apex)
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let canonical_challenge = parsed.challenge_fqdn();
-        if let Some(ref binding) = self.pen_slug_binding
-            && parsed.pen() != binding.pen_slug
-        {
-            return Err(AcmeError::DnsChallenge(format!(
-                "challenge FQDN pen {:?} does not match pen_slug_binding.pen_slug {:?}",
-                parsed.pen(),
-                binding.pen_slug
-            )));
-        }
-        if let Some(ref voucher) = self.admission_voucher
-            && parsed.pen() != voucher.pen_slug
-        {
-            return Err(AcmeError::DnsChallenge(format!(
-                "challenge FQDN pen {:?} does not match admission_voucher.pen_slug {:?}",
-                parsed.pen(),
-                voucher.pen_slug
-            )));
-        }
+        self.verify_pen_slug_matches(parsed.pen())?;
 
-        let ts = (self.clock)();
-        let auth = sign_host_pop(
-            self.host_signer.as_ref(),
-            Ns1Action::CheckTxt,
-            &canonical_challenge,
-            "",
-            &self.group_id,
-            &self.signer_pubkey,
-            &self.grant_id,
-            ts,
-        )?;
-
-        let url = self.endpoint("/v1/check")?;
+        let auth = self.sign_pop(Ns1Action::CheckTxt, &canonical_challenge, "")?;
         let req_body = CheckTxtRequest {
             fqdn: canonical_challenge,
             auth,
@@ -366,18 +348,9 @@ impl Ns1HttpClient {
             pen_slug_binding: self.pen_slug_binding.clone(),
         };
 
-        let resp = self
-            .http
-            .post(url)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| AcmeError::DnsChallenge(format!("ns1 POST /v1/check failed: {e}")))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(classify_ns1_error_response("POST /v1/check", resp, (self.clock)()).await);
-        }
+        let _ = self
+            .send_signed_json(reqwest::Method::POST, "/v1/check", "POST /v1/check", &req_body)
+            .await?;
         Ok(())
     }
 
@@ -402,38 +375,21 @@ impl Ns1HttpClient {
 
         let canonical_challenge = parsed.challenge_fqdn();
         let chain_digest = compute_chain_pem_digest(chain_pem.as_bytes());
-
-        let ts = (self.clock)();
-        let auth = sign_host_pop(
-            self.host_signer.as_ref(),
-            Ns1Action::RecordIssued,
-            &canonical_challenge,
-            &chain_digest,
-            &self.group_id,
-            &self.signer_pubkey,
-            &self.grant_id,
-            ts,
-        )?;
-
-        let url = self.endpoint("/v1/issued")?;
+        let auth = self.sign_pop(Ns1Action::RecordIssued, &canonical_challenge, &chain_digest)?;
         let req_body = IssuedCertRequest {
             fqdn: parsed.as_str().to_owned(),
             chain_pem: chain_pem.to_owned(),
             auth,
         };
 
-        let resp = self
-            .http
-            .post(url)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| AcmeError::DnsChallenge(format!("ns1 POST /v1/issued failed: {e}")))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(classify_ns1_error_response("POST /v1/issued", resp, (self.clock)()).await);
-        }
+        let _ = self
+            .send_signed_json(
+                reqwest::Method::POST,
+                "/v1/issued",
+                "POST /v1/issued",
+                &req_body,
+            )
+            .await?;
         Ok(())
     }
 
@@ -446,41 +402,17 @@ impl Ns1HttpClient {
             Some(raw) if !raw.trim().is_empty() => {
                 let parsed = ShareFqdn::parse_challenge_fqdn(raw, &self.pen_apex)
                     .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
-                if let Some(ref binding) = self.pen_slug_binding
-                    && parsed.pen() != binding.pen_slug
-                {
-                    return Err(AcmeError::DnsChallenge(format!(
-                        "challenge FQDN pen {:?} does not match pen_slug_binding.pen_slug {:?}",
-                        parsed.pen(),
-                        binding.pen_slug
-                    )));
-                }
-                if let Some(ref voucher) = self.admission_voucher
-                    && parsed.pen() != voucher.pen_slug
-                {
-                    return Err(AcmeError::DnsChallenge(format!(
-                        "challenge FQDN pen {:?} does not match admission_voucher.pen_slug {:?}",
-                        parsed.pen(),
-                        voucher.pen_slug
-                    )));
-                }
+                self.verify_pen_slug_matches(parsed.pen())?;
                 Some(parsed.challenge_fqdn())
             }
             _ => None,
         };
 
-        let ts = (self.clock)();
-        let auth = sign_host_pop(
-            self.host_signer.as_ref(),
+        let auth = self.sign_pop(
             Ns1Action::MintEab,
             canonical_fqdn.as_deref().unwrap_or(""),
             "",
-            &self.group_id,
-            &self.signer_pubkey,
-            &self.grant_id,
-            ts,
         )?;
-
         let (admission_voucher, pen_slug_binding) = if canonical_fqdn.is_some() {
             (
                 self.admission_voucher.clone(),
@@ -489,24 +421,15 @@ impl Ns1HttpClient {
         } else {
             (None, None)
         };
-        let url = self.endpoint("/v1/eab")?;
+        let req_body = EabRequest {
+            fqdn: canonical_fqdn,
+            auth,
+            admission_voucher,
+            pen_slug_binding,
+        };
         let resp = self
-            .http
-            .post(url)
-            .json(&EabRequest {
-                fqdn: canonical_fqdn,
-                auth,
-                admission_voucher,
-                pen_slug_binding,
-            })
-            .send()
-            .await
-            .map_err(|e| AcmeError::DnsChallenge(format!("ns1 POST /v1/eab failed: {e}")))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(classify_ns1_error_response("POST /v1/eab", resp, (self.clock)()).await);
-        }
+            .send_signed_json(reqwest::Method::POST, "/v1/eab", "POST /v1/eab", &req_body)
+            .await?;
 
         let body = Zeroizing::new(
             read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES)

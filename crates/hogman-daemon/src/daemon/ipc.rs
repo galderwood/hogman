@@ -5671,7 +5671,7 @@ mod tests {
 
             use super::super::{DaemonConfig, DaemonRuntime};
             use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-            use crate::state::{PenClientRecord, open_device_keychains};
+            use crate::state::{PenClientRecord, open_hot_keychain};
 
             hogman_net::ensure_crypto_provider();
             let mut rnd = [0u8; 6];
@@ -5697,11 +5697,11 @@ mod tests {
             }
 
             let mut alice_store = ClientStore::open(alice_state_dir.clone()).unwrap();
-            let alice_kc = open_device_keychains(&alice_state_dir).unwrap();
+            let alice_kc = open_hot_keychain(&alice_state_dir).unwrap();
             let alice_master = load_or_init_master_seed(&alice_kc).unwrap();
 
             let mut bob_store = ClientStore::open(bob_state_dir.clone()).unwrap();
-            let bob_kc = open_device_keychains(&bob_state_dir).unwrap();
+            let bob_kc = open_hot_keychain(&bob_state_dir).unwrap();
             let bob_master = load_or_init_master_seed(&bob_kc).unwrap();
 
             let sk_owner = Ed25519SecretKey::generate().unwrap();

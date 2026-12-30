@@ -15,7 +15,8 @@ use hogman_cli::ops::{
 };
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, PenClientRecord, open_device_keychains,
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, PenClientRecord, open_hot_keychain,
+    open_owner_vault,
 };
 use hogman_dag::{
     AddDeviceOp, CanonicalCbor, Ed25519PublicKey, GrantId, HybridKemKeyPair, IssueCertGrantOp,
@@ -604,24 +605,25 @@ pub async fn enroll_direct_for_e2e(
 ) -> (Ed25519PublicKey, Option<GrantId>) {
     std::fs::create_dir_all(member_dir).expect("create member_dir");
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).expect("open owner store");
-    let owner_kc = open_device_keychains(owner_dir).expect("open owner keychain");
+    let owner_hot = open_hot_keychain(owner_dir).expect("open owner hot keychain");
+    let owner_vault = open_owner_vault(owner_dir).expect("open owner vault");
     let owner_rec = owner_store
         .find_by_slug(pen)
         .expect("find owner pen")
         .clone();
-    let sk_owner = load_owner_secret_key(&owner_kc, owner_rec.group_id).expect("load sk_owner");
+    let sk_owner = load_owner_secret_key(&owner_vault, owner_rec.group_id).expect("load sk_owner");
     let mut state = owner_store
         .load_pen_authority_log(&owner_rec.group_id)
         .expect("load owner log")
         .expect("owner log present");
-    let gmk = load_verified_pen_gmk(&owner_kc, &state).expect("load gmk");
+    let gmk = load_verified_pen_gmk(&owner_hot, &state).expect("load gmk");
 
-    let mem_kc = open_device_keychains(member_dir).expect("open member keychain");
-    let mem_seed = load_or_init_master_seed(&mem_kc).expect("load member seed");
+    let mem_hot = open_hot_keychain(member_dir).expect("open member hot keychain");
+    let mem_seed = load_or_init_master_seed(&mem_hot).expect("load member seed");
     let mem_sk = derive_pen_transport_key(&mem_seed, &owner_rec.group_id);
     let mem_pk = mem_sk.public_key();
     let mem_kem = HybridKemKeyPair::generate().expect("generate member kem");
-    store_device_hybrid_kem(&mem_kc, owner_rec.group_id, &mem_kem).expect("store member kem");
+    store_device_hybrid_kem(&mem_hot, owner_rec.group_id, &mem_kem).expect("store member kem");
     let mem_ek = mem_kem.public_key().expect("member ek");
 
     let reg = RegistryClient::new(Url::parse(reg_url).expect("parse reg url"), true)

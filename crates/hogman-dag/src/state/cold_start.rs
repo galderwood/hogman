@@ -1,14 +1,12 @@
 use std::collections::BTreeSet;
 
 use super::checkpoint_verify::{VerifiedSpineState, validate_and_hydrate_checkpoint};
-use super::{AuthorityState, EntryVerifier, StrictV2Verifier, checked_next};
-use crate::acme_proof::{
-    KeyRotationProof, verify_acme_owner_rotate, verify_acme_recovery_rotate,
-    verify_embedded_freshness_attestation,
+use super::rotate_owner::{
+    SpineGmkRule, verify_and_apply_rotate_owner_spine, verify_and_apply_rotate_recovery_spine,
 };
-use crate::crypto::{Ed25519PublicKey, Ed25519Signature, EntryHash};
+use super::{AuthorityState, EntryVerifier, StrictV2Verifier, checked_next};
+use crate::crypto::{Ed25519PublicKey, EntryHash};
 use crate::log::{CheckpointBlob, LogOp, SignedLogEntry};
-use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, Result};
 
 impl AuthorityState {
@@ -208,37 +206,40 @@ impl AuthorityState {
         }
 
         // 3. Walk and cryptographically verify the complete key-rotation spine from Genesis up to cp_seq.
-        let genesis_pk_owner = genesis_state.genesis_pk_owner;
-        let genesis_pk_recovery = genesis_state.genesis_pk_recovery;
-        let mut cur_owner_epoch = genesis_state.owner_epoch;
-        let mut cur_pk_owner = genesis_state.pk_owner;
-        let mut cur_owner_key_alg = genesis_state.owner_key_alg;
-        let mut cur_owner_ek_hash = genesis_state.owner_ek_hash;
-        let mut cur_owner_rotate_sig: Option<Ed25519Signature> = None;
-        let mut cur_key_rotations: Vec<KeyRotationProof> = Vec::new();
-        let mut retired_owner_pks = BTreeSet::new();
-        let mut last_owner_rot_seq = 1u64;
-
-        let mut cur_recovery_epoch = genesis_state.recovery_epoch;
-        let mut cur_pk_recovery = genesis_state.pk_recovery;
-        let mut cur_recovery_key_alg = genesis_state.recovery_key_alg;
-        let mut cur_ek_recovery = genesis_state.ek_recovery.clone();
-        let mut cur_enc_dk_recovery = genesis_state.enc_dk_recovery.clone();
-        let mut retired_rec_pks = BTreeSet::new();
-        let mut retired_rec_eks = BTreeSet::new();
-        let mut last_rec_rot_seq = 1u64;
-        let mut cur_gmk_epoch = 1u64;
-        let mut cur_freshness_attestation = genesis_state.latest_freshness_attestation.clone();
-
-        let mut entries = genesis_state.entries;
-        let mut entry_hashes = genesis_state.entry_hashes;
-        let mut entry_hash_set = genesis_state.entry_hash_set;
-        let mut entry_gmk_epochs = genesis_state.entry_gmk_epochs;
-        let mut entry_floors = genesis_state.entry_floors;
-        let mut active_seqs = genesis_state.active_seqs;
-
-        let mut last_spine_seq = 1u64;
-        let mut last_spine_hash = genesis_hash;
+        let mut spine_state = VerifiedSpineState {
+            group_id,
+            genesis_hash,
+            genesis_min_sig,
+            genesis_min_wrap,
+            genesis_pk_owner: genesis_state.genesis_pk_owner,
+            genesis_pk_recovery: genesis_state.genesis_pk_recovery,
+            owner_epoch: genesis_state.owner_epoch,
+            pk_owner: genesis_state.pk_owner,
+            owner_key_alg: genesis_state.owner_key_alg,
+            owner_ek_hash: genesis_state.owner_ek_hash,
+            owner_rotate_sig: None,
+            key_rotations: Vec::new(),
+            retired_owner_pks: BTreeSet::new(),
+            last_owner_rot_seq: 1,
+            recovery_epoch: genesis_state.recovery_epoch,
+            pk_recovery: genesis_state.pk_recovery,
+            recovery_key_alg: genesis_state.recovery_key_alg,
+            ek_recovery: genesis_state.ek_recovery,
+            enc_dk_recovery: genesis_state.enc_dk_recovery,
+            retired_rec_pks: BTreeSet::new(),
+            retired_rec_eks: BTreeSet::new(),
+            last_rec_rot_seq: 1,
+            latest_freshness_attestation: genesis_state.latest_freshness_attestation,
+            gmk_epoch: 1,
+            entries: genesis_state.entries,
+            entry_hashes: genesis_state.entry_hashes,
+            entry_hash_set: genesis_state.entry_hash_set,
+            entry_gmk_epochs: genesis_state.entry_gmk_epochs,
+            entry_floors: genesis_state.entry_floors,
+            active_seqs: genesis_state.active_seqs,
+            last_spine_seq: 1,
+            last_spine_hash: genesis_hash,
+        };
 
         for entry in &spine[1..] {
             if entry.body.group_id != group_id {
@@ -246,14 +247,14 @@ impl AuthorityState {
                     "spine entry group_id does not match Genesis".to_owned(),
                 ));
             }
-            if entry.body.seq <= last_spine_seq || entry.body.seq >= cp_seq {
+            if entry.body.seq <= spine_state.last_spine_seq || entry.body.seq >= cp_seq {
                 return Err(DagError::InvalidLog(format!(
                     "spine entry seq {} must be strictly increasing in (1, {cp_seq})",
                     entry.body.seq
                 )));
             }
             let hash = verifier.verify_entry_signatures(entry)?;
-            if !entry_hash_set.insert(hash) {
+            if !spine_state.entry_hash_set.insert(hash) {
                 return Err(DagError::InvalidLog(
                     "duplicate entry_hash in spine_entries".to_owned(),
                 ));
@@ -271,8 +272,8 @@ impl AuthorityState {
                     "spine entry algorithm violates Genesis floor".to_owned(),
                 ));
             }
-            if last_spine_seq.checked_add(1) == Some(entry.body.seq)
-                && entry.body.prev_hash != last_spine_hash
+            if spine_state.last_spine_seq.checked_add(1) == Some(entry.body.seq)
+                && entry.body.prev_hash != spine_state.last_spine_hash
             {
                 return Err(DagError::InvalidLog(format!(
                     "spine hash chain broken at seq {}",
@@ -280,202 +281,32 @@ impl AuthorityState {
                 )));
             }
 
+            let gmk_rule = SpineGmkRule::ColdStartRange {
+                last_spine_seq: spine_state.last_spine_seq,
+            };
             let entry_gmk_epoch = match &entry.body.op {
                 LogOp::RotateOwner(op) => {
-                    if entry.body.author != cur_pk_recovery {
-                        return Err(DagError::Unauthorized(
-                            "spine RotateOwner must be signed by active pk_recovery".to_owned(),
-                        ));
-                    }
-                    let expected_owner_epoch = checked_next(cur_owner_epoch, "owner_epoch")?;
-                    if entry.body.owner_epoch != expected_owner_epoch
-                        || op.new_owner_epoch != expected_owner_epoch
-                    {
-                        return Err(DagError::RollbackRejected(format!(
-                            "spine RotateOwner owner_epoch must be {expected_owner_epoch}"
-                        )));
-                    }
-                    if entry.body.recovery_epoch != cur_recovery_epoch {
-                        return Err(DagError::RollbackRejected(format!(
-                            "spine RotateOwner recovery_epoch must match {cur_recovery_epoch}"
-                        )));
-                    }
-                    verifier.check_sig_alg_supported(op.pk_owner_new_alg)?;
-                    verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
-                    if op.pk_owner_new_alg < genesis_min_sig
-                        || op.recovery_wrap.wrap_alg != cur_ek_recovery.wrap_alg
-                        || wa != op.recovery_wrap.wrap_alg
-                    {
-                        return Err(DagError::AlgFloorViolation(
-                            "spine RotateOwner algorithm mismatch or floor violation".to_owned(),
-                        ));
-                    }
-                    if op.pk_owner_new == cur_pk_owner
-                        || op.pk_owner_new == cur_pk_recovery
-                        || retired_owner_pks.contains(&op.pk_owner_new)
-                        || retired_rec_pks.contains(&op.pk_owner_new)
-                    {
-                        return Err(DagError::InvalidKey(
-                            "spine RotateOwner pk_owner_new must be fresh and distinct".to_owned(),
-                        ));
-                    }
-                    op.pk_owner_new.validate()?;
-                    op.recovery_wrap.eph_x25519_pk.validate()?;
-                    op.directory.validate()?;
-                    let min_gmk_epoch = checked_next(cur_gmk_epoch, "gmk_epoch")?;
-                    let max_gmk_epoch = cur_gmk_epoch
-                        .saturating_add(entry.body.seq.saturating_sub(last_spine_seq));
-                    if op.gmk_epoch < min_gmk_epoch || op.gmk_epoch > max_gmk_epoch {
-                        return Err(DagError::RollbackRejected(format!(
-                            "spine RotateOwner gmk_epoch {} out of valid range {min_gmk_epoch}..={max_gmk_epoch}",
-                            op.gmk_epoch
-                        )));
-                    }
-                    verify_acme_owner_rotate(
-                        &cur_pk_recovery,
-                        &group_id,
-                        op.new_owner_epoch,
-                        &op.pk_owner_new,
-                        &op.ns1_rotate_sig,
+                    verify_and_apply_rotate_owner_spine(
+                        &mut spine_state.as_spine_view_mut(),
+                        entry,
+                        op,
+                        wa,
+                        gmk_rule,
+                        false,
+                        verifier,
                     )?;
-                    verify_embedded_freshness_attestation(
-                        &cur_pk_recovery,
-                        &group_id,
-                        op.new_owner_epoch,
-                        cur_recovery_epoch,
-                        entry.body.seq.saturating_sub(1),
-                        entry.body.prev_hash.as_bytes(),
-                        &op.freshness_attestation,
-                    )?;
-
-                    retired_owner_pks.insert(cur_pk_owner);
-                    cur_owner_epoch = expected_owner_epoch;
-                    cur_pk_owner = op.pk_owner_new;
-                    cur_owner_key_alg = op.pk_owner_new_alg;
-                    cur_owner_ek_hash = op.owner_ek_hash;
-                    cur_owner_rotate_sig = Some(op.ns1_rotate_sig);
-                    cur_key_rotations.push(KeyRotationProof::Owner {
-                        owner_epoch: op.new_owner_epoch,
-                        new_pk_owner: op.pk_owner_new,
-                        recovery_sig: op.ns1_rotate_sig,
-                    });
-                    last_owner_rot_seq = entry.body.seq;
-                    cur_gmk_epoch = op.gmk_epoch;
-                    cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
                 LogOp::RotateRecoveryKey(op) => {
-                    if entry.body.owner_epoch != cur_owner_epoch {
-                        return Err(DagError::InvalidLog(format!(
-                            "spine RotateRecoveryKey owner_epoch mismatch: expected {cur_owner_epoch}, got {}",
-                            entry.body.owner_epoch
-                        )));
-                    }
-                    let expected_rec_epoch = checked_next(cur_recovery_epoch, "recovery_epoch")?;
-                    if entry.body.recovery_epoch != expected_rec_epoch
-                        || op.new_recovery_epoch != expected_rec_epoch
-                    {
-                        return Err(DagError::InvalidLog(format!(
-                            "spine RotateRecoveryKey recovery_epoch must be {expected_rec_epoch}"
-                        )));
-                    }
-                    if entry.body.author != cur_pk_owner {
-                        return Err(DagError::Unauthorized(
-                            "spine RotateRecoveryKey must be signed by active pk_owner".to_owned(),
-                        ));
-                    }
-                    if entry.body.co_signer != Some(cur_pk_recovery) {
-                        return Err(DagError::Unauthorized(
-                            "spine RotateRecoveryKey must be co-signed by active pk_recovery"
-                                .to_owned(),
-                        ));
-                    }
-                    verifier.check_sig_alg_supported(op.pk_recovery_new_alg)?;
-                    verifier.check_wrap_alg_supported(op.ek_recovery_new.wrap_alg)?;
-                    verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
-                    if op.pk_recovery_new_alg < genesis_min_sig
-                        || op.ek_recovery_new.wrap_alg < genesis_min_wrap
-                        || op.recovery_wrap.wrap_alg != op.ek_recovery_new.wrap_alg
-                        || wa != op.recovery_wrap.wrap_alg
-                    {
-                        return Err(DagError::AlgFloorViolation(
-                            "spine RotateRecoveryKey algorithm mismatch or floor violation"
-                                .to_owned(),
-                        ));
-                    }
-                    if op.pk_recovery_new == cur_pk_recovery
-                        || op.pk_recovery_new == cur_pk_owner
-                        || retired_rec_pks.contains(&op.pk_recovery_new)
-                        || retired_owner_pks.contains(&op.pk_recovery_new)
-                    {
-                        return Err(DagError::InvalidKey(
-                            "spine RotateRecoveryKey pk_recovery_new must be fresh and distinct"
-                                .to_owned(),
-                        ));
-                    }
-                    if op.ek_recovery_new == cur_ek_recovery
-                        || retired_rec_eks.contains(&op.ek_recovery_new)
-                    {
-                        return Err(DagError::InvalidKey(
-                            "spine RotateRecoveryKey ek_recovery_new must be fresh".to_owned(),
-                        ));
-                    }
-                    op.pk_recovery_new.validate()?;
-                    op.ek_recovery_new.validate()?;
-                    op.recovery_wrap.eph_x25519_pk.validate()?;
-                    if op.enc_dk_recovery_new.ciphertext.len() != RECOVERY_DK_CIPHERTEXT_LEN {
-                        return Err(DagError::InvalidRecovery(
-                            "spine RotateRecoveryKey enc_dk_recovery_new has invalid length"
-                                .to_owned(),
-                        ));
-                    }
-                    op.directory.validate()?;
-                    let min_gmk_epoch = checked_next(cur_gmk_epoch, "gmk_epoch")?;
-                    let max_gmk_epoch = cur_gmk_epoch
-                        .saturating_add(entry.body.seq.saturating_sub(last_spine_seq));
-                    if op.gmk_epoch < min_gmk_epoch || op.gmk_epoch > max_gmk_epoch {
-                        return Err(DagError::InvalidLog(format!(
-                            "spine RotateRecoveryKey gmk_epoch {} out of valid range {min_gmk_epoch}..={max_gmk_epoch}",
-                            op.gmk_epoch
-                        )));
-                    }
-                    verify_acme_recovery_rotate(
-                        &cur_pk_owner,
-                        &cur_pk_recovery,
-                        &group_id,
-                        cur_owner_epoch,
-                        op.new_recovery_epoch,
-                        &op.pk_recovery_new,
-                        &op.ns1_recovery_rotate_owner_sig,
-                        &op.ns1_recovery_rotate_old_sig,
+                    verify_and_apply_rotate_recovery_spine(
+                        &mut spine_state.as_spine_view_mut(),
+                        entry,
+                        op,
+                        wa,
+                        gmk_rule,
+                        None,
+                        verifier,
                     )?;
-                    verify_embedded_freshness_attestation(
-                        &op.pk_recovery_new,
-                        &group_id,
-                        cur_owner_epoch,
-                        op.new_recovery_epoch,
-                        entry.body.seq.saturating_sub(1),
-                        entry.body.prev_hash.as_bytes(),
-                        &op.freshness_attestation,
-                    )?;
-
-                    retired_rec_pks.insert(cur_pk_recovery);
-                    retired_rec_eks.insert(cur_ek_recovery);
-                    cur_recovery_epoch = expected_rec_epoch;
-                    cur_pk_recovery = op.pk_recovery_new;
-                    cur_recovery_key_alg = op.pk_recovery_new_alg;
-                    cur_ek_recovery = op.ek_recovery_new.clone();
-                    cur_enc_dk_recovery = op.enc_dk_recovery_new.clone();
-                    cur_key_rotations.push(KeyRotationProof::Recovery {
-                        owner_epoch: cur_owner_epoch,
-                        recovery_epoch: op.new_recovery_epoch,
-                        new_pk_recovery: op.pk_recovery_new,
-                        owner_sig: op.ns1_recovery_rotate_owner_sig,
-                        old_recovery_sig: op.ns1_recovery_rotate_old_sig,
-                    });
-                    last_rec_rot_seq = entry.body.seq;
-                    cur_gmk_epoch = op.gmk_epoch;
-                    cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
                 _ => {
@@ -487,51 +318,20 @@ impl AuthorityState {
             };
 
             let seq = entry.body.seq;
-            entries.insert(seq, entry.clone());
-            entry_hashes.insert(seq, hash);
-            entry_gmk_epochs.insert(seq, entry_gmk_epoch);
-            entry_floors.insert(seq, (genesis_min_sig, genesis_min_wrap));
-            active_seqs.insert(seq);
-            last_spine_seq = seq;
-            last_spine_hash = hash;
+            spine_state.entries.insert(seq, entry.clone());
+            spine_state.entry_hashes.insert(seq, hash);
+            spine_state.entry_gmk_epochs.insert(seq, entry_gmk_epoch);
+            spine_state
+                .entry_floors
+                .insert(seq, (genesis_min_sig, genesis_min_wrap));
+            spine_state.active_seqs.insert(seq);
+            spine_state.last_spine_seq = seq;
+            spine_state.last_spine_hash = hash;
         }
 
         // 4 & 5. Bind latest_checkpoint_entry/blob to verified spine and hydrate AuthorityState.
         let mut state = validate_and_hydrate_checkpoint(
-            VerifiedSpineState {
-                group_id,
-                genesis_hash,
-                genesis_min_sig,
-                genesis_min_wrap,
-                genesis_pk_owner,
-                genesis_pk_recovery,
-                owner_epoch: cur_owner_epoch,
-                pk_owner: cur_pk_owner,
-                owner_key_alg: cur_owner_key_alg,
-                owner_ek_hash: cur_owner_ek_hash,
-                owner_rotate_sig: cur_owner_rotate_sig,
-                key_rotations: cur_key_rotations,
-                retired_owner_pks,
-                last_owner_rot_seq,
-                recovery_epoch: cur_recovery_epoch,
-                pk_recovery: cur_pk_recovery,
-                recovery_key_alg: cur_recovery_key_alg,
-                ek_recovery: cur_ek_recovery,
-                enc_dk_recovery: cur_enc_dk_recovery,
-                retired_rec_pks,
-                retired_rec_eks,
-                last_rec_rot_seq,
-                latest_freshness_attestation: cur_freshness_attestation,
-                gmk_epoch: cur_gmk_epoch,
-                entries,
-                entry_hashes,
-                entry_hash_set,
-                entry_gmk_epochs,
-                entry_floors,
-                active_seqs,
-                last_spine_seq,
-                last_spine_hash,
-            },
+            spine_state,
             latest_checkpoint_entry,
             cp_hash,
             latest_checkpoint_blob,

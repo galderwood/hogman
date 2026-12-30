@@ -10,8 +10,8 @@ use hogman_dag::{
 };
 
 use crate::state::{
-    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore,
-    PenLifecycleStatus,
+    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ClientStore, HotKeychainStore,
+    OwnerKeyVaultStore, PenLifecycleStatus,
 };
 
 use super::directory::load_or_hydrate_directory;
@@ -65,19 +65,20 @@ pub struct IssueGrantTargetPreview {
 /// before signing `hogman issue-grant`.
 pub async fn prepare_issue_grant_target(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_target: &PenTarget,
     server_query: &str,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<IssueGrantTargetPreview> {
     let rec = resolve_pen(store, &pen_target.pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     let hydrated_opt = match load_or_hydrate_directory(
         store,
-        keychain,
+        hot,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -132,7 +133,8 @@ pub async fn prepare_issue_grant_target(
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_cert_grant(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_target: &PenTarget,
     server_query: &str,
     ttl_days: u64,
@@ -145,7 +147,7 @@ pub async fn issue_cert_grant(
     }
 
     let rec = resolve_pen(store, &pen_target.pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
 
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
@@ -166,7 +168,7 @@ pub async fn issue_cert_grant(
 
     let hydrated_opt = match load_or_hydrate_directory(
         store,
-        keychain,
+        hot,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -299,7 +301,7 @@ pub async fn issue_cert_grant(
 /// the local `0600` `auto_renew_grants` list.
 pub async fn revoke_cert_grant(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_or_slug: &str,
     grant_id_hex: &str,
     offline: bool,
@@ -307,7 +309,7 @@ pub async fn revoke_cert_grant(
 ) -> anyhow::Result<RevokeCertGrantOutcome> {
     let grant_id = GrantId::from_hex(grant_id_hex)?;
     let rec = resolve_pen(store, pen_or_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
 
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
@@ -418,7 +420,7 @@ pub struct RenewCertGrantsOutcome {
 /// best covering grant expires within `<= 30 days`), pruning ineligible tracked entries.
 pub async fn renew_due_cert_grants(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_or_slug: &str,
     offline: bool,
     allow_insecure_http: bool,
@@ -435,7 +437,7 @@ pub async fn renew_due_cert_grants(
             rec.pen_slug
         );
     }
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {

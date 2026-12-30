@@ -461,7 +461,7 @@ async fn concurrent_refresh_from_store_serializes_without_duplicate_proxies() {
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_hot_keychain};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 6];
@@ -470,7 +470,7 @@ async fn concurrent_refresh_from_store_serializes_without_duplicate_proxies() {
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let keychain = open_hot_keychain(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
     let state = sample_genesis_state();
     let gid = state.group_id();
@@ -548,8 +548,8 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
     use crate::ops::{store_device_hybrid_kem, store_pen_gmk};
     use crate::registry_client::RegistryClient;
     use crate::state::{
-        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
-        open_device_keychains,
+        ClientStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
+        open_hot_keychain, open_owner_vault,
     };
 
     hogman_net::ensure_crypto_provider();
@@ -566,7 +566,8 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
     // Provision pen with Owner (host) + Member alice ("work-laptop", PERSONAL DEVICE).
     let state_dir = work_dir.join("owner-state");
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let keychain = open_hot_keychain(&state_dir).unwrap();
+    let owner_vault = open_owner_vault(&state_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -703,9 +704,9 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
         .await
         .unwrap();
 
-    keychain
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
+    owner_vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             sk_owner.as_bytes(),
         )
@@ -736,7 +737,8 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
     // Snapshot builder: shares without an active CertGrant are hidden fail-closed, and once
     // a RootPen CertGrant is issued, mismatched share_key in directory.shares is still skipped.
     let mut check_store = ClientStore::open(state_dir.clone()).unwrap();
-    let check_kc = open_device_keychains(&state_dir).unwrap();
+    let check_hot = open_hot_keychain(&state_dir).unwrap();
+    let check_owner = open_owner_vault(&state_dir).unwrap();
     {
         let mut r = check_store.get_pen(&group_id).unwrap().clone();
         let mut d = r.directory.clone().unwrap();
@@ -761,7 +763,8 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
 
     crate::ops::issue_cert_grant(
         &mut check_store,
-        &check_kc,
+        &check_hot,
+        &check_owner,
         &crate::ops::PenTarget {
             pen_slug: "myfarm".to_owned(),
         },
@@ -821,8 +824,8 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
     use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem, store_pen_gmk};
     use crate::state::{
-        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
-        open_device_keychains,
+        ClientStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
+        open_hot_keychain, open_owner_vault,
     };
 
     let mut r = [0u8; 8];
@@ -867,7 +870,8 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
     // Provision a valid active pen in ClientStore pointing at the slow mock registry.
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let keychain = open_hot_keychain(&state_dir).unwrap();
+    let owner_vault = open_owner_vault(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -939,9 +943,9 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
     .sign(&sk_owner)
     .unwrap();
     let state = AuthorityState::from_genesis(genesis).unwrap();
-    keychain
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
+    owner_vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             sk_owner.as_bytes(),
         )
@@ -1062,7 +1066,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     use crate::mock_registry::MockRegistry;
     use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem};
     use crate::registry_client::RegistryClient;
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault};
 
     let mut r = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r).unwrap();
@@ -1079,7 +1083,8 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
 
     // 2. Owner initializes pen on registry and creates a 1-key invite.
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let owner_kc = open_hot_keychain(&owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
     let owner_master = load_or_init_master_seed(&owner_kc).unwrap();
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1171,10 +1176,10 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
         .create_pen(&sk_owner, &genesis, &[], None)
         .await
         .expect("create pen");
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore};
-    owner_kc
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
+    use crate::state::{KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore};
+    owner_vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             sk_owner.as_bytes(),
         )
@@ -1203,7 +1208,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
 
     // 3. Bob persists pending head_seq == 0 record + KEM key (awaiting owner approval).
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
+    let bob_kc = open_hot_keychain(&bob_dir).unwrap();
     let bob_master = load_or_init_master_seed(&bob_kc).unwrap();
     let bob_sk = hogman_dag::derive_pen_transport_key(&bob_master, &group_id);
     let bob_kem = HybridKemKeyPair::generate().unwrap();
@@ -1911,13 +1916,13 @@ fn daemon_evaluate_local_state_transition_clears_matching_default_pen_on_self_re
     };
 
     use crate::ops::store_pen_gmk;
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_hot_keychain};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
     let dir_path = std::env::temp_dir().join(format!("hm-daemon-eval-rev-{}", hex::encode(rnd)));
     let mut store = ClientStore::open(dir_path.clone()).unwrap();
-    let keychain = open_device_keychains(&dir_path).unwrap();
+    let keychain = open_hot_keychain(&dir_path).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -2145,7 +2150,7 @@ async fn daemon_refuses_sse_watch_when_config_json_is_corrupt() {
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_hot_keychain};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 8];
@@ -2164,7 +2169,7 @@ async fn daemon_refuses_sse_watch_when_config_json_is_corrupt() {
     });
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let kc = open_device_keychains(&state_dir).unwrap();
+    let kc = open_hot_keychain(&state_dir).unwrap();
     let seed = load_or_init_master_seed(&kc).unwrap();
     let group_id = hogman_dag::GroupId::generate().unwrap();
     let sk_transport = derive_pen_transport_key(&seed, &group_id);
@@ -2234,7 +2239,7 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk, wipe_pen_local_state};
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 8];
@@ -2243,7 +2248,7 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let keychain = open_hot_keychain(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
 
     let make_active_pen =
@@ -2308,8 +2313,9 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
         let store_lock = daemon.store_lock();
         let _guard = store_lock.lock().await;
         let mut s = ClientStore::open(state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&state_dir).unwrap();
-        wipe_pen_local_state(&mut s, &kc, &pen_a_rec, false, true).expect("wipe pen_a")
+        let hot = open_hot_keychain(&state_dir).unwrap();
+        let owner = open_owner_vault(&state_dir).unwrap();
+        wipe_pen_local_state(&mut s, &hot, &owner, &pen_a_rec, false, true).expect("wipe pen_a")
     };
     assert_eq!(report.remaining_pens, 1);
 
@@ -2346,7 +2352,7 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
 #[tokio::test]
 async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_error() {
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_hot_keychain};
     use hogman_dag::derive_pen_transport_key;
 
     hogman_net::ensure_crypto_provider();
@@ -2356,7 +2362,7 @@ async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_err
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let keychain = open_hot_keychain(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
 
     let state = sample_genesis_state();
@@ -2452,7 +2458,7 @@ async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_err
 async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadlock() {
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
     use crate::state::{
-        ClientStore, KeychainSlot, KeychainStore, open_device_keychains, PenClientRecord,
+        ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, open_hot_keychain,
     };
     use hogman_dag::derive_pen_transport_key;
 
@@ -2463,7 +2469,7 @@ async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadloc
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let keychain = open_hot_keychain(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
 
     let state = sample_genesis_state();
@@ -2557,8 +2563,8 @@ async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadloc
         {
             let _guard = d_revoke.inner.store_lock.lock().await;
             let mut s = ClientStore::open(state_dir_rev.clone()).unwrap();
-            let kc = open_device_keychains(&state_dir_rev).unwrap();
-            kc.delete_secret(&KeychainSlot::pen_gmk(gid)).unwrap();
+            let kc = open_hot_keychain(&state_dir_rev).unwrap();
+            kc.delete_hot_secret(&HotKeySlot::PenGmk(gid)).unwrap();
             s.quarantine_pen(&gid, "revoked during startup race", Some(2))
                 .unwrap();
         }
@@ -2601,8 +2607,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     };
     use crate::state::{
         AutoRenewGrantRecord, AutoRenewScope, ClientStore, InboxEntry, InboxKind, KeySyncPolicy,
-        KeychainSlot, KeychainStore, open_device_keychains, PenClientRecord, PendingNotice,
-        append_inbox_entries, store_agent_result, store_sealed_secret,
+        OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, PendingNotice, append_inbox_entries,
+        open_owner_vault, store_agent_result, store_sealed_secret,
     };
 
     let mut rnd = [0u8; 8];
@@ -2614,7 +2620,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     std::fs::create_dir_all(&shared_docs_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let owner_vault = open_owner_vault(&state_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -2863,10 +2869,10 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         state.apply_entry(grant_entry, None).unwrap();
     }
 
-    // Store sk_owner and a staged pending_owner_key in local keychain.
-    keychain
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
+    // Store sk_owner and a staged pending_owner_key in local owner vault.
+    owner_vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             sk_owner.as_bytes(),
         )
@@ -2874,9 +2880,9 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     let mut staged_payload = Vec::new();
     staged_payload.extend_from_slice(&2u64.to_be_bytes());
     staged_payload.extend_from_slice(b"STAGED-KEY-MATERIAL-NEVER-LEAKED");
-    keychain
-        .store_secret(
-            &KeychainSlot::pending_owner_key(group_id),
+    owner_vault
+        .store_owner_secret(
+            &OwnerKeySlot::PendingOwnerSigningKey(group_id),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
             &staged_payload,
         )
@@ -3272,8 +3278,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     assert_eq!(roundtrip, snap);
 
     // Removing sk_owner flips local_is_owner=false and zeroes owner-only self_revokes notice.
-    keychain
-        .delete_secret(&KeychainSlot::owner_key(group_id))
+    owner_vault
+        .delete_owner_secret(&OwnerKeySlot::OwnerSigningKey(group_id))
         .unwrap();
     let non_owner_snap = super::snapshots::build_admin_dashboard_snapshot(&mut store, &proxy_ports);
     assert!(!non_owner_snap.pens[0].local_is_owner);
@@ -3343,7 +3349,7 @@ async fn g2_non_host_daemon_pen_endpoint_binds_with_empty_alpns() {
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_hot_keychain};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 6];
@@ -3352,7 +3358,7 @@ async fn g2_non_host_daemon_pen_endpoint_binds_with_empty_alpns() {
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
+    let keychain = open_hot_keychain(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
     let state = sample_genesis_state();
     let gid = state.group_id();
@@ -3419,99 +3425,37 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
     };
 
     use crate::state::{
-        ClientStore, DeviceKeychains, KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains,
-        PenClientRecord, PenLifecycleStatus,
+        ClientStore, HotKeySlot, HotKeychain, HotKeychainStore, KeySyncPolicy, PenClientRecord,
+        PenLifecycleStatus, open_hot_keychain,
     };
 
     #[derive(Debug)]
     struct LockAssertingKeychain {
-        inner: DeviceKeychains,
+        inner: HotKeychain,
         state_dir: PathBuf,
         expected_gmk_slot_id: String,
         saw_gmk_delete: AtomicBool,
         lock_held_during_gmk_delete: AtomicBool,
     }
 
-    impl crate::state::HotKeychainStore for LockAssertingKeychain {
+    impl HotKeychainStore for LockAssertingKeychain {
         fn store_hot_secret(
             &self,
-            slot: &crate::state::HotKeySlot,
+            slot: &HotKeySlot,
             policy: KeySyncPolicy,
             secret: &[u8],
         ) -> crate::Result<()> {
-            self.store_secret(
-                &crate::state::KeychainSlot::from_hot_slot(slot),
-                policy,
-                secret,
-            )
+            self.inner.store_hot_secret(slot, policy, secret)
         }
 
         fn load_hot_secret(
             &self,
-            slot: &crate::state::HotKeySlot,
+            slot: &HotKeySlot,
         ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
+            self.inner.load_hot_secret(slot)
         }
 
-        fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-            self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-        }
-    }
-
-    impl crate::state::OwnerKeyVaultStore for LockAssertingKeychain {
-        fn inspect_owner_state(
-            &self,
-            group_id: hogman_dag::GroupId,
-        ) -> crate::Result<crate::state::OwnerVaultInspection> {
-            crate::state::inspect_owner_state_from_owner_slots(self, group_id)
-        }
-
-        fn try_load_unattended(
-            &self,
-            group_id: hogman_dag::GroupId,
-        ) -> crate::Result<crate::state::OwnerKeyAccess> {
-            crate::state::try_load_unattended_from_owner_slots(self, group_id)
-        }
-
-        fn store_owner_secret(
-            &self,
-            slot: &crate::state::OwnerKeySlot,
-            policy: KeySyncPolicy,
-            secret: &[u8],
-        ) -> crate::Result<()> {
-            self.store_secret(&slot.to_keychain_slot(), policy, secret)
-        }
-
-        fn load_owner_secret(
-            &self,
-            slot: &crate::state::OwnerKeySlot,
-        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.load_secret(&slot.to_keychain_slot())
-        }
-
-        fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
-            self.delete_secret(&slot.to_keychain_slot())
-        }
-    }
-
-    impl KeychainStore for LockAssertingKeychain {
-        fn store_secret(
-            &self,
-            slot: &KeychainSlot,
-            policy: KeySyncPolicy,
-            secret: &[u8],
-        ) -> crate::Result<()> {
-            self.inner.store_secret(slot, policy, secret)
-        }
-
-        fn load_secret(
-            &self,
-            slot: &KeychainSlot,
-        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.inner.load_secret(slot)
-        }
-
-        fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
+        fn delete_hot_secret(&self, slot: &HotKeySlot) -> crate::Result<()> {
             if slot.slot_id() == self.expected_gmk_slot_id {
                 self.saw_gmk_delete.store(true, Ordering::Release);
                 let lock_path = self.state_dir.join(".state.lock");
@@ -3524,7 +3468,7 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
                 self.lock_held_during_gmk_delete
                     .store(held, Ordering::Release);
             }
-            self.inner.delete_secret(slot)
+            self.inner.delete_hot_secret(slot)
         }
     }
 
@@ -3536,7 +3480,7 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
             std::env::temp_dir().join(format!("hm-eval-lock-{label}-{}", hex::encode(rnd)));
         std::fs::create_dir_all(&dir_path).unwrap();
         let mut store = ClientStore::open(dir_path.clone()).unwrap();
-        let inner_kc = open_device_keychains(&dir_path).unwrap();
+        let inner_kc = open_hot_keychain(&dir_path).unwrap();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -3682,7 +3626,7 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
         let spy = LockAssertingKeychain {
             inner: inner_kc,
             state_dir: dir_path.clone(),
-            expected_gmk_slot_id: KeychainSlot::pen_gmk(group_id).slot_id(),
+            expected_gmk_slot_id: HotKeySlot::PenGmk(group_id).slot_id(),
             saw_gmk_delete: AtomicBool::new(false),
             lock_held_during_gmk_delete: AtomicBool::new(false),
         };
@@ -3845,13 +3789,13 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
 
     use crate::ops::{FetchedPenSync, apply_pen_sync_result, load_or_init_master_seed, prepare_pen_sync};
     use crate::state::{
-        ClientStore, DeviceKeychains, KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains,
-        PenClientRecord, PenLifecycleStatus,
+        ClientStore, HotKeySlot, HotKeychain, HotKeychainStore, KeySyncPolicy, PenClientRecord,
+        PenLifecycleStatus, open_hot_keychain, open_owner_vault,
     };
 
     #[derive(Debug)]
     struct FaultInjectingKeychain {
-        inner: DeviceKeychains,
+        inner: HotKeychain,
         state_dir: PathBuf,
         fail_slot_ids: Mutex<Vec<String>>,
         delete_calls: AtomicUsize,
@@ -3859,7 +3803,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
     }
 
     impl FaultInjectingKeychain {
-        fn new(inner: DeviceKeychains, state_dir: PathBuf) -> Self {
+        fn new(inner: HotKeychain, state_dir: PathBuf) -> Self {
             Self {
                 inner,
                 state_dir,
@@ -3874,86 +3818,24 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
         }
     }
 
-    impl crate::state::HotKeychainStore for FaultInjectingKeychain {
+    impl HotKeychainStore for FaultInjectingKeychain {
         fn store_hot_secret(
             &self,
-            slot: &crate::state::HotKeySlot,
+            slot: &HotKeySlot,
             policy: KeySyncPolicy,
             secret: &[u8],
         ) -> crate::Result<()> {
-            self.store_secret(
-                &crate::state::KeychainSlot::from_hot_slot(slot),
-                policy,
-                secret,
-            )
+            self.inner.store_hot_secret(slot, policy, secret)
         }
 
         fn load_hot_secret(
             &self,
-            slot: &crate::state::HotKeySlot,
+            slot: &HotKeySlot,
         ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
+            self.inner.load_hot_secret(slot)
         }
 
-        fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-            self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-        }
-    }
-
-    impl crate::state::OwnerKeyVaultStore for FaultInjectingKeychain {
-        fn inspect_owner_state(
-            &self,
-            group_id: hogman_dag::GroupId,
-        ) -> crate::Result<crate::state::OwnerVaultInspection> {
-            crate::state::inspect_owner_state_from_owner_slots(self, group_id)
-        }
-
-        fn try_load_unattended(
-            &self,
-            group_id: hogman_dag::GroupId,
-        ) -> crate::Result<crate::state::OwnerKeyAccess> {
-            crate::state::try_load_unattended_from_owner_slots(self, group_id)
-        }
-
-        fn store_owner_secret(
-            &self,
-            slot: &crate::state::OwnerKeySlot,
-            policy: KeySyncPolicy,
-            secret: &[u8],
-        ) -> crate::Result<()> {
-            self.store_secret(&slot.to_keychain_slot(), policy, secret)
-        }
-
-        fn load_owner_secret(
-            &self,
-            slot: &crate::state::OwnerKeySlot,
-        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.load_secret(&slot.to_keychain_slot())
-        }
-
-        fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
-            self.delete_secret(&slot.to_keychain_slot())
-        }
-    }
-
-    impl KeychainStore for FaultInjectingKeychain {
-        fn store_secret(
-            &self,
-            slot: &KeychainSlot,
-            policy: KeySyncPolicy,
-            secret: &[u8],
-        ) -> crate::Result<()> {
-            self.inner.store_secret(slot, policy, secret)
-        }
-
-        fn load_secret(
-            &self,
-            slot: &KeychainSlot,
-        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-            self.inner.load_secret(slot)
-        }
-
-        fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
+        fn delete_hot_secret(&self, slot: &HotKeySlot) -> crate::Result<()> {
             self.delete_calls.fetch_add(1, Ordering::AcqRel);
             let lock_path = self.state_dir.join(".state.lock");
             let probe = std::fs::OpenOptions::new()
@@ -3975,7 +3857,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
                     "injected keychain delete_secret failure",
                 )));
             }
-            self.inner.delete_secret(slot)
+            self.inner.delete_hot_secret(slot)
         }
     }
 
@@ -3985,7 +3867,8 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
     std::fs::create_dir_all(&dir_path).unwrap();
 
     let mut store = ClientStore::open(dir_path.clone()).unwrap();
-    let inner_kc = open_device_keychains(&dir_path).unwrap();
+    let inner_kc = open_hot_keychain(&dir_path).unwrap();
+    let owner_vault = open_owner_vault(&dir_path).unwrap();
     let master_seed = load_or_init_master_seed(&inner_kc).unwrap();
 
     let add_pen = |store: &mut ClientStore, slug: &str| {
@@ -4155,9 +4038,9 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
 
     let fault_kc = FaultInjectingKeychain::new(inner_kc.clone(), dir_path.clone());
     fault_kc.set_fail_slots(vec![
-        KeychainSlot::pen_gmk(frozen_rec.group_id).slot_id(),
-        KeychainSlot::pen_gmk(revoked_rec.group_id).slot_id(),
-        KeychainSlot::pen_gmk(pd_rec.group_id).slot_id(),
+        HotKeySlot::PenGmk(frozen_rec.group_id).slot_id(),
+        HotKeySlot::PenGmk(revoked_rec.group_id).slot_id(),
+        HotKeySlot::PenGmk(pd_rec.group_id).slot_id(),
     ]);
 
     // 1. Fault-inject `delete_secret` failure during `evaluate_local_state_transition` -> Frozen.
@@ -4259,6 +4142,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
     let revoked_err = apply_pen_sync_result(
         &mut store,
         &fault_kc,
+        &owner_vault,
         &prepared_revoked,
         FetchedPenSync::Revoked {
             state: Box::new(revoked_state),
@@ -4356,7 +4240,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
     crate::ops::store_pen_gmk(&inner_kc, frozen_rec.group_id, &frozen_gmk).unwrap();
     crate::ops::store_pen_gmk(&inner_kc, revoked_rec.group_id, &revoked_gmk).unwrap();
     crate::ops::store_pen_gmk(&inner_kc, pd_rec.group_id, &pd_gmk).unwrap();
-    fault_kc.set_fail_slots(vec![KeychainSlot::pen_gmk(frozen_rec.group_id).slot_id()]);
+    fault_kc.set_fail_slots(vec![HotKeySlot::PenGmk(frozen_rec.group_id).slot_id()]);
     fault_kc.delete_calls.store(0, Ordering::Release);
     fault_kc.all_deletes_held_lock.store(true, Ordering::Release);
     let partial_err = reopened

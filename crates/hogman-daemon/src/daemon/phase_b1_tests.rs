@@ -34,8 +34,9 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    open_device_keychains, PenClientRecord, canonical_share_scope_key,
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, OwnerKeySlot,
+    OwnerKeyVaultStore, PenClientRecord, canonical_share_scope_key, open_hot_keychain,
+    open_owner_vault,
 };
 
 use super::autorenew::{
@@ -72,31 +73,32 @@ impl DaemonFixture {
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&owner_dir).unwrap();
+        let hot = open_hot_keychain(&owner_dir).unwrap();
+        let owner = open_owner_vault(&owner_dir).unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &owner_sk.public_key(),
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(group_id),
+        owner
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(group_id),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 owner_sk.as_bytes(),
             )
             .unwrap();
 
-        let seed = load_or_init_master_seed(&keychain).unwrap();
+        let seed = load_or_init_master_seed(&hot).unwrap();
         let owner_dev_sk = derive_pen_transport_key(&seed, &group_id);
         let owner_dev_pk = owner_dev_sk.public_key();
         let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&keychain, group_id, &owner_kem).unwrap();
+        store_device_hybrid_kem(&hot, group_id, &owner_kem).unwrap();
         let owner_ek = owner_kem.public_key().unwrap();
         let owner_pop = sign_device_pop(&owner_dev_sk, &group_id, &owner_ek).unwrap();
 
         let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&keychain, group_id, &gmk).unwrap();
+        store_pen_gmk(&hot, group_id, &gmk).unwrap();
         let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
         let dev_wrap = wrap_gmk(&gmk, &owner_ek, &group_id, 1, 1, &owner_dev_pk).unwrap();
         let rec_wrap = wrap_gmk(
@@ -214,19 +216,20 @@ impl DaemonFixture {
         let dev_dir = self.root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = open_device_keychains(&self.owner_dir).unwrap();
+        let owner_hot = open_hot_keychain(&self.owner_dir).unwrap();
         let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
         let mut state = owner_store
             .load_pen_authority_log(&self.group_id)
             .unwrap()
             .unwrap();
-        let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+        let gmk = load_verified_pen_gmk(&owner_hot, &state).unwrap();
 
-        let dev_kc = open_device_keychains(&dev_dir).unwrap();
-        let seed = load_or_init_master_seed(&dev_kc).unwrap();
+        let dev_hot = open_hot_keychain(&dev_dir).unwrap();
+        let dev_owner = open_owner_vault(&dev_dir).unwrap();
+        let seed = load_or_init_master_seed(&dev_hot).unwrap();
         let dev_sk = derive_pen_transport_key(&seed, &self.group_id);
         let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
+        store_device_hybrid_kem(&dev_hot, self.group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
         let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
         let wrap = wrap_gmk(
@@ -369,7 +372,15 @@ impl DaemonFixture {
         dev_rec.pen_slug = "myfarm".to_owned();
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
-        sync_pen_once(&mut dev_store, &dev_kc, "myfarm", None, false, true)
+        sync_pen_once(
+            &mut dev_store,
+            &dev_hot,
+            &dev_owner,
+            "myfarm",
+            None,
+            false,
+            true,
+        )
             .await
             .unwrap();
         (
@@ -421,8 +432,9 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
     let host_b_pk = host_b_sk.public_key();
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
-    let gmk = ops::load_pen_gmk(&owner_kc, fx.group_id).unwrap().unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
+    let gmk = ops::load_pen_gmk(&owner_hot, fx.group_id).unwrap().unwrap();
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
     // 1. Host A publishes `plex` (seq=1) -> client syncs -> pinned to Host A & routes ONLY to Host A.
@@ -452,9 +464,17 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
         .await
         .unwrap();
 
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let label = ShareLabel::new("plex", "myfarm").unwrap();
     let now = unix_now_secs();
     {
@@ -487,9 +507,17 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
         .put_host_shares(&host_b_sk, &fx.group_id, &signed_b1)
         .await
         .unwrap();
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     {
         let rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
         let st = owner_store
@@ -525,7 +553,15 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
         .put_host_shares(&host_a_sk, &fx.group_id, &signed_a2)
         .await
         .unwrap();
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     {
@@ -635,10 +671,10 @@ async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
     // 3. Revoke the renewed grant, then re-inject stale record locally -> auto-renew MUST refuse & prune!
     {
         let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
         revoke_cert_grant(
             &mut s,
-            &kc,
+            &owner,
             "myfarm",
             &renewed_root_id.to_hex(),
             false,
@@ -669,8 +705,17 @@ async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
     // 4. Non-owner device (without sk_owner) MUST prune & refuse tampered auto-renew entry!
     {
         let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-        let member_kc = open_device_keychains(&member_dir).unwrap();
-        sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
+        let member_hot = open_hot_keychain(&member_dir).unwrap();
+        let member_owner = open_owner_vault(&member_dir).unwrap();
+        sync_pen_once(
+            &mut member_store,
+            &member_hot,
+            &member_owner,
+            "myfarm",
+            None,
+            false,
+            true,
+        )
             .await
             .unwrap();
         attach_active_web_share_in_cache(&mut member_store, fx.group_id, host_pk, "app");
@@ -704,7 +749,8 @@ async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
     let srv_pk = srv_sk.public_key();
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
     attach_active_web_share_in_cache(&mut store, fx.group_id, srv_pk, "snap-app");
-    let kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
 
     // Verify collect_expiring_cert_grants warns when only <= 14d remains.
     let rec = store.get_pen(&fx.group_id).unwrap().clone();
@@ -717,7 +763,8 @@ async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
     // Issue a fresh 90-day grant via CLI ops (default auto_renew=false) and verify at `now` it is NOT expiring.
     let _ = issue_cert_grant(
         &mut store,
-        &kc,
+        &hot,
+        &owner,
         &PenTarget {
             pen_slug: "myfarm".to_owned(),
         },
@@ -749,15 +796,16 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
     let host_b_pk = host_b_sk.public_key();
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
-    let gmk = ops::load_pen_gmk(&owner_kc, fx.group_id).unwrap().unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
+    let gmk = ops::load_pen_gmk(&owner_hot, fx.group_id).unwrap().unwrap();
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
     // Revoke HostA's auto-issued CertGrant so ONLY HostB holds an active CertGrant.
     let grant_a = approve_a.auto_cert_grant_id.unwrap();
     revoke_cert_grant(
         &mut owner_store,
-        &owner_kc,
+        &owner_vault,
         "myfarm",
         &grant_a.to_hex(),
         false,
@@ -794,9 +842,17 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
         .await
         .unwrap();
 
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let scope_key = canonical_share_scope_key("app");
     let rec_after_a = owner_store.get_pen(&fx.group_id).unwrap().clone();
     assert!(
@@ -822,9 +878,17 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
         .await
         .unwrap();
 
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let now = unix_now_secs();
     let rec_after_b = owner_store.get_pen(&fx.group_id).unwrap().clone();
     let st = owner_store
@@ -858,7 +922,8 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
     //    the existing pin MUST stay on HostB and NEVER silently transfer to HostA!
     let _ = issue_cert_grant(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         &PenTarget {
             pen_slug: "myfarm".to_owned(),
         },
@@ -886,7 +951,15 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
         .put_host_shares(&host_b_sk, &fx.group_id, &signed_b2)
         .await
         .unwrap();
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     let rec_after_drop = owner_store.get_pen(&fx.group_id).unwrap().clone();
@@ -930,12 +1003,12 @@ async fn autorenew_post_commit_handles_concurrent_sync_without_duplicate_grant()
     let prep = {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
         attach_active_web_share_in_cache(&mut store, fx.group_id, host_sk.public_key(), "nas-app");
-        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
         let rec = store.get_pen(&fx.group_id).unwrap().clone();
         let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
         let cand = rec.auto_renew_grants[0].clone();
         assert_eq!(cand.grant_id, old_grant_id);
-        match evaluate_candidate_under_lock(&rec, &st, &kc, &cand, Some(&fx.owner_dir), now_due)
+        match evaluate_candidate_under_lock(&rec, &st, &owner, &cand, Some(&fx.owner_dir), now_due)
             .unwrap()
         {
             CandidateDecision::Ready(p) => *p,
@@ -964,8 +1037,9 @@ async fn autorenew_post_commit_handles_concurrent_sync_without_duplicate_grant()
     //    BEFORE post-commit runs!
     {
         let mut sync_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.owner_dir).unwrap();
-        sync_pen_once(&mut sync_store, &kc, "myfarm", None, false, true)
+        let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
+        sync_pen_once(&mut sync_store, &hot, &owner, "myfarm", None, false, true)
             .await
             .unwrap();
         let synced_st = sync_store
@@ -1048,10 +1122,10 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     // Clear the automatic 90d auto-renew so we test explicit `issue_cert_grant` in isolation.
     {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
         let _ = revoke_cert_grant(
             &mut store,
-            &kc,
+            &owner,
             "myfarm",
             &initial_root_gid.to_hex(),
             false,
@@ -1077,10 +1151,12 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     //    records ZERO `auto_renew_grants` and NEVER gets renewed or widened to 90 days!
     let g_default = {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
         let out = issue_cert_grant(
             &mut store,
-            &kc,
+            &hot,
+            &owner,
             &pen_target,
             &host_pk.to_hex(),
             7,
@@ -1119,10 +1195,12 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     //    once `<= 1/3` TTL remains (~2 days left)!
     let g_optin = {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
         let out = issue_cert_grant(
             &mut store,
-            &kc,
+            &hot,
+            &owner,
             &pen_target,
             &host_pk.to_hex(),
             7,
@@ -1183,126 +1261,11 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     fx.shutdown().await;
 }
 
-/// Regression test (`G5`): `evaluate_candidate_under_lock` MUST NOT call `load_secret` on
-/// `KeychainSlot::owner_key(group_id)` when a grant is outside its renewal window (`NotDue`),
+/// Regression test (`G5`): `evaluate_candidate_under_lock` MUST NOT call `load_owner_secret` on
+/// `OwnerKeySlot::OwnerSigningKey(group_id)` when a grant is outside its renewal window (`NotDue`),
 /// and MUST load it once the grant enters its renewal window.
 #[tokio::test]
 async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
-    use std::sync::Mutex as StdMutex;
-    use zeroize::Zeroizing;
-
-    use crate::state::InMemoryKeychain;
-
-    #[derive(Debug)]
-    struct SpyKeychain {
-        inner: InMemoryKeychain,
-        loaded_slots: StdMutex<Vec<KeychainSlot>>,
-    }
-
-    impl SpyKeychain {
-        fn new() -> Self {
-            Self {
-                inner: InMemoryKeychain::new(),
-                loaded_slots: StdMutex::new(Vec::new()),
-            }
-        }
-
-        fn owner_key_loads(&self, group_id: hogman_dag::GroupId) -> usize {
-            let target = KeychainSlot::owner_key(group_id);
-            self.loaded_slots
-                .lock()
-                .expect("spy mutex poisoned")
-                .iter()
-                .filter(|slot| *slot == &target)
-                .count()
-        }
-    }
-
-    impl crate::state::HotKeychainStore for SpyKeychain {
-        fn store_hot_secret(
-            &self,
-            slot: &crate::state::HotKeySlot,
-            policy: KeySyncPolicy,
-            secret: &[u8],
-        ) -> crate::Result<()> {
-            self.store_secret(
-                &crate::state::KeychainSlot::from_hot_slot(slot),
-                policy,
-                secret,
-            )
-        }
-
-        fn load_hot_secret(
-            &self,
-            slot: &crate::state::HotKeySlot,
-        ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-            self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-        }
-
-        fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-            self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-        }
-    }
-
-    impl crate::state::OwnerKeyVaultStore for SpyKeychain {
-        fn inspect_owner_state(
-            &self,
-            group_id: hogman_dag::GroupId,
-        ) -> crate::Result<crate::state::OwnerVaultInspection> {
-            crate::state::inspect_owner_state_from_owner_slots(self, group_id)
-        }
-
-        fn try_load_unattended(
-            &self,
-            group_id: hogman_dag::GroupId,
-        ) -> crate::Result<crate::state::OwnerKeyAccess> {
-            crate::state::try_load_unattended_from_owner_slots(self, group_id)
-        }
-
-        fn store_owner_secret(
-            &self,
-            slot: &crate::state::OwnerKeySlot,
-            policy: KeySyncPolicy,
-            secret: &[u8],
-        ) -> crate::Result<()> {
-            self.store_secret(&slot.to_keychain_slot(), policy, secret)
-        }
-
-        fn load_owner_secret(
-            &self,
-            slot: &crate::state::OwnerKeySlot,
-        ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-            self.load_secret(&slot.to_keychain_slot())
-        }
-
-        fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
-            self.delete_secret(&slot.to_keychain_slot())
-        }
-    }
-
-    impl KeychainStore for SpyKeychain {
-        fn store_secret(
-            &self,
-            slot: &KeychainSlot,
-            policy: KeySyncPolicy,
-            secret: &[u8],
-        ) -> crate::Result<()> {
-            self.inner.store_secret(slot, policy, secret)
-        }
-
-        fn load_secret(&self, slot: &KeychainSlot) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-            self.loaded_slots
-                .lock()
-                .expect("spy mutex poisoned")
-                .push(slot.clone());
-            self.inner.load_secret(slot)
-        }
-
-        fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
-            self.inner.delete_secret(slot)
-        }
-    }
-
     let fx = DaemonFixture::setup().await;
     let (_host_dir, host_sk, approve_host) = fx.enroll("host-g5", "nas", "nas-g5", true).await;
     let initial_exp = approve_host.auto_cert_expires_at_unix.unwrap();
@@ -1313,9 +1276,9 @@ async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
     let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
     let cand = rec.auto_renew_grants[0].clone();
 
-    let spy = SpyKeychain::new();
-    spy.store_secret(
-        &KeychainSlot::owner_key(fx.group_id),
+    let spy = hogman_test_support::SpyOwnerVault::new();
+    spy.store_owner_secret(
+        &OwnerKeySlot::OwnerSigningKey(fx.group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         fx.owner_sk.as_bytes(),
     )
@@ -1535,12 +1498,12 @@ async fn phase0_grant_renew_renews_due_tracked_and_untracked_expiring_grants() {
         })
         .unwrap();
 
-    let keychain = crate::state::open_device_keychains(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
     let now_due = h1_exp.max(h2_exp) - (20 * 86_400);
 
     let out = crate::ops::renew_due_cert_grants(
         &mut store,
-        &keychain,
+        &owner,
         &fx.group_id.to_hex(),
         false,
         true,
@@ -1568,7 +1531,7 @@ async fn phase0_grant_renew_renews_due_tracked_and_untracked_expiring_grants() {
     // Re-running immediately should report 0 due renewals.
     let out2 = crate::ops::renew_due_cert_grants(
         &mut store,
-        &keychain,
+        &owner,
         &fx.group_id.to_hex(),
         false,
         true,
@@ -1634,7 +1597,7 @@ async fn v0215_idle_host_zero_autorenew_churn_and_resumes_when_https_share_added
     assert_eq!(r_idle.pruned, 0);
     {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
         let rec = store.get_pen(&fx.group_id).unwrap().clone();
         let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
         assert!(
@@ -1643,7 +1606,7 @@ async fn v0215_idle_host_zero_autorenew_churn_and_resumes_when_https_share_added
         );
         let manual = crate::ops::renew_due_cert_grants(
             &mut store,
-            &kc,
+            &owner,
             &fx.group_id.to_hex(),
             false,
             true,
@@ -1699,10 +1662,10 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
     // Revoke the initial grant (simulating no active CertGrant on an active host).
     {
         let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
         revoke_cert_grant(
             &mut owner_store,
-            &owner_kc,
+            &owner,
             "myfarm",
             &orig_grant_id.to_hex(),
             false,
@@ -1714,10 +1677,19 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
 
     // Sync host so it sees `is_host=true` with zero active CertGrants.
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = open_device_keychains(&host_dir).unwrap();
-    sync_pen_once(&mut host_store, &host_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    let host_hot = open_hot_keychain(&host_dir).unwrap();
+    let host_owner = open_owner_vault(&host_dir).unwrap();
+    sync_pen_once(
+        &mut host_store,
+        &host_hot,
+        &host_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let st = host_store
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
@@ -1727,7 +1699,7 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
     // 1. First HTTPS Web share fails fast with `hogman server enable` guidance!
     let web_err = ops::publish_host_share(
         &mut host_store,
-        &host_kc,
+        &host_hot,
         ops::PublishHostShareRequest {
             pen_target: PenTarget {
                 pen_slug: "myfarm".to_owned(),
@@ -1760,7 +1732,7 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
     );
     let game_out = ops::publish_host_stream_service(
         &mut host_store,
-        &host_kc,
+        &host_hot,
         ops::PublishHostStreamRequest {
             pen_target: PenTarget {
                 pen_slug: "myfarm".to_owned(),

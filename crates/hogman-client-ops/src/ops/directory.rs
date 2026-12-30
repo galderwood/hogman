@@ -18,7 +18,7 @@ use hogman_dag::{
 
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, HotKeychainStore, KeychainStore, PENDING_MEMBER_RESTORE_TTL_SECS,
+    ClientStore, HotKeychainStore, OwnerKeyVaultStore, PENDING_MEMBER_RESTORE_TTL_SECS,
     PendingMemberRestore, canonical_share_scope_key,
 };
 
@@ -179,19 +179,21 @@ pub struct ListedShare {
 /// when `!offline` and persisting updated `directory` & `directory_seq` locally.
 pub async fn publish_directory(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     snapshot: DirectorySnapshot,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PublishDirectoryOutcome> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -206,7 +208,8 @@ pub async fn publish_directory(
 /// signs and publishes the updated `SignedDirectorySnapshot`, and persists `owner_signed_relay_urls`.
 pub async fn set_pen_relays(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     relays: &[Url],
     offline: bool,
@@ -214,16 +217,17 @@ pub async fn set_pen_relays(
 ) -> anyhow::Result<SetPenRelaysOutcome> {
     let dir_relay_urls = collect_directory_relay_urls(relays)?;
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     dir.allowed_relay_urls = dir_relay_urls.clone();
     let published = publish_directory_with_state_inner(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -244,9 +248,11 @@ pub async fn set_pen_relays(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_directory_with_state(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
     sk_owner: &Ed25519SecretKey,
@@ -255,7 +261,8 @@ pub(crate) async fn publish_directory_with_state(
 ) -> anyhow::Result<PublishDirectoryOutcome> {
     publish_directory_with_state_inner(
         store,
-        keychain,
+        hot,
+        owner,
         state,
         client_opt,
         sk_owner,
@@ -269,7 +276,8 @@ pub(crate) async fn publish_directory_with_state(
 #[allow(clippy::too_many_arguments)]
 async fn publish_directory_with_state_inner(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
     sk_owner: &Ed25519SecretKey,
@@ -308,7 +316,7 @@ async fn publish_directory_with_state_inner(
         }
     }
 
-    let gmk = load_verified_pen_gmk(keychain, state)?;
+    let gmk = load_verified_pen_gmk(hot, state)?;
     let group_id = state.group_id();
     store.reload()?;
     let rec = store
@@ -344,7 +352,7 @@ async fn publish_directory_with_state_inner(
     }
 
     // #4680 §2: Always preserve or populate Owner's `owner_ek` matching Layer-0 `owner_ek_hash`.
-    super::ensure_owner_ek_on_directory(keychain, state, &mut snapshot, rec.directory.as_ref())?;
+    super::ensure_owner_ek_on_directory(owner, state, &mut snapshot, rec.directory.as_ref())?;
 
     // Phase-B self-revoke reconciliation: prune any revoked/self-revoked device pubkeys from
     // `snapshot.members` and retire last-device handles into `snapshot.retired_handles`
@@ -574,7 +582,8 @@ pub async fn load_or_hydrate_directory(
 #[allow(clippy::too_many_arguments)]
 pub async fn assign_share(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     share_slug: &str,
     device_selector: &str,
@@ -589,7 +598,7 @@ pub async fn assign_share(
         validate_directory_display_str("display_name", dn)?;
     }
 
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
@@ -614,7 +623,7 @@ pub async fn assign_share(
     }
 
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
 
     let target = resolve_host_device_selector(&state, &dir, device_selector)?;
@@ -648,7 +657,8 @@ pub async fn assign_share(
 
     let published = upsert_directory_share_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -685,7 +695,8 @@ pub async fn assign_share(
 #[allow(clippy::too_many_arguments)]
 async fn upsert_directory_share_with_state(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
     sk_owner: &Ed25519SecretKey,
@@ -708,7 +719,8 @@ async fn upsert_directory_share_with_state(
     );
     publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         state,
         client_opt,
         sk_owner,
@@ -722,7 +734,8 @@ async fn upsert_directory_share_with_state(
 #[allow(clippy::too_many_arguments)]
 pub async fn add_share(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     share_slug: &str,
     host_pubkey_hex: &str,
@@ -744,7 +757,7 @@ pub async fn add_share(
         None => None,
     };
 
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
 
@@ -757,13 +770,14 @@ pub async fn add_share(
     }
 
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
 
     let share_key = label.as_label();
     let published = upsert_directory_share_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -797,7 +811,8 @@ pub async fn add_share(
 /// Removes a share definition from `pen_slug`'s GMK-encrypted directory and publishes it.
 pub async fn remove_share(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     share_slug: &str,
     offline: bool,
@@ -808,12 +823,12 @@ pub async fn remove_share(
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
     let share_key = label.as_label();
 
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
 
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     if dir.shares.remove(&share_key).is_none() {
         bail!("share '{share_key}' not found in pen '{}'", rec.pen_slug);
@@ -821,7 +836,8 @@ pub async fn remove_share(
 
     let published = publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -863,9 +879,11 @@ pub struct RenameMemberOutcome {
 /// - Updates `dir.members[pk].handle = new_norm` for ALL Layer-0-active devices carrying `<old>`
 /// - Publishes `dir_seq + 1` Owner-signed `SignedDirectorySnapshot` to registry (or local-only if
 ///   `offline == true`) and persists updated `rec.directory` + `rec.directory_seq`.
+#[allow(clippy::too_many_arguments)]
 pub async fn rename_member(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     old_handle: &str,
     new_handle: &str,
@@ -879,7 +897,7 @@ pub async fn rename_member(
     }
 
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
 
@@ -899,7 +917,7 @@ pub async fn rename_member(
     }
 
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     reconcile_retired_handles_with_state(&state, &mut dir, unix_now_secs());
 
@@ -1002,7 +1020,8 @@ pub async fn rename_member(
 
     let published = publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -1050,18 +1069,19 @@ pub struct SetPenPolicyOutcome {
 /// existing non-owner hosts so the CLI can remind the owner of `hogman server disable`.
 pub async fn set_pen_members_can_host(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     members_can_host: bool,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<SetPenPolicyOutcome> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     dir.members_can_host = members_can_host;
 
@@ -1101,7 +1121,8 @@ pub async fn set_pen_members_can_host(
 
     let published = publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         &state,
         client_opt.as_ref(),
         &sk_owner,
@@ -1161,7 +1182,8 @@ pub struct CancelRestoreMemberOutcome {
 ///   (blocking split-ID conflicts on renamed aliases).
 pub async fn plan_restore_member(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     handle: &str,
     offline: bool,
@@ -1169,7 +1191,7 @@ pub async fn plan_restore_member(
 ) -> anyhow::Result<RestoreMemberPlan> {
     let norm_handle = normalize_member_handle_for_write(handle)?;
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
@@ -1186,7 +1208,7 @@ pub async fn plan_restore_member(
         );
     }
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     let now_unix = unix_now_secs();
     reconcile_retired_handles_with_state(&state, &mut dir, now_unix);
@@ -1239,7 +1261,8 @@ pub async fn plan_restore_member(
 /// [`cancel_restore_member`], `handle` remains safely retired with zero directory mutations.
 pub async fn restore_member(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     handle: &str,
     offline: bool,
@@ -1247,7 +1270,7 @@ pub async fn restore_member(
 ) -> anyhow::Result<RestoreMemberOutcome> {
     let norm_handle = normalize_member_handle_for_write(handle)?;
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
@@ -1264,7 +1287,7 @@ pub async fn restore_member(
         );
     }
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     let now_unix = unix_now_secs();
     reconcile_retired_handles_with_state(&state, &mut dir, now_unix);
@@ -1327,7 +1350,7 @@ pub async fn restore_member(
 /// not require unlocking a sealed owner vault.
 pub fn cancel_restore_member(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     handle: &str,
 ) -> anyhow::Result<CancelRestoreMemberOutcome> {
@@ -1336,7 +1359,7 @@ pub fn cancel_restore_member(
     let expected_pk_owner = store
         .load_pen_authority_log_readonly(&rec.group_id)?
         .map_or(rec.pk_owner, |st| st.pk_owner());
-    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let owner_info = owner.inspect_owner_state(rec.group_id)?;
     if owner_info.active_pk_owner != Some(expected_pk_owner) {
         bail!(
             "member restore is an owner-only action for pen '{}'",

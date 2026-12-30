@@ -16,8 +16,8 @@ use hogman_dag::GroupId;
 
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, uninstall_service};
 use crate::state::{
-    ClientStore, KeychainSlot, KeychainStore, PenClientRecord, wipe_and_remove_private_file,
-    wipe_pen_pobox_doors_locked,
+    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord,
+    wipe_and_remove_private_file, wipe_pen_pobox_doors_locked,
 };
 
 /// Upper bound on recursive directory traversal entries when wiping pen directories.
@@ -215,7 +215,8 @@ fn wipe_pending_invites_for_pen(state_dir: &Path, _gid: &GroupId, gid_hex: &str)
 /// remain) per-user daemon service for `rec`.
 pub fn wipe_pen_local_state(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     rec: &PenClientRecord,
     using_default_state_dir: bool,
     allow_insecure_http: bool,
@@ -278,23 +279,23 @@ pub fn wipe_pen_local_state(
 
             // Delete ALL active, pending, and sealed owner key artifacts plus hot per-pen slots
             // (attempt every artifact even if one fails).
-            if let Err(err) = keychain.delete_all_owner_keys_for_pen(gid)
+            if let Err(err) = owner.delete_all_owner_keys_for_pen(gid)
                 && first_keychain_err.is_none()
             {
                 first_keychain_err = Some(err.into());
             }
             let per_pen_hot_slots = [
-                crate::state::HotKeySlot::DeviceHybridKem(gid),
-                crate::state::HotKeySlot::PenGmk(gid),
+                HotKeySlot::DeviceHybridKem(gid),
+                HotKeySlot::PenGmk(gid),
             ];
             for slot in &per_pen_hot_slots {
-                if let Err(err) = keychain.delete_hot_secret(slot)
+                if let Err(err) = hot.delete_hot_secret(slot)
                     && first_keychain_err.is_none()
                 {
                     first_keychain_err = Some(err.into());
                 }
             }
-            if let Some(err) = wipe_pen_pobox_doors_locked(root_dir, keychain, &gid_hex)
+            if let Some(err) = wipe_pen_pobox_doors_locked(root_dir, hot, &gid_hex)
                 && first_keychain_err.is_none()
             {
                 first_keychain_err = Some(err);
@@ -320,7 +321,7 @@ pub fn wipe_pen_local_state(
             // If 0 pens remain, wipe device transport master seed while still holding exclusive lock.
             let mut master_seed_wiped = false;
             if remaining_pens.is_empty() {
-                match keychain.delete_secret(&KeychainSlot::device_transport_master_seed()) {
+                match hot.delete_hot_secret(&HotKeySlot::DeviceTransportMasterSeed) {
                     Ok(()) => master_seed_wiped = true,
                     Err(err) if first_keychain_err.is_none() => {
                         first_keychain_err = Some(err.into());

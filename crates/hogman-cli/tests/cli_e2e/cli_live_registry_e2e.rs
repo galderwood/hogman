@@ -24,7 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::mock_registry::MockRegistry;
 use hogman_cli::state::{
-    ClientStore, KeychainSlot, KeychainStore, open_device_keychains, PenLifecycleStatus,
+    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeySlot, OwnerKeyVaultStore,
+    PenLifecycleStatus, open_hot_keychain, open_owner_vault,
 };
 use hogman_dag::{
     AcmeGrantCheck, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, GenesisOp,
@@ -207,10 +208,10 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
 
     // Verify Bob's 0600 GMK file exists in keychain AND Bob learned `pen_slug == "myfarm"`.
     let gid = GroupId::from_hex(&group_id_hex).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
+    let bob_hot = open_hot_keychain(&bob_dir).unwrap();
     assert!(
-        bob_kc
-            .load_secret(&KeychainSlot::pen_gmk(gid))
+        bob_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid))
             .unwrap()
             .is_some(),
         "Bob must have persisted unwrapped GMK in 0600 keychain"
@@ -400,8 +401,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(sync_bob_403["gmk_unwrap_ok"], false);
     assert_eq!(sync_bob_403["wrapped_gmk_bytes"], 0);
     assert!(
-        bob_kc
-            .load_secret(&KeychainSlot::pen_gmk(gid))
+        bob_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid))
             .unwrap()
             .is_some(),
         "bare unsigned HTTP 403 from registry MUST NOT wipe local 0600 GMK (zero cloud kill-switch)"
@@ -470,8 +471,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(sync_bob_revoked["head_seq"], 6);
     assert_eq!(sync_bob_revoked["gmk_epoch"], 2);
     assert!(
-        bob_kc
-            .load_secret(&KeychainSlot::pen_gmk(gid))
+        bob_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid))
             .unwrap()
             .is_none(),
         "Bob's local 0600 GMK MUST be wiped once verified Layer-0 RevokeDevice is applied"
@@ -532,16 +533,16 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(sync_owner_2["registry_access_denied"], false);
 
     // Verify Charlie and Owner unwrapped the exact same rotated GMK!
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
-    let charlie_kc = open_device_keychains(&charlie_dir).unwrap();
+    let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+    let charlie_hot = open_hot_keychain(&charlie_dir).unwrap();
     assert_eq!(
-        owner_kc
-            .load_secret(&KeychainSlot::pen_gmk(gid))
+        owner_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid))
             .unwrap()
             .unwrap()
             .as_slice(),
-        charlie_kc
-            .load_secret(&KeychainSlot::pen_gmk(gid))
+        charlie_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid))
             .unwrap()
             .unwrap()
             .as_slice(),
@@ -609,9 +610,9 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
         .await;
     }
 
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
-    let owner_sk_bytes: [u8; 32] = owner_kc
-        .load_secret(&KeychainSlot::owner_key(gid))
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
+    let owner_sk_bytes: [u8; 32] = owner_vault
+        .load_owner_secret(&OwnerKeySlot::OwnerSigningKey(gid))
         .unwrap()
         .unwrap()
         .as_slice()
@@ -1407,10 +1408,19 @@ async fn cli_live_registry_directory_shares_and_rollback_pin() {
     // 8. Owner removes `photos` (dir_seq = 5); Charlie syncs and sees removal!
     let remove_photos = {
         let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-        let owner_kc = hogman_cli::state::open_device_keychains(&owner_dir).unwrap();
-        hogman_cli::ops::remove_share(&mut owner_store, &owner_kc, "myfarm", "photos", false, true)
-            .await
-            .unwrap()
+        let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+        let owner_vault = open_owner_vault(&owner_dir).unwrap();
+        hogman_cli::ops::remove_share(
+            &mut owner_store,
+            &owner_hot,
+            &owner_vault,
+            "myfarm",
+            "photos",
+            false,
+            true,
+        )
+        .await
+        .unwrap()
     };
     assert_eq!(remove_photos.share_key, "photos--myfarm");
     assert_eq!(remove_photos.dir_seq, 5);

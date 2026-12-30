@@ -2,11 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use url::Url;
-use zeroize::Zeroizing;
 
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
@@ -22,129 +20,11 @@ use crate::ops::{
     store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk,
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
-use crate::state::{
-    ClientStore, InMemoryKeychain, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
-};
+use crate::state::{ClientStore, PenClientRecord};
+use hogman_test_support::{SpyHotKeychain, SpyOwnerVault};
 
 use super::apply::apply_pen_sync_result;
 use super::{FetchedPenSync, fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync};
-
-#[derive(Debug)]
-struct SpyKeychain {
-    inner: InMemoryKeychain,
-    loaded_slots: Mutex<Vec<KeychainSlot>>,
-}
-
-impl SpyKeychain {
-    fn new() -> Self {
-        Self {
-            inner: InMemoryKeychain::new(),
-            loaded_slots: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn owner_key_loads(&self, group_id: GroupId) -> usize {
-        let target = KeychainSlot::owner_key(group_id);
-        self.loaded_slots
-            .lock()
-            .expect("spy mutex poisoned")
-            .iter()
-            .filter(|slot| *slot == &target)
-            .count()
-    }
-
-    fn reset_counts(&self) {
-        self.loaded_slots
-            .lock()
-            .expect("spy mutex poisoned")
-            .clear();
-    }
-}
-
-impl crate::state::HotKeychainStore for SpyKeychain {
-    fn store_hot_secret(
-        &self,
-        slot: &crate::state::HotKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> crate::Result<()> {
-        self.store_secret(
-            &crate::state::KeychainSlot::from_hot_slot(slot),
-            policy,
-            secret,
-        )
-    }
-
-    fn load_hot_secret(
-        &self,
-        slot: &crate::state::HotKeySlot,
-    ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-    }
-
-    fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
-        self.delete_secret(&crate::state::KeychainSlot::from_hot_slot(slot))
-    }
-}
-
-impl crate::state::OwnerKeyVaultStore for SpyKeychain {
-    fn inspect_owner_state(
-        &self,
-        group_id: GroupId,
-    ) -> crate::Result<crate::state::OwnerVaultInspection> {
-        crate::state::inspect_owner_state_from_owner_slots(self, group_id)
-    }
-
-    fn try_load_unattended(
-        &self,
-        group_id: GroupId,
-    ) -> crate::Result<crate::state::OwnerKeyAccess> {
-        crate::state::try_load_unattended_from_owner_slots(self, group_id)
-    }
-
-    fn store_owner_secret(
-        &self,
-        slot: &crate::state::OwnerKeySlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> crate::Result<()> {
-        self.store_secret(&slot.to_keychain_slot(), policy, secret)
-    }
-
-    fn load_owner_secret(
-        &self,
-        slot: &crate::state::OwnerKeySlot,
-    ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.load_secret(&slot.to_keychain_slot())
-    }
-
-    fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
-        self.delete_secret(&slot.to_keychain_slot())
-    }
-}
-
-impl KeychainStore for SpyKeychain {
-    fn store_secret(
-        &self,
-        slot: &KeychainSlot,
-        policy: KeySyncPolicy,
-        secret: &[u8],
-    ) -> crate::Result<()> {
-        self.inner.store_secret(slot, policy, secret)
-    }
-
-    fn load_secret(&self, slot: &KeychainSlot) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.loaded_slots
-            .lock()
-            .expect("spy mutex poisoned")
-            .push(slot.clone());
-        self.inner.load_secret(slot)
-    }
-
-    fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
-        self.inner.delete_secret(slot)
-    }
-}
 
 fn unique_tmp_dir(prefix: &str) -> PathBuf {
     let mut rnd = [0u8; 8];
@@ -159,7 +39,8 @@ struct OwnerSyncFixture {
     registry: MockRegistry,
     reg_url: Url,
     store: ClientStore,
-    spy: SpyKeychain,
+    hot: SpyHotKeychain,
+    owner: SpyOwnerVault,
     group_id: GroupId,
     sk_owner: Ed25519SecretKey,
     rec_ek: hogman_dag::HybridKemPublicKey,
@@ -177,7 +58,8 @@ impl OwnerSyncFixture {
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(root.join("owner")).unwrap();
-        let spy = SpyKeychain::new();
+        let hot = SpyHotKeychain::new();
+        let owner = SpyOwnerVault::new();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -185,23 +67,23 @@ impl OwnerSyncFixture {
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        store_owner_secret_key(&spy, group_id, &sk_owner).unwrap();
+        store_owner_secret_key(&owner, group_id, &sk_owner).unwrap();
 
         let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_owner_kem_keypair(&spy, group_id, &owner_kem).unwrap();
+        store_owner_kem_keypair(&owner, group_id, &owner_kem).unwrap();
         let owner_ek = owner_kem.public_key().unwrap();
         let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
 
-        let master_seed = load_or_init_master_seed(&spy).unwrap();
+        let master_seed = load_or_init_master_seed(&hot).unwrap();
         let sk_dev = derive_pen_transport_key(&master_seed, &group_id);
         let dev_pk = sk_dev.public_key();
         let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&spy, group_id, &dev_kem).unwrap();
+        store_device_hybrid_kem(&hot, group_id, &dev_kem).unwrap();
         let dev_ek = dev_kem.public_key().unwrap();
         let dev_pop = sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap();
 
         let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&spy, group_id, &gmk).unwrap();
+        store_pen_gmk(&hot, group_id, &gmk).unwrap();
         let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
         let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
         let rec_wrap = wrap_gmk(
@@ -315,7 +197,8 @@ impl OwnerSyncFixture {
             registry,
             reg_url,
             store,
-            spy,
+            hot,
+            owner,
             group_id,
             sk_owner,
             rec_ek: rec_bundle.ek_recovery,
@@ -335,13 +218,13 @@ impl OwnerSyncFixture {
 #[tokio::test]
 async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_revoke() {
     let mut fx = OwnerSyncFixture::setup().await;
-    fx.spy.reset_counts();
+    fx.owner.reset_counts();
 
-    // 1. prepare_pen_sync MUST NEVER load KeychainSlot::owner_key(group_id).
-    let prepared = prepare_pen_sync(&fx.store, &fx.spy, &fx.group_id.to_hex(), None, true)
+    // 1. prepare_pen_sync MUST NEVER load OwnerKeySlot::OwnerSigningKey(group_id).
+    let prepared = prepare_pen_sync(&fx.store, &fx.hot, &fx.group_id.to_hex(), None, true)
         .expect("prepare_pen_sync");
     assert_eq!(
-        fx.spy.owner_key_loads(fx.group_id),
+        fx.owner.owner_key_loads(fx.group_id),
         0,
         "prepare_pen_sync must never load sk_owner"
     );
@@ -350,7 +233,7 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
     let loader_calls = AtomicUsize::new(0);
     let fetched = fetch_pen_sync_network_with_owner_fallback(&prepared, || {
         loader_calls.fetch_add(1, Ordering::SeqCst);
-        load_owner_secret_key(&fx.spy, fx.group_id).ok()
+        load_owner_secret_key(&fx.owner, fx.group_id).ok()
     })
     .await
     .expect("fetch 200 OK");
@@ -361,19 +244,26 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
         "owner-key fallback loader must not be invoked on HTTP 200 OK"
     );
     assert_eq!(
-        fx.spy.owner_key_loads(fx.group_id),
+        fx.owner.owner_key_loads(fx.group_id),
         0,
         "200 OK network fetch must never load sk_owner"
     );
 
     // 3. apply_pen_sync_result with raw_self_revokes == 0 MUST NOT load sk_owner.
-    let (outcome, state_opt) =
-        apply_pen_sync_result(&mut fx.store, &fx.spy, &prepared, fetched, false, false)
-            .expect("apply sync");
+    let (outcome, state_opt) = apply_pen_sync_result(
+        &mut fx.store,
+        &fx.hot,
+        &fx.owner,
+        &prepared,
+        fetched,
+        false,
+        false,
+    )
+    .expect("apply sync");
     let _state = state_opt.expect("active authority state");
     assert_eq!(outcome.self_revokes_since_gmk_rotation, 0);
     assert_eq!(
-        fx.spy.owner_key_loads(fx.group_id),
+        fx.owner.owner_key_loads(fx.group_id),
         0,
         "apply_pen_sync_result must not load sk_owner when raw_self_revokes == 0"
     );
@@ -446,22 +336,29 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
         .await
         .unwrap();
 
-    fx.spy.reset_counts();
+    fx.owner.reset_counts();
     let prepared2 =
-        prepare_pen_sync(&fx.store, &fx.spy, &fx.group_id.to_hex(), None, true).expect("prepare2");
+        prepare_pen_sync(&fx.store, &fx.hot, &fx.group_id.to_hex(), None, true).expect("prepare2");
     let fetched2 = fetch_pen_sync_network_with_owner_fallback(&prepared2, || {
         panic!("HTTP 200 OK must not invoke owner fallback")
     })
     .await
     .expect("fetch2");
-    assert_eq!(fx.spy.owner_key_loads(fx.group_id), 0);
+    assert_eq!(fx.owner.owner_key_loads(fx.group_id), 0);
 
-    let (outcome2, _) =
-        apply_pen_sync_result(&mut fx.store, &fx.spy, &prepared2, fetched2, false, false)
-            .expect("apply2");
+    let (outcome2, _) = apply_pen_sync_result(
+        &mut fx.store,
+        &fx.hot,
+        &fx.owner,
+        &prepared2,
+        fetched2,
+        false,
+        false,
+    )
+    .expect("apply2");
     assert_eq!(outcome2.self_revokes_since_gmk_rotation, 1);
     assert_eq!(
-        fx.spy.owner_key_loads(fx.group_id),
+        fx.owner.owner_key_loads(fx.group_id),
         1,
         "apply must lazily load sk_owner once when raw_self_revokes > 0"
     );
@@ -568,22 +465,22 @@ async fn g5_fetch_pen_sync_network_invokes_owner_fallback_only_on_http_403() {
         .await
         .unwrap();
 
-    fx.spy.reset_counts();
+    fx.owner.reset_counts();
     let prepared =
-        prepare_pen_sync(&fx.store, &fx.spy, &fx.group_id.to_hex(), None, true).expect("prepare");
-    assert_eq!(fx.spy.owner_key_loads(fx.group_id), 0);
+        prepare_pen_sync(&fx.store, &fx.hot, &fx.group_id.to_hex(), None, true).expect("prepare");
+    assert_eq!(fx.owner.owner_key_loads(fx.group_id), 0);
 
     // On HTTP 403, the lazy owner-key loader MUST be invoked once and allow fetching the log
     // to confirm verified Layer-0 self-revocation.
     let calls_with_owner = AtomicUsize::new(0);
     let fetched = fetch_pen_sync_network_with_owner_fallback(&prepared, || {
         calls_with_owner.fetch_add(1, Ordering::SeqCst);
-        load_owner_secret_key(&fx.spy, fx.group_id).ok()
+        load_owner_secret_key(&fx.owner, fx.group_id).ok()
     })
     .await
     .expect("403 fallback with sk_owner");
     assert_eq!(calls_with_owner.load(Ordering::SeqCst), 1);
-    assert_eq!(fx.spy.owner_key_loads(fx.group_id), 1);
+    assert_eq!(fx.owner.owner_key_loads(fx.group_id), 1);
     assert!(
         matches!(fetched, FetchedPenSync::Revoked { .. }),
         "expected verified Revoked via sk_owner 403 fallback, got {fetched:?}"
@@ -644,7 +541,8 @@ mod perf002_tests {
         store_owner_secret_key, store_pen_gmk, unix_now_secs,
     };
     use crate::registry_client::RegistryClient;
-    use crate::state::{ClientStore, InMemoryKeychain, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord};
+    use hogman_test_support::{InMemoryHotKeychain, InMemoryOwnerVault};
 
     #[derive(Debug, Deserialize)]
     struct EntriesQuery {
@@ -823,7 +721,8 @@ mod perf002_tests {
         server_task: tokio::task::JoinHandle<()>,
         server_state: ScriptedEntriesState,
         store: ClientStore,
-        kc: InMemoryKeychain,
+        hot: InMemoryHotKeychain,
+        owner: InMemoryOwnerVault,
         group_id: GroupId,
         sk_owner: Ed25519SecretKey,
         rec_bundle: GeneratedRecoveryBundle,
@@ -838,7 +737,8 @@ mod perf002_tests {
             hogman_net::ensure_crypto_provider();
             let root = unique_tmp_dir("hm-perf002");
             let mut store = ClientStore::open(root.join("client")).unwrap();
-            let kc = InMemoryKeychain::new();
+            let hot = InMemoryHotKeychain::new();
+            let owner = InMemoryOwnerVault::new();
 
             let sk_owner = Ed25519SecretKey::generate().unwrap();
             let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -846,23 +746,23 @@ mod perf002_tests {
                 WrapAlg::X25519MlKem768,
             )
             .unwrap();
-            store_owner_secret_key(&kc, group_id, &sk_owner).unwrap();
+            store_owner_secret_key(&owner, group_id, &sk_owner).unwrap();
 
             let owner_kem = HybridKemKeyPair::generate().unwrap();
-            store_owner_kem_keypair(&kc, group_id, &owner_kem).unwrap();
+            store_owner_kem_keypair(&owner, group_id, &owner_kem).unwrap();
             let owner_ek = owner_kem.public_key().unwrap();
             let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
 
-            let master_seed = load_or_init_master_seed(&kc).unwrap();
+            let master_seed = load_or_init_master_seed(&hot).unwrap();
             let sk_dev = derive_pen_transport_key(&master_seed, &group_id);
             let dev_pk = sk_dev.public_key();
             let dev_kem = HybridKemKeyPair::generate().unwrap();
-            store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
+            store_device_hybrid_kem(&hot, group_id, &dev_kem).unwrap();
             let dev_ek = dev_kem.public_key().unwrap();
             let dev_pop = sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap();
 
             let gmk = Gmk::generate().unwrap();
-            store_pen_gmk(&kc, group_id, &gmk).unwrap();
+            store_pen_gmk(&hot, group_id, &gmk).unwrap();
             let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
             let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
             let rec_wrap = wrap_gmk(
@@ -989,7 +889,8 @@ mod perf002_tests {
                 server_task,
                 server_state,
                 store,
-                kc,
+                hot,
+                owner,
                 group_id,
                 sk_owner,
                 rec_bundle,
@@ -1134,7 +1035,7 @@ mod perf002_tests {
         // 2. Full 3-stage sync pipeline (prepare -> fetch -> apply) also sends since_seq == 1
         //    and skips logs/<gid>.json rewrite & fsync.
         let prepared =
-            prepare_pen_sync(&h.store, &h.kc, &h.group_id.to_hex(), None, true).unwrap();
+            prepare_pen_sync(&h.store, &h.hot, &h.group_id.to_hex(), None, true).unwrap();
         assert!(prepared.local_authority_state.is_some());
         let fetched = fetch_pen_sync_network_with_owner_fallback(&prepared, || None)
             .await
@@ -1149,7 +1050,8 @@ mod perf002_tests {
             other => panic!("expected Active sync, got {other:?}"),
         }
         let (outcome, _) =
-            apply_pen_sync_result(&mut h.store, &h.kc, &prepared, fetched, false, false).unwrap();
+            apply_pen_sync_result(&mut h.store, &h.hot, &h.owner, &prepared, fetched, false, false)
+                .unwrap();
         assert_eq!(outcome.head_seq, 1);
         assert_eq!(h.server_state.take_recorded_since_seqs(), vec![1]);
         #[cfg(unix)]
@@ -1196,7 +1098,15 @@ mod perf002_tests {
 
         // Advance one more entry and verify sync_pen_once also uses incremental since_seq == 3.
         h.append_set_device_host(dev2.public_key(), false);
-        let outcome = sync_pen_once(&mut h.store, &h.kc, &h.group_id.to_hex(), None, false, true)
+        let outcome = sync_pen_once(
+            &mut h.store,
+            &h.hot,
+            &h.owner,
+            &h.group_id.to_hex(),
+            None,
+            false,
+            true,
+        )
             .await
             .expect("sync_pen_once 3 -> 4");
         assert_eq!(outcome.head_seq, 4);
@@ -1468,12 +1378,13 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         std::fs::create_dir_all(&host_b_dir).unwrap();
         std::fs::create_dir_all(&peer_d_dir).unwrap();
 
-        let host_b_kc = SpyKeychain::new();
-        let host_b_seed = load_or_init_master_seed(&host_b_kc).unwrap();
+        let host_b_hot = SpyHotKeychain::new();
+        let host_b_owner = SpyOwnerVault::new();
+        let host_b_seed = load_or_init_master_seed(&host_b_hot).unwrap();
         let host_b_sk = derive_pen_transport_key(&host_b_seed, &fx.group_id);
         let host_b_pk = host_b_sk.public_key();
         let host_b_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&host_b_kc, fx.group_id, &host_b_kem).unwrap();
+        store_device_hybrid_kem(&host_b_hot, fx.group_id, &host_b_kem).unwrap();
         let host_b_ek = host_b_kem.public_key().unwrap();
 
         let victim_sk = Ed25519SecretKey::generate().unwrap();
@@ -1481,12 +1392,13 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         let victim_kem = HybridKemKeyPair::generate().unwrap();
         let victim_ek = victim_kem.public_key().unwrap();
 
-        let peer_d_kc = SpyKeychain::new();
-        let peer_d_seed = load_or_init_master_seed(&peer_d_kc).unwrap();
+        let peer_d_hot = SpyHotKeychain::new();
+        let peer_d_owner = SpyOwnerVault::new();
+        let peer_d_seed = load_or_init_master_seed(&peer_d_hot).unwrap();
         let peer_d_sk = derive_pen_transport_key(&peer_d_seed, &fx.group_id);
         let peer_d_pk = peer_d_sk.public_key();
         let peer_d_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&peer_d_kc, fx.group_id, &peer_d_kem).unwrap();
+        store_device_hybrid_kem(&peer_d_hot, fx.group_id, &peer_d_kem).unwrap();
         let peer_d_ek = peer_d_kem.public_key().unwrap();
 
         for (dev_sk, dev_ek, is_host, handle, dev_name) in [
@@ -1590,7 +1502,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         host_b_rec.is_host = true;
         host_b_store.upsert_pen(host_b_rec).unwrap();
         host_b_store.save_pen_authority_log(&fx.state).unwrap();
-        store_pen_gmk(&host_b_kc, fx.group_id, &fx.gmk).unwrap();
+        store_pen_gmk(&host_b_hot, fx.group_id, &fx.gmk).unwrap();
 
         let mut peer_d_store = ClientStore::open(peer_d_dir.clone()).unwrap();
         let peer_d_rec = PenClientRecord::new_active(
@@ -1612,7 +1524,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         );
         peer_d_store.upsert_pen(peer_d_rec).unwrap();
         peer_d_store.save_pen_authority_log(&fx.state).unwrap();
-        store_pen_gmk(&peer_d_kc, fx.group_id, &fx.gmk).unwrap();
+        store_pen_gmk(&peer_d_hot, fx.group_id, &fx.gmk).unwrap();
 
         // Write Host B's local `shares.json` (Web share `app`) + `streams.json` (TCP listener `api`).
         let shares_file = LocalSharesFile::new(
@@ -1705,10 +1617,11 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
 
         // 1. Host B runs `sync_pen_once` (STRICTLY member host with ZERO `sk_owner`!):
         //    automatically unwraps gmk2 and republishes BOTH `app` (Web) and `api` (Stream) at gmk_epoch=2!
-        host_b_kc.reset_counts();
+        host_b_owner.reset_counts();
         let b_out = sync_pen_once(
             &mut host_b_store,
-            &host_b_kc,
+            &host_b_hot,
+            &host_b_owner,
             "g5pen",
             None,
             false,
@@ -1718,7 +1631,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         .expect("Host B sync_pen_once must succeed");
         assert_eq!(b_out.gmk_epoch, 2);
         assert_eq!(
-            host_b_kc.owner_key_loads(fx.group_id),
+            host_b_owner.owner_key_loads(fx.group_id),
             0,
             "auto-republish MUST NEVER load sk_owner"
         );
@@ -1733,7 +1646,8 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         //    running manual `apply`, `share`, or `listen`!
         let d_out = sync_pen_once(
             &mut peer_d_store,
-            &peer_d_kc,
+            &peer_d_hot,
+            &peer_d_owner,
             "g5pen",
             None,
             false,
@@ -1762,7 +1676,8 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         //    ZERO additional PUTs!
         let _ = sync_pen_once(
             &mut host_b_store,
-            &host_b_kc,
+            &host_b_hot,
+            &host_b_owner,
             "g5pen",
             None,
             false,
@@ -1797,20 +1712,22 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         std::fs::create_dir_all(&host_b_dir).unwrap();
         std::fs::create_dir_all(&host_c_dir).unwrap();
 
-        let host_b_kc = SpyKeychain::new();
-        let host_b_seed = load_or_init_master_seed(&host_b_kc).unwrap();
+        let host_b_hot = SpyHotKeychain::new();
+        let host_b_owner = SpyOwnerVault::new();
+        let host_b_seed = load_or_init_master_seed(&host_b_hot).unwrap();
         let host_b_sk = derive_pen_transport_key(&host_b_seed, &fx.group_id);
         let host_b_pk = host_b_sk.public_key();
         let host_b_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&host_b_kc, fx.group_id, &host_b_kem).unwrap();
+        store_device_hybrid_kem(&host_b_hot, fx.group_id, &host_b_kem).unwrap();
         let host_b_ek = host_b_kem.public_key().unwrap();
 
-        let host_c_kc = SpyKeychain::new();
-        let host_c_seed = load_or_init_master_seed(&host_c_kc).unwrap();
+        let host_c_hot = SpyHotKeychain::new();
+        let host_c_owner = SpyOwnerVault::new();
+        let host_c_seed = load_or_init_master_seed(&host_c_hot).unwrap();
         let host_c_sk = derive_pen_transport_key(&host_c_seed, &fx.group_id);
         let host_c_pk = host_c_sk.public_key();
         let host_c_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&host_c_kc, fx.group_id, &host_c_kem).unwrap();
+        store_device_hybrid_kem(&host_c_hot, fx.group_id, &host_c_kem).unwrap();
         let host_c_ek = host_c_kem.public_key().unwrap();
 
         for (dev_sk, dev_ek, handle, dev_name) in [
@@ -1877,7 +1794,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         host_b_rec.is_host = true;
         host_b_store.upsert_pen(host_b_rec).unwrap();
         host_b_store.save_pen_authority_log(&fx.state).unwrap();
-        store_pen_gmk(&host_b_kc, fx.group_id, &fx.gmk).unwrap();
+        store_pen_gmk(&host_b_hot, fx.group_id, &fx.gmk).unwrap();
         save_local_shares_file(
             &default_shares_file_path(&host_b_dir, &fx.group_id),
             &LocalSharesFile::new(
@@ -1916,7 +1833,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         host_c_rec.is_host = true;
         host_c_store.upsert_pen(host_c_rec).unwrap();
         host_c_store.save_pen_authority_log(&fx.state).unwrap();
-        store_pen_gmk(&host_c_kc, fx.group_id, &fx.gmk).unwrap();
+        store_pen_gmk(&host_c_hot, fx.group_id, &fx.gmk).unwrap();
 
         // Write an INVALID SSRF target into Host C's local `shares.json` to prove fresh disk
         // re-validation fails closed (NEVER replays cached blobs or publishes invalid targets!).
@@ -1994,9 +1911,17 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
 
         // Kicked Host B syncs against registry -> receives HTTP 403 (`registry_access_denied`),
         // preserves zero-cloud-kill-switch semantics, and emits ZERO PUT attempts!
-        let b_out_403 = sync_pen_once(&mut host_b_store, &host_b_kc, "g5pen", None, false, true)
-            .await
-            .expect("revoked host sync handles HTTP 403 cleanly");
+        let b_out_403 = sync_pen_once(
+            &mut host_b_store,
+            &host_b_hot,
+            &host_b_owner,
+            "g5pen",
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("revoked host sync handles HTTP 403 cleanly");
         assert!(b_out_403.registry_access_denied);
         assert_eq!(
             fx.registry.put_host_shares_attempts(fx.group_id),
@@ -2007,9 +1932,17 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         // Host B quarantines on sync AND `prepare_auto_republish_local_host_shares` returns
         // `NotEligible` with ZERO PUT attempts!
         host_b_store.save_pen_authority_log(&fx.state).unwrap();
-        let b_out = sync_pen_once(&mut host_b_store, &host_b_kc, "g5pen", None, false, true)
-            .await
-            .expect("revoked host sync with verified Layer-0 proof quarantines");
+        let b_out = sync_pen_once(
+            &mut host_b_store,
+            &host_b_hot,
+            &host_b_owner,
+            "g5pen",
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("revoked host sync with verified Layer-0 proof quarantines");
         assert!(b_out.revoked);
         assert_eq!(
             fx.registry.put_host_shares_attempts(fx.group_id),
@@ -2019,7 +1952,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
         assert!(matches!(
             prepare_auto_republish_local_host_shares(
                 &host_b_store,
-                &host_b_kc,
+                &host_b_hot,
                 &fx.state,
                 None,
                 None,
@@ -2032,7 +1965,15 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
 
         // 2. Host C (with tampered SSRF target in shares.json) syncs -> fresh disk validation
         //    fails closed with 0 PUT attempts!
-        let c_out = sync_pen_once(&mut host_c_store, &host_c_kc, "g5pen", None, false, true)
+        let c_out = sync_pen_once(
+            &mut host_c_store,
+            &host_c_hot,
+            &host_c_owner,
+            "g5pen",
+            None,
+            false,
+            true,
+        )
             .await
             .expect("Host C sync itself succeeds even when local share validation fails closed");
         assert_eq!(c_out.gmk_epoch, 2);
@@ -2133,7 +2074,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
             matches!(
                 prepare_auto_republish_local_host_shares(
                     &host_c_store,
-                    &host_c_kc,
+                    &host_c_hot,
                     &frozen_state,
                     None,
                     None,

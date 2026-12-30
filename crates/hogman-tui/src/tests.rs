@@ -2300,7 +2300,9 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
         store_owner_secret_key, store_pen_gmk, unix_now_secs,
     };
-    use crate::client_state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::client_state::{
+        ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault,
+    };
 
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let owner_dir = std::env::temp_dir().join(format!("hm-vt100-owner-{tag}-{}", hex::encode(rnd)));
@@ -2316,9 +2318,10 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     }
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = open_device_keychains(&member_dir).unwrap();
+    let member_kc = open_hot_keychain(&member_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -2331,7 +2334,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
 
-    let owner_master_seed = load_or_init_master_seed(&owner_kc).unwrap();
+    let owner_master_seed = load_or_init_master_seed(&owner_hot).unwrap();
     let sk_owner_dev = derive_pen_transport_key(&owner_master_seed, &group_id);
     let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
     let owner_dev_ek = owner_dev_kem.public_key().unwrap();
@@ -2493,10 +2496,10 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         .upsert_pen(make_rec(sk_owner_dev.public_key()))
         .unwrap();
     owner_store.save_pen_authority_log(&auth_state).unwrap();
-    store_owner_secret_key(&owner_kc, group_id, &sk_owner).unwrap();
-    store_owner_kem_keypair(&owner_kc, group_id, &owner_kp).unwrap();
-    store_pen_gmk(&owner_kc, group_id, &gmk).unwrap();
-    store_device_hybrid_kem(&owner_kc, group_id, &owner_dev_kem).unwrap();
+    store_owner_secret_key(&owner_vault, group_id, &sk_owner).unwrap();
+    store_owner_kem_keypair(&owner_vault, group_id, &owner_kp).unwrap();
+    store_pen_gmk(&owner_hot, group_id, &gmk).unwrap();
+    store_device_hybrid_kem(&owner_hot, group_id, &owner_dev_kem).unwrap();
 
     member_store
         .upsert_pen(make_rec(sk_member.public_key()))
@@ -2533,7 +2536,7 @@ async fn submit_test_join_knock(
     let dir = std::env::temp_dir().join(format!("hm-vt100-joiner-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&dir).unwrap();
     let mut store = crate::client_state::ClientStore::open(dir.clone()).unwrap();
-    let kc = crate::client_state::InMemoryKeychain::new();
+    let kc = hogman_test_support::InMemoryHotKeychain::new();
     let client = crate::registry_client::RegistryClient::new(registry_url.clone(), true).unwrap();
     let knocked = crate::ops::pobox_door::submit_pobox_knock(
         &mut store,
@@ -2713,7 +2716,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     // 8. Close door wipes local door secret and closes remotely.
     let msg = door.close(Some("farm"), None).await.unwrap();
     assert!(msg.contains("Closed door"));
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -2787,7 +2790,7 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
-    let mem_kc = crate::client_state::open_device_keychains(&fx.member_state_dir).unwrap();
+    let mem_kc = crate::client_state::open_hot_keychain(&fx.member_state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&mem_kc, &door_id)
             .unwrap()
@@ -2906,7 +2909,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
             st.event_log
         );
     }
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -4077,7 +4080,7 @@ async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
 
     // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
     let store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     crate::client_state::delete_door_secret(&store, &kc, &door_id).unwrap();
 
     let mut saw_closed = false;
@@ -4563,7 +4566,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         carol_rep.close_live_door_id.is_none(),
         "multi-device door (max_drops=2) must NOT auto-close after streaming 3 drops"
     );
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -4682,7 +4685,7 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
     let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-reknock-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&joiner_dir).unwrap();
     let mut joiner_store = crate::client_state::ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_kc = crate::client_state::InMemoryKeychain::new();
+    let joiner_kc = hogman_test_support::InMemoryHotKeychain::new();
     let client =
         crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
@@ -4807,7 +4810,7 @@ async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exac
     let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-dup-pk-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&joiner_dir).unwrap();
     let mut joiner_store = crate::client_state::ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_kc = crate::client_state::InMemoryKeychain::new();
+    let joiner_kc = hogman_test_support::InMemoryHotKeychain::new();
     let client =
         crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
@@ -5351,8 +5354,8 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     use super::pobox_door::PoboxDoorController;
     use crate::ops::pobox_door::open_pobox_door;
     use crate::client_state::{
-        ClientStore, KeychainSlot, KeychainStore, open_device_keychains, list_door_index,
-        load_door_secret,
+        ClientStore, HotKeySlot, HotKeychainStore, list_door_index, load_door_secret,
+        open_hot_keychain, open_owner_vault,
     };
 
     let fx = setup_pobox_tui_fixture("door-reattach").await;
@@ -5361,8 +5364,9 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
     let opened = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5429,8 +5433,9 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 3. Remotely closed door -> `attach` returns `RemoteClosedOrExpired` and wipes stale local index.
     let opened2 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5440,7 +5445,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     assert_eq!(outcome2, AttachDoorOutcome::RemoteClosedOrExpired);
     {
         let store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
+        let kc = open_hot_keychain(&fx.state_dir).unwrap();
         assert!(list_door_index(&store).unwrap().is_empty());
         assert!(load_door_secret(&kc, &opened2.door_id).unwrap().is_none());
     }
@@ -5448,15 +5453,16 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 4. Missing keychain secret -> `attach` returns `MissingLocalSecret`.
     let opened3 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
     let door3_hex = hex::encode(opened3.door_id);
     {
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        kc.delete_secret(&KeychainSlot::door_hybrid_kem(opened3.door_id))
+        let kc = open_hot_keychain(&fx.state_dir).unwrap();
+        kc.delete_hot_secret(&HotKeySlot::DoorHybridKem(opened3.door_id))
             .unwrap();
     }
     let outcome3 = door.attach("farm", &door3_hex).await.unwrap();
@@ -5467,8 +5473,9 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     //    queues a non-secret warning log.
     let opened4 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -7809,9 +7816,13 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     let mid_member = [0xC2u8; MEMBER_ID_LEN];
     let mid_former = [0xD2u8; MEMBER_ID_LEN];
     let client = crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-    let kc = crate::client_state::open_session_keychains(&fx.state_dir, std::sync::Arc::clone(&unlock_cache))
-        .unwrap();
-    let sk_owner = crate::ops::load_owner_secret_key(&kc, fx.group_id).unwrap();
+    let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+    let owner = crate::client_state::open_owner_vault_with_cache(
+        &fx.state_dir,
+        std::sync::Arc::clone(&unlock_cache),
+    )
+    .unwrap();
+    let sk_owner = crate::ops::load_owner_secret_key(&owner, fx.group_id).unwrap();
     let mut store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
     let owner_dev_pk = store.get_pen(&fx.group_id).unwrap().device_pubkey;
     let (mut st, _) = crate::ops::sync_authority_state_from_registry(
@@ -7822,7 +7833,7 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     )
     .await
     .unwrap();
-    let gmk = crate::ops::load_verified_pen_gmk(&kc, &st).unwrap();
+    let gmk = crate::ops::load_verified_pen_gmk(&hot, &st).unwrap();
     let mut pb_dir = store
         .get_pen(&fx.group_id)
         .unwrap()
@@ -7885,9 +7896,10 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
 
     let door_id = crate::ops::pobox_door::parse_door_id_hex(&opened.window_id_hex).unwrap();
     let sk_opener =
-        crate::ops::pobox_door::resolve_door_opener_key(&kc, fx.group_id, &door_id).unwrap();
+        crate::ops::pobox_door::resolve_door_opener_key(&hot, &owner, fx.group_id, &door_id)
+            .unwrap();
     let batch =
-        crate::ops::pobox_door::fetch_and_verify_door_drops(&kc, &client, &sk_opener, &door_id)
+        crate::ops::pobox_door::fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id)
             .await
             .unwrap();
     let drop = &batch.drops[0];
@@ -8968,7 +8980,8 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
     // Enable Phase-B identity on the fixture pen so kick retires handles into `retired_handles`.
     {
         let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+        let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = crate::client_state::open_owner_vault(&fx.state_dir).unwrap();
         let gid = st.find_by_slug("farm").unwrap().group_id;
         let mut dir = st.get_pen(&gid).unwrap().directory.clone().unwrap();
         let mut by_handle: std::collections::BTreeMap<String, [u8; 16]> =
@@ -8982,7 +8995,7 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
             });
             profile.member_id = Some(mid);
         }
-        crate::ops::publish_directory(&mut st, &kc, "farm", dir, false, true)
+        crate::ops::publish_directory(&mut st, &hot, &owner, "farm", dir, false, true)
             .await
             .unwrap();
     }
@@ -9027,7 +9040,8 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
 
     let carol_mid = {
         let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+        let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = crate::client_state::open_owner_vault(&fx.state_dir).unwrap();
         let gid = st.find_by_slug("farm").unwrap().group_id;
         let mid = st
             .get_pen(&gid)
@@ -9038,12 +9052,12 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
             .members[&carol1.device_pubkey]
             .member_id
             .expect("carol Phase-B member_id");
-        kick_devices(&mut st, &kc, "farm", &[carol1.device_pubkey], true)
+        kick_devices(&mut st, &hot, &owner, "farm", &[carol1.device_pubkey], true)
             .await
             .unwrap();
         fx.mock.lock().unwrap().directory_cbor = None;
         // Authorize 7-day pending restore; `"carol"` MUST remain in `retired_handles`!
-        restore_member(&mut st, &kc, "farm", "carol", false, true)
+        restore_member(&mut st, &hot, &owner, "farm", "carol", false, true)
             .await
             .unwrap();
         assert_eq!(
@@ -9275,15 +9289,16 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
     // 5. Kick `carol` again -> authorize restore -> `--cancel` -> subsequent knock refused as retired!
     {
         let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
-        kick_devices(&mut st, &kc, "farm", &[carol2.device_pubkey], true)
+        let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = crate::client_state::open_owner_vault(&fx.state_dir).unwrap();
+        kick_devices(&mut st, &hot, &owner, "farm", &[carol2.device_pubkey], true)
             .await
             .unwrap();
         fx.mock.lock().unwrap().directory_cbor = None;
-        restore_member(&mut st, &kc, "farm", "carol", false, true)
+        restore_member(&mut st, &hot, &owner, "farm", "carol", false, true)
             .await
             .unwrap();
-        let cancelled = cancel_restore_member(&mut st, &kc, "farm", "carol").unwrap();
+        let cancelled = cancel_restore_member(&mut st, &owner, "farm", "carol").unwrap();
         assert_eq!(cancelled.original_member_id, carol_mid_hex);
     }
     let carol3 = submit_test_join_knock(

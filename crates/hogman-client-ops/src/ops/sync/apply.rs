@@ -18,7 +18,7 @@ use crate::ops::{
     unix_now_secs,
 };
 use crate::state::{
-    ClientStore, HotKeySlot, HotKeychainStore, KeychainStore, OwnerKeyVaultStore, PenClientRecord,
+    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord,
     PenLifecycleStatus, PendingNotice,
 };
 
@@ -38,29 +38,9 @@ fn cleanup_retired_wakes_best_effort(root_dir: &std::path::Path, group_id: &Grou
 }
 
 /// Stage 3 of lock-free sync (`C5`): re-verifies monotonic pins (`R8-82-1` + `directory_seq`)
-/// against the latest on-disk [`PenClientRecord`] and persists atomically under brief `store_lock`.
+/// against the latest on-disk [`PenClientRecord`] and persists atomically under brief `store_lock`,
+/// using strictly disjoint [`HotKeychainStore`] and [`OwnerKeyVaultStore`] handles.
 pub fn apply_pen_sync_result(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    prepared: &PreparedPenSync,
-    fetched: FetchedPenSync,
-    save_registry: bool,
-    treat_pending_403_as_pending: bool,
-) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>)> {
-    apply_pen_sync_result_split(
-        store,
-        keychain,
-        keychain,
-        prepared,
-        fetched,
-        save_registry,
-        treat_pending_403_as_pending,
-    )
-}
-
-/// Split-custody Stage 3 of lock-free sync (`C5`): takes disjoint [`HotKeychainStore`] and
-/// [`OwnerKeyVaultStore`] handles so background daemon sync never blurs hot vs owner custody.
-pub fn apply_pen_sync_result_split(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,

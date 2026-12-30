@@ -20,7 +20,7 @@ use hogman_dag::{
 
 use crate::registry_client::{EntriesMeta, RegistryClientError};
 use crate::state::{
-    ClientStore, HotKeychainStore, KeychainStore, OwnerKeyAccess, PenClientRecord,
+    ClientStore, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
     PenLifecycleStatus, PendingNotice, ValidatedAuthorityCache, validate_control_plane_url,
 };
 
@@ -31,7 +31,7 @@ pub use super::sync_reconstruct::{
     sync_owner_log_or_local,
 };
 use super::{load_device_hybrid_kem_opt, load_master_seed_readonly, load_pen_gmk, resolve_pen};
-pub use apply::{apply_pen_sync_result, apply_pen_sync_result_split};
+pub use apply::apply_pen_sync_result;
 pub use fetch::fetch_pen_sync_network_with_owner_fallback;
 
 /// Newly enrolled active device discovered under this device's own member handle during sync
@@ -309,7 +309,8 @@ fn prepare_pen_sync_inner(
 /// - Fetches, verifies, decrypts, and rollback-pins `GET /v2/pens/{group_id}/directory`.
 pub async fn sync_pen_once(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_or_group_id: &str,
     registry_override: Option<Url>,
     save_registry: bool,
@@ -317,7 +318,7 @@ pub async fn sync_pen_once(
 ) -> anyhow::Result<SyncPenOutcome> {
     let prepared = prepare_pen_sync(
         store,
-        keychain,
+        hot,
         pen_or_group_id,
         registry_override,
         allow_insecure_http,
@@ -325,7 +326,7 @@ pub async fn sync_pen_once(
     let group_id = prepared.rec.group_id;
     let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
         &prepared,
-        || match keychain.try_load_unattended(group_id) {
+        || match owner.try_load_unattended(group_id) {
             Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
             Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
             Err(err) => {
@@ -340,7 +341,7 @@ pub async fn sync_pen_once(
     ))
     .await?;
     let (outcome, state_opt) =
-        apply_pen_sync_result(store, keychain, &prepared, fetched, save_registry, false)?;
+        apply_pen_sync_result(store, hot, owner, &prepared, fetched, save_registry, false)?;
     if let Some(state) = state_opt
         && !outcome.revoked
         && !outcome.frozen
@@ -353,7 +354,7 @@ pub async fn sync_pen_once(
         // Uses strictly `&dyn HotKeychainStore` (ZERO `sk_owner` access) and sanitized logs.
         match crate::ops::auto_republish_local_host_shares_for_sync(
             store,
-            keychain,
+            hot,
             &state,
             &prepared.target_registry,
             prepared.proxy_url.as_ref(),

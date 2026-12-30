@@ -5,6 +5,7 @@
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::bail;
 
@@ -18,7 +19,7 @@ use crate::ops::{
     PreparedKickState, ResolvedDeviceCandidate, kick_devices_checked,
     prepare_kick_state_with_owner_info, resolve_pen,
 };
-use crate::state::{ClientStore, SessionDeviceKeychains};
+use crate::state::{ClientStore, OwnerUnlockCache, open_hot_keychain, open_owner_vault_with_cache};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
@@ -109,18 +110,19 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     let request = parse_kick_request(&pen, target, device)?;
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     if let Ok(rec) = resolve_pen(&store, &pen) {
         let gid = rec.group_id;
         let pw_source = PasswordSource::InteractiveOrFile {
             password_file: ctx.password_file.as_deref(),
             interactive: interactive && !ctx.json,
         };
-        reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+        reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
     }
 
     let prepared =
-        prepare_kick_state_with_owner_info(&mut store, &keychain, &pen, ctx.allow_insecure_http)
+        prepare_kick_state_with_owner_info(&mut store, &hot, &owner, &pen, ctx.allow_insecure_http)
             .await?;
 
     let (selected, expected_handle) =
@@ -209,7 +211,8 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     let target_pks: Vec<Ed25519PublicKey> = selected.iter().map(|c| c.device_pubkey).collect();
     let out = kick_devices_checked(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &prepared.pen_slug,
         &target_pks,
         expected_handle.as_deref(),

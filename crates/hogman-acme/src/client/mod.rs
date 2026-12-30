@@ -103,13 +103,7 @@ impl CertManager {
             .clone()
             .unwrap_or_else(|| Arc::new(system_unix_secs));
 
-        let storage = AcmeStorage::open_with_options(
-            &config.storage_dir,
-            config.lock_mode,
-            config.stale_lock_timeout,
-            Arc::clone(&clock),
-            None,
-        )?;
+        let storage = AcmeStorage::open_with_options(&config.storage_dir, Arc::clone(&clock), None)?;
 
         let resolved_custom_root_pem = match (&config.custom_root_pem, &config.custom_root_pem_path)
         {

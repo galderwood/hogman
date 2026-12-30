@@ -19,13 +19,9 @@ use super::padding::{pad_to_buckets, unpad_from_buckets};
 use super::types::{Ed25519PublicKey, Ed25519Signature, GroupId};
 use super::wrap::Gmk;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, cbor_u16, cbor_u64,
-    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bool,
-    expect_bytes, expect_fixed_bytes, expect_text, expect_u16, expect_u64,
-};
+use crate::cbor::{CanonicalCbor, CborField, cbor_u64, expect_u64};
 use crate::names::validate_share_slug;
-use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
+use crate::{DagError, ED25519_PK_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
 
 /// Wire format version byte for [`SignedHostShares`].
 pub const HOST_SHARES_VERSION_V1: u8 = 0x01;
@@ -125,6 +121,22 @@ impl HostShareKind {
             Self::Web | Self::Folder => true,
             Self::Game | Self::Stream => false,
         }
+    }
+}
+
+impl CborField for HostShareKind {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u64(u64::from(self.as_u8())))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        let tag = expect_u64(value)?;
+        let tag_u8 = u8::try_from(tag).map_err(|_| {
+            DagError::CanonicalCbor(format!("HostShareKind tag {tag} out of u8 range"))
+        })?;
+        Self::from_u8(tag_u8)
     }
 }
 
@@ -285,93 +297,31 @@ impl HostShareEntry {
     }
 }
 
-impl CanonicalCbor for HostShareEntry {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_text(&self.slug))
-            .insert(2, cbor_u64(u64::from(self.kind.as_u8())))
-            .insert_opt(3, self.display_name.as_deref().map(cbor_text))
-            .insert_opt(4, self.game_proto.map(|p| cbor_u64(u64::from(p.as_u8()))))
-            .insert_opt(5, self.default_port.map(cbor_u16))
-            .insert_opt(
-                6,
-                (self.kind == HostShareKind::Stream && self.stream_http_identity)
-                    .then_some(Value::Bool(true)),
-            )
-            .insert_opt(
-                7,
-                (self.kind == HostShareKind::Stream && self.stream_allow_relay)
-                    .then_some(Value::Bool(true)),
-            );
-        Ok(map.build())
+impl CborField for GameProtocol {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u64(u64::from(self.as_u8())))
     }
 
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let slug = expect_text(r.take_required(0)?)?.to_owned();
-        let kind_u64 = expect_u64(r.take_required(2)?)?;
-        let kind_u8 = u8::try_from(kind_u64).map_err(|_| {
-            DagError::CanonicalCbor(format!("HostShareKind tag {kind_u64} out of u8 range"))
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        let tag = expect_u64(value)?;
+        let tag_u8 = u8::try_from(tag).map_err(|_| {
+            DagError::CanonicalCbor(format!("GameProtocol tag {tag} out of u8 range"))
         })?;
-        let kind = HostShareKind::from_u8(kind_u8)?;
-        let display_name = match r.take_optional(3) {
-            Some(v) => Some(expect_text(v)?.to_owned()),
-            None => None,
-        };
-        let game_proto = match r.take_optional(4) {
-            Some(v) => {
-                let p_u64 = expect_u64(v)?;
-                let p_u8 = u8::try_from(p_u64).map_err(|_| {
-                    DagError::CanonicalCbor(format!("GameProtocol tag {p_u64} out of u8 range"))
-                })?;
-                Some(GameProtocol::from_u8(p_u8)?)
-            }
-            None => None,
-        };
-        let default_port = match r.take_optional(5) {
-            Some(v) => Some(expect_u16(v)?),
-            None => None,
-        };
-        let stream_http_identity = match r.take_optional(6) {
-            Some(v) => {
-                if !expect_bool(v)? {
-                    return Err(DagError::CanonicalCbor(
-                        "HostShareEntry key 6 (stream_http_identity) must be omitted when false"
-                            .to_owned(),
-                    ));
-                }
-                true
-            }
-            None => false,
-        };
-        let stream_allow_relay = match r.take_optional(7) {
-            Some(v) => {
-                if !expect_bool(v)? {
-                    return Err(DagError::CanonicalCbor(
-                        "HostShareEntry key 7 (stream_allow_relay) must be omitted when false"
-                            .to_owned(),
-                    ));
-                }
-                true
-            }
-            None => false,
-        };
-        r.finish()?;
-
-        let entry = Self {
-            slug,
-            kind,
-            display_name,
-            game_proto,
-            default_port,
-            stream_http_identity,
-            stream_allow_relay,
-        };
-        entry.validate()?;
-        Ok(entry)
+        Self::from_u8(tag_u8)
     }
 }
+
+crate::cbor_map!(HostShareEntry, validate = Self::validate {
+    0 => slug,
+    2 => kind,
+    3 => opt display_name,
+    4 => opt game_proto,
+    5 => opt default_port,
+    6 => flag_true stream_http_identity,
+    7 => flag_true stream_allow_relay,
+});
 
 /// Plaintext per-host share catalog encrypted inside [`SignedHostShares`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,53 +373,13 @@ impl HostSharesPayload {
     }
 }
 
-impl CanonicalCbor for HostSharesPayload {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut shares_arr = Vec::with_capacity(self.shares.len());
-        for entry in &self.shares {
-            shares_arr.push(entry.to_cbor_value()?);
-        }
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(1, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
-            .insert(2, cbor_u64(self.gmk_epoch))
-            .insert(3, cbor_u64(self.shares_seq))
-            .insert(4, Value::Array(shares_arr));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
-        let host_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(1)?)?);
-        let gmk_epoch = expect_u64(r.take_required(2)?)?;
-        let shares_seq = expect_u64(r.take_required(3)?)?;
-        let raw_shares = expect_array(r.take_required(4)?)?;
-        if raw_shares.len() > HOST_SHARES_MAX_ENTRIES {
-            return Err(DagError::CanonicalCbor(format!(
-                "HostSharesPayload exceeds maximum {HOST_SHARES_MAX_ENTRIES} shares (got {})",
-                raw_shares.len()
-            )));
-        }
-        let mut shares = Vec::with_capacity(raw_shares.len());
-        for item in raw_shares {
-            shares.push(HostShareEntry::from_cbor_value(item)?);
-        }
-        r.finish()?;
-
-        let payload = Self {
-            group_id,
-            host_pubkey,
-            gmk_epoch,
-            shares_seq,
-            shares,
-        };
-        payload.validate()?;
-        Ok(payload)
-    }
-}
+crate::cbor_map!(HostSharesPayload, validate = Self::validate {
+    0 => group_id,
+    1 => host_pubkey,
+    2 => gmk_epoch,
+    3 => shares_seq,
+    4 => vec(max = HOST_SHARES_MAX_ENTRIES) shares,
+});
 
 /// Host-signed, GMK-encrypted per-host share catalog stored on `hogman-registry`
 /// (strictly bounded to [`HOST_SHARES_MAX_BYTES`] = 32 KiB).
@@ -537,84 +447,20 @@ impl SignedHostShares {
     }
 }
 
-impl CanonicalCbor for SignedHostShares {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate_envelope()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_u64(u64::from(self.version)))
-            .insert(1, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(2, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
-            .insert(3, cbor_u64(self.gmk_epoch))
-            .insert(4, cbor_u64(self.shares_seq))
-            .insert(5, cbor_bytes(self.nonce.as_slice()))
-            .insert(6, cbor_bytes(self.ciphertext.as_slice()))
-            .insert(7, cbor_bytes(self.signature.as_bytes().as_slice()));
-        Ok(map.build())
+crate::cbor_map!(
+    SignedHostShares,
+    validate = Self::validate_envelope,
+    max_bytes = HOST_SHARES_MAX_BYTES {
+        0 => version,
+        1 => group_id,
+        2 => host_pubkey,
+        3 => gmk_epoch,
+        4 => shares_seq,
+        5 => nonce,
+        6 => ciphertext,
+        7 => signature,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let version_u64 = expect_u64(r.take_required(0)?)?;
-        let version = u8::try_from(version_u64).map_err(|_| {
-            DagError::CanonicalCbor(format!(
-                "SignedHostShares version {version_u64} out of u8 range"
-            ))
-        })?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(1)?)?);
-        let host_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(2)?)?);
-        let gmk_epoch = expect_u64(r.take_required(3)?)?;
-        let shares_seq = expect_u64(r.take_required(4)?)?;
-        let nonce = expect_fixed_bytes::<XCHACHA20_NONCE_LEN>(r.take_required(5)?)?;
-        let ciphertext = expect_bytes(r.take_required(6)?)?.to_vec();
-        let signature =
-            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(7)?)?);
-        r.finish()?;
-
-        let signed = Self {
-            version,
-            group_id,
-            host_pubkey,
-            gmk_epoch,
-            shares_seq,
-            nonce,
-            ciphertext,
-            signature,
-        };
-        signed.validate_envelope()?;
-        let encoded = encode_canonical_value_int_keys(&signed.to_cbor_value()?)?;
-        if encoded.len() > HOST_SHARES_MAX_BYTES {
-            return Err(DagError::CanonicalCbor(format!(
-                "SignedHostShares exceeds maximum size of {HOST_SHARES_MAX_BYTES} bytes (got {})",
-                encoded.len()
-            )));
-        }
-        Ok(signed)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let encoded = encode_canonical_value_int_keys(&value)?;
-        if encoded.len() > HOST_SHARES_MAX_BYTES {
-            return Err(DagError::CanonicalCbor(format!(
-                "SignedHostShares exceeds maximum size of {HOST_SHARES_MAX_BYTES} bytes (got {})",
-                encoded.len()
-            )));
-        }
-        Ok(encoded)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > HOST_SHARES_MAX_BYTES {
-            return Err(DagError::CanonicalCbor(format!(
-                "SignedHostShares exceeds maximum size of {HOST_SHARES_MAX_BYTES} bytes (got {})",
-                bytes.len()
-            )));
-        }
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
-    }
-}
+);
 
 /// Derives the domain-separated 32-byte `XChaCha20-Poly1305` key for [`SignedHostShares`]:
 /// `blake3::derive_key("hogman v2 2026 host shares aead", gmk || group_id)`.

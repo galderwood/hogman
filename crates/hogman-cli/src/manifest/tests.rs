@@ -25,8 +25,8 @@ use crate::ops::{
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, open_device_keychains,
-    open_hot_keychain,
+    ClientStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
+    open_hot_keychain, open_owner_vault,
 };
 
 use super::apply::{
@@ -136,16 +136,17 @@ impl ManifestFixture {
 
     async fn add_pen(&mut self, pen_slug: &str, local_is_host: bool) -> &ManifestTestPen {
         let mut store = ClientStore::open(self.state_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&self.state_dir).unwrap();
+        let keychain = open_hot_keychain(&self.state_dir).unwrap();
+        let owner = open_owner_vault(&self.state_dir).unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &owner_sk.public_key(),
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(group_id),
+        owner
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(group_id),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 owner_sk.as_bytes(),
             )

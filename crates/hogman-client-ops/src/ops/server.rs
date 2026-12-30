@@ -18,7 +18,9 @@ use hogman_dag::{
 };
 
 use crate::registry_client::RegistryClient;
-use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore};
+use crate::state::{
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, HotKeychainStore, OwnerKeyVaultStore,
+};
 
 use super::cert_grants::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
 use super::directory::load_or_hydrate_directory;
@@ -110,14 +112,15 @@ pub fn device_name_matches_query(stored_name: &str, query: &str) -> bool {
 /// live verified Layer-0 state and `DirectorySnapshot` for `hogman server enable|disable`.
 pub async fn prepare_server_target_candidates(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     handle_or_pk: &str,
     device_opt: Option<&str>,
     allow_insecure_http: bool,
 ) -> anyhow::Result<ServerTargetResolution> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
         rec.registry_url.clone(),
@@ -140,7 +143,7 @@ pub async fn prepare_server_target_candidates(
         );
     }
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(&client), &sk_owner).await?;
     let dir = &hydrated.snapshot;
 
     let trimmed = handle_or_pk.trim();
@@ -289,14 +292,15 @@ pub async fn prepare_server_target_candidates(
 /// appends a 90-day ACME `IssueCertGrant`.
 pub async fn server_enable(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     target_pubkey: Ed25519PublicKey,
     no_auto_renew: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<ServerEnableOutcome> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
         rec.registry_url.clone(),
@@ -327,7 +331,7 @@ pub async fn server_enable(
         );
     };
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(&client), &sk_owner).await?;
     let profile = hydrated.snapshot.members.get(&target_pubkey);
     let handle = profile
         .map(|p| sanitize_device_name_for_render(&p.handle))
@@ -482,13 +486,14 @@ pub async fn server_enable(
 /// `auto_renew_grants`.
 pub async fn server_disable(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     target_pubkey: Ed25519PublicKey,
     allow_insecure_http: bool,
 ) -> anyhow::Result<ServerDisableOutcome> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
         rec.registry_url.clone(),
@@ -519,7 +524,7 @@ pub async fn server_disable(
         );
     };
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(&client), &sk_owner).await?;
     let profile = hydrated.snapshot.members.get(&target_pubkey);
     let handle = profile
         .map(|p| sanitize_device_name_for_render(&p.handle))

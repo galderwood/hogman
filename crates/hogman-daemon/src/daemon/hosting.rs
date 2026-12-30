@@ -3027,7 +3027,7 @@ pub fn prod_after_inline_mod() {
             use crate::ops::{
                 default_streams_file_path, load_or_init_master_seed, store_pen_gmk, unix_now_secs,
             };
-            use crate::state::{ClientStore, PenClientRecord, open_device_keychains};
+            use crate::state::{ClientStore, PenClientRecord, open_hot_keychain};
 
             hogman_net::ensure_crypto_provider();
             let mut rnd = [0u8; 6];
@@ -3038,7 +3038,7 @@ pub fn prod_after_inline_mod() {
             std::fs::create_dir_all(&state_dir).expect("create temp state dir");
 
             let mut store = ClientStore::open(state_dir.clone()).expect("open client store");
-            let keychain = open_device_keychains(&state_dir).expect("open device keychains");
+            let keychain = open_hot_keychain(&state_dir).expect("open hot keychain");
             let master_seed = load_or_init_master_seed(&keychain).expect("init master seed");
 
             let sk_owner = Ed25519SecretKey::generate().expect("generate owner sk");

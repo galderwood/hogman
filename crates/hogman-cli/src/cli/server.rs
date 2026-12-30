@@ -3,6 +3,7 @@
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::bail;
 
@@ -11,7 +12,7 @@ use crate::ops::{
     ServerDeviceCandidate, ServerTargetResolution, prepare_server_target_candidates, resolve_pen,
     server_disable, server_enable,
 };
-use crate::state::{ClientStore, SessionDeviceKeychains};
+use crate::state::{ClientStore, OwnerUnlockCache, open_hot_keychain, open_owner_vault_with_cache};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
@@ -61,7 +62,9 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
             no_auto_renew,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = resolve_effective_pen_or_pick_with_io(
                 &store,
                 &ctx.config,
@@ -78,12 +81,13 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                     password_file: ctx.password_file.as_deref(),
                     interactive: interactive && !ctx.json,
                 };
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
 
             let resolution = prepare_server_target_candidates(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &handle,
                 device.as_deref(),
@@ -100,7 +104,8 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
 
             let out = server_enable(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 chosen.device_pubkey,
                 no_auto_renew,
@@ -152,7 +157,9 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
             pen,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = resolve_effective_pen_or_pick_with_io(
                 &store,
                 &ctx.config,
@@ -169,12 +176,13 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                     password_file: ctx.password_file.as_deref(),
                     interactive: interactive && !ctx.json,
                 };
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
 
             let resolution = prepare_server_target_candidates(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &handle,
                 device.as_deref(),
@@ -191,7 +199,8 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
 
             let out = server_disable(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 chosen.device_pubkey,
                 ctx.allow_insecure_http,

@@ -21,10 +21,9 @@ use super::persistence::{
 use super::pin::{load_authority_pin_file, verify_pin_matches_genesis, verify_state_against_pin};
 use super::registry_watch::RegistryWatchFreshness;
 use super::session::{
-    AclScope, ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
     HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession, SessionCancellationGuard,
 };
-use crate::config::ShareScope;
 use crate::http_proxy::ShareCertResolver;
 use crate::{HostdError, Result};
 
@@ -51,8 +50,7 @@ pub struct AclController {
     pub(super) state: RwLock<AuthorityRuntimeState>,
     authority_log_path: Option<PathBuf>,
     persist_lock: tokio::sync::Mutex<()>,
-    pub(super) sessions:
-        DashMap<(Ed25519PublicKey, AclScope), DashMap<u64, Arc<RegisteredSession>>>,
+    pub(super) sessions: DashMap<Ed25519PublicKey, DashMap<u64, Arc<RegisteredSession>>>,
     pub(super) connections: DashMap<Ed25519PublicKey, DashMap<u64, Arc<dyn ConnectionCloser>>>,
     next_id: AtomicU64,
     pub(super) self_revoked: AtomicBool,
@@ -485,7 +483,7 @@ impl AclController {
     }
 
     /// Atomically replaces the read-only [`PeerIdentityMap`] for directory-only refreshes
-    /// (e.g. `hogman member rename`, `hogman pen upgrade-format`, `hogman member restore`),
+    /// (e.g. `hogman member rename`, `hogman member restore`),
     /// intersecting strictly against live Layer-0 active devices and clearing fail-closed
     /// when stopped, revoked, frozen, or pending deletion.
     pub async fn update_peer_identities(&self, identities: PeerIdentityMap) {
@@ -531,21 +529,17 @@ impl AclController {
     }
 
     /// Finds the active, non-expired, locally proof-verified Layer-0 [`CertGrant`]
-    /// authorizing this host (`self.host_pubkey`) for `scope` at `now_unix`.
+    /// authorizing this host (`self.host_pubkey`) at `now_unix`.
     ///
     /// Performs a zero-network preflight against `AuthorityState` (verifying
     /// `state.acme_grant_proof_bundle(&grant.grant_id).is_ok()`), returning the valid grant
     /// with the largest `expires_at_unix`.
-    pub async fn find_active_cert_grant_for_scope(
-        &self,
-        scope: &ShareScope,
-        now_unix: i64,
-    ) -> Option<CertGrant> {
+    pub async fn find_active_cert_grant(&self, now_unix: i64) -> Option<CertGrant> {
         if self.is_self_revoked() || self.is_unverified_fail_closed() || self.is_stopped() {
             return None;
         }
         let runtime = self.state.read().await;
-        find_active_cert_grant_in_state(&runtime.state, &self.host_pubkey, scope, now_unix)
+        find_active_cert_grant_in_state(&runtime.state, &self.host_pubkey, now_unix)
     }
 
     /// Returns the most recently signed [`RevocationAck`], if any.
@@ -568,13 +562,8 @@ impl AclController {
         self.state.read().await.state.is_pending_delete()
     }
 
-    /// Checks whether `peer` is currently authorized for `scope` against `AuthorityState`.
-    fn check_peer_scope_locked(
-        &self,
-        state: &AuthorityState,
-        peer: &Ed25519PublicKey,
-        scope: AclScope,
-    ) -> Result<()> {
+    /// Checks whether `peer` is currently authorized against `AuthorityState`.
+    fn check_peer_locked(&self, state: &AuthorityState, peer: &Ed25519PublicKey) -> Result<()> {
         if self.is_stopped() {
             return Err(HostdError::Forbidden("host stopped".to_owned()));
         }
@@ -611,16 +600,14 @@ impl AclController {
                 "peer key_alg is below pen min_sig_alg floor".to_owned(),
             ));
         }
-        let _ = scope;
         Ok(())
     }
 
-    /// Registers a per-`(peer, scope)` `CancellationToken` **BEFORE** checking ACL so a
+    /// Registers a per-peer `CancellationToken` **BEFORE** checking ACL so a
     /// concurrent kick can never race past registration.
     pub async fn register_and_authorize(
         self: &Arc<Self>,
         peer: Ed25519PublicKey,
-        scope: AclScope,
     ) -> Result<SessionCancellationGuard> {
         if self.is_stopped() {
             return Err(HostdError::Forbidden("host stopped".to_owned()));
@@ -629,29 +616,29 @@ impl AclController {
         let session = Arc::new(RegisteredSession::new());
 
         // Step 1: Register token BEFORE reading AuthorityState!
-        let bucket = self.sessions.entry((peer, scope)).or_default();
+        let bucket = self.sessions.entry(peer).or_default();
         bucket.insert(session_id, Arc::clone(&session));
         drop(bucket);
 
         // Step 2: Acquire read lock and verify ACL.
         let auth_result = {
             let runtime = self.state.read().await;
-            self.check_peer_scope_locked(&runtime.state, &peer, scope)
+            self.check_peer_locked(&runtime.state, &peer)
         };
 
         // Step 3: Fail closed if ACL denied OR if a concurrent kick/stop already fired!
         if let Err(err) = auth_result {
             session.cancel_and_abort();
-            self.unregister_session(peer, scope, session_id);
+            self.unregister_session(peer, session_id);
             return Err(err);
         }
         if self.is_stopped() {
             session.cancel_and_abort();
-            self.unregister_session(peer, scope, session_id);
+            self.unregister_session(peer, session_id);
             return Err(HostdError::Forbidden("host stopped".to_owned()));
         }
         if session.token.is_cancelled() {
-            self.unregister_session(peer, scope, session_id);
+            self.unregister_session(peer, session_id);
             return Err(HostdError::Forbidden(
                 "peer was concurrently revoked during authorization".to_owned(),
             ));
@@ -660,7 +647,6 @@ impl AclController {
         Ok(SessionCancellationGuard {
             controller: Arc::clone(self),
             peer,
-            scope,
             session_id,
             session,
         })
@@ -687,7 +673,7 @@ impl AclController {
         // Step 2: Check Root-Pen authorization.
         let (auth_result, close_code, close_reason) = {
             let runtime = self.state.read().await;
-            let res = self.check_peer_scope_locked(&runtime.state, &peer, AclScope::RootPen);
+            let res = self.check_peer_locked(&runtime.state, &peer);
             let (code, reason): (u32, &[u8]) = if self.is_stopped() {
                 (HOSTD_CLOSE_CODE_REVOKED, b"host stopped")
             } else if self.is_unverified_fail_closed() {
@@ -722,19 +708,13 @@ impl AclController {
         })
     }
 
-    pub(super) fn unregister_session(
-        &self,
-        peer: Ed25519PublicKey,
-        scope: AclScope,
-        session_id: u64,
-    ) {
-        if let Some(bucket) = self.sessions.get(&(peer, scope)) {
+    pub(super) fn unregister_session(&self, peer: Ed25519PublicKey, session_id: u64) {
+        if let Some(bucket) = self.sessions.get(&peer) {
             bucket.remove(&session_id);
             let is_empty = bucket.is_empty();
             drop(bucket);
             if is_empty {
-                self.sessions
-                    .remove_if(&(peer, scope), |_, map| map.is_empty());
+                self.sessions.remove_if(&peer, |_, map| map.is_empty());
             }
         }
     }
@@ -776,12 +756,11 @@ impl AclController {
 }
 
 /// Pure Layer-0 preflight helper returning the active, non-expired, proof-verified
-/// [`CertGrant`] authorizing `host_pubkey` for `scope` at `now_unix` (with the largest
+/// [`CertGrant`] authorizing `host_pubkey` at `now_unix` (with the largest
 /// `expires_at_unix`).
 pub fn find_active_cert_grant_in_state(
     state: &AuthorityState,
     host_pubkey: &Ed25519PublicKey,
-    _scope: &ShareScope,
     now_unix: i64,
 ) -> Option<CertGrant> {
     if state.is_frozen() || state.is_pending_delete() || !state.is_host_active(host_pubkey) {

@@ -370,18 +370,6 @@ mod dev_client_only {
                 "--apex",
                 "p.hogpen.network",
             ][..],
-            &[
-                "--state-dir",
-                state_str.as_str(),
-                "share",
-                "pac",
-                "--pen",
-                "demo",
-                "--port",
-                "8080",
-                "--apex",
-                "p.hogpen.network",
-            ][..],
         ] {
             let out = run_bin(&home, &[], args);
             assert!(

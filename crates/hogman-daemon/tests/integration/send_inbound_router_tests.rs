@@ -40,7 +40,7 @@ use hogman_dag::{
     sign_acme_owner_rotate, sign_device_pop, wrap_gmk,
 };
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers, LogPushItem, send_direct_log_push};
-use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::UpstreamPolicy;
@@ -53,7 +53,6 @@ use hogman_net::send::{
     TransferKind, TransferOffer, connect_send_direct_with_budget, promote_send_receive_window,
 };
 use hogman_net::stream::{StreamBindAck, StreamBindPreamble, connect_stream_direct, exchange_stream_bind};
-use hogman_net::transport::{PeerConnection, PenTransport};
 
 struct TestPen {
     gid: GroupId,
@@ -906,7 +905,6 @@ async fn server_disable_removes_hosting_alpns_without_killing_active_send_connec
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: "app--mypen.p.hogman-test.jp.net".to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse(&format!("http://{tcp_addr}")).unwrap(),
             },
@@ -1435,7 +1433,6 @@ async fn pen_inbound_router_enforces_256kib_send_clamp_and_routes_alpn_revocatio
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: "app--mypen.p.hogman-test.jp.net".to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse("http://127.0.0.1:18080").unwrap(),
             },

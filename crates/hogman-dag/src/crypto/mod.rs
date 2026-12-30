@@ -25,8 +25,7 @@ pub use directory::{
     decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes,
     format_device_name_for_render, is_forbidden_display_char, is_safe_device_name_display,
     normalize_and_validate_device_name, propose_default_device_name_from_hostname,
-    sanitize_default_device_name_from_hostname, sanitize_device_name_for_render,
-    validate_directory_display_str, validate_relay_url,
+    sanitize_device_name_for_render, validate_directory_display_str, validate_relay_url,
 };
 pub use host_shares::{
     GameProtocol, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,

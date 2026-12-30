@@ -312,7 +312,6 @@ async fn l3_game_client_tunnel_tears_down_promptly_when_host_activity_flips_fals
     };
     use hogman_net::endpoint::PenEndpointConfig;
     use hogman_net::game::enforce_server_direct_only;
-    use hogman_net::transport::PenTransport;
 
     hogman_net::ensure_crypto_provider();
 
@@ -585,7 +584,6 @@ async fn game_client_tunnel_on_bound_fast_cancel_and_drop_aborts_tasks() {
     };
     use hogman_net::endpoint::PenEndpointConfig;
     use hogman_net::game::enforce_server_direct_only;
-    use hogman_net::transport::PenTransport;
 
     hogman_net::ensure_crypto_provider();
 

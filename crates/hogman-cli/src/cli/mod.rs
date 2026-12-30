@@ -579,7 +579,6 @@ fn dispatch_cli_command(
         } => Box::pin(async move { kick::run_kick(&ctx, pen, target, device, yes).await }),
         Commands::Member { action } => Box::pin(async move { pen::run_member(&ctx, action).await }),
         Commands::Pen { action } => Box::pin(async move { pen::run_pen(&ctx, action).await }),
-        Commands::Pens => Box::pin(async move { pen::run_pen_list(&ctx) }),
         Commands::Leave { pen, yes, offline } => {
             Box::pin(async move { pen::run_leave(&ctx, pen, yes, offline).await })
         }

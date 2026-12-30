@@ -198,24 +198,24 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
         panic!("seq 1 must be Genesis");
     }
 
-    // AuthorityState::verify_genesis_pin verifies real pen and rejects fake pen with same group_id.
+    // AuthorityState::verify_genesis_and_epoch_pin verifies real pen and rejects fake pen with same group_id.
     let fake_genesis = EntryHash([0xee; 32]);
     pen.state
-        .verify_genesis_pin(&pen.genesis_hash, &pk_owner)
+        .verify_genesis_and_epoch_pin(&pen.genesis_hash, &pk_owner, 1)
         .unwrap();
     assert!(
         pen.state
-            .verify_genesis_pin(&EntryHash::ZERO, &pk_owner)
+            .verify_genesis_and_epoch_pin(&EntryHash::ZERO, &pk_owner, 1)
             .is_err()
     );
     assert!(
         pen.state
-            .verify_genesis_pin(&fake_genesis, &pk_owner)
+            .verify_genesis_and_epoch_pin(&fake_genesis, &pk_owner, 1)
             .is_err()
     );
     assert!(
         pen.state
-            .verify_genesis_pin(&pen.genesis_hash, &other_owner)
+            .verify_genesis_and_epoch_pin(&pen.genesis_hash, &other_owner, 1)
             .is_err()
     );
 
@@ -550,13 +550,15 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     .unwrap();
     pen.state.apply_entry(good_rot, None).unwrap();
 
-    // Genesis pin still accepts BOTH original genesis_pk_owner AND new active owner2_pk!
+    // Genesis pin verifies original genesis_pk_owner at rotated epoch 2 and rejects epoch downgrade or swapped genesis owner.
     pen.state
-        .verify_genesis_pin(&pen.genesis_hash, &owner_pk)
+        .verify_genesis_and_epoch_pin(&pen.genesis_hash, &owner_pk, 2)
         .unwrap();
-    pen.state
-        .verify_genesis_pin(&pen.genesis_hash, &owner2_pk)
-        .unwrap();
+    assert!(
+        pen.state
+            .verify_genesis_and_epoch_pin(&pen.genesis_hash, &owner2_pk, 2)
+            .is_err()
+    );
 
     // Superseded epoch-1 grant is rejected by acme_grant_proof_bundle.
     assert!(pen.state.acme_grant_proof_bundle(&root_grant_id).is_err());

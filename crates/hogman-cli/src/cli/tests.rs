@@ -434,37 +434,8 @@ fn clap_parses_all_v2_subcommands() {
             "--share",
             "immich",
         ],
-        vec![
-            "hogman", "share", "pac", "--pen", "myfarm", "--port", "54321",
-        ],
         vec!["hogman", "share", "list", "--pen", "homelab"],
         vec!["hogman", "connect", "--pen", "homelab", "mc"],
-        vec![
-            "hogman",
-            "share",
-            "add",
-            "--pen",
-            "myfarm",
-            "--share",
-            "photos",
-            "--host-pubkey",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            "--display-name",
-            "Family Photos",
-            "--grant-id",
-            "00000000000000000000000000000000",
-            "--offline",
-        ],
-        vec![
-            "hogman",
-            "share",
-            "remove",
-            "--pen",
-            "myfarm",
-            "--share",
-            "photos",
-            "--offline",
-        ],
         vec!["hogman", "share", "list", "--pen", "myfarm"],
         vec![
             "hogman",
@@ -896,18 +867,6 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
     match share_url.command {
         Commands::Share(ShareArgs {
             action: Some(ShareCommand::Url { apex, .. }),
-            ..
-        }) => assert_eq!(apex, DEFAULT_PEN_APEX),
-        other => panic!("unexpected command: {other:?}"),
-    }
-
-    let share_pac = Cli::try_parse_from([
-        "hogman", "share", "pac", "--pen", "myfarm", "--port", "54321",
-    ])
-    .expect("parse share pac");
-    match share_pac.command {
-        Commands::Share(ShareArgs {
-            action: Some(ShareCommand::Pac { apex, .. }),
             ..
         }) => assert_eq!(apex, DEFAULT_PEN_APEX),
         other => panic!("unexpected command: {other:?}"),
@@ -2487,7 +2446,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     let root_help = root.render_help().to_string();
 
     // Hidden internal/plumbing commands MUST NOT appear in top-level `--help`.
-    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd", "pens"] {
+    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd"] {
         assert!(
             !root_help.contains(&format!("  {hidden_cmd}")),
             "hidden plumbing command {hidden_cmd:?} leaked into root --help:\n{root_help}"
@@ -2526,10 +2485,6 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     assert!(matches!(
         Cli::try_parse_from(["hogman", "pen", "ls"]).unwrap().command,
         Commands::Pen { action: PenCommand::List }
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["hogman", "pens"]).unwrap().command,
-        Commands::Pens
     ));
     assert!(
         pen_help.contains("delete"),
@@ -5046,7 +5001,6 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
     hostd_cfg.sealed_sidecar = true;
     hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
         fqdn: format!("fleet--opspen.{}", hostd_cfg.pen_apex),
-        scope: hogman_hostd::config::ShareScope::RootPen,
         target: hogman_hostd::config::UpstreamTarget::UnixSocket {
             path: std::path::PathBuf::from(sock_path),
             access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid: 999 },

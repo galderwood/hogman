@@ -21,7 +21,7 @@ use super::target_validation::verify_trusted_os_compat_symlink;
 use super::target_validation::{
     TargetValidationPolicy, validate_folder_target, validate_web_target,
 };
-use super::{ShareConfig, ShareScope, UpstreamTarget, parse_spki_sha256_pin};
+use super::{ShareConfig, UpstreamTarget, parse_spki_sha256_pin};
 use crate::{HostdError, Result};
 
 /// Current schema version for [`LocalSharesFile`] (`v0.2.15` slimmed opinionated format).
@@ -158,8 +158,6 @@ impl LocalShareSpec {
         pen_apex: &str,
         policy: &TargetValidationPolicy,
     ) -> Result<ShareConfig> {
-        let scope = ShareScope::RootPen;
-
         let fqdn_str = match (&self.fqdn, default_pen_slug) {
             (Some(explicit), _) => explicit.clone(),
             (None, Some(pen_slug)) => format!("{}--{pen_slug}.{pen_apex}", self.slug),
@@ -242,7 +240,6 @@ impl LocalShareSpec {
 
         Ok(ShareConfig {
             fqdn: parsed.as_str().to_owned(),
-            scope,
             target,
             direct_only: self.direct_only,
         })

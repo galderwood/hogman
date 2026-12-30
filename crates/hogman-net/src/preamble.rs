@@ -457,7 +457,6 @@ mod tests {
     async fn send_game_bind_control_times_out_when_host_stalls_without_ack() {
         use crate::ALPN_GAME;
         use crate::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-        use crate::transport::PenTransport;
 
         crate::ensure_crypto_provider();
         let pen_id = [0x55u8; 32];

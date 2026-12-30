@@ -11,7 +11,6 @@ use crate::game::{
     is_direct_selected,
 };
 use crate::stream::ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES;
-use crate::transport::{PeerConnection, PenTransport};
 use crate::{ALPN_SEND, NetError};
 
 async fn bind_loopback_endpoint(

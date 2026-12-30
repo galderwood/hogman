@@ -38,7 +38,6 @@ use hogman_daemon::native_host::{
 use hogman_dag::names::ShareLabel;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::game::{UdpFragmenter, UdpReassembler, enforce_server_direct_only};
-use hogman_net::transport::PenTransport;
 
 /// Builds a synthetic TLS 1.3 `ClientHello` handshake payload >= `min_handshake_len` bytes
 /// (simulating a >= 2.4 KiB post-quantum `ClientHello` with SNI = `sni` and a valid TLS

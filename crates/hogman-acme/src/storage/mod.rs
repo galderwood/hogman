@@ -35,8 +35,7 @@ use tracing::{debug, warn};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use fs_helpers::{
-    MAX_ACCOUNT_FILE_BYTES, MAX_CERT_BUNDLE_BYTES, MAX_LEGACY_CERT_PEM_BYTES,
-    MAX_LEGACY_KEY_PEM_BYTES, MAX_LEGACY_META_BYTES, MAX_RETRY_STATE_BYTES, ensure_dir_0700,
+    MAX_ACCOUNT_FILE_BYTES, MAX_CERT_BUNDLE_BYTES, MAX_RETRY_STATE_BYTES, ensure_dir_0700,
     read_private_file_0600, validate_storage_segment, zero_wipe_and_remove_file,
 };
 use lock::LockAttemptError;
@@ -226,13 +225,8 @@ impl AcmeStorage {
         atomic_write_file(&path, &bytes)
     }
 
-    /// Loads the stored certificate for `fqdn`.
-    ///
-    /// Prefers the single atomic `certs/<fqdn>/bundle.json` file. If `bundle.json` is
-    /// absent and legacy `cert.pem` + `key.pem` + `meta.json` exist on disk (e.g. from a
-    /// pre-upgrade deployment), reads all three through the strict `0600` private-file
-    /// reader and validates that the certificate and private key match before returning
-    /// them (treating torn/mismatched legacy files as a cache miss).
+    /// Loads the stored certificate for `fqdn` from the canonical atomic
+    /// `certs/<fqdn>/bundle.json` file (returns `Ok(None)` when absent).
     pub fn load_cert(&self, fqdn: &str) -> Result<Option<StoredCertificate>> {
         self.load_cert_inner(fqdn, false)
     }
@@ -278,72 +272,13 @@ impl AcmeStorage {
             }));
         }
 
-        // Legacy 3-file compatibility read for live pre-upgrade caches on disk.
-        let meta_path = dir.join("meta.json");
-        let cert_path = dir.join("cert.pem");
-        let key_path = dir.join("key.pem");
-
-        let Some(meta_bytes) = read_private_file_0600(&meta_path, MAX_LEGACY_META_BYTES)? else {
-            return Ok(None);
-        };
-        let Some(cert_bytes) = read_private_file_0600(&cert_path, MAX_LEGACY_CERT_PEM_BYTES)?
-        else {
-            return Ok(None);
-        };
-        let Some(key_raw) = read_private_file_0600(&key_path, MAX_LEGACY_KEY_PEM_BYTES)? else {
-            return Ok(None);
-        };
-        let key_bytes = Zeroizing::new(key_raw);
-
-        let meta: CertMetadata = match serde_json::from_slice(&meta_bytes) {
-            Ok(m) => m,
-            Err(e) => {
-                let msg = format!(
-                    "corrupt legacy metadata file {}: {}",
-                    meta_path.display(),
-                    redact_serde_json_error(&e)
-                );
-                if treat_corrupt_json_as_miss {
-                    warn!(fqdn = %fqdn, error = %msg, "ignoring corrupt legacy certificate metadata; treating as cache miss");
-                    return Ok(None);
-                }
-                return Err(AcmeError::Storage(msg));
-            }
-        };
-        let cert_pem = String::from_utf8(cert_bytes).map_err(|_| {
-            AcmeError::Storage(format!(
-                "legacy cert file {} is not valid UTF-8",
-                cert_path.display()
-            ))
-        })?;
-        let key_pem = String::from_utf8(key_bytes.to_vec()).map_err(|_| {
-            AcmeError::Storage(format!(
-                "legacy key file {} is not valid UTF-8",
-                key_path.display()
-            ))
-        })?;
-
-        // Validate that the legacy 3-file cert and private key actually match before
-        // serving them; torn crashes between key.pem and cert.pem become a safe miss.
-        if let Err(err) = crate::build_certified_key(&cert_pem, &key_pem) {
-            warn!(
-                fqdn = %fqdn,
-                error = %err,
-                "legacy 3-file cached certificate failed key/cert validation; treating as cache miss"
-            );
-            return Ok(None);
-        }
-
-        Ok(Some(StoredCertificate {
-            cert_pem,
-            key_pem,
-            meta,
-        }))
+        Ok(None)
     }
 
     /// Atomically persists `(cert_pem, key_pem, meta)` as a single `0600`
-    /// `certs/<fqdn>/bundle.json` file under the per-FQDN lock, then removes any stale
-    /// legacy `key.pem`/`cert.pem`/`meta.json` files after `bundle.json` is durable.
+    /// `certs/<fqdn>/bundle.json` file under the per-FQDN lock, then zero-wipes and
+    /// removes any stale legacy `key.pem`/`cert.pem`/`meta.json` files after
+    /// `bundle.json` is durable.
     pub fn save_cert(&self, cert: &StoredCertificate) -> Result<()> {
         let _lock = self.lock_with_timeout(&cert.meta.fqdn, SHORT_LOCK_TIMEOUT)?;
         self.save_cert_locked(cert)
@@ -385,7 +320,8 @@ impl AcmeStorage {
 
         atomic_write_file(&dir.join("bundle.json"), &bundle_bytes)?;
 
-        // Clean up any stale legacy 3-file cache artifacts AFTER bundle.json is durable.
+        // Clean up any stale legacy 3-file cache artifacts AFTER bundle.json is durable,
+        // zero-wiping private key material on disk so old `key.pem` files are never left un-wiped.
         let legacy_key = dir.join("key.pem");
         if fs::symlink_metadata(&legacy_key).is_ok() {
             zero_wipe_and_remove_file(&legacy_key);

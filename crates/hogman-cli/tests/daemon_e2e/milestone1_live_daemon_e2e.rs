@@ -61,8 +61,8 @@ use hogman_cli::ops::{self, InitHostdConfigRequest};
 use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, open_device_keychains};
 use hogman_dag::GroupId;
 use hogman_hostd::HostdServer;
-use hogman_hostd::acl::{AclScope, bootstrap_authority_log_from_registry};
-use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
+use hogman_hostd::acl::bootstrap_authority_log_from_registry;
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
 
@@ -881,7 +881,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
         None,
     )
     .await;
-    let grant_id_hex = grant_out["grant_id"].as_str().unwrap().to_owned();
+    let _grant_id_hex = grant_out["grant_id"].as_str().unwrap().to_owned();
 
     let share_fqdn = format!("app--{TEST_PEN_SLUG}.{TEST_PEN_APEX}");
     let share_out = run_hogman_json(
@@ -890,17 +890,14 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
             "--allow-insecure-http",
             "--json",
             "share",
-            "add",
+            "assign",
+            "app",
             "--pen",
             TEST_PEN_SLUG,
-            "--share",
-            "app",
-            "--host-pubkey",
+            "--device",
             &host_pk_hex,
             "--display-name",
             "Hello App",
-            "--grant-id",
-            &grant_id_hex,
         ],
         None,
     )
@@ -967,7 +964,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     hostd_cfg.authority_log_path = Some(cold_log_path.clone());
     hostd_cfg.shares.push(ShareConfig {
         fqdn: share_fqdn.clone(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse(&format!("http://{app_addr}")).unwrap(),
         },
@@ -1040,7 +1036,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     tokio::time::timeout(Duration::from_secs(5), async {
         while hostd
             .acl()
-            .register_and_authorize(member_pk, AclScope::RootPen)
+            .register_and_authorize(member_pk)
             .await
             .is_err()
         {
@@ -1149,7 +1145,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     tokio::time::timeout(Duration::from_secs(5), async {
         while hostd
             .acl()
-            .register_and_authorize(member_pk, AclScope::RootPen)
+            .register_and_authorize(member_pk)
             .await
             .is_ok()
         {

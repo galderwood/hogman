@@ -75,7 +75,7 @@ fn test_pinned_acl(
 }
 use hogman_hostd::acl::AllowedPeers;
 use hogman_hostd::config::{
-    GameProtocol, HostdConfig, ShareConfig, ShareScope, UpstreamTarget,
+    GameProtocol, HostdConfig, ShareConfig, UpstreamTarget,
 };
 use hogman_hostd::folder::{ConfinedFolderServer, STATIC_SITE_SANDBOX_CSP};
 use hogman_hostd::game_host::{GameListenerSpec, send_game_bind_control};
@@ -86,7 +86,6 @@ use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::UpstreamPolicy;
 use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::game::{UdpFragmenter, UdpReassembler};
-use hogman_net::transport::{PeerConnection, PenTransport};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -600,7 +599,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: app_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -611,7 +609,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: strict_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -624,7 +621,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: imds_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
             },
@@ -634,7 +630,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: pub_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://93.184.216.34/").unwrap(),
             },
@@ -880,7 +875,6 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
         shares: vec![
             ShareConfig {
                 fqdn: root_fqdn.clone(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(root_ws_addr),
                 },
@@ -888,7 +882,6 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
             },
             ShareConfig {
                 fqdn: app_fqdn.clone(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(app_ws_addr),
                 },
@@ -1640,7 +1633,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
 #[tokio::test]
 async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
     use hogman_dag::RevocationAck;
-    use hogman_hostd::acl::{AclScope, spawn_registry_watch_loop};
+    use hogman_hostd::acl::{spawn_registry_watch_loop};
     use hogman_hostd::config::RegistryWatchConfig;
 
     let mut pen = TestPen::new();
@@ -1653,7 +1646,7 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
 
     // Register an active Root-Pen session BEFORE revocation arrives via registry watch stream.
     let root_guard = acl
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await
         .unwrap();
 
@@ -1764,13 +1757,13 @@ async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
     // pen.peer_pk while continuing to serve authorized peer2 locally offline!
     reg_cancel.cancel();
     assert!(
-        acl.register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        acl.register_and_authorize(pen.peer_pk)
             .await
             .is_err(),
         "revoked peer must stay rejected locally while registry is offline"
     );
     let offline_guard = acl
-        .register_and_authorize(pen.peer2_sk.public_key(), AclScope::RootPen)
+        .register_and_authorize(pen.peer2_sk.public_key())
         .await
         .expect("hostd must continue serving authorized peers locally while registry is offline");
     assert!(!offline_guard.is_cancelled());
@@ -1843,7 +1836,6 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
     proxy
         .register_share(&ShareConfig {
             fqdn: app_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: sock_path.clone(),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
@@ -1975,7 +1967,6 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     proxy
         .register_share(&ShareConfig {
             fqdn: good_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Https {
                 url: Url::parse(&format!("https://{up_addr}")).unwrap(),
                 tls_pin: Some(good_pin),
@@ -1987,7 +1978,6 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     proxy
         .register_share(&ShareConfig {
             fqdn: bad_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Https {
                 url: Url::parse(&format!("https://{up_addr}")).unwrap(),
                 tls_pin: Some(bad_pin),
@@ -1999,7 +1989,6 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
             },
@@ -2279,7 +2268,6 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
     proxy
         .register_share(&ShareConfig {
             fqdn: echo_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(echo_addr),
             },
@@ -2289,7 +2277,6 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
     proxy
         .register_share(&ShareConfig {
             fqdn: h2c_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(h2c_101_addr),
             },
@@ -2299,7 +2286,6 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
     proxy
         .register_share(&ShareConfig {
             fqdn: badacc_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(bad_accept_addr),
             },
@@ -2507,7 +2493,6 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
             },
@@ -2758,7 +2743,6 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: "app--pen.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:18080").unwrap(),
             },
@@ -2835,7 +2819,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
 #[tokio::test]
 async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_offline() {
     use hogman_hostd::acl::{
-        AclScope, load_authority_state_from_file_with_pin, save_authority_state_to_file,
+        load_authority_state_from_file_with_pin, save_authority_state_to_file,
     };
 
     let mut pen = TestPen::new();
@@ -2868,7 +2852,7 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
 
     // Peer is initially authorized.
     assert!(
-        acl.register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        acl.register_and_authorize(pen.peer_pk)
             .await
             .is_ok()
     );
@@ -2913,7 +2897,7 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
 
     // Revoked peer MUST still be rejected offline after reload!
     let denied = reloaded_acl
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await;
     assert!(
         denied.is_err(),
@@ -2922,7 +2906,7 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
     // Unrevoked peer2 MUST still be authorized!
     assert!(
         reloaded_acl
-            .register_and_authorize(pen.peer2_sk.public_key(), AclScope::RootPen)
+            .register_and_authorize(pen.peer2_sk.public_key())
             .await
             .is_ok()
     );
@@ -2932,7 +2916,6 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
 
 #[tokio::test]
 async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pruning() {
-    use hogman_hostd::acl::AclScope;
     use tokio::sync::Semaphore;
 
     let pen = TestPen::new();
@@ -3011,7 +2994,6 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     proxy
         .register_share(&ShareConfig {
             fqdn: stream_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(stream_addr),
             },
@@ -3021,7 +3003,6 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
             },
@@ -3194,7 +3175,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
 
     // 4. `RegisteredSession::attach_abort` MUST prune finished handles!
     let guard = acl
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await
         .unwrap();
     for _ in 0..25 {
@@ -3479,7 +3460,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
 #[tokio::test]
 async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
     use hogman_dag::Ed25519Signature;
-    use hogman_hostd::acl::{AclScope, canonical_request_auth_message, spawn_registry_watch_loop};
+    use hogman_hostd::acl::{canonical_request_auth_message, spawn_registry_watch_loop};
     use hogman_hostd::config::RegistryWatchConfig;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3552,7 +3533,7 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
             None,
         );
         let root_guard = acl
-            .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+            .register_and_authorize(pen.peer_pk)
             .await
             .unwrap();
 
@@ -3668,7 +3649,7 @@ async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
             None,
         );
         let root_guard = acl
-            .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+            .register_and_authorize(pen.peer_pk)
             .await
             .unwrap();
 
@@ -3810,7 +3791,6 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
     proxy
         .register_share(&ShareConfig {
             fqdn: app_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -3888,7 +3868,6 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: "app--pen.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:18080").unwrap(),
             },
@@ -4102,7 +4081,6 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     use std::collections::BTreeSet;
 
     use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
-    use hogman_hostd::acl::AclScope;
 
     let mut pen = TestPen::new();
     let ca = TestCa::new();
@@ -4167,7 +4145,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     .expect("active server host2 must start cleanly");
     let session_guard2 = hostd2
         .acl()
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await
         .expect("authorized peer session before RotateOwner");
     let cancel2 = CancellationToken::new();
@@ -4470,7 +4448,6 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
 {
     use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
     use hogman_dag::{GrantId, IssueCertGrantOp, SetDeviceHostOp, sign_acme_root_grant};
-    use hogman_hostd::acl::AclScope;
 
     let mut pen = TestPen::new();
     let ca = TestCa::new();
@@ -4583,7 +4560,7 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
         .expect("start hostd");
     let session_guard = hostd
         .acl()
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await
         .expect("authorized peer session before SetDeviceHost(false)");
 
@@ -4762,7 +4739,6 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
         vec![
             ShareConfig {
                 fqdn: app_fqdn.clone(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(http_addr),
                 },
@@ -4770,7 +4746,6 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
             },
             ShareConfig {
                 fqdn: ws_fqdn.clone(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(ws_addr),
                 },

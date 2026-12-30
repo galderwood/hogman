@@ -21,7 +21,6 @@ use hogman_dag::{AuthorityState, Ed25519SecretKey, GroupId, derive_pen_transport
 use hogman_hostd::game_host::GameHostRegistry;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, ResolvedConnectService, ResolvedShareRoute, SyncPenOutcome};

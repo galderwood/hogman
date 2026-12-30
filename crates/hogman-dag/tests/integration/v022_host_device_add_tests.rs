@@ -28,8 +28,7 @@ use hogman_dag::{
     SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
     encrypt_and_sign_host_shares, encrypt_directory, format_device_name_for_render,
     is_forbidden_display_char, is_safe_device_name_display, normalize_and_validate_device_name,
-    propose_default_device_name_from_hostname, sanitize_default_device_name_from_hostname,
-    sanitize_device_name_for_render, sign_device_pop, wrap_gmk,
+    propose_default_device_name_from_hostname, sanitize_device_name_for_render, sign_device_pop, wrap_gmk,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
@@ -1139,16 +1138,14 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
             DefaultDeviceNameProposal::Valid(expected.to_owned()),
             "hostname {raw:?} proposed unexpectedly"
         );
-        let got = sanitize_default_device_name_from_hostname(raw).unwrap();
-        assert_eq!(got, expected, "hostname {raw:?} sanitized unexpectedly");
         assert_eq!(
-            normalize_and_validate_device_name(&got).unwrap(),
-            got,
-            "sanitized hostname {got:?} must pass strict device name validation"
+            normalize_and_validate_device_name(expected).unwrap(),
+            expected,
+            "proposed hostname {expected:?} must pass strict device name validation"
         );
     }
 
-    // Overlong hostname MUST return TooLong(full_slug) (never slice [..32]) and fail closed in sanitize!
+    // Overlong hostname MUST return TooLong(full_slug) (never slice [..32])!
     let long_host = "very-long-workstation-hostname-exceeding-32-chars.local";
     assert_eq!(
         propose_default_device_name_from_hostname(long_host),
@@ -1156,15 +1153,13 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
             "very-long-workstation-hostname-exceeding-32-chars".to_owned()
         )
     );
-    assert!(sanitize_default_device_name_from_hostname(long_host).is_err());
 
-    // Empty / punctuation-only hostnames return Empty and fail closed in sanitize!
+    // Empty / punctuation-only hostnames return Empty!
     for empty_host in ["   ---!!!.local  ", ""] {
         assert_eq!(
             propose_default_device_name_from_hostname(empty_host),
             DefaultDeviceNameProposal::Empty
         );
-        assert!(sanitize_default_device_name_from_hostname(empty_host).is_err());
     }
 
     // 3. Exported shared forbidden-char predicate (S5) + render-time defense without truncation (S6).

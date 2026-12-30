@@ -1276,19 +1276,18 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     assert_eq!(sync_bob["gmk_unwrap_ok"], true);
     assert_eq!(sync_bob["directory_seq"], 2);
 
-    // 5. Owner `share add` rejects non-host pubkey fail-closed.
+    // 5. Owner `share assign` rejects non-host pubkey fail-closed.
     let (bad_share_ok, _, _) = run_hogman(
         &owner_dir,
         &[
             "--allow-insecure-http",
             "--json",
             "share",
-            "add",
+            "assign",
+            "photos",
             "--pen",
             "myfarm",
-            "--share",
-            "photos",
-            "--host-pubkey",
+            "--device",
             &charlie_pk_hex,
         ],
         None,
@@ -1296,22 +1295,21 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     .await;
     assert!(
         !bad_share_ok,
-        "share add targeting non-host device MUST fail closed"
+        "share assign targeting non-host device MUST fail closed"
     );
 
-    // 6. Owner adds shares `photos` (dir_seq = 3) and `git` (dir_seq = 4).
+    // 6. Owner assigns shares `photos` (dir_seq = 3) and `git` (dir_seq = 4).
     let share_photos = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
             "--json",
             "share",
-            "add",
+            "assign",
+            "photos",
             "--pen",
             "myfarm",
-            "--share",
-            "photos",
-            "--host-pubkey",
+            "--device",
             &bob_pk_hex,
             "--display-name",
             "Family Photos",
@@ -1333,12 +1331,11 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
             "--allow-insecure-http",
             "--json",
             "share",
-            "add",
+            "assign",
+            "git",
             "--pen",
             "myfarm",
-            "--share",
-            "git",
-            "--host-pubkey",
+            "--device",
             &bob_pk_hex,
         ],
         None,
@@ -1410,24 +1407,16 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     );
 
     // 8. Owner removes `photos` (dir_seq = 5); Charlie syncs and sees removal!
-    let remove_photos = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "remove",
-            "--pen",
-            "myfarm",
-            "--share",
-            "photos",
-        ],
-        None,
-    )
-    .await;
-    assert_eq!(remove_photos["share_key"], "photos--myfarm");
-    assert_eq!(remove_photos["dir_seq"], 5);
-    assert_eq!(remove_photos["registry_synced"], true);
+    let remove_photos = {
+        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+        let owner_kc = hogman_cli::state::open_device_keychains(&owner_dir).unwrap();
+        hogman_cli::ops::remove_share(&mut owner_store, &owner_kc, "myfarm", "photos", false, true)
+            .await
+            .unwrap()
+    };
+    assert_eq!(remove_photos.share_key, "photos--myfarm");
+    assert_eq!(remove_photos.dir_seq, 5);
+    assert!(remove_photos.registry_synced);
 
     let sync_charlie_2 = run_hogman_json(
         &charlie_dir,

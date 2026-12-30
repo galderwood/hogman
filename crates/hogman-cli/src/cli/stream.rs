@@ -556,7 +556,6 @@ fn build_standalone_dial_guard(
     state_dir: &Path,
     endpoint: &hogman_net::endpoint::ManagedPenEndpoint,
 ) -> hogman_hostd::ssrf::DialGuard {
-    use hogman_net::transport::PenTransport;
 
     let mut prefixes = vec![state_dir.to_path_buf()];
     if let Ok(canon) = std::fs::canonicalize(state_dir)

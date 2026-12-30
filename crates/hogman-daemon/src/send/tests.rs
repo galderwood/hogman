@@ -19,7 +19,6 @@ use hogman_net::send::{
     ChunkHeader, OfferDecision, ResumePlan, SEND_CHUNK_BYTES, connect_send_direct_with_budget,
     derive_send_resume_key, write_cbor_frame,
 };
-use hogman_net::transport::PenTransport;
 
 use crate::daemon::{
     DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DaemonEvent, DaemonEventBus, LivePenRouteTable,

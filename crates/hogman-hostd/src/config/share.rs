@@ -45,14 +45,6 @@ impl GameProtocol {
     }
 }
 
-/// Authority scope required for a peer to access a configured share.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ShareScope {
-    /// Accessible to all active, non-revoked members of the pen (`<share>--<pen>.<apex>`).
-    RootPen,
-}
-
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -101,8 +93,6 @@ pub enum UpstreamTarget {
 pub struct ShareConfig {
     /// Canonical lowercase V2 FQDN (`<share>--<pen>.<apex>`).
     pub fqdn: String,
-    /// Authority scope enforced by `AclController` before dispatching any stream/request.
-    pub scope: ShareScope,
     /// Strictly local upstream target.
     pub target: UpstreamTarget,
     /// Host-local direct-P2P-only enforcement for Web and Folder shares (default `false`).

@@ -15,7 +15,7 @@ use hogman_dag::{
 #[cfg(unix)]
 use hogman_hostd::config::{HostdRuntimeModeFile, pid_mode_path, write_pid_file_with_mode};
 use hogman_hostd::config::{
-    HostdConfig, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile, ShareConfig, ShareScope,
+    HostdConfig, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile, ShareConfig,
     UpstreamTarget,
 };
 use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
@@ -511,7 +511,7 @@ bogus_key = 1
         .is_err(),
         "unknown share key must fail closed"
     );
-    // Explicit v0.2.14 migration hints (no bare serde `unknown field`!)
+    // Removed/unknown keys fail closed via `#[serde(deny_unknown_fields)]`.
     let dials_err = parse_manifest_bytes(
         br#"version = 1
 [pens.homelab.dials.pg]
@@ -522,8 +522,8 @@ bind = "127.0.0.1:15432"
     .unwrap_err()
     .to_string();
     assert!(
-        dials_err.contains("connects"),
-        "expected dials -> connects migration hint, got: {dials_err}"
+        dials_err.contains("unknown field"),
+        "expected deny_unknown_fields rejection for dials, got: {dials_err}"
     );
     let kind_err = parse_manifest_bytes(
         br#"version = 1
@@ -535,8 +535,8 @@ target = "http://127.0.0.1:8080"
     .unwrap_err()
     .to_string();
     assert!(
-        kind_err.contains("'kind' was removed"),
-        "expected kind migration hint, got: {kind_err}"
+        kind_err.contains("unknown field"),
+        "expected deny_unknown_fields rejection for kind, got: {kind_err}"
     );
     let allow_peers_err = parse_manifest_bytes(
         br#"version = 1
@@ -548,8 +548,8 @@ allow_peers = ["@alice/laptop"]
     .unwrap_err()
     .to_string();
     assert!(
-        allow_peers_err.contains("renamed to 'allow'"),
-        "expected allow_peers migration hint, got: {allow_peers_err}"
+        allow_peers_err.contains("unknown field"),
+        "expected deny_unknown_fields rejection for allow_peers, got: {allow_peers_err}"
     );
 
     // 4. Absolute path validator emits exact actionable error message.
@@ -1626,7 +1626,6 @@ async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: "sock--homelab.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: PathBuf::from("/run/hogman-in/app.sock"),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,

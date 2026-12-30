@@ -58,7 +58,7 @@ use hogman_net::stream::{
     endpoint_default_transport_config, endpoint_relay_clamped_fallback_transport_config,
     endpoint_stream_direct_fallback_transport_config,
 };
-use hogman_net::transport::{IrohPeerConnection, PeerConnection};
+use hogman_net::transport::IrohPeerConnection;
 
 use super::hosting::SelfDialSlot;
 use super::resolver::LivePenRouteTable;

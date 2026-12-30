@@ -1677,278 +1677,6 @@ async fn spawn_selective_fault_proxy(
     (Url::parse(&format!("http://{proxy_addr}")).unwrap(), handle)
 }
 
-/// Helper to create a legacy pen (Genesis with `owner_ek_hash: None` and no `owner_kem_key`).
-async fn setup_legacy_pen_without_owner_ek() -> (
-    PathBuf,
-    MockRegistry,
-    Url,
-    hogman_dag::GroupId,
-    Ed25519SecretKey,
-    AuthorityState,
-) {
-    let root = unique_tmp_dir("hm-ops-s8-legacy");
-    let owner_dir = root.join("owner");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&owner_dir).unwrap();
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    keychain
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
-            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-            owner_sk.as_bytes(),
-        )
-        .unwrap();
-    let seed = load_or_init_master_seed(&keychain).unwrap();
-    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
-    let dev_pk = dev_sk.public_key();
-    let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&keychain, group_id, &dev_kem).unwrap();
-    let dev_ek = dev_kem.public_key().unwrap();
-    let dev_pop = sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap();
-    let gmk = Gmk::generate().unwrap();
-    store_pen_gmk(&keychain, group_id, &gmk).unwrap();
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )
-    .unwrap();
-    let mut dir = DirectorySnapshot {
-        pen_name: "Legacy Pen".to_owned(),
-        pen_slug: "legacypen".to_owned(),
-        owner_ek: None,
-        ..Default::default()
-    };
-    dir.members.insert(
-        dev_pk,
-        MemberProfile {
-            handle: "owner".to_owned(),
-            device_name: "owner-box".to_owned(),
-            member_id: None,
-        },
-    );
-    let enc_dir =
-        encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner_sk.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery,
-            enc_dk_recovery: rec_bundle.enc_dk_recovery,
-            initial_device_pubkey: dev_pk,
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: dev_ek,
-            initial_device_pop: dev_pop,
-            initial_device_is_host: false,
-            initial_device_wrap: dev_wrap,
-            recovery_wrap: rec_wrap,
-            key_commit,
-            directory: enc_dir,
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                unix_now_secs() - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    let client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    client
-        .create_pen(&owner_sk, &genesis, &[], None)
-        .await
-        .unwrap();
-    let state = AuthorityState::from_genesis(genesis).unwrap();
-    let rec = PenClientRecord::new_active(
-        group_id,
-        state.genesis_hash(),
-        "legacypen".to_owned(),
-        "pens.example".to_owned(),
-        dev_pk,
-        owner_sk.public_key(),
-        rec_bundle.pk_recovery,
-        1,
-        1,
-        1,
-        1,
-        state.head_hash(),
-        reg_url.clone(),
-        vec![Url::parse("https://relay.example.net").unwrap()],
-        Some(dir),
-    );
-    store.upsert_pen(rec).unwrap();
-    store.save_pen_authority_log(&state).unwrap();
-    (owner_dir, registry, reg_url, group_id, owner_sk, state)
-}
-
-/// S8: Legacy `CommitOwnerEk` upgrade:
-/// 1. Transient registry failure (HTTP 402/503) warns and NEVER fails `sync_pen_once`; stages key
-///    ONLY in `pending_owner_kem_key` leaving active `owner_kem_key` absent.
-/// 2. Retry reuses the staged key, commits `CommitOwnerEk`, promotes to `owner_kem_key`, and
-///    deletes `pending_owner_kem_key`.
-/// 3. Concurrent conflict (HTTP 409): re-syncs, verifies `state.owner_ek_hash()` matches staged
-///    key, promotes to `owner_kem_key`, and deletes `pending_owner_kem_key`.
-#[tokio::test]
-async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_warn_only() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // Part A + B: transient append failure -> staged pending key + warn-only sync -> retry promotes!
-    let (owner_dir, registry, reg_url, group_id, _owner_sk, _st) =
-        setup_legacy_pen_without_owner_ek().await;
-    let upstream_addr: std::net::SocketAddr = format!(
-        "{}:{}",
-        reg_url.host_str().unwrap(),
-        reg_url.port_or_known_default().unwrap()
-    )
-    .parse()
-    .unwrap();
-    let fault_on = Arc::new(AtomicBool::new(true));
-    let (proxy_url, proxy_task) = spawn_selective_fault_proxy(
-        upstream_addr,
-        "POST /v2/pens/",
-        "HTTP/1.1 402 Payment Required",
-        fault_on.clone(),
-    )
-    .await;
-
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
-    store
-        .mutate_pen_atomic(&group_id, |r| {
-            r.registry_url = proxy_url;
-            Ok(())
-        })
-        .unwrap();
-
-    // Sync MUST succeed (warn-only!) even when CommitOwnerEk returns HTTP 402!
-    let sync_fail_upgrade = sync_pen_once(&mut store, &kc, "legacypen", None, false, true)
-        .await
-        .expect("S8: legacy CommitOwnerEk failure must be warn-only and never fail sync");
-    assert_eq!(sync_fail_upgrade.head_seq, 1);
-
-    let (staged_epoch, staged_kem) = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
-        .unwrap()
-        .expect("S8: KEM key must be staged in pending_owner_kem_key before CommitOwnerEk");
-    assert_eq!(staged_epoch, 1);
-    let staged_hash = hogman_dag::compute_owner_ek_hash(&staged_kem.public_key().unwrap()).unwrap();
-    assert!(
-        crate::ops::load_owner_kem_keypair_opt(&kc, group_id)
-            .unwrap()
-            .is_none(),
-        "S8: active owner_kem_key must remain absent until CommitOwnerEk is accepted"
-    );
-
-    // Now heal the proxy and retry sync -> reuses exact staged KEM key, promotes, deletes pending!
-    fault_on.store(false, Ordering::SeqCst);
-    let sync_retry = sync_pen_once(&mut store, &kc, "legacypen", None, false, true)
-        .await
-        .unwrap();
-    assert_eq!(sync_retry.head_seq, 2);
-    let active_kem = crate::ops::load_owner_kem_keypair_opt(&kc, group_id)
-        .unwrap()
-        .expect("S8: owner_kem_key must be promoted after CommitOwnerEk succeeds");
-    assert_eq!(
-        hogman_dag::compute_owner_ek_hash(&active_kem.public_key().unwrap()).unwrap(),
-        staged_hash,
-        "S8: retry must reuse exact staged pending_owner_kem_key"
-    );
-    assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
-            .unwrap()
-            .is_none(),
-        "S8: pending_owner_kem_key must be deleted after promotion"
-    );
-    assert_eq!(
-        registry.authority_state(group_id).unwrap().owner_ek_hash(),
-        Some(&staged_hash)
-    );
-    proxy_task.abort();
-    registry.shutdown().await;
-
-    // Part C: HTTP 409 conflict recovery when concurrent sync already committed `CommitOwnerEk`!
-    let (owner_dir2, registry2, reg_url2, group_id2, owner_sk2, st2) =
-        setup_legacy_pen_without_owner_ek().await;
-    let mut store2 = ClientStore::open(owner_dir2.clone()).unwrap();
-    let kc2 = open_device_keychains(&owner_dir2).unwrap();
-
-    // Stage a pending KEM key locally, AND commit that same CommitOwnerEk directly on the registry!
-    let pre_staged = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc2, group_id2, 1, &pre_staged).unwrap();
-    let pre_hash = hogman_dag::compute_owner_ek_hash(&pre_staged.public_key().unwrap()).unwrap();
-    let commit_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: group_id2,
-        seq: 2,
-        prev_hash: st2.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk2.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
-            owner_ek_hash: pre_hash,
-        }),
-    }
-    .sign(&owner_sk2)
-    .unwrap();
-    RegistryClient::new(reg_url2.clone(), true)
-        .unwrap()
-        .append_entry(&owner_sk2, &group_id2, &commit_entry, None, &[])
-        .await
-        .unwrap();
-
-    // Force `sync_pen_once` to recover from the already-committed entry cleanly and promote!
-    let sync2 = sync_pen_once(&mut store2, &kc2, "legacypen", None, false, true)
-        .await
-        .expect("S8: sync after concurrent CommitOwnerEk must succeed and promote staged key");
-    assert_eq!(sync2.head_seq, 2);
-    let promoted = crate::ops::load_owner_kem_keypair_opt(&kc2, group_id2)
-        .unwrap()
-        .expect("S8: conflict/re-sync path must promote matching pending_owner_kem_key");
-    assert_eq!(
-        hogman_dag::compute_owner_ek_hash(&promoted.public_key().unwrap()).unwrap(),
-        pre_hash
-    );
-    assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc2, group_id2)
-            .unwrap()
-            .is_none()
-    );
-    registry2.shutdown().await;
-}
-
 /// Low: `recover_rotate_owner` stages `sk_owner_new` and `owner_kem_new` in pending keychain slots
 /// BEFORE POSTing `RotateOwner`, leaves active keys untouched if POST fails, and promotes + clears
 /// pending slots only on accept!
@@ -3547,7 +3275,6 @@ fn write_private_0600_bytes(path: &std::path::Path, bytes: &[u8]) {
 fn make_unix_socket_share(fqdn: &str, sock_path: &str, gid: u32) -> hogman_hostd::config::ShareConfig {
     hogman_hostd::config::ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: hogman_hostd::config::ShareScope::RootPen,
         target: hogman_hostd::config::UpstreamTarget::UnixSocket {
             path: PathBuf::from(sock_path),
             access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid },
@@ -3901,7 +3628,6 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
     let _folder_root_cleanup = TempDirCleanup(folder_root.clone());
     hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
         fqdn: "files--myfarm.pens.example".to_owned(),
-        scope: hogman_hostd::config::ShareScope::RootPen,
         target: hogman_hostd::config::UpstreamTarget::StaticFolder {
             root_dir: folder_root.clone(),
         },
@@ -4020,7 +3746,6 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         let bad_folder_root = std::fs::canonicalize(&host_dir).unwrap_or_else(|_| host_dir.clone());
         bad_folder_cfg.shares = vec![hogman_hostd::config::ShareConfig {
             fqdn: "leak--myfarm.pens.example".to_owned(),
-            scope: hogman_hostd::config::ShareScope::RootPen,
             target: hogman_hostd::config::UpstreamTarget::StaticFolder {
                 root_dir: bad_folder_root,
             },
@@ -5322,40 +5047,38 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     fx.shutdown().await;
 }
 
-/// End-to-end Layer-1 Phase-B Activation test (`v0.2.15` §4 + Layer-1 Identity v1.1):
-/// 1. Pre-upgrade Phase-A pen stays Phase-A across `approve`, `rename`, `kick` (zero silent auto-upgrade).
-/// 2. `plan_upgrade_pen_format` + `upgrade_pen_format` upgrades atomically & idempotently, assigning
-///    one shared non-zero 16-byte `member_id` per normalized handle across multi-device members.
-/// 3. Phase-B `rename_member` preserves `member_id`, retires `(old, mid)`, blocks reusing retired handles.
-/// 4. Phase-B `JoinPen` approve mints unique `member_id`, rejects retired handles with `hogman member restore`
+/// End-to-end Layer-1 Phase-B Identity test (`v0.2.15` §4 + Layer-1 Identity v1.1):
+/// 1. Phase-B pen assigns a shared non-zero 16-byte `member_id` across multi-device members.
+/// 2. Phase-B `rename_member` preserves `member_id`, retires `(old, mid)`, blocks reusing retired handles.
+/// 3. Phase-B `JoinPen` approve mints unique `member_id`, rejects retired handles with `hogman member restore`
 ///    guidance, rejects unseen handles when `handles_exhausted()`.
-/// 5. Kicking a member retires `(handle, mid)`; `plan_restore_member` + `restore_member` restores that
+/// 4. Kicking a member retires `(handle, mid)`; `plan_restore_member` + `restore_member` restores that
 ///    exact `original_member_id` upon re-enrollment (even when `handles_exhausted() == true`), and
 ///    refuses restoring a renamed alias whose `original_member_id` is still active!
-/// 6. Self-revoking a member's last device is retired into `retired_handles` by
+/// 5. Self-revoking a member's last device is retired into `retired_handles` by
 ///    `reconcile_retired_handles_with_state` on next owner directory publish (and latches
 ///    `handles_exhausted_at_unix` at 512 without failing).
-/// 7. `recover_rotate_owner` with `clear_retired_handles=true` clears `retired_handles`,
+/// 6. `recover_rotate_owner` with `clear_retired_handles=true` clears `retired_handles`,
 ///    `handles_exhausted_at_unix`, and `pending_restored_member_ids`.
 #[tokio::test]
-async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_recover_clear() {
+async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     use crate::ops::pobox_door::{
         approve_pobox_join_drop, fetch_and_verify_door_drops, open_pobox_door_with_client,
         submit_pobox_knock,
     };
     use crate::ops::{
         RecoveryRevocationPolicy, execute_leave_pen, execute_recover_rotate_owner, kick_devices,
-        plan_recover_rotate_owner_with_options, plan_restore_member, plan_upgrade_pen_format,
+        plan_recover_rotate_owner_with_options, plan_restore_member, publish_directory,
         reconcile_retired_handles_with_state, rename_member, restore_member,
-        set_pen_members_can_host, sync_pen_once, upgrade_pen_format,
+        set_pen_members_can_host, sync_pen_once,
     };
     use hogman_dag::{MAX_RETIRED_HANDLES, MemberProfile};
 
-    // Start with a pre-upgrade Phase-A fixture (`LivePenFixture::setup` creates `member_id: None`).
     let fx = LivePenFixture::setup(true).await;
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
-    // Enroll Alice (2 devices) and Bob (1 device) while still Phase-A.
+    // Enroll Alice (2 devices) and Bobby (1 device), then publish a Phase-B directory with
+    // distinct non-zero `member_id`s per member (shared across Alice's 2 devices).
     let (alice1_dir, alice1_pk, _) = fx
         .enroll_device("a1", "alice", "alice-mac", false, None, ApproveCommitOptions::default())
         .await;
@@ -5363,51 +5086,30 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         .enroll_additional_device(&alice1_dir, "a2", "alice-phone")
         .await;
     let (bob_dir, bob_pk, _) = fx
-        .enroll_device("b1", "bob", "bob-linux", false, None, ApproveCommitOptions::default())
+        .enroll_device("b1", "bobby", "bob-linux", false, None, ApproveCommitOptions::default())
         .await;
 
     let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
     let o_kc = open_device_keychains(&fx.owner_dir).unwrap();
-
-    // 1. Pre-upgrade pen stays Phase-A after rename!
-    rename_member(&mut o_store, &o_kc, "myfarm", "bob", "bobby", false, true)
-        .await
-        .unwrap();
-    assert!(
-        !o_store
+    {
+        let mut dir0 = o_store
             .get_pen(&fx.group_id)
             .unwrap()
             .directory
-            .as_ref()
-            .unwrap()
-            .uses_phase_b_identity(),
-        "pre-upgrade Phase-A pen must NOT auto-upgrade on rename"
-    );
-
-    // 2. Explicit `plan_upgrade_pen_format` + `upgrade_pen_format`!
-    let plan = plan_upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
-        .await
-        .unwrap();
-    assert!(!plan.already_active);
-    assert_eq!(plan.member_groups.len(), 3); // owner, alice (2), bobby (1)
-    assert!(
-        plan.member_groups
-            .iter()
-            .any(|g| g.handle == "alice" && g.device_count == 2)
-    );
-
-    let up = upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
-        .await
-        .unwrap();
-    assert!(!up.already_active);
-    assert_eq!(up.upgraded_member_count, 3);
-    assert_eq!(up.upgraded_device_count, 4);
-
-    // Idempotent second call!
-    let up2 = upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
-        .await
-        .unwrap();
-    assert!(up2.already_active);
+            .clone()
+            .unwrap();
+        for profile in dir0.members.values_mut() {
+            profile.member_id = Some(match profile.handle.as_str() {
+                "owner" => [0x01; 16],
+                "alice" => [0x02; 16],
+                "bobby" => [0x03; 16],
+                other => panic!("unexpected handle in fixture: {other}"),
+            });
+        }
+        publish_directory(&mut o_store, &o_kc, "myfarm", dir0, false, true)
+            .await
+            .unwrap();
+    }
 
     let dir_b = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
     assert!(dir_b.is_phase_b_identity_active());
@@ -5415,7 +5117,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     assert_eq!(
         dir_b.members[&alice2_pk].member_id,
         Some(alice_mid),
-        "multi-device member must share one member_id after upgrade-format"
+        "multi-device member must share one member_id in Phase-B"
     );
     let bobby_mid = dir_b.members[&bob_pk].member_id.expect("bobby mid");
     assert_ne!(alice_mid, bobby_mid);

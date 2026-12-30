@@ -591,7 +591,6 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
         SigAlg, UnsignedLogEntry, WrapAlg, sign_acme_root_grant, sign_device_pop, wrap_gmk,
     };
 
-    use crate::config::ShareScope;
 
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let host_sk = Ed25519SecretKey::generate().unwrap();
@@ -606,11 +605,10 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
     assert_eq!(*rev_rx.borrow(), 0);
 
     let now = 1_750_000_000i64;
-    let root_scope = ShareScope::RootPen;
 
     // Initially no grants exist.
     assert!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .is_none()
     );
@@ -697,7 +695,7 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
     expected_rev += 1;
     assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
     assert!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .is_none(),
         "grant belonging to another host must not match"
@@ -745,7 +743,7 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
 
     // Picks grant with largest expires_at_unix (0x12).
     let best = acl
-        .find_active_cert_grant_for_scope(&root_scope, now)
+        .find_active_cert_grant(now)
         .await
         .expect("active RootPen grant");
     assert_eq!(best.grant_id, GrantId([0x12; 16]));
@@ -753,7 +751,7 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
 
     // Exact boundary (now == expires_at_unix) is expired and returns None.
     assert!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now + 5_000)
+        acl.find_active_cert_grant(now + 5_000)
             .await
             .is_none()
     );
@@ -783,12 +781,12 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
     assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
 
     let fallback = acl
-        .find_active_cert_grant_for_scope(&root_scope, now)
+        .find_active_cert_grant(now)
         .await
         .expect("should fall back to remaining valid RootPen grant");
     assert_eq!(fallback.grant_id, GrantId([0x11; 16]));
     assert!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now + 1_000)
+        acl.find_active_cert_grant(now + 1_000)
             .await
             .is_none()
     );
@@ -3400,7 +3398,6 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
         sign_acme_root_grant,
     };
 
-    use crate::config::ShareScope;
     use crate::http_proxy::ShareCertResolver;
 
     let owner_sk = Ed25519SecretKey::generate().unwrap();
@@ -3456,15 +3453,14 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
     acl.attach_cert_resolver(Arc::clone(&cert_resolver));
     assert_eq!(cert_resolver.len(), 1);
 
-    let root_scope = ShareScope::RootPen;
     assert!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .is_some()
     );
 
     let root_session = acl
-        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .register_and_authorize(peer_pk)
         .await
         .expect("root session authorized");
     let conn_closer = Arc::new(RecordingConnCloser::default());
@@ -3529,7 +3525,7 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
         "attached ShareCertResolver must be cleared immediately"
     );
     assert!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .is_none(),
         "RootPen CertGrant must be invalidated without any separate RevokeGrant"
@@ -3540,7 +3536,7 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
         "state_rev_tx must wake on SetDeviceHost"
     );
     assert!(
-        acl.register_and_authorize(peer_pk, AclScope::RootPen)
+        acl.register_and_authorize(peer_pk)
             .await
             .is_err(),
         "new peer sessions must be rejected once hostd is disabled via SetDeviceHost(false)"
@@ -3584,7 +3580,7 @@ async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
     let mut conn_guards = Vec::new();
     for pk in [p1_pk, p2_pk, p3_pk, stay_pk] {
         let root_s = acl
-            .register_and_authorize(pk, AclScope::RootPen)
+            .register_and_authorize(pk)
             .await
             .unwrap();
         let closer = Arc::new(RecordingConnCloser::default());
@@ -3903,7 +3899,6 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
         UnsignedLogEntry, sign_acme_root_grant,
     };
 
-    use crate::config::ShareScope;
     use crate::http_proxy::ShareCertResolver;
 
     let owner_sk = Ed25519SecretKey::generate().unwrap();
@@ -3956,9 +3951,8 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
     acl.attach_cert_resolver(Arc::clone(&cert_resolver));
     assert_eq!(cert_resolver.len(), 1);
 
-    let root_scope = ShareScope::RootPen;
     assert_eq!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .expect("grant active before DeletePen")
             .grant_id,
@@ -3966,7 +3960,7 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
     );
 
     let session = acl
-        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .register_and_authorize(peer_pk)
         .await
         .expect("session authorized before DeletePen");
     let conn_closer = Arc::new(RecordingConnCloser::default());
@@ -4029,17 +4023,17 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
         "DeletePen must clear cached TLS certificates"
     );
     assert!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .is_none(),
         "DeletePen must disable active CertGrant lookup"
     );
     assert!(
-        find_active_cert_grant_in_state(&state, &host_pk, &root_scope, now).is_none(),
+        find_active_cert_grant_in_state(&state, &host_pk, now).is_none(),
         "find_active_cert_grant_in_state must return None while pending deletion"
     );
     let denied_err = acl
-        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .register_and_authorize(peer_pk)
         .await
         .expect_err("new peer scope must be rejected while pending deletion");
     assert!(
@@ -4085,14 +4079,14 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
     assert!(!cancel_outcome.self_revoked);
     assert!(!acl.is_pending_delete().await);
     assert_eq!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .expect("grant restored after CancelDelete")
             .grant_id,
         grant_id
     );
     let _restored_session = acl
-        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .register_and_authorize(peer_pk)
         .await
         .expect("peer authorization must be restored after CancelDelete");
     late_resolver.insert_cert(fqdn, make_test_certified_key(fqdn));
@@ -4152,7 +4146,7 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
     assert!(!rec_cancel_outcome.pen_pending_delete);
     assert!(!acl.is_pending_delete().await);
     assert_eq!(
-        acl.find_active_cert_grant_for_scope(&root_scope, now)
+        acl.find_active_cert_grant(now)
             .await
             .expect("grant restored after recovery CancelDelete")
             .grant_id,
@@ -4182,11 +4176,11 @@ async fn d100_self_revoke_other_peer_kicks_peer_without_gmk_rotation_or_host_qua
     let initial_gmk_epoch = state.gmk_epoch();
     let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
     let sess_a = acl
-        .register_and_authorize(peer_a_pk, AclScope::RootPen)
+        .register_and_authorize(peer_a_pk)
         .await
         .unwrap();
     let sess_b = acl
-        .register_and_authorize(peer_b_pk, AclScope::RootPen)
+        .register_and_authorize(peer_b_pk)
         .await
         .unwrap();
     let closer_a = Arc::new(RecordingConnCloser::default());
@@ -4266,7 +4260,7 @@ async fn d100_self_revoke_own_host_triggers_full_quarantine_teardown() {
     acl.attach_cert_resolver(Arc::clone(&cert_resolver));
 
     let peer_session = acl
-        .register_and_authorize(peer_pk, AclScope::RootPen)
+        .register_and_authorize(peer_pk)
         .await
         .unwrap();
     let peer_closer = Arc::new(RecordingConnCloser::default());
@@ -4309,7 +4303,7 @@ async fn d100_self_revoke_own_host_triggers_full_quarantine_teardown() {
     assert!(peer_session.token().is_cancelled());
     assert_eq!(peer_closer.closed_code(), Some(HOSTD_CLOSE_CODE_REVOKED));
     assert!(
-        acl.register_and_authorize(peer_pk, AclScope::RootPen)
+        acl.register_and_authorize(peer_pk)
             .await
             .is_err()
     );
@@ -4357,7 +4351,7 @@ async fn g6_replace_verified_authority_state_fail_closed_and_external_entries_ho
     acl.attach_cert_resolver(Arc::clone(&cert_resolver));
 
     let sess_a = acl
-        .register_and_authorize(peer_a_pk, AclScope::RootPen)
+        .register_and_authorize(peer_a_pk)
         .await
         .unwrap();
     let closer_a = Arc::new(RecordingConnCloser::default());
@@ -4370,7 +4364,7 @@ async fn g6_replace_verified_authority_state_fail_closed_and_external_entries_ho
         .unwrap();
 
     let sess_b = acl
-        .register_and_authorize(peer_b_pk, AclScope::RootPen)
+        .register_and_authorize(peer_b_pk)
         .await
         .unwrap();
     let closer_b = Arc::new(RecordingConnCloser::default());
@@ -4461,7 +4455,7 @@ async fn g6_replace_verified_authority_state_fail_closed_and_external_entries_ho
 
     // 4. fail_closed_unverified_state immediately quarantines, clears certs, cancels host sessions.
     let host_sess = acl
-        .register_and_authorize(host_pk, AclScope::RootPen)
+        .register_and_authorize(host_pk)
         .await
         .unwrap();
     let host_closer = Arc::new(RecordingConnCloser::default());
@@ -4488,7 +4482,7 @@ async fn g6_replace_verified_authority_state_fail_closed_and_external_entries_ho
     assert_eq!(host_closer.closed_code(), Some(HOSTD_CLOSE_CODE_REVOKED));
     assert_eq!(*rev_rx.borrow_and_update(), rev_before_fc + 1);
     assert!(
-        acl.register_and_authorize(host_pk, AclScope::RootPen)
+        acl.register_and_authorize(host_pk)
             .await
             .is_err()
     );

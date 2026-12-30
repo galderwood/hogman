@@ -7,13 +7,13 @@
 //! - Manages web and folder shares only (listeners/UDP game relays live in
 //!   `streams.json` and never request ACME TLS certificates).
 //! - Performs zero-network Layer-0 `CertGrant` preflight via
-//!   [`AclController::find_active_cert_grant_for_scope`] **BEFORE** calling
+//!   [`AclController::find_active_cert_grant`] **BEFORE** calling
 //!   `CertManager::ensure_certificate` so missing grants never pollute `retry.json`.
 //! - Hot-swaps issued/renewed single-SAN certificates live into [`ShareCertResolver`]
 //!   with zero downtime and wakes immediately when `AclController` applies a new
 //!   Layer-0 log entry (such as `IssueCertGrant`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::acl::AclController;
 use crate::config::{
-    AcmeHostdConfig, CertStatusFile, ShareCertStatus, ShareConfig, ShareScope,
+    AcmeHostdConfig, CertStatusFile, ShareCertStatus, ShareConfig,
     classify_acme_error_for_cert_status, load_cert_status_file_optional, save_cert_status_file,
 };
 use crate::http_proxy::ShareCertResolver;
@@ -78,14 +78,15 @@ pub fn new_pen_admission_slot(
 
 /// Live Layer-0-backed [`Dns01Client`] adapter over [`Ns1HttpClient`].
 ///
-/// Resolves each share FQDN's [`ShareScope`], selects the active verified Layer-0
-/// `CertGrant` for this host from [`AclController`], fails closed if none is active,
-/// and delegates to a scoped [`Ns1HttpClient`] bound to `(grant_id, issuer_pubkey)`.
+/// Validates each requested share FQDN against this host's configured share set, selects
+/// the active verified Layer-0 `CertGrant` for this host from [`AclController`], fails
+/// closed if none is active, and delegates to a scoped [`Ns1HttpClient`] bound to
+/// `(grant_id, issuer_pubkey)`.
 pub struct AclBackedNs1Client {
     acl: Arc<AclController>,
     pen_apex: String,
     host_signer: Arc<Ed25519HostSigner>,
-    share_scopes: ArcSwap<HashMap<String, ShareScope>>,
+    configured_shares: ArcSwap<HashSet<String>>,
     acme_config: AcmeHostdConfig,
     pen_admission: Arc<ArcSwap<PenAdmissionState>>,
     allow_insecure_http: bool,
@@ -103,7 +104,7 @@ impl fmt::Debug for AclBackedNs1Client {
                 "host_pubkey",
                 &hex::encode(self.host_signer.public_key_bytes()),
             )
-            .field("shares_count", &self.share_scopes.load().len())
+            .field("shares_count", &self.configured_shares.load().len())
             .field("ns1_url", &self.acme_config.ns1_url.as_str())
             .field(
                 "has_pen_slug_binding",
@@ -127,7 +128,7 @@ impl AclBackedNs1Client {
         acl: Arc<AclController>,
         pen_apex: String,
         host_signer: Arc<Ed25519HostSigner>,
-        share_scopes: HashMap<String, ShareScope>,
+        configured_shares: HashSet<String>,
         acme_config: AcmeHostdConfig,
         pen_admission: Arc<ArcSwap<PenAdmissionState>>,
         allow_insecure_http: bool,
@@ -139,12 +140,12 @@ impl AclBackedNs1Client {
                 "ACME host signer public key does not match AclController host_pubkey".to_owned(),
             ));
         }
-        let normalized_scopes = normalize_share_scopes(share_scopes);
+        let normalized_shares = normalize_configured_shares(configured_shares);
         Ok(Self {
             acl,
             pen_apex,
             host_signer,
-            share_scopes: ArcSwap::from_pointee(normalized_scopes),
+            configured_shares: ArcSwap::from_pointee(normalized_shares),
             acme_config,
             pen_admission,
             allow_insecure_http,
@@ -153,11 +154,11 @@ impl AclBackedNs1Client {
         })
     }
 
-    /// Atomically replaces the active share FQDN -> [`ShareScope`] lookup table
+    /// Atomically replaces the active configured share FQDN set
     /// (called when `hogman-hostd` reloads `shares_file` on `SIGHUP`).
-    pub fn update_share_scopes(&self, share_scopes: HashMap<String, ShareScope>) {
-        self.share_scopes
-            .store(Arc::new(normalize_share_scopes(share_scopes)));
+    pub fn update_configured_shares(&self, configured_shares: HashSet<String>) {
+        self.configured_shares
+            .store(Arc::new(normalize_configured_shares(configured_shares)));
     }
 
     /// Atomically replaces the active `(pen_slug_binding, admission_voucher)` pair forwarded to `ns1`.
@@ -183,34 +184,23 @@ impl AclBackedNs1Client {
             .map_or_else(system_unix_secs, |clock| clock())
     }
 
-    fn resolve_challenge_scope(
-        &self,
-        challenge_fqdn: &str,
-    ) -> hogman_acme::Result<(ShareFqdn, ShareScope)> {
+    fn resolve_challenge_fqdn(&self, challenge_fqdn: &str) -> hogman_acme::Result<ShareFqdn> {
         let norm = challenge_fqdn
             .trim()
             .trim_end_matches('.')
             .to_ascii_lowercase();
         let parsed = ShareFqdn::parse_challenge_fqdn(&norm, &self.pen_apex)
             .map_err(|err| AcmeError::InvalidFqdn(err.to_string()))?;
-        let scope = self
-            .share_scopes
-            .load()
-            .get(parsed.as_str())
-            .cloned()
-            .ok_or_else(|| {
-                AcmeError::DnsChallenge(format!(
-                    "share FQDN {:?} is not configured on this host",
-                    parsed.as_str()
-                ))
-            })?;
-        Ok((parsed, scope))
+        if !self.configured_shares.load().contains(parsed.as_str()) {
+            return Err(AcmeError::DnsChallenge(format!(
+                "share FQDN {:?} is not configured on this host",
+                parsed.as_str()
+            )));
+        }
+        Ok(parsed)
     }
 
-    fn resolve_fqdn_or_challenge_scope(
-        &self,
-        fqdn_or_challenge: &str,
-    ) -> hogman_acme::Result<(ShareFqdn, ShareScope)> {
+    fn resolve_fqdn_or_challenge(&self, fqdn_or_challenge: &str) -> hogman_acme::Result<ShareFqdn> {
         let norm = fqdn_or_challenge
             .trim()
             .trim_end_matches('.')
@@ -221,32 +211,24 @@ impl AclBackedNs1Client {
             ShareFqdn::parse(&norm, &self.pen_apex)
         }
         .map_err(|err| AcmeError::InvalidFqdn(err.to_string()))?;
-        let scope = self
-            .share_scopes
-            .load()
-            .get(parsed.as_str())
-            .cloned()
-            .ok_or_else(|| {
-                AcmeError::DnsChallenge(format!(
-                    "share FQDN {:?} is not configured on this host",
-                    parsed.as_str()
-                ))
-            })?;
-        Ok((parsed, scope))
+        if !self.configured_shares.load().contains(parsed.as_str()) {
+            return Err(AcmeError::DnsChallenge(format!(
+                "share FQDN {:?} is not configured on this host",
+                parsed.as_str()
+            )));
+        }
+        Ok(parsed)
     }
 
-    async fn build_scoped_ns1_client(
-        &self,
-        scope: &ShareScope,
-    ) -> hogman_acme::Result<Ns1HttpClient> {
+    async fn build_ns1_client(&self) -> hogman_acme::Result<Ns1HttpClient> {
         let now_unix = self.now_unix();
         let grant = self
             .acl
-            .find_active_cert_grant_for_scope(scope, now_unix)
+            .find_active_cert_grant(now_unix)
             .await
             .ok_or_else(|| {
                 AcmeError::DnsChallenge(
-                    "no active verified Layer-0 CertGrant authorizes this host for share scope"
+                    "no active verified Layer-0 CertGrant authorizes this host"
                         .to_owned(),
                 )
             })?;
@@ -298,10 +280,10 @@ impl AclBackedNs1Client {
     }
 
     /// Best-effort submits cryptographic proof of a newly issued single-SAN certificate
-    /// chain to `ns1` (`POST /v1/issued`) using the share's active Layer-0 `CertGrant`.
+    /// chain to `ns1` (`POST /v1/issued`) using the host's active Layer-0 `CertGrant`.
     pub async fn record_issued(&self, fqdn: &str, cert_pem: &str) -> hogman_acme::Result<()> {
-        let (parsed, scope) = self.resolve_fqdn_or_challenge_scope(fqdn)?;
-        let client = self.build_scoped_ns1_client(&scope).await?;
+        let parsed = self.resolve_fqdn_or_challenge(fqdn)?;
+        let client = self.build_ns1_client().await?;
         client.record_issued(parsed.as_str(), cert_pem).await
     }
 }
@@ -313,8 +295,8 @@ impl Dns01Client for AclBackedNs1Client {
         txt_value: &'a str,
     ) -> Pin<Box<dyn Future<Output = hogman_acme::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let (parsed, scope) = self.resolve_challenge_scope(challenge_fqdn)?;
-            let client = self.build_scoped_ns1_client(&scope).await?;
+            let parsed = self.resolve_challenge_fqdn(challenge_fqdn)?;
+            let client = self.build_ns1_client().await?;
             client
                 .present_txt(&parsed.challenge_fqdn(), txt_value)
                 .await
@@ -327,8 +309,8 @@ impl Dns01Client for AclBackedNs1Client {
         txt_value: &'a str,
     ) -> Pin<Box<dyn Future<Output = hogman_acme::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let (parsed, scope) = self.resolve_challenge_scope(challenge_fqdn)?;
-            let client = self.build_scoped_ns1_client(&scope).await?;
+            let parsed = self.resolve_challenge_fqdn(challenge_fqdn)?;
+            let client = self.build_ns1_client().await?;
             client.delete_txt(&parsed.challenge_fqdn(), txt_value).await
         })
     }
@@ -340,14 +322,14 @@ impl Dns01Client for AclBackedNs1Client {
         Box::pin(async move {
             match challenge_fqdn {
                 Some(raw) if !raw.trim().is_empty() => {
-                    let (parsed, scope) = self.resolve_fqdn_or_challenge_scope(raw)?;
-                    let client = self.build_scoped_ns1_client(&scope).await?;
+                    let parsed = self.resolve_fqdn_or_challenge(raw)?;
+                    let client = self.build_ns1_client().await?;
                     client
                         .request_gts_eab_for(Some(&parsed.challenge_fqdn()))
                         .await
                 }
                 _ => {
-                    let client = self.build_scoped_ns1_client(&ShareScope::RootPen).await?;
+                    let client = self.build_ns1_client().await?;
                     client.request_gts_eab_for(None).await
                 }
             }
@@ -426,7 +408,6 @@ pub fn spawn_acme_worker(
     };
     let ManagedSharesSnapshot {
         mut managed_shares,
-        share_scopes,
         mut active_fqdns,
     } = extract_managed_shares(&initial_shares);
 
@@ -434,7 +415,7 @@ pub fn spawn_acme_worker(
         Arc::clone(&params.acl),
         params.pen_apex.clone(),
         host_signer,
-        share_scopes,
+        active_fqdns.clone(),
         params.acme_config.clone(),
         params.pen_admission.clone(),
         params.allow_insecure_http,
@@ -512,7 +493,7 @@ pub fn spawn_acme_worker(
                 let latest_shares = rx.borrow_and_update().clone();
                 let next = extract_managed_shares(&latest_shares);
                 if next.managed_shares != managed_shares {
-                    ns1_client.update_share_scopes(next.share_scopes);
+                    ns1_client.update_configured_shares(next.active_fqdns.clone());
 
                     for old_fqdn in &active_fqdns {
                         if !next.active_fqdns.contains(old_fqdn) {
@@ -576,12 +557,12 @@ pub fn spawn_acme_worker(
             //    (BEFORE `check_ari_renewal` `UpToDate`): immediately unload cached certs
             //    whose grant was revoked/expired/invalidated and remove stale certs from
             //    disk without touching ACME CA accounts or writing `retry.json`.
-            let mut shares_with_active_grant: Vec<(String, ShareScope)> = Vec::new();
+            let mut shares_with_active_grant: Vec<String> = Vec::new();
             let mut fqdns_with_active_grant: HashSet<String> = HashSet::new();
             let mut needs_ungranted_disk_gc = false;
 
             if !paused {
-                for (fqdn, scope) in &managed_shares {
+                for fqdn in &managed_shares {
                     if self_revoked.is_cancelled() {
                         quarantine_clear_certs(
                             &acl,
@@ -601,15 +582,14 @@ pub fn spawn_acme_worker(
                         break;
                     }
 
-                    if let Some(grant) = acl.find_active_cert_grant_for_scope(scope, now_unix).await
-                    {
+                    if let Some(grant) = acl.find_active_cert_grant(now_unix).await {
                         clamp_earlier_wakeup(
                             &mut next_wakeup_unix,
                             grant.expires_at_unix,
                             now_unix,
                         );
                         fqdns_with_active_grant.insert(fqdn.clone());
-                        shares_with_active_grant.push((fqdn.clone(), scope.clone()));
+                        shares_with_active_grant.push(fqdn.clone());
                     } else {
                         let had_mem_cert = cert_resolver.has_cert(fqdn);
                         cert_resolver.remove_cert(fqdn);
@@ -663,7 +643,7 @@ pub fn spawn_acme_worker(
 
             // 2. Only for shares with a valid active Layer-0 CertGrant, evaluate ARI
             //    renewal / cached cert loading and issue or renew as needed.
-            for (fqdn, scope) in &shares_with_active_grant {
+            for fqdn in &shares_with_active_grant {
                 let fqdn = fqdn.as_str();
                 if self_revoked.is_cancelled() {
                     quarantine_clear_certs(&acl, &cert_resolver, &cert_manager, &mut cert_status);
@@ -814,11 +794,7 @@ pub fn spawn_acme_worker(
                             );
                             break;
                         }
-                        if acl
-                            .find_active_cert_grant_for_scope(scope, clock())
-                            .await
-                            .is_none()
-                        {
+                        if acl.find_active_cert_grant(clock()).await.is_none() {
                             cert_resolver.remove_cert(fqdn);
                             fqdns_with_active_grant.remove(fqdn);
                             if let Err(err) =
@@ -1078,12 +1054,11 @@ async fn reload_cached_certs_from_storage(
     let ManagedSharesSnapshot {
         managed_shares,
         active_fqdns,
-        ..
     } = extract_managed_shares(shares);
     cert_resolver.retain_certs(|fqdn| active_fqdns.contains(fqdn));
     if managed_shares
         .iter()
-        .all(|(fqdn, _)| cert_resolver.has_cert(fqdn))
+        .all(|fqdn| cert_resolver.has_cert(fqdn))
     {
         return;
     }
@@ -1099,7 +1074,7 @@ async fn reload_cached_certs_from_storage(
         }
     };
     let now_unix = system_unix_secs();
-    for (fqdn, _scope) in managed_shares {
+    for fqdn in managed_shares {
         if cert_resolver.has_cert(&fqdn) {
             continue;
         }
@@ -1153,40 +1128,29 @@ async fn reload_cached_certs_from_storage(
     }
 }
 
-fn normalize_share_scopes(
-    share_scopes: HashMap<String, ShareScope>,
-) -> HashMap<String, ShareScope> {
-    share_scopes
+fn normalize_configured_shares(shares: HashSet<String>) -> HashSet<String> {
+    shares
         .into_iter()
-        .map(|(fqdn, scope)| {
-            (
-                fqdn.trim().trim_end_matches('.').to_ascii_lowercase(),
-                scope,
-            )
-        })
+        .map(|fqdn| fqdn.trim().trim_end_matches('.').to_ascii_lowercase())
         .collect()
 }
 
 struct ManagedSharesSnapshot {
-    managed_shares: Vec<(String, ShareScope)>,
-    share_scopes: HashMap<String, ShareScope>,
+    managed_shares: Vec<String>,
     active_fqdns: HashSet<String>,
 }
 
 fn extract_managed_shares(shares: &[ShareConfig]) -> ManagedSharesSnapshot {
     let mut managed_shares = Vec::new();
-    let mut share_scopes = HashMap::new();
     let mut active_fqdns = HashSet::new();
     for share in shares {
         let canonical = share.fqdn.trim().to_ascii_lowercase();
         if active_fqdns.insert(canonical.clone()) {
-            share_scopes.insert(canonical.clone(), share.scope.clone());
-            managed_shares.push((canonical, share.scope.clone()));
+            managed_shares.push(canonical);
         }
     }
     ManagedSharesSnapshot {
         managed_shares,
-        share_scopes,
         active_fqdns,
     }
 }
@@ -1495,7 +1459,6 @@ mod tests {
     fn web_share(fqdn: &str) -> ShareConfig {
         ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: crate::config::UpstreamTarget::Http {
                 url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
             },

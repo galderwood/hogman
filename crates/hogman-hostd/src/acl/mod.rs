@@ -1,13 +1,13 @@
-//! Pre-ACL per-`(peer, scope)` cancellation controller, `AuthorityState` wrapper,
+//! Pre-ACL per-peer cancellation controller, `AuthorityState` wrapper,
 //! signed `RevocationAck` emitter, and local-first revocation ingestion (registry
 //! watch stream, direct Owner->`hostd` LAN/QUIC push, and peer gossip).
 //!
 //! Concurrency proof (race-free Pre-ACL registration):
-//! 1. `register_and_authorize(peer, scope)` inserts a fresh `CancellationToken` into
-//!    `active_sessions[(peer, scope)]` **BEFORE** acquiring `state.read()`.
+//! 1. `register_and_authorize(peer)` inserts a fresh `CancellationToken` into
+//!    `active_sessions[peer]` **BEFORE** acquiring `state.read()`.
 //! 2. `apply_log_entry(...)` acquires `state.write()`, reduces `AuthorityState`, and
-//!    **AFTER** mutating `state` (before returning) scans `active_sessions` and cancels
-//!    every matching `(peer, scope)` token (and closes all connections on Root-Pen kick).
+//!    **AFTER** mutating `state` (before returning) cancels every matching `peer` token
+//!    (and closes all connections on Root-Pen kick).
 //! 3. Therefore:
 //!    - If `apply_log_entry` runs before `state.read()`, the ACL check fails closed AND
 //!      the token is discarded.
@@ -116,9 +116,9 @@ pub use registry_watch::{
     spawn_registry_watch_loop, spawn_registry_watch_loop_with_freshness,
 };
 pub use session::{
-    AclScope, ApplyOutcome, ConnectionCloser, HOSTD_CLOSE_CODE_DIRECT_LOST,
-    HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE, HOSTD_CLOSE_CODE_REVOKED,
-    PeerConnectionGuard, SessionCancellationGuard,
+    ApplyOutcome, ConnectionCloser, HOSTD_CLOSE_CODE_DIRECT_LOST, HOSTD_CLOSE_CODE_FROZEN,
+    HOSTD_CLOSE_CODE_PENDING_DELETE, HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard,
+    SessionCancellationGuard,
 };
 pub use sse::{
     REGISTRY_REQUEST_AUTH_DOMAIN, SseMessage, SseStreamParser, canonical_request_auth_message,

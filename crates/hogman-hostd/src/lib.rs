@@ -47,7 +47,7 @@ use hogman_dag::{
     SignupAdmissionVoucher, validate_pen_slug,
 };
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::{IrohPeerConnection, PeerConnection, PeerEndpointAddr, PenTransport};
+use hogman_net::transport::{IrohPeerConnection, PeerEndpointAddr};
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -2417,13 +2417,8 @@ pub fn preload_cached_certs_for_config(
             continue;
         }
         if config.acme.is_some()
-            && crate::acl::find_active_cert_grant_in_state(
-                authority_state,
-                host_pubkey,
-                &share.scope,
-                now_unix,
-            )
-            .is_none()
+            && crate::acl::find_active_cert_grant_in_state(authority_state, host_pubkey, now_unix)
+                .is_none()
         {
             match storage.load_cert(&share.fqdn) {
                 Ok(Some(_)) => {
@@ -2528,7 +2523,6 @@ mod nit2_tests {
         compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
     };
     use hogman_net::endpoint::PenEndpointConfig;
-    use hogman_net::transport::PeerConnection;
 
     #[tokio::test]
     async fn swinherd_5425_nit2_dispatch_connection_drops_disabled_alpn() {
@@ -2675,7 +2669,6 @@ mod nit2_tests {
             upstream_policy: crate::ssrf::UpstreamPolicy::default(),
             shares: vec![ShareConfig {
                 fqdn: "app--mypen.p.hogman-test.jp.net".to_owned(),
-                scope: crate::config::ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: url::Url::parse("http://127.0.0.1:18080").unwrap(),
                 },
@@ -2731,7 +2724,6 @@ mod nit2_tests {
 
     #[test]
     fn preload_cached_certs_for_config_treats_corrupt_and_mismatched_certs_as_cache_miss() {
-        use crate::config::ShareScope;
         use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
 
         hogman_net::ensure_crypto_provider();
@@ -2873,7 +2865,6 @@ mod nit2_tests {
 
         let mk_share = |fqdn: &str| ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
             },

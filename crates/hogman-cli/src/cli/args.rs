@@ -268,10 +268,6 @@ pub enum Commands {
         action: PenCommand,
     },
 
-    /// List locally configured pens (alias for `hogman pen list`, read-only).
-    #[command(hide = true)]
-    Pens,
-
     /// Leave a pen and securely wipe local keys, shares, and state on this device.
     Leave {
         /// Pen slug (or 64-hex `GroupID`) to leave (explicitly required).
@@ -1301,21 +1297,6 @@ pub enum PenCommand {
         offline: bool,
     },
 
-    /// Owner-only: upgrade this pen's directory to Layer-1 Phase-B identity format (`member_id` + permanent `retired_handles`).
-    UpgradeFormat {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Confirm format upgrade non-interactively.
-        #[arg(short = 'y', long)]
-        yes: bool,
-
-        /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
     /// Set, inspect, or clear the default pen in `~/.hogman/config.json`.
     Use {
         /// Active pen slug to set as the default pen.
@@ -1441,6 +1422,8 @@ pub struct PenRegisterArgs {
 #[derive(Debug, Subcommand)]
 pub enum ShareCommand {
     /// Validate and print a V2 single-label share URL (`https://<share>--<pen>.<apex>/`).
+    ///
+    /// Used by `hogman-ops` bot runner (`drivers.mjs` check `b1`).
     #[command(hide = true)]
     Url {
         /// Pen target (`<pen>`).
@@ -1450,57 +1433,6 @@ pub enum ShareCommand {
         share: String,
         #[arg(long, default_value = DEFAULT_PEN_APEX)]
         apex: String,
-    },
-
-    /// Generate a static 1-line PAC (`FindProxyForURL`) script for one active pen.
-    #[command(hide = true)]
-    Pac {
-        #[arg(long)]
-        pen: String,
-        #[arg(long)]
-        port: u16,
-        #[arg(long, default_value = DEFAULT_PEN_APEX)]
-        apex: String,
-        /// Do not emit fail-closed apex fallback line.
-        #[arg(long)]
-        no_fail_closed: bool,
-    },
-
-    /// Add or update an Owner-authoritative share entry in the pen's GMK-encrypted directory snapshot.
-    #[command(hide = true)]
-    Add {
-        /// Pen slug.
-        #[arg(long)]
-        pen: String,
-        /// Share slug (`3..=20` lowercase RFC 1123 chars, no `--`).
-        #[arg(long)]
-        share: String,
-        /// Active host device Ed25519 public key (64 hex chars).
-        #[arg(long)]
-        host_pubkey: String,
-        /// Optional human-readable display name (defaults to `--share`).
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Optional associated Layer-0 ACME `CertGrant` ID (32 hex chars).
-        #[arg(long)]
-        grant_id: Option<String>,
-        /// Persist updated directory locally without PUTting to `hogman-registry`.
-        #[arg(long)]
-        offline: bool,
-    },
-
-    /// Remove an Owner-authoritative share entry from the pen's GMK-encrypted directory snapshot.
-    #[command(hide = true)]
-    Remove {
-        /// Pen slug.
-        #[arg(long)]
-        pen: String,
-        /// Share slug.
-        #[arg(long)]
-        share: String,
-        /// Persist updated directory locally without PUTting to `hogman-registry`.
-        #[arg(long)]
-        offline: bool,
     },
 
     /// Assign (or reassign) a share slug to an active server via an Owner-signed directory snapshot.

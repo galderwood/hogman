@@ -22,7 +22,7 @@ use hogman_dag::{
 use hogman_hostd::acl::AclController;
 use hogman_hostd::acme_worker::{AcmeWorkerParams, spawn_acme_worker};
 use hogman_hostd::config::{
-    AcmeHostdConfig, ShareCertStatus, ShareConfig, ShareScope, UpstreamTarget,
+    AcmeHostdConfig, ShareCertStatus, ShareConfig, UpstreamTarget,
     load_cert_status_file, load_cert_status_file_optional,
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
@@ -832,7 +832,6 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
     let shares = vec![
         ShareConfig {
             fqdn: root_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
             },
@@ -1059,7 +1058,6 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
             pen_admission: hogman_hostd::acme_worker::new_pen_admission_slot(None, None),
             shares: vec![ShareConfig {
                 fqdn: fqdn.to_owned(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: Url::parse("http://127.0.0.1:8080").unwrap(),
                 },
@@ -1162,7 +1160,6 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
             },
@@ -1302,7 +1299,6 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
 
     let shares = vec![ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
         },
@@ -1456,7 +1452,6 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
     let shares = vec![
         ShareConfig {
             fqdn: root_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
             },
@@ -1464,7 +1459,6 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
         },
         ShareConfig {
             fqdn: short_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8081").unwrap(),
             },
@@ -1685,7 +1679,6 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
             },
@@ -2094,7 +2087,6 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
     let fqdn_no_ra = "nora--mypen.pens.example";
     let mk_share = |fqdn: &str| ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
         },
@@ -2289,7 +2281,6 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
     let fqdn = "bound--mypen.pens.example";
     let share = ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
         },
@@ -2667,7 +2658,6 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
             },
@@ -2862,7 +2852,6 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
             },
@@ -3119,7 +3108,6 @@ async fn live_equivocation_freeze_clears_cert_resolver_wakes_watcher_and_preserv
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:8080").unwrap(),
             },

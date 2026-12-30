@@ -59,7 +59,7 @@ use hogman_hostd::ssrf::unmap_ip;
 use hogman_hostd::stream_host::{StreamServiceRegistration, StreamServiceSpec, StreamTarget};
 use hogman_net::stream::validate_stream_service_slug;
 use hogman_net::target_validation::is_denied_game_port;
-use hogman_net::transport::{PeerEndpointAddr, PenTransport};
+use hogman_net::transport::PeerEndpointAddr;
 
 use crate::game_client::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,

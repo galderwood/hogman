@@ -278,7 +278,6 @@ fn sync_outcome_json(out: &SyncPenOutcome) -> serde_json::Value {
         "new_member_devices": out.new_member_devices,
         "hosting_enabled_notice": out.hosting_enabled_notice,
         "pending_notices": out.pending_notices,
-        "committed_owner_ek": out.committed_owner_ek,
     });
     if out.self_revokes_since_gmk_rotation > 0
         && let Some(map) = obj.as_object_mut()
@@ -399,11 +398,6 @@ fn format_sync_outcome(out: &SyncPenOutcome, verbose: bool, use_color: bool) -> 
                 style::pen_name(&safe_slug, use_color),
                 out.head_seq,
                 out.gmk_epoch,
-            ));
-        }
-        if out.committed_owner_ek {
-            rendered.push_str(&format!(
-                "  Upgraded pen '{safe_slug}' with Layer-0 owner_ek commitment (enables member own-device enrollment via 'hogman open --own-device').\n",
             ));
         }
         // Surface ALL persisted pending notices (both newly detected and previously queued by daemon).

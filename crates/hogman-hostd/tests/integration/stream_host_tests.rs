@@ -29,7 +29,7 @@ use hogman_dag::{
     sign_device_pop, wrap_gmk,
 };
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers};
-use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
@@ -46,7 +46,6 @@ use hogman_net::stream::{
     MAX_STREAM_PREAMBLE_CBOR_BYTES, STREAM_BIND_MAGIC, StreamBindAck, StreamBindPreamble,
     connect_stream_direct, exchange_stream_bind,
 };
-use hogman_net::transport::PenTransport;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -307,7 +306,6 @@ impl TestPen {
 fn dummy_web_share(port: u16) -> ShareConfig {
     ShareConfig {
         fqdn: format!("app--mypen.{TEST_APEX}"),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
         },

@@ -31,7 +31,7 @@ use hogman_net::send::{
     SEND_WIRE_VERSION, TransferDone, TransferKind, TransferManifest, TransferOffer,
     derive_send_resume_key, verified_prefix_len_bytes,
 };
-use hogman_net::transport::{IrohPeerConnection, PeerConnection};
+use hogman_net::transport::IrohPeerConnection;
 
 use crate::daemon::{DaemonEvent, DaemonEventBus};
 

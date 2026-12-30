@@ -9017,11 +9017,24 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
     let unlock_cache = std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new());
     let theme = Theme::amber();
 
-    // Upgrade fixture pen to Phase-B so kick retires `alice` into `retired_handles`.
+    // Enable Phase-B identity on the fixture pen so kick retires handles into `retired_handles`.
     {
         let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
         let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
-        crate::ops::upgrade_pen_format(&mut st, &kc, "farm", false, true)
+        let gid = st.find_by_slug("farm").unwrap().group_id;
+        let mut dir = st.get_pen(&gid).unwrap().directory.clone().unwrap();
+        let mut by_handle: std::collections::BTreeMap<String, [u8; 16]> =
+            std::collections::BTreeMap::new();
+        let mut next_id: u8 = 1;
+        for profile in dir.members.values_mut() {
+            let mid = *by_handle.entry(profile.handle.clone()).or_insert_with(|| {
+                let id = [next_id; 16];
+                next_id += 1;
+                id
+            });
+            profile.member_id = Some(mid);
+        }
+        crate::ops::publish_directory(&mut st, &kc, "farm", dir, false, true)
             .await
             .unwrap();
     }

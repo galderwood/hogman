@@ -352,35 +352,6 @@ impl AuthorityState {
         )
     }
 
-    /// Verifies that this pen's Layer-0 authority state matches the pinned
-    /// `(expected_genesis_hash, expected_pk_owner)` from an out-of-band invite or
-    /// persisted client pin (`#4322 #1`), rejecting fake-pen Genesis swaps.
-    pub fn verify_genesis_pin(
-        &self,
-        expected_genesis_hash: &EntryHash,
-        expected_pk_owner: &Ed25519PublicKey,
-    ) -> Result<()> {
-        if *expected_genesis_hash == EntryHash::ZERO {
-            return Err(DagError::Unauthorized(
-                "expected genesis_hash pin must be non-zero".to_owned(),
-            ));
-        }
-        expected_pk_owner.validate()?;
-        if self.genesis_hash() != *expected_genesis_hash {
-            return Err(DagError::Unauthorized(
-                "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
-                    .to_owned(),
-            ));
-        }
-        if self.genesis_pk_owner != *expected_pk_owner && self.pk_owner != *expected_pk_owner {
-            return Err(DagError::Unauthorized(
-                "owner public key mismatch against pinned pk_owner (possible fake-pen swap)"
-                    .to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Strictly verifies that this pen's Layer-0 authority state matches the pinned
     /// `(expected_genesis_hash, expected_genesis_pk_owner)` AND has reached at least the
     /// client's monotonic high-water mark `min_owner_epoch` (`#4324 #3`), rejecting both

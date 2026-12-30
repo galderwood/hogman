@@ -21,7 +21,7 @@ use hogman_hostd::game_host::GameHostRegistry;
 use hogman_hostd::ssrf::DialGuard;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointManager};
-use hogman_net::transport::{PeerEndpointAddr, PenTransport};
+use hogman_net::transport::PeerEndpointAddr;
 
 use crate::blind_proxy::BlindConnectProxy;
 use crate::native_host::{DaemonSnapshotServer, NativeHostSnapshot};

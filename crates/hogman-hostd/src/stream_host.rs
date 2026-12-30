@@ -52,7 +52,7 @@ use hogman_net::stream::{
     validate_stream_service_slug,
 };
 use hogman_net::target_validation::is_denied_game_port;
-use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream, PeerConnection};
+use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -60,7 +60,7 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::acl::{AclController, AclScope, AllowedPeers, HOSTD_CLOSE_CODE_REVOKED};
+use crate::acl::{AclController, AllowedPeers, HOSTD_CLOSE_CODE_REVOKED};
 use crate::config::MAX_STREAM_ALLOWED_PEERS;
 use crate::ssrf::{DialGuard, unmap_ip};
 use crate::{HostdError, Result};
@@ -1153,7 +1153,7 @@ impl StreamHostServer {
         //    any kick (from gossip or concurrent ALPN_REVOCATION_PUSH) cancels immediately.
         let session_guard = match self
             .acl
-            .register_and_authorize(peer, AclScope::RootPen)
+            .register_and_authorize(peer)
             .await
         {
             Ok(g) => g,

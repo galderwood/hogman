@@ -29,7 +29,7 @@ use hogman_dag::{
 };
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, AllowedPeers};
 use hogman_hostd::config::{
-    GameProtocol, HostdConfig, ShareConfig, ShareScope, UpstreamTarget, is_denied_game_port,
+    GameProtocol, HostdConfig, ShareConfig, UpstreamTarget, is_denied_game_port,
 };
 use hogman_hostd::game_host::{GameHostServer, GameListenerSpec, send_game_bind_control};
 use hogman_hostd::http_proxy::{
@@ -39,7 +39,6 @@ use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccess
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::{PeerConnection, PenTransport};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -454,7 +453,6 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
     proxy
         .register_share(&ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -519,7 +517,6 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
     assert!(matches!(
         proxy.register_share(&ShareConfig {
             fqdn: sock_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
@@ -536,7 +533,6 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
         proxy
             .register_share(&ShareConfig {
                 fqdn: sock_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::UnixSocket {
                     path: swapped_sock.clone(),
                     access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
@@ -815,7 +811,6 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let share_count = server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1083,7 +1078,6 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     server2
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1251,7 +1245,6 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
     let count = server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: web_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(SocketAddr::from(([127, 0, 0, 1], 18080))),
             },
@@ -1386,7 +1379,6 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
     proxy
         .register_share(&ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1757,7 +1749,6 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
     server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1857,7 +1848,6 @@ async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_a
     server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },

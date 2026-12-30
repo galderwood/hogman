@@ -3,7 +3,6 @@
 
 mod apply;
 mod fetch;
-mod owner_ek;
 #[cfg(test)]
 mod tests;
 
@@ -25,8 +24,6 @@ use crate::state::{
     PenLifecycleStatus, PendingNotice, RevokedPublishedWaker, ValidatedAuthorityCache,
     validate_control_plane_url,
 };
-
-use owner_ek::maybe_upgrade_legacy_owner_ek;
 
 pub use super::sync_reconstruct::{
     NEWER_FORMAT_UPGRADE_MSG, PHASE_B_IDENTITY_UPGRADE_MSG, decrypt_latest_directory,
@@ -78,10 +75,6 @@ pub struct SyncPenOutcome {
     /// and previously queued by background daemon syncs, `#4665` §2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_notices: Vec<PendingNotice>,
-    /// True iff this Owner sync automatically upgraded a legacy pre-v0.2.2 pen by committing
-    /// `CommitOwnerEk` and publishing `DirectorySnapshot.owner_ek`.
-    #[serde(default)]
-    pub committed_owner_ek: bool,
     /// Number of `SelfRevokeDevice` entries since the last `GMK`-rotating Layer-0 op
     /// (populated for the active pen owner only).
     #[serde(default)]
@@ -351,58 +344,49 @@ pub async fn sync_pen_once(
         },
     ))
     .await?;
-    let (mut outcome, state_opt) =
+    let (outcome, state_opt) =
         apply_pen_sync_result(store, keychain, &prepared, fetched, save_registry, false)?;
-    if let Some(mut state) = state_opt {
-        Box::pin(maybe_upgrade_legacy_owner_ek(
+    if let Some(state) = state_opt
+        && !outcome.revoked
+        && !outcome.frozen
+        && !outcome.pending_delete
+        && !outcome.registry_access_denied
+        && outcome.gmk_unwrap_ok
+    {
+        // Synchronous immediate republish (zero jitter) when this active host holds
+        // unpublished local `shares.json`/`streams.json` for `state.gmk_epoch()` (`#6481`, `#6485`).
+        // Uses strictly `&dyn HotKeychainStore` (ZERO `sk_owner` access) and sanitized logs.
+        match crate::ops::auto_republish_local_host_shares_for_sync(
             store,
             keychain,
-            &prepared,
-            &mut outcome,
-            &mut state,
-        ))
-        .await;
-        if !outcome.revoked
-            && !outcome.frozen
-            && !outcome.pending_delete
-            && !outcome.registry_access_denied
-            && outcome.gmk_unwrap_ok
+            &state,
+            &prepared.target_registry,
+            prepared.proxy_url.as_ref(),
+            prepared.allow_insecure_http,
+        )
+        .await
         {
-            // Synchronous immediate republish (zero jitter) when this active host holds
-            // unpublished local `shares.json`/`streams.json` for `state.gmk_epoch()` (`#6481`, `#6485`).
-            // Uses strictly `&dyn HotKeychainStore` (ZERO `sk_owner` access) and sanitized logs.
-            match crate::ops::auto_republish_local_host_shares_for_sync(
-                store,
-                keychain,
-                &state,
-                &prepared.target_registry,
-                prepared.proxy_url.as_ref(),
-                prepared.allow_insecure_http,
-            )
-            .await
-            {
-                Ok(crate::ops::AutoRepublishHostSharesOutcome::Republished {
+            Ok(crate::ops::AutoRepublishHostSharesOutcome::Republished {
+                gmk_epoch,
+                entry_count,
+                ..
+            }) => {
+                tracing::info!(
+                    group_id = %outcome.group_id.to_hex(),
+                    pen_slug = %outcome.pen_slug,
                     gmk_epoch,
                     entry_count,
-                    ..
-                }) => {
-                    tracing::info!(
-                        group_id = %outcome.group_id.to_hex(),
-                        pen_slug = %outcome.pen_slug,
-                        gmk_epoch,
-                        entry_count,
-                        "republished local host shares for current GMK epoch during sync"
-                    );
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    tracing::warn!(
-                        group_id = %outcome.group_id.to_hex(),
-                        pen_slug = %outcome.pen_slug,
-                        gmk_epoch = state.gmk_epoch(),
-                        "deferred automatic host-shares republish during sync"
-                    );
-                }
+                    "republished local host shares for current GMK epoch during sync"
+                );
+            }
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!(
+                    group_id = %outcome.group_id.to_hex(),
+                    pen_slug = %outcome.pen_slug,
+                    gmk_epoch = state.gmk_epoch(),
+                    "deferred automatic host-shares republish during sync"
+                );
             }
         }
     }

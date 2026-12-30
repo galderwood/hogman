@@ -1,6 +1,6 @@
 [package]
 name = "hogman-net"
-description = "Direct-first QUIC transport traits, per-pen iroh endpoint manager, corporate proxy forwarder, and direct-only game framer for Hogman V2"
+description = "Direct-first QUIC transport, per-pen iroh endpoint manager, and direct-only game framer for Hogman V2"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -36,7 +36,6 @@ rustls-pki-types.workspace = true
 rustls-platform-verifier.workspace = true
 serde.workspace = true
 socket2.workspace = true
-subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

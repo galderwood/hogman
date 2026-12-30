@@ -2318,8 +2318,8 @@ async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_an
         .expect("member_identity check present");
     assert_eq!(id_check1.status, CheckStatus::Pass);
     assert!(
-        id_check1.detail.contains("hogman pen upgrade-format"),
-        "expected non-failing upgrade-format hint: {:?}",
+        id_check1.detail.contains("member_ids_active=false"),
+        "expected non-failing pre-Phase-B status: {:?}",
         id_check1.detail
     );
 

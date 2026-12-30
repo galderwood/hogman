@@ -2665,7 +2665,6 @@ mod tests {
         use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
         use hogman_net::ensure_crypto_provider;
         use hogman_net::stream::{StreamBindAck, StreamBindPreamble};
-        use hogman_net::transport::PenTransport;
         use tokio::io::AsyncReadExt;
 
         const {
@@ -2834,7 +2833,6 @@ mod tests {
         use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
         use hogman_net::ensure_crypto_provider;
         use hogman_net::stream::{StreamBindAck, StreamBindPreamble};
-        use hogman_net::transport::PenTransport;
         use tokio::io::AsyncReadExt;
 
         ensure_crypto_provider();
@@ -3128,7 +3126,6 @@ mod tests {
         use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
         use hogman_net::ensure_crypto_provider;
         use hogman_net::stream::{StreamBindAck, StreamBindPreamble};
-        use hogman_net::transport::PenTransport;
 
         ensure_crypto_provider();
         let pen_id = [0x63; 32];

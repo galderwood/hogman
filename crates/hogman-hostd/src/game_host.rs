@@ -12,9 +12,8 @@
 //!   with [`AclController`], AND enforces per-listener [`AllowedPeers`] (`AllPenMembers`
 //!   or default-deny `Explicit(HashSet<Ed25519PublicKey>)`) BEFORE sending bind-ack `[0x00]`.
 //! - Tracks active `(fqdn, peer)` sessions with race-free registration and RAII cleanup so
-//!   live reload (`reconcile_persistent` / `commit_prepared_shares` / `remove_share` /
-//!   ephemeral unregister) immediately disconnects peers removed from `allowed_peers` or
-//!   routes whose target/protocol changed.
+//!   live reload (`reconcile_persistent` / `remove_share` / ephemeral unregister) immediately
+//!   disconnects peers removed from `allowed_peers` or routes whose target/protocol changed.
 //! - Unconditionally forbids [`AllowedPeers::AllPenMembers`] on `< 1024` or D-92 sensitive
 //!   ports.
 //! - Bridges TCP bi-streams and 6-byte framed UDP datagrams (`UdpFragmenter` /
@@ -36,7 +35,7 @@ use hogman_net::game::{
     UdpReassembler, enforce_server_direct_only, watch_direct_only,
 };
 use hogman_net::stream::validate_stream_service_slug;
-use hogman_net::transport::{IrohPeerConnection, PeerConnection};
+use hogman_net::transport::IrohPeerConnection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
@@ -44,8 +43,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::acl::{
-    AclController, AclScope, AllowedPeers, HOSTD_CLOSE_CODE_FROZEN,
-    HOSTD_CLOSE_CODE_PENDING_DELETE, HOSTD_CLOSE_CODE_REVOKED,
+    AclController, AllowedPeers, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    HOSTD_CLOSE_CODE_REVOKED,
 };
 use crate::config::{
     GameProtocol, MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, is_denied_game_port,
@@ -152,7 +151,6 @@ pub struct GameListenerInfo {
 pub struct GameShareRoute {
     pub service: String,
     pub fqdn: String,
-    pub scope: AclScope,
     pub protocol: GameProtocol,
     pub target: SocketAddr,
     pub allowed_peers: AllowedPeers,
@@ -166,7 +164,6 @@ impl GameShareRoute {
     fn matches_persistent(&self, other: &GameShareRoute) -> bool {
         self.service == other.service
             && self.fqdn == other.fqdn
-            && self.scope == other.scope
             && self.protocol == other.protocol
             && self.target == other.target
             && self.allowed_peers == other.allowed_peers
@@ -177,15 +174,7 @@ impl GameShareRoute {
         self.protocol == other.protocol
             && self.target == other.target
             && self.upstream_policy == other.upstream_policy
-            && self.scope == other.scope
     }
-}
-
-/// Pre-validated Direct-Only `ALPN_GAME` routing table ready to be swapped atomically
-/// into [`GameHostRegistry`] / [`GameHostServer`] via `commit_prepared_shares`.
-#[derive(Debug)]
-pub struct PreparedGameShareTable {
-    shares: HashMap<String, Arc<GameShareRoute>>,
 }
 
 /// RAII guard representing one live ephemeral `ALPN_GAME` listener.
@@ -338,7 +327,6 @@ pub fn validate_game_listener_spec(
     let route = Arc::new(GameShareRoute {
         service,
         fqdn: fqdn.clone(),
-        scope: AclScope::RootPen,
         protocol: spec.protocol,
         target: SocketAddr::new(canonical_ip, port),
         allowed_peers: spec.allowed_peers.clone(),
@@ -680,44 +668,6 @@ impl GameHostRegistry {
         Ok(outcome)
     }
 
-    /// Prepares a replacement routing table from `specs` without mutating live routes.
-    pub fn prepare_listeners(
-        &self,
-        specs: &[(GameListenerSpec, UpstreamPolicy)],
-        dial_guard: &DialGuard,
-    ) -> Result<PreparedGameShareTable> {
-        let mut next = HashMap::with_capacity(specs.len());
-        for (spec, policy) in specs {
-            let reg_id = self.next_reg_id.fetch_add(1, Ordering::Relaxed);
-            let (fqdn, route) = validate_game_listener_spec(
-                spec,
-                *policy,
-                dial_guard,
-                GameRegistrationSource::Persistent,
-                reg_id,
-            )?;
-            next.insert(fqdn, route);
-        }
-        Ok(PreparedGameShareTable { shares: next })
-    }
-
-    /// Atomically swaps `prepared` into the live routing table and immediately cancels every
-    /// active `(fqdn, peer)` session invalidated by the swap.
-    pub fn commit_prepared_shares(&self, prepared: PreparedGameShareTable) {
-        let (prev, next_arc) = {
-            let _guard = self
-                .routes_write_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let prev = self.shares.load_full();
-            let next_arc = Arc::new(prepared.shares);
-            self.shares.store(Arc::clone(&next_arc));
-            (prev, next_arc)
-        };
-        self.cancel_invalidated_sessions(&prev, &next_arc);
-        self.notify_changed();
-    }
-
     /// Removes a listener route by FQDN and immediately cancels all active sessions on it.
     pub fn remove_share(&self, fqdn: &str) {
         let key = fqdn.trim().to_ascii_lowercase();
@@ -902,19 +852,6 @@ impl GameHostServer {
             .reconcile_persistent(specs, self.upstream_policy, &self.dial_guard)
     }
 
-    /// Prepares a complete replacement routing table without mutating live routes.
-    pub fn prepare_listeners(
-        &self,
-        specs: &[(GameListenerSpec, UpstreamPolicy)],
-    ) -> Result<PreparedGameShareTable> {
-        self.registry.prepare_listeners(specs, &self.dial_guard)
-    }
-
-    /// Atomically swaps `prepared` into the live routing table and cancels invalidated sessions.
-    pub fn commit_prepared_shares(&self, prepared: PreparedGameShareTable) {
-        self.registry.commit_prepared_shares(prepared);
-    }
-
     /// Registers or replaces a single persistent `ALPN_GAME` listener route.
     pub fn register_listener(&self, spec: GameListenerSpec) -> Result<()> {
         let reg_id = self.registry.next_reg_id.fetch_add(1, Ordering::Relaxed);
@@ -1045,8 +982,8 @@ impl GameHostServer {
             )));
         };
 
-        // Step 5: Pre-ACL per-(peer, route.scope) registration BEFORE acknowledging bind!
-        let session_guard = match self.acl.register_and_authorize(peer, route.scope).await {
+        // Step 5: Pre-ACL per-peer registration BEFORE acknowledging bind!
+        let session_guard = match self.acl.register_and_authorize(peer).await {
             Ok(g) => g,
             Err(err) => {
                 let _ = ack_send.write_all(&[0x02]).await;
@@ -1112,78 +1049,6 @@ impl GameHostServer {
             target = %route.target,
             "ALPN_GAME direct-only session authorized"
         );
-
-        self.run_game_bridge(
-            conn,
-            route,
-            session_guard.token(),
-            route_session_guard.token(),
-            direct_loss_rx,
-        )
-        .await
-    }
-
-    /// Direct single-share entrypoint enforcing the exact same post-`incoming.await`
-    /// Direct-Path Barrier, `watch_direct_only`, Pre-ACL scope guard, and per-listener
-    /// `allowed_peers` enforcement without requiring a separate bind control stream.
-    pub async fn serve_connection_for_share(
-        self: &Arc<Self>,
-        conn: IrohPeerConnection,
-        share_fqdn: &str,
-    ) -> Result<()> {
-        if conn.alpn() != ALPN_GAME {
-            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"expected ALPN_GAME");
-            return Err(HostdError::Protocol(format!(
-                "expected ALPN_GAME, got {:?}",
-                String::from_utf8_lossy(conn.alpn())
-            )));
-        }
-
-        let peer = Ed25519PublicKey(conn.remote_peer_id());
-        let _conn_guard = self
-            .acl
-            .register_and_authorize_connection(peer, Arc::new(conn.clone()))
-            .await?;
-
-        let key = share_fqdn.trim().to_ascii_lowercase();
-        let Some(route) = self.registry.get_route(&key) else {
-            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"unknown game share");
-            return Err(HostdError::Config(format!("unknown game share {key:?}")));
-        };
-
-        // Pre-ACL registration for route.scope!
-        let session_guard = self.acl.register_and_authorize(peer, route.scope).await?;
-
-        // Per-listener `allowed_peers` enforcement + race-free active session registration (`RT-1`).
-        if !route.allowed_peers.permits(&peer) {
-            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"peer not allowed for listener");
-            return Err(HostdError::Forbidden(format!(
-                "peer {} is not in allowed_peers for game/udp listener {:?}",
-                peer.to_hex(),
-                route.fqdn
-            )));
-        }
-        let route_session_guard = self.registry.register_active_session(route.fqdn.clone(), peer);
-        let still_authorized = self
-            .registry
-            .get_route(&route.fqdn)
-            .is_some_and(|live| live.backend_unchanged(&route) && live.allowed_peers.permits(&peer));
-        if !still_authorized || route_session_guard.token().is_cancelled() {
-            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"peer not allowed for listener");
-            return Err(HostdError::Forbidden(format!(
-                "peer {} authorization revoked for game/udp listener {:?}",
-                peer.to_hex(),
-                route.fqdn
-            )));
-        }
-
-        // Authoritative 5 s Direct-Path Barrier post-incoming.await!
-        enforce_server_direct_only(conn.inner()).await?;
-
-        // Start continuous direct-path watcher!
-        let direct_guard = watch_direct_only(conn.clone().into_inner());
-        let (direct_loss_rx, direct_abort) = direct_guard.into_parts();
-        let _direct_abort_guard = AbortHandleOnDrop(direct_abort);
 
         self.run_game_bridge(
             conn,

@@ -18,15 +18,13 @@ use crate::transport::{BoxFuture, PenId};
 use crate::{NetError, PreflightError, ensure_crypto_provider};
 
 #[test]
-fn pen_endpoint_config_debug_masks_secrets_and_proxy_credentials() {
-    let mut cfg = PenEndpointConfig::new(
+fn pen_endpoint_config_debug_masks_secrets() {
+    let cfg = PenEndpointConfig::new(
         [1u8; 32],
         [0xAA; 32],
         vec![Url::parse("https://relay-1.example.com").unwrap()],
     );
-    cfg.proxy_url = Some(Url::parse("http://hogman:deadbeefsecret@127.0.0.1:41234").unwrap());
     let dbg = format!("{cfg:?}");
-    assert!(!dbg.contains("deadbeefsecret"));
     assert!(!dbg.contains("170, 170"));
     assert!(dbg.contains("<redacted>"));
 }
@@ -512,7 +510,6 @@ async fn cli3_concurrent_activate_and_deactivate_never_leaks_endpoints() {
 #[tokio::test]
 async fn set_alpns_hot_swaps_inbound_acceptance_without_closing_endpoint() {
     use crate::ALPN_WEB;
-    use crate::transport::{PeerConnection, PenTransport};
 
     let pen_id = [0x61; 32];
     let mut host_cfg = PenEndpointConfig::new(pen_id, [0x62; 32], Vec::new());

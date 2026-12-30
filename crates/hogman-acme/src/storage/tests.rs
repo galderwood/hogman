@@ -387,67 +387,6 @@ fn sample_meta(fqdn: &str) -> CertMetadata {
 }
 
 #[test]
-fn legacy_three_file_cache_migrates_to_bundle_and_rejects_torn_pair() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let dir = temp_dir("legacy-migrate");
-    let storage = AcmeStorage::open(&dir).unwrap();
-    let fqdn = "legacy--pen.hogmanpens.example";
-    let cert_dir = storage.cert_dir(fqdn).unwrap();
-
-    let pair_a = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
-    let pair_b = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
-    let meta = sample_meta(fqdn);
-
-    // 1. Torn legacy 3-file cache (cert A + key B) must be treated as a cache miss (Ok(None)).
-    atomic_write_file(&cert_dir.join("cert.pem"), pair_a.cert.pem().as_bytes()).unwrap();
-    atomic_write_file(
-        &cert_dir.join("key.pem"),
-        pair_b.signing_key.serialize_pem().as_bytes(),
-    )
-    .unwrap();
-    atomic_write_file(
-        &cert_dir.join("meta.json"),
-        &serde_json::to_vec_pretty(&meta).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        storage.load_cert(fqdn).unwrap().is_none(),
-        "torn legacy cert/key pair must return cache miss"
-    );
-
-    // 2. Valid legacy 3-file cache loads cleanly, then save_cert_metadata upgrades it
-    //    atomically to bundle.json and removes stale legacy files.
-    atomic_write_file(
-        &cert_dir.join("key.pem"),
-        pair_a.signing_key.serialize_pem().as_bytes(),
-    )
-    .unwrap();
-    let loaded = storage
-        .load_cert(fqdn)
-        .unwrap()
-        .expect("valid legacy 3-file cert must load");
-    assert_eq!(loaded.cert_pem, pair_a.cert.pem());
-    assert_eq!(loaded.key_pem, pair_a.signing_key.serialize_pem());
-
-    let mut updated_meta = meta.clone();
-    updated_meta.ari_next_check_unix = Some(2222);
-    storage.save_cert_metadata(&updated_meta).unwrap();
-
-    assert!(cert_dir.join("bundle.json").exists());
-    for legacy in ["cert.pem", "key.pem", "meta.json"] {
-        assert!(
-            !cert_dir.join(legacy).exists(),
-            "stale legacy {legacy} must be removed once bundle.json is durable"
-        );
-    }
-    let migrated = storage.load_cert(fqdn).unwrap().unwrap();
-    assert_eq!(migrated.cert_pem, pair_a.cert.pem());
-    assert_eq!(migrated.meta.ari_next_check_unix, Some(2222));
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn atomic_write_file_wipes_and_removes_tmp_on_rename_failure() {
     let dir = temp_dir("atomic-fail");
     #[cfg(unix)]
@@ -738,6 +677,66 @@ fn atomic_write_file_create_and_overwrite_succeeds_cross_platform() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec!["account-le.json".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_three_file_cache_fails_closed_and_wipes_legacy_key_pem_on_save_and_gc() {
+    let dir = temp_dir("legacy-key-wipe");
+    let storage = AcmeStorage::open(&dir).unwrap();
+
+    // 1. Legacy 3-file cache without bundle.json must fail closed (Ok(None)).
+    let fqdn = "legacy--pen.hogmanpens.example";
+    let cert_dir = storage.cert_dir(fqdn).unwrap();
+    let meta = sample_meta(fqdn);
+    atomic_write_file(&cert_dir.join("cert.pem"), b"LEGACY_CERT").unwrap();
+    atomic_write_file(&cert_dir.join("key.pem"), b"LEGACY_PRIVATE_KEY_SECRET").unwrap();
+    atomic_write_file(
+        &cert_dir.join("meta.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        storage.load_cert(fqdn).unwrap().is_none(),
+        "legacy 3-file cache must fail closed without bundle.json"
+    );
+
+    // 2. Saving a new bundle.json must wipe & remove stale legacy key.pem/cert.pem/meta.json.
+    storage
+        .save_cert(&StoredCertificate {
+            cert_pem: "FRESH_CERT".into(),
+            key_pem: "FRESH_KEY".into(),
+            meta,
+        })
+        .unwrap();
+    assert!(cert_dir.join("bundle.json").exists());
+    for legacy in ["key.pem", "cert.pem", "meta.json"] {
+        assert!(
+            !cert_dir.join(legacy).exists(),
+            "stale legacy {legacy} must be wiped/removed after bundle.json is durable"
+        );
+    }
+
+    // 3. zero_wipe_private_files_in_dir must wipe leftover legacy key.pem and .key.pem.tmp-*
+    //    files (e.g. during gc_deleted_shares).
+    let gc_fqdn = "gc-legacy--pen.hogmanpens.example";
+    let gc_dir = storage.cert_dir(gc_fqdn).unwrap();
+    atomic_write_file(&gc_dir.join("key.pem"), b"OLD_PRIVATE_KEY_MATERIAL").unwrap();
+    atomic_write_file(&gc_dir.join(".key.pem.tmp-1234-abcd"), b"OLD_TMP_KEY").unwrap();
+    atomic_write_file(&gc_dir.join("cert.pem"), b"PUBLIC_CERT").unwrap();
+
+    zero_wipe_private_files_in_dir(&gc_dir);
+    assert!(!gc_dir.join("key.pem").exists());
+    assert!(!gc_dir.join(".key.pem.tmp-1234-abcd").exists());
+    assert!(
+        gc_dir.join("cert.pem").exists(),
+        "non-private cert.pem should be left to remove_dir_all"
+    );
+
+    let removed = storage.gc_deleted_shares(&HashSet::new()).unwrap();
+    assert!(removed.contains(&gc_fqdn.to_owned()));
+    assert!(!gc_dir.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }

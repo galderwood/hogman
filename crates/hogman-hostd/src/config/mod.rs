@@ -5,7 +5,7 @@
 //!   and `tcp:`/`udp:`/`tcp+udp:` game ports) live exclusively in local `hostd`
 //!   configuration and are NEVER read from or mutated by remote Layer-0/1 logs.
 //! - Every share FQDN is validated against the V2 flattened single-label grammar
-//!   (`<share>--<pen>.<pen-apex>`) and bound strictly to `ShareScope::RootPen`.
+//!   (`<share>--<pen>.<pen-apex>`).
 
 pub mod cert_status;
 mod hostd;
@@ -42,7 +42,7 @@ pub use secret_io::{
 };
 pub use crate::acl::AllowedPeers;
 pub use share::{
-    GAME_PORT_DENYLIST, GAME_PORT_MIN, GameProtocol, ShareConfig, ShareScope, UpstreamTarget,
+    GAME_PORT_DENYLIST, GAME_PORT_MIN, GameProtocol, ShareConfig, UpstreamTarget,
     is_denied_game_port, parse_spki_sha256_pin, validate_upstream_target,
 };
 pub use shares_file::{

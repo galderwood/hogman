@@ -17,7 +17,6 @@ fn validates_share_fqdn_and_scope_consistency() {
 
     let root_ok = ShareConfig {
         fqdn: "app--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
         },
@@ -28,7 +27,6 @@ fn validates_share_fqdn_and_scope_consistency() {
     // 3-part FQDN must fail.
     let mismatch = ShareConfig {
         fqdn: "app--team--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: root_ok.target.clone(),
         direct_only: false,
     };
@@ -37,7 +35,6 @@ fn validates_share_fqdn_and_scope_consistency() {
     // IMDS target in config is rejected immediately.
     let imds_target = ShareConfig {
         fqdn: "app--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
         },
@@ -49,7 +46,6 @@ fn validates_share_fqdn_and_scope_consistency() {
     // and rejects multi-label prefixes before `.p.hogpen.network`.
     let prod_root = ShareConfig {
         fqdn: "share--pen.p.hogpen.network".to_owned(),
-        scope: ShareScope::RootPen,
         target: root_ok.target.clone(),
         direct_only: false,
     };
@@ -57,7 +53,6 @@ fn validates_share_fqdn_and_scope_consistency() {
 
     let prod_multilabel = ShareConfig {
         fqdn: "a.share--pen.p.hogpen.network".to_owned(),
-        scope: ShareScope::RootPen,
         target: root_ok.target,
         direct_only: false,
     };
@@ -307,7 +302,6 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
     // UnixSocket target passes in sealed sidecar mode.
     cfg.shares = vec![ShareConfig {
         fqdn: "notes--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::UnixSocket {
             path: PathBuf::from("/run/hogman-in/app.sock"),
             access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
@@ -332,7 +326,6 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
     ] {
         cfg.shares = vec![ShareConfig {
             fqdn: "bad--mypen.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
             target: bad_target,
             direct_only: false,
         }];
@@ -1423,7 +1416,6 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
     wrong_share_slug.pen_slug_binding = None;
     wrong_share_slug.shares.push(ShareConfig {
         fqdn: "app--other-k7m2.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
         },

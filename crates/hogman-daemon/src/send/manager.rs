@@ -25,7 +25,6 @@ use hogman_net::send::{
     DeclineReason, OfferDecision, SEND_CLOSE_CODE_CANCELLED, SEND_CLOSE_CODE_DISABLED,
     SEND_CLOSE_CODE_REVOKED, TransferOffer, derive_send_resume_key, promote_send_receive_window,
 };
-use hogman_net::transport::PeerConnection;
 
 use crate::daemon::{DaemonEvent, DaemonEventBus, InboundSendContext, SendConnectionHandler};
 

@@ -1811,7 +1811,6 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "socket2",
- "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

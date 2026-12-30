@@ -7153,7 +7153,7 @@ mod tests {
     async fn v0215_cli_approve_member_restore_warning_confirmation_cancel_expiry_and_exhausted() {
         Box::pin(async {
             use crate::ops::{
-                cancel_restore_member, kick_devices, restore_member, upgrade_pen_format,
+                cancel_restore_member, kick_devices, publish_directory, restore_member,
             };
             use crate::state::PendingMemberRestore;
             use hogman_dag::MAX_RETIRED_HANDLES;
@@ -7161,11 +7161,16 @@ mod tests {
             let fx = setup_local_pen_fixture().await;
             let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
-            // Upgrade fixture pen to Phase-B.
+            // Enable Phase-B identity on the fixture pen's initial owner profile.
             {
                 let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
                 let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
-                upgrade_pen_format(&mut o_store, &o_kc, "farm", false, true)
+                let gid = o_store.find_by_slug("farm").unwrap().group_id;
+                let mut dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+                for profile in dir.members.values_mut() {
+                    profile.member_id = Some([0x01; 16]);
+                }
+                publish_directory(&mut o_store, &o_kc, "farm", dir, false, true)
                     .await
                     .unwrap();
             }

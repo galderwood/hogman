@@ -13,7 +13,7 @@ use super::controller::AclController;
 use super::identity::{PeerIdentityMap, filter_peer_identities_for_state};
 use super::push::MAX_LOG_PUSH_FRAME_BYTES;
 use super::session::{
-    AclScope, ApplyOutcome, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    ApplyOutcome, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
     HOSTD_CLOSE_CODE_REVOKED,
 };
 use crate::{HostdError, Result};
@@ -614,19 +614,10 @@ impl AclController {
     /// AND closes EVERY active `iroh::Connection` held by `peer`.
     fn enforce_root_pen_kick(&self, peer: &Ed25519PublicKey) {
         let mut cancelled_sessions = 0usize;
-        let matching_keys: Vec<(Ed25519PublicKey, AclScope)> = self
-            .sessions
-            .iter()
-            .filter(|entry| entry.key().0 == *peer)
-            .map(|entry| *entry.key())
-            .collect();
-
-        for key in matching_keys {
-            if let Some(bucket) = self.sessions.get(&key) {
-                for entry in bucket.iter() {
-                    entry.value().cancel_and_abort();
-                    cancelled_sessions += 1;
-                }
+        if let Some(bucket) = self.sessions.get(peer) {
+            for entry in bucket.iter() {
+                entry.value().cancel_and_abort();
+                cancelled_sessions += 1;
             }
         }
 

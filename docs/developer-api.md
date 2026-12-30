@@ -60,7 +60,7 @@ Headers injected on loopback and Unix-socket web upstreams:
 
 Layer-1 Phase-B fail-closed rules:
 
-- `X-Hogman-Handle` and `X-Hogman-Member-Id` are injected **strictly together** by the unified `hogman daemon` only when `member_ids_active == true` for the pen (enabled automatically on new v0.2.15+ pens, or after `hogman pen upgrade-format` on older pens) and the active device has a verified handle and non-zero `member_id`.
+- `X-Hogman-Handle` and `X-Hogman-Member-Id` are injected **strictly together** by the unified `hogman daemon` only when `member_ids_active == true` for the pen (enabled automatically on new v0.2.15+ pens) and the active device has a verified handle and non-zero `member_id`.
 - Pre-upgrade pens and GMK-free standalone/sealed `hogman-hostd` sidecars omit both `X-Hogman-Handle` and `X-Hogman-Member-Id` fail-closed while preserving the three Layer-0 headers.
 - Key application accounts on `X-Hogman-Member-Id` rather than `X-Hogman-Handle` when you want accounts to survive member handle renames (`X-Hogman-Member-Id` stays constant across device adds/replaces and renames, and retired handles cannot be reused without explicit `hogman member restore`).
 - **Local-process spoofing boundary on loopback TCP:** any local process on the same host can connect directly to `127.0.0.1` / `[::1]` and send forged `X-Hogman-*` headers bypassing `hogman-hostd`. Backends that trust `X-Hogman-*` headers must listen **only** on loopback or a `0600` Unix domain socket (never `0.0.0.0`), and should prefer a `0600` owner-only Unix socket inside a `0700` directory on multi-user machines (the same trust-boundary principle as `E2` for `ALPN_STREAM` listeners).

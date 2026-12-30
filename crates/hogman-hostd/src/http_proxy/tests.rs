@@ -459,7 +459,7 @@ fn peer_semaphores_prune_back_to_zero_across_50_peers_and_h2_limit_is_wired() {
 
 #[test]
 fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
     use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
     use crate::ssrf::DialGuard;
 
@@ -477,7 +477,6 @@ fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
 
     let evil_share = ShareConfig {
         fqdn: "sock--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::UnixSocket {
             path: state_dir.join("daemon.sock"),
             access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
@@ -847,7 +846,7 @@ async fn direct_only_unknown_path_returns_503_h1_and_h2_without_reading_body_or_
 
     use super::path_ctx::WebStreamPathContext;
     use crate::acl::HOSTD_CLOSE_CODE_REVOKED;
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -864,7 +863,6 @@ async fn direct_only_unknown_path_returns_503_h1_and_h2_without_reading_body_or_
     proxy
         .register_share(&ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -1076,7 +1074,7 @@ async fn direct_only_relayed_wait_does_not_starve_permit_and_always_direct_succe
 
     use super::path_ctx::{WebConnectionPathContext, WebStreamPathContext};
     use crate::acl::HOSTD_CLOSE_CODE_REVOKED;
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -1101,7 +1099,6 @@ async fn direct_only_relayed_wait_does_not_starve_permit_and_always_direct_succe
     proxy
         .register_share(&ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -1216,7 +1213,7 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
 
     use super::path_ctx::{WebConnectionPathContext, WebStreamPathContext};
     use crate::acl::{HOSTD_CLOSE_CODE_DIRECT_LOST, HOSTD_CLOSE_CODE_REVOKED};
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -1247,7 +1244,6 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
         .replace_shares(&[
             ShareConfig {
                 fqdn: direct_http_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(direct_up),
                 },
@@ -1255,7 +1251,6 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
             },
             ShareConfig {
                 fqdn: direct_ws_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(ws_up),
                 },
@@ -1263,7 +1258,6 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
             },
             ShareConfig {
                 fqdn: sibling_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(sib_up),
                 },
@@ -1534,7 +1528,7 @@ async fn share_route_key_noop_reload_carries_over_route_cancel_and_invalidation_
     use rustls_pki_types::ServerName;
     use tokio_util::sync::CancellationToken;
 
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -1558,7 +1552,6 @@ async fn share_route_key_noop_reload_carries_over_route_cancel_and_invalidation_
 
     let http_cfg = ShareConfig {
         fqdn: http_fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: loopback_http_url(http_up),
         },
@@ -1566,7 +1559,6 @@ async fn share_route_key_noop_reload_carries_over_route_cancel_and_invalidation_
     };
     let ws_cfg = ShareConfig {
         fqdn: ws_fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: loopback_http_url(ws_up),
         },
@@ -1718,7 +1710,7 @@ async fn folder_recreate_at_same_path_invalidates_route_key_replaces_dir_and_can
     use rustls_pki_types::ServerName;
     use tokio_util::sync::CancellationToken;
 
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
 
     hogman_net::ensure_crypto_provider();
     let base = std::env::temp_dir().join(format!(
@@ -1748,7 +1740,6 @@ async fn folder_recreate_at_same_path_invalidates_route_key_replaces_dir_and_can
 
     let folder_cfg = ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::StaticFolder {
             root_dir: folder_path.clone(),
         },
@@ -1825,7 +1816,7 @@ async fn folder_recreate_at_same_path_invalidates_route_key_replaces_dir_and_can
 #[cfg(unix)]
 #[test]
 fn share_route_key_ca_pem_rotation_invalidates_route_cancel() {
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
 
     hogman_net::ensure_crypto_provider();
     let acl = make_unit_proxy_acl();
@@ -1841,7 +1832,6 @@ fn share_route_key_ca_pem_rotation_invalidates_route_cancel() {
     let fqdn = "tlsapp--mypen.pens.example";
     let mut cfg = ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Https {
             url: url::Url::parse("https://127.0.0.1:8443").unwrap(),
             tls_pin: Some(format!("sha256:{}", "11".repeat(32))),
@@ -1869,7 +1859,7 @@ fn share_route_key_ca_pem_rotation_invalidates_route_cancel() {
 
 #[test]
 fn share_route_key_forwarded_headers_toggle_invalidates_route_cancel() {
-    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::config::{ShareConfig, UpstreamTarget};
     use crate::ssrf::UpstreamPolicy;
 
     hogman_net::ensure_crypto_provider();
@@ -1892,7 +1882,6 @@ fn share_route_key_forwarded_headers_toggle_invalidates_route_cancel() {
     let fqdn = "app--mypen.pens.example";
     let loopback_cfg = ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
         },
@@ -1914,7 +1903,6 @@ fn share_route_key_forwarded_headers_toggle_invalidates_route_cancel() {
     // Switching upstream from loopback to LAN disables inject_identity_headers and cancels old route_cancel!
     let lan_cfg = ShareConfig {
         fqdn: fqdn.to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: url::Url::parse("http://192.168.1.50:8080").unwrap(),
         },

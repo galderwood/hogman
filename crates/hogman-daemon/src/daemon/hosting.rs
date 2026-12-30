@@ -36,7 +36,6 @@ use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy, unmap_ip};
 use hogman_hostd::stream_host::StreamServiceSpec;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
-use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
 use crate::ops::{self, ResolvedShareRoute};
@@ -1470,7 +1469,7 @@ impl DaemonInner {
 
         // Case A: Embedded HostdServer is already running (AuthorityState already pushed above)
         // — reconcile PeerIdentityMap on directory-only refreshes (`same_head == true` after
-        // `member rename`, `pen upgrade-format`, `member restore`), ALPNs, and pen admission.
+        // `member rename`, `member restore`), ALPNs, and pen admission.
         if let Some(hostd) = existing_server {
             let desired_identities = build_peer_identity_map(&state, rec.directory.as_ref());
             if *hostd.acl().peer_identities_snapshot() != desired_identities {

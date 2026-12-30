@@ -39,7 +39,6 @@ use hogman_net::send::{
     connect_send_direct_with_budget, validate_manifest_entries, validate_send_root_name,
     validate_send_segment, verified_prefix_len_bytes, write_cbor_frame,
 };
-use hogman_net::transport::PeerConnection;
 use hogman_net::NetError;
 
 use crate::daemon::{DaemonEvent, DaemonEventBus};

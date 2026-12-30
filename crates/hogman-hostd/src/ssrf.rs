@@ -805,12 +805,6 @@ fn is_forbidden_run_user_socket_path(cand: &Path) -> bool {
         && matches!(sub_seg, "systemd" | "bus" | "gnupg")
 }
 
-/// Scope of an authenticated share request used when injecting identity headers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum IdentityScope {
-    RootPen,
-}
-
 /// Validates a target hostname string before DNS resolution, rejecting cloud
 /// metadata hostnames and malformed values unconditionally.
 pub fn validate_upstream_hostname(host: &str) -> Result<()> {
@@ -1024,7 +1018,6 @@ pub fn strip_untrusted_ingress_headers(headers: &mut HeaderMap) {
 pub fn sanitize_and_inject_identity_headers(
     headers: &mut HeaderMap,
     peer_pubkey: &Ed25519PublicKey,
-    scope: IdentityScope,
     share_fqdn: &str,
     inject_identity: bool,
     peer_identity: Option<&crate::acl::PeerIdentityView>,
@@ -1040,12 +1033,10 @@ pub fn sanitize_and_inject_identity_headers(
         headers.insert(HeaderName::from_static("x-hogman-peer-id"), val);
     }
 
-    let scope_str = match scope {
-        IdentityScope::RootPen => "root",
-    };
-    if let Ok(val) = HeaderValue::from_str(scope_str) {
-        headers.insert(HeaderName::from_static("x-hogman-scope"), val);
-    }
+    headers.insert(
+        HeaderName::from_static("x-hogman-scope"),
+        HeaderValue::from_static("root"),
+    );
 
     if let Ok(val) = HeaderValue::from_str(share_fqdn) {
         headers.insert(HeaderName::from_static("x-hogman-share"), val);
@@ -1137,7 +1128,6 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut disabled_headers,
             &peer,
-            IdentityScope::RootPen,
             "app--mypen.pens.example",
             false,
             None,
@@ -1154,7 +1144,6 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut headers,
             &peer,
-            IdentityScope::RootPen,
             "app--mypen.pens.example",
             true,
             None,
@@ -1210,7 +1199,6 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut disabled,
             &peer,
-            IdentityScope::RootPen,
             "app--mypen.pens.example",
             false,
             Some(&valid_view),
@@ -1226,7 +1214,6 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut enabled,
             &peer,
-            IdentityScope::RootPen,
             "app--mypen.pens.example",
             true,
             Some(&valid_view),
@@ -1254,7 +1241,6 @@ mod tests {
             sanitize_and_inject_identity_headers(
                 &mut h,
                 &peer,
-                IdentityScope::RootPen,
                 "app--mypen.pens.example",
                 true,
                 Some(&invalid_view),
@@ -1326,7 +1312,6 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut headers,
             &peer,
-            IdentityScope::RootPen,
             "grafana--mypen.pens.example",
             false,
             None,
@@ -1408,7 +1393,6 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut enabled,
             &peer,
-            IdentityScope::RootPen,
             verified_fqdn,
             false,
             None,
@@ -1450,7 +1434,6 @@ mod tests {
         sanitize_and_inject_identity_headers(
             &mut disabled,
             &peer,
-            IdentityScope::RootPen,
             verified_fqdn,
             false,
             None,

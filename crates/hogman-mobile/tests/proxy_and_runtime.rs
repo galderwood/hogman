@@ -24,7 +24,7 @@ use hogman_dag::{
 };
 use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig, RevocationAction};
 use hogman_net::preamble::WebStreamPreamble;
-use hogman_net::transport::{BoxFuture, PeerConnection, PenTransport};
+use hogman_net::transport::BoxFuture;
 use hogman_net::{NetError, ensure_crypto_provider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

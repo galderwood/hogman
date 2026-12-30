@@ -145,15 +145,6 @@ pub(super) const MAX_RETRY_STATE_BYTES: u64 = 512 * 1024;
 /// Maximum size accepted for `certs/<fqdn>/bundle.json` (`2 MiB`).
 pub(super) const MAX_CERT_BUNDLE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum size accepted for legacy `certs/<fqdn>/cert.pem` (`1 MiB`).
-pub(super) const MAX_LEGACY_CERT_PEM_BYTES: u64 = 1024 * 1024;
-
-/// Maximum size accepted for legacy `certs/<fqdn>/key.pem` (`64 KiB`).
-pub(super) const MAX_LEGACY_KEY_PEM_BYTES: u64 = 64 * 1024;
-
-/// Maximum size accepted for legacy `certs/<fqdn>/meta.json` (`64 KiB`).
-pub(super) const MAX_LEGACY_META_BYTES: u64 = 64 * 1024;
-
 /// Maximum size accepted for exclusive lockfile metadata (`4 KiB`).
 pub(super) const MAX_LOCK_FILE_BYTES: u64 = 4 * 1024;
 

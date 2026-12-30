@@ -34,7 +34,7 @@ use super::stream::{
 };
 use super::tls::{ShareCertResolver, build_tls_acceptor, build_upstream_tls_connector};
 use crate::acl::{
-    AclController, AclScope, HOSTD_CLOSE_CODE_DIRECT_LOST, HOSTD_CLOSE_CODE_REVOKED,
+    AclController, HOSTD_CLOSE_CODE_DIRECT_LOST, HOSTD_CLOSE_CODE_REVOKED,
     SessionCancellationGuard,
 };
 use crate::config::{
@@ -129,7 +129,6 @@ pub(crate) struct ShareRouteKey {
 pub(super) struct ShareRoute {
     pub(super) fqdn: String,
     pub(crate) route_key: ShareRouteKey,
-    pub(super) scope: AclScope,
     pub(super) backend: PreparedBackend,
     pub(super) upstream_policy: UpstreamPolicy,
     /// Opinionated `v0.2.15` web identity injection: `true` automatically for loopback
@@ -332,7 +331,6 @@ impl HttpProxyServer {
         folder_policy: &crate::config::TargetValidationPolicy,
     ) -> Result<Option<(String, Arc<ShareRoute>)>> {
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
-        let scope = AclScope::from(&share.scope);
 
         let (backend, inject_identity_headers, folder_root_identity) = match &share.target {
             UpstreamTarget::Http { url } => {
@@ -413,7 +411,6 @@ impl HttpProxyServer {
         let route = Arc::new(ShareRoute {
             fqdn: fqdn.clone(),
             route_key,
-            scope,
             backend,
             upstream_policy,
             inject_identity_headers,
@@ -852,22 +849,8 @@ impl HttpProxyServer {
 
         let norm_target = stream_target_fqdn.trim().to_ascii_lowercase();
 
-        // Pre-ACL check for Root-Pen / known target scope BEFORE spending TLS CPU if already revoked!
-        // Note: if the route exists for norm_target, register with its exact scope right now
-        // (and if stream_target != SNI, Triple-Lock will still return 421 cleanly!).
-        let initial_scope = self
-            .routes
-            .load()
-            .get(&norm_target)
-            .map(|r| r.scope)
-            .unwrap_or(AclScope::RootPen);
-
-        // CRITICAL: Register per-(peer, scope) CancellationToken BEFORE checking ACL!
-        let session_guard = match self
-            .acl
-            .register_and_authorize(peer_pubkey, initial_scope)
-            .await
-        {
+        // CRITICAL: Register per-peer CancellationToken BEFORE checking ACL!
+        let session_guard = match self.acl.register_and_authorize(peer_pubkey).await {
             Ok(g) => Arc::new(g),
             Err(err) => {
                 stream_cancel.cancel();
@@ -1154,21 +1137,7 @@ impl HttpProxyServer {
             return hardened_text_response(StatusCode::NOT_FOUND, "share not found\n");
         };
 
-        // 4. Ensure session_guard matches this exact route's ACL scope (defense-in-depth).
-        let req_guard = if session_guard.scope() == route.scope {
-            session_guard
-        } else {
-            match self
-                .acl
-                .register_and_authorize(session_guard.peer(), route.scope)
-                .await
-            {
-                Ok(g) => Arc::new(g),
-                Err(_) => {
-                    return hardened_text_response(StatusCode::FORBIDDEN, "forbidden\n");
-                }
-            }
-        };
+        let req_guard = session_guard;
         let req_cancel = req_guard.token();
         if req_cancel.is_cancelled() {
             return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");

@@ -13,8 +13,7 @@ use hogman_net::NetError;
 use hogman_net::endpoint::{CaRootMode, PenEndpointConfig, PenEndpointManager, RevocationVerifier};
 use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{
-    BoxFuture, IrohPeerConnection, NetRecvStream, NetSendStream, PeerConnection, PeerEndpointAddr,
-    PeerId, PenId, PenTransport,
+    BoxFuture, IrohPeerConnection, NetRecvStream, NetSendStream, PeerEndpointAddr, PeerId, PenId,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;

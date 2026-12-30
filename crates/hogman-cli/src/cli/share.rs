@@ -15,13 +15,12 @@ use hogman_dag::names::ShareLabel;
 use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
     InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishHostdSharesOutcome,
-    PublishHostdSharesRequest, PublishShareTarget, ShareCertStatus, add_share, assign_share,
+    PublishHostdSharesRequest, PublishShareTarget, ShareCertStatus, assign_share,
     compute_retry_wait_minutes, default_acme_ns1_for_init_config, default_cert_status_path,
     default_shares_file_path, init_hostd_config, list_effective_shares, list_shares,
     load_cert_status_file_optional, parse_pen_target, poll_share_cert_status, publish_host_share,
-    publish_hostd_shares, remove_host_share, remove_share, resolve_pen, unix_now_secs,
+    publish_hostd_shares, remove_host_share, resolve_pen, unix_now_secs,
 };
-use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{
     ClientStore, SessionDeviceKeychains, canonical_share_scope_key, open_device_keychains,
     open_hot_keychain,
@@ -400,138 +399,6 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 );
             } else {
                 println!("{url}");
-            }
-            Ok(())
-        }
-        ShareCommand::Pac {
-            pen,
-            port,
-            apex,
-            no_fail_closed,
-        } => {
-            crate::dev_guard::reject_prod_domain_in_dev_client("apex", &apex)?;
-            let entry = PacPenEntry::new(pen, apex, port)?;
-            let script = generate_static_pac(&[entry], !no_fail_closed)?;
-            print!("{script}");
-            Ok(())
-        }
-        ShareCommand::Add {
-            pen,
-            share,
-            host_pubkey,
-            display_name,
-            grant_id,
-            offline,
-        } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            if let Ok(rec) = resolve_pen(&store, &pen) {
-                let gid = rec.group_id;
-                let pw_source = super::owner_unlock::PasswordSource::from_cli(
-                    ctx.password_file.as_deref(),
-                    ctx.json,
-                );
-                super::owner_unlock::reconcile_and_unlock_pen_record(
-                    &mut store,
-                    &keychain,
-                    gid,
-                    true,
-                    &pw_source,
-                )?;
-            }
-            let out = add_share(
-                &mut store,
-                &keychain,
-                &pen,
-                &share,
-                &host_pubkey,
-                display_name,
-                grant_id,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if ctx.verbose {
-                println!(
-                    "Added share '{}' ({}) hosted by {} (dir_seq={}, registry_synced={}).",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.url),
-                    out.host_pubkey.to_hex(),
-                    out.dir_seq,
-                    out.registry_synced,
-                );
-            } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                println!(
-                    "Added share '{}' ({}) hosted by [{}]{offline_note}.",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.url),
-                    super::style::short_hex_fingerprint(&out.host_pubkey.to_hex()),
-                );
-            }
-            Ok(())
-        }
-        ShareCommand::Remove {
-            pen,
-            share,
-            offline,
-        } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            if let Ok(rec) = resolve_pen(&store, &pen) {
-                let gid = rec.group_id;
-                let pw_source = super::owner_unlock::PasswordSource::from_cli(
-                    ctx.password_file.as_deref(),
-                    ctx.json,
-                );
-                super::owner_unlock::reconcile_and_unlock_pen_record(
-                    &mut store,
-                    &keychain,
-                    gid,
-                    true,
-                    &pw_source,
-                )?;
-            }
-            let out = remove_share(
-                &mut store,
-                &keychain,
-                &pen,
-                &share,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if ctx.verbose {
-                println!(
-                    "Removed share '{}' ({}) from pen '{}' (dir_seq={}, registry_synced={}).",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.fqdn),
-                    sanitize_cli_display(&out.pen_slug),
-                    out.dir_seq,
-                    out.registry_synced,
-                );
-            } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                println!(
-                    "Removed share '{}' ({}) from pen '{}'{offline_note}.",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.fqdn),
-                    sanitize_cli_display(&out.pen_slug),
-                );
             }
             Ok(())
         }

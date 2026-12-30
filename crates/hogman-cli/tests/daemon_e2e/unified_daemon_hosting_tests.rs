@@ -46,13 +46,12 @@ use hogman_cli::ops::{
 use hogman_cli::state::{ClientStore, HotKeySlot, HotKeychainStore, open_device_keychains, open_hot_keychain_readonly};
 use hogman_dag::{ALPN_GAME, ALPN_WEB, GroupId};
 use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
-use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::ssrf::UpstreamPolicy;
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::PenTransport;
 
 const TEST_APEX: &str = "p.hogman-test.jp.net";
 
@@ -1586,7 +1585,6 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: format!("sock--laterpen.{TEST_APEX}"),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
@@ -2401,7 +2399,6 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
     hostd
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse(&format!("http://{backend_addr}")).unwrap(),
             },
@@ -2898,7 +2895,6 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
     use hogman_cli::state::{KeychainSlot, KeychainStore, PenLifecycleStatus};
     use hogman_dag::{LogOp, PROTOCOL_VERSION, SetDeviceHostOp, SigAlg, UnsignedLogEntry};
     use hogman_hostd::acl::{LogPushItem, send_direct_log_push};
-    use hogman_net::transport::PeerConnection;
 
     let tmp = TempDirGuard::new("p2-3-equiv-push");
     let host_dir = tmp.path().join("host");

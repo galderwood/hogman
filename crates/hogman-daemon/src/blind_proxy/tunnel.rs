@@ -16,9 +16,7 @@ use hogman_dag::ALPN_WEB;
 use hogman_dag::names::ShareLabel;
 use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::preamble::WebStreamPreamble;
-use hogman_net::transport::{
-    NetRecvStream, NetSendStream, PeerConnection, PeerEndpointAddr, PenTransport,
-};
+use hogman_net::transport::{NetRecvStream, NetSendStream, PeerEndpointAddr};
 
 use super::{BlindProxyError, MAX_CLIENT_HELLO_BYTES, MAX_CLIENT_HELLO_RECORDS};
 

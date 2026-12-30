@@ -81,9 +81,13 @@ pub const PREFIX_CHAIN_DOMAIN: &[u8] = b"hogman-v2-prefix-chain/v1";
 pub const REVOCATION_ACK_DOMAIN: &[u8] = b"hogman-v2-revocation-ack";
 
 /// Domain separator for V2 `GroupID`-bound billing proofs.
+///
+/// Used by hogman-ops production billing (hogman-registry / hogman-signup).
 pub const PAYMENT_PROOF_V2_DOMAIN: &[u8] = b"hogman-payment-proof-v2";
 
 /// Domain separator for V2 `GroupID`-bound cancellation proofs.
+///
+/// Used by hogman-ops production billing (hogman-registry / hogman-signup).
 pub const CANCEL_CONFIRMED_V2_DOMAIN: &[u8] = b"hogman-cancel-confirmed/v2";
 
 /// Grace period (in seconds) between `DeletePen` and final irreversible deletion (72 hours).
@@ -203,8 +207,7 @@ pub use crate::crypto::{
     derive_pen_transport_key, encrypt_and_sign_host_shares, encrypt_directory,
     encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,
     is_safe_device_name_display, normalize_and_validate_device_name,
-    pad_to_buckets, propose_default_device_name_from_hostname,
-    sanitize_default_device_name_from_hostname, sanitize_device_name_for_render,
+    pad_to_buckets, propose_default_device_name_from_hostname, sanitize_device_name_for_render,
     sign_device_pop, unpad_from_buckets, unwrap_gmk, validate_directory_display_str,
     validate_mlkem_ek, validate_relay_url, validate_x25519_public_key,
     verify_and_decrypt_host_shares, verify_device_pop, wrap_gmk,

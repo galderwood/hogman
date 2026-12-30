@@ -371,7 +371,6 @@ pub async fn connect_stream_relayed_with_timeout(
 mod tests {
     use super::*;
     use crate::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-    use crate::transport::PenTransport;
 
     async fn bind_loopback_endpoint(
         pen_id: [u8; 32],

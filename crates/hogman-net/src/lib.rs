@@ -1,7 +1,7 @@
-//! Transport abstraction layer over `iroh` and `noq` for Hogman V2:
-//! lazy per-active-pen `iroh::Endpoint` lifecycle, authenticated loopback
-//! `CONNECT`-only corporate proxy forwarder, authoritative relay-URL sync,
-//! and dedicated `ALPN_GAME` direct-only barrier + 6-byte UDP framer.
+//! Transport layer over `iroh` and `noq` for Hogman V2:
+//! lazy per-active-pen `iroh::Endpoint` lifecycle, relay preflight diagnostics,
+//! authoritative relay-URL sync, and dedicated `ALPN_GAME` direct-only barrier +
+//! 6-byte UDP framer.
 
 #![forbid(unsafe_code)]
 
@@ -14,7 +14,6 @@ pub mod cert_status;
 pub mod endpoint;
 pub mod game;
 pub mod preamble;
-pub mod proxy;
 pub mod send;
 pub mod stream;
 pub mod target_validation;
@@ -109,9 +108,6 @@ pub enum NetError {
 
     #[error("relay policy rejected configuration: {0}")]
     RelayPolicy(String),
-
-    #[error("proxy forwarder error: {0}")]
-    Proxy(String),
 
     #[error("endpoint error: {0}")]
     Endpoint(String),

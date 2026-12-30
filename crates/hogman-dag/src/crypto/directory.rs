@@ -425,22 +425,6 @@ pub fn propose_default_device_name_from_hostname(raw: &str) -> DefaultDeviceName
     }
 }
 
-/// Strictly converts an OS hostname into a valid default device name
-/// (`^[a-z0-9][a-z0-9-]{0,31}$`), failing closed with [`DagError::InvalidName`] when the
-/// cleaned slug exceeds [`MAX_DEVICE_NAME_LEN`] (NEVER silently truncates, `D-56`) or is empty.
-pub fn sanitize_default_device_name_from_hostname(raw: &str) -> Result<String> {
-    match propose_default_device_name_from_hostname(raw) {
-        DefaultDeviceNameProposal::Valid(slug) => Ok(slug),
-        DefaultDeviceNameProposal::TooLong(full_slug) => Err(DagError::InvalidName(format!(
-            "derived default device name {full_slug:?} exceeds maximum length of {MAX_DEVICE_NAME_LEN} characters (got {})",
-            full_slug.len()
-        ))),
-        DefaultDeviceNameProposal::Empty => Err(DagError::InvalidName(
-            "hostname contains no valid ASCII alphanumeric characters for a device name".to_owned(),
-        )),
-    }
-}
-
 /// Returns `true` iff `s` is strictly printable ASCII (`0x20..=0x7E`), contains zero
 /// forbidden control/ANSI/BiDi/zero-width/non-ASCII characters, and is at most
 /// [`MAX_DIRECTORY_DISPLAY_LEN`] bytes.

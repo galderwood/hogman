@@ -143,6 +143,7 @@ jobs:
           set -euo pipefail
           python3 -IB deploy/check-workflows.py .github/workflows
           bash deploy/test-release-ci-gate.sh
+          python3 -IB deploy/test_affected_crates.py
       - name: Test V2 installers and pinned key parity
         run: |
           set -euo pipefail
@@ -155,10 +156,28 @@ jobs:
     if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_rust != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Install Linux fast linker (lld + clang) and pinned cargo-nextest (RT-4, RT-14)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends lld clang >/dev/null
+          NEXTEST_VER="0.9.155"
+          NEXTEST_SHA256="57a03a92e0777006803c182d1008645f63970ee1a6ccba205f06ae9971d3ded3"
+          NEXTEST_URL="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VER}/cargo-nextest-${NEXTEST_VER}-x86_64-unknown-linux-gnu.tar.gz"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "$NEXTEST_URL" -o "$tmp_dir/nextest.tar.gz"
+          echo "${NEXTEST_SHA256}  ${tmp_dir}/nextest.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          tar -xzf "$tmp_dir/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
+          cargo nextest --version
       - name: Verify pinned Rust toolchain and clippy
         run: |
           set -euo pipefail
@@ -176,9 +195,10 @@ jobs:
           key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Enforce S1 crate boundary (hogman-hostd must not depend on hogman-cli)
+      - name: Enforce S1 crate boundary and RT-12a dev-client feature isolation
         run: |
           set -euo pipefail
+          python3 -I deploy/affected-crates.py --check-dev-client-isolation
           cargo test -p hogman-hostd --test embedded_hostd_tests --locked s1_crate_boundary
           tree_out="$(cargo tree -p hogman-hostd --locked --edges normal,build --prefix none -f "{p}")"
           [ -n "$tree_out" ] || { echo "S1 check: cargo tree produced empty output" >&2; exit 1; }
@@ -186,10 +206,39 @@ jobs:
             echo "S1 crate-boundary violation: hogman-hostd depends on hogman-cli" >&2
             exit 1
           fi
-      - name: Clippy (workspace, all targets)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test (workspace)
-        run: cargo test --workspace --locked
+      - name: Select Rust crate scope (fail-closed; always --workspace on main/schedule/dispatch)
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || '' }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "$BASE" ] && [ "$BASE_REF" != "main" ]; then
+            sel_json="$(python3 -I deploy/affected-crates.py --commits-only --base "$BASE" --head "$TIP" --format json)"
+            echo "affected-crates decision: $sel_json"
+            scope_args="$(python3 -I deploy/affected-crates.py --commits-only --base "$BASE" --head "$TIP" --format args)"
+            [ -n "$scope_args" ] || scope_args="--workspace"
+          else
+            echo "affected-crates decision: full --workspace (event=${GITHUB_EVENT_NAME:-unknown}, base_ref=${BASE_REF:-none})"
+            scope_args="--workspace"
+          fi
+          echo "args=$scope_args" >> "$GITHUB_OUTPUT"
+      - name: Clippy (all targets)
+        env:
+          SCOPE_ARGS: ${{ steps.scope.outputs.args }}
+        run: |
+          set -euo pipefail
+          read -r -a scope <<< "$SCOPE_ARGS"
+          cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings
+      - name: Test (cargo-nextest, retries=0, no-tests=fail + doctests)
+        env:
+          SCOPE_ARGS: ${{ steps.scope.outputs.args }}
+        run: |
+          set -euo pipefail
+          read -r -a scope <<< "$SCOPE_ARGS"
+          cargo nextest run "${scope[@]}" --locked --retries 0 --no-tests=fail
+          cargo test "${scope[@]}" --doc --locked
 
   windows-smoke:
     name: windows smoke (config, acl, cli)
@@ -226,6 +275,16 @@ jobs:
           key: rust-win-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-win-v2-${{ runner.os }}-${{ runner.arch }}-
+      - name: Test Windows crate libraries (win-proc, hostd, net)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -p hogman-win-proc --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-hostd --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-net --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test Windows config and ACL checks (pwsh)
         shell: pwsh
         run: |

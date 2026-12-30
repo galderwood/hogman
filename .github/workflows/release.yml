@@ -190,6 +190,7 @@ jobs:
           rustup show active-toolchain
           rustup target add "$TARGET"
           rustc --version
+          python3 -I deploy/affected-crates.py --check-dev-client-isolation
           cargo build --release --locked --target "$TARGET" \
             -p hogman-cli --bin hogman
           out="$RUNNER_TEMP/dist"
@@ -201,6 +202,10 @@ jobs:
             got="$("$dst" --version)"
             echo "$got"
             grep -qF "$VER" <<<"$got" || { echo "$dst --version mismatch: $got (want $VER)" >&2; exit 1; }
+            if grep -qiE 'dev-client|hogman-dev|-dev\b' <<<"$got"; then
+              echo "RT-12b violation: release binary unexpectedly built with dev-client feature: $got" >&2
+              exit 1
+            fi
             got_hostd="$("$dst" hostd --version)"
             echo "$got_hostd"
             grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
@@ -241,6 +246,10 @@ jobs:
           got="$("$dst" --version)"
           echo "$got"
           grep -qF "$VER" <<<"$got" || { echo "$dst --version mismatch: $got (want $VER)" >&2; exit 1; }
+          if grep -qiE 'dev-client|hogman-dev|-dev\b' <<<"$got"; then
+            echo "RT-12b violation: release binary unexpectedly built with dev-client feature: $got" >&2
+            exit 1
+          fi
           got_hostd="$("$dst" hostd --version)"
           echo "$got_hostd"
           grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
@@ -279,6 +288,9 @@ jobs:
           Write-Output $got
           if ($got -notmatch [regex]::Escape($env:VER)) {
             throw "$dst --version mismatch: $got (want $($env:VER))"
+          }
+          if ($got -match '(?i)dev-client|hogman-dev|-dev\b') {
+            throw "RT-12b violation: release binary unexpectedly built with dev-client feature: $got"
           }
           $gotHostd = & $dst hostd --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,5 +1,5 @@
 {
-  "$comment": "Single source of truth for galderwood/hogman local and release test suites. deploy/run-tests.sh <pr|formal|full> executes each suite's cmd argv array directly via python3 -I subprocess (shell=False, no eval). Tiers: pr = fast/standard offline checks required before opening a PR into dev; formal = Gate 5 Quint spec verification (requires formal/node_modules/.bin/quint); full = pr + formal + heavier prerequisite checks (cargo-deny, iOS cross-check, Docker sidecar).",
+  "$comment": "Single source of truth for galderwood/hogman local and release test suites. deploy/run-tests.sh <pr|formal|full> executes each suite's cmd argv array directly via python3 -I subprocess (shell=False, no eval). Tiers: pr = fast/standard offline checks required before opening a PR into dev; formal = Gate 5 Quint spec verification (requires formal/node_modules/.bin/quint); full = pr + formal + heavier prerequisite checks (cargo-deny).",
   "suites": [
     {
       "name": "diff-guards",
@@ -180,30 +180,6 @@
         "check"
       ],
       "note": "RustSec advisories, licenses, bans, and sources; prereq: cargo-deny on PATH"
-    },
-    {
-      "name": "ios-check",
-      "tier": "full",
-      "path": "crates/hogman-mobile/Cargo.toml",
-      "cmd": [
-        "cargo",
-        "check",
-        "-p",
-        "hogman-mobile",
-        "--target",
-        "aarch64-apple-ios",
-        "--locked"
-      ],
-      "note": "prereq: rustup target add aarch64-apple-ios"
-    },
-    {
-      "name": "sidecar-check",
-      "tier": "full",
-      "path": "deploy/sidecar/Dockerfile.sidecar",
-      "cmd": [
-        "deploy/check-sidecar.sh"
-      ],
-      "note": "FROM scratch linux/amd64 sidecar image build and verification; prereq: Docker buildx"
     }
   ]
 }

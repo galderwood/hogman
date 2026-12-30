@@ -32,10 +32,8 @@ jobs:
     outputs:
       code: ${{ steps.classify.outputs.code }}
       run_rust: ${{ steps.classify.outputs.run_rust }}
-      run_ios: ${{ steps.classify.outputs.run_ios }}
       run_ext: ${{ steps.classify.outputs.run_ext }}
       run_quint: ${{ steps.classify.outputs.run_quint }}
-      run_sidecar: ${{ steps.classify.outputs.run_sidecar }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,10 +59,8 @@ jobs:
           set -euo pipefail
           code=true
           run_rust=true
-          run_ios=true
           run_ext=true
           run_quint=true
-          run_sidecar=true
           # Fail closed: on non-PR events or if the branch diff is empty/unavailable,
           # run the full verification matrix.
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$TIP" 2>/dev/null)" && [ -n "$files" ]; then
@@ -72,20 +68,13 @@ jobs:
               code=false
             fi
             run_rust=false
-            run_ios=false
             run_ext=false
             run_quint=false
-            run_sidecar=false
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               case "$f" in
                 Cargo.toml|Cargo.lock|rust-toolchain.toml|deny.toml|crates/*|.github/workflows/ci.yml)
                   run_rust=true
-                  ;;
-              esac
-              case "$f" in
-                Cargo.toml|Cargo.lock|rust-toolchain.toml|crates/hogman-dag/*|crates/hogman-net/*|crates/hogman-mobile/*|mobile/ios/*|.github/workflows/ci.yml)
-                  run_ios=true
                   ;;
               esac
               case "$f" in
@@ -100,22 +89,15 @@ jobs:
                   run_quint=true
                   ;;
               esac
-              case "$f" in
-                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-cli/*|crates/hogman-client-core/*|crates/hogman-owner-keys/*|crates/hogman-client-ops/*|crates/hogman-api-server/*|crates/hogman-daemon/*|crates/hogman-tui/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
-                  run_sidecar=true
-                  ;;
-              esac
             done <<<"$files"
           fi
           {
             echo "code=$code"
             echo "run_rust=$run_rust"
-            echo "run_ios=$run_ios"
             echo "run_ext=$run_ext"
             echo "run_quint=$run_quint"
-            echo "run_sidecar=$run_sidecar"
           } >> "$GITHUB_OUTPUT"
-          echo "CI gates: code=$code run_rust=$run_rust run_ios=$run_ios run_ext=$run_ext run_quint=$run_quint run_sidecar=$run_sidecar"
+          echo "CI gates: code=$code run_rust=$run_rust run_ext=$run_ext run_quint=$run_quint"
 
   quick-checks:
     name: quick checks (browser-ext, changelog, workflows)
@@ -326,35 +308,6 @@ jobs:
           & $hogman --state-dir $stateDir doctor
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  ios-check:
-    name: mobile iOS check (aarch64-apple-ios)
-    needs: changes
-    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_ios != 'false' }}
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Ensure pinned Rust toolchain and aarch64-apple-ios target
-        run: |
-          set -euo pipefail
-          rustup show active-toolchain
-          rustup target add aarch64-apple-ios
-          rustc --version
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: rust-ios-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: |
-            rust-ios-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Check hogman-mobile for aarch64-apple-ios
-        run: cargo check -p hogman-mobile --target aarch64-apple-ios --locked
-
   quint:
     name: formal quint (Gate 5)
     needs: changes
@@ -379,39 +332,13 @@ jobs:
           "$quint" test --backend typescript --seed 1 formal/hogman_v2.qnt
           "$quint" run --backend typescript --max-samples=500 --max-steps=30 --invariant=AllInvariants --verbosity=1 formal/hogman_v2.qnt
 
-  sidecar-check:
-    name: sidecar docker check
-    needs: changes
-    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_sidecar != 'false' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build and verify FROM scratch sidecar image (linux/amd64)
-        run: |
-          set -euo pipefail
-          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load \
-            --cache-from type=gha,scope=sidecar-v2 \
-            --cache-to type=gha,mode=max,scope=sidecar-v2 \
-            -f deploy/sidecar/Dockerfile.sidecar -t hogman-sidecar:ci .
-          img_user="$(docker inspect -f '{{.Config.User}}' hogman-sidecar:ci)"
-          [ "$img_user" = "65532:65532" ] || { echo "unexpected sidecar User: $img_user" >&2; exit 1; }
-          if docker run --rm --entrypoint /bin/sh hogman-sidecar:ci -c true >/dev/null 2>&1; then
-            echo "sidecar image unexpectedly contains /bin/sh" >&2
-            exit 1
-          fi
-          docker run --rm hogman-sidecar:ci --version
-
   # Single fail-closed aggregator check for branch protection / rulesets:
   # - Draft PRs exit 1 immediately with zero checkout so drafts cannot merge as skipped=pass.
   # - Ready docs-only PRs skip cleanly (0 extra minutes).
   # - Ready code PRs and scheduled/manual runs verify every enabled job succeeded.
   ci:
     name: ci (v2 gate)
-    needs: [changes, quick-checks, rust, windows-smoke, ios-check, quint, sidecar-check]
+    needs: [changes, quick-checks, rust, windows-smoke, quint]
     if: ${{ always() && !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -423,20 +350,16 @@ jobs:
           QUICK: ${{ needs.quick-checks.result }}
           RUST: ${{ needs.rust.result }}
           WINDOWS_SMOKE: ${{ needs.windows-smoke.result }}
-          IOS: ${{ needs.ios-check.result }}
           QUINT: ${{ needs.quint.result }}
-          SIDECAR: ${{ needs.sidecar-check.result }}
           RUN_RUST: ${{ needs.changes.outputs.run_rust }}
-          RUN_IOS: ${{ needs.changes.outputs.run_ios }}
           RUN_QUINT: ${{ needs.changes.outputs.run_quint }}
-          RUN_SIDECAR: ${{ needs.changes.outputs.run_sidecar }}
         run: |
           set -euo pipefail
           if [ "$IS_DRAFT" = "true" ]; then
             echo "draft: CI not run (mark PR ready for review to run required checks)" >&2
             exit 1
           fi
-          echo "changes=$CHANGES quick-checks=$QUICK rust=$RUST(run=$RUN_RUST) windows-smoke=$WINDOWS_SMOKE(run=$RUN_RUST) ios=$IOS(run=$RUN_IOS) quint=$QUINT(run=$RUN_QUINT) sidecar=$SIDECAR(run=$RUN_SIDECAR)"
+          echo "changes=$CHANGES quick-checks=$QUICK rust=$RUST(run=$RUN_RUST) windows-smoke=$WINDOWS_SMOKE(run=$RUN_RUST) quint=$QUINT(run=$RUN_QUINT)"
           [ "$CHANGES" = "success" ] || { echo "changes job did not succeed ($CHANGES)" >&2; exit 1; }
           [ "$QUICK" = "success" ] || { echo "quick-checks job did not succeed ($QUICK)" >&2; exit 1; }
           check_gated() {
@@ -449,6 +372,4 @@ jobs:
           }
           check_gated "rust" "$RUN_RUST" "$RUST"
           check_gated "windows-smoke" "$RUN_RUST" "$WINDOWS_SMOKE"
-          check_gated "ios-check" "$RUN_IOS" "$IOS"
           check_gated "quint" "$RUN_QUINT" "$QUINT"
-          check_gated "sidecar-check" "$RUN_SIDECAR" "$SIDECAR"

@@ -25,14 +25,13 @@ pub use windows_acl::{
     strip_windows_verbatim_prefix_str, verify_windows_sddl_security,
 };
 
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
 
 /// Managed Hogman V2 per-user background service kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -761,55 +760,7 @@ fn verify_executable_binary_non_unix(raw_path: &Path) -> anyhow::Result<PathBuf>
 /// Creates missing components of `dir` without loosening permissions on pre-existing directories,
 /// refusing symlinks or non-directories along created segments.
 pub fn create_dir_all_with_mode(dir: &Path, create_mode: u32) -> anyhow::Result<()> {
-    if dir == Path::new(".") || dir == Path::new("/") {
-        return Ok(());
-    }
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::Prefix(p) => cur.push(p.as_os_str()),
-            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                bail!("directory path '{}' must not contain '..'", dir.display());
-            }
-            Component::Normal(seg) => {
-                cur.push(seg);
-                match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if !meta.file_type().is_symlink() && !meta.is_dir() {
-                            bail!("ancestor '{}' is not a directory", cur.display());
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        match std::fs::create_dir(&cur) {
-                            Ok(()) => {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    std::fs::set_permissions(
-                                        &cur,
-                                        std::fs::Permissions::from_mode(create_mode),
-                                    )?;
-                                }
-                                #[cfg(not(unix))]
-                                let _ = create_mode;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                                let meta = std::fs::symlink_metadata(&cur)?;
-                                if meta.file_type().is_symlink() || !meta.is_dir() {
-                                    bail!("ancestor '{}' is not a real directory", cur.display());
-                                }
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        }
-    }
-    Ok(())
+    crate::state::create_dir_all_with_mode(dir, create_mode).map_err(anyhow::Error::from)
 }
 
 /// Atomically writes `bytes` to `target` with `O_NOFOLLOW`, owner verification, regular-file
@@ -820,179 +771,14 @@ pub fn atomic_write_verified_file(
     file_mode: u32,
     create_dir_mode: u32,
 ) -> anyhow::Result<()> {
-    let base_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        anyhow::anyhow!(
-            "refusing to write '{}': path must end in a valid UTF-8 filename",
-            target.display()
-        )
-    })?;
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "refusing to write '{}': missing parent directory",
-                target.display()
-            )
-        })?;
-
-    create_dir_all_with_mode(parent, create_dir_mode)?;
-
-    let parent_meta = std::fs::symlink_metadata(parent)?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        bail!(
-            "refusing to write '{}': parent '{}' is a symlink or not a directory",
-            target.display(),
-            parent.display()
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if parent_meta.uid() != expected_uid {
-            bail!(
-                "refusing to write '{}': parent directory '{}' is owned by UID {} (expected {expected_uid})",
-                target.display(),
-                parent.display(),
-                parent_meta.uid()
-            );
-        }
-    }
-
-    verify_existing_regular_target(target)?;
-
-    let mut rand_suffix = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rand_suffix)
-        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating temp filename suffix"))?;
-    let tmp_path = parent.join(format!(".{base_name}.tmp-{}", hex::encode(rand_suffix)));
-    rand_suffix.zeroize();
-
-    let res: anyhow::Result<()> = (|| {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(file_mode)
-                .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-        }
-        let mut file = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(file_mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = file_mode;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-
-        // Re-verify existing target right before atomic rename.
-        verify_existing_regular_target(target)?;
-        std::fs::rename(&tmp_path, target)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut dir_opts = std::fs::OpenOptions::new();
-            dir_opts
-                .read(true)
-                .custom_flags(crate::state::unix_o_nofollow());
-            if let Ok(dir_file) = dir_opts.open(parent) {
-                let _ = dir_file.sync_all();
-            }
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn verify_existing_regular_target(target: &Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing to overwrite symlink '{}'", target.display());
-            }
-            if !meta.file_type().is_file() {
-                bail!(
-                    "refusing to overwrite non-regular file '{}'",
-                    target.display()
-                );
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-                let expected_uid =
-                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-                if meta.uid() != expected_uid {
-                    bail!(
-                        "refusing to overwrite '{}' owned by UID {} (expected {expected_uid})",
-                        target.display(),
-                        meta.uid()
-                    );
-                }
-                let f = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
-                    .open(target)
-                    .with_context(|| {
-                        format!(
-                            "refusing to overwrite '{}' (O_NOFOLLOW check failed)",
-                            target.display()
-                        )
-                    })?;
-                let fmeta = f.metadata()?;
-                if !fmeta.file_type().is_file() || fmeta.uid() != expected_uid {
-                    bail!(
-                        "refusing to overwrite '{}': target changed during verification",
-                        target.display()
-                    );
-                }
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    crate::state::atomic_write_verified_file(target, bytes, file_mode, create_dir_mode)
+        .map_err(anyhow::Error::from)
 }
 
 /// Safely removes an existing regular file owned by the current user, refusing symlinks,
 /// directories, or foreign-owned files. Returns `Ok(true)` if removed, `Ok(false)` if absent.
 pub fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool> {
-    match std::fs::symlink_metadata(target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing to remove symlink '{}'", target.display());
-            }
-            if !meta.file_type().is_file() {
-                bail!("refusing to remove non-regular file '{}'", target.display());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let expected_uid =
-                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-                if meta.uid() != expected_uid {
-                    bail!(
-                        "refusing to remove '{}' owned by UID {} (expected {expected_uid})",
-                        target.display(),
-                        meta.uid()
-                    );
-                }
-            }
-            std::fs::remove_file(target)?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
-    }
+    crate::state::remove_verified_regular_file(target).map_err(anyhow::Error::from)
 }
 
 /// Builds the validated argv vector `[abs_binary, args...]` for the requested service.

@@ -24,8 +24,10 @@ use crate::daemon::{
     is_daemon_lock_held, is_ipc_endpoint_present,
 };
 use crate::ops::{
+    HostSharesCasToken, PreparedHostSharesOutcome, apply_host_shares_tx_pins,
     default_shares_file_path, default_streams_file_path, load_verified_host_context_hot_only,
-    load_verified_pen_gmk,
+    load_verified_pen_gmk, next_host_shares_seq_for_record, prepare_host_shares_tx,
+    validate_and_advance_host_shares_record,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -746,8 +748,7 @@ async fn apply_single_pen(
 
     // --- Phase 2: Single Idempotent `SignedHostShares` Publish (outside `.state.lock`) ---
     let mut published_seq: Option<u64> = None;
-    let mut expected_gmk_epoch = ctx.rec.gmk_epoch;
-    let mut expected_local_seq = ctx.rec.local_host_shares_seq;
+    let mut published_cas: Option<HostSharesCasToken> = None;
     let mut prior_entries_for_rollback: Vec<HostShareEntry> = Vec::new();
     let mut gmk_for_rollback: Option<hogman_dag::Gmk> = None;
 
@@ -774,65 +775,39 @@ async fn apply_single_pen(
             }
         };
 
-        let prep = store.inspect_pen_locked(&gid, |current_rec, _root_dir| {
-            if !matches!(current_rec.status, PenLifecycleStatus::Active) {
-                return Err(crate::CliError::Config(format!(
-                    "pen '{}' is not active; refusing to publish host shares",
-                    current_rec.pen_slug
-                )));
-            }
-            if current_rec.owner_epoch == ctx.state.owner_epoch()
-                && current_gmk_epoch < current_rec.gmk_epoch
-            {
-                return Err(crate::CliError::Config(format!(
-                    "host shares GMK epoch {} is behind pinned gmk_epoch {}",
-                    current_gmk_epoch, current_rec.gmk_epoch
-                )));
-            }
-            let exp_epoch = current_rec.gmk_epoch;
-            let exp_seq = current_rec.local_host_shares_seq;
+        let prep = prepare_host_shares_tx(
+            store,
+            &gmk,
+            &ctx.sk_host,
+            &ctx.state,
+            gid,
+            device_pubkey,
+            "publish host shares",
+            true,
+            |_current_rec, _root_dir| Ok((ctx.plan.desired_host_entries.clone(), ())),
+        );
 
-            let mut preview_rec = current_rec.clone();
-            if preview_rec.gmk_epoch != current_gmk_epoch {
-                preview_rec.reset_host_shares_for_new_epoch();
+        match prep {
+            Ok(PreparedHostSharesOutcome::AlreadyCurrent { prior_entries, .. }) => {
+                prior_entries_for_rollback = prior_entries;
             }
-            let prev_entries = preview_rec
-                .cached_host_shares
-                .get(&device_pubkey)
-                .cloned()
-                .unwrap_or_default();
-            let pinned_same_epoch = preview_rec
-                .host_shares_pins
-                .get(&device_pubkey)
-                .is_some_and(|(ep, _)| *ep == current_gmk_epoch);
-            if pinned_same_epoch && prev_entries == ctx.plan.desired_host_entries {
-                return Ok((exp_epoch, exp_seq, prev_entries, None));
+            Ok(PreparedHostSharesOutcome::Ready(tx)) => {
+                prior_entries_for_rollback = tx.prior_entries;
+                if let Err(err) = client.put_host_shares(&ctx.sk_host, &gid, &tx.signed).await {
+                    return ApplyPenOutcome {
+                        pen_slug,
+                        status: ApplyPenStatus::Failed,
+                        message: format!(
+                            "registry PUT /host-shares failed (local disk untouched): {err}"
+                        ),
+                        published_seq: None,
+                        registry_ahead: false,
+                    };
+                }
+                published_cas = Some(tx.cas);
+                published_seq = Some(tx.shares_seq);
+                gmk_for_rollback = Some(gmk);
             }
-            let prev_seq = {
-                let pinned_seq = preview_rec
-                    .host_shares_pins
-                    .get(&device_pubkey)
-                    .filter(|(ep, _)| *ep == current_gmk_epoch)
-                    .map_or(0, |(_, s)| *s);
-                preview_rec.local_host_shares_seq.max(pinned_seq)
-            };
-            let seq_next = prev_seq
-                .checked_add(1)
-                .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
-            let payload = HostSharesPayload {
-                group_id: gid,
-                host_pubkey: device_pubkey,
-                gmk_epoch: current_gmk_epoch,
-                shares_seq: seq_next,
-                shares: ctx.plan.desired_host_entries.clone(),
-            };
-            let signed = encrypt_and_sign_host_shares(&gmk, &ctx.sk_host, &payload)
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
-            Ok((exp_epoch, exp_seq, prev_entries, Some((seq_next, signed))))
-        });
-
-        let (exp_epoch, exp_seq, prev_entries, to_upload) = match prep {
-            Ok(v) => v,
             Err(err) => {
                 return ApplyPenOutcome {
                     pen_slug,
@@ -842,23 +817,6 @@ async fn apply_single_pen(
                     registry_ahead: false,
                 };
             }
-        };
-        expected_gmk_epoch = exp_epoch;
-        expected_local_seq = exp_seq;
-        prior_entries_for_rollback = prev_entries;
-
-        if let Some((seq_next, signed)) = to_upload {
-            if let Err(err) = client.put_host_shares(&ctx.sk_host, &gid, &signed).await {
-                return ApplyPenOutcome {
-                    pen_slug,
-                    status: ApplyPenStatus::Failed,
-                    message: format!("registry PUT /host-shares failed (local disk untouched): {err}"),
-                    published_seq: None,
-                    registry_ahead: false,
-                };
-            }
-            published_seq = Some(seq_next);
-            gmk_for_rollback = Some(gmk);
         }
     }
 
@@ -866,205 +824,100 @@ async fn apply_single_pen(
     let shares_path = default_shares_file_path(state_dir, &gid);
     let streams_path = default_streams_file_path(state_dir, &gid);
     let connects_path = default_connects_file_path(state_dir, &gid);
+    let mut rb = Phase3RollbackCtx {
+        ctx: &ctx,
+        shares_path: &shares_path,
+        streams_path: &streams_path,
+        connects_path: &connects_path,
+        prev_shares_bytes: None,
+        prev_streams_bytes: None,
+        prev_connects_bytes: None,
+        published_seq,
+        prior_entries: &prior_entries_for_rollback,
+        gmk_for_rollback: gmk_for_rollback.as_ref(),
+        daemon_ipc_sock: daemon_ipc_sock.as_deref(),
+    };
 
-    let prev_shares_bytes = match read_optional_existing_bytes(&shares_path) {
+    rb.prev_shares_bytes = match read_optional_existing_bytes(&shares_path) {
         Ok(b) => b,
         Err(err) => {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                None,
-                None,
-                None,
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                daemon_ipc_sock.as_deref(),
-                format!("failed snapshotting shares.json before commit: {err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("failed snapshotting shares.json before commit: {err}"))
+                .await;
         }
     };
-    let prev_streams_bytes = match read_optional_existing_bytes(&streams_path) {
+    rb.prev_streams_bytes = match read_optional_existing_bytes(&streams_path) {
         Ok(b) => b,
         Err(err) => {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                prev_shares_bytes.as_deref(),
-                None,
-                None,
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                daemon_ipc_sock.as_deref(),
-                format!("failed snapshotting streams.json before commit: {err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("failed snapshotting streams.json before commit: {err}"))
+                .await;
         }
     };
-    let prev_connects_bytes = match read_optional_existing_bytes(&connects_path) {
+    rb.prev_connects_bytes = match read_optional_existing_bytes(&connects_path) {
         Ok(b) => b,
         Err(err) => {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                prev_shares_bytes.as_deref(),
-                prev_streams_bytes.as_deref(),
-                None,
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                daemon_ipc_sock.as_deref(),
-                format!("failed snapshotting connects.json before commit: {err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("failed snapshotting connects.json before commit: {err}"))
+                .await;
         }
     };
 
     #[cfg(test)]
     if let Some(ref injected_err) = opts.fail_phase3_after_publish_for_test {
-        return run_phase3_rollback(
-            store,
-            &ctx,
-            &shares_path,
-            &streams_path,
-            &connects_path,
-            prev_shares_bytes.as_deref(),
-            prev_streams_bytes.as_deref(),
-            prev_connects_bytes.as_deref(),
-            published_seq,
-            &prior_entries_for_rollback,
-            gmk_for_rollback.as_ref(),
-            daemon_ipc_sock.as_deref(),
-            injected_err.clone(),
-        )
-        .await;
+        return rb.abort(store, injected_err.clone()).await;
     }
 
     let connects_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_connects_file) {
         Ok(b) => b,
         Err(err) => {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                prev_shares_bytes.as_deref(),
-                prev_streams_bytes.as_deref(),
-                prev_connects_bytes.as_deref(),
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                daemon_ipc_sock.as_deref(),
-                format!("failed serializing connects.json: {err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("failed serializing connects.json: {err}"))
+                .await;
         }
     };
     let shares_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_shares_file) {
         Ok(b) => b,
         Err(err) => {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                prev_shares_bytes.as_deref(),
-                prev_streams_bytes.as_deref(),
-                prev_connects_bytes.as_deref(),
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                daemon_ipc_sock.as_deref(),
-                format!("failed serializing shares.json: {err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("failed serializing shares.json: {err}"))
+                .await;
         }
     };
     let streams_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_streams_file) {
         Ok(b) => b,
         Err(err) => {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                prev_shares_bytes.as_deref(),
-                prev_streams_bytes.as_deref(),
-                prev_connects_bytes.as_deref(),
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                daemon_ipc_sock.as_deref(),
-                format!("failed serializing streams.json: {err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("failed serializing streams.json: {err}"))
+                .await;
         }
     };
 
     let write_connects = ctx.plan.connects_changed
-        || (prev_connects_bytes.is_none() && !ctx.plan.desired_connects_file.connects.is_empty());
+        || (rb.prev_connects_bytes.is_none() && !ctx.plan.desired_connects_file.connects.is_empty());
     let write_shares = ctx.plan.shares_changed
-        || (prev_shares_bytes.is_none() && !ctx.plan.desired_shares_file.shares.is_empty());
+        || (rb.prev_shares_bytes.is_none() && !ctx.plan.desired_shares_file.shares.is_empty());
     let write_streams = ctx.plan.streams_changed
-        || (prev_streams_bytes.is_none() && !ctx.plan.desired_streams_file.streams.is_empty());
+        || (rb.prev_streams_bytes.is_none() && !ctx.plan.desired_streams_file.streams.is_empty());
+    let web_folder_scope_keys: Vec<String> = ctx
+        .plan
+        .desired_host_entries
+        .iter()
+        .filter(|e| matches!(e.kind, HostShareKind::Web | HostShareKind::Folder))
+        .map(|e| canonical_share_scope_key(&e.slug))
+        .collect();
 
     let commit_res = store.mutate_pen_with_log_if_current_and_locked_post_commit(
         &gid,
         &ctx.state,
         |updated_rec| {
-            if !matches!(updated_rec.status, PenLifecycleStatus::Active) {
-                return Err(crate::CliError::Config(format!(
-                    "pen '{}' is not active; refusing to commit",
-                    updated_rec.pen_slug
-                )));
-            }
-            if updated_rec.owner_epoch == ctx.state.owner_epoch()
-                && current_gmk_epoch < updated_rec.gmk_epoch
-            {
-                return Err(crate::CliError::Config(format!(
-                    "host shares GMK epoch {} is behind pinned gmk_epoch {}",
-                    current_gmk_epoch, updated_rec.gmk_epoch
-                )));
-            }
-            if published_seq.is_some() {
-                let seq_matches = (updated_rec.gmk_epoch == expected_gmk_epoch
-                    && updated_rec.local_host_shares_seq == expected_local_seq)
-                    || (expected_gmk_epoch < current_gmk_epoch
-                        && updated_rec.gmk_epoch == current_gmk_epoch
-                        && updated_rec.local_host_shares_seq == 0);
-                if !seq_matches {
-                    return Err(crate::CliError::Config(format!(
-                        "concurrent host shares update detected while uploading to registry (expected epoch={expected_gmk_epoch} seq={expected_local_seq}, found epoch={} seq={})",
-                        updated_rec.gmk_epoch, updated_rec.local_host_shares_seq
-                    )));
-                }
-            }
-            if updated_rec.gmk_epoch != current_gmk_epoch {
-                updated_rec.reset_host_shares_for_new_epoch();
-            }
-            if ctx.state.owner_epoch() > updated_rec.owner_epoch
-                || (ctx.state.owner_epoch() == updated_rec.owner_epoch
-                    && ctx.state.head_seq() >= updated_rec.head_seq)
-            {
-                updated_rec.record_verified_authority_head(&ctx.state);
-                updated_rec.owner_epoch = ctx.state.owner_epoch();
-                updated_rec.is_host = ctx.state.is_host_active(&device_pubkey);
-            }
-            updated_rec.gmk_epoch = current_gmk_epoch;
+            validate_and_advance_host_shares_record(
+                updated_rec,
+                &ctx.state,
+                device_pubkey,
+                published_cas,
+                "commit",
+            )?;
             if let Some(desired_send) = ctx.plan.desired_accept_incoming_sends
                 && ctx.plan.accept_incoming_sends_changed
             {
@@ -1084,7 +937,7 @@ async fn apply_single_pen(
                 && let Err(err) = atomic_write_private(&shares_path, &shares_bytes)
             {
                 if wrote_connects {
-                    let _ = restore_file_bytes(&connects_path, prev_connects_bytes.as_deref());
+                    let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
                 }
                 return Err(err);
             } else if write_shares {
@@ -1094,10 +947,10 @@ async fn apply_single_pen(
                 && let Err(err) = atomic_write_private(&streams_path, &streams_bytes)
             {
                 if wrote_shares {
-                    let _ = restore_file_bytes(&shares_path, prev_shares_bytes.as_deref());
+                    let _ = restore_file_bytes(&shares_path, rb.prev_shares_bytes.as_deref());
                 }
                 if wrote_connects {
-                    let _ = restore_file_bytes(&connects_path, prev_connects_bytes.as_deref());
+                    let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
                 }
                 return Err(err);
             }
@@ -1106,44 +959,26 @@ async fn apply_single_pen(
             let effective_seq = if let Some(seq_next) = published_seq {
                 Some(seq_next)
             } else if ctx.plan.published_metadata_changed && opts.offline {
-                let pinned_seq = updated_rec
-                    .host_shares_pins
-                    .get(&device_pubkey)
-                    .filter(|(ep, _)| *ep == current_gmk_epoch)
-                    .map_or(0, |(_, s)| *s);
-                let prev_seq = updated_rec.local_host_shares_seq.max(pinned_seq);
-                let offline_next = prev_seq
-                    .checked_add(1)
-                    .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
-                Some(offline_next)
+                Some(next_host_shares_seq_for_record(
+                    updated_rec,
+                    device_pubkey,
+                    current_gmk_epoch,
+                )?)
             } else {
                 None
             };
 
             if let Some(seq_val) = effective_seq {
-                updated_rec.local_host_shares_seq = updated_rec.local_host_shares_seq.max(seq_val);
-                let prev_pin = updated_rec.host_shares_pins.get(&device_pubkey).copied();
-                if prev_pin.is_none_or(|p| (current_gmk_epoch, seq_val) >= p) {
-                    updated_rec
-                        .host_shares_pins
-                        .insert(device_pubkey, (current_gmk_epoch, seq_val));
-                    updated_rec
-                        .cached_host_shares
-                        .insert(device_pubkey, ctx.plan.desired_host_entries.clone());
-                }
-                updated_rec.reconcile_share_pins_with_state(&ctx.state);
-                for entry in &ctx.plan.desired_host_entries {
-                    if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
-                        continue;
-                    }
-                    let scope_key = canonical_share_scope_key(&entry.slug);
-                    if !updated_rec.orphaned_share_slugs.contains(&scope_key) {
-                        updated_rec
-                            .pinned_share_hosts
-                            .entry(scope_key)
-                            .or_insert(device_pubkey);
-                    }
-                }
+                apply_host_shares_tx_pins(
+                    updated_rec,
+                    &ctx.state,
+                    device_pubkey,
+                    current_gmk_epoch,
+                    seq_val,
+                    ctx.plan.desired_host_entries.clone(),
+                    &web_folder_scope_keys,
+                    false,
+                );
             }
             Ok(effective_seq)
         },
@@ -1152,22 +987,9 @@ async fn apply_single_pen(
     let committed_seq = match commit_res {
         Ok((_, seq_opt)) => seq_opt,
         Err(err) => {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                prev_shares_bytes.as_deref(),
-                prev_streams_bytes.as_deref(),
-                prev_connects_bytes.as_deref(),
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                daemon_ipc_sock.as_deref(),
-                format!("Phase 3 local commit failed: {err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("Phase 3 local commit failed: {err}"))
+                .await;
         }
     };
 
@@ -1176,22 +998,9 @@ async fn apply_single_pen(
         if let Err(reload_err) =
             crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await
         {
-            return run_phase3_rollback(
-                store,
-                &ctx,
-                &shares_path,
-                &streams_path,
-                &connects_path,
-                prev_shares_bytes.as_deref(),
-                prev_streams_bytes.as_deref(),
-                prev_connects_bytes.as_deref(),
-                published_seq,
-                &prior_entries_for_rollback,
-                gmk_for_rollback.as_ref(),
-                Some(sock.as_path()),
-                format!("hogman daemon ReloadPenConfig failed: {reload_err}"),
-            )
-            .await;
+            return rb
+                .abort(store, format!("hogman daemon ReloadPenConfig failed: {reload_err}"))
+                .await;
         }
         return ApplyPenOutcome {
             pen_slug,
@@ -1209,6 +1018,41 @@ async fn apply_single_pen(
             .to_owned(),
         published_seq: committed_seq,
         registry_ahead: false,
+    }
+}
+
+struct Phase3RollbackCtx<'a> {
+    ctx: &'a PenRuntimeContext,
+    shares_path: &'a Path,
+    streams_path: &'a Path,
+    connects_path: &'a Path,
+    prev_shares_bytes: Option<Vec<u8>>,
+    prev_streams_bytes: Option<Vec<u8>>,
+    prev_connects_bytes: Option<Vec<u8>>,
+    published_seq: Option<u64>,
+    prior_entries: &'a [HostShareEntry],
+    gmk_for_rollback: Option<&'a hogman_dag::Gmk>,
+    daemon_ipc_sock: Option<&'a Path>,
+}
+
+impl Phase3RollbackCtx<'_> {
+    async fn abort(&self, store: &mut ClientStore, cause: String) -> ApplyPenOutcome {
+        run_phase3_rollback(
+            store,
+            self.ctx,
+            self.shares_path,
+            self.streams_path,
+            self.connects_path,
+            self.prev_shares_bytes.as_deref(),
+            self.prev_streams_bytes.as_deref(),
+            self.prev_connects_bytes.as_deref(),
+            self.published_seq,
+            self.prior_entries,
+            self.gmk_for_rollback,
+            self.daemon_ipc_sock,
+            cause,
+        )
+        .await
     }
 }
 

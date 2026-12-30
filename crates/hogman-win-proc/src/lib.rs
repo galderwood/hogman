@@ -34,6 +34,7 @@
 #![deny(unsafe_code)]
 
 pub mod pipe;
+pub mod sddl;
 
 use std::error::Error;
 use std::fmt;
@@ -42,8 +43,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub use pipe::{
     MAX_WINDOWS_PIPE_NAME_CHARS, WINDOWS_LOCAL_PIPE_PREFIX, WindowsPipeRole,
     build_owner_only_pipe_sddl, derive_windows_pipe_name, normalize_windows_state_dir_for_pipe,
-    normalize_windows_state_dir_str, validate_windows_pipe_name, verify_private_pipe_sddl,
+    normalize_windows_state_dir_str, validate_windows_pipe_name,
 };
+pub use sddl::verify_private_pipe_sddl;
 
 #[cfg(windows)]
 pub use pipe::{

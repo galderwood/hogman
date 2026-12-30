@@ -15,7 +15,10 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 
 use crate::registry_client::redact_invite_tokens;
-use crate::state::ensure_private_dir;
+use crate::state::{
+    ensure_private_dir, is_symlink_or_reparse_point, open_verified_owner_0600_file,
+    verify_optional_regular_owner_file,
+};
 
 /// Default maximum size of `<state_dir>/daemon.log` before whole-file rotation to
 /// `<state_dir>/daemon.log.1` (`5 MiB`).
@@ -165,9 +168,7 @@ impl DaemonLockGuard {
         state_dir: &Path,
         holder: DaemonLockHolder,
     ) -> anyhow::Result<Result<Self, Option<DaemonLockHolder>>> {
-        verify_dir_not_symlink(state_dir)?;
         ensure_private_dir(state_dir)?;
-        verify_dir_not_symlink(state_dir)?;
 
         let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
         let mut file = open_verified_owner_0600_file(&lock_path, true, false)?;
@@ -203,29 +204,20 @@ impl Drop for DaemonLockGuard {
     }
 }
 
-/// Fail-closed probe returning `true` when `<state_dir>/daemon.lock` is currently held by a
-/// running daemon OR when the lock file exists and its unlocked state cannot be safely verified
-/// (e.g. symlink, non-regular file, foreign UID, or I/O error).
-///
-/// Returns `false` ONLY when `daemon.lock` does not exist (`NotFound`) or can be verified and
-/// non-blockingly locked & immediately unlocked.
-pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
+enum LockProbeOpen {
+    Missing,
+    Invalid,
+    Open(File),
+}
+
+fn open_verified_lock_for_probe(state_dir: &Path) -> LockProbeOpen {
     let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(&lock_path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
-            Err(_) => return true,
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return true;
-                }
-            }
-        }
+    match std::fs::symlink_metadata(&lock_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LockProbeOpen::Missing,
+        Err(_) => return LockProbeOpen::Invalid,
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => return LockProbeOpen::Invalid,
+        Ok(_) => {}
     }
 
     let mut opts = OpenOptions::new();
@@ -237,31 +229,45 @@ pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
     }
     let file = match opts.open(&lock_path) {
         Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LockProbeOpen::Missing,
+        Err(_) => return LockProbeOpen::Invalid,
     };
     let Ok(meta) = file.metadata() else {
-        return true;
+        return LockProbeOpen::Invalid;
     };
-    if !meta.file_type().is_file() {
-        return true;
+    if !meta.file_type().is_file() || is_symlink_or_reparse_point(&meta) {
+        return LockProbeOpen::Invalid;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let Ok(my_uid) = crate::peer_uid::current_uid() else {
-            return true;
+            return LockProbeOpen::Invalid;
         };
         if meta.uid() != my_uid {
-            return true;
+            return LockProbeOpen::Invalid;
         }
     }
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            false
-        }
-        Err(std::fs::TryLockError::WouldBlock) | Err(std::fs::TryLockError::Error(_)) => true,
+    LockProbeOpen::Open(file)
+}
+
+/// Fail-closed probe returning `true` when `<state_dir>/daemon.lock` is currently held by a
+/// running daemon OR when the lock file exists and its unlocked state cannot be safely verified
+/// (e.g. symlink, non-regular file, foreign UID, or I/O error).
+///
+/// Returns `false` ONLY when `daemon.lock` does not exist (`NotFound`) or can be verified and
+/// non-blockingly locked & immediately unlocked.
+pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
+    match open_verified_lock_for_probe(state_dir) {
+        LockProbeOpen::Missing => false,
+        LockProbeOpen::Invalid => true,
+        LockProbeOpen::Open(file) => match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        },
     }
 }
 
@@ -274,50 +280,9 @@ pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
 /// locking prevents reading the holder tag of a live lock, returns `true` when the verified
 /// lock file is actively held (`WouldBlock`).
 pub fn is_daemon_running(state_dir: &Path) -> bool {
-    let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(&lock_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return false;
-                }
-            }
-            Err(_) => return false,
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = match opts.open(&lock_path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let Ok(meta) = file.metadata() else {
+    let LockProbeOpen::Open(file) = open_verified_lock_for_probe(state_dir) else {
         return false;
     };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(my_uid) = crate::peer_uid::current_uid() else {
-            return false;
-        };
-        if meta.uid() != my_uid {
-            return false;
-        }
-    }
     match file.try_lock_shared() {
         Ok(()) => {
             let _ = file.unlock();
@@ -330,10 +295,7 @@ pub fn is_daemon_running(state_dir: &Path) -> bool {
             }
             #[cfg(not(unix))]
             {
-                match read_lock_holder(&file) {
-                    Some(holder) => holder == DaemonLockHolder::Daemon,
-                    None => true,
-                }
+                read_lock_holder(&file).is_none_or(|holder| holder == DaemonLockHolder::Daemon)
             }
         }
         Err(std::fs::TryLockError::Error(_)) => false,
@@ -357,6 +319,16 @@ struct RotatingLogWriter {
 }
 
 impl RotatingLogWriter {
+    fn open_active(&mut self) -> io::Result<&mut File> {
+        if self.file.is_none() {
+            let reopened = open_verified_owner_0600_file(&self.path, true, true)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            self.current_size = reopened.metadata()?.len();
+            self.file = Some(reopened);
+        }
+        Ok(self.file.as_mut().expect("opened above"))
+    }
+
     fn write_scrubbed_bytes(&mut self, raw: &[u8]) -> io::Result<()> {
         if raw.is_empty() {
             return Ok(());
@@ -371,39 +343,20 @@ impl RotatingLogWriter {
         if needs_rotate {
             if let Some(mut old_file) = self.file.take() {
                 let _ = old_file.flush();
-                drop(old_file);
             }
-            verify_optional_regular_owner_file(&self.path)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            verify_optional_regular_owner_file(&self.rotated_path)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            for check_path in [&self.path, &self.rotated_path] {
+                verify_optional_regular_owner_file(check_path).map_err(|err| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, err.to_string())
+                })?;
+            }
             match std::fs::rename(&self.path, &self.rotated_path) {
                 Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    // External unlink before rotation threshold: recover cleanly by recreating
-                    // `self.path` with verified owner-only 0600 permissions instead of failing.
-                    self.current_size = 0;
-                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => self.current_size = 0,
                 Err(err) => return Err(err),
             }
-            let fresh = open_verified_owner_0600_file(&self.path, true, true)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            self.current_size = fresh.metadata()?.len();
-            self.file = Some(fresh);
         }
 
-        let file = match self.file.as_mut() {
-            Some(f) => f,
-            None => {
-                let reopened =
-                    open_verified_owner_0600_file(&self.path, true, true).map_err(|err| {
-                        io::Error::new(io::ErrorKind::PermissionDenied, err.to_string())
-                    })?;
-                self.current_size = reopened.metadata()?.len();
-                self.file = Some(reopened);
-                self.file.as_mut().expect("just opened")
-            }
-        };
+        let file = self.open_active()?;
         file.write_all(bytes)?;
         file.flush()?;
         self.current_size = self.current_size.saturating_add(write_len);
@@ -456,7 +409,6 @@ impl RotatingDaemonLog {
     /// Opens `<state_dir>/daemon.log` with the default [`DEFAULT_DAEMON_LOG_MAX_BYTES`] (`5 MiB`)
     /// rotation threshold.
     pub fn open(state_dir: &Path) -> anyhow::Result<Self> {
-        verify_dir_not_symlink(state_dir)?;
         ensure_private_dir(state_dir)?;
         Self::open_with_max_bytes(
             state_dir.join(DAEMON_LOG_FILE_NAME),
@@ -475,9 +427,7 @@ impl RotatingDaemonLog {
             .ok_or_else(|| {
                 anyhow::anyhow!("daemon log path '{}' missing parent", path.display())
             })?;
-        verify_dir_not_symlink(parent)?;
         ensure_private_dir(parent)?;
-        verify_dir_not_symlink(parent)?;
 
         let rotated_path = rotated_log_path(&path);
         verify_optional_regular_owner_file(&rotated_path)?;
@@ -611,147 +561,6 @@ fn rotated_log_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".1");
     PathBuf::from(os)
-}
-
-fn verify_dir_not_symlink(dir: &Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing symlink directory '{}'", dir.display());
-            }
-            if !meta.file_type().is_dir() {
-                bail!("path '{}' is not a directory", dir.display());
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    bail!("refusing reparse point directory '{}'", dir.display());
-                }
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn verify_optional_regular_owner_file(path: &Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing symlink file '{}'", path.display());
-            }
-            if !meta.file_type().is_file() {
-                bail!("refusing non-regular file '{}'", path.display());
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    bail!("refusing reparse point file '{}'", path.display());
-                }
-                crate::windows_acl::verify_windows_owner_only_dacl(path)?;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let expected_uid =
-                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-                if meta.uid() != expected_uid {
-                    bail!(
-                        "refusing file '{}' owned by UID {} (expected UID {expected_uid})",
-                        path.display(),
-                        meta.uid()
-                    );
-                }
-                let mode = meta.permissions().mode() & 0o7777;
-                if (mode & 0o7177) != 0 {
-                    bail!(
-                        "refusing file '{}' with unsafe mode {:04o} (require 0600)",
-                        path.display(),
-                        mode
-                    );
-                }
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn open_verified_owner_0600_file(path: &Path, create: bool, append: bool) -> anyhow::Result<File> {
-    #[cfg(windows)]
-    let existed_before = match std::fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err.into()),
-    };
-    verify_optional_regular_owner_file(path)?;
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    if append {
-        opts.append(true);
-    } else {
-        opts.write(true);
-    }
-    opts.create(create);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = opts.open(path).with_context(|| {
-        format!(
-            "failed opening owner-only file '{}' with O_NOFOLLOW",
-            path.display()
-        )
-    })?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!("refusing non-regular file '{}'", path.display());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!("refusing reparse point file '{}'", path.display());
-        }
-        if !existed_before {
-            crate::windows_acl::apply_windows_owner_only_dacl(path)?;
-        }
-        crate::windows_acl::verify_windows_owner_only_dacl(path)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if meta.uid() != expected_uid {
-            bail!(
-                "refusing file '{}' owned by UID {} (expected UID {expected_uid})",
-                path.display(),
-                meta.uid()
-            );
-        }
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o7177) != 0 {
-            bail!(
-                "refusing file '{}' with unsafe permissions {:04o} (require 0600)",
-                path.display(),
-                mode
-            );
-        }
-        if mode != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    Ok(file)
 }
 
 #[cfg(test)]

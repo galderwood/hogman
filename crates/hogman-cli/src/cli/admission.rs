@@ -200,62 +200,12 @@ pub(super) fn read_regular_file_bounded(
     max_bytes: u64,
     label: &str,
 ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let sym = std::fs::symlink_metadata(path)
-            .with_context(|| format!("failed stating {label} '{}'", path.display()))?;
-        if sym.file_type().is_symlink()
-            || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            bail!(
-                "{label} '{}' must not be a symlink or reparse point",
-                path.display()
-            );
-        }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = opts.open(path).with_context(|| {
-        format!(
-            "failed opening {label} '{}' (symlinks are not allowed)",
-            path.display()
-        )
-    })?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("failed stating {label} '{}'", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!("{label} '{}' must be a regular file", path.display());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!("{label} '{}' must not be a reparse point", path.display());
-        }
-    }
-    if meta.len() == 0 || meta.len() > max_bytes {
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let raw = crate::state::read_regular_file_nofollow_bounded_zeroizing(path, max_usize)
+        .map_err(|err| anyhow::anyhow!("failed reading {label} '{}': {err}", path.display()))?;
+    if raw.is_empty() {
         bail!(
-            "{label} '{}' has invalid size {} bytes (must be 1..={max_bytes} bytes)",
-            path.display(),
-            meta.len()
-        );
-    }
-    let mut raw = Zeroizing::new(Vec::new());
-    file.take(max_bytes + 1)
-        .read_to_end(&mut raw)
-        .with_context(|| format!("failed reading {label} '{}'", path.display()))?;
-    if raw.is_empty() || (raw.len() as u64) > max_bytes {
-        bail!(
-            "{label} '{}' exceeds {max_bytes}-byte limit or is empty",
+            "{label} '{}' has invalid size 0 bytes (must be 1..={max_bytes} bytes)",
             path.display()
         );
     }

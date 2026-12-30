@@ -58,16 +58,20 @@ pub use directory::{
     rename_member, restore_member, set_pen_members_can_host, set_pen_relays,
 };
 pub use host_shares::{
-    AutoRepublishHostSharesOutcome, AutoRepublishHostSharesPlan, PreparedAutoRepublishHostShares,
+    AutoRepublishHostSharesOutcome, AutoRepublishHostSharesPlan, HostSharesCasToken,
+    PreparedAutoRepublishHostShares, PreparedHostSharesOutcome, PreparedHostSharesTx,
     PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
     PublishHostStreamRequest, PublishShareTarget, RemoveHostShareOutcome, RemoveHostStreamOutcome,
-    auto_republish_local_host_shares_for_sync, build_merged_host_share_entries,
-    commit_auto_republish_local_host_shares, compute_host_share_entries_hash,
-    default_shares_file_path, emit_ct_log_notice_once, format_ct_log_visibility_notice,
-    infer_publish_target, infer_publish_target_with_base_dir, load_verified_host_context_hot_only,
-    prepare_auto_republish_local_host_shares, publish_host_share, publish_host_stream_service,
+    apply_host_shares_tx_pins, auto_republish_local_host_shares_for_sync,
+    build_merged_host_share_entries, commit_auto_republish_local_host_shares,
+    commit_host_shares_tx_record, compute_host_share_entries_hash, default_shares_file_path,
+    emit_ct_log_notice_once, format_ct_log_visibility_notice, infer_publish_target,
+    infer_publish_target_with_base_dir, load_verified_host_context_hot_only,
+    next_host_shares_seq_for_record, prepare_auto_republish_local_host_shares,
+    prepare_host_shares_tx, publish_host_share, publish_host_stream_service,
     publish_host_stream_service_with_validator, remove_host_share, remove_host_stream_service,
     restore_host_streams_file, should_emit_ct_log_notice_before_write,
+    validate_and_advance_host_shares_record,
 };
 pub use hogman_client_core::dev_guard::DEFAULT_ACME_NS1_URL;
 pub use hogman_hostd::config::{

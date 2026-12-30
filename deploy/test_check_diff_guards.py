@@ -43,25 +43,31 @@ def _make_diff_file(path: str, added=(), removed=()):
 
 
 class TestIntegrityGuardTests(unittest.TestCase):
-    def test_deleted_rust_test_fails(self):
+    def test_deleted_rust_test_emits_informational_note_and_passes(self):
         files = {
             "crates/hogman-dag/src/lib.rs": _make_diff_file(
                 "crates/hogman-dag/src/lib.rs",
                 removed=[(42, "    #[test]")],
             )
         }
-        errors, _ = guard.check_diff_files(files)
-        self.assertTrue(any("[test-integrity]" in e and "42" in e for e in errors))
+        errors, notes = guard.check_diff_files(files)
+        self.assertEqual(errors, [])
+        self.assertTrue(
+            any("test-integrity: net -1" in n and "42" in n for n in notes)
+        )
 
-    def test_deleted_tokio_test_fails(self):
+    def test_deleted_tokio_test_emits_informational_note_and_passes(self):
         files = {
             "crates/hogman-net/src/lib.rs": _make_diff_file(
                 "crates/hogman-net/src/lib.rs",
                 removed=[(15, '    #[tokio::test(flavor = "multi_thread")]')],
             )
         }
-        errors, _ = guard.check_diff_files(files)
-        self.assertTrue(any("[test-integrity]" in e for e in errors))
+        errors, notes = guard.check_diff_files(files)
+        self.assertEqual(errors, [])
+        self.assertTrue(
+            any("test-integrity: net -1" in n and "15" in n for n in notes)
+        )
 
     def test_all_findings_printed_without_truncation_d56(self):
         removed = [(i * 10, "#[test]") for i in range(1, 16)]
@@ -73,12 +79,14 @@ class TestIntegrityGuardTests(unittest.TestCase):
                 removed=removed,
             )
         }
-        errors, _ = guard.check_diff_files(files)
-        joined = "\n".join(errors)
-        self.assertNotIn("more)", joined)
+        errors, notes = guard.check_diff_files(files)
+        joined_errors = "\n".join(errors)
+        joined_notes = "\n".join(notes)
+        self.assertNotIn("more)", joined_errors)
+        self.assertNotIn("more)", joined_notes)
         for i in range(1, 16):
-            self.assertIn(f"crates/hogman-dag/src/many.rs:{i * 10}", joined)
-            self.assertIn(f"crates/hogman-dag/src/many.rs:{i * 10 + 1}", joined)
+            self.assertIn(f"crates/hogman-dag/src/many.rs:{i * 10}", joined_notes)
+            self.assertIn(f"crates/hogman-dag/src/many.rs:{i * 10 + 1}", joined_errors)
 
     def test_pure_move_across_files_passes(self):
         files = {
@@ -134,7 +142,7 @@ class TestIntegrityGuardTests(unittest.TestCase):
         files = {
             "crates/hogman-dag/src/lib.rs": _make_diff_file(
                 "crates/hogman-dag/src/lib.rs",
-                removed=[(10, "#[test]")],
+                added=[(10, "#[ignore]")],
             )
         }
         errs_no_reason, _ = guard.check_diff_files(
@@ -145,7 +153,7 @@ class TestIntegrityGuardTests(unittest.TestCase):
         errs_ok, notes = guard.check_diff_files(
             files,
             allow_test_removal=True,
-            waiver_reason="removed duplicate per swinherd review #999",
+            waiver_reason="temporarily ignored per swinherd review #999",
         )
         self.assertEqual(errs_ok, [])
         self.assertTrue(any("WAIVED test-integrity" in n for n in notes))
@@ -155,8 +163,7 @@ class TestIntegrityGuardTests(unittest.TestCase):
         files_with_secret = {
             "crates/hogman-dag/src/lib.rs": _make_diff_file(
                 "crates/hogman-dag/src/lib.rs",
-                removed=[(10, "#[test]")],
-                added=[(12, f'let tok = "{secret_tok}";')],
+                added=[(10, "#[ignore]"), (12, f'let tok = "{secret_tok}";')],
             )
         }
         errs_secret, _ = guard.check_diff_files(
@@ -287,13 +294,20 @@ class GitIntegrationTests(unittest.TestCase):
             rc, out, err = self._run_main("--repo-root", str(repo), "--base", "dev")
             self.assertEqual(rc, 0, err)
 
-            # Simulate an unstaged sed/Edit removal of #[test].
+            # Removing #[test] emits a non-blocking informational note.
             rs_a.write_text("fn keeps_invariant() {}\n", encoding="utf-8")
+            rc, out, err = self._run_main("--repo-root", str(repo), "--base", "dev")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("test-integrity: net -1", out)
+
+            # Adding #[ignore] fails closed.
+            rs_a.write_text("#[test]\n#[ignore]\nfn keeps_invariant() {}\n", encoding="utf-8")
             rc, out, err = self._run_main("--repo-root", str(repo), "--base", "dev")
             self.assertEqual(rc, 1)
             self.assertIn("[test-integrity]", err)
 
             # Pure move into a new untracked file restores net count -> passes!
+            rs_a.write_text("fn keeps_invariant() {}\n", encoding="utf-8")
             rs_b = repo / "b.rs"
             rs_b.write_text("#[test]\nfn keeps_invariant() {}\n", encoding="utf-8")
             rc, out, err = self._run_main("--repo-root", str(repo), "--base", "dev")

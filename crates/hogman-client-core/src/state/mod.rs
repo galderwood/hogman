@@ -31,6 +31,7 @@ pub use fs_security::{
     read_regular_file_nofollow_bounded_optional, read_regular_file_owner_nofollow_bounded_optional,
     read_strict_owner_file_optional, wipe_and_remove_private_file,
 };
+pub(crate) use fs_security::rename_replace_atomic;
 #[cfg(any(windows, test))]
 pub use hot_keychain::{
     STRAY_SLOT_TEMP_MIN_AGE, cleanup_stray_slot_temp_files,

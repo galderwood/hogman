@@ -540,7 +540,7 @@ fn save_config_bytes_locked(
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp_path, &target)?;
+            crate::state::rename_replace_atomic(&tmp_path, &target)?;
         }
         #[cfg(not(windows))]
         {
@@ -567,7 +567,7 @@ fn save_config_bytes_locked(
                     )));
                 }
             }
-            std::fs::rename(&tmp_path, &target)?;
+            crate::state::rename_replace_atomic(&tmp_path, &target)?;
             #[cfg(unix)]
             dir_guard.dir_fd.sync_all()?;
         }

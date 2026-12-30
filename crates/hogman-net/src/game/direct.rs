@@ -606,6 +606,23 @@ pub async fn enforce_server_direct_only(conn: &Connection) -> Result<()> {
     wait_for_direct_path(conn, DIRECT_BARRIER_TIMEOUT).await
 }
 
+/// Test-only variant of [`enforce_server_direct_only`] with an explicit direct-path barrier
+/// timeout so loopback unit tests on loaded hosts can grant extra headroom without altering
+/// production [`DIRECT_BARRIER_TIMEOUT`] fail-closed behavior (`I-168`).
+#[cfg(test)]
+pub(super) async fn enforce_server_direct_only_with_timeout(
+    conn: &Connection,
+    timeout: Duration,
+) -> Result<()> {
+    if conn.alpn() != ALPN_GAME {
+        return Err(NetError::Connection(format!(
+            "expected ALPN_GAME, got {:?}",
+            String::from_utf8_lossy(conn.alpn())
+        )));
+    }
+    wait_for_direct_path(conn, timeout).await
+}
+
 /// Returns `true` iff a `PathEvent::Closed` on an IP path requires closing the `ALPN_GAME`
 /// connection — i.e., the closed path was direct IP AND no other direct IP path remains selected
 /// (so pruning a secondary/non-selected IP path on a multi-homed host never falsely closes a

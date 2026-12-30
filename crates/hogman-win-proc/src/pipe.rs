@@ -168,30 +168,85 @@ fn collapse_lexical_segments(tail: &str, clamp_at_root: bool) -> Vec<&str> {
     parts
 }
 
+/// Lexically collapses `.` and `..` components on an absolute path without touching the
+/// filesystem, ensuring the ancestor walk in [`normalize_windows_state_dir_for_pipe`] never
+/// terminates early on a trailing `..` (where `Path::file_name()` returns `None`) even for
+/// verbatim `\\?\` paths (`I-172`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lexically_clean_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_os_string());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                parts.push(seg.to_os_string());
+            }
+            Component::ParentDir => {
+                if let Some(last) = parts.last()
+                    && last != ".."
+                {
+                    parts.pop();
+                } else if !has_root && prefix.is_none() {
+                    parts.push(std::ffi::OsString::from(".."));
+                }
+            }
+        }
+    }
+
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    if has_root {
+        out.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    for seg in parts {
+        out.push(seg);
+    }
+    out
+}
+
 /// Normalizes `state_dir` for deterministic Windows named-pipe derivation without ever creating
 /// directories on disk.
 ///
-/// On Windows, relative paths are resolved against `std::env::current_dir()`, the longest
-/// existing ancestor is canonicalized via `std::fs::canonicalize` (resolving 8.3 short names,
-/// symlinks, and disk casing) while preserving any non-existent tail components read-only,
-/// and verbatim prefixes (`\\?\`) are stripped and lowercased consistently.
+/// On Windows, relative paths are resolved against `std::env::current_dir()` via
+/// `std::path::absolute` and lexically cleaned (collapsing `.`/`..` before walking ancestors so
+/// non-existent tails ending in `..` never skip ancestor canonicalization), the longest existing
+/// ancestor is canonicalized via `std::fs::canonicalize` (resolving 8.3 short names, symlinks,
+/// and disk casing) while preserving any non-existent tail components read-only, and verbatim
+/// prefixes (`\\?\`) are stripped and lowercased consistently.
 ///
 /// On non-Windows targets, applies the pure-Rust Windows string normalizer directly so unit
 /// tests remain deterministic across platforms.
 pub fn normalize_windows_state_dir_for_pipe(state_dir: &Path) -> String {
     #[cfg(windows)]
     {
-        let abs = if state_dir.is_absolute() {
-            state_dir.to_path_buf()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(state_dir)
-        } else {
-            state_dir.to_path_buf()
-        };
+        let abs = std::path::absolute(state_dir).unwrap_or_else(|_| {
+            if state_dir.is_absolute() {
+                state_dir.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(state_dir)
+            } else {
+                state_dir.to_path_buf()
+            }
+        });
+        let cleaned = lexically_clean_path(&abs);
 
         // Walk up to the longest existing ancestor and canonicalize only that existing portion,
-        // never creating any absent directory.
-        let mut cur = abs.as_path();
+        // never creating any absent directory. Because `cleaned` contains zero `.`/`..`
+        // components, `cur.file_name()` never bails early before reaching the path root.
+        let mut cur = cleaned.as_path();
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let resolved = loop {
             if let Ok(canon) = std::fs::canonicalize(cur) {
@@ -206,7 +261,7 @@ pub fn normalize_windows_state_dir_for_pipe(state_dir: &Path) -> String {
                     tail.push(name.to_os_string());
                     cur = parent;
                 }
-                _ => break abs,
+                _ => break cleaned,
             }
         };
         normalize_windows_state_dir_str(&resolved.to_string_lossy())
@@ -1567,6 +1622,107 @@ mod windows_pipe_impl {
                 "default_windows_pipe_name MUST NOT create state_dir"
             );
         }
+
+        #[test]
+        fn live_normalize_windows_state_dir_for_pipe_expands_8_3_ancestor_with_parent_dir_tail() {
+            let unique = format!(
+                "hm-wp-longname-ancestor-{}-{}",
+                std::process::id(),
+                PIPE_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let long_ancestor = std::env::temp_dir().join(&unique);
+            std::fs::create_dir_all(&long_ancestor).expect("create long-named ancestor");
+
+            let expected =
+                normalize_windows_state_dir_for_pipe(&long_ancestor.join("nested-state"));
+
+            // Collect alternate spellings of the existing ancestor: wrong-case, verbatim `\\?\`,
+            // and the real NTFS 8.3 short path when 8.3 generation is enabled on the volume.
+            let mut ancestor_variants: Vec<std::path::PathBuf> = vec![
+                long_ancestor.clone(),
+                std::path::PathBuf::from(long_ancestor.to_string_lossy().to_uppercase()),
+                std::path::PathBuf::from(format!(r"\\?\{}", long_ancestor.display())),
+            ];
+            if let Some(parent) = long_ancestor.parent()
+                && let Some(parent_str) = parent.to_str()
+                && let Ok(output) = std::process::Command::new("cmd")
+                    .args(["/c", "dir", "/a", "/x", parent_str])
+                    .output()
+                && output.status.success()
+            {
+                let listing = String::from_utf8_lossy(&output.stdout);
+                let suffix = format!(" {unique}");
+                for line in listing.lines() {
+                    if line.trim_end().ends_with(&suffix) {
+                        for token in line.split_whitespace() {
+                            if token.contains('~') && token != unique {
+                                let short_path = parent.join(token);
+                                if short_path.exists() {
+                                    ancestor_variants.push(short_path.clone());
+                                    ancestor_variants.push(std::path::PathBuf::from(format!(
+                                        r"\\?\{}",
+                                        short_path.display()
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Before creating `nested-state`: every variant with and without `sub\..` / `.`
+            // must expand the existing ancestor identically and remain read-only.
+            for variant in &ancestor_variants {
+                let target = variant.join("nested-state");
+                assert_eq!(
+                    normalize_windows_state_dir_for_pipe(&target),
+                    expected,
+                    "pre-create direct mismatch for {}",
+                    target.display()
+                );
+                let with_parent = target.join("sub").join("..");
+                assert_eq!(
+                    normalize_windows_state_dir_for_pipe(&with_parent),
+                    expected,
+                    "pre-create sub/.. mismatch for {}",
+                    with_parent.display()
+                );
+                let with_cur = target.join(".");
+                assert_eq!(
+                    normalize_windows_state_dir_for_pipe(&with_cur),
+                    expected,
+                    "pre-create /. mismatch for {}",
+                    with_cur.display()
+                );
+            }
+            assert!(
+                !long_ancestor.join("nested-state").exists(),
+                "normalizer MUST NOT create absent child directory"
+            );
+
+            // After creating `nested-state`: every variant must still normalize identically to
+            // the pre-creation value so pipe names never drift across first-run directory creation.
+            std::fs::create_dir_all(long_ancestor.join("nested-state"))
+                .expect("create nested-state");
+            for variant in &ancestor_variants {
+                let target = variant.join("nested-state");
+                assert_eq!(
+                    normalize_windows_state_dir_for_pipe(&target),
+                    expected,
+                    "post-create direct mismatch for {}",
+                    target.display()
+                );
+                let with_parent = target.join("sub").join("..");
+                assert_eq!(
+                    normalize_windows_state_dir_for_pipe(&with_parent),
+                    expected,
+                    "post-create sub/.. mismatch for {}",
+                    with_parent.display()
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&long_ancestor);
+        }
     }
 }
 
@@ -1653,6 +1809,14 @@ mod tests {
         assert_eq!(
             normalize_windows_state_dir_for_pipe(Path::new(r"\\?\C:\ProgramData\Hogman\")),
             r"c:\programdata\hogman"
+        );
+        assert_eq!(
+            lexically_clean_path(Path::new("/a/b/nested-state/sub/..")),
+            Path::new("/a/b/nested-state")
+        );
+        assert_eq!(
+            lexically_clean_path(Path::new("/a/./b/../nested-state/.")),
+            Path::new("/a/nested-state")
         );
     }
 

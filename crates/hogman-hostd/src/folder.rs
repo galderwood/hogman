@@ -26,10 +26,14 @@
 //!   multi-range amplification with `416 Range Not Satisfiable`, and streams file
 //!   bytes in bounded `64 KiB` chunks with cancellation support.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use cap_std::fs::{Dir, OpenOptions};
@@ -53,6 +57,238 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Maximum number of directories retained in the Windows real-long-name lookup cache.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIR_LONG_NAME_CACHE_MAX_DIRS: usize = 256;
+
+/// Maximum number of entries in a single directory snapshot eligible for caching.
+/// Directories exceeding this bound bypass the cache and use a direct scan so memory
+/// stays strictly bounded.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIR_LONG_NAME_CACHE_MAX_ENTRIES_PER_DIR: usize = 10_000;
+
+/// Minimum age of a directory's `mtime` before its snapshot may be cached.
+///
+/// Prevents caching a racy snapshot of a directory modified within the filesystem's
+/// timestamp update granularity (for example, Windows NTFS's ~15.6 ms `KeQuerySystemTime`
+/// tick), ensuring newly created files never suffer stale negative lookups while steady-state
+/// directories and repeated 8.3 short-name probes stay cached in O(1).
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIR_LONG_NAME_CACHE_RACY_WINDOW: Duration = Duration::from_millis(100);
+
+/// Directory metadata stamp used to invalidate cached long-name snapshots on mutation
+/// or delete-and-recreate.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirCacheStamp {
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+#[cfg(windows)]
+#[inline]
+fn extract_dir_cache_stamp(meta: &cap_std::fs::Metadata) -> Option<DirCacheStamp> {
+    let modified = meta.modified().ok()?.into_std();
+    let created = meta.created().ok().map(|t| t.into_std());
+    Some(DirCacheStamp { modified, created })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+struct DirLongNameSnapshot {
+    stamp: DirCacheStamp,
+    /// Exact UTF-8 long filenames returned by `Dir::entries()` (`cFileName` on Windows).
+    exact: HashSet<String>,
+    /// Case-folded (`to_lowercase()`) -> first matching exact long filename.
+    lower_to_exact: HashMap<String, String>,
+    /// Monotonic access tick for bounded LRU eviction.
+    last_used: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl DirLongNameSnapshot {
+    fn lookup(&self, seg: &str) -> Option<String> {
+        if self.exact.contains(seg) {
+            return Some(seg.to_owned());
+        }
+        self.lower_to_exact.get(&seg.to_lowercase()).cloned()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirCacheLookup {
+    Hit(Option<String>),
+    Miss,
+}
+
+/// Pure-safe bounded per-directory cache of real long filenames (`cFileName`, never 8.3
+/// `cAlternateFileName`) keyed by canonical resolved directory segments under a single
+/// [`ConfinedFolderServer`] root and invalidated whenever directory metadata changes.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+struct DirLongNameCache {
+    max_dirs: usize,
+    max_entries_per_dir: usize,
+    racy_window: Duration,
+    entries: HashMap<Vec<String>, DirLongNameSnapshot>,
+    tick: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl DirLongNameCache {
+    fn new() -> Self {
+        Self::with_limits(
+            DIR_LONG_NAME_CACHE_MAX_DIRS,
+            DIR_LONG_NAME_CACHE_MAX_ENTRIES_PER_DIR,
+            DIR_LONG_NAME_CACHE_RACY_WINDOW,
+        )
+    }
+
+    fn with_limits(max_dirs: usize, max_entries_per_dir: usize, racy_window: Duration) -> Self {
+        Self {
+            max_dirs,
+            max_entries_per_dir,
+            racy_window,
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn max_entries_per_dir(&self) -> usize {
+        self.max_entries_per_dir
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn invalidate(&mut self, dir_key: &[String]) {
+        self.entries.remove(dir_key);
+    }
+
+    fn is_cacheable_stamp(&self, stamp: DirCacheStamp, now: SystemTime) -> bool {
+        now.duration_since(stamp.modified)
+            .is_ok_and(|age| age >= self.racy_window)
+    }
+
+    fn lookup(&mut self, dir_key: &[String], stamp: DirCacheStamp, seg: &str) -> DirCacheLookup {
+        if let Some(snap) = self.entries.get_mut(dir_key) {
+            if snap.stamp == stamp {
+                self.tick = self.tick.wrapping_add(1);
+                snap.last_used = self.tick;
+                return DirCacheLookup::Hit(snap.lookup(seg));
+            }
+            self.entries.remove(dir_key);
+        }
+        DirCacheLookup::Miss
+    }
+
+    fn insert(&mut self, dir_key: Vec<String>, mut snapshot: DirLongNameSnapshot) {
+        if self.max_dirs == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&dir_key)
+            && self.entries.len() >= self.max_dirs
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, snap)| snap.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        snapshot.last_used = self.tick;
+        self.entries.insert(dir_key, snapshot);
+    }
+}
+
+#[cfg(windows)]
+fn lock_dir_cache(cache: &Mutex<DirLongNameCache>) -> std::sync::MutexGuard<'_, DirLongNameCache> {
+    match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            guard
+        }
+    }
+}
+
+/// Scans real long directory entry names (`Some(utf8_name)` or `None` for non-UTF-8/errored
+/// entries) to find an exact match (preferred) or first case-folded match for `seg`, while
+/// optionally building a bounded [`DirLongNameSnapshot`] if total entry count stays within
+/// `max_entries`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn scan_dir_entries_for_segment<I>(
+    entries: I,
+    seg: &str,
+    max_entries: usize,
+    stamp: Option<DirCacheStamp>,
+) -> (Option<String>, Option<DirLongNameSnapshot>)
+where
+    I: IntoIterator<Item = Option<String>>,
+{
+    let seg_lower = seg.to_lowercase();
+    let mut matched_name: Option<String> = None;
+    let mut exact_found = false;
+    let mut exact: Option<HashSet<String>> = stamp.map(|_| HashSet::new());
+    let mut lower_to_exact: Option<HashMap<String, String>> = stamp.map(|_| HashMap::new());
+    let mut count: usize = 0;
+
+    for item in entries {
+        if exact.is_some() {
+            count += 1;
+            if count > max_entries {
+                // Exceeded per-directory cap: drop partial snapshot and fall back to direct scan.
+                exact = None;
+                lower_to_exact = None;
+                if exact_found {
+                    break;
+                }
+            }
+        }
+
+        let Some(name) = item else {
+            continue;
+        };
+
+        if !exact_found {
+            if name == seg {
+                matched_name = Some(name.clone());
+                exact_found = true;
+            } else if matched_name.is_none() && name.to_lowercase() == seg_lower {
+                matched_name = Some(name.clone());
+            }
+        }
+
+        if let (Some(exact_set), Some(lower_map)) = (exact.as_mut(), lower_to_exact.as_mut()) {
+            let lower = name.to_lowercase();
+            lower_map.entry(lower).or_insert_with(|| name.clone());
+            exact_set.insert(name);
+        } else if exact_found {
+            break;
+        }
+    }
+
+    let snapshot = match (stamp, exact, lower_to_exact) {
+        (Some(stamp), Some(exact), Some(lower_to_exact)) => Some(DirLongNameSnapshot {
+            stamp,
+            exact,
+            lower_to_exact,
+            last_used: 0,
+        }),
+        _ => None,
+    };
+    (matched_name, snapshot)
+}
 
 /// Bounded streaming read chunk size (`64 KiB`).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -90,6 +326,8 @@ pub struct ConfinedFolderServer {
     root: Arc<Dir>,
     root_identity: crate::config::FolderRootIdentity,
     blocking_io_sem: Arc<Semaphore>,
+    #[cfg(windows)]
+    dir_name_cache: Arc<Mutex<DirLongNameCache>>,
 }
 
 impl fmt::Debug for ConfinedFolderServer {
@@ -120,7 +358,14 @@ impl ConfinedFolderServer {
             root: Arc::new(dir),
             root_identity,
             blocking_io_sem: Arc::new(Semaphore::new(DEFAULT_MAX_FOLDER_BLOCKING_IO)),
+            #[cfg(windows)]
+            dir_name_cache: Arc::new(Mutex::new(DirLongNameCache::new())),
         })
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn dir_name_cache_len(&self) -> usize {
+        lock_dir_cache(&self.dir_name_cache).len()
     }
 
     /// Returns the opened directory's root identity (`(dev, ino)` on Unix) for `ShareRouteKey`
@@ -192,6 +437,8 @@ impl ConfinedFolderServer {
             .map(str::to_owned);
 
         let root = Arc::clone(&self.root);
+        #[cfg(windows)]
+        let dir_name_cache = Arc::clone(&self.dir_name_cache);
 
         // Acquire bounded blocking-I/O permit before entering Tokio's blocking pool so
         // concurrent folder requests cannot saturate blocking threads.
@@ -216,7 +463,19 @@ impl ConfinedFolderServer {
         // async executor threads are never blocked on disk I/O.
         let open_outcome = tokio::task::spawn_blocking(move || {
             let _io_permit = io_permit;
-            open_confined_target(&root, &parsed.segments, parsed.trailing_slash)
+            #[cfg(windows)]
+            {
+                open_confined_target(
+                    &root,
+                    &parsed.segments,
+                    parsed.trailing_slash,
+                    &dir_name_cache,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                open_confined_target(&root, &parsed.segments, parsed.trailing_slash)
+            }
         })
         .await;
 
@@ -521,12 +780,15 @@ fn is_windows_reparse_point(meta: &cap_std::fs::Metadata) -> bool {
 
 /// Walks every path segment under `root` on Windows using `cap_std::fs::Dir::entries()` real
 /// long filenames (blocking NTFS 8.3 short-name dotfile aliases like `SSH~1` -> `.ssh`),
-/// rejecting trailing `.`/`' '`, dotfiles, and ANY NTFS reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`,
-/// including junctions, symlinks, mount points, and AppExecLinks).
+/// accelerated by a bounded per-directory long-name cache invalidated on directory metadata
+/// changes (failing closed to a live scan if metadata cannot be read), and rejecting trailing
+/// `.`/`' '`, dotfiles, and ANY NTFS reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`, including
+/// junctions, symlinks, mount points, and AppExecLinks).
 #[cfg(windows)]
 fn resolve_confined_segments(
     root: &Dir,
     initial_segments: &[String],
+    dir_name_cache: &Mutex<DirLongNameCache>,
 ) -> std::result::Result<Vec<String>, FolderError> {
     if initial_segments.is_empty() {
         return Ok(Vec::new());
@@ -541,28 +803,56 @@ fn resolve_confined_segments(
         }
 
         let parent: &Dir = owned_dir.as_ref().unwrap_or(root);
-        let seg_lower = seg.to_lowercase();
+        let stamp_before = parent
+            .dir_metadata()
+            .ok()
+            .and_then(|meta| extract_dir_cache_stamp(&meta));
 
-        // Match strictly against real long filenames returned by FindFirstFileW/FindNextFileW
-        // (`cFileName`, never 8.3 `cAlternateFileName`), preferring an exact case match if
-        // present (for per-directory case-sensitive NTFS directories).
-        let mut matched_name: Option<String> = None;
-        for item in parent.entries().map_err(map_cap_err)? {
-            let Ok(entry) = item else {
-                continue;
-            };
-            let os_name = entry.file_name();
-            let Some(name) = os_name.to_str() else {
-                continue;
-            };
-            if name == seg.as_str() {
-                matched_name = Some(name.to_owned());
-                break;
+        let (matched_name, from_cache) = match stamp_before {
+            Some(stamp) => {
+                let (lookup, max_entries) = {
+                    let mut cache = lock_dir_cache(dir_name_cache);
+                    (
+                        cache.lookup(&resolved, stamp, seg),
+                        cache.max_entries_per_dir(),
+                    )
+                };
+                match lookup {
+                    DirCacheLookup::Hit(matched) => (matched, true),
+                    DirCacheLookup::Miss => {
+                        let entries = parent.entries().map_err(map_cap_err)?.map(|item| {
+                            item.ok().and_then(|e| e.file_name().into_string().ok())
+                        });
+                        let (matched, snapshot) =
+                            scan_dir_entries_for_segment(entries, seg, max_entries, Some(stamp));
+                        if let Some(snap) = snapshot {
+                            let stamp_after = parent
+                                .dir_metadata()
+                                .ok()
+                                .and_then(|meta| extract_dir_cache_stamp(&meta));
+                            if stamp_after == Some(stamp) {
+                                let now = SystemTime::now();
+                                let mut cache = lock_dir_cache(dir_name_cache);
+                                if cache.is_cacheable_stamp(stamp, now) {
+                                    cache.insert(resolved.clone(), snap);
+                                }
+                            }
+                        }
+                        (matched, false)
+                    }
+                }
             }
-            if matched_name.is_none() && name.to_lowercase() == seg_lower {
-                matched_name = Some(name.to_owned());
+            None => {
+                // Fail closed: if `dir_metadata()` / `modified()` failed, bypass the cache
+                // completely and perform a direct live scan of real long filenames.
+                let entries = parent
+                    .entries()
+                    .map_err(map_cap_err)?
+                    .map(|item| item.ok().and_then(|e| e.file_name().into_string().ok()));
+                let (matched, _) = scan_dir_entries_for_segment(entries, seg, 0, None);
+                (matched, false)
             }
-        }
+        };
 
         let Some(real_long_name) = matched_name else {
             return Err(FolderError::NotFound);
@@ -571,9 +861,15 @@ fn resolve_confined_segments(
             return Err(FolderError::NotFound);
         }
 
-        let lmeta = parent
-            .symlink_metadata(&real_long_name)
-            .map_err(map_cap_err)?;
+        let lmeta = match parent.symlink_metadata(&real_long_name) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if from_cache && err.kind() == io::ErrorKind::NotFound {
+                    lock_dir_cache(dir_name_cache).invalidate(&resolved);
+                }
+                return Err(map_cap_err(err));
+            }
+        };
         if is_windows_reparse_point(&lmeta) {
             return Err(FolderError::NotFound);
         }
@@ -743,10 +1039,15 @@ fn open_confined_regular_file(
 fn open_directory_target(
     root: &Dir,
     dir_segments: &[String],
+    #[cfg(windows)] dir_name_cache: &Mutex<DirLongNameCache>,
 ) -> std::result::Result<OpenedTarget, FolderError> {
     let mut index_segments = dir_segments.to_vec();
     index_segments.push("index.html".to_owned());
-    match resolve_confined_segments(root, &index_segments) {
+    #[cfg(windows)]
+    let index_resolution = resolve_confined_segments(root, &index_segments, dir_name_cache);
+    #[cfg(not(windows))]
+    let index_resolution = resolve_confined_segments(root, &index_segments);
+    match index_resolution {
         Ok(resolved_index) if !resolved_index.is_empty() => {
             let mut index_rel = PathBuf::new();
             for seg in &resolved_index {
@@ -798,10 +1099,17 @@ fn open_confined_target(
     root: &Dir,
     segments: &[String],
     trailing_slash: bool,
+    #[cfg(windows)] dir_name_cache: &Mutex<DirLongNameCache>,
 ) -> std::result::Result<OpenedTarget, FolderError> {
+    #[cfg(windows)]
+    let resolved = resolve_confined_segments(root, segments, dir_name_cache)?;
+    #[cfg(not(windows))]
     let resolved = resolve_confined_segments(root, segments)?;
 
     if resolved.is_empty() {
+        #[cfg(windows)]
+        return open_directory_target(root, &[], dir_name_cache);
+        #[cfg(not(windows))]
         return open_directory_target(root, &[]);
     }
 
@@ -821,6 +1129,9 @@ fn open_confined_target(
         return Err(FolderError::Forbidden);
     }
     if lmeta.is_dir() {
+        #[cfg(windows)]
+        return open_directory_target(root, &resolved, dir_name_cache);
+        #[cfg(not(windows))]
         return open_directory_target(root, &resolved);
     }
     if trailing_slash {
@@ -1303,8 +1614,6 @@ mod tests {
     use super::*;
     #[cfg(any(unix, windows))]
     use std::sync::atomic::{AtomicU64, Ordering};
-    #[cfg(unix)]
-    use std::time::Duration;
 
     #[cfg(any(unix, windows))]
     static FOLDER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2012,6 +2321,195 @@ mod tests {
 
         // Clean up junction before remove_dir_all.
         let _ = std::fs::remove_dir(&link_out);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_long_name_cache_enforces_exact_preference_invalidation_bounds_and_racy_window() {
+        let base_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp_v1 = DirCacheStamp {
+            modified: base_time,
+            created: Some(base_time),
+        };
+        let stamp_v2 = DirCacheStamp {
+            modified: base_time + Duration::from_millis(50),
+            created: Some(base_time),
+        };
+        let stamp_recreated = DirCacheStamp {
+            modified: base_time,
+            created: Some(base_time + Duration::from_secs(1)),
+        };
+
+        let mut cache = DirLongNameCache::with_limits(2, 4, Duration::from_millis(100));
+
+        // 1. Racy-mtime window: timestamps within 100ms of `now` (or in the future) are NOT cached.
+        assert!(!cache.is_cacheable_stamp(stamp_v1, base_time + Duration::from_millis(50)));
+        assert!(!cache.is_cacheable_stamp(stamp_v2, base_time));
+        assert!(cache.is_cacheable_stamp(stamp_v1, base_time + Duration::from_millis(100)));
+
+        // 2. Scan within per-directory entry cap builds snapshot; exact match beats case-folded.
+        let entries = vec![
+            Some(".ssh".to_owned()),
+            Some("Readme.txt".to_owned()),
+            Some("readme.txt".to_owned()),
+            Some("sub".to_owned()),
+        ];
+        let (matched, snap) =
+            scan_dir_entries_for_segment(entries, "readme.txt", 4, Some(stamp_v1));
+        assert_eq!(matched.as_deref(), Some("readme.txt"));
+        let snap = snap.expect("directory within entry cap must produce cache snapshot");
+        cache.insert(Vec::new(), snap);
+        assert_eq!(cache.len(), 1);
+
+        // Exact hit, case-insensitive hit, and cached negative hit for 8.3 short alias (`SSH~1`).
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "readme.txt"),
+            DirCacheLookup::Hit(Some("readme.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "Readme.txt"),
+            DirCacheLookup::Hit(Some("Readme.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "README.TXT"),
+            DirCacheLookup::Hit(Some("Readme.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "SSH~1"),
+            DirCacheLookup::Hit(None),
+            "8.3 short-name alias must return a cached negative Hit(None) without rescanning"
+        );
+
+        // 3. Invalidation on modified timestamp change and on created timestamp change.
+        assert_eq!(cache.lookup(&[], stamp_v2, "readme.txt"), DirCacheLookup::Miss);
+        assert_eq!(cache.len(), 0, "stale entry must be evicted on stamp mismatch");
+
+        let (_, snap2) = scan_dir_entries_for_segment(
+            vec![Some("a.txt".to_owned())],
+            "a.txt",
+            4,
+            Some(stamp_v1),
+        );
+        cache.insert(vec!["dir1".to_owned()], snap2.unwrap());
+        assert_eq!(
+            cache.lookup(&["dir1".to_owned()], stamp_recreated, "a.txt"),
+            DirCacheLookup::Miss
+        );
+
+        // 4. Total cached directory bound (`max_dirs = 2`) evicts LRU directory.
+        for name in ["d1", "d2", "d3"] {
+            let (_, snap_i) = scan_dir_entries_for_segment(
+                vec![Some(format!("{name}.txt"))],
+                &format!("{name}.txt"),
+                4,
+                Some(stamp_v1),
+            );
+            cache.insert(vec![name.to_owned()], snap_i.unwrap());
+            if name == "d2" {
+                // Touch d1 so d2 becomes LRU before inserting d3.
+                assert_eq!(
+                    cache.lookup(&["d1".to_owned()], stamp_v1, "d1.txt"),
+                    DirCacheLookup::Hit(Some("d1.txt".to_owned()))
+                );
+            }
+        }
+        assert_eq!(cache.len(), 2, "cache must stay bounded at max_dirs");
+        assert_eq!(
+            cache.lookup(&["d2".to_owned()], stamp_v1, "d2.txt"),
+            DirCacheLookup::Miss,
+            "LRU directory d2 must be evicted"
+        );
+        assert_eq!(
+            cache.lookup(&["d1".to_owned()], stamp_v1, "d1.txt"),
+            DirCacheLookup::Hit(Some("d1.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&["d3".to_owned()], stamp_v1, "d3.txt"),
+            DirCacheLookup::Hit(Some("d3.txt".to_owned()))
+        );
+
+        // 5. Per-directory entry cap (`max_entries = 4`): 5 entries bypasses caching cleanly
+        //    while still finding the requested target.
+        let oversized = vec![
+            Some("f1.txt".to_owned()),
+            Some("f2.txt".to_owned()),
+            None,
+            Some("f4.txt".to_owned()),
+            Some("Target.TXT".to_owned()),
+        ];
+        let (over_match, over_snap) =
+            scan_dir_entries_for_segment(oversized, "target.txt", 4, Some(stamp_v1));
+        assert_eq!(over_match.as_deref(), Some("Target.TXT"));
+        assert!(
+            over_snap.is_none(),
+            "directory exceeding per-dir entry cap MUST NOT be cached"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_folder_long_name_cache_populates_blocks_8_3_and_invalidates_on_change() {
+        let base = temp_folder_dir("win-dir-cache");
+        let root = base.join("share");
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh").join("x"), b"DOTFILE SECRET").unwrap();
+        std::fs::write(root.join("alpha.txt"), b"alpha-v1").unwrap();
+
+        // Wait past DIR_LONG_NAME_CACHE_RACY_WINDOW (100ms) so root's mtime is cacheable.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let server = ConfinedFolderServer::open(&root).unwrap();
+        let cancel = CancellationToken::new();
+        let empty = HeaderMap::new();
+        assert_eq!(server.dir_name_cache_len(), 0);
+
+        // First request populates cache for root.
+        let r1 = server
+            .serve_request(&Method::GET, "/alpha.txt", &empty, cancel.clone())
+            .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            server.dir_name_cache_len(),
+            1,
+            "steady-state directory should populate the Windows long-name cache"
+        );
+
+        // Second request (case-insensitive) and 8.3 short-name probe hit populated cache.
+        let r2 = server
+            .serve_request(&Method::GET, "/ALPHA.TXT", &empty, cancel.clone())
+            .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        let r_short = server
+            .serve_request(&Method::GET, "/SSH~1/x", &empty, cancel.clone())
+            .await;
+        assert_eq!(r_short.status(), StatusCode::NOT_FOUND);
+
+        // Mutating the directory (create new file + delete alpha.txt) advances NTFS mtime and
+        // invalidates the cached snapshot cleanly.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::write(root.join("beta.txt"), b"beta-new").unwrap();
+        std::fs::remove_file(root.join("alpha.txt")).unwrap();
+
+        let r_beta = server
+            .serve_request(&Method::GET, "/beta.txt", &empty, cancel.clone())
+            .await;
+        assert_eq!(
+            r_beta.status(),
+            StatusCode::OK,
+            "newly created file must be visible immediately after mtime invalidation"
+        );
+        let body = r_beta.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"beta-new");
+
+        let r_deleted = server
+            .serve_request(&Method::GET, "/alpha.txt", &empty, cancel.clone())
+            .await;
+        assert_eq!(
+            r_deleted.status(),
+            StatusCode::NOT_FOUND,
+            "deleted file must return 404 after invalidation"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3818,23 +3818,35 @@ async fn v022_registry_watch_loop_detects_silent_stall_and_clears_on_sse_keepali
             .await;
         let _ = sock.flush().await;
 
-        // Wait until the test signals us to emit an SSE keepalive comment.
+        // Wait until the test signals us to emit SSE keepalive comments, then stream periodic
+        // heartbeats until cancelled so loaded-host scheduling jitter cannot re-trip the short
+        // test staleness threshold before the test observes `!is_stale()` (`I-170`).
         tokio::select! {
             biased;
-            _ = cancel_srv.cancelled() => return,
+            _ = cancel_srv.cancelled() => (),
             Some(()) = keepalive_rx.recv() => {
                 let payload = b": keepalive\n\n";
                 let frame = format!("{:x}\r\n{}\r\n", payload.len(), std::str::from_utf8(payload).unwrap());
-                let _ = sock.write_all(frame.as_bytes()).await;
-                let _ = sock.flush().await;
+                loop {
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if sock.flush().await.is_err() {
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel_srv.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                    }
+                }
             }
         }
-        cancel_srv.cancelled().await;
     });
 
     let freshness = Arc::new(RegistryWatchFreshness::with_thresholds(
-        Duration::from_millis(60),
-        Duration::from_millis(60),
+        Duration::from_millis(150),
+        Duration::from_millis(150),
     ));
     let watch_cfg = RegistryWatchConfig {
         registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
@@ -3850,21 +3862,30 @@ async fn v022_registry_watch_loop_detects_silent_stall_and_clears_on_sse_keepali
         cancel.clone(),
     );
 
-    // Stream sits silent past 60ms threshold -> staleness detector must fire warning!
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while freshness.warn_count() == 0 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+    // Stream sits silent past 150ms threshold -> staleness detector must fire warning!
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let st = freshness.status();
+            if st.connected && st.warn_count > 0 && st.is_stale {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .expect("silent SSE watch stream must trigger staleness warning once elapsed > threshold");
     assert!(freshness.is_stale());
+    let sync_before_keepalive = freshness.last_registry_sync_at();
 
     // Emit SSE keepalive comment -> staleness must clear!
     keepalive_tx.send(()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while freshness.is_stale() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let st = freshness.status();
+            if !st.is_stale && freshness.last_registry_sync_at() > sync_before_keepalive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await

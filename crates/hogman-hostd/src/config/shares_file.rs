@@ -971,7 +971,7 @@ pub fn write_strict_owner_file(path: &Path, bytes: &[u8], max_bytes: u64) -> Res
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp_path, path)?;
+        crate::acl::rename_replace_atomic(&tmp_path, path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

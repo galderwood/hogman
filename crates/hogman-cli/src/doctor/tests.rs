@@ -260,7 +260,7 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
     state.apply_entry(g1_entry, None).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let rec = PenClientRecord::new_active(
+    let mut rec = PenClientRecord::new_active(
         group_id,
         state.genesis_hash(),
         "docpen".to_owned(),
@@ -276,6 +276,18 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
         Url::parse("https://registry.example.net").unwrap(),
         Vec::new(),
         Some(dir),
+    );
+    rec.cached_host_shares.insert(
+        host_sk.public_key(),
+        vec![hogman_dag::HostShareEntry {
+            slug: "docapp".to_owned(),
+            display_name: Some("DocApp".to_owned()),
+            kind: hogman_dag::HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        }],
     );
     store.upsert_pen(rec).unwrap();
     store.save_pen_authority_log(&state).unwrap();
@@ -1115,7 +1127,7 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
         b"fake-owner-secret-b",
     )
     .unwrap();
-    let sock_path = state_dir.join("daemon.sock");
+    let sock_path = crate::config::default_daemon_socket_path(&state_dir);
 
     // 1. Non-interactive refuses fail-closed and leaves state untouched.
     let mut non_tty_io = MockIo {
@@ -1174,6 +1186,39 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
         assert!(state_dir.join("client_state.json").exists());
         drop(listener);
         // Dead/stale socket left on disk after drop returns ConnectionRefused and does not block.
+    }
+
+    #[cfg(windows)]
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _enter = rt.enter();
+        let pipe_name = sock_path.to_string_lossy().into_owned();
+        let listener =
+            hogman_win_proc::WindowsNamedPipeListener::bind_server_write_only(&pipe_name).unwrap();
+        let mut sock_live_io = MockIo {
+            response: Some("RESET\n".to_owned()),
+            prompts: String::new(),
+            outputs: String::new(),
+        };
+        let sock_err =
+            run_doctor_reset_state_with_io(&state_dir, &sock_path, false, true, &mut sock_live_io)
+                .expect_err("live Windows daemon named pipe must refuse --reset-state");
+        assert!(
+            sock_err
+                .to_string()
+                .contains("while `hogman daemon` is running"),
+            "err={sock_err}"
+        );
+        assert!(
+            sock_live_io.prompts.is_empty(),
+            "must refuse before prompting when daemon named pipe is live"
+        );
+        assert!(state_dir.join("client_state.json").exists());
+        drop(listener);
+        // Closed named pipe disappears immediately on drop and does not block RESET below.
     }
 
     // 3. Wrong confirmation token leaves state untouched.
@@ -1498,24 +1543,84 @@ async fn doctor_orphaned_share_pins_passes_when_clean_and_warns_with_assign_reme
 
 #[tokio::test]
 async fn i156_doctor_daemon_socket_check_warns_on_windows_and_verifies_unix_socket() {
-    let win_check = super::checks::non_unix_daemon_socket_check(std::path::Path::new(
-        r"\\.\pipe\hogman-daemon",
-    ));
-    assert_eq!(win_check.name, "daemon_socket");
-    assert_eq!(
-        win_check.status,
-        CheckStatus::Warn,
-        "Windows daemon_socket check must emit Warn instead of false-green Pass (I-156)"
+    let win_pipe = r"\\.\pipe\hogman-daemon-0123456789abcdef0123456789abcdef";
+
+    // Absent Windows pipe -> Warn (not false-green Pass).
+    let win_absent = super::checks::format_windows_daemon_socket_check(win_pipe, Ok(false));
+    assert_eq!(win_absent.name, "daemon_socket");
+    assert_eq!(win_absent.status, CheckStatus::Warn);
+    assert!(win_absent.detail.contains("not found"), "detail={}", win_absent.detail);
+    assert!(win_absent.remediation.is_some());
+
+    // Insecure Windows pipe -> Warn fail-closed.
+    let win_insecure = super::checks::format_windows_daemon_socket_check(
+        win_pipe,
+        Err("insecure Windows named pipe: untrusted SID".to_owned()),
     );
+    assert_eq!(win_insecure.status, CheckStatus::Warn);
+    assert!(win_insecure.detail.contains("insecure"), "detail={}", win_insecure.detail);
+    assert!(win_insecure.remediation.is_some());
+
+    // Owner-verified live Windows pipe -> Pass.
+    let win_live = super::checks::format_windows_daemon_socket_check(win_pipe, Ok(true));
+    assert_eq!(win_live.status, CheckStatus::Pass);
     assert!(
-        win_check
-            .detail
-            .to_ascii_lowercase()
-            .contains("not yet implemented"),
+        win_live.detail.contains("owner-verified Windows named pipe"),
         "detail={}",
-        win_check.detail
+        win_live.detail
     );
-    assert!(win_check.remediation.is_some());
+    assert!(win_live.remediation.is_none());
+
+    #[cfg(windows)]
+    {
+        let state_dir = std::env::temp_dir().join(format!(
+            "hm-doc-win-pipe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pipe_path = crate::config::default_daemon_socket_path(&state_dir);
+
+        // Missing live pipe -> Warn
+        let missing_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(pipe_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let missing_check = missing_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(missing_check.status, CheckStatus::Warn);
+
+        // Live authenticated DaemonSnapshotServer pipe -> Pass
+        let srv = crate::native_host::DaemonSnapshotServer::bind(
+            pipe_path.clone(),
+            crate::native_host::NativeHostSnapshot::v2(vec![]),
+        )
+        .expect("bind live Windows daemon snapshot pipe");
+        let ok_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(pipe_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let ok_check = ok_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(ok_check.status, CheckStatus::Pass, "detail={}", ok_check.detail);
+        srv.shutdown().await;
+    }
 
     #[cfg(unix)]
     {
@@ -1726,6 +1831,18 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
                 Some(dir),
             );
             rec.owner_vault_sealed = sealed;
+            rec.cached_host_shares.insert(
+                host_sk.public_key(),
+                vec![hogman_dag::HostShareEntry {
+                    slug: "sealapp".to_owned(),
+                    display_name: Some("SealApp".to_owned()),
+                    kind: hogman_dag::HostShareKind::Web,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                }],
+            );
             store.upsert_pen(rec).unwrap();
             store.save_pen_authority_log(&state).unwrap();
 
@@ -2036,4 +2153,344 @@ async fn live_windows_doctor_hot_key_backend_warns_legacy_migrates_to_pass_and_f
     );
 
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_and_idle_host_pass() {
+    use crate::state::PenClientRecord;
+    use hogman_dag::{
+        AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile,
+        PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_acme_root_grant, sign_device_pop, wrap_gmk,
+    };
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-doctor-v0215-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_kem = HybridKemKeyPair::generate().unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let now = crate::ops::unix_now_secs();
+
+    // 1. Pre-Phase-B pen with expiring (3-day) CertGrant on IDLE host (0 HTTPS shares):
+    //    - `cert_grants` MUST be Pass (idle host!)
+    //    - `layer1_identity` MUST be non-failing Pass with `hogman pen upgrade-format` hint!
+    let mut dir_a = DirectorySnapshot {
+        pen_name: "Legacy Pen".to_owned(),
+        pen_slug: "legacypen".to_owned(),
+        ..Default::default()
+    };
+    dir_a.members.insert(
+        host_sk.public_key(),
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "box".to_owned(),
+            member_id: None,
+        },
+    );
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: host_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek.clone(),
+            initial_device_pop: sign_device_pop(&host_sk, &group_id, &host_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_sk.public_key())
+                .unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_a)
+                .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                group_id,
+                now - 10,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let gid1 = GrantId::generate().unwrap();
+    let exp1 = now + 3 * 86_400;
+    let g1 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: gid1,
+            host_pubkey: host_sk.public_key(),
+            expires_at_unix: exp1,
+            ns1_grant_sig: sign_acme_root_grant(
+                &sk_owner,
+                &group_id,
+                1,
+                &gid1,
+                &host_sk.public_key(),
+                exp1,
+            ),
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(g1, None).unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        state.genesis_hash(),
+        "legacypen".to_owned(),
+        "pens.example".to_owned(),
+        host_sk.public_key(),
+        sk_owner.public_key(),
+        rb.pk_recovery,
+        1,
+        1,
+        1,
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example.net").unwrap(),
+        Vec::new(),
+        Some(dir_a.clone()),
+    );
+    store.upsert_pen(rec.clone()).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    let rep1 = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        rep1.checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .unwrap()
+            .status,
+        CheckStatus::Pass,
+        "idle host with 0 HTTPS shares must NOT warn or fail in doctor"
+    );
+    let id_check1 = rep1
+        .checks
+        .iter()
+        .find(|c| c.name == "member_identity")
+        .expect("member_identity check present");
+    assert_eq!(id_check1.status, CheckStatus::Pass);
+    assert!(
+        id_check1.detail.contains("hogman pen upgrade-format"),
+        "expected non-failing upgrade-format hint: {:?}",
+        id_check1.detail
+    );
+
+    // 2. Upgraded Phase-B pen with `handles_exhausted_at_unix` latched -> `Warn` including latch date!
+    let mut dir_b = dir_a;
+    dir_b.members.get_mut(&host_sk.public_key()).unwrap().member_id = Some([0x11u8; 16]);
+    dir_b.handles_exhausted_at_unix = Some(1_780_000_000);
+    rec.directory = Some(dir_b);
+    store.upsert_pen(rec).unwrap();
+
+    let rep2 = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    let id_check2 = rep2
+        .checks
+        .iter()
+        .find(|c| c.name == "member_identity")
+        .expect("member_identity check present");
+    assert_eq!(id_check2.status, CheckStatus::Warn);
+    assert!(
+        id_check2.detail.contains("retired handles exhausted")
+            && id_check2.detail.contains("latched 2026-05-28")
+            && id_check2
+                .remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("--clear-retired-handles"),
+        "expected exhausted warning with latch date & remediation: {:?}",
+        id_check2
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn doctor_config_endpoints_and_insecure_state_dir_visibility() {
+    use crate::config::{HogmanConfig, save_config};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-doc-ep-{}", hex::encode(rnd)));
+    let state_dir = work.join("state");
+    std::fs::create_dir_all(&work).unwrap();
+
+    #[cfg(unix)]
+    let custom_sock_str = work.join("custom-hogman.sock").display().to_string();
+    #[cfg(windows)]
+    let custom_sock_str = r"\\.\pipe\hogman-custom-doctor-test".to_owned();
+    #[cfg(not(any(unix, windows)))]
+    let custom_sock_str = "/tmp/custom-hogman.sock".to_owned();
+
+    let custom_cfg = HogmanConfig {
+        registry_url: Some("https://custom-reg.hogman.example".to_owned()),
+        signup_url: Some("https://custom-signup.hogman.example".to_owned()),
+        apex: Some("p.custom.example".to_owned()),
+        socket: Some(custom_sock_str.clone()),
+        relays: Some(vec!["https://relay-custom.hogman.example".to_owned()]),
+        proxy: Some("https://u:SUPERSECRET_PASS@proxy.custom.example:8443".to_owned()),
+        ..Default::default()
+    };
+    save_config(&state_dir, &custom_cfg, false).unwrap();
+
+    let report = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    let ep_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "config_endpoints")
+        .expect("doctor must display non-default config endpoints");
+    assert_eq!(ep_check.status, CheckStatus::Warn);
+    assert!(ep_check.detail.contains("custom-reg.hogman.example"));
+    assert!(ep_check.detail.contains("p.custom.example"));
+    assert!(ep_check.detail.contains(&format!("socket={custom_sock_str}")));
+    assert!(
+        ep_check
+            .detail
+            .contains("relays=https://relay-custom.hogman.example")
+    );
+    assert!(
+        ep_check
+            .detail
+            .contains("proxy=https://***@proxy.custom.example:8443")
+    );
+    assert!(!ep_check.detail.contains("SUPERSECRET_PASS"));
+
+    // Verify doctor fails closed on insecure state_dir WITHOUT silently chmodding it!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_report = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let cfg_check = bad_report
+            .checks
+            .iter()
+            .find(|c| c.name == "config")
+            .expect("doctor must report config FAIL");
+        assert_eq!(cfg_check.status, CheckStatus::Fail);
+        let mode_after = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after, 0o755,
+            "hogman doctor MUST NOT silently chmod state_dir"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn doctor_redacts_configured_proxy_credentials_in_plain_and_json() {
+    use crate::config::{HogmanConfig, save_config};
+
+    let secret_user = "corpuser";
+    let secret_pass = "S3CR3T_PROXY_PW_4651";
+    let auth_proxy = format!("https://{secret_user}:{secret_pass}@proxy.corp.example:8443");
+    let cfg = HogmanConfig {
+        proxy: Some(auth_proxy),
+        ..Default::default()
+    };
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-doc-proxy-{}", hex::encode(rnd)));
+    let state_dir = work.join("state");
+    save_config(&state_dir, &cfg, false).unwrap();
+
+    let doc_cfg = DoctorConfig {
+        state_dir: Some(state_dir),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    };
+    let doc_dbg = format!("{doc_cfg:?}");
+    assert!(!doc_dbg.contains(secret_pass), "{doc_dbg}");
+    let report = run_doctor(&doc_cfg).await;
+    let plain = report.render_plain();
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    assert!(
+        plain.contains("https://***@proxy.corp.example:8443"),
+        "{plain}"
+    );
+    assert!(
+        json.contains("https://***@proxy.corp.example:8443"),
+        "{json}"
+    );
+    assert!(
+        !plain.contains(secret_user) && !plain.contains(secret_pass),
+        "{plain}"
+    );
+    assert!(
+        !json.contains(secret_user) && !json.contains(secret_pass),
+        "{json}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
 }

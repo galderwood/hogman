@@ -19,14 +19,13 @@ use super::secret_io::current_effective_uid;
 #[cfg(unix)]
 use super::target_validation::verify_trusted_os_compat_symlink;
 use super::target_validation::{
-    TargetValidationPolicy, validate_folder_target, validate_game_target, validate_web_target,
+    TargetValidationPolicy, validate_folder_target, validate_web_target,
 };
-use super::{SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget, parse_spki_sha256_pin};
-use crate::ssrf::IdentityHeaderConfig;
+use super::{ShareConfig, ShareScope, UpstreamTarget, parse_spki_sha256_pin};
 use crate::{HostdError, Result};
 
-/// Current schema version for [`LocalSharesFile`].
-pub const LOCAL_SHARES_FILE_VERSION: u32 = 1;
+/// Current schema version for [`LocalSharesFile`] (`v0.2.15` slimmed opinionated format).
+pub const LOCAL_SHARES_FILE_VERSION: u32 = 2;
 
 /// Maximum allowed size of a local `shares.json` file (`256 KiB`).
 pub const MAX_LOCAL_SHARES_FILE_BYTES: u64 = 256 * 1024;
@@ -40,15 +39,12 @@ pub const HOSTD_RUNTIME_MODE_FILE_VERSION: u32 = 1;
 /// Maximum allowed size of a local `<pid_file>.mode.json` runtime mode file (`4 KiB`).
 pub const MAX_HOSTD_RUNTIME_MODE_FILE_BYTES: u64 = 4096;
 
-const fn default_true() -> bool {
-    true
-}
-
 fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Local share kind in [`LocalShareSpec`].
+/// Local share kind in [`LocalShareSpec`] (strictly HTTPS `Web` or confined `Folder`;
+/// TCP/UDP/TCP+UDP port listeners live in `streams.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalShareKind {
@@ -56,8 +52,6 @@ pub enum LocalShareKind {
     Web,
     /// Confined static folder share served via `cap-std`.
     Folder,
-    /// Direct-Only `ALPN_GAME` TCP/UDP game server share.
-    Game,
 }
 
 /// Complete local shares file persisted as `0600` JSON alongside `hostd.json`.
@@ -68,7 +62,7 @@ pub enum LocalShareKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalSharesFile {
-    /// Schema version (must equal [`LOCAL_SHARES_FILE_VERSION`] = `1`).
+    /// Schema version (must equal [`LOCAL_SHARES_FILE_VERSION`] = `2`).
     pub version: u32,
     /// Optional pen slug used to derive FQDNs (`<slug>--<pen_slug>.<pen_apex>`)
     /// when `LocalShareSpec::fqdn` is omitted, and cross-checked against `fqdn`
@@ -80,7 +74,7 @@ pub struct LocalSharesFile {
     pub shares: Vec<LocalShareSpec>,
 }
 
-/// A single local share entry in [`LocalSharesFile`].
+/// A single local HTTPS web or confined folder share entry in [`LocalSharesFile`] (`v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalShareSpec {
@@ -90,64 +84,25 @@ pub struct LocalShareSpec {
     /// derived from `slug`, `LocalSharesFile::pen_slug`, and `HostdConfig::pen_apex`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fqdn: Option<String>,
-    /// Share kind (`web`, `folder`, or `game`).
+    /// Share kind (`web` or `folder`).
     pub kind: LocalShareKind,
 
     /// Local `http://` or `https://` upstream URL (Web shares only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_url: Option<String>,
-    /// Optional explicit `Host` header sent upstream (Web shares only).
+    /// Optional SPKI SHA-256 pin (`64` hex chars or `"sha256:<64-hex>"`) for `https://`
+    /// upstream verification (Web HTTPS shares only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_host: Option<String>,
-    /// Optional PEM CA certificate path for `https://` upstream verification (Web shares only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_ca_pem: Option<PathBuf>,
-    /// Optional 64-hex SHA-256 SPKI pin for `https://` upstream verification (Web shares only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_cert_sha256: Option<String>,
-    /// Optional TLS SNI override for `https://` upstream verification (Web shares only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_server_name: Option<String>,
+    pub tls_pin: Option<String>,
 
     /// Absolute non-symlink directory root served via `cap-std` (Folder shares only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_dir: Option<PathBuf>,
-    /// Whether to render a directory listing for directories without an `index.html` (Folder shares only).
-    #[serde(default = "default_true")]
-    pub allow_directory_listing: bool,
-    /// Strict download-only drop mode (Folder shares only): disables `index.html` auto-serving
-    /// and enforces `Content-Disposition: attachment` on active web types plus `FOLDER_SANDBOX_CSP`.
-    /// Defaults to `true` when omitted during deserialization so legacy pre-v0.2.1 `shares.json`
-    /// entries keep their original strict download-only posture on upgrade.
-    #[serde(default = "default_true")]
-    pub download_only: bool,
-    /// Opt-in flag disabling `STATIC_SITE_SANDBOX_CSP` for fully trusted static sites
-    /// (Folder shares only; conflicts with `download_only`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub trusted_site: bool,
 
-    /// Game transport protocol (`"tcp"`, `"udp"`, or `"tcp_udp"`; Game shares only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_proto: Option<String>,
-    /// Local game server target (`<ip>:<port>` or `localhost:<port>`; Game shares only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend_addr: Option<String>,
-
-    /// Opt-in identity header forwarding (`X-Hogman-*` is ALWAYS stripped on ingress first).
-    #[serde(default)]
-    pub identity_headers: IdentityHeaderConfig,
-    /// Optional per-share override of `Set-Cookie` wider-domain handling.
-    #[serde(default)]
-    pub set_cookie_guard: SetCookieGuardMode,
-    /// Host-local direct-P2P-only enforcement for Web and Folder shares.
-    /// Never published in `SignedHostShares`. Forbidden on `LocalShareKind::Game`.
+    /// Host-local direct-P2P-only enforcement for Web and Folder shares (default `false`).
+    /// Never published in `SignedHostShares`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub direct_only: bool,
-    /// Host-local trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <share-fqdn>`
-    /// injection for Web shares only (`None | Some(true)` = enabled, `Some(false)` = opt-out).
-    /// Never published in `SignedHostShares`. Rejected fail-closed on Folder and Game shares.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarded_headers: Option<bool>,
 }
 
 impl LocalShareSpec {
@@ -158,104 +113,34 @@ impl LocalShareSpec {
             fqdn: None,
             kind: LocalShareKind::Web,
             upstream_url: Some(upstream_url.into()),
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
+            tls_pin: None,
             root_dir: None,
-            allow_directory_listing: false,
-            download_only: false,
-            trusted_site: false,
-            game_proto: None,
-            backend_addr: None,
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: None,
         }
     }
 
     /// Constructs a local confined Folder share specification.
-    pub fn folder(
-        slug: impl Into<String>,
-        root_dir: impl Into<PathBuf>,
-        allow_directory_listing: bool,
-    ) -> Self {
+    pub fn folder(slug: impl Into<String>, root_dir: impl Into<PathBuf>) -> Self {
         Self {
             slug: slug.into(),
             fqdn: None,
             kind: LocalShareKind::Folder,
             upstream_url: None,
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
+            tls_pin: None,
             root_dir: Some(root_dir.into()),
-            allow_directory_listing,
-            download_only: false,
-            trusted_site: false,
-            game_proto: None,
-            backend_addr: None,
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: None,
         }
     }
 
-    /// Constructs a local Direct-Only Game share specification.
-    pub fn game(
-        slug: impl Into<String>,
-        game_proto: impl Into<String>,
-        backend_addr: impl Into<String>,
-    ) -> Self {
-        Self {
-            slug: slug.into(),
-            fqdn: None,
-            kind: LocalShareKind::Game,
-            upstream_url: None,
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
-            root_dir: None,
-            allow_directory_listing: false,
-            download_only: false,
-            trusted_site: false,
-            game_proto: Some(game_proto.into()),
-            backend_addr: Some(backend_addr.into()),
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
-            direct_only: false,
-            forwarded_headers: None,
-        }
-    }
-
-    /// Enables or disables strict download-only drop mode on a folder share spec.
-    pub fn with_download_only(mut self, download_only: bool) -> Self {
-        self.download_only = download_only;
-        self
-    }
-
-    /// Enables or disables trusted-site mode (omits `STATIC_SITE_SANDBOX_CSP`) on a folder share spec.
-    pub fn with_trusted_site(mut self, trusted_site: bool) -> Self {
-        self.trusted_site = trusted_site;
+    /// Sets an optional SPKI SHA-256 TLS pin on an HTTPS Web share spec.
+    pub fn with_tls_pin(mut self, tls_pin: Option<String>) -> Self {
+        self.tls_pin = tls_pin;
         self
     }
 
     /// Enables or disables host-local `direct_only` enforcement on a Web or Folder share spec.
     pub fn with_direct_only(mut self, direct_only: bool) -> Self {
         self.direct_only = direct_only;
-        self
-    }
-
-    /// Enables or disables trusted `X-Forwarded-Proto` / `X-Forwarded-Host` injection on a Web
-    /// share spec (default: enabled).
-    ///
-    /// Stores `None` when `true` so default `shares.json` omits the field cleanly, and
-    /// `Some(false)` when opting out.
-    pub fn with_forwarded_headers(mut self, forwarded_headers: bool) -> Self {
-        self.forwarded_headers = if forwarded_headers { None } else { Some(false) };
         self
     }
 
@@ -310,12 +195,9 @@ impl LocalShareSpec {
 
         let target = match self.kind {
             LocalShareKind::Web => {
-                if self.root_dir.is_some()
-                    || self.game_proto.is_some()
-                    || self.backend_addr.is_some()
-                {
+                if self.root_dir.is_some() {
                     return Err(HostdError::Config(format!(
-                        "web share {:?} must not set folder or game target fields",
+                        "web share {:?} must not set folder root_dir",
                         self.slug
                     )));
                 }
@@ -324,55 +206,27 @@ impl LocalShareSpec {
                 })?;
                 let url = validate_web_target(raw_url, policy)?;
                 if url.scheme() == "https" {
-                    if let Some(ref pin) = self.upstream_cert_sha256 {
+                    if let Some(ref pin) = self.tls_pin {
                         parse_spki_sha256_pin(pin)?;
                     }
                     UpstreamTarget::Https {
                         url,
-                        upstream_host: self.upstream_host.clone(),
-                        upstream_ca_pem: self.upstream_ca_pem.clone(),
-                        upstream_cert_sha256: self.upstream_cert_sha256.clone(),
-                        upstream_server_name: self.upstream_server_name.clone(),
+                        tls_pin: self.tls_pin.clone(),
                     }
                 } else {
-                    if self.upstream_ca_pem.is_some()
-                        || self.upstream_cert_sha256.is_some()
-                        || self.upstream_server_name.is_some()
-                    {
+                    if self.tls_pin.is_some() {
                         return Err(HostdError::Config(format!(
-                            "http:// web share {:?} must not set HTTPS-only TLS pinning/CA fields",
+                            "http:// web share {:?} must not set HTTPS-only tls_pin",
                             self.slug
                         )));
                     }
-                    UpstreamTarget::Http {
-                        url,
-                        upstream_host: self.upstream_host.clone(),
-                    }
+                    UpstreamTarget::Http { url }
                 }
             }
             LocalShareKind::Folder => {
-                if self.forwarded_headers.is_some() {
+                if self.upstream_url.is_some() || self.tls_pin.is_some() {
                     return Err(HostdError::Config(format!(
-                        "folder share {:?}: forwarded_headers is only valid on web shares",
-                        self.slug
-                    )));
-                }
-                if self.upstream_url.is_some()
-                    || self.upstream_host.is_some()
-                    || self.upstream_ca_pem.is_some()
-                    || self.upstream_cert_sha256.is_some()
-                    || self.upstream_server_name.is_some()
-                    || self.game_proto.is_some()
-                    || self.backend_addr.is_some()
-                {
-                    return Err(HostdError::Config(format!(
-                        "folder share {:?} must not set web or game target fields",
-                        self.slug
-                    )));
-                }
-                if self.download_only && self.trusted_site {
-                    return Err(HostdError::Config(format!(
-                        "folder share {:?} cannot enable both download_only and trusted_site",
+                        "folder share {:?} must not set web target fields",
                         self.slug
                     )));
                 }
@@ -382,44 +236,7 @@ impl LocalShareSpec {
                 let validated_dir = validate_folder_target(root_dir, policy)?;
                 UpstreamTarget::StaticFolder {
                     root_dir: validated_dir,
-                    allow_directory_listing: self.allow_directory_listing,
-                    download_only: self.download_only,
-                    trusted_site: self.trusted_site,
                 }
-            }
-            LocalShareKind::Game => {
-                if self.direct_only {
-                    return Err(HostdError::Config(format!(
-                        "game share {:?}: game shares are already direct-only",
-                        self.slug
-                    )));
-                }
-                if self.forwarded_headers.is_some() {
-                    return Err(HostdError::Config(format!(
-                        "game share {:?}: forwarded_headers is only valid on web shares",
-                        self.slug
-                    )));
-                }
-                if self.upstream_url.is_some()
-                    || self.upstream_host.is_some()
-                    || self.upstream_ca_pem.is_some()
-                    || self.upstream_cert_sha256.is_some()
-                    || self.upstream_server_name.is_some()
-                    || self.root_dir.is_some()
-                {
-                    return Err(HostdError::Config(format!(
-                        "game share {:?} must not set web or folder target fields",
-                        self.slug
-                    )));
-                }
-                let proto_str = self.game_proto.as_deref().ok_or_else(|| {
-                    HostdError::Config(format!("game share {:?} missing game_proto", self.slug))
-                })?;
-                let backend_str = self.backend_addr.as_deref().ok_or_else(|| {
-                    HostdError::Config(format!("game share {:?} missing backend_addr", self.slug))
-                })?;
-                let (protocol, target) = validate_game_target(proto_str, backend_str, policy)?;
-                UpstreamTarget::Game { protocol, target }
             }
         };
 
@@ -427,10 +244,7 @@ impl LocalShareSpec {
             fqdn: parsed.as_str().to_owned(),
             scope,
             target,
-            identity_headers: self.identity_headers,
-            set_cookie_guard: self.set_cookie_guard,
             direct_only: self.direct_only,
-            forwarded_headers: self.forwarded_headers.unwrap_or(true),
         })
     }
 }
@@ -541,7 +355,29 @@ impl LocalSharesFile {
 }
 
 fn parse_local_shares_json(path: &Path, raw: &str) -> Result<LocalSharesFile> {
-    let parsed: LocalSharesFile = serde_json::from_str(raw).map_err(|err| {
+    // Check schema version before typed deserialization so unmigrated v1 files emit a clear
+    // migration error rather than a raw serde unknown-field error.
+    let raw_val: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to parse local shares file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if let Some(ver) = raw_val.get("version").and_then(|v| v.as_u64())
+        && ver != u64::from(LOCAL_SHARES_FILE_VERSION)
+    {
+        if ver == 1 {
+            return Err(HostdError::Config(format!(
+                "unsupported legacy local shares file {} version 1 (expected {LOCAL_SHARES_FILE_VERSION}); re-run 'hogman apply' or 'hogman share' to migrate to v0.2.15 format (move game shares to 'hogman listen' / [pens.<slug>.listeners])",
+                path.display()
+            )));
+        }
+        return Err(HostdError::Config(format!(
+            "unsupported local shares file {} version {ver} (expected {LOCAL_SHARES_FILE_VERSION})",
+            path.display()
+        )));
+    }
+    let parsed: LocalSharesFile = serde_json::from_value(raw_val).map_err(|err| {
         HostdError::Config(format!(
             "failed to parse local shares file {}: {err}",
             path.display()
@@ -605,7 +441,7 @@ impl HostdRuntimeModeFile {
             Self {
                 version: HOSTD_RUNTIME_MODE_FILE_VERSION,
                 sealed_sidecar: false,
-                accepted_share_kinds: vec!["web".to_owned(), "folder".to_owned(), "game".to_owned()],
+                accepted_share_kinds: vec!["web".to_owned(), "folder".to_owned()],
                 accepted_listener_targets: vec!["tcp".to_owned(), "unix".to_owned()],
             }
         }
@@ -633,7 +469,7 @@ impl HostdRuntimeModeFile {
             let valid = if self.sealed_sidecar {
                 kind == "unix_socket"
             } else {
-                matches!(kind.as_str(), "web" | "folder" | "game" | "unix_socket")
+                matches!(kind.as_str(), "web" | "folder" | "unix_socket")
             };
             if !valid {
                 return Err(HostdError::Config(format!(
@@ -646,7 +482,7 @@ impl HostdRuntimeModeFile {
             let valid = if self.sealed_sidecar {
                 target == "unix"
             } else {
-                matches!(target.as_str(), "tcp" | "unix")
+                matches!(target.as_str(), "tcp" | "udp" | "tcp_udp" | "unix")
             };
             if !valid {
                 return Err(HostdError::Config(format!(
@@ -1135,7 +971,7 @@ pub fn write_strict_owner_file(path: &Path, bytes: &[u8], max_bytes: u64) -> Res
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp_path, path)?;
+        crate::acl::rename_replace_atomic(&tmp_path, path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1227,7 +1063,20 @@ fn verify_ancestors_no_symlinks(dir: &Path) -> Result<AncestorCheck> {
                     }
                 };
 
-                if lmeta.file_type().is_symlink() {
+                let is_symlink_or_reparse = {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                        lmeta.file_type().is_symlink()
+                            || (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        lmeta.file_type().is_symlink()
+                    }
+                };
+                if is_symlink_or_reparse {
                     #[cfg(unix)]
                     {
                         if verify_trusted_os_compat_symlink(&cur, &parent_dir, &lmeta)? {
@@ -1417,7 +1266,7 @@ mod shares_file_pid_lock_tests {
             let loaded = HostdRuntimeModeFile::load_from_file(&mode_path).unwrap();
             assert_eq!(loaded.version, HOSTD_RUNTIME_MODE_FILE_VERSION);
             assert!(!loaded.sealed_sidecar);
-            assert_eq!(loaded.accepted_share_kinds, vec!["web", "folder", "game"]);
+            assert_eq!(loaded.accepted_share_kinds, vec!["web", "folder"]);
             assert_eq!(loaded.accepted_listener_targets, vec!["tcp", "unix"]);
         }
         assert!(!pid_path.exists(), "hostd.pid removed on drop");

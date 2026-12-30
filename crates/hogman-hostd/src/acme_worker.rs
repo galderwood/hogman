@@ -4,8 +4,8 @@
 //! - Builds strictly **ONE** [`hogman_acme::CertManager`] per [`crate::HostdServer`]
 //!   (preserving the 1 Let's Encrypt + 1 lazy Google Trust Services account per
 //!   `hostd`/pen invariant).
-//! - Filters to non-[`UpstreamTarget::Game`] shares only (never requests TLS certs
-//!   for Direct-Only game shares).
+//! - Manages web and folder shares only (listeners/UDP game relays live in
+//!   `streams.json` and never request ACME TLS certificates).
 //! - Performs zero-network Layer-0 `CertGrant` preflight via
 //!   [`AclController::find_active_cert_grant_for_scope`] **BEFORE** calling
 //!   `CertManager::ensure_certificate` so missing grants never pollute `retry.json`.
@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::acl::AclController;
 use crate::config::{
-    AcmeHostdConfig, CertStatusFile, ShareCertStatus, ShareConfig, ShareScope, UpstreamTarget,
+    AcmeHostdConfig, CertStatusFile, ShareCertStatus, ShareConfig, ShareScope,
     classify_acme_error_for_cert_status, load_cert_status_file_optional, save_cert_status_file,
 };
 use crate::http_proxy::ShareCertResolver;
@@ -408,7 +408,7 @@ impl fmt::Debug for AcmeWorkerParams {
 ///
 /// Builds ONE [`CertManager`] (enforcing 1 LE + 1 lazy GTS account per `hostd`/pen),
 /// garbage-collects certificates for deleted shares on startup and on live share-table
-/// reloads, skips [`UpstreamTarget::Game`] shares, and wakes immediately on Layer-0
+/// reloads, and wakes immediately on Layer-0
 /// state updates (`acl.subscribe_state_rev()`), live `SIGHUP` share reloads (`shares_watch`),
 /// shutdown (`cancel`), or self-revocation.
 pub fn spawn_acme_worker(
@@ -1178,9 +1178,6 @@ fn extract_managed_shares(shares: &[ShareConfig]) -> ManagedSharesSnapshot {
     let mut share_scopes = HashMap::new();
     let mut active_fqdns = HashSet::new();
     for share in shares {
-        if matches!(share.target, UpstreamTarget::Game { .. }) {
-            continue;
-        }
         let canonical = share.fqdn.trim().to_ascii_lowercase();
         if active_fqdns.insert(canonical.clone()) {
             share_scopes.insert(canonical.clone(), share.scope.clone());
@@ -1196,10 +1193,9 @@ fn extract_managed_shares(shares: &[ShareConfig]) -> ManagedSharesSnapshot {
 
 fn share_list_contains_non_game(shares: &[ShareConfig], fqdn: &str) -> bool {
     let target = fqdn.trim().to_ascii_lowercase();
-    shares.iter().any(|share| {
-        !matches!(share.target, UpstreamTarget::Game { .. })
-            && share.fqdn.trim().to_ascii_lowercase() == target
-    })
+    shares
+        .iter()
+        .any(|share| share.fqdn.trim().to_ascii_lowercase() == target)
 }
 
 async fn wait_for_shares_change(
@@ -1500,14 +1496,10 @@ mod tests {
         ShareConfig {
             fqdn: fqdn.to_owned(),
             scope: ShareScope::RootPen,
-            target: UpstreamTarget::Http {
+            target: crate::config::UpstreamTarget::Http {
                 url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
-                upstream_host: None,
             },
-            identity_headers: Default::default(),
-            set_cookie_guard: Default::default(),
             direct_only: false,
-            forwarded_headers: true,
         }
     }
 

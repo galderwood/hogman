@@ -1,5 +1,5 @@
 //! Phase 0 validation, `hostd.json` / standalone `<pid_file>.mode.json` inspection,
-//! desired-state synthesis, diff computation, widened elevation gate (`@swinherd` `#6204` Q2),
+//! desired-state synthesis, diff computation, 3-trigger elevation gate (`E1`–`E3`),
 //! and human-readable plan rendering for `hogman apply`.
 
 #![forbid(unsafe_code)]
@@ -12,33 +12,33 @@ use anyhow::bail;
 use hogman_dag::names::{ShareLabel, validate_pen_slug, validate_share_slug};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, Ed25519PublicKey, GameProtocol, GroupId, HOST_SHARES_MAX_BYTES,
-    HOST_SHARES_MAX_ENTRIES, HostShareEntry, HostSharesPayload, validate_directory_display_str,
+    HOST_SHARES_MAX_ENTRIES, HostShareEntry, HostSharesPayload,
 };
 use hogman_hostd::config::{
-    HostdConfig, HostdRuntimeModeFile, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES, MAX_LOCAL_STREAMS_FILE_BYTES,
-    MAX_PERSISTENT_STREAMS_PER_PEN, SetCookieGuardMode, TargetValidationPolicy, UpstreamTarget,
-    parse_spki_sha256_pin, validate_folder_target, validate_game_target, validate_web_target,
+    HostdConfig, HostdRuntimeModeFile, LocalAllowedPeers, LocalShareKind, LocalShareSpec,
+    LocalSharesFile, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES,
+    MAX_LOCAL_STREAMS_FILE_BYTES, MAX_PERSISTENT_STREAMS_PER_PEN, TargetValidationPolicy,
+    UpstreamTarget, parse_spki_sha256_pin, validate_folder_target, validate_web_target,
 };
-use hogman_hostd::ssrf::{DialGuard, IdentityHeaderConfig, unmap_ip};
+use hogman_hostd::ssrf::{DialGuard, unmap_ip};
 use hogman_net::stream::validate_stream_service_slug;
+use hogman_net::target_validation::is_denied_game_port;
 
 use crate::cli::{resolve_stream_peer_arg, sanitize_cli_display};
 use crate::daemon::{
-    DialBindTarget, LocalDialSpec, LocalDialsFile, MAX_LOCAL_DIALS_FILE_BYTES,
-    MAX_PERSISTENT_DIALS_PER_PEN, MAX_PERSISTENT_DIALS_TOTAL, default_dials_file_path,
+    ConnectBindTarget, LocalConnectSpec, LocalConnectsFile, MAX_LOCAL_CONNECTS_FILE_BYTES,
+    MAX_PERSISTENT_CONNECTS_PER_PEN, MAX_PERSISTENT_CONNECTS_TOTAL, default_connects_file_path,
 };
 #[cfg(unix)]
 use crate::ops::{StandaloneHostdStatus, probe_standalone_hostd_live};
 use crate::ops::{
-    build_merged_host_share_entries, collect_existing_host_overrides, default_cert_status_path,
-    default_hostd_pid_path, default_shares_file_path, default_streams_file_path,
-    load_local_shares_file_optional, validate_game_port, validate_identity_headers_for_web_url,
+    build_merged_host_share_entries, default_cert_status_path, default_hostd_pid_path,
+    default_shares_file_path, default_streams_file_path, load_local_shares_file_optional,
 };
 use crate::state::{PenClientRecord, pen_has_local_owner_custody};
 
 use super::schema::{
-    DialManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest, ShareKindManifest,
+    AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
     ShareManifestEntry, validate_manifest_absolute_path,
 };
 
@@ -149,8 +149,8 @@ pub(crate) fn inspect_pen_hostd_constraints(
                 mode_path,
             } = probe_standalone_hostd_live(&pid_path)?
             {
-                let mode = HostdRuntimeModeFile::load_from_file(&mode_path)
-                    .map_err(|err| err.to_string());
+                let mode =
+                    HostdRuntimeModeFile::load_from_file(&mode_path).map_err(|err| err.to_string());
                 standalone_hostd = Some(StandaloneHostdInspection {
                     pid,
                     pid_path,
@@ -176,7 +176,11 @@ pub(crate) fn inspect_pen_hostd_constraints(
 /// Validates platform-specific Phase 0 restrictions (`#[cfg(not(unix))]` / Windows).
 ///
 /// Exposed with an explicit `is_windows` parameter so both Unix unit tests and native
-/// Windows tests exercise the exact same fail-closed logic.
+/// Windows tests exercise the exact same fail-closed logic:
+/// - Loopback TCP/UDP listeners, loopback connects, folder shares, and `accept_incoming_sends`
+///   are supported on Windows (`I-156`).
+/// - Unix-socket targets/binds (`/abs/path.sock`, `unix://`, `.sock` share targets) remain
+///   strictly rejected on Windows.
 pub(crate) fn validate_platform_constraints(
     manifest: &HogmanManifest,
     selected_pens: &[String],
@@ -189,37 +193,28 @@ pub(crate) fn validate_platform_constraints(
         let Some(pen) = manifest.pens.get(pen_slug) else {
             continue;
         };
-        if pen.accept_incoming_sends == Some(true) {
-            bail!(
-                "pen '{pen_slug}': accept_incoming_sends is not yet supported on Windows (pending I-156 named-pipe IPC, native reparse-point confinement, and Mark-of-the-Web)"
-            );
-        }
-        if !pen.listeners.is_empty() {
-            let names: Vec<&str> = pen.listeners.keys().map(String::as_str).collect();
-            bail!(
-                "pen '{pen_slug}': declarative listeners ({}) are not yet supported on Windows",
-                names.join(", ")
-            );
-        }
-        if !pen.dials.is_empty() {
-            let names: Vec<&str> = pen.dials.keys().map(String::as_str).collect();
-            bail!(
-                "pen '{pen_slug}': declarative dials ({}) are not yet supported on Windows",
-                names.join(", ")
-            );
-        }
-        for (share_slug, entry) in &pen.shares {
-            if entry.kind == ShareKindManifest::Folder {
+        for (service_slug, entry) in &pen.listeners {
+            let trimmed = entry.target.trim();
+            if trimmed.starts_with('/') || trimmed.starts_with("unix://") {
                 bail!(
-                    "pen '{pen_slug}' share '{share_slug}': folder shares are not yet supported on Windows"
+                    "pen '{pen_slug}' listener '{service_slug}': Unix-socket target is not supported on Windows (use loopback TCP/UDP `target` instead)"
                 );
             }
+        }
+        for (connect_name, entry) in &pen.connects {
+            let trimmed = entry.bind.trim();
+            if trimmed.starts_with('/') || trimmed.starts_with("unix://") {
+                bail!(
+                    "pen '{pen_slug}' connect '{connect_name}': Unix-socket bind is not supported on Windows (use loopback TCP `bind` instead)"
+                );
+            }
+        }
+        for (share_slug, entry) in &pen.shares {
             if let Some(ref target) = entry.target
-                && (target.trim().starts_with("unix://")
-                    || target.trim().ends_with(".sock"))
+                && (target.trim().starts_with("unix://") || target.trim().ends_with(".sock"))
             {
                 bail!(
-                    "pen '{pen_slug}' share '{share_slug}': Unix-socket share targets are not yet supported on Windows"
+                    "pen '{pen_slug}' share '{share_slug}': Unix-socket share targets are not supported on Windows"
                 );
             }
         }
@@ -240,30 +235,29 @@ pub enum PlanDiffOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanDiffItem {
     pub op: PlanDiffOp,
-    pub category: &'static str, // "share", "listener", "dial"
+    pub category: &'static str, // "share", "listener", "connect", "send"
     pub name: String,
     pub detail: String,
     pub target_badge: Option<&'static str>, // Some("[loopback]") or Some("[LAN]")
     pub newly_added_folder_or_lan: Option<String>,
 }
 
-/// Trust-boundary flag triggering the widened elevation gate (`@swinherd` `#6204` Q2).
+/// Trust-boundary flag triggering the 3-trigger `hogman apply` elevation gate (`E1`–`E3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ElevationFlag {
-    TrustedSite,
-    AllowLanIdentityHeaders,
-    AllowSensitivePort,
-    AllowLoopbackIdentityHeaders,
+    /// E1: Listener targeting a sensitive port (`< 1024` or 29-port D-92 denylist).
+    SensitivePortListener,
+    /// E2: Listener with `http_identity = true` targeting loopback TCP (UDS exempt).
+    LoopbackHttpIdentity,
+    /// E3: Pen-level `accept_incoming_sends = true` on a machine holding owner vault custody.
     AcceptIncomingSendsOnOwnerVault,
 }
 
 impl ElevationFlag {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::TrustedSite => "trusted_site",
-            Self::AllowLanIdentityHeaders => "allow_lan_identity_headers",
-            Self::AllowSensitivePort => "allow_sensitive_port",
-            Self::AllowLoopbackIdentityHeaders => "allow_loopback_identity_headers",
+            Self::SensitivePortListener => "sensitive_port",
+            Self::LoopbackHttpIdentity => "http_identity",
             Self::AcceptIncomingSendsOnOwnerVault => "accept_incoming_sends",
         }
     }
@@ -288,15 +282,13 @@ pub struct PenPlan {
     pub device_pubkey: Ed25519PublicKey,
     pub desired_shares_file: LocalSharesFile,
     pub desired_streams_file: LocalStreamsFile,
-    pub desired_dials_file: LocalDialsFile,
-    pub desired_display_overrides: BTreeMap<String, String>,
-    pub desired_port_overrides: BTreeMap<String, u16>,
+    pub desired_connects_file: LocalConnectsFile,
     pub desired_host_entries: Vec<HostShareEntry>,
     pub desired_accept_incoming_sends: Option<bool>,
     pub accept_incoming_sends_changed: bool,
     pub shares_changed: bool,
     pub streams_changed: bool,
-    pub dials_changed: bool,
+    pub connects_changed: bool,
     pub published_metadata_changed: bool,
     pub requires_host_active: bool,
     pub diff_items: Vec<PlanDiffItem>,
@@ -310,7 +302,7 @@ impl PenPlan {
         self.accept_incoming_sends_changed
             || self.shares_changed
             || self.streams_changed
-            || self.dials_changed
+            || self.connects_changed
             || self.published_metadata_changed
     }
 }
@@ -375,8 +367,8 @@ pub(crate) fn select_target_pens(
     Ok(selected)
 }
 
-/// Synthesizes and fully validates the Phase 0 desired state, diffs, elevations, and
-/// `hostd.json` / standalone mode gates for one pen.
+/// Synthesizes and fully validates the Phase 0 desired state, diffs, elevations (`E1`–`E3`),
+/// and `hostd.json` / standalone mode gates for one pen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_and_validate_pen_plan(
     state_dir: &Path,
@@ -385,8 +377,8 @@ pub(crate) fn build_and_validate_pen_plan(
     pen_manifest: &PenManifest,
     prune: bool,
     ipc_active: bool,
-    other_pens_dial_binds: &HashSet<DialBindTarget>,
-    other_pens_dial_count: usize,
+    other_pens_connect_binds: &HashSet<ConnectBindTarget>,
+    other_pens_connect_count: usize,
 ) -> anyhow::Result<PenPlan> {
     let pen_slug = rec.pen_slug.clone();
     let group_id = rec.group_id;
@@ -395,20 +387,16 @@ pub(crate) fn build_and_validate_pen_plan(
 
     let shares_path = default_shares_file_path(state_dir, &group_id);
     let streams_path = default_streams_file_path(state_dir, &group_id);
-    let dials_path = default_dials_file_path(state_dir, &group_id);
+    let connects_path = default_connects_file_path(state_dir, &group_id);
     let pid_path = default_hostd_pid_path(&shares_path);
     let cert_status_path = default_cert_status_path(&shares_path);
 
-    let existing_shares_file = load_local_shares_file_optional(&shares_path)?.unwrap_or_else(|| {
-        LocalSharesFile::empty(Some(pen_slug.clone()))
-    });
+    let existing_shares_file = load_local_shares_file_optional(&shares_path)?
+        .unwrap_or_else(|| LocalSharesFile::empty(Some(pen_slug.clone())));
     let existing_streams_file =
         LocalStreamsFile::load_from_file_optional(&streams_path)?.unwrap_or_default();
-    let existing_dials_file =
-        LocalDialsFile::load_from_file_optional(&dials_path)?.unwrap_or_default();
-
-    let (existing_display_overrides, existing_port_overrides) =
-        collect_existing_host_overrides(rec);
+    let existing_connects_file =
+        LocalConnectsFile::load_from_file_optional(&connects_path)?.unwrap_or_default();
 
     let existing_shares_map: BTreeMap<String, LocalShareSpec> = existing_shares_file
         .shares
@@ -422,11 +410,11 @@ pub(crate) fn build_and_validate_pen_plan(
         .cloned()
         .map(|s| (s.service.clone(), s))
         .collect();
-    let existing_dials_map: BTreeMap<String, LocalDialSpec> = existing_dials_file
-        .dials
+    let existing_connects_map: BTreeMap<String, LocalConnectSpec> = existing_connects_file
+        .connects
         .iter()
         .cloned()
-        .map(|d| (d.name.clone(), d))
+        .map(|c| (c.name.clone(), c))
         .collect();
 
     // 1. Build base maps (empty on --prune; cloned from current on-disk state in additive mode).
@@ -440,20 +428,10 @@ pub(crate) fn build_and_validate_pen_plan(
     } else {
         existing_streams_map.clone()
     };
-    let mut next_dials_map = if prune {
+    let mut next_connects_map = if prune {
         BTreeMap::new()
     } else {
-        existing_dials_map.clone()
-    };
-    let mut next_display_overrides = if prune {
-        BTreeMap::new()
-    } else {
-        existing_display_overrides.clone()
-    };
-    let mut next_port_overrides = if prune {
-        BTreeMap::new()
-    } else {
-        existing_port_overrides.clone()
+        existing_connects_map.clone()
     };
 
     // 2. Build static DialGuard (forbidding state_dir / keys / system prefixes) + folder roots.
@@ -465,22 +443,22 @@ pub(crate) fn build_and_validate_pen_plan(
     }
     let temp_dial_guard = DialGuard::new().with_forbidden_unix_prefixes(unix_prefixes);
     let mut temp_unix_guards = Vec::new();
-    for bind in other_pens_dial_binds {
+    for bind in other_pens_connect_binds {
         match bind {
-            DialBindTarget::Tcp(addr) => temp_dial_guard.add_forbidden_port(addr.port()),
-            DialBindTarget::Unix(path) => {
+            ConnectBindTarget::Tcp(addr) => temp_dial_guard.add_forbidden_port(addr.port()),
+            ConnectBindTarget::Unix(path) => {
                 temp_unix_guards.push(temp_dial_guard.register_forbidden_unix_path(path.clone()));
             }
         }
     }
 
-    // 3. Validate and synthesize manifest dials FIRST (`RT-5`: dials enter temp_dial_guard
+    // 3. Validate and synthesize manifest connects FIRST (`RT-5`: connects enter temp_dial_guard
     //    before listeners & shares are validated).
-    let mut dial_peer_labels: BTreeMap<String, String> = BTreeMap::new();
-    for (dial_name, entry) in &pen_manifest.dials {
-        let (spec, resolved_peer_label) = synthesize_dial_spec(
+    let mut connect_peer_labels: BTreeMap<String, String> = BTreeMap::new();
+    for (connect_name, entry) in &pen_manifest.connects {
+        let (spec, resolved_peer_label) = synthesize_connect_spec(
             &pen_slug,
-            dial_name,
+            connect_name,
             entry,
             authority_state,
             rec.directory.as_ref(),
@@ -489,72 +467,78 @@ pub(crate) fn build_and_validate_pen_plan(
         )?;
         #[cfg(unix)]
         if let Some(ref uds_str) = spec.bind_unix {
-            let is_same_dial_same_uds = existing_dials_map
-                .get(dial_name)
+            let is_same_connect_same_uds = existing_connects_map
+                .get(connect_name)
                 .is_some_and(|prev| prev.bind_unix.as_deref() == Some(uds_str.as_str()));
-            validate_persist_dial_unix_bind_target(Path::new(uds_str), is_same_dial_same_uds)?;
+            validate_persist_connect_unix_bind_target(
+                Path::new(uds_str),
+                is_same_connect_same_uds,
+            )?;
         }
-        dial_peer_labels.insert(dial_name.clone(), resolved_peer_label);
-        next_dials_map.insert(dial_name.clone(), spec);
+        connect_peer_labels.insert(connect_name.clone(), resolved_peer_label);
+        next_connects_map.insert(connect_name.clone(), spec);
     }
 
-    let desired_dials_vec: Vec<LocalDialSpec> = next_dials_map.values().cloned().collect();
-    if desired_dials_vec.len() > MAX_PERSISTENT_DIALS_PER_PEN {
+    let desired_connects_vec: Vec<LocalConnectSpec> = next_connects_map.values().cloned().collect();
+    if desired_connects_vec.len() > MAX_PERSISTENT_CONNECTS_PER_PEN {
         bail!(
-            "pen '{pen_slug}': persistent dial count {} exceeds maximum ({MAX_PERSISTENT_DIALS_PER_PEN}) per pen",
-            desired_dials_vec.len()
+            "pen '{pen_slug}': persistent connect count {} exceeds maximum ({MAX_PERSISTENT_CONNECTS_PER_PEN}) per pen",
+            desired_connects_vec.len()
         );
     }
-    if other_pens_dial_count.saturating_add(desired_dials_vec.len()) > MAX_PERSISTENT_DIALS_TOTAL {
+    if other_pens_connect_count.saturating_add(desired_connects_vec.len())
+        > MAX_PERSISTENT_CONNECTS_TOTAL
+    {
         bail!(
-            "pen '{pen_slug}': total persistent dials ({} in other pens + {}) exceeds host cap ({MAX_PERSISTENT_DIALS_TOTAL})",
-            other_pens_dial_count,
-            desired_dials_vec.len()
+            "pen '{pen_slug}': total persistent connects ({} in other pens + {}) exceeds host cap ({MAX_PERSISTENT_CONNECTS_TOTAL})",
+            other_pens_connect_count,
+            desired_connects_vec.len()
         );
     }
-    let desired_dials_file = LocalDialsFile::new(desired_dials_vec);
-    let validated_dials = desired_dials_file.validate_entries(&device_pubkey, &temp_dial_guard)?;
-    for vd in &validated_dials {
-        if other_pens_dial_binds.contains(&vd.bind) {
+    let desired_connects_file = LocalConnectsFile::new(desired_connects_vec);
+    let validated_connects =
+        desired_connects_file.validate_entries(&device_pubkey, &temp_dial_guard)?;
+    for vc in &validated_connects {
+        if other_pens_connect_binds.contains(&vc.bind) {
             bail!(
-                "pen '{pen_slug}' dial '{}': bind target {} is already claimed by a dial in another pen",
-                vd.name,
-                vd.bind.display_string()
+                "pen '{pen_slug}' connect '{}': bind target {} is already claimed by a connect in another pen",
+                vc.name,
+                vc.bind.display_string()
             );
         }
-        match &vd.bind {
-            DialBindTarget::Tcp(addr) => temp_dial_guard.add_forbidden_port(addr.port()),
-            DialBindTarget::Unix(path) => {
+        match &vc.bind {
+            ConnectBindTarget::Tcp(addr) => temp_dial_guard.add_forbidden_port(addr.port()),
+            ConnectBindTarget::Unix(path) => {
                 let g = temp_dial_guard
                     .try_register_forbidden_unix_path(path.clone())
                     .map_err(|err| {
                         anyhow::anyhow!(
-                            "pen '{pen_slug}' dial '{}': bind_unix collision: {err}",
-                            vd.name
+                            "pen '{pen_slug}' connect '{}': Unix socket bind collision: {err}",
+                            vc.name
                         )
                     })?;
                 temp_unix_guards.push(g);
             }
         }
     }
-    let dials_json_len = serde_json::to_vec_pretty(&desired_dials_file)?.len() as u64;
-    if dials_json_len > MAX_LOCAL_DIALS_FILE_BYTES {
+    let connects_json_len = serde_json::to_vec_pretty(&desired_connects_file)?.len() as u64;
+    if connects_json_len > MAX_LOCAL_CONNECTS_FILE_BYTES {
         bail!(
-            "pen '{pen_slug}': serialized dials.json size {dials_json_len} exceeds {MAX_LOCAL_DIALS_FILE_BYTES} bytes"
+            "pen '{pen_slug}': serialized connects.json size {connects_json_len} exceeds {MAX_LOCAL_CONNECTS_FILE_BYTES} bytes"
         );
     }
 
-    // 4. Validate and synthesize manifest listeners (`streams`).
-    let mut listener_peer_labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // 4. Validate and synthesize manifest listeners (`streams`, TCP + UDP + TCP+UDP).
+    let mut listener_peer_labels: BTreeMap<String, String> = BTreeMap::new();
     for (service_slug, entry) in &pen_manifest.listeners {
-        let (spec, peer_labels) = synthesize_listener_spec(
+        let (spec, peers_desc) = synthesize_listener_spec(
             &pen_slug,
             service_slug,
             entry,
             authority_state,
             rec.directory.as_ref(),
         )?;
-        listener_peer_labels.insert(service_slug.clone(), peer_labels);
+        listener_peer_labels.insert(service_slug.clone(), peers_desc);
         next_streams_map.insert(service_slug.clone(), spec);
     }
 
@@ -565,8 +549,15 @@ pub(crate) fn build_and_validate_pen_plan(
             desired_streams_vec.len()
         );
     }
-    let desired_streams_file = LocalStreamsFile::new(desired_streams_vec);
-    let _validated_streams = desired_streams_file.to_stream_service_specs(&temp_dial_guard, false)?;
+    let mut desired_streams_file = LocalStreamsFile::new(desired_streams_vec);
+    desired_streams_file.pen_slug = Some(pen_slug.clone());
+    let _validated_listeners = desired_streams_file.to_listener_specs(
+        Some(&pen_slug),
+        &pen_apex,
+        hogman_hostd::ssrf::UpstreamPolicy::default(),
+        &temp_dial_guard,
+        false,
+    )?;
     let streams_json_len = serde_json::to_vec_pretty(&desired_streams_file)?.len() as u64;
     if streams_json_len > MAX_LOCAL_STREAMS_FILE_BYTES {
         bail!(
@@ -574,7 +565,7 @@ pub(crate) fn build_and_validate_pen_plan(
         );
     }
 
-    // 5. Build TargetValidationPolicy and validate/synthesize manifest shares.
+    // 5. Build TargetValidationPolicy and validate/synthesize manifest Web/Folder shares.
     let mut forbidden_folder_roots = vec![state_dir.to_path_buf(), state_dir.join("keys")];
     for file_path in [&shares_path, &cert_status_path, &pid_path] {
         if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -585,22 +576,9 @@ pub(crate) fn build_and_validate_pen_plan(
         TargetValidationPolicy::with_forbidden_self_ports(temp_dial_guard.snapshot_forbidden_ports())
             .with_forbidden_folder_roots(forbidden_folder_roots);
 
-    let mut manifest_allow_lan_identity: BTreeMap<String, bool> = BTreeMap::new();
     for (share_slug, entry) in &pen_manifest.shares {
-        let (spec, display_name_opt, explicit_game_port_opt, allow_lan_identity) =
-            synthesize_share_spec(&pen_slug, &pen_apex, share_slug, entry, &policy)?;
-        manifest_allow_lan_identity.insert(share_slug.clone(), allow_lan_identity);
+        let spec = synthesize_share_spec(&pen_slug, &pen_apex, share_slug, entry, &policy)?;
         next_shares_map.insert(share_slug.clone(), spec);
-        if let Some(dn) = display_name_opt {
-            next_display_overrides.insert(share_slug.clone(), dn);
-        } else {
-            next_display_overrides.remove(share_slug);
-        }
-        if let Some(p) = explicit_game_port_opt {
-            next_port_overrides.insert(share_slug.clone(), p);
-        } else {
-            next_port_overrides.remove(share_slug);
-        }
     }
 
     // Check share <-> listener slug collision.
@@ -623,12 +601,8 @@ pub(crate) fn build_and_validate_pen_plan(
     }
 
     // 6. Synthesize merged `HostShareEntry` vec and enforce HOST_SHARES_MAX_ENTRIES / MAX_BYTES.
-    let desired_host_entries = build_merged_host_share_entries(
-        Some(&desired_shares_file),
-        Some(&desired_streams_file),
-        &next_display_overrides,
-        &next_port_overrides,
-    )?;
+    let desired_host_entries =
+        build_merged_host_share_entries(Some(&desired_shares_file), Some(&desired_streams_file))?;
     if desired_host_entries.len() > HOST_SHARES_MAX_ENTRIES {
         bail!(
             "pen '{pen_slug}': total shares + listeners ({}) exceeds HOST_SHARES_MAX_ENTRIES ({HOST_SHARES_MAX_ENTRIES})",
@@ -649,12 +623,12 @@ pub(crate) fn build_and_validate_pen_plan(
         );
     }
 
-    // 7. Compute per-resource diffs, informational highlights, and widened elevations.
+    // 7. Compute per-resource diffs, informational highlights, and 3-trigger elevations (E1-E3).
     let mut diff_items = Vec::new();
     let mut info_highlights = Vec::new();
     let mut elevations = Vec::new();
 
-    // Shares diff + elevations + folder/LAN banner.
+    // Shares diff + folder/LAN banner.
     let all_share_slugs: BTreeSet<String> = existing_shares_map
         .keys()
         .chain(next_shares_map.keys())
@@ -667,13 +641,7 @@ pub(crate) fn build_and_validate_pen_plan(
         match (prev, next) {
             (None, Some(ns)) => {
                 shares_changed = true;
-                let (detail, badge, highlight) = describe_share_for_plan(
-                    &pen_slug,
-                    ns,
-                    next_display_overrides.get(&slug).map(String::as_str),
-                    next_port_overrides.get(&slug).copied(),
-                    true,
-                );
+                let (detail, badge, highlight) = describe_share_for_plan(&pen_slug, ns, true);
                 if let Some(ref h) = highlight {
                     info_highlights.push(h.clone());
                 }
@@ -685,13 +653,6 @@ pub(crate) fn build_and_validate_pen_plan(
                     target_badge: badge,
                     newly_added_folder_or_lan: highlight,
                 });
-                check_share_elevations(
-                    &pen_slug,
-                    None,
-                    ns,
-                    manifest_allow_lan_identity.get(&slug).copied().unwrap_or(false),
-                    &mut elevations,
-                );
             }
             (Some(_), None) => {
                 shares_changed = true;
@@ -705,58 +666,33 @@ pub(crate) fn build_and_validate_pen_plan(
                 });
             }
             (Some(ps), Some(ns)) => {
-                let prev_dn = existing_display_overrides.get(&slug);
-                let next_dn = next_display_overrides.get(&slug);
-                let prev_port = existing_port_overrides.get(&slug);
-                let next_port = next_port_overrides.get(&slug);
                 let mut ps_norm = ps.clone();
                 if ps_norm.fqdn.is_none() {
                     ps_norm.fqdn = ns.fqdn.clone();
                 }
-                if ps_norm.forwarded_headers == Some(true) {
-                    ps_norm.forwarded_headers = None;
-                }
                 let spec_changed = ps_norm != *ns;
-                let meta_changed = prev_dn != next_dn || prev_port != next_port;
                 if spec_changed {
                     shares_changed = true;
                 }
-                let op = if spec_changed || meta_changed {
-                    PlanDiffOp::Update
-                } else {
-                    PlanDiffOp::Unchanged
-                };
-                let (detail, badge, _) = describe_share_for_plan(
-                    &pen_slug,
-                    ns,
-                    next_dn.map(String::as_str),
-                    next_port.copied(),
-                    false,
-                );
+                let (detail, badge, _) = describe_share_for_plan(&pen_slug, ns, false);
                 diff_items.push(PlanDiffItem {
-                    op,
+                    op: if spec_changed {
+                        PlanDiffOp::Update
+                    } else {
+                        PlanDiffOp::Unchanged
+                    },
                     category: "share",
                     name: slug.clone(),
                     detail,
                     target_badge: badge,
                     newly_added_folder_or_lan: None,
                 });
-                check_share_elevations(
-                    &pen_slug,
-                    Some(ps),
-                    ns,
-                    manifest_allow_lan_identity
-                        .get(&slug)
-                        .copied()
-                        .unwrap_or_else(|| share_uses_lan_identity_headers(ns)),
-                    &mut elevations,
-                );
             }
             (None, None) => {}
         }
     }
 
-    // Listeners diff + widened elevations (target, allow_peers expansion, allow_relay false -> true).
+    // Listeners diff + E1/E2 elevations.
     let all_stream_slugs: BTreeSet<String> = existing_streams_map
         .keys()
         .chain(next_streams_map.keys())
@@ -771,14 +707,19 @@ pub(crate) fn build_and_validate_pen_plan(
                 streams_changed = true;
                 let peers_desc = format_listener_peers_for_plan(
                     ns,
-                    listener_peer_labels.get(&service).map(Vec::as_slice),
+                    listener_peer_labels.get(&service).map(String::as_str),
                     rec.directory.as_ref(),
                 );
                 diff_items.push(PlanDiffItem {
                     op: PlanDiffOp::Add,
                     category: "listener",
                     name: service.clone(),
-                    detail: format!("{} peers=[{peers_desc}]", format_stream_target(ns)),
+                    detail: format!(
+                        "{} proto={} allow=[{peers_desc}] direct_only={}",
+                        format_stream_target(ns),
+                        ns.proto.as_str(),
+                        ns.direct_only
+                    ),
                     target_badge: if ns.target_tcp.is_some() {
                         Some("[loopback]")
                     } else {
@@ -806,7 +747,7 @@ pub(crate) fn build_and_validate_pen_plan(
                 }
                 let peers_desc = format_listener_peers_for_plan(
                     ns,
-                    listener_peer_labels.get(&service).map(Vec::as_slice),
+                    listener_peer_labels.get(&service).map(String::as_str),
                     rec.directory.as_ref(),
                 );
                 diff_items.push(PlanDiffItem {
@@ -817,7 +758,12 @@ pub(crate) fn build_and_validate_pen_plan(
                     },
                     category: "listener",
                     name: service.clone(),
-                    detail: format!("{} peers=[{peers_desc}]", format_stream_target(ns)),
+                    detail: format!(
+                        "{} proto={} allow=[{peers_desc}] direct_only={}",
+                        format_stream_target(ns),
+                        ns.proto.as_str(),
+                        ns.direct_only
+                    ),
                     target_badge: if ns.target_tcp.is_some() {
                         Some("[loopback]")
                     } else {
@@ -831,34 +777,39 @@ pub(crate) fn build_and_validate_pen_plan(
         }
     }
 
-    // Dials diff.
-    let all_dial_names: BTreeSet<String> = existing_dials_map
+    // Connects diff.
+    let all_connect_names: BTreeSet<String> = existing_connects_map
         .keys()
-        .chain(next_dials_map.keys())
+        .chain(next_connects_map.keys())
         .cloned()
         .collect();
-    let mut dials_changed = false;
-    for dial_name in all_dial_names {
-        let prev = existing_dials_map.get(&dial_name);
-        let next = next_dials_map.get(&dial_name);
+    let mut connects_changed = false;
+    for connect_name in all_connect_names {
+        let prev = existing_connects_map.get(&connect_name);
+        let next = next_connects_map.get(&connect_name);
         match (prev, next) {
-            (None, Some(nd)) => {
-                dials_changed = true;
-                let peer_label = dial_peer_labels
-                    .get(&dial_name)
+            (None, Some(nc)) => {
+                connects_changed = true;
+                let peer_label = connect_peer_labels
+                    .get(&connect_name)
                     .cloned()
-                    .unwrap_or_else(|| format_peer_for_plan(&nd.peer_id, rec.directory.as_ref()));
+                    .unwrap_or_else(|| {
+                        nc.peer_id
+                            .as_deref()
+                            .map(|p| format_peer_for_plan(p, rec.directory.as_ref()))
+                            .unwrap_or_else(|| "tofu".to_owned())
+                    });
                 diff_items.push(PlanDiffItem {
                     op: PlanDiffOp::Add,
-                    category: "dial",
-                    name: dial_name.clone(),
+                    category: "connect",
+                    name: connect_name.clone(),
                     detail: format!(
                         "{} -> {} service={}",
-                        format_dial_bind(nd),
+                        format_connect_bind(nc),
                         peer_label,
-                        nd.service
+                        nc.service
                     ),
-                    target_badge: if nd.bind_tcp.is_some() {
+                    target_badge: if nc.bind_tcp.is_some() {
                         Some("[loopback]")
                     } else {
                         None
@@ -867,40 +818,45 @@ pub(crate) fn build_and_validate_pen_plan(
                 });
             }
             (Some(_), None) => {
-                dials_changed = true;
+                connects_changed = true;
                 diff_items.push(PlanDiffItem {
                     op: PlanDiffOp::Remove,
-                    category: "dial",
-                    name: dial_name.clone(),
+                    category: "connect",
+                    name: connect_name.clone(),
                     detail: "removed (--prune)".to_owned(),
                     target_badge: None,
                     newly_added_folder_or_lan: None,
                 });
             }
-            (Some(pd), Some(nd)) => {
-                let changed = pd != nd;
+            (Some(pc), Some(nc)) => {
+                let changed = pc != nc;
                 if changed {
-                    dials_changed = true;
+                    connects_changed = true;
                 }
-                let peer_label = dial_peer_labels
-                    .get(&dial_name)
+                let peer_label = connect_peer_labels
+                    .get(&connect_name)
                     .cloned()
-                    .unwrap_or_else(|| format_peer_for_plan(&nd.peer_id, rec.directory.as_ref()));
+                    .unwrap_or_else(|| {
+                        nc.peer_id
+                            .as_deref()
+                            .map(|p| format_peer_for_plan(p, rec.directory.as_ref()))
+                            .unwrap_or_else(|| "tofu".to_owned())
+                    });
                 diff_items.push(PlanDiffItem {
                     op: if changed {
                         PlanDiffOp::Update
                     } else {
                         PlanDiffOp::Unchanged
                     },
-                    category: "dial",
-                    name: dial_name.clone(),
+                    category: "connect",
+                    name: connect_name.clone(),
                     detail: format!(
                         "{} -> {} service={}",
-                        format_dial_bind(nd),
+                        format_connect_bind(nc),
                         peer_label,
-                        nd.service
+                        nc.service
                     ),
-                    target_badge: if nd.bind_tcp.is_some() {
+                    target_badge: if nc.bind_tcp.is_some() {
                         Some("[loopback]")
                     } else {
                         None
@@ -912,7 +868,7 @@ pub(crate) fn build_and_validate_pen_plan(
         }
     }
 
-    // Persistent `accept_incoming_sends` diff & owner-vault elevation gate (`@swinherd` `#6272` Must-Fix #1).
+    // E3: Persistent `accept_incoming_sends` diff & owner-vault elevation gate.
     let desired_accept_incoming_sends = match pen_manifest.accept_incoming_sends {
         Some(v) => Some(v),
         None if prune => Some(false),
@@ -932,8 +888,7 @@ pub(crate) fn build_and_validate_pen_plan(
             });
             if !rec.accept_incoming_sends
                 && desired
-                && (rec.owner_vault_sealed
-                    || pen_has_local_owner_custody(state_dir, &group_id))
+                && (rec.owner_vault_sealed || pen_has_local_owner_custody(state_dir, &group_id))
             {
                 elevations.push(ElevationItem {
                     pen_slug: pen_slug.clone(),
@@ -982,7 +937,7 @@ pub(crate) fn build_and_validate_pen_plan(
             Err(reason) => {
                 if shares_or_listeners_changed {
                     bail!(
-                        "pen '{pen_slug}': standalone hogman-hostd is running (PID {}) but effective runtime mode file '{}' is missing or unreadable ({reason}); refusing shares/listeners changes (dials-only changes are still allowed)",
+                        "pen '{pen_slug}': standalone hogman-hostd is running (PID {}) but effective runtime mode file '{}' is missing or unreadable ({reason}); refusing shares/listeners changes (connects-only changes are still allowed)",
                         live.pid,
                         live.mode_path.display()
                     );
@@ -993,7 +948,10 @@ pub(crate) fn build_and_validate_pen_plan(
                     &pen_slug,
                     &desired_shares_file,
                     &desired_streams_file,
-                    &format!("standalone hogman-hostd mode file '{}'", live.mode_path.display()),
+                    &format!(
+                        "standalone hogman-hostd mode file '{}'",
+                        live.mode_path.display()
+                    ),
                 )?;
             }
             Ok(_) => {}
@@ -1033,15 +991,13 @@ pub(crate) fn build_and_validate_pen_plan(
         device_pubkey,
         desired_shares_file,
         desired_streams_file,
-        desired_dials_file,
-        desired_display_overrides: next_display_overrides,
-        desired_port_overrides: next_port_overrides,
+        desired_connects_file,
         desired_host_entries,
         desired_accept_incoming_sends,
         accept_incoming_sends_changed,
         shares_changed,
         streams_changed,
-        dials_changed,
+        connects_changed,
         published_metadata_changed,
         requires_host_active,
         diff_items,
@@ -1059,14 +1015,14 @@ fn enforce_sealed_sidecar_rejections(
 ) -> anyhow::Result<()> {
     if let Some(first_share) = shares.shares.first() {
         bail!(
-            "pen '{pen_slug}': {source_desc} has sealed_sidecar = true; web/folder/game share '{}' is forbidden in sealed sidecar mode",
+            "pen '{pen_slug}': {source_desc} has sealed_sidecar = true; web/folder share '{}' is forbidden in sealed sidecar mode",
             first_share.slug
         );
     }
     for stream in &streams.streams {
         if let Some(tcp) = stream.target_tcp {
             bail!(
-                "pen '{pen_slug}': {source_desc} has sealed_sidecar = true; TCP-target listener '{}' ({tcp}) is forbidden in sealed sidecar mode (only Unix socket targets are permitted)",
+                "pen '{pen_slug}': {source_desc} has sealed_sidecar = true; TCP/UDP-target listener '{}' ({tcp}) is forbidden in sealed sidecar mode (only Unix socket targets are permitted)",
                 stream.service
             );
         }
@@ -1080,221 +1036,66 @@ fn synthesize_share_spec(
     share_slug: &str,
     entry: &ShareManifestEntry,
     policy: &TargetValidationPolicy,
-) -> anyhow::Result<(LocalShareSpec, Option<String>, Option<u16>, bool)> {
+) -> anyhow::Result<LocalShareSpec> {
     validate_share_slug(share_slug).map_err(|err| {
         anyhow::anyhow!("pen '{pen_slug}' invalid share slug {share_slug:?}: {err}")
     })?;
-    if let Some(ref dn) = entry.display_name {
-        validate_directory_display_str("host_share.display_name", dn)?;
-    }
 
     let label = ShareLabel::new(share_slug, pen_slug)?;
     let fqdn = label.to_fqdn(pen_apex)?;
 
-    match entry.kind {
-        ShareKindManifest::Web => {
-            if entry.path.is_some()
-                || entry.allow_directory_listing.is_some()
-                || entry.download_only.is_some()
-                || entry.trusted_site.is_some()
-                || entry.proto.is_some()
-                || entry.default_port.is_some()
-            {
-                bail!(
-                    "pen '{pen_slug}' web share '{share_slug}' must not set folder or game fields (path, allow_directory_listing, download_only, trusted_site, proto, default_port)"
-                );
-            }
-            let raw_target = entry.target.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("pen '{pen_slug}' web share '{share_slug}' requires 'target'")
-            })?;
+    match (&entry.target, &entry.path) {
+        (Some(raw_target), None) => {
             let parsed_url = validate_web_target(raw_target, policy)?;
-            let identity_headers = entry.identity_headers.unwrap_or(false);
-            let allow_lan_identity_headers = entry.allow_lan_identity_headers.unwrap_or(false);
-            validate_identity_headers_for_web_url(
-                &parsed_url,
-                identity_headers,
-                allow_lan_identity_headers,
-            )?;
-
-            if let Some(ref ca_pem) = entry.upstream_ca_pem {
-                validate_manifest_absolute_path(
-                    &format!("pens.{pen_slug}.shares.{share_slug}.upstream_ca_pem"),
-                    ca_pem,
-                )?;
-            }
             if parsed_url.scheme() == "https" {
-                if let Some(ref pin) = entry.upstream_cert_sha256 {
+                if let Some(ref pin) = entry.tls_pin {
                     parse_spki_sha256_pin(pin)?;
                 }
-            } else if entry.upstream_ca_pem.is_some()
-                || entry.upstream_cert_sha256.is_some()
-                || entry.upstream_server_name.is_some()
-            {
+            } else if entry.tls_pin.is_some() {
                 bail!(
-                    "pen '{pen_slug}' http:// web share '{share_slug}' must not set HTTPS-only TLS fields (upstream_ca_pem, upstream_cert_sha256, upstream_server_name)"
+                    "pen '{pen_slug}' http:// web share '{share_slug}' must not set HTTPS-only 'tls_pin'"
                 );
             }
-
-            let spec = LocalShareSpec {
+            Ok(LocalShareSpec {
                 slug: share_slug.to_owned(),
                 fqdn: Some(fqdn),
                 kind: LocalShareKind::Web,
                 upstream_url: Some(parsed_url.to_string()),
-                upstream_host: entry.upstream_host.clone(),
-                upstream_ca_pem: entry.upstream_ca_pem.as_ref().map(PathBuf::from),
-                upstream_cert_sha256: entry.upstream_cert_sha256.clone(),
-                upstream_server_name: entry.upstream_server_name.clone(),
+                tls_pin: entry.tls_pin.clone(),
                 root_dir: None,
-                allow_directory_listing: false,
-                download_only: false,
-                trusted_site: false,
-                game_proto: None,
-                backend_addr: None,
-                identity_headers: IdentityHeaderConfig {
-                    enabled: identity_headers,
-                },
-                set_cookie_guard: entry
-                    .set_cookie_guard
-                    .map(SetCookieGuardMode::from)
-                    .unwrap_or(SetCookieGuardMode::Strip),
                 direct_only: entry.direct_only.unwrap_or(false),
-                forwarded_headers: match entry.forwarded_headers {
-                    Some(false) => Some(false),
-                    None | Some(true) => None,
-                },
-            };
-            Ok((
-                spec,
-                entry.display_name.clone(),
-                None,
-                allow_lan_identity_headers,
-            ))
+            })
         }
-        ShareKindManifest::Folder => {
-            if entry.forwarded_headers.is_some() {
+        (None, Some(raw_path)) => {
+            if entry.tls_pin.is_some() {
                 bail!(
-                    "pen '{pen_slug}' folder share '{share_slug}': forwarded_headers is only valid on web shares"
+                    "pen '{pen_slug}' folder share '{share_slug}' must not set web-only 'tls_pin'"
                 );
             }
-            if entry.target.is_some()
-                || entry.upstream_host.is_some()
-                || entry.upstream_ca_pem.is_some()
-                || entry.upstream_cert_sha256.is_some()
-                || entry.upstream_server_name.is_some()
-                || entry.identity_headers.is_some()
-                || entry.allow_lan_identity_headers.is_some()
-                || entry.set_cookie_guard.is_some()
-                || entry.proto.is_some()
-                || entry.default_port.is_some()
-            {
-                bail!(
-                    "pen '{pen_slug}' folder share '{share_slug}' must not set web or game fields"
-                );
-            }
-            let raw_path = entry.path.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("pen '{pen_slug}' folder share '{share_slug}' requires 'path'")
-            })?;
             validate_manifest_absolute_path(
                 &format!("pens.{pen_slug}.shares.{share_slug}.path"),
                 raw_path,
             )?;
-            let download_only = entry.download_only.unwrap_or(false);
-            let trusted_site = entry.trusted_site.unwrap_or(false);
-            if download_only && trusted_site {
-                bail!(
-                    "pen '{pen_slug}' folder share '{share_slug}' cannot enable both download_only and trusted_site"
-                );
-            }
-            let allow_directory_listing = entry.allow_directory_listing.unwrap_or(true);
             let validated_dir = validate_folder_target(Path::new(raw_path), policy)?;
-            let spec = LocalShareSpec {
+            Ok(LocalShareSpec {
                 slug: share_slug.to_owned(),
                 fqdn: Some(fqdn),
                 kind: LocalShareKind::Folder,
                 upstream_url: None,
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
+                tls_pin: None,
                 root_dir: Some(validated_dir),
-                allow_directory_listing,
-                download_only,
-                trusted_site,
-                game_proto: None,
-                backend_addr: None,
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: entry.direct_only.unwrap_or(false),
-                forwarded_headers: None,
-            };
-            Ok((spec, entry.display_name.clone(), None, false))
+            })
         }
-        ShareKindManifest::Game => {
-            if entry.direct_only.is_some() {
-                bail!(
-                    "pen '{pen_slug}' game share '{share_slug}': direct_only is forbidden on game shares (game shares are already direct-only)"
-                );
-            }
-            if entry.forwarded_headers.is_some() {
-                bail!(
-                    "pen '{pen_slug}' game share '{share_slug}': forwarded_headers is only valid on web shares"
-                );
-            }
-            if entry.path.is_some()
-                || entry.allow_directory_listing.is_some()
-                || entry.download_only.is_some()
-                || entry.trusted_site.is_some()
-                || entry.upstream_host.is_some()
-                || entry.upstream_ca_pem.is_some()
-                || entry.upstream_cert_sha256.is_some()
-                || entry.upstream_server_name.is_some()
-                || entry.identity_headers.is_some()
-                || entry.allow_lan_identity_headers.is_some()
-                || entry.set_cookie_guard.is_some()
-            {
-                bail!(
-                    "pen '{pen_slug}' game share '{share_slug}' must not set web or folder fields"
-                );
-            }
-            let raw_proto = entry.proto.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("pen '{pen_slug}' game share '{share_slug}' requires 'proto'")
-            })?;
-            let proto = GameProtocol::parse_strict(raw_proto).map_err(|err| {
-                anyhow::anyhow!("pen '{pen_slug}' game share '{share_slug}' invalid proto: {err}")
-            })?;
-            let raw_target = entry.target.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("pen '{pen_slug}' game share '{share_slug}' requires 'target'")
-            })?;
-            let (_validated_proto, validated_addr) =
-                validate_game_target(proto.as_str(), raw_target, policy)?;
-            let explicit_port = match entry.default_port {
-                Some(p) => {
-                    validate_game_port(p)?;
-                    Some(p)
-                }
-                None => Some(validated_addr.port()),
-            };
-            let spec = LocalShareSpec {
-                slug: share_slug.to_owned(),
-                fqdn: Some(fqdn),
-                kind: LocalShareKind::Game,
-                upstream_url: None,
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                root_dir: None,
-                allow_directory_listing: false,
-                download_only: false,
-                trusted_site: false,
-                game_proto: Some(proto.as_str().to_owned()),
-                backend_addr: Some(validated_addr.to_string()),
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
-                direct_only: false,
-                forwarded_headers: None,
-            };
-            Ok((spec, entry.display_name.clone(), explicit_port, false))
+        (Some(_), Some(_)) => {
+            bail!(
+                "pen '{pen_slug}' share '{share_slug}' must set either 'target' (web) OR 'path' (folder), not both"
+            );
+        }
+        (None, None) => {
+            bail!(
+                "pen '{pen_slug}' share '{share_slug}' must set either 'target' (web URL) or 'path' (folder path)"
+            );
         }
     }
 }
@@ -1305,192 +1106,200 @@ fn synthesize_listener_spec(
     entry: &ListenerManifestEntry,
     authority_state: &AuthorityState,
     directory: Option<&hogman_dag::DirectorySnapshot>,
-) -> anyhow::Result<(LocalStreamSpec, Vec<String>)> {
+) -> anyhow::Result<(LocalStreamSpec, String)> {
     validate_share_slug(service_slug).map_err(|err| {
         anyhow::anyhow!("pen '{pen_slug}' invalid listener slug {service_slug:?}: {err}")
     })?;
 
-    let (target_tcp, target_unix) = match (&entry.target, &entry.target_unix) {
-        (Some(raw_tcp), None) => {
-            let parsed: SocketAddr = raw_tcp.trim().parse().map_err(|err| {
-                anyhow::anyhow!(
-                    "pen '{pen_slug}' listener '{service_slug}' invalid loopback TCP target {raw_tcp:?}: {err}"
-                )
-            })?;
-            let canonical_ip = unmap_ip(parsed.ip());
-            if !canonical_ip.is_loopback() {
-                bail!(
-                    "pen '{pen_slug}' listener '{service_slug}' target {raw_tcp:?} must be loopback (127.0.0.1:<port> or [::1]:<port>)"
-                );
-            }
-            (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
-        }
-        (None, Some(raw_unix)) => {
-            validate_manifest_absolute_path(
-                &format!("pens.{pen_slug}.listeners.{service_slug}.target_unix"),
-                raw_unix,
-            )?;
-            if entry.allow_sensitive_port {
-                bail!(
-                    "pen '{pen_slug}' listener '{service_slug}': allow_sensitive_port is only valid with TCP 'target', not 'target_unix'"
-                );
-            }
-            if entry.allow_loopback_identity_headers {
-                bail!(
-                    "pen '{pen_slug}' listener '{service_slug}': allow_loopback_identity_headers is only valid with TCP 'target', not 'target_unix'"
-                );
-            }
-            (None, Some(raw_unix.clone()))
-        }
-        (Some(_), Some(_)) => {
+    let proto = match entry.proto.as_deref() {
+        None => GameProtocol::Tcp,
+        Some(raw) => GameProtocol::parse_strict(raw).map_err(|err| {
+            anyhow::anyhow!(
+                "pen '{pen_slug}' listener '{service_slug}' invalid proto {raw:?}: {err}"
+            )
+        })?,
+    };
+
+    let raw_target = entry.target.trim();
+    let (target_tcp, target_unix) = if raw_target.starts_with("unix://") {
+        bail!(
+            "pen '{pen_slug}' listener '{service_slug}' target must be a raw absolute Unix socket path (e.g. /run/app.sock), not a unix:// URL"
+        );
+    } else if raw_target.starts_with('/') {
+        validate_manifest_absolute_path(
+            &format!("pens.{pen_slug}.listeners.{service_slug}.target"),
+            raw_target,
+        )?;
+        (None, Some(raw_target.to_owned()))
+    } else {
+        let parsed: SocketAddr = raw_target.parse().map_err(|err| {
+            anyhow::anyhow!(
+                "pen '{pen_slug}' listener '{service_slug}' invalid target {raw_target:?} (expected loopback host:port or /abs/path.sock): {err}"
+            )
+        })?;
+        let canonical_ip = unmap_ip(parsed.ip());
+        if !canonical_ip.is_loopback() {
             bail!(
-                "pen '{pen_slug}' listener '{service_slug}' must set exactly one of 'target' or 'target_unix', not both"
+                "pen '{pen_slug}' listener '{service_slug}' target {raw_target:?} must be loopback (127.0.0.1:<port> or [::1]:<port>)"
             );
         }
-        (None, None) => {
+        (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
+    };
+
+    if matches!(proto, GameProtocol::Udp | GameProtocol::TcpUdp) {
+        if target_unix.is_some() {
             bail!(
-                "pen '{pen_slug}' listener '{service_slug}' must set either 'target' or 'target_unix'"
+                "pen '{pen_slug}' listener '{service_slug}': proto '{}' does not support Unix socket targets",
+                proto.as_str()
             );
+        }
+        if !entry.direct_only {
+            bail!(
+                "pen '{pen_slug}' listener '{service_slug}': proto '{}' is strictly Direct-Only (direct_only = false is forbidden)",
+                proto.as_str()
+            );
+        }
+        if entry.http_identity {
+            bail!(
+                "pen '{pen_slug}' listener '{service_slug}': proto '{}' does not support http_identity",
+                proto.as_str()
+            );
+        }
+    }
+
+    let (allowed_peers, peers_desc) = match &entry.allow {
+        AllowManifestValue::All => {
+            if let Some(addr) = target_tcp
+                && is_denied_game_port(addr.port())
+            {
+                bail!(
+                    "pen '{pen_slug}' listener '{service_slug}': allow = \"all\" is unconditionally forbidden on sensitive port {} — list specific peer devices in allow = [\"@handle/device\", ...]",
+                    addr.port()
+                );
+            }
+            if entry.http_identity {
+                bail!(
+                    "pen '{pen_slug}' listener '{service_slug}': allow = \"all\" is unconditionally forbidden with http_identity = true — list specific peer devices in allow = [\"@handle/device\", ...]"
+                );
+            }
+            (LocalAllowedPeers::All, "all".to_owned())
+        }
+        AllowManifestValue::Explicit(raw_peers) => {
+            let mut peer_hex_set = BTreeSet::new();
+            let mut peer_labels = Vec::new();
+            for raw_peer in raw_peers {
+                if raw_peer.trim() == "*" {
+                    bail!(
+                        "pen '{pen_slug}' listener '{service_slug}': wildcard '*' is forbidden in 'allow'"
+                    );
+                }
+                let resolved =
+                    resolve_stream_peer_arg(authority_state, directory, raw_peer, false)?;
+                let hex = resolved.peer_id.to_hex();
+                if peer_hex_set.insert(hex.clone()) {
+                    let short = &hex[..12];
+                    let label = match (&resolved.handle, &resolved.device_name) {
+                        (Some(h), Some(d)) => format!("@{h}/{d} ({short})"),
+                        _ => short.to_owned(),
+                    };
+                    peer_labels.push(label);
+                }
+            }
+            peer_labels.sort();
+            (
+                LocalAllowedPeers::Explicit(peer_hex_set.into_iter().collect()),
+                peer_labels.join(", "),
+            )
         }
     };
 
-    if entry.allow_loopback_identity_headers && !entry.http_identity {
-        bail!(
-            "pen '{pen_slug}' listener '{service_slug}': allow_loopback_identity_headers requires http_identity = true"
-        );
-    }
-    if entry.max_streams_per_peer > entry.max_concurrent_streams {
-        bail!(
-            "pen '{pen_slug}' listener '{service_slug}': max_streams_per_peer ({}) cannot exceed max_concurrent_streams ({})",
-            entry.max_streams_per_peer,
-            entry.max_concurrent_streams
-        );
-    }
-    if entry.allow_peers.is_empty() {
-        bail!(
-            "pen '{pen_slug}' listener '{service_slug}': allow_peers must contain at least one peer"
-        );
-    }
-
-    let mut peer_hex_set = BTreeSet::new();
-    let mut peer_labels = Vec::new();
-    for raw_peer in &entry.allow_peers {
-        if raw_peer.trim() == "*" {
-            bail!(
-                "pen '{pen_slug}' listener '{service_slug}': wildcard '*' is forbidden in allow_peers"
-            );
-        }
-        let resolved = resolve_stream_peer_arg(authority_state, directory, raw_peer, false)?;
-        let hex = resolved.peer_id.to_hex();
-        if peer_hex_set.insert(hex.clone()) {
-            let short = &hex[..12];
-            let label = match (&resolved.handle, &resolved.device_name) {
-                (Some(h), Some(d)) => format!("@{h}/{d} ({short})"),
-                _ => short.to_owned(),
-            };
-            peer_labels.push(label);
-        }
-    }
-    peer_labels.sort();
+    let hostd_proto = match proto {
+        GameProtocol::Tcp => hogman_hostd::config::GameProtocol::Tcp,
+        GameProtocol::Udp => hogman_hostd::config::GameProtocol::Udp,
+        GameProtocol::TcpUdp => hogman_hostd::config::GameProtocol::TcpUdp,
+    };
 
     let spec = LocalStreamSpec {
         service: service_slug.to_owned(),
         target_tcp,
         target_unix,
-        allowed_peers: peer_hex_set.into_iter().collect(),
+        proto: hostd_proto,
+        allowed_peers,
+        direct_only: entry.direct_only,
         http_identity: entry.http_identity,
-        allow_loopback_identity_headers: entry.allow_loopback_identity_headers,
-        allow_relay: entry.allow_relay,
-        allow_sensitive_port: entry.allow_sensitive_port,
-        max_concurrent_streams: entry.max_concurrent_streams,
-        max_streams_per_peer: entry.max_streams_per_peer,
-        max_body_bytes: entry.max_body_bytes,
-        upstream_response_header_timeout_secs: entry.response_header_timeout_secs,
-        log_requests: entry.log_requests,
     };
-    Ok((spec, peer_labels))
+    Ok((spec, peers_desc))
 }
 
-fn synthesize_dial_spec(
+fn synthesize_connect_spec(
     pen_slug: &str,
-    dial_name: &str,
-    entry: &DialManifestEntry,
+    connect_name: &str,
+    entry: &ConnectManifestEntry,
     authority_state: &AuthorityState,
     directory: Option<&hogman_dag::DirectorySnapshot>,
     own_device_pubkey: &Ed25519PublicKey,
     dial_guard: &DialGuard,
-) -> anyhow::Result<(LocalDialSpec, String)> {
-    validate_stream_service_slug(dial_name).map_err(|err| {
-        anyhow::anyhow!("pen '{pen_slug}' invalid dial name {dial_name:?}: {err}")
+) -> anyhow::Result<(LocalConnectSpec, String)> {
+    validate_stream_service_slug(connect_name).map_err(|err| {
+        anyhow::anyhow!("pen '{pen_slug}' invalid connect name {connect_name:?}: {err}")
     })?;
     validate_stream_service_slug(&entry.service).map_err(|err| {
         anyhow::anyhow!(
-            "pen '{pen_slug}' dial '{dial_name}' invalid service slug {:?}: {err}",
+            "pen '{pen_slug}' connect '{connect_name}' invalid service slug {:?}: {err}",
             entry.service
         )
     })?;
 
-    let resolved_peer = resolve_stream_peer_arg(authority_state, directory, &entry.peer, true)?;
-    let peer_hex = resolved_peer.peer_id.to_hex();
-    let short = &peer_hex[..12];
-    let peer_label = match (&resolved_peer.handle, &resolved_peer.device_name) {
-        (Some(h), Some(d)) => format!("@{h}/{d} ({short})"),
-        _ => short.to_owned(),
+    let (peer_id, peer_label) = match entry.peer.as_deref() {
+        Some(raw_peer) => {
+            let resolved = resolve_stream_peer_arg(authority_state, directory, raw_peer, true)?;
+            let hex = resolved.peer_id.to_hex();
+            let short = &hex[..12];
+            let label = match (&resolved.handle, &resolved.device_name) {
+                (Some(h), Some(d)) => format!("@{h}/{d} ({short})"),
+                _ => short.to_owned(),
+            };
+            (Some(hex), label)
+        }
+        None => (None, "tofu".to_owned()),
     };
 
-    let (bind_tcp, bind_unix) = match (&entry.bind, &entry.bind_unix) {
-        (Some(raw_tcp), None) => {
-            let parsed: SocketAddr = raw_tcp.trim().parse().map_err(|err| {
-                anyhow::anyhow!(
-                    "pen '{pen_slug}' dial '{dial_name}' invalid bind address {raw_tcp:?}: {err}"
-                )
-            })?;
-            let canonical_ip = unmap_ip(parsed.ip());
-            (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
-        }
-        (None, Some(raw_unix)) => {
-            validate_manifest_absolute_path(
-                &format!("pens.{pen_slug}.dials.{dial_name}.bind_unix"),
-                raw_unix,
-            )?;
-            (None, Some(raw_unix.clone()))
-        }
-        (Some(_), Some(_)) => {
-            bail!(
-                "pen '{pen_slug}' dial '{dial_name}' must set exactly one of 'bind' or 'bind_unix', not both"
-            );
-        }
-        (None, None) => {
-            bail!(
-                "pen '{pen_slug}' dial '{dial_name}' must set either 'bind' or 'bind_unix'"
-            );
-        }
+    let raw_bind = entry.bind.trim();
+    let (bind_tcp, bind_unix) = if raw_bind.starts_with("unix://") {
+        bail!(
+            "pen '{pen_slug}' connect '{connect_name}' bind must be a raw absolute Unix socket path (e.g. /run/app.sock), not a unix:// URL"
+        );
+    } else if raw_bind.starts_with('/') {
+        validate_manifest_absolute_path(
+            &format!("pens.{pen_slug}.connects.{connect_name}.bind"),
+            raw_bind,
+        )?;
+        (None, Some(raw_bind.to_owned()))
+    } else {
+        let parsed: SocketAddr = raw_bind.parse().map_err(|err| {
+            anyhow::anyhow!(
+                "pen '{pen_slug}' connect '{connect_name}' invalid bind {raw_bind:?} (expected loopback host:port or /abs/path.sock): {err}"
+            )
+        })?;
+        let canonical_ip = unmap_ip(parsed.ip());
+        (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
     };
 
-    let spec = LocalDialSpec {
-        name: dial_name.to_owned(),
+    let spec = LocalConnectSpec {
+        name: connect_name.to_owned(),
         service: entry.service.clone(),
-        peer_id: peer_hex,
+        peer_id,
         bind_tcp,
         bind_unix,
-        http_mode: entry.http,
-        allow_relay: entry.allow_relay,
     };
     let _ = spec.validate(own_device_pubkey, dial_guard)?;
     Ok((spec, peer_label))
 }
 
-/// Pre-validates a declarative `bind_unix` target BEFORE writing `dials.json` (`FRIC-020`),
-/// failing closed on anything `DialSupervisor` will refuse with `bind_error`:
-/// - invalid Unix socket path (length/relative/traversal)
-/// - symlinked, missing, foreign-owned, or non-`0700` parent directory
-/// - existing symlink at the target path
-/// - existing non-socket file/directory at the target path
-/// - existing foreign-owned socket at the target path
-/// - existing live same-UID socket at the target path (unless `allow_live_same_uid_socket` is
-///   set for an in-place idempotent upsert of the exact same persistent dial)
+/// Pre-validates a declarative Unix-socket `bind` target BEFORE writing `connects.json` (`FRIC-020`),
+/// failing closed on anything `ConnectSupervisor` will refuse with `bind_error`.
 #[cfg(unix)]
-pub(crate) fn validate_persist_dial_unix_bind_target(
+pub(crate) fn validate_persist_connect_unix_bind_target(
     path: &Path,
     allow_live_same_uid_socket: bool,
 ) -> anyhow::Result<PathBuf> {
@@ -1502,11 +1311,11 @@ pub(crate) fn validate_persist_dial_unix_bind_target(
 
     let raw = path
         .to_str()
-        .ok_or_else(|| anyhow::anyhow!("bind_unix path must be valid UTF-8"))?;
+        .ok_or_else(|| anyhow::anyhow!("Unix socket bind path must be valid UTF-8"))?;
     let validated = validate_unix_socket_path(raw)?;
     let parent = validated.parent().ok_or_else(|| {
         anyhow::anyhow!(
-            "bind_unix path '{}' has no parent directory",
+            "Unix socket bind path '{}' has no parent directory",
             sanitize_cli_display(&validated.display().to_string())
         )
     })?;
@@ -1518,25 +1327,25 @@ pub(crate) fn validate_persist_dial_unix_bind_target(
     match std::fs::symlink_metadata(&validated) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(validated),
         Err(err) => bail!(
-            "failed inspecting bind_unix path '{}': {err}",
+            "failed inspecting Unix socket bind path '{}': {err}",
             sanitize_cli_display(&validated.display().to_string())
         ),
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 bail!(
-                    "refusing to persist bind_unix socket at symlink '{}'",
+                    "refusing to persist Unix socket bind at symlink '{}'",
                     sanitize_cli_display(&validated.display().to_string())
                 );
             }
             if !meta.file_type().is_socket() {
                 bail!(
-                    "refusing to persist bind_unix socket over existing non-socket path '{}'",
+                    "refusing to persist Unix socket bind over existing non-socket path '{}'",
                     sanitize_cli_display(&validated.display().to_string())
                 );
             }
             if meta.uid() != expected_uid {
                 bail!(
-                    "refusing to persist bind_unix socket '{}' owned by uid {} (expected uid {expected_uid})",
+                    "refusing to persist Unix socket bind '{}' owned by uid {} (expected uid {expected_uid})",
                     sanitize_cli_display(&validated.display().to_string()),
                     meta.uid()
                 );
@@ -1544,12 +1353,12 @@ pub(crate) fn validate_persist_dial_unix_bind_target(
             if !allow_live_same_uid_socket {
                 match std::os::unix::net::UnixStream::connect(&validated) {
                     Ok(_) => bail!(
-                        "refusing to persist bind_unix socket over existing live Unix socket '{}'",
+                        "refusing to persist Unix socket bind over existing live Unix socket '{}'",
                         sanitize_cli_display(&validated.display().to_string())
                     ),
                     Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
                     Err(err) => bail!(
-                        "refusing to persist bind_unix socket '{}': could not confirm existing socket is stale: {err}",
+                        "refusing to persist Unix socket bind '{}': could not confirm existing socket is stale: {err}",
                         sanitize_cli_display(&validated.display().to_string())
                     ),
                 }
@@ -1559,21 +1368,6 @@ pub(crate) fn validate_persist_dial_unix_bind_target(
     }
 }
 
-pub(crate) fn share_uses_lan_identity_headers(spec: &LocalShareSpec) -> bool {
-    if spec.kind != LocalShareKind::Web || !spec.identity_headers.enabled {
-        return false;
-    }
-    let Some(ref raw_url) = spec.upstream_url else {
-        return false;
-    };
-    let Ok(parsed) = url::Url::parse(raw_url) else {
-        return false;
-    };
-    parsed
-        .host_str()
-        .is_some_and(|h| !hogman_hostd::ssrf::is_configured_loopback_host(h))
-}
-
 fn web_url_is_loopback(raw_url: &str) -> bool {
     url::Url::parse(raw_url)
         .ok()
@@ -1581,25 +1375,11 @@ fn web_url_is_loopback(raw_url: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn game_addr_is_loopback(raw_addr: &str) -> bool {
-    if let Ok(sock) = raw_addr.parse::<SocketAddr>() {
-        return unmap_ip(sock.ip()).is_loopback();
-    }
-    raw_addr
-        .split_once(':')
-        .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
-}
-
 fn describe_share_for_plan(
     pen_slug: &str,
     spec: &LocalShareSpec,
-    display_name: Option<&str>,
-    default_port: Option<u16>,
     is_new: bool,
 ) -> (String, Option<&'static str>, Option<String>) {
-    let dn_suffix = display_name
-        .map(|d| format!(" display_name={:?}", sanitize_cli_display(d)))
-        .unwrap_or_default();
     let direct_suffix = if spec.direct_only {
         " [direct-only]"
     } else {
@@ -1610,21 +1390,9 @@ fn describe_share_for_plan(
             let target = spec.upstream_url.as_deref().unwrap_or("");
             let is_lo = web_url_is_loopback(target);
             let badge = if is_lo { "[loopback]" } else { "[LAN]" };
-            let forwarded_suffix = if spec.forwarded_headers == Some(false) {
-                " [no-forwarded-headers]"
-            } else {
-                ""
-            };
             let highlight = if is_new && !is_lo {
-                let lan_http_note = if target.starts_with("http://")
-                    && spec.forwarded_headers != Some(false)
-                {
-                    " (sends X-Forwarded-Host in plaintext over LAN http://; set forwarded_headers = false to disable)"
-                } else {
-                    ""
-                };
                 Some(format!(
-                    "pen '{pen_slug}' share '{}': newly added LAN web target {}{lan_http_note}",
+                    "pen '{pen_slug}' share '{}': newly added LAN web target {} (identity headers disabled automatically for LAN targets)",
                     spec.slug,
                     sanitize_cli_display(target)
                 ))
@@ -1632,10 +1400,7 @@ fn describe_share_for_plan(
                 None
             };
             (
-                format!(
-                    "web {}{direct_suffix}{forwarded_suffix}{dn_suffix}",
-                    sanitize_cli_display(target)
-                ),
+                format!("web {}{direct_suffix}", sanitize_cli_display(target)),
                 Some(badge),
                 highlight,
             )
@@ -1656,109 +1421,10 @@ fn describe_share_for_plan(
                 None
             };
             (
-                format!(
-                    "folder {}{direct_suffix}{dn_suffix}",
-                    sanitize_cli_display(&root)
-                ),
+                format!("folder {}{direct_suffix}", sanitize_cli_display(&root)),
                 None,
                 highlight,
             )
-        }
-        LocalShareKind::Game => {
-            let proto = spec.game_proto.as_deref().unwrap_or("");
-            let addr = spec.backend_addr.as_deref().unwrap_or("");
-            let is_lo = game_addr_is_loopback(addr);
-            let badge = if is_lo { "[loopback]" } else { "[LAN]" };
-            let port_suffix = default_port
-                .map(|p| format!(" default_port={p}"))
-                .unwrap_or_default();
-            let highlight = if is_new && !is_lo {
-                Some(format!(
-                    "pen '{pen_slug}' share '{}': newly added LAN game target {proto}:{}",
-                    spec.slug,
-                    sanitize_cli_display(addr)
-                ))
-            } else {
-                None
-            };
-            (
-                format!(
-                    "game {proto} {}{port_suffix}{dn_suffix}",
-                    sanitize_cli_display(addr)
-                ),
-                Some(badge),
-                highlight,
-            )
-        }
-    }
-}
-
-fn check_share_elevations(
-    pen_slug: &str,
-    prev: Option<&LocalShareSpec>,
-    next: &LocalShareSpec,
-    next_allow_lan_identity: bool,
-    out: &mut Vec<ElevationItem>,
-) {
-    // 1. Folder `trusted_site = true` bound to `(pen, share_slug, trusted_site, resolved_path)`.
-    if next.kind == LocalShareKind::Folder && next.trusted_site {
-        let already_same = prev.is_some_and(|p| {
-            p.kind == LocalShareKind::Folder && p.trusted_site && p.root_dir == next.root_dir
-        });
-        if !already_same {
-            let path_disp = next
-                .root_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            let reason = match prev {
-                Some(p) if p.trusted_site => "folder root_dir changed on trusted_site share",
-                Some(_) => "trusted_site enabled (false -> true)",
-                None => "new folder share with trusted_site = true",
-            };
-            out.push(ElevationItem {
-                pen_slug: pen_slug.to_owned(),
-                resource: format!("share:{}", next.slug),
-                flag: ElevationFlag::TrustedSite,
-                reason: reason.to_owned(),
-                effective_target: path_disp,
-            });
-        }
-    }
-
-    // 2. Web `allow_lan_identity_headers = true` bound to
-    //    `(pen, share_slug, allow_lan_identity_headers, target, upstream_host, upstream_server_name)`.
-    if next.kind == LocalShareKind::Web && next.identity_headers.enabled && next_allow_lan_identity
-    {
-        let already_same = prev.is_some_and(|p| {
-            p.kind == LocalShareKind::Web
-                && share_uses_lan_identity_headers(p)
-                && p.upstream_url == next.upstream_url
-                && p.upstream_host == next.upstream_host
-                && p.upstream_server_name == next.upstream_server_name
-        });
-        if !already_same {
-            let reason = match prev {
-                Some(p) if share_uses_lan_identity_headers(p) => {
-                    "target/upstream_host/upstream_server_name changed on LAN identity-headers share"
-                }
-                Some(_) => "allow_lan_identity_headers enabled",
-                None => "new web share with allow_lan_identity_headers = true",
-            };
-            let mut summary = next.upstream_url.clone().unwrap_or_default();
-            if let Some(ref h) = next.upstream_host {
-                summary.push_str(&format!(" host={h}"));
-            }
-            if let Some(ref sni) = next.upstream_server_name {
-                summary.push_str(&format!(" sni={sni}"));
-            }
-            out.push(ElevationItem {
-                pen_slug: pen_slug.to_owned(),
-                resource: format!("share:{}", next.slug),
-                flag: ElevationFlag::AllowLanIdentityHeaders,
-                reason: reason.to_owned(),
-                effective_target: summary,
-            });
         }
     }
 }
@@ -1769,80 +1435,89 @@ fn check_listener_elevations(
     next: &LocalStreamSpec,
     out: &mut Vec<ElevationItem>,
 ) {
-    let next_peers: BTreeSet<String> = next
-        .allowed_peers
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    let prev_peers: BTreeSet<String> = prev
-        .map(|p| {
-            p.allowed_peers
-                .iter()
-                .map(|s| s.to_ascii_lowercase())
-                .collect()
+    let next_explicit_peers: BTreeSet<String> = match &next.allowed_peers {
+        LocalAllowedPeers::All => BTreeSet::new(),
+        LocalAllowedPeers::Explicit(v) => v.iter().map(|s| s.to_ascii_lowercase()).collect(),
+    };
+    let prev_explicit_peers: BTreeSet<String> = prev
+        .map(|p| match &p.allowed_peers {
+            LocalAllowedPeers::All => BTreeSet::new(),
+            LocalAllowedPeers::Explicit(v) => v.iter().map(|s| s.to_ascii_lowercase()).collect(),
         })
         .unwrap_or_default();
-    let added_peers = next_peers.iter().any(|p| !prev_peers.contains(p));
+    let added_peers = next_explicit_peers
+        .iter()
+        .any(|p| !prev_explicit_peers.contains(p));
+    let peers_summary = match &next.allowed_peers {
+        LocalAllowedPeers::All => "all".to_owned(),
+        LocalAllowedPeers::Explicit(v) => v.len().to_string(),
+    };
     let target_summary = format!(
-        "{} peers={} allow_relay={}",
+        "{} proto={} peers={peers_summary} direct_only={}",
         format_stream_target(next),
-        next_peers.len(),
-        next.allow_relay
+        next.proto.as_str(),
+        next.direct_only
     );
 
-    // 3. Listener `allow_sensitive_port = true` bound to
-    //    `(pen, service, allow_sensitive_port, target, resolved_allow_peers_set, allow_relay: false -> true)`.
-    if next.allow_sensitive_port {
+    // E1: Listener targeting a sensitive port (`< 1024` or 29-port D-92 denylist).
+    //     Re-triggers on: initial bind, target change, OR any new peer added to `allow`.
+    if let Some(next_tcp) = next.target_tcp
+        && is_denied_game_port(next_tcp.port())
+    {
+        let prev_was_sensitive =
+            prev.is_some_and(|p| p.target_tcp.is_some_and(|a| is_denied_game_port(a.port())));
         let reason = match prev {
-            None => Some("new listener with allow_sensitive_port = true"),
-            Some(p) if !p.allow_sensitive_port => Some("allow_sensitive_port enabled (false -> true)"),
-            Some(p) if p.target_tcp != next.target_tcp => {
-                Some("target changed on allow_sensitive_port listener")
-            }
-            Some(_) if added_peers => {
-                Some("new peer(s) added to allow_peers on allow_sensitive_port listener")
-            }
-            Some(p) if !p.allow_relay && next.allow_relay => {
-                Some("allow_relay enabled (false -> true) on allow_sensitive_port listener")
-            }
+            None => Some(format!(
+                "new listener exposing privileged/sensitive port {} to listed peer(s)",
+                next_tcp.port()
+            )),
+            Some(_) if !prev_was_sensitive => Some(format!(
+                "listener retargeted to sensitive port {}",
+                next_tcp.port()
+            )),
+            Some(p) if p.target_tcp != next.target_tcp => Some(format!(
+                "target changed on sensitive-port listener (port {})",
+                next_tcp.port()
+            )),
+            Some(_) if added_peers => Some(format!(
+                "new peer(s) added to 'allow' on sensitive-port listener (port {})",
+                next_tcp.port()
+            )),
             Some(_) => None,
         };
         if let Some(reason) = reason {
             out.push(ElevationItem {
                 pen_slug: pen_slug.to_owned(),
                 resource: format!("listener:{}", next.service),
-                flag: ElevationFlag::AllowSensitivePort,
-                reason: reason.to_owned(),
+                flag: ElevationFlag::SensitivePortListener,
+                reason,
                 effective_target: target_summary.clone(),
             });
         }
     }
 
-    // 4. Listener `allow_loopback_identity_headers = true` bound to
-    //    `(pen, service, allow_loopback_identity_headers, target, resolved_allow_peers_set, allow_relay: false -> true)`.
-    if next.http_identity && next.allow_loopback_identity_headers {
-        let prev_enabled = prev.is_some_and(|p| p.http_identity && p.allow_loopback_identity_headers);
+    // E2: Listener with `http_identity = true` targeting loopback TCP (`target_tcp.is_some()`).
+    //     NOT triggered for `0600` owner-only Unix sockets.
+    //     Re-triggers on: newly enabled OR loopback target changed.
+    if next.http_identity && next.target_tcp.is_some() {
+        let prev_loopback_http = prev.is_some_and(|p| p.http_identity && p.target_tcp.is_some());
         let reason = match prev {
-            None => Some("new listener with allow_loopback_identity_headers = true"),
-            Some(_) if !prev_enabled => {
-                Some("allow_loopback_identity_headers enabled (false -> true)")
-            }
-            Some(p) if p.target_tcp != next.target_tcp => {
-                Some("target changed on allow_loopback_identity_headers listener")
-            }
-            Some(_) if added_peers => {
-                Some("new peer(s) added to allow_peers on allow_loopback_identity_headers listener")
-            }
-            Some(p) if !p.allow_relay && next.allow_relay => {
-                Some("allow_relay enabled (false -> true) on allow_loopback_identity_headers listener")
-            }
+            None => Some(
+                "new loopback TCP listener with http_identity = true (other local processes can connect to loopback and spoof X-Hogman-* headers; prefer a 0600 Unix socket)",
+            ),
+            Some(_) if !prev_loopback_http => Some(
+                "http_identity = true enabled on loopback TCP listener (other local processes can spoof X-Hogman-* headers; prefer a 0600 Unix socket)",
+            ),
+            Some(p) if p.target_tcp != next.target_tcp => Some(
+                "loopback TCP target changed on http_identity = true listener",
+            ),
             Some(_) => None,
         };
         if let Some(reason) = reason {
             out.push(ElevationItem {
                 pen_slug: pen_slug.to_owned(),
                 resource: format!("listener:{}", next.service),
-                flag: ElevationFlag::AllowLoopbackIdentityHeaders,
+                flag: ElevationFlag::LoopbackHttpIdentity,
                 reason: reason.to_owned(),
                 effective_target: target_summary,
             });
@@ -1858,7 +1533,7 @@ fn format_stream_target(spec: &LocalStreamSpec) -> String {
     }
 }
 
-fn format_dial_bind(spec: &LocalDialSpec) -> String {
+fn format_connect_bind(spec: &LocalConnectSpec) -> String {
     match (&spec.bind_tcp, &spec.bind_unix) {
         (Some(tcp), _) => tcp.to_string(),
         (_, Some(unix)) => sanitize_cli_display(unix),
@@ -1885,22 +1560,26 @@ fn format_peer_for_plan(
 
 fn format_listener_peers_for_plan(
     spec: &LocalStreamSpec,
-    override_labels: Option<&[String]>,
+    override_desc: Option<&str>,
     directory: Option<&hogman_dag::DirectorySnapshot>,
 ) -> String {
-    if let Some(labels) = override_labels {
-        return labels.join(", ");
+    if let Some(desc) = override_desc {
+        return desc.to_owned();
     }
-    let labels: Vec<String> = spec
-        .allowed_peers
-        .iter()
-        .map(|p| format_peer_for_plan(p, directory))
-        .collect();
-    labels.join(", ")
+    match &spec.allowed_peers {
+        LocalAllowedPeers::All => "all".to_owned(),
+        LocalAllowedPeers::Explicit(peers) => {
+            let labels: Vec<String> = peers
+                .iter()
+                .map(|p| format_peer_for_plan(p, directory))
+                .collect();
+            labels.join(", ")
+        }
+    }
 }
 
 /// Renders the human-readable Phase 0 apply plan (including `[loopback]`/`[LAN]` badges,
-/// informational folder/LAN banner, and widened elevation warnings).
+/// informational folder/LAN banner, and `E1`–`E3` elevation warnings).
 pub fn format_apply_plan(plan: &PlannedManifest) -> String {
     let mut out = String::new();
     let mode = if plan.prune {

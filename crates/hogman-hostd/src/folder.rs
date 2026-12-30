@@ -11,29 +11,29 @@
 //!   `cap_std::fs::OpenOptionsExt::custom_flags` and asserts
 //!   `metadata.file_type().is_file()` before reading, defeating planted FIFO
 //!   deadlocks and TOCTOU symlink swaps cleanly.
-//! - Default static-site mode (`download_only = false`, `trusted_site = false`): serves
-//!   confined `index.html` files directly for directory requests (`/` or `/subdir/`), falls
-//!   back to directory listing when `allow_directory_listing` is enabled, serves web/media
-//!   assets inline with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
-//!   `Origin-Agent-Cluster: ?1`, `Referrer-Policy: same-origin`, zero `Set-Cookie`, and
-//!   enforces `STATIC_SITE_SANDBOX_CSP` (`sandbox allow-scripts allow-forms allow-popups allow-downloads`,
-//!   strictly without `allow-same-origin`) on active web responses and directory listings so
-//!   folder HTML/JS executes in an opaque origin with zero cookies or same-site access.
-//! - Opt-in trusted-site mode (`download_only = false`, `trusted_site = true`): serves inline
-//!   without the sandbox CSP while keeping `nosniff`, `DENY`, `Origin-Agent-Cluster: ?1`,
-//!   `Referrer-Policy: same-origin`, and zero `Set-Cookie`.
-//! - Opt-in strict drop mode (`download_only = true`): never auto-serves `index.html`,
-//!   enforces `Content-Disposition: attachment` for active web types
-//!   (`.html`, `.htm`, `.xhtml`, `.svg`, `.xml`, `.js`, `.mjs`), and enforces
-//!   `Content-Security-Policy: sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'`.
+//! - Opinionated safe-browsing mode (`v0.2.15`):
+//!   - Always serves confined `index.html` for directory requests when present, otherwise
+//!     renders a directory listing with `STATIC_SITE_SANDBOX_CSP`.
+//!   - `.html`/`.htm`/`.xhtml`/`.svg` (and HTML/SVG MIME types) are served inline with
+//!     `STATIC_SITE_SANDBOX_CSP` (strictly omitting `allow-same-origin` so folder HTML/SVG
+//!     executes in an opaque origin with zero cookie or same-site access).
+//!   - `.xml`/`.js`/`.mjs` (and non-HTML/SVG active MIME types) are served with
+//!     `Content-Disposition: attachment` AND `STATIC_SITE_SANDBOX_CSP`.
+//!   - Safe media, PDFs, plain text, CSS, and fonts are served inline with baseline hardening
+//!     headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+//!     `Origin-Agent-Cluster: ?1`, `Referrer-Policy: same-origin`, zero `Set-Cookie`).
 //! - Supports single-range-only `Range:` requests (`206 Partial Content`), rejecting
 //!   multi-range amplification with `416 Range Not Satisfiable`, and streams file
 //!   bytes in bounded `64 KiB` chunks with cancellation support.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use cap_std::fs::{Dir, OpenOptions};
@@ -48,8 +48,247 @@ use tokio_util::sync::CancellationToken;
 use crate::sidecar::{unix_o_nofollow, unix_o_nonblock};
 use crate::{HostdError, Result};
 
-/// Maximum symlink hops permitted while walking intra-folder relative symlinks.
+/// Maximum symlink hops permitted while walking intra-folder relative symlinks on Unix.
+#[cfg(not(windows))]
 const MAX_SYMLINK_HOPS: usize = 16;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Maximum number of directories retained in the Windows real-long-name lookup cache.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIR_LONG_NAME_CACHE_MAX_DIRS: usize = 256;
+
+/// Maximum number of entries in a single directory snapshot eligible for caching.
+/// Directories exceeding this bound bypass the cache and use a direct scan so memory
+/// stays strictly bounded.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIR_LONG_NAME_CACHE_MAX_ENTRIES_PER_DIR: usize = 10_000;
+
+/// Minimum age of a directory's `mtime` before its snapshot may be cached.
+///
+/// Prevents caching a racy snapshot of a directory modified within the filesystem's
+/// timestamp update granularity (for example, Windows NTFS's ~15.6 ms `KeQuerySystemTime`
+/// tick), ensuring newly created files never suffer stale negative lookups while steady-state
+/// directories and repeated 8.3 short-name probes stay cached in O(1).
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIR_LONG_NAME_CACHE_RACY_WINDOW: Duration = Duration::from_millis(100);
+
+/// Directory metadata stamp used to invalidate cached long-name snapshots on mutation
+/// or delete-and-recreate.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirCacheStamp {
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+
+#[cfg(windows)]
+#[inline]
+fn extract_dir_cache_stamp(meta: &cap_std::fs::Metadata) -> Option<DirCacheStamp> {
+    let modified = meta.modified().ok()?.into_std();
+    let created = meta.created().ok().map(|t| t.into_std());
+    Some(DirCacheStamp { modified, created })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+struct DirLongNameSnapshot {
+    stamp: DirCacheStamp,
+    /// Exact UTF-8 long filenames returned by `Dir::entries()` (`cFileName` on Windows).
+    exact: HashSet<String>,
+    /// Case-folded (`to_lowercase()`) -> first matching exact long filename.
+    lower_to_exact: HashMap<String, String>,
+    /// Monotonic access tick for bounded LRU eviction.
+    last_used: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl DirLongNameSnapshot {
+    fn lookup(&self, seg: &str) -> Option<String> {
+        if self.exact.contains(seg) {
+            return Some(seg.to_owned());
+        }
+        self.lower_to_exact.get(&seg.to_lowercase()).cloned()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirCacheLookup {
+    Hit(Option<String>),
+    Miss,
+}
+
+/// Pure-safe bounded per-directory cache of real long filenames (`cFileName`, never 8.3
+/// `cAlternateFileName`) keyed by canonical resolved directory segments under a single
+/// [`ConfinedFolderServer`] root and invalidated whenever directory metadata changes.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+struct DirLongNameCache {
+    max_dirs: usize,
+    max_entries_per_dir: usize,
+    racy_window: Duration,
+    entries: HashMap<Vec<String>, DirLongNameSnapshot>,
+    tick: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl DirLongNameCache {
+    fn new() -> Self {
+        Self::with_limits(
+            DIR_LONG_NAME_CACHE_MAX_DIRS,
+            DIR_LONG_NAME_CACHE_MAX_ENTRIES_PER_DIR,
+            DIR_LONG_NAME_CACHE_RACY_WINDOW,
+        )
+    }
+
+    fn with_limits(max_dirs: usize, max_entries_per_dir: usize, racy_window: Duration) -> Self {
+        Self {
+            max_dirs,
+            max_entries_per_dir,
+            racy_window,
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn max_entries_per_dir(&self) -> usize {
+        self.max_entries_per_dir
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn invalidate(&mut self, dir_key: &[String]) {
+        self.entries.remove(dir_key);
+    }
+
+    fn is_cacheable_stamp(&self, stamp: DirCacheStamp, now: SystemTime) -> bool {
+        now.duration_since(stamp.modified)
+            .is_ok_and(|age| age >= self.racy_window)
+    }
+
+    fn lookup(&mut self, dir_key: &[String], stamp: DirCacheStamp, seg: &str) -> DirCacheLookup {
+        if let Some(snap) = self.entries.get_mut(dir_key) {
+            if snap.stamp == stamp {
+                self.tick = self.tick.wrapping_add(1);
+                snap.last_used = self.tick;
+                return DirCacheLookup::Hit(snap.lookup(seg));
+            }
+            self.entries.remove(dir_key);
+        }
+        DirCacheLookup::Miss
+    }
+
+    fn insert(&mut self, dir_key: Vec<String>, mut snapshot: DirLongNameSnapshot) {
+        if self.max_dirs == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&dir_key)
+            && self.entries.len() >= self.max_dirs
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, snap)| snap.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        snapshot.last_used = self.tick;
+        self.entries.insert(dir_key, snapshot);
+    }
+}
+
+#[cfg(windows)]
+fn lock_dir_cache(cache: &Mutex<DirLongNameCache>) -> std::sync::MutexGuard<'_, DirLongNameCache> {
+    match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            guard
+        }
+    }
+}
+
+/// Scans real long directory entry names (`Some(utf8_name)` or `None` for non-UTF-8/errored
+/// entries) to find an exact match (preferred) or first case-folded match for `seg`, while
+/// optionally building a bounded [`DirLongNameSnapshot`] if total entry count stays within
+/// `max_entries`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn scan_dir_entries_for_segment<I>(
+    entries: I,
+    seg: &str,
+    max_entries: usize,
+    stamp: Option<DirCacheStamp>,
+) -> (Option<String>, Option<DirLongNameSnapshot>)
+where
+    I: IntoIterator<Item = Option<String>>,
+{
+    let seg_lower = seg.to_lowercase();
+    let mut matched_name: Option<String> = None;
+    let mut exact_found = false;
+    let mut exact: Option<HashSet<String>> = stamp.map(|_| HashSet::new());
+    let mut lower_to_exact: Option<HashMap<String, String>> = stamp.map(|_| HashMap::new());
+    let mut count: usize = 0;
+
+    for item in entries {
+        if exact.is_some() {
+            count += 1;
+            if count > max_entries {
+                // Exceeded per-directory cap: drop partial snapshot and fall back to direct scan.
+                exact = None;
+                lower_to_exact = None;
+                if exact_found {
+                    break;
+                }
+            }
+        }
+
+        let Some(name) = item else {
+            continue;
+        };
+
+        if !exact_found {
+            if name == seg {
+                matched_name = Some(name.clone());
+                exact_found = true;
+            } else if matched_name.is_none() && name.to_lowercase() == seg_lower {
+                matched_name = Some(name.clone());
+            }
+        }
+
+        if let (Some(exact_set), Some(lower_map)) = (exact.as_mut(), lower_to_exact.as_mut()) {
+            let lower = name.to_lowercase();
+            lower_map.entry(lower).or_insert_with(|| name.clone());
+            exact_set.insert(name);
+        } else if exact_found {
+            break;
+        }
+    }
+
+    let snapshot = match (stamp, exact, lower_to_exact) {
+        (Some(stamp), Some(exact), Some(lower_to_exact)) => Some(DirLongNameSnapshot {
+            stamp,
+            exact,
+            lower_to_exact,
+            last_used: 0,
+        }),
+        _ => None,
+    };
+    (matched_name, snapshot)
+}
 
 /// Bounded streaming read chunk size (`64 KiB`).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -57,16 +296,13 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Default maximum concurrent blocking filesystem operations across one [`ConfinedFolderServer`].
 pub const DEFAULT_MAX_FOLDER_BLOCKING_IO: usize = 64;
 
-/// Sandbox Content-Security-Policy applied to all responses in strict `download_only` mode.
-pub const FOLDER_SANDBOX_CSP: &str =
-    "sandbox allow-downloads; default-src 'none'; style-src 'unsafe-inline'";
-
-/// Opaque-origin sandbox Content-Security-Policy applied to active web responses and directory
-/// listings in default static-site mode (`download_only = false`, `trusted_site = false`).
+/// Opaque-origin sandbox Content-Security-Policy applied to directory listings and active
+/// web responses (`.html`/`.htm`/`.xhtml`/`.svg` served inline; `.xml`/`.js`/`.mjs` served as
+/// attachment).
 ///
 /// Deliberately omits `allow-same-origin` so folder HTML/SVG/JS cannot read cookies or make
 /// credentialed same-site requests to other shares while CSS, images, `<video>`, and scripts
-/// still work natively.
+/// inside sandboxed pages still work cleanly.
 pub const STATIC_SITE_SANDBOX_CSP: &str =
     "sandbox allow-scripts allow-forms allow-popups allow-downloads";
 
@@ -89,73 +325,47 @@ pub fn empty_body() -> HostdBody {
 pub struct ConfinedFolderServer {
     root: Arc<Dir>,
     root_identity: crate::config::FolderRootIdentity,
-    allow_directory_listing: bool,
-    download_only: bool,
-    trusted_site: bool,
     blocking_io_sem: Arc<Semaphore>,
+    #[cfg(windows)]
+    dir_name_cache: Arc<Mutex<DirLongNameCache>>,
 }
 
 impl fmt::Debug for ConfinedFolderServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConfinedFolderServer")
-            .field("allow_directory_listing", &self.allow_directory_listing)
-            .field("download_only", &self.download_only)
-            .field("trusted_site", &self.trusted_site)
             .finish_non_exhaustive()
     }
 }
 
 impl ConfinedFolderServer {
     /// Validates `root_dir` against sensitive/dot-prefixed root bans and symlink traversal
-    /// (component-wise + `O_NOFOLLOW` on Unix) using default policy and sandboxed static-site
-    /// mode (`download_only = false`, `trusted_site = false`), returning a confined `cap-std`
-    /// folder handler.
-    pub fn open(root_dir: &Path, allow_directory_listing: bool) -> Result<Self> {
-        Self::open_with_options(
-            root_dir,
-            allow_directory_listing,
-            false,
-            false,
-            &crate::config::TargetValidationPolicy::default(),
-        )
+    /// (component-wise + `O_NOFOLLOW` on Unix) using default policy, returning a confined
+    /// `cap-std` folder handler in opinionated safe-browsing mode.
+    pub fn open(root_dir: &Path) -> Result<Self> {
+        Self::open_with_policy(root_dir, &crate::config::TargetValidationPolicy::default())
     }
 
     /// Validates `root_dir` against `policy` (including `forbidden_folder_roots`, dot-prefixed
-    /// components, `$HOME`, system sensitive dirs, and symlink traversal) in default sandboxed
-    /// static-site mode (`download_only = false`, `trusted_site = false`), returning a confined
-    /// `cap-std` folder handler.
+    /// components, `$HOME`, system sensitive dirs, and symlink traversal), returning a confined
+    /// `cap-std` folder handler in opinionated safe-browsing mode.
     pub fn open_with_policy(
         root_dir: &Path,
-        allow_directory_listing: bool,
         policy: &crate::config::TargetValidationPolicy,
     ) -> Result<Self> {
-        Self::open_with_options(root_dir, allow_directory_listing, false, false, policy)
-    }
-
-    /// Validates `root_dir` against `policy` and returns a confined `cap-std` folder handler
-    /// with explicit directory-listing, `download_only`, and `trusted_site` options.
-    pub fn open_with_options(
-        root_dir: &Path,
-        allow_directory_listing: bool,
-        download_only: bool,
-        trusted_site: bool,
-        policy: &crate::config::TargetValidationPolicy,
-    ) -> Result<Self> {
-        if download_only && trusted_site {
-            return Err(HostdError::Config(
-                "ConfinedFolderServer cannot enable both download_only and trusted_site".to_owned(),
-            ));
-        }
         let (dir, root_identity) =
             crate::config::open_validated_folder_dir_with_identity(root_dir, policy)?;
         Ok(Self {
             root: Arc::new(dir),
             root_identity,
-            allow_directory_listing,
-            download_only,
-            trusted_site,
             blocking_io_sem: Arc::new(Semaphore::new(DEFAULT_MAX_FOLDER_BLOCKING_IO)),
+            #[cfg(windows)]
+            dir_name_cache: Arc::new(Mutex::new(DirLongNameCache::new())),
         })
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn dir_name_cache_len(&self) -> usize {
+        lock_dir_cache(&self.dir_name_cache).len()
     }
 
     /// Returns the opened directory's root identity (`(dev, ino)` on Unix) for `ShareRouteKey`
@@ -199,18 +409,11 @@ impl ConfinedFolderServer {
         cancel: CancellationToken,
         share_permit: Option<OwnedSemaphorePermit>,
     ) -> Response<HostdBody> {
-        let download_only = self.download_only;
-        let trusted_site = self.trusted_site;
-        let error_csp = if download_only {
-            Some(FOLDER_SANDBOX_CSP)
-        } else {
-            None
-        };
         if *method != Method::GET && *method != Method::HEAD {
             let mut resp = plain_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method not allowed\n",
-                error_csp,
+                None,
             );
             resp.headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
@@ -221,10 +424,10 @@ impl ConfinedFolderServer {
         let parsed = match decode_and_validate_request_path(raw_uri_path) {
             Ok(p) => p,
             Err(PathRejectReason::BadRequest) => {
-                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", error_csp);
+                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", None);
             }
             Err(PathRejectReason::Forbidden) => {
-                return plain_response(StatusCode::NOT_FOUND, "not found\n", error_csp);
+                return plain_response(StatusCode::NOT_FOUND, "not found\n", None);
             }
         };
 
@@ -234,14 +437,15 @@ impl ConfinedFolderServer {
             .map(str::to_owned);
 
         let root = Arc::clone(&self.root);
-        let allow_listing = self.allow_directory_listing;
+        #[cfg(windows)]
+        let dir_name_cache = Arc::clone(&self.dir_name_cache);
 
         // Acquire bounded blocking-I/O permit before entering Tokio's blocking pool so
         // concurrent folder requests cannot saturate blocking threads.
         let io_permit = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return plain_response(StatusCode::FORBIDDEN, "access revoked\n", error_csp);
+                return plain_response(StatusCode::FORBIDDEN, "access revoked\n", None);
             }
             res = Arc::clone(&self.blocking_io_sem).acquire_owned() => match res {
                 Ok(permit) => permit,
@@ -249,7 +453,7 @@ impl ConfinedFolderServer {
                     return plain_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "internal filesystem error\n",
-                        error_csp,
+                        None,
                     );
                 }
             },
@@ -259,40 +463,46 @@ impl ConfinedFolderServer {
         // async executor threads are never blocked on disk I/O.
         let open_outcome = tokio::task::spawn_blocking(move || {
             let _io_permit = io_permit;
-            open_confined_target(
-                &root,
-                &parsed.segments,
-                parsed.trailing_slash,
-                allow_listing,
-                download_only,
-            )
+            #[cfg(windows)]
+            {
+                open_confined_target(
+                    &root,
+                    &parsed.segments,
+                    parsed.trailing_slash,
+                    &dir_name_cache,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                open_confined_target(&root, &parsed.segments, parsed.trailing_slash)
+            }
         })
         .await;
 
         let target = match open_outcome {
             Ok(Ok(t)) => t,
             Ok(Err(FolderError::BadRequest)) => {
-                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", error_csp);
+                return plain_response(StatusCode::BAD_REQUEST, "invalid path\n", None);
             }
             Ok(Err(FolderError::NotFound)) => {
-                return plain_response(StatusCode::NOT_FOUND, "not found\n", error_csp);
+                return plain_response(StatusCode::NOT_FOUND, "not found\n", None);
             }
             Ok(Err(FolderError::Forbidden)) => {
-                return plain_response(StatusCode::FORBIDDEN, "forbidden\n", error_csp);
+                return plain_response(StatusCode::FORBIDDEN, "forbidden\n", None);
             }
             Ok(Err(FolderError::Io(err))) => {
                 tracing::warn!(%err, "static folder filesystem error");
                 return plain_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal filesystem error\n",
-                    error_csp,
+                    None,
                 );
             }
             Err(_) => {
                 return plain_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal filesystem error\n",
-                    error_csp,
+                    None,
                 );
             }
         };
@@ -304,18 +514,11 @@ impl ConfinedFolderServer {
             } => {
                 let html = render_directory_listing(&display_path, &entries);
                 let len = html.len();
-                let dir_csp = if download_only {
-                    Some(FOLDER_SANDBOX_CSP)
-                } else if !trusted_site {
-                    Some(STATIC_SITE_SANDBOX_CSP)
-                } else {
-                    None
-                };
                 let mut builder = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
                     .header(header::CONTENT_LENGTH, len.to_string());
-                builder = apply_folder_security_headers(builder, dir_csp);
+                builder = apply_folder_security_headers(builder, Some(STATIC_SITE_SANDBOX_CSP));
                 let body = if is_head {
                     empty_body()
                 } else {
@@ -329,12 +532,12 @@ impl ConfinedFolderServer {
                 file_len,
             } => {
                 let content_type = detect_mime_type(&file_name);
-                let is_active_web =
-                    is_active_web_extension(&file_name) || is_active_web_mime(content_type);
-                let attachment_needed = download_only && is_active_web;
-                let file_csp = if download_only {
-                    Some(FOLDER_SANDBOX_CSP)
-                } else if !trusted_site && is_active_web {
+                let is_html_or_svg = is_sandboxed_inline_web_extension(&file_name)
+                    || is_sandboxed_inline_web_mime(content_type);
+                let is_other_active = !is_html_or_svg
+                    && (is_active_web_extension(&file_name) || is_active_web_mime(content_type));
+                let attachment_needed = is_other_active;
+                let file_csp = if is_html_or_svg || is_other_active {
                     Some(STATIC_SITE_SANDBOX_CSP)
                 } else {
                     None
@@ -353,7 +556,7 @@ impl ConfinedFolderServer {
                                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                                 .header(header::CONTENT_RANGE, format!("bytes */{file_len}"))
                                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
-                            builder = apply_folder_security_headers(builder, error_csp);
+                            builder = apply_folder_security_headers(builder, None);
                             return builder
                                 .body(full_body("range not satisfiable\n"))
                                 .expect("416 response build");
@@ -498,7 +701,13 @@ fn decode_and_validate_request_path(
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(PathRejectReason::BadRequest);
         }
-        if is_dotfile_component(seg) {
+        if is_dotfile_component(seg)
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg
+                .chars()
+                .any(|ch| ch.is_ascii_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+        {
             return Err(PathRejectReason::Forbidden);
         }
         segments.push(seg.to_owned());
@@ -546,9 +755,148 @@ fn is_dotfile_component(seg: &str) -> bool {
     seg.starts_with('.')
 }
 
+/// Returns `true` if `seg` is forbidden as a served path component (dotfiles, Win32 trailing
+/// `.` or `' '` stripping bypasses, path separators, NUL, colon/ADS, Win32 forbidden filename
+/// characters, or ASCII control characters).
+#[inline]
+fn is_unsafe_segment(seg: &str) -> bool {
+    is_dotfile_component(seg)
+        || seg.ends_with('.')
+        || seg.ends_with(' ')
+        || seg.contains('\0')
+        || seg.contains('\\')
+        || seg.contains(':')
+        || seg
+            .chars()
+            .any(|ch| ch.is_ascii_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+}
+
+#[cfg(windows)]
+#[inline]
+fn is_windows_reparse_point(meta: &cap_std::fs::Metadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Walks every path segment under `root` on Windows using `cap_std::fs::Dir::entries()` real
+/// long filenames (blocking NTFS 8.3 short-name dotfile aliases like `SSH~1` -> `.ssh`),
+/// accelerated by a bounded per-directory long-name cache invalidated on directory metadata
+/// changes (failing closed to a live scan if metadata cannot be read), and rejecting trailing
+/// `.`/`' '`, dotfiles, and ANY NTFS reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`, including
+/// junctions, symlinks, mount points, and AppExecLinks).
+#[cfg(windows)]
+fn resolve_confined_segments(
+    root: &Dir,
+    initial_segments: &[String],
+    dir_name_cache: &Mutex<DirLongNameCache>,
+) -> std::result::Result<Vec<String>, FolderError> {
+    if initial_segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut owned_dir: Option<Dir> = None;
+    let mut resolved: Vec<String> = Vec::with_capacity(initial_segments.len());
+
+    for (idx, seg) in initial_segments.iter().enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." || is_unsafe_segment(seg) {
+            return Err(FolderError::NotFound);
+        }
+
+        let parent: &Dir = owned_dir.as_ref().unwrap_or(root);
+        let stamp_before = parent
+            .dir_metadata()
+            .ok()
+            .and_then(|meta| extract_dir_cache_stamp(&meta));
+
+        let (matched_name, from_cache) = match stamp_before {
+            Some(stamp) => {
+                let (lookup, max_entries) = {
+                    let mut cache = lock_dir_cache(dir_name_cache);
+                    (
+                        cache.lookup(&resolved, stamp, seg),
+                        cache.max_entries_per_dir(),
+                    )
+                };
+                match lookup {
+                    DirCacheLookup::Hit(matched) => (matched, true),
+                    DirCacheLookup::Miss => {
+                        let entries = parent.entries().map_err(map_cap_err)?.map(|item| {
+                            item.ok().and_then(|e| e.file_name().into_string().ok())
+                        });
+                        let (matched, snapshot) =
+                            scan_dir_entries_for_segment(entries, seg, max_entries, Some(stamp));
+                        if let Some(snap) = snapshot {
+                            let stamp_after = parent
+                                .dir_metadata()
+                                .ok()
+                                .and_then(|meta| extract_dir_cache_stamp(&meta));
+                            if stamp_after == Some(stamp) {
+                                let now = SystemTime::now();
+                                let mut cache = lock_dir_cache(dir_name_cache);
+                                if cache.is_cacheable_stamp(stamp, now) {
+                                    cache.insert(resolved.clone(), snap);
+                                }
+                            }
+                        }
+                        (matched, false)
+                    }
+                }
+            }
+            None => {
+                // Fail closed: if `dir_metadata()` / `modified()` failed, bypass the cache
+                // completely and perform a direct live scan of real long filenames.
+                let entries = parent
+                    .entries()
+                    .map_err(map_cap_err)?
+                    .map(|item| item.ok().and_then(|e| e.file_name().into_string().ok()));
+                let (matched, _) = scan_dir_entries_for_segment(entries, seg, 0, None);
+                (matched, false)
+            }
+        };
+
+        let Some(real_long_name) = matched_name else {
+            return Err(FolderError::NotFound);
+        };
+        if is_unsafe_segment(&real_long_name) {
+            return Err(FolderError::NotFound);
+        }
+
+        let lmeta = match parent.symlink_metadata(&real_long_name) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if from_cache && err.kind() == io::ErrorKind::NotFound {
+                    lock_dir_cache(dir_name_cache).invalidate(&resolved);
+                }
+                return Err(map_cap_err(err));
+            }
+        };
+        if is_windows_reparse_point(&lmeta) {
+            return Err(FolderError::NotFound);
+        }
+
+        let is_last = idx + 1 == initial_segments.len();
+        if !is_last {
+            if !lmeta.is_dir() {
+                return Err(FolderError::NotFound);
+            }
+            let next_dir = parent.open_dir(&real_long_name).map_err(map_cap_err)?;
+            let dmeta = next_dir.dir_metadata().map_err(map_cap_err)?;
+            if is_windows_reparse_point(&dmeta) || !dmeta.is_dir() {
+                return Err(FolderError::NotFound);
+            }
+            owned_dir = Some(next_dir);
+        }
+
+        resolved.push(real_long_name);
+    }
+
+    Ok(resolved)
+}
+
 /// Walks every path segment under `root` via `symlink_metadata` + `read_link_contents`,
-/// rejecting dotfiles, symlink escapes outside `root`, symlinks targeting dotfiles,
-/// symlink loops, and special filesystem objects (FIFOs, sockets, device nodes).
+/// rejecting dotfiles, trailing `.`/`' '`, symlink escapes outside `root`, symlinks targeting
+/// dotfiles, symlink loops, and special filesystem objects (FIFOs, sockets, device nodes).
+#[cfg(not(windows))]
 fn resolve_confined_segments(
     root: &Dir,
     initial_segments: &[String],
@@ -569,11 +917,7 @@ fn resolve_confined_segments(
             resolved.pop();
             continue;
         }
-        if seg.contains('\0')
-            || seg.contains('\\')
-            || seg.contains(':')
-            || is_dotfile_component(&seg)
-        {
+        if is_unsafe_segment(&seg) {
             return Err(FolderError::NotFound);
         }
 
@@ -605,7 +949,7 @@ fn resolve_confined_segments(
                 if part.is_empty() || part == "." {
                     continue;
                 }
-                if part != ".." && is_dotfile_component(part) {
+                if part != ".." && is_unsafe_segment(part) {
                     return Err(FolderError::NotFound);
                 }
                 expanded.push(part.to_owned());
@@ -621,6 +965,7 @@ fn resolve_confined_segments(
     Ok(resolved)
 }
 
+#[cfg(not(windows))]
 fn join_relative(prefix: &[String], leaf: &str) -> PathBuf {
     let mut p = PathBuf::new();
     for seg in prefix {
@@ -647,12 +992,19 @@ fn open_confined_regular_file(
 ) -> std::result::Result<OpenedTarget, FolderError> {
     // Open with O_NONBLOCK | O_NOFOLLOW on Unix so planted FIFOs return immediately
     // without blocking for a writer and TOCTOU symlinks fail with ELOOP.
+    // On Windows, pass FILE_FLAG_OPEN_REPARSE_POINT and re-check FILE_ATTRIBUTE_REPARSE_POINT
+    // on the opened handle so TOCTOU reparse-point swaps never follow a symlink/junction.
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
         opts.custom_flags(unix_o_nonblock() | unix_o_nofollow());
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
     let cap_file = root.open_with(rel_path, &opts).map_err(|err| {
@@ -666,9 +1018,13 @@ fn open_confined_regular_file(
         }
     })?;
 
-    // CRITICAL: Assert `file_type().is_file()` on the opened FD before ANY read!
-    // Rejects planted FIFOs, character/block devices, and Unix sockets cleanly.
+    // CRITICAL: Assert `file_type().is_file()` (and non-reparse-point on Windows) on the opened
+    // handle before ANY read! Rejects planted FIFOs, devices, sockets, and TOCTOU reparse points.
     let meta = cap_file.metadata().map_err(FolderError::Io)?;
+    #[cfg(windows)]
+    if is_windows_reparse_point(&meta) {
+        return Err(FolderError::NotFound);
+    }
     if !meta.file_type().is_file() {
         return Err(FolderError::Forbidden);
     }
@@ -683,43 +1039,44 @@ fn open_confined_regular_file(
 fn open_directory_target(
     root: &Dir,
     dir_segments: &[String],
-    allow_directory_listing: bool,
-    download_only: bool,
+    #[cfg(windows)] dir_name_cache: &Mutex<DirLongNameCache>,
 ) -> std::result::Result<OpenedTarget, FolderError> {
-    if !download_only {
-        let mut index_segments = dir_segments.to_vec();
-        index_segments.push("index.html".to_owned());
-        match resolve_confined_segments(root, &index_segments) {
-            Ok(resolved_index) if !resolved_index.is_empty() => {
-                let mut index_rel = PathBuf::new();
-                for seg in &resolved_index {
-                    index_rel.push(seg);
-                }
-                match root.symlink_metadata(&index_rel) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        return Err(FolderError::Forbidden);
-                    }
-                    Ok(meta) if !meta.is_dir() => {
-                        match open_confined_regular_file(root, &index_rel, "index.html".to_owned())
-                        {
-                            Ok(file_target) => return Ok(file_target),
-                            Err(FolderError::NotFound) => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(map_cap_err(err)),
-                }
+    let mut index_segments = dir_segments.to_vec();
+    index_segments.push("index.html".to_owned());
+    #[cfg(windows)]
+    let index_resolution = resolve_confined_segments(root, &index_segments, dir_name_cache);
+    #[cfg(not(windows))]
+    let index_resolution = resolve_confined_segments(root, &index_segments);
+    match index_resolution {
+        Ok(resolved_index) if !resolved_index.is_empty() => {
+            let mut index_rel = PathBuf::new();
+            for seg in &resolved_index {
+                index_rel.push(seg);
             }
-            Ok(_) | Err(FolderError::NotFound) => {}
-            Err(err) => return Err(err),
+            match root.symlink_metadata(&index_rel) {
+                #[cfg(windows)]
+                Ok(meta) if is_windows_reparse_point(&meta) => {
+                    return Err(FolderError::NotFound);
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(FolderError::Forbidden);
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    match open_confined_regular_file(root, &index_rel, "index.html".to_owned()) {
+                        Ok(file_target) => return Ok(file_target),
+                        Err(FolderError::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(map_cap_err(err)),
+            }
         }
+        Ok(_) | Err(FolderError::NotFound) => {}
+        Err(err) => return Err(err),
     }
 
-    if !allow_directory_listing {
-        return Err(FolderError::NotFound);
-    }
     let entries = list_safe_dir_entries(root, dir_segments)?;
     let display_path = if dir_segments.is_empty() {
         "/".to_owned()
@@ -742,13 +1099,18 @@ fn open_confined_target(
     root: &Dir,
     segments: &[String],
     trailing_slash: bool,
-    allow_directory_listing: bool,
-    download_only: bool,
+    #[cfg(windows)] dir_name_cache: &Mutex<DirLongNameCache>,
 ) -> std::result::Result<OpenedTarget, FolderError> {
+    #[cfg(windows)]
+    let resolved = resolve_confined_segments(root, segments, dir_name_cache)?;
+    #[cfg(not(windows))]
     let resolved = resolve_confined_segments(root, segments)?;
 
     if resolved.is_empty() {
-        return open_directory_target(root, &[], allow_directory_listing, download_only);
+        #[cfg(windows)]
+        return open_directory_target(root, &[], dir_name_cache);
+        #[cfg(not(windows))]
+        return open_directory_target(root, &[]);
     }
 
     let mut rel_path = PathBuf::new();
@@ -758,12 +1120,19 @@ fn open_confined_target(
 
     // Check symlink_metadata first to distinguish directories cleanly without opening a FIFO.
     let lmeta = root.symlink_metadata(&rel_path).map_err(map_cap_err)?;
+    #[cfg(windows)]
+    if is_windows_reparse_point(&lmeta) {
+        return Err(FolderError::NotFound);
+    }
     if lmeta.file_type().is_symlink() {
         // TOCTOU: replaced with symlink after resolution!
         return Err(FolderError::Forbidden);
     }
     if lmeta.is_dir() {
-        return open_directory_target(root, &resolved, allow_directory_listing, download_only);
+        #[cfg(windows)]
+        return open_directory_target(root, &resolved, dir_name_cache);
+        #[cfg(not(windows))]
+        return open_directory_target(root, &resolved);
     }
     if trailing_slash {
         return Err(FolderError::BadRequest);
@@ -780,6 +1149,28 @@ fn list_safe_dir_entries(
     root: &Dir,
     dir_segments: &[String],
 ) -> std::result::Result<Vec<(String, bool)>, FolderError> {
+    #[cfg(windows)]
+    let sub_dir = if dir_segments.is_empty() {
+        None
+    } else {
+        let mut p = PathBuf::new();
+        for seg in dir_segments {
+            p.push(seg);
+        }
+        let d = root.open_dir(&p).map_err(map_cap_err)?;
+        let dmeta = d.dir_metadata().map_err(map_cap_err)?;
+        if is_windows_reparse_point(&dmeta) || !dmeta.is_dir() {
+            return Err(FolderError::NotFound);
+        }
+        Some(d)
+    };
+    #[cfg(windows)]
+    let target_dir: &Dir = sub_dir.as_ref().unwrap_or(root);
+
+    #[cfg(windows)]
+    let iter = target_dir.entries().map_err(map_cap_err)?;
+
+    #[cfg(not(windows))]
     let iter = if dir_segments.is_empty() {
         root.entries().map_err(map_cap_err)?
     } else {
@@ -799,34 +1190,57 @@ fn list_safe_dir_entries(
         let Some(name) = os_name.to_str() else {
             continue;
         };
-        if is_dotfile_component(name)
-            || name.contains('\0')
-            || name.contains('\\')
-            || name.contains(':')
-        {
+        if is_unsafe_segment(name) {
             continue;
         }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            let mut candidate = dir_segments.to_vec();
-            candidate.push(name.to_owned());
-            let Ok(resolved) = resolve_confined_segments(root, &candidate) else {
+        #[cfg(windows)]
+        {
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            let mut p = PathBuf::new();
-            for seg in &resolved {
-                p.push(seg);
+            if ft.is_symlink() {
+                continue;
             }
-            let Ok(meta) = root.symlink_metadata(&p) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.file_type().is_file() || meta.is_dir() {
-                out.push((name.to_owned(), meta.is_dir()));
+            if is_windows_reparse_point(&meta) {
+                continue;
             }
-        } else if ft.is_file() || ft.is_dir() {
-            out.push((name.to_owned(), ft.is_dir()));
+            let Ok(lmeta) = target_dir.symlink_metadata(name) else {
+                continue;
+            };
+            if is_windows_reparse_point(&lmeta) {
+                continue;
+            }
+            if lmeta.file_type().is_file() || lmeta.is_dir() {
+                out.push((name.to_owned(), lmeta.is_dir()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                let mut candidate = dir_segments.to_vec();
+                candidate.push(name.to_owned());
+                let Ok(resolved) = resolve_confined_segments(root, &candidate) else {
+                    continue;
+                };
+                let mut p = PathBuf::new();
+                for seg in &resolved {
+                    p.push(seg);
+                }
+                let Ok(meta) = root.symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_file() || meta.is_dir() {
+                    out.push((name.to_owned(), meta.is_dir()));
+                }
+            } else if ft.is_file() || ft.is_dir() {
+                out.push((name.to_owned(), ft.is_dir()));
+            }
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1042,8 +1456,31 @@ fn plain_response(
         .expect("plain error response build")
 }
 
-/// Returns `true` for active web document/script file extensions requiring
-/// mandatory `Content-Disposition: attachment`.
+/// Returns `true` for HTML/SVG file extensions served inline under `STATIC_SITE_SANDBOX_CSP`.
+pub fn is_sandboxed_inline_web_extension(file_name: &str) -> bool {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("html" | "htm" | "xhtml" | "svg"))
+}
+
+/// Returns `true` for HTML/SVG MIME types served inline under `STATIC_SITE_SANDBOX_CSP`.
+pub fn is_sandboxed_inline_web_mime(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml"
+    )
+}
+
+/// Returns `true` for active web document/script file extensions requiring sandbox CSP
+/// (and `Content-Disposition: attachment` for non-HTML/SVG `.xml`/`.js`/`.mjs`).
 pub fn is_active_web_extension(file_name: &str) -> bool {
     let ext = Path::new(file_name)
         .extension()
@@ -1175,15 +1612,13 @@ fn push_html_escaped(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use std::sync::atomic::{AtomicU64, Ordering};
-    #[cfg(unix)]
-    use std::time::Duration;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     static FOLDER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn temp_folder_dir(tag: &str) -> PathBuf {
         let n = FOLDER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1285,13 +1720,14 @@ mod tests {
         std::fs::write(root.join("subdir/index.html"), sub_index).unwrap();
         std::fs::write(root.join("style.css"), b"body { color: #222; }").unwrap();
         std::fs::write(root.join("app.js"), b"console.log('ok');").unwrap();
+        std::fs::write(root.join("feed.xml"), b"<feed/>").unwrap();
         std::fs::write(root.join("clip.mp4"), b"0123456789abcdef").unwrap();
         std::fs::write(root.join("logo.svg"), b"<svg></svg>").unwrap();
         std::fs::write(root.join("gallery/photo.png"), b"PNGDATA").unwrap();
         std::fs::write(root.join(".env"), b"SECRET=1").unwrap();
         std::fs::write(root.join(".git/config"), b"[core]\n").unwrap();
 
-        let server = ConfinedFolderServer::open(&root, true).unwrap();
+        let server = ConfinedFolderServer::open(&root).unwrap();
         let cancel = CancellationToken::new();
         let empty = HeaderMap::new();
 
@@ -1315,14 +1751,14 @@ mod tests {
             );
             assert!(
                 resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
-                "static-site mode must serve {req_path} inline"
+                "safe-browsing mode must serve HTML {req_path} inline under opaque sandbox CSP"
             );
             assert_eq!(
                 resp.headers()
                     .get(header::CONTENT_SECURITY_POLICY)
-                    .expect("default static-site HTML must carry STATIC_SITE_SANDBOX_CSP"),
+                    .expect("HTML must carry STATIC_SITE_SANDBOX_CSP"),
                 STATIC_SITE_SANDBOX_CSP,
-                "static-site mode must apply opaque sandbox CSP on {req_path}"
+                "safe-browsing mode must apply opaque sandbox CSP on {req_path}"
             );
             assert_eq!(
                 resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
@@ -1339,12 +1775,16 @@ mod tests {
             assert_eq!(&body[..], expected_body);
         }
 
-        // 2. CSS, JS, SVG, MP4 serve inline; active web types (JS, SVG) carry STATIC_SITE_SANDBOX_CSP.
-        for (asset_path, expected_mime, expect_sandbox_csp) in [
-            ("/style.css", "text/css; charset=utf-8", false),
-            ("/app.js", "text/javascript; charset=utf-8", true),
-            ("/logo.svg", "image/svg+xml", true),
-            ("/clip.mp4", "video/mp4", false),
+        // 2. Active-content split:
+        //    - `.svg` serves inline + STATIC_SITE_SANDBOX_CSP
+        //    - `.js` and `.xml` serve as `Content-Disposition: attachment` + STATIC_SITE_SANDBOX_CSP
+        //    - `.css` and `.mp4` serve inline + baseline headers (no sandbox CSP)
+        for (asset_path, expected_mime, expect_attachment, expect_sandbox_csp) in [
+            ("/style.css", "text/css; charset=utf-8", false, false),
+            ("/logo.svg", "image/svg+xml", false, true),
+            ("/app.js", "text/javascript; charset=utf-8", true, true),
+            ("/feed.xml", "application/xml", true, true),
+            ("/clip.mp4", "video/mp4", false, false),
         ] {
             let resp = server
                 .serve_request(&Method::GET, asset_path, &empty, cancel.clone())
@@ -1354,7 +1794,20 @@ mod tests {
                 resp.headers().get(header::CONTENT_TYPE).unwrap(),
                 expected_mime
             );
-            assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
+            if expect_attachment {
+                let disp = resp
+                    .headers()
+                    .get(header::CONTENT_DISPOSITION)
+                    .expect("non-HTML/SVG active web file must emit Content-Disposition: attachment")
+                    .to_str()
+                    .unwrap();
+                assert!(disp.starts_with("attachment;"), "got {disp:?}");
+            } else {
+                assert!(
+                    resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
+                    "expected inline serving for {asset_path}"
+                );
+            }
             if expect_sandbox_csp {
                 let csp = resp
                     .headers()
@@ -1405,7 +1858,7 @@ mod tests {
             .await;
         assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
-        // 4. Subdirectory without `index.html` renders `Index of /gallery` by default with STATIC_SITE_SANDBOX_CSP.
+        // 4. Subdirectory without `index.html` always renders `Index of /gallery` with STATIC_SITE_SANDBOX_CSP.
         let gal = server
             .serve_request(&Method::GET, "/gallery/", &empty, cancel.clone())
             .await;
@@ -1420,68 +1873,19 @@ mod tests {
         assert!(gal_html.contains("Index of /gallery"), "got: {gal_html}");
         assert!(gal_html.contains("photo.png"), "got: {gal_html}");
 
-        // 4b. `trusted_site = true` drops the sandbox CSP while keeping baseline hardening headers,
-        // and conflicts with `download_only = true`.
-        let policy = crate::config::TargetValidationPolicy::default();
-        assert!(
-            ConfinedFolderServer::open_with_options(&root, true, true, true, &policy).is_err(),
-            "download_only && trusted_site must fail closed"
-        );
-        let trusted_srv =
-            ConfinedFolderServer::open_with_options(&root, true, false, true, &policy).unwrap();
-        for trusted_path in ["/", "/index.html", "/logo.svg", "/app.js", "/gallery/"] {
-            let resp = trusted_srv
-                .serve_request(&Method::GET, trusted_path, &empty, cancel.clone())
-                .await;
-            assert_eq!(resp.status(), StatusCode::OK, "trusted {trusted_path}");
-            assert!(
-                resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
-                "trusted_site must serve {trusted_path} inline"
-            );
-            assert!(
-                resp.headers()
-                    .get(header::CONTENT_SECURITY_POLICY)
-                    .is_none(),
-                "trusted_site must drop sandbox CSP on {trusted_path}"
-            );
-            assert_eq!(
-                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
-                "nosniff"
-            );
-            assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
-            assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
-            assert_eq!(
-                resp.headers().get(header::REFERRER_POLICY).unwrap(),
-                "same-origin"
-            );
-            assert!(resp.headers().get(header::SET_COOKIE).is_none());
-        }
-
         // 5. Trailing slash on a regular file MUST be rejected with 400 Bad Request.
         let bad_trailing = server
             .serve_request(&Method::GET, "/style.css/", &empty, cancel.clone())
             .await;
         assert_eq!(bad_trailing.status(), StatusCode::BAD_REQUEST);
 
-        // 6. Dotfiles remain blocked in static-site mode.
+        // 6. Dotfiles remain blocked in safe-browsing mode.
         for dot in ["/.env", "/.git/config"] {
             let resp = server
                 .serve_request(&Method::GET, dot, &empty, cancel.clone())
                 .await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
-
-        // 7. Directory without `index.html` returns 404 when allow_directory_listing == false.
-        let no_list = ConfinedFolderServer::open(&root, false).unwrap();
-        let gal_404 = no_list
-            .serve_request(&Method::GET, "/gallery/", &empty, cancel.clone())
-            .await;
-        assert_eq!(gal_404.status(), StatusCode::NOT_FOUND);
-        // Root still serves its `index.html` even when directory listing is disabled!
-        let root_ok = no_list
-            .serve_request(&Method::GET, "/", &empty, cancel.clone())
-            .await;
-        assert_eq!(root_ok.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1490,20 +1894,29 @@ mod tests {
     #[tokio::test]
     async fn directory_without_index_renders_index_of_root_and_download_only_enforces_strict_mode()
     {
-        let base = temp_folder_dir("listing-and-drop");
+        let base = temp_folder_dir("listing-and-split");
         let listing_root = base.join("files");
         std::fs::create_dir_all(listing_root.join("docs")).unwrap();
         std::fs::write(listing_root.join("readme.txt"), b"hello").unwrap();
+        std::fs::write(listing_root.join("script.mjs"), b"export const x = 1;").unwrap();
+        std::fs::write(listing_root.join("data.xml"), b"<doc/>").unwrap();
+        std::fs::write(listing_root.join("doc.xhtml"), b"<html/>").unwrap();
+        std::fs::write(listing_root.join("page.htm"), b"<b>hi</b>").unwrap();
+        std::fs::write(listing_root.join("report.pdf"), b"%PDF-1.4").unwrap();
 
         let cancel = CancellationToken::new();
         let empty = HeaderMap::new();
 
-        // 1. Directory without `index.html` renders `Index of /` by default.
-        let listing_srv = ConfinedFolderServer::open(&listing_root, true).unwrap();
+        // 1. Directory without `index.html` always renders `Index of /` with STATIC_SITE_SANDBOX_CSP.
+        let listing_srv = ConfinedFolderServer::open(&listing_root).unwrap();
         let resp = listing_srv
             .serve_request(&Method::GET, "/", &empty, cancel.clone())
             .await;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            STATIC_SITE_SANDBOX_CSP
+        );
         let html = String::from_utf8(
             resp.into_body()
                 .collect()
@@ -1517,75 +1930,22 @@ mod tests {
         assert!(html.contains("readme.txt"), "got: {html}");
         assert!(html.contains("href=\"/docs/\""), "got: {html}");
 
-        // 2. `download_only = true` NEVER auto-serves `index.html` and enforces attachment + sandbox CSP!
-        let drop_root = base.join("drop");
-        std::fs::create_dir_all(&drop_root).unwrap();
-        std::fs::write(
-            drop_root.join("index.html"),
-            b"<html><script>1</script></html>",
-        )
-        .unwrap();
-        std::fs::write(drop_root.join("vector.svg"), b"<svg/>").unwrap();
-        std::fs::write(drop_root.join("app.js"), b"alert(1)").unwrap();
-        std::fs::write(drop_root.join("notes.txt"), b"plain").unwrap();
-
-        let policy = crate::config::TargetValidationPolicy::default();
-        let drop_srv =
-            ConfinedFolderServer::open_with_options(&drop_root, true, true, false, &policy)
-                .unwrap();
-
-        // Requesting `/` renders directory listing (NOT `index.html`!), with FOLDER_SANDBOX_CSP.
-        let root_resp = drop_srv
-            .serve_request(&Method::GET, "/", &empty, cancel.clone())
-            .await;
-        assert_eq!(root_resp.status(), StatusCode::OK);
-        assert_eq!(
-            root_resp
-                .headers()
-                .get(header::CONTENT_SECURITY_POLICY)
-                .unwrap(),
-            FOLDER_SANDBOX_CSP
-        );
-        let root_html = String::from_utf8(
-            root_resp
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(
-            root_html.contains("Index of /"),
-            "download_only mode must not auto-serve index.html, got: {root_html}"
-        );
-
-        // Requesting `/` with download_only=true and allow_directory_listing=false returns 404.
-        let drop_no_list =
-            ConfinedFolderServer::open_with_options(&drop_root, false, true, false, &policy)
-                .unwrap();
-        let r404 = drop_no_list
-            .serve_request(&Method::GET, "/", &empty, cancel.clone())
-            .await;
-        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
-
-        // Active web types emit Content-Disposition: attachment + FOLDER_SANDBOX_CSP.
-        for active in ["/index.html", "/vector.svg", "/app.js"] {
-            let resp = drop_srv
+        // 2. Non-HTML/SVG active types (.mjs, .xml) MUST emit Content-Disposition: attachment + STATIC_SITE_SANDBOX_CSP.
+        for active in ["/script.mjs", "/data.xml"] {
+            let resp = listing_srv
                 .serve_request(&Method::GET, active, &empty, cancel.clone())
                 .await;
             assert_eq!(resp.status(), StatusCode::OK);
             let disp = resp
                 .headers()
                 .get(header::CONTENT_DISPOSITION)
-                .expect("download_only must emit Content-Disposition: attachment")
+                .expect("non-HTML/SVG active file must emit Content-Disposition: attachment")
                 .to_str()
                 .unwrap();
             assert!(disp.starts_with("attachment;"), "got {disp:?}");
             assert_eq!(
                 resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
-                FOLDER_SANDBOX_CSP
+                STATIC_SITE_SANDBOX_CSP
             );
             assert_eq!(
                 resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
@@ -1599,24 +1959,33 @@ mod tests {
             );
         }
 
-        // Plain text file in download_only mode still emits FOLDER_SANDBOX_CSP (no attachment needed).
-        let txt_resp = drop_srv
-            .serve_request(&Method::GET, "/notes.txt", &empty, cancel.clone())
-            .await;
-        assert_eq!(txt_resp.status(), StatusCode::OK);
-        assert!(
-            txt_resp
-                .headers()
-                .get(header::CONTENT_DISPOSITION)
-                .is_none()
-        );
-        assert_eq!(
-            txt_resp
-                .headers()
-                .get(header::CONTENT_SECURITY_POLICY)
-                .unwrap(),
-            FOLDER_SANDBOX_CSP
-        );
+        // 3. HTML variants (.xhtml, .htm) serve inline + STATIC_SITE_SANDBOX_CSP.
+        for html_file in ["/doc.xhtml", "/page.htm"] {
+            let resp = listing_srv
+                .serve_request(&Method::GET, html_file, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
+            assert_eq!(
+                resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+                STATIC_SITE_SANDBOX_CSP
+            );
+        }
+
+        // 4. Safe plain text and PDF serve inline with baseline headers and no sandbox CSP.
+        for safe_file in ["/readme.txt", "/report.pdf"] {
+            let resp = listing_srv
+                .serve_request(&Method::GET, safe_file, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
+            assert!(resp.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+            assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1645,7 +2014,7 @@ mod tests {
             .expect("mkfifo should run");
         assert!(fifo_status.success());
 
-        let server = ConfinedFolderServer::open(&root, true).unwrap();
+        let server = ConfinedFolderServer::open(&root).unwrap();
         let cancel = CancellationToken::new();
         let empty = HeaderMap::new();
 
@@ -1699,7 +2068,7 @@ mod tests {
         std::fs::write(root.join("big.bin"), &payload).unwrap();
 
         let server = Arc::new(
-            ConfinedFolderServer::open(&root, false)
+            ConfinedFolderServer::open(&root)
                 .unwrap()
                 .with_max_blocking_io(2),
         );
@@ -1762,5 +2131,385 @@ mod tests {
                 "signed/malformed range {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn path_validation_rejects_trailing_dot_space_and_win32_forbidden_chars() {
+        for forbidden in [
+            "/x.txt.",
+            "/x.txt%20",
+            "/x.txt ",
+            "/sub./file.txt",
+            "/sub%20/file.txt",
+            "/a<b.txt",
+            "/a>b.txt",
+            "/a\"b.txt",
+            "/a|b.txt",
+            "/a%3fb.txt",
+            "/a*b.txt",
+            "/ctrl%07.txt",
+        ] {
+            assert_eq!(
+                decode_and_validate_request_path(forbidden),
+                Err(PathRejectReason::Forbidden),
+                "path {forbidden:?} must be rejected as Forbidden (404)"
+            );
+        }
+
+        // Interior spaces and normal dots remain allowed.
+        assert_eq!(
+            decode_and_validate_request_path("/my%20docs/file%20v1.txt").unwrap(),
+            ParsedRequestPath {
+                segments: vec!["my docs".to_owned(), "file v1.txt".to_owned()],
+                trailing_slash: false,
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_folder_blocks_8_3_short_name_dotfiles_trailing_dot_space_and_junctions() {
+        let base = temp_folder_dir("win-confinement");
+        let outside = base.join("outside");
+        let root = base.join("share");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("site")).unwrap();
+
+        std::fs::write(outside.join("secret.txt"), b"OUTSIDE SECRET").unwrap();
+        std::fs::write(root.join(".ssh").join("id_ed25519"), b"PRIVATE KEY").unwrap();
+        std::fs::write(root.join(".ssh").join("x"), b"DOTFILE SECRET").unwrap();
+        std::fs::write(root.join("x.txt"), b"x payload").unwrap();
+        std::fs::write(root.join("hello.txt"), b"hello windows share").unwrap();
+        std::fs::write(root.join("sub").join("nested.txt"), b"nested ok").unwrap();
+        std::fs::write(root.join("site").join("index.html"), b"<h1>WinSite</h1>").unwrap();
+
+        // Plant an NTFS directory junction escaping outside the shared root.
+        let link_out = root.join("link_out");
+        let mklink_status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                link_out.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .status()
+            .expect("cmd /c mklink /J should execute");
+        assert!(mklink_status.success(), "mklink /J failed: {mklink_status:?}");
+
+        // Query actual NTFS 8.3 short alias for `.ssh` if enabled on this volume (`dir /a /x`).
+        let mut short_aliases = vec!["SSH~1".to_owned(), "ssh~1".to_owned()];
+        let mut observed_os_alias: Option<String> = None;
+        if let Ok(output) = std::process::Command::new("cmd")
+            .args(["/c", "dir", "/a", "/x", root.to_str().unwrap()])
+            .output()
+        {
+            let listing = String::from_utf8_lossy(&output.stdout);
+            for line in listing.lines() {
+                if line.trim_end().ends_with(" .ssh") {
+                    for token in line.split_whitespace() {
+                        if token.contains('~') {
+                            observed_os_alias = Some(token.to_owned());
+                            if !short_aliases.iter().any(|s| s == token) {
+                                short_aliases.push(token.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // When the test volume generates an NTFS 8.3 short name, confirm the raw OS really DOES
+        // resolve `<alias>\x` to `.ssh\x` so the 404 assertions below prove genuine blocking!
+        if let Some(ref alias) = observed_os_alias {
+            assert!(
+                root.join(alias).join("x").exists(),
+                "expected NTFS 8.3 alias {alias}\\x to exist at raw OS layer"
+            );
+        }
+
+        let server = ConfinedFolderServer::open(&root).unwrap();
+        let cancel = CancellationToken::new();
+        let empty = HeaderMap::new();
+
+        // 1. Direct dotfile AND 8.3 short-name dotfile aliases MUST return 404 Not Found.
+        for alias in &short_aliases {
+            for target_file in ["x", "id_ed25519"] {
+                let req = format!("/{alias}/{target_file}");
+                let resp = server
+                    .serve_request(&Method::GET, &req, &empty, cancel.clone())
+                    .await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "8.3 short-name dotfile request {req:?} MUST return 404"
+                );
+            }
+        }
+        for dot_req in ["/.ssh/x", "/.ssh/id_ed25519", "/.ssh/"] {
+            let resp = server
+                .serve_request(&Method::GET, dot_req, &empty, cancel.clone())
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "dotfile request {dot_req:?} MUST return 404"
+            );
+        }
+
+        // 2. Trailing dot and trailing space requests MUST return 404 Not Found.
+        for trailing_req in ["/x.txt.", "/x.txt%20", "/sub./nested.txt", "/sub%20/nested.txt"] {
+            let resp = server
+                .serve_request(&Method::GET, trailing_req, &empty, cancel.clone())
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "trailing dot/space request {trailing_req:?} MUST return 404"
+            );
+        }
+
+        // 3. NTFS junction escape MUST return 404 Not Found (never reading outside!).
+        for junction_req in ["/link_out/secret.txt", "/link_out/", "/link_out"] {
+            let resp = server
+                .serve_request(&Method::GET, junction_req, &empty, cancel.clone())
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "NTFS junction request {junction_req:?} MUST return 404"
+            );
+        }
+
+        // 4. Legitimate files (exact & case-insensitive real long names) and index.html serve 200 OK!
+        for (req_path, expected_body) in [
+            ("/hello.txt", b"hello windows share".as_slice()),
+            ("/HELLO.TXT", b"hello windows share".as_slice()),
+            ("/x.txt", b"x payload".as_slice()),
+            ("/sub/nested.txt", b"nested ok".as_slice()),
+            ("/site/", b"<h1>WinSite</h1>".as_slice()),
+        ] {
+            let resp = server
+                .serve_request(&Method::GET, req_path, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {req_path}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], expected_body, "body mismatch for {req_path}");
+        }
+
+        // 5. Directory listing shows normal entries and hides `.ssh` and `link_out`.
+        let list_resp = server
+            .serve_request(&Method::GET, "/", &empty, cancel.clone())
+            .await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            list_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("hello.txt"), "listing missing hello.txt: {html}");
+        assert!(html.contains("x.txt"), "listing missing x.txt: {html}");
+        assert!(html.contains("sub/"), "listing missing sub/: {html}");
+        assert!(!html.contains(".ssh"), "listing leaked .ssh: {html}");
+        assert!(!html.contains("link_out"), "listing leaked NTFS junction link_out: {html}");
+
+        // Clean up junction before remove_dir_all.
+        let _ = std::fs::remove_dir(&link_out);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_long_name_cache_enforces_exact_preference_invalidation_bounds_and_racy_window() {
+        let base_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp_v1 = DirCacheStamp {
+            modified: base_time,
+            created: Some(base_time),
+        };
+        let stamp_v2 = DirCacheStamp {
+            modified: base_time + Duration::from_millis(50),
+            created: Some(base_time),
+        };
+        let stamp_recreated = DirCacheStamp {
+            modified: base_time,
+            created: Some(base_time + Duration::from_secs(1)),
+        };
+
+        let mut cache = DirLongNameCache::with_limits(2, 4, Duration::from_millis(100));
+
+        // 1. Racy-mtime window: timestamps within 100ms of `now` (or in the future) are NOT cached.
+        assert!(!cache.is_cacheable_stamp(stamp_v1, base_time + Duration::from_millis(50)));
+        assert!(!cache.is_cacheable_stamp(stamp_v2, base_time));
+        assert!(cache.is_cacheable_stamp(stamp_v1, base_time + Duration::from_millis(100)));
+
+        // 2. Scan within per-directory entry cap builds snapshot; exact match beats case-folded.
+        let entries = vec![
+            Some(".ssh".to_owned()),
+            Some("Readme.txt".to_owned()),
+            Some("readme.txt".to_owned()),
+            Some("sub".to_owned()),
+        ];
+        let (matched, snap) =
+            scan_dir_entries_for_segment(entries, "readme.txt", 4, Some(stamp_v1));
+        assert_eq!(matched.as_deref(), Some("readme.txt"));
+        let snap = snap.expect("directory within entry cap must produce cache snapshot");
+        cache.insert(Vec::new(), snap);
+        assert_eq!(cache.len(), 1);
+
+        // Exact hit, case-insensitive hit, and cached negative hit for 8.3 short alias (`SSH~1`).
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "readme.txt"),
+            DirCacheLookup::Hit(Some("readme.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "Readme.txt"),
+            DirCacheLookup::Hit(Some("Readme.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "README.TXT"),
+            DirCacheLookup::Hit(Some("Readme.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&[], stamp_v1, "SSH~1"),
+            DirCacheLookup::Hit(None),
+            "8.3 short-name alias must return a cached negative Hit(None) without rescanning"
+        );
+
+        // 3. Invalidation on modified timestamp change and on created timestamp change.
+        assert_eq!(cache.lookup(&[], stamp_v2, "readme.txt"), DirCacheLookup::Miss);
+        assert_eq!(cache.len(), 0, "stale entry must be evicted on stamp mismatch");
+
+        let (_, snap2) = scan_dir_entries_for_segment(
+            vec![Some("a.txt".to_owned())],
+            "a.txt",
+            4,
+            Some(stamp_v1),
+        );
+        cache.insert(vec!["dir1".to_owned()], snap2.unwrap());
+        assert_eq!(
+            cache.lookup(&["dir1".to_owned()], stamp_recreated, "a.txt"),
+            DirCacheLookup::Miss
+        );
+
+        // 4. Total cached directory bound (`max_dirs = 2`) evicts LRU directory.
+        for name in ["d1", "d2", "d3"] {
+            let (_, snap_i) = scan_dir_entries_for_segment(
+                vec![Some(format!("{name}.txt"))],
+                &format!("{name}.txt"),
+                4,
+                Some(stamp_v1),
+            );
+            cache.insert(vec![name.to_owned()], snap_i.unwrap());
+            if name == "d2" {
+                // Touch d1 so d2 becomes LRU before inserting d3.
+                assert_eq!(
+                    cache.lookup(&["d1".to_owned()], stamp_v1, "d1.txt"),
+                    DirCacheLookup::Hit(Some("d1.txt".to_owned()))
+                );
+            }
+        }
+        assert_eq!(cache.len(), 2, "cache must stay bounded at max_dirs");
+        assert_eq!(
+            cache.lookup(&["d2".to_owned()], stamp_v1, "d2.txt"),
+            DirCacheLookup::Miss,
+            "LRU directory d2 must be evicted"
+        );
+        assert_eq!(
+            cache.lookup(&["d1".to_owned()], stamp_v1, "d1.txt"),
+            DirCacheLookup::Hit(Some("d1.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&["d3".to_owned()], stamp_v1, "d3.txt"),
+            DirCacheLookup::Hit(Some("d3.txt".to_owned()))
+        );
+
+        // 5. Per-directory entry cap (`max_entries = 4`): 5 entries bypasses caching cleanly
+        //    while still finding the requested target.
+        let oversized = vec![
+            Some("f1.txt".to_owned()),
+            Some("f2.txt".to_owned()),
+            None,
+            Some("f4.txt".to_owned()),
+            Some("Target.TXT".to_owned()),
+        ];
+        let (over_match, over_snap) =
+            scan_dir_entries_for_segment(oversized, "target.txt", 4, Some(stamp_v1));
+        assert_eq!(over_match.as_deref(), Some("Target.TXT"));
+        assert!(
+            over_snap.is_none(),
+            "directory exceeding per-dir entry cap MUST NOT be cached"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_folder_long_name_cache_populates_blocks_8_3_and_invalidates_on_change() {
+        let base = temp_folder_dir("win-dir-cache");
+        let root = base.join("share");
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh").join("x"), b"DOTFILE SECRET").unwrap();
+        std::fs::write(root.join("alpha.txt"), b"alpha-v1").unwrap();
+
+        // Wait past DIR_LONG_NAME_CACHE_RACY_WINDOW (100ms) so root's mtime is cacheable.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let server = ConfinedFolderServer::open(&root).unwrap();
+        let cancel = CancellationToken::new();
+        let empty = HeaderMap::new();
+        assert_eq!(server.dir_name_cache_len(), 0);
+
+        // First request populates cache for root.
+        let r1 = server
+            .serve_request(&Method::GET, "/alpha.txt", &empty, cancel.clone())
+            .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            server.dir_name_cache_len(),
+            1,
+            "steady-state directory should populate the Windows long-name cache"
+        );
+
+        // Second request (case-insensitive) and 8.3 short-name probe hit populated cache.
+        let r2 = server
+            .serve_request(&Method::GET, "/ALPHA.TXT", &empty, cancel.clone())
+            .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+        let r_short = server
+            .serve_request(&Method::GET, "/SSH~1/x", &empty, cancel.clone())
+            .await;
+        assert_eq!(r_short.status(), StatusCode::NOT_FOUND);
+
+        // Mutating the directory (create new file + delete alpha.txt) advances NTFS mtime and
+        // invalidates the cached snapshot cleanly.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::write(root.join("beta.txt"), b"beta-new").unwrap();
+        std::fs::remove_file(root.join("alpha.txt")).unwrap();
+
+        let r_beta = server
+            .serve_request(&Method::GET, "/beta.txt", &empty, cancel.clone())
+            .await;
+        assert_eq!(
+            r_beta.status(),
+            StatusCode::OK,
+            "newly created file must be visible immediately after mtime invalidation"
+        );
+        let body = r_beta.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"beta-new");
+
+        let r_deleted = server
+            .serve_request(&Method::GET, "/alpha.txt", &empty, cancel.clone())
+            .await;
+        assert_eq!(
+            r_deleted.status(),
+            StatusCode::NOT_FOUND,
+            "deleted file must return 404 after invalidation"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

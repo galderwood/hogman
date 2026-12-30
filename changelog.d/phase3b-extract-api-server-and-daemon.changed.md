@@ -1,0 +1,1 @@
+- Extract `hogman-api-server` (with a hard Cargo `RT-15` boundary excluding `hogman-owner-keys`, `argon2`, `hogman-client-ops`, `hogman-daemon`, and `hogman-hostd`) and `hogman-daemon` (daemon runtime, blind PQ `CONNECT` proxy, game/stream/send planes, Native Messaging host, and browser setup) out of `hogman-cli` (`#244` Phase 3B).

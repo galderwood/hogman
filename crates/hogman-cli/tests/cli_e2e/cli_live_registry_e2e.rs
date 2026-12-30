@@ -1,0 +1,2740 @@
+//! Live End-to-End Integration Tests for the `hogman` V2 CLI wired to a loopback
+//! in-memory mock HTTP registry (`common::mock_registry::MockRegistry`).
+//!
+//! Executes the actual compiled `hogman` CLI binary across independent device state
+//! directories (`owner`, `bob` host, `charlie` member):
+//!   `init` -> `invite` -> `join` -> `approve` -> `sync` (1.15 KB PQ GMK unwrap)
+//!   -> `issue-grant`
+//!   -> live `hogman-dag` `AuthorityState` ACME grant + proof-bundle verification
+//!   -> `kick` (GMK rotation + remaining device wraps)
+//!   -> revoked `bob` `sync`: bare HTTP 403 preserves local GMK & Active state (zero cloud kill-switch);
+//!      verified owner-signed Layer-0 `RevokeDevice` confirms revocation, wipes 0600 GMK, & Quarantines
+//!   -> unrevoked `charlie` & `owner` `sync` (rotated GMK epoch=2 unwrap)
+//!   -> MITM key-substitution rejection during `approve`.
+
+
+use crate::common;
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use common::mock_registry::MockRegistry;
+use hogman_cli::state::{
+    ClientStore, KeychainSlot, KeychainStore, open_device_keychains, PenLifecycleStatus,
+};
+use hogman_dag::{
+    AcmeGrantCheck, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp,
+    GrantId, GroupId, SigAlg, SignupAdmissionVoucher,
+};
+use http::{StatusCode, header};
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn hogman_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_hogman"))
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("hogman-cli-live-reg-{label}-{pid}-{n}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+async fn run_hogman(
+    state_dir: &Path,
+    args: &[&str],
+    stdin_data: Option<&str>,
+) -> (bool, String, String) {
+    let mut cmd = Command::new(hogman_bin());
+    cmd.arg("--state-dir")
+        .arg(state_dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("spawn hogman CLI");
+    if let Some(input) = stdin_data {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(input.as_bytes()).await.unwrap();
+        stdin.shutdown().await.unwrap();
+    }
+    let output = child.wait_with_output().await.expect("wait hogman CLI");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+async fn run_hogman_json(state_dir: &Path, args: &[&str], stdin_data: Option<&str>) -> Value {
+    let (ok, stdout, stderr) = run_hogman(state_dir, args, stdin_data).await;
+    assert!(
+        ok,
+        "hogman {args:?} failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    serde_json::from_str(&stdout).unwrap_or_else(|err| {
+        panic!(
+            "hogman {args:?} did not emit valid JSON ({err}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        )
+    })
+}
+
+#[tokio::test]
+async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_kick_and_revocation()
+{
+    let tmp = make_temp_dir("full");
+    let owner_dir = tmp.join("owner");
+    let bob_dir = tmp.join("bob");
+    let charlie_dir = tmp.join("charlie");
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    // 1. Owner: `hogman init` against live registry (POST /v2/pens)
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--name",
+            "My Farm",
+            "--client-only",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+
+    let group_id_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    let genesis_hash_hex = init_json["genesis_hash"].as_str().unwrap().to_owned();
+    let pk_owner_hex = init_json["pk_owner"].as_str().unwrap().to_owned();
+    let owner_dev_pk_hex = init_json["device_pubkey"].as_str().unwrap().to_owned();
+    let pk_recovery_hex = init_json["pk_recovery"].as_str().unwrap().to_owned();
+    assert_eq!(init_json["pen_slug"], "myfarm");
+    assert_eq!(init_json["pen_apex"], hogman_cli::cli::DEFAULT_PEN_APEX);
+    assert_eq!(init_json["registry_synced"], true);
+    assert_eq!(
+        init_json["relay_url"].as_str(),
+        Some("https://relay1.hogman.example/")
+    );
+    assert_eq!(
+        init_json["recovery_phrase"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .count(),
+        24
+    );
+    assert_ne!(
+        owner_dev_pk_hex, pk_owner_hex,
+        "hot per-pen device_pubkey must stay strictly separate from cold pk_owner"
+    );
+    assert_eq!(
+        GroupId::from_hex(&group_id_hex).unwrap(),
+        GenesisOp::deterministic_group_id(
+            &Ed25519PublicKey::from_hex(&pk_owner_hex).unwrap(),
+            &Ed25519PublicKey::from_hex(&pk_recovery_hex).unwrap(),
+        )
+    );
+
+    // 2. Directly enroll Bob (server) with AddDevice + auto IssueCertGrant.
+    let (bob_pk_obj, _) = common::enroll_direct_for_e2e(
+        &owner_dir,
+        &bob_dir,
+        "myfarm",
+        reg_url,
+        "bob",
+        "bob-server",
+        true,
+        false,
+    )
+    .await;
+    let bob_dev_pk_hex = bob_pk_obj.to_hex();
+
+    // 3. Bob: `hogman sync --group-id <gid>` (paginated entries + 1.15 KB PQ WrappedGmk unwrap)
+    let sync_bob_1 = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_bob_1["group_id"], group_id_hex);
+    assert_eq!(sync_bob_1["head_seq"], 3);
+    assert_eq!(sync_bob_1["owner_epoch"], 1);
+    assert_eq!(sync_bob_1["gmk_epoch"], 1);
+    assert_eq!(sync_bob_1["device_pubkey"], bob_dev_pk_hex);
+    let bob_wrap_bytes = sync_bob_1["wrapped_gmk_bytes"].as_u64().unwrap();
+    assert!(
+        (1100..=1250).contains(&bob_wrap_bytes),
+        "hybrid PQ WrappedGmk should be ~1.15 KB, got {bob_wrap_bytes}"
+    );
+    assert_eq!(sync_bob_1["gmk_unwrap_ok"], true);
+    assert_eq!(sync_bob_1["revoked"], false);
+    assert_eq!(sync_bob_1["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_bob_1["registry_access_denied"], false);
+    assert_eq!(
+        sync_bob_1["allowed_relay_urls"],
+        serde_json::json!(["https://relay1.hogman.example"])
+    );
+
+    // Verify Bob's 0600 GMK file exists in keychain AND Bob learned `pen_slug == "myfarm"`.
+    let gid = GroupId::from_hex(&group_id_hex).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
+    assert!(
+        bob_kc
+            .load_secret(&KeychainSlot::pen_gmk(gid))
+            .unwrap()
+            .is_some(),
+        "Bob must have persisted unwrapped GMK in 0600 keychain"
+    );
+    let sync_bob_by_slug = run_hogman_json(
+        &bob_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    assert_eq!(sync_bob_by_slug["gmk_unwrap_ok"], true);
+
+    // 4. Onboard a second non-host member Charlie so we prove GMK rotation wraps cleanly on kick.
+    let (charlie_pk_obj, _) = common::enroll_direct_for_e2e(
+        &owner_dir,
+        &charlie_dir,
+        "myfarm",
+        reg_url,
+        "charlie",
+        "device",
+        false,
+        false,
+    )
+    .await;
+    let charlie_dev_pk_hex = charlie_pk_obj.to_hex();
+    let sync_charlie_1 = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_charlie_1["gmk_unwrap_ok"], true);
+    assert_eq!(sync_charlie_1["gmk_epoch"], 1);
+    assert_eq!(sync_charlie_1["revoked"], false);
+    assert_eq!(sync_charlie_1["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_charlie_1["registry_access_denied"], false);
+
+    // 7. Owner: `hogman issue-grant` for Bob (seq = 5)
+    let root_grant = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "issue-grant",
+            "--pen",
+            "myfarm",
+            "--server",
+            &bob_dev_pk_hex,
+            "--ttl-days",
+            "30",
+        ],
+        None,
+    )
+    .await;
+    let root_grant_id = root_grant["grant_id"].as_str().unwrap().to_owned();
+    assert_eq!(root_grant["group_id"], group_id_hex);
+    assert_eq!(root_grant["host_pubkey"], bob_dev_pk_hex);
+    assert_eq!(root_grant["entry_seq"], 5);
+    assert!(root_grant["expires_at_unix"].as_i64().unwrap() > 1_700_000_000);
+
+    // 8. Verify CLI-issued ACME grant directly against Layer-0 AuthorityState + proof bundle!
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let bob_pk = Ed25519PublicKey::from_hex(&bob_dev_pk_hex).unwrap();
+    let root_gid = GrantId(hex::decode(&root_grant_id).unwrap().try_into().unwrap());
+
+    let reg_state = registry
+        .authority_state(gid)
+        .expect("registry must hold verified AuthorityState");
+    reg_state
+        .verify_acme_grant_at(
+            &AcmeGrantCheck {
+                group_id: gid,
+                bound_pen_slug: "myfarm",
+                share_label: "photos--myfarm",
+                grant_id: root_gid,
+                host_pubkey: bob_pk,
+            },
+            now_unix,
+        )
+        .expect("ACME grant issued by CLI must verify against Layer-0 state");
+    let root_proof = reg_state
+        .acme_grant_proof_bundle(&root_gid)
+        .expect("ACME proof bundle");
+    assert_eq!(root_proof.genesis_pk_owner.to_hex(), pk_owner_hex);
+
+    // 9. Verify `hogman share url` JSON and plain text modes.
+    let share_url_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--json", "share", "url", "--pen", "myfarm", "--share", "photos",
+        ],
+        None,
+    )
+    .await;
+    let want_photos_fqdn = format!("photos--myfarm.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
+    let want_photos_url = format!("https://{want_photos_fqdn}/");
+    assert_eq!(share_url_json["fqdn"], want_photos_fqdn);
+    assert_eq!(share_url_json["url"], want_photos_url);
+    let (plain_ok, plain_stdout, _) = run_hogman(
+        &owner_dir,
+        &["share", "url", "--pen", "myfarm", "--share", "photos"],
+        None,
+    )
+    .await;
+    assert!(plain_ok);
+    assert_eq!(plain_stdout.trim(), want_photos_url);
+
+    // 10. Owner: `hogman kick` revokes Bob and rotates GMK (epoch 1 -> 2, seq = 6)!
+    let kick_bob = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "myfarm",
+            "--device",
+            &bob_dev_pk_hex,
+            "--confirm",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(kick_bob["group_id"], group_id_hex);
+    assert_eq!(kick_bob["revoked_device"], bob_dev_pk_hex);
+    assert_eq!(kick_bob["gmk_epoch"], 2);
+    assert_eq!(kick_bob["gmk_rotated"], true);
+    assert_eq!(kick_bob["entry_seq"], 6);
+    assert_eq!(kick_bob["registry_synced"], true);
+    {
+        let owner_store_after_kick = ClientStore::open(owner_dir.clone()).unwrap();
+        let owner_rec = owner_store_after_kick.get_pen(&gid).unwrap();
+        assert!(
+            owner_rec.auto_renew_grants.is_empty(),
+            "kick_device MUST clear local auto_renew_grants for the revoked host"
+        );
+    }
+
+    // Immediately after kick, Bob's ACME grants MUST be denied by Layer-0 AuthorityState!
+    let post_kick_state = registry
+        .authority_state(gid)
+        .expect("post-kick AuthorityState");
+    assert!(
+        post_kick_state
+            .verify_acme_grant_at(
+                &AcmeGrantCheck {
+                    group_id: gid,
+                    bound_pen_slug: "myfarm",
+                    share_label: "photos--myfarm",
+                    grant_id: root_gid,
+                    host_pubkey: bob_pk,
+                },
+                now_unix,
+            )
+            .is_err(),
+        "revoked host's ACME grant MUST be denied immediately after hogman kick"
+    );
+
+    // 13a. Zero cloud kill-switch invariant:
+    //      Bob's local Layer-0 log only covers seq <= 2 (no owner-signed RevokeDevice yet).
+    //      When hogman-registry returns a bare unsigned HTTP 403, `hogman sync` MUST NOT
+    //      wipe Bob's 0600 GMK or quarantine the pen!
+    let sync_bob_403 = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_bob_403["registry_access_denied"], true);
+    assert_eq!(sync_bob_403["revoked"], false);
+    assert_eq!(sync_bob_403["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_bob_403["gmk_unwrap_ok"], false);
+    assert_eq!(sync_bob_403["wrapped_gmk_bytes"], 0);
+    assert!(
+        bob_kc
+            .load_secret(&KeychainSlot::pen_gmk(gid))
+            .unwrap()
+            .is_some(),
+        "bare unsigned HTTP 403 from registry MUST NOT wipe local 0600 GMK (zero cloud kill-switch)"
+    );
+    let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_rec_after_403 = bob_store
+        .get_pen(&gid)
+        .expect("Active pen record must remain intact after bare 403");
+    assert_eq!(
+        bob_rec_after_403.status,
+        PenLifecycleStatus::Active,
+        "bare unsigned HTTP 403 MUST NOT transition pen to Quarantined"
+    );
+
+    // 13b. Verified Layer-0 revocation invariant:
+    //      Apply the real owner-signed Layer-0 entries (including RevokeDevice(Bob) at seq=7)
+    //      directly into Bob's ClientStore (simulating peer/owner Layer-0 gossip), verifying
+    //      Genesis pin + signatures. Now `hogman sync` confirms Layer-0 revocation, WIPES
+    //      the 0600 GMK, and transitions the pen to Quarantined!
+    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_state = owner_store
+        .load_pen_authority_log(&gid)
+        .unwrap()
+        .expect("Owner must have persisted verified Layer-0 authority log");
+    let owner_entries: Vec<_> = (1..=owner_state.head_seq())
+        .map(|seq| {
+            (
+                owner_state
+                    .entry(seq)
+                    .expect("contiguous Layer-0 entry")
+                    .clone(),
+                None,
+            )
+        })
+        .collect();
+    let bob_verified_revoked_state = bob_store
+        .verify_and_sync_entries(&gid, owner_entries)
+        .expect("Bob must accept valid owner-signed Layer-0 RevokeDevice entry");
+    assert!(
+        bob_verified_revoked_state
+            .revoked_pubkeys()
+            .contains(&Ed25519PublicKey::from_hex(&bob_dev_pk_hex).unwrap()),
+        "verified Layer-0 state must list Bob in revoked_pubkeys"
+    );
+    bob_store
+        .save_pen_authority_log(&bob_verified_revoked_state)
+        .unwrap();
+
+    let sync_bob_revoked = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_bob_revoked["revoked"], true);
+    assert_eq!(sync_bob_revoked["layer0_revocation_confirmed"], true);
+    assert_eq!(sync_bob_revoked["registry_access_denied"], true);
+    assert_eq!(sync_bob_revoked["gmk_unwrap_ok"], false);
+    assert_eq!(sync_bob_revoked["wrapped_gmk_bytes"], 0);
+    assert_eq!(sync_bob_revoked["head_seq"], 6);
+    assert_eq!(sync_bob_revoked["gmk_epoch"], 2);
+    assert!(
+        bob_kc
+            .load_secret(&KeychainSlot::pen_gmk(gid))
+            .unwrap()
+            .is_none(),
+        "Bob's local 0600 GMK MUST be wiped once verified Layer-0 RevokeDevice is applied"
+    );
+    let bob_store_after_l0 = ClientStore::open(bob_dir.clone()).unwrap();
+    let bob_rec = bob_store_after_l0
+        .get_pen(&gid)
+        .expect("Quarantined pen record preserved");
+    assert!(matches!(
+        bob_rec.status,
+        PenLifecycleStatus::Quarantined {
+            revoked_at_seq: Some(6),
+            ..
+        }
+    ));
+    assert_eq!(bob_rec.device_pubkey.to_hex(), bob_dev_pk_hex);
+    assert_eq!(bob_rec.genesis_hash.to_hex(), genesis_hash_hex);
+    assert_eq!(bob_rec.genesis_pk_owner.to_hex(), pk_owner_hex);
+    assert_eq!(bob_rec.pk_recovery.to_hex(), pk_recovery_hex);
+
+    // 14. Unrevoked Charlie AND Owner sync cleanly and unwrap the ROTATED GMK (epoch = 2)!
+    let sync_charlie_2 = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_charlie_2["head_seq"], 6);
+    assert_eq!(sync_charlie_2["gmk_epoch"], 2);
+    assert_eq!(sync_charlie_2["device_pubkey"], charlie_dev_pk_hex);
+    assert_eq!(sync_charlie_2["gmk_unwrap_ok"], true);
+    assert_eq!(sync_charlie_2["revoked"], false);
+    assert_eq!(sync_charlie_2["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_charlie_2["registry_access_denied"], false);
+    assert!(
+        (1100..=1250).contains(&sync_charlie_2["wrapped_gmk_bytes"].as_u64().unwrap()),
+        "rotated GMK wrap must be ~1.15 KB"
+    );
+
+    let sync_owner_2 = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    assert_eq!(sync_owner_2["head_seq"], 6);
+    assert_eq!(sync_owner_2["gmk_epoch"], 2);
+    assert_eq!(sync_owner_2["device_pubkey"], owner_dev_pk_hex);
+    assert_eq!(sync_owner_2["gmk_unwrap_ok"], true);
+    assert_eq!(sync_owner_2["revoked"], false);
+    assert_eq!(sync_owner_2["layer0_revocation_confirmed"], false);
+    assert_eq!(sync_owner_2["registry_access_denied"], false);
+
+    // Verify Charlie and Owner unwrapped the exact same rotated GMK!
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let charlie_kc = open_device_keychains(&charlie_dir).unwrap();
+    assert_eq!(
+        owner_kc
+            .load_secret(&KeychainSlot::pen_gmk(gid))
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        charlie_kc
+            .load_secret(&KeychainSlot::pen_gmk(gid))
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        "Owner and unrevoked member must unwrap identical rotated GMK for epoch 2"
+    );
+
+    // Also confirm store state has 2 active devices (owner + charlie) and 1 revoked (bob).
+    assert_eq!(registry.count_active_entries(gid), 6);
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap() {
+    use axum::Router;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use hogman_cli::registry_client::{MAX_RESPONSE_BYTES, RegistryClient};
+
+    let tmp = make_temp_dir("client-hardening");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    // 1. Seed 5 entries (Genesis + 3 issue-grant? Init with host emits Genesis + auto grant = 2,
+    //    then 3 issue-grants = 5 total) and verify multi-page pagination with limit=2.
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "pagepen",
+            "--handle",
+            "alice",
+            "--name",
+            "Page Pen",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    let gid = GroupId::from_hex(init_json["group_id"].as_str().unwrap()).unwrap();
+    let owner_dev_pk_hex = init_json["device_pubkey"].as_str().unwrap().to_owned();
+    for _ in 0..3 {
+        let _ = run_hogman_json(
+            &owner_dir,
+            &[
+                "--allow-insecure-http",
+                "--json",
+                "issue-grant",
+                "--pen",
+                "pagepen",
+                "--server",
+                &owner_dev_pk_hex,
+                "--ttl-days",
+                "30",
+            ],
+            None,
+        )
+        .await;
+    }
+
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let owner_sk_bytes: [u8; 32] = owner_kc
+        .load_secret(&KeychainSlot::owner_key(gid))
+        .unwrap()
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let owner_sk = Ed25519SecretKey::from_bytes(owner_sk_bytes);
+
+    let client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
+    let (entries, meta) = client
+        .fetch_entries_paginated_with_limit(&owner_sk, &gid, 0, 2)
+        .await
+        .expect("multi-page pagination must succeed");
+    assert_eq!(entries.len(), 5);
+    assert_eq!(meta.head_seq, 5);
+    for (idx, item) in entries.iter().enumerate() {
+        assert_eq!(item.seq, (idx as u64) + 1);
+    }
+
+    // 2. Spin up a tiny mock loopback server returning 302 Redirect and >8 MiB body.
+    let mock_app = Router::new()
+        .route(
+            "/v2/pens/{group_id}/entries",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://127.0.0.1:1/steal-auth")],
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/v2/pens/{group_id}/wraps/{oe}/{ge}/{pk}",
+            get(|| async {
+                let oversized = vec![b'A'; MAX_RESPONSE_BYTES + 1024];
+                (StatusCode::OK, oversized).into_response()
+            }),
+        );
+    let mock_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_cancel = CancellationToken::new();
+    let mock_cancel_srv = mock_cancel.clone();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app)
+            .with_graceful_shutdown(async move { mock_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let mock_client =
+        RegistryClient::new(Url::parse(&format!("http://{mock_addr}")).unwrap(), true).unwrap();
+
+    // Redirect MUST NOT be followed (returns HttpStatus 302 directly).
+    let redirect_err = mock_client
+        .fetch_entries_paginated(&owner_sk, &gid, 0)
+        .await
+        .expect_err("302 redirect must not be followed");
+    assert_eq!(redirect_err.http_status(), Some(302));
+
+    // >8 MiB response MUST fail closed!
+    let oversize_err = mock_client
+        .fetch_device_wrap(&owner_sk, &gid, 1, 1, &owner_sk.public_key())
+        .await
+        .expect_err(">8 MiB response body must fail closed");
+    assert!(
+        oversize_err.to_string().contains("exceeds")
+            || oversize_err.to_string().contains("exceeded"),
+        "expected size-cap error, got: {oversize_err}"
+    );
+
+    mock_cancel.cancel();
+    let _ = mock_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url_and_accepts_rotate_owner()
+ {
+    use std::collections::BTreeSet;
+
+    use axum::Router;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use hogman_cli::registry_client::{RegistryClient, WrapUpload};
+    use hogman_dag::{
+        DirectorySnapshot, EmitCheckpointOp, Gmk, LogOp, PROTOCOL_VERSION, RecoveryPhrase,
+        RotateOwnerOp, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_acme_owner_rotate, wrap_gmk,
+    };
+
+    let tmp = make_temp_dir("rollback-pin");
+    let owner_dir = tmp.join("owner");
+    let bob_dir = tmp.join("bob");
+    let charlie_dir = tmp.join("charlie");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+
+    // 1. Owner initializes pen (seq=1), onboards Bob (seq=2) and Charlie (seq=3), enables
+    //    hosting on Bob (seq=4 SetDeviceHost + seq=5 IssueCertGrant), and kicks Bob (seq=6, gmk_epoch=2).
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "rbpen",
+            "--handle",
+            "alice",
+            "--name",
+            "Rollback Pin Pen",
+            "--client-only",
+            "--registry",
+            &reg_url,
+        ],
+        None,
+    )
+    .await;
+    let gid_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    let recovery_phrase_str = init_json["recovery_phrase"].as_str().unwrap().to_owned();
+    let gid = GroupId::from_hex(&gid_hex).unwrap();
+
+    // Onboard Bob (seq=2)
+    let (bob_pk_obj, _) = common::enroll_direct_for_e2e(
+        &owner_dir, &bob_dir, "rbpen", &reg_url, "bob", "device", false, false,
+    )
+    .await;
+    let bob_pk_hex = bob_pk_obj.to_hex();
+    let _ = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+        ],
+        None,
+    )
+    .await;
+
+    // Onboard Charlie (seq=3)
+    let (charlie_pk_obj, _) = common::enroll_direct_for_e2e(
+        &owner_dir,
+        &charlie_dir,
+        "rbpen",
+        &reg_url,
+        "charlie",
+        "device",
+        false,
+        false,
+    )
+    .await;
+    let charlie_pk_hex = charlie_pk_obj.to_hex();
+
+    // Enable hosting on Bob (seq=4 SetDeviceHost + seq=5 IssueCertGrant), then kick Bob (seq=6, RevokeDevice(Bob)).
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "server",
+            "enable",
+            "bob",
+            "--pen",
+            "rbpen",
+        ],
+        None,
+    )
+    .await;
+    let kick_bob = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "rbpen",
+            "--device",
+            &bob_pk_hex,
+            "--confirm",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(kick_bob["entry_seq"], 6);
+    assert_eq!(kick_bob["gmk_epoch"], 2);
+
+    // Charlie syncs cleanly to seq=6 (persisting RevokeDevice(Bob) + head_seq=6 pin).
+    let charlie_sync_6 = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(charlie_sync_6["head_seq"], 6);
+    assert_eq!(charlie_sync_6["gmk_epoch"], 2);
+    assert_eq!(charlie_sync_6["gmk_unwrap_ok"], true);
+
+    let honest_client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
+
+    // 2. Build a rogue/compromised mock registry serving a TRUNCATED log (seqs 1..=5 ONLY,
+    //    cutting off RevokeDevice(Bob) at seq 6!).
+    let mut owner_store_snap = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_state_6 = owner_store_snap
+        .load_pen_authority_log(&gid)
+        .unwrap()
+        .expect("owner authority log at seq 6");
+    assert_eq!(owner_state_6.head_seq(), 6);
+    let seq6_hash = owner_state_6.head_hash();
+    let seq5_hash = owner_state_6.entry_hash(5).unwrap();
+    let truncated_entries_json: Vec<Value> = (1..=5u64)
+        .map(|seq| {
+            let e = owner_state_6.entry(seq).unwrap();
+            serde_json::json!({
+                "seq": seq,
+                "owner_epoch": e.body.owner_epoch,
+                "entry_hash": e.entry_hash().unwrap().to_hex(),
+                "is_spine": seq == 1,
+                "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
+            })
+        })
+        .collect();
+    let rogue_entries_body = serde_json::to_vec(&serde_json::json!({
+        "group_id": gid_hex,
+        "head_seq": 5,
+        "head_hash": seq5_hash.to_hex(),
+        "owner_epoch": 1,
+        "recovery_epoch": 1,
+        "gmk_epoch": 1,
+        "frozen": false,
+        "plan_tier": "free",
+        "pinned_relay_url": "https://relay1.hogman.example",
+        "allowed_relay_urls": ["https://relay1.hogman.example"],
+        "entries": truncated_entries_json,
+        "has_more": false,
+        "next_since_seq": 5,
+    }))
+    .unwrap();
+
+    let rogue_entries_arc = Arc::new(rogue_entries_body);
+    let rogue_app = Router::new().route(
+        "/v2/pens/{group_id}/entries",
+        get({
+            let body = rogue_entries_arc.clone();
+            move || {
+                let body = body.clone();
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        (*body).clone(),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let rogue_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap();
+    let rogue_url = format!("http://{rogue_addr}");
+    let rogue_cancel = CancellationToken::new();
+    let rogue_cancel_srv = rogue_cancel.clone();
+    let rogue_task = tokio::spawn(async move {
+        let _ = axum::serve(rogue_listener, rogue_app)
+            .with_graceful_shutdown(async move { rogue_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    // 3. Member `hogman sync` against rogue truncated registry MUST fail closed AND preserve
+    //    local authority log (RevokeDevice evidence), pinned (head_seq, head_hash), and registry_url!
+    let charlie_log_path = charlie_dir.join("logs").join(format!("{gid_hex}.json"));
+    let charlie_log_before = std::fs::read(&charlie_log_path).unwrap();
+    let (charlie_trunc_ok, _, charlie_trunc_err) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            &rogue_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !charlie_trunc_ok,
+        "member `hogman sync` MUST fail closed on truncated intra-epoch log!"
+    );
+    assert!(
+        charlie_trunc_err.contains("rollback"),
+        "expected rollback diagnostic on member sync, got: {charlie_trunc_err}"
+    );
+    assert_eq!(
+        std::fs::read(&charlie_log_path).unwrap(),
+        charlie_log_before,
+        "local authority log on disk (with RevokeDevice) MUST NOT be overwritten on rejected sync"
+    );
+    let charlie_store_after = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_rec_after = charlie_store_after.get_pen(&gid).unwrap();
+    assert_eq!(charlie_rec_after.head_seq, 6);
+    assert_eq!(charlie_rec_after.head_hash, seq6_hash);
+    assert_eq!(
+        charlie_rec_after.registry_url,
+        *registry.public_url(),
+        "one-off --registry must not mutate stored registry_url"
+    );
+
+    // 4. L3 check: one-off `--registry` on an honest alternate URL (`localhost` alias) does NOT
+    //    mutate stored `rec.registry_url`, whereas `--registry <url> --save-registry` DOES persist it.
+    let alt_honest_url = Url::parse(&format!(
+        "http://localhost:{}",
+        registry.public_url().port().unwrap()
+    ))
+    .unwrap();
+    let sync_one_off = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            alt_honest_url.as_str().trim_end_matches('/'),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_one_off["gmk_unwrap_ok"], true);
+    let charlie_after_one_off = ClientStore::open(charlie_dir.clone()).unwrap();
+    assert_eq!(
+        charlie_after_one_off.get_pen(&gid).unwrap().registry_url,
+        *registry.public_url(),
+        "one-off --registry without --save-registry MUST NOT overwrite persisted registry_url"
+    );
+    let sync_saved_reg = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            alt_honest_url.as_str().trim_end_matches('/'),
+            "--save-registry",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_saved_reg["gmk_unwrap_ok"], true);
+    let charlie_after_save_reg = ClientStore::open(charlie_dir.clone()).unwrap();
+    assert_eq!(
+        charlie_after_save_reg.get_pen(&gid).unwrap().registry_url,
+        alt_honest_url,
+        "--registry with --save-registry MUST persist updated registry_url"
+    );
+
+    // 5. Owner `hogman kick` against rogue truncated registry MUST fail closed without
+    //    erasing local authority log (RevokeDevice evidence)!
+    let owner_log_path = owner_dir.join("logs").join(format!("{gid_hex}.json"));
+    let owner_log_before = std::fs::read(&owner_log_path).unwrap();
+    {
+        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+        let mut rec = owner_store.get_pen(&gid).unwrap().clone();
+        rec.registry_url = Url::parse(&rogue_url).unwrap();
+        owner_store.upsert_pen(rec).unwrap();
+    }
+
+    let (owner_kick_ok, _, owner_kick_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "rbpen",
+            "--device",
+            &charlie_pk_hex,
+            "--confirm",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !owner_kick_ok,
+        "owner `hogman kick` MUST fail closed on truncated intra-epoch log!"
+    );
+    assert!(
+        owner_kick_err.contains("rollback"),
+        "expected rollback diagnostic on owner kick, got: {owner_kick_err}"
+    );
+    assert_eq!(
+        std::fs::read(&owner_log_path).unwrap(),
+        owner_log_before,
+        "owner authority log on disk MUST remain intact after rejected kick"
+    );
+    let owner_store_after_rogue = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_rec_after_rogue = owner_store_after_rogue.get_pen(&gid).unwrap();
+    assert_eq!(owner_rec_after_rogue.head_seq, 6);
+    assert_eq!(owner_rec_after_rogue.head_hash, seq6_hash);
+
+    // 6. Genuine forward-only `RotateOwner` (owner_epoch 1 -> 2 at seq=7 and post-recovery
+    //    EmitCheckpoint at seq=8) committed to the live registry MUST be accepted cleanly by
+    //    Charlie's `hogman sync`!
+    let rec_phrase = RecoveryPhrase::parse(&recovery_phrase_str).unwrap();
+    let rec_secrets = rec_phrase.derive_secrets();
+    let sk_recovery = rec_secrets.sk_recovery();
+    let pk_recovery = rec_secrets.pk_recovery();
+    let new_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let new_gmk = Gmk::generate().unwrap();
+    let dir_epoch2 = DirectorySnapshot {
+        pen_name: "Rollback Pin Pen".to_owned(),
+        pen_slug: "rbpen".to_owned(),
+        ..Default::default()
+    };
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 7,
+        prev_hash: seq6_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: new_owner_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 3,
+            key_commit: compute_key_commit(&gid, 2, 3, &new_gmk),
+            recovery_wrap: wrap_gmk(
+                &new_gmk,
+                owner_state_6.ek_recovery(),
+                &gid,
+                2,
+                3,
+                &pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &new_gmk,
+                &gid,
+                2,
+                3,
+                7,
+                &new_owner_sk.public_key(),
+                &dir_epoch2,
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                sk_recovery,
+                &gid,
+                2,
+                &new_owner_sk.public_key(),
+            ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                sk_recovery,
+                gid,
+                2,
+                1,
+                6,
+                *seq6_hash.as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(sk_recovery)
+    .unwrap();
+
+    // Build rotated GMK wraps for all currently active devices (owner and charlie; bob was revoked at seq 6).
+    let mut rotate_wraps = Vec::new();
+    for (&dev_pk, dev_rec) in owner_state_6.active_devices() {
+        let w = wrap_gmk(&new_gmk, &dev_rec.ek, &gid, 2, 3, &dev_pk).unwrap();
+        rotate_wraps.push(WrapUpload::from_wrapped_gmk(2, 3, &dev_pk, &w).unwrap());
+    }
+    let rot_commit = honest_client
+        .append_entry(sk_recovery, &gid, &rotate_entry, None, &rotate_wraps)
+        .await
+        .expect("commit genuine RotateOwner to live registry");
+    assert_eq!(rot_commit.seq, 7);
+    assert_eq!(rot_commit.owner_epoch, 2);
+    assert_eq!(rot_commit.gmk_epoch, 3);
+
+    // New owner emits post-recovery EmitCheckpoint at seq=8.
+    let mut post_rot_state = owner_state_6.clone();
+    post_rot_state
+        .apply_entry(rotate_entry.clone(), None)
+        .unwrap();
+    let cp_blob = post_rot_state.build_checkpoint_blob().unwrap();
+    let cp_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 8,
+        prev_hash: post_rot_state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: new_owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&new_owner_sk)
+    .unwrap();
+    let cp_commit = honest_client
+        .append_entry(&new_owner_sk, &gid, &cp_entry, Some(&cp_blob), &[])
+        .await
+        .expect("commit post-RotateOwner EmitCheckpoint");
+    assert_eq!(cp_commit.seq, 8);
+    assert_eq!(cp_commit.owner_epoch, 2);
+
+    // Charlie (previously pinned at owner_epoch=1, head_seq=6) syncs cleanly into
+    // owner_epoch=2, head_seq=8 and unwraps the new epoch-2 GMK!
+    let charlie_sync_rot = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(charlie_sync_rot["owner_epoch"], 2);
+    assert_eq!(charlie_sync_rot["head_seq"], 8);
+    assert_eq!(charlie_sync_rot["gmk_epoch"], 3);
+    assert_eq!(charlie_sync_rot["gmk_unwrap_ok"], true);
+    let mut charlie_store_rot = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_rec_rot = charlie_store_rot.get_pen(&gid).unwrap();
+    assert_eq!(charlie_rec_rot.owner_epoch, 2);
+    assert_eq!(charlie_rec_rot.min_owner_epoch, 2);
+    assert_eq!(charlie_rec_rot.head_seq, 8);
+    assert_eq!(charlie_rec_rot.head_hash, cp_entry.entry_hash().unwrap());
+    // Persisted post-RotateOwner authority log reloads cleanly from disk!
+    let charlie_reloaded = charlie_store_rot
+        .load_pen_authority_log(&gid)
+        .expect("reload post-RotateOwner log from disk")
+        .expect("log file present");
+    assert_eq!(charlie_reloaded.owner_epoch(), 2);
+    assert_eq!(charlie_reloaded.head_seq(), 8);
+
+    // After advancing to owner_epoch=2, the rogue epoch-1 registry MUST still be rejected!
+    let (charlie_downgrade_ok, _, _) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &gid_hex,
+            "--registry",
+            &rogue_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !charlie_downgrade_ok,
+        "replaying epoch-1 log after advancing to owner_epoch=2 MUST fail closed"
+    );
+
+    rogue_cancel.cancel();
+    let _ = rogue_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin() {
+    use axum::Router;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+
+    let tmp = make_temp_dir("dir-shares-hostd");
+    let owner_dir = tmp.join("owner");
+    let bob_dir = tmp.join("bob");
+    let charlie_dir = tmp.join("charlie");
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    // 1. Owner: `hogman init`
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--name",
+            "My Farm",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    let group_id_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    let genesis_hash_hex = init_json["genesis_hash"].as_str().unwrap().to_owned();
+    let pk_owner_hex = init_json["pk_owner"].as_str().unwrap().to_owned();
+    let gid = GroupId::from_hex(&group_id_hex).unwrap();
+
+    // 2. Directly enroll Bob as server (`is_server = true`).
+    let (bob_pk_obj, _) = common::enroll_direct_for_e2e(
+        &owner_dir, &bob_dir, "myfarm", reg_url, "host1", "nas-box", true, false,
+    )
+    .await;
+    let bob_pk_hex = bob_pk_obj.to_hex();
+
+    // 3. Directly enroll Charlie as regular member.
+    let (charlie_pk_obj, _) = common::enroll_direct_for_e2e(
+        &owner_dir,
+        &charlie_dir,
+        "myfarm",
+        reg_url,
+        "charlie",
+        "device",
+        false,
+        false,
+    )
+    .await;
+    let charlie_pk_hex = charlie_pk_obj.to_hex();
+
+    // 4. Bob syncs so Bob has verified Layer-0 state and `pen_slug == "myfarm"`.
+    let sync_bob = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_bob["gmk_unwrap_ok"], true);
+    assert_eq!(sync_bob["directory_seq"], 2);
+
+    // 5. Owner `share add` rejects non-host pubkey fail-closed.
+    let (bad_share_ok, _, _) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "add",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+            "--host-pubkey",
+            &charlie_pk_hex,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !bad_share_ok,
+        "share add targeting non-host device MUST fail closed"
+    );
+
+    // 6. Owner adds shares `photos` (dir_seq = 3) and `git` (dir_seq = 4).
+    let share_photos = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "add",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+            "--host-pubkey",
+            &bob_pk_hex,
+            "--display-name",
+            "Family Photos",
+        ],
+        None,
+    )
+    .await;
+    let want_photos_fqdn = format!("photos--myfarm.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
+    let want_git_fqdn = format!("git--myfarm.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
+    assert_eq!(share_photos["share_key"], "photos--myfarm");
+    assert_eq!(share_photos["fqdn"], want_photos_fqdn);
+    assert_eq!(share_photos["host_pubkey"], bob_pk_hex);
+    assert_eq!(share_photos["dir_seq"], 3);
+    assert_eq!(share_photos["registry_synced"], true);
+
+    let share_git = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "add",
+            "--pen",
+            "myfarm",
+            "--share",
+            "git",
+            "--host-pubkey",
+            &bob_pk_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(share_git["share_key"], "git--myfarm");
+    assert_eq!(share_git["fqdn"], want_git_fqdn);
+    assert_eq!(share_git["dir_seq"], 4);
+
+    // Capture the signed dir_seq=4 CBOR from registry for the rollback-rejection test below.
+    let captured_dir_seq5_cbor = registry
+        .get_directory_snapshot(&gid)
+        .expect("dir_seq=4 stored on registry");
+
+    // 7. Member Charlie runs `hogman sync` and discovers shares, FQDN, host_pubkey & member handle!
+    let sync_charlie_1 = run_hogman_json(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--group-id",
+            &group_id_hex,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sync_charlie_1["gmk_unwrap_ok"], true);
+    assert_eq!(sync_charlie_1["directory_seq"], 4);
+
+    let charlie_list_1 = run_hogman_json(
+        &charlie_dir,
+        &["--json", "share", "list", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    let listed_1 = charlie_list_1["shares"].as_array().unwrap();
+    assert_eq!(listed_1.len(), 2);
+    let photos_entry = listed_1
+        .iter()
+        .find(|s| s["share_key"] == "photos--myfarm")
+        .expect("Charlie must discover photos--myfarm");
+    assert_eq!(photos_entry["fqdn"], want_photos_fqdn);
+    assert_eq!(photos_entry["host_pubkey"], bob_pk_hex);
+    assert_eq!(photos_entry["display_name"], "Family Photos");
+
+    let git_entry = listed_1
+        .iter()
+        .find(|s| s["share_key"] == "git--myfarm")
+        .expect("Charlie must discover git--myfarm");
+    assert_eq!(git_entry["fqdn"], want_git_fqdn);
+    assert_eq!(git_entry["host_pubkey"], bob_pk_hex);
+
+    // Verify Charlie's decrypted directory also carries Bob's member handle `host1`.
+    let charlie_store_1 = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_dir_snap = charlie_store_1
+        .get_pen(&gid)
+        .unwrap()
+        .directory
+        .as_ref()
+        .expect("Charlie has decrypted directory");
+    let bob_pk = Ed25519PublicKey::from_hex(&bob_pk_hex).unwrap();
+    assert_eq!(
+        charlie_dir_snap
+            .members
+            .get(&bob_pk)
+            .map(|m| m.handle.as_str()),
+        Some("host1")
+    );
+
+    // 8. Owner removes `photos` (dir_seq = 5); Charlie syncs and sees removal!
+    let remove_photos = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "remove",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(remove_photos["share_key"], "photos--myfarm");
+    assert_eq!(remove_photos["dir_seq"], 5);
+    assert_eq!(remove_photos["registry_synced"], true);
+
+    let sync_charlie_2 = run_hogman_json(
+        &charlie_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    assert_eq!(sync_charlie_2["directory_seq"], 5);
+
+    let charlie_list_2 = run_hogman_json(
+        &charlie_dir,
+        &["--json", "share", "list", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    let listed_2 = charlie_list_2["shares"].as_array().unwrap();
+    assert_eq!(listed_2.len(), 1);
+    assert_eq!(listed_2[0]["share_key"], "git--myfarm");
+
+    // 10. Host Bob runs `hogman hostd init-config` -> writes 0600 key + valid 0600 hostd.json
+    //     WITHOUT leaking the 64-hex host secret key to stdout!
+    let hostd_cfg_path = tmp.join("hostd-out").join("hostd.json");
+    let hostd_key_path = tmp.join("hostd-out").join("hostd.key");
+    let acme_dir = tmp.join("hostd-out").join("acme");
+
+    let (init_cfg_ok, init_cfg_stdout, init_cfg_stderr) = run_hogman(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "hostd",
+            "init-config",
+            "--pen",
+            "myfarm",
+            "--out",
+            hostd_cfg_path.to_str().unwrap(),
+            "--key-out",
+            hostd_key_path.to_str().unwrap(),
+            "--acme-ns1",
+            "https://ns1.example.net",
+            "--acme-storage-dir",
+            acme_dir.to_str().unwrap(),
+            "--acme-contact",
+            "mailto:ops@example.net",
+            "--bind-addr",
+            "127.0.0.1:0",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        init_cfg_ok,
+        "hostd init-config failed:\nstdout:\n{init_cfg_stdout}\nstderr:\n{init_cfg_stderr}"
+    );
+    let init_cfg_json: Value = serde_json::from_str(&init_cfg_stdout).unwrap();
+    assert_eq!(init_cfg_json["group_id"], group_id_hex);
+    assert_eq!(init_cfg_json["host_pubkey"], bob_pk_hex);
+    assert_eq!(init_cfg_json["host_active_verified"], true);
+    assert_eq!(init_cfg_json["acme_enabled"], true);
+
+    let key_file_hex = std::fs::read_to_string(&hostd_key_path)
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(key_file_hex.len(), 64);
+    assert!(
+        !init_cfg_stdout.contains(&key_file_hex),
+        "hostd init-config stdout MUST NEVER leak the host secret key seed!"
+    );
+    assert!(
+        !init_cfg_stderr.contains(&key_file_hex),
+        "hostd init-config stderr MUST NEVER leak the host secret key seed!"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_mode = std::fs::metadata(&hostd_key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let cfg_mode = std::fs::metadata(&hostd_cfg_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            key_mode, 0o600,
+            "hostd.key must have strict 0600 permissions"
+        );
+        assert_eq!(
+            cfg_mode, 0o600,
+            "hostd.json must have strict 0600 permissions"
+        );
+    }
+
+    // Load & validate the generated hostd.json directly with real `hogman-hostd`!
+    let loaded_hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&hostd_cfg_path)
+        .expect("generated hostd.json must validate cleanly with hogman_hostd::HostdConfig");
+    assert_eq!(loaded_hostd_cfg.group_id, gid);
+    assert_eq!(
+        loaded_hostd_cfg.pinned_genesis_hash,
+        Some(EntryHash::from_hex(&genesis_hash_hex).unwrap())
+    );
+    assert_eq!(
+        loaded_hostd_cfg.pinned_pk_owner,
+        Some(Ed25519PublicKey::from_hex(&pk_owner_hex).unwrap())
+    );
+    assert!(loaded_hostd_cfg.shares.is_empty());
+    assert!(loaded_hostd_cfg.acme.is_some());
+    let loaded_sk = loaded_hostd_cfg.load_host_secret_key().unwrap();
+    assert_eq!(loaded_sk.public_key().to_hex(), bob_pk_hex);
+
+    // Non-host Charlie attempting `hostd init-config` without `--force` MUST fail closed!
+    let (charlie_hostd_ok, _, _) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "hostd",
+            "init-config",
+            "--pen",
+            "myfarm",
+            "--out",
+            tmp.join("charlie-hostd.json").to_str().unwrap(),
+            "--key-out",
+            tmp.join("charlie-hostd.key").to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !charlie_hostd_ok,
+        "non-host device running hostd init-config without --force MUST fail closed"
+    );
+
+    // 11. Directory Rollback Refusal (fail-closed):
+    //     Stand up a rogue registry serving the real current /entries + real /wraps +
+    //     the STALE captured dir_seq=5 CBOR (which still contained removed `photos--myfarm`).
+    let real_entries_snap = registry.entries_snapshot_json(gid, 0).unwrap();
+    let real_entries_bytes = Arc::new(serde_json::to_vec(&real_entries_snap).unwrap());
+    let charlie_pk = Ed25519PublicKey::from_hex(&charlie_pk_hex).unwrap();
+    let charlie_wrap_bytes = Arc::new(
+        registry
+            .get_wrap_blob(hogman_dag::WrapBlobKey::new(gid, 1, 1, charlie_pk))
+            .unwrap(),
+    );
+    let stale_dir_bytes = Arc::new(captured_dir_seq5_cbor);
+
+    let rogue_app = Router::new()
+        .route(
+            "/v2/pens/{group_id}/entries",
+            get({
+                let body = real_entries_bytes.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{group_id}/wraps/{owner_epoch}/{gmk_epoch}/{device_pubkey}",
+            get({
+                let body = charlie_wrap_bytes.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/cbor")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{group_id}/directory",
+            get({
+                let body = stale_dir_bytes.clone();
+                move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/cbor")],
+                            (*body).clone(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+    let rogue_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let rogue_addr = rogue_listener.local_addr().unwrap();
+    let rogue_url = format!("http://{rogue_addr}");
+    let rogue_cancel = CancellationToken::new();
+    let rogue_cancel_srv = rogue_cancel.clone();
+    let rogue_task = tokio::spawn(async move {
+        let _ = axum::serve(rogue_listener, rogue_app)
+            .with_graceful_shutdown(async move { rogue_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let (rollback_ok, _, rollback_stderr) = run_hogman(
+        &charlie_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "myfarm",
+            "--registry",
+            &rogue_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !rollback_ok,
+        "sync receiving rolled-back directory dir_seq=4 (< pinned 5) MUST fail closed"
+    );
+    assert!(
+        rollback_stderr.contains("directory rollback detected"),
+        "expected directory rollback diagnostic, got stderr: {rollback_stderr}"
+    );
+
+    // Verify Charlie's ClientStore preserved directory_seq == 5 and did NOT resurrect `photos--myfarm`.
+    let charlie_store_after = ClientStore::open(charlie_dir.clone()).unwrap();
+    let charlie_rec_after = charlie_store_after.get_pen(&gid).unwrap();
+    assert_eq!(charlie_rec_after.directory_seq, 5);
+    assert!(
+        !charlie_rec_after
+            .directory
+            .as_ref()
+            .unwrap()
+            .shares
+            .contains_key("photos--myfarm"),
+        "rolled-back directory MUST NOT resurrect removed share"
+    );
+
+    rogue_cancel.cancel();
+    let _ = rogue_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_offline_init_pen_register_with_admission_voucher_file_and_hostd_config() {
+    let tmp = make_temp_dir("voucher-pen-register");
+    let owner_dir = tmp.join("owner");
+    let owner_stdin_dir = tmp.join("owner-stdin");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    // 1. Offline init prints both `group_id` and `pen` (and `pen_slug`) cleanly for staging scripts!
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "stagepen-k7m2",
+            "--handle",
+            "alice",
+            "--server",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    assert_eq!(init_json["pen"], "stagepen-k7m2");
+    assert_eq!(init_json["pen_slug"], "stagepen-k7m2");
+    assert_eq!(init_json["registry_synced"], false);
+    let gid = GroupId::from_hex(&gid_hex).unwrap();
+
+    // Registering WITHOUT a voucher against a voucher-enforcing registry MUST fail closed (403).
+    let (no_voucher_ok, _, no_voucher_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "stagepen-k7m2",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !no_voucher_ok,
+        "pen register without voucher must fail closed"
+    );
+    assert!(no_voucher_err.contains("403"), "stderr: {no_voucher_err}");
+
+    // 2. Mint signed voucher for (group_id, stagepen-k7m2, free) into a regular file.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let voucher = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid_hex.clone(),
+        pen_slug: "stagepen-k7m2".to_owned(),
+        tier: "free".to_owned(),
+        issued_at: now - 5,
+        expires_at: now + 900,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: "de".repeat(64),
+    };
+    let voucher_path = tmp.join("voucher.json");
+    std::fs::write(&voucher_path, serde_json::to_vec_pretty(&voucher).unwrap()).unwrap();
+
+    // 3. `hogman pen register <slug> --registry <url> --admission-voucher-file <path> --json`
+    let reg_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "stagepen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            voucher_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reg_json["group_id"], gid_hex);
+    assert_eq!(reg_json["pen"], "stagepen-k7m2");
+    assert_eq!(reg_json["pen_slug"], "stagepen-k7m2");
+    assert_eq!(reg_json["registry_synced"], true);
+    assert_eq!(reg_json["has_admission_voucher"], true);
+    assert_eq!(reg_json["dir_seq"], 1);
+
+    // Verify POST /v2/pens captured exact admission_voucher and initial directory was published!
+    assert_eq!(registry.pen_admission_voucher(gid), Some(voucher.clone()));
+    assert!(
+        registry.get_directory_snapshot(&gid).is_some(),
+        "pen register must publish initial SignedDirectorySnapshot"
+    );
+
+    // Verify PenClientRecord persisted admission_voucher and registry_url!
+    let store = ClientStore::open(owner_dir.clone()).unwrap();
+    let rec = store.get_pen(&gid).unwrap();
+    assert_eq!(rec.admission_voucher, Some(voucher.clone()));
+    assert_eq!(
+        rec.registry_url.as_str().trim_end_matches('/'),
+        reg_url.trim_end_matches('/')
+    );
+
+    // 4. Verify `hogman hostd init-config` writes the exact admission_voucher into hostd.json!
+    let hostd_cfg_path = tmp.join("hostd.json");
+    let hostd_key_path = tmp.join("hostd.key");
+    let _hostd_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "hostd",
+            "init-config",
+            "--pen",
+            "stagepen-k7m2",
+            "--out",
+            hostd_cfg_path.to_str().unwrap(),
+            "--key-out",
+            hostd_key_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    let hostd_doc: Value =
+        serde_json::from_slice(&std::fs::read(&hostd_cfg_path).unwrap()).unwrap();
+    let cfg_voucher: SignupAdmissionVoucher =
+        serde_json::from_value(hostd_doc["admission_voucher"].clone()).unwrap();
+    assert_eq!(cfg_voucher, voucher);
+
+    // 5. Verify `--admission-voucher-file -` (stdin) works identically!
+    let init_stdin = run_hogman_json(
+        &owner_stdin_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "paidfarm",
+            "--handle",
+            "alice",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid2_hex = init_stdin["group_id"].as_str().unwrap().to_owned();
+    let gid2 = GroupId::from_hex(&gid2_hex).unwrap();
+    let voucher2 = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid2_hex.clone(),
+        pen_slug: "paidfarm".to_owned(),
+        tier: "paid".to_owned(),
+        issued_at: now - 5,
+        expires_at: now + 900,
+        nonce: "fedcba9876543210fedcba9876543210".to_owned(),
+        signature_hex: "ef".repeat(64),
+    };
+    let voucher2_json = serde_json::to_string(&voucher2).unwrap();
+    let reg2_json = run_hogman_json(
+        &owner_stdin_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "paidfarm",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            "-",
+        ],
+        Some(&voucher2_json),
+    )
+    .await;
+    assert_eq!(reg2_json["plan_tier"], "paid");
+    assert_eq!(registry.pen_admission_voucher(gid2), Some(voucher2));
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_init_and_pen_register_with_claim_code_signup_adopts_free_slug_and_voucher() {
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::Mutex;
+
+    let tmp = make_temp_dir("claim-code-signup");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    // Start loopback mock signup server implementing `POST /api/v2/admit-pen` byte-for-byte
+    // with `deploy/signup/v2_admission.go`.
+    let captured_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_reqs);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let signup_app = Router::new().route(
+        "/api/v2/admit-pen",
+        post(move |Json(req): Json<Value>| {
+            let captured = Arc::clone(&captured_srv);
+            async move {
+                captured.lock().unwrap().push(req.clone());
+                let code = req["code"].as_str().unwrap_or("");
+                let gid = req["group_id"].as_str().unwrap_or("");
+                let base_pen = req["pen"].as_str().unwrap_or("");
+                let _email = req["email"].as_str().unwrap_or("");
+                if code != "PIG-AAAA-BBBB" && code != "PIG-CCCC-DDDD" {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "invalid sign-up code" })),
+                    );
+                }
+                let assigned_pen = format!("{base_pen}-k7m2");
+                let voucher = SignupAdmissionVoucher {
+                    version: "v1".to_owned(),
+                    group_id: gid.to_owned(),
+                    pen_slug: assigned_pen.clone(),
+                    tier: "free".to_owned(),
+                    issued_at: now - 5,
+                    expires_at: now + 900,
+                    nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+                    signature_hex: "aa".repeat(64),
+                };
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "group_id": gid,
+                        "pen": assigned_pen,
+                        "tier": "free",
+                        "vanity": false,
+                        "voucher": voucher,
+                    })),
+                )
+            }
+        }),
+    );
+    let signup_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let signup_addr = signup_listener.local_addr().unwrap();
+    let signup_url = format!("http://{signup_addr}");
+    let signup_cancel = CancellationToken::new();
+    let signup_cancel_srv = signup_cancel.clone();
+    let signup_task = tokio::spawn(async move {
+        let _ = axum::serve(signup_listener, signup_app)
+            .with_graceful_shutdown(async move { signup_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    // 1. `hogman init` with `--claim-code-file` + `--email` + `--signup-url`
+    let init_dir = tmp.join("init-claim");
+    let code_file = tmp.join("claim-code.txt");
+    std::fs::write(&code_file, "PIG-AAAA-BBBB\n").unwrap();
+
+    let init_out = run_hogman_json(
+        &init_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "myhouse",
+            "--handle",
+            "alice",
+            "--server",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "Alice@Example.COM",
+            "--signup-url",
+            &signup_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid1_hex = init_out["group_id"].as_str().unwrap().to_owned();
+    let gid1 = GroupId::from_hex(&gid1_hex).unwrap();
+    assert_eq!(init_out["pen"], "myhouse-k7m2");
+    assert_eq!(init_out["pen_slug"], "myhouse-k7m2");
+    assert_eq!(init_out["registry_synced"], true);
+    assert_eq!(init_out["has_admission_voucher"], true);
+
+    // Verify exact signup request JSON fields and lowercase email normalization!
+    {
+        let reqs = captured_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["code"], "PIG-AAAA-BBBB");
+        assert_eq!(reqs[0]["group_id"], gid1_hex);
+        assert_eq!(reqs[0]["pen"], "myhouse");
+        assert_eq!(reqs[0]["email"], "alice@example.com");
+    }
+
+    // Verify PenSlugBinding was signed for the server-assigned `myhouse-k7m2` and
+    // POST /v2/pens received the exact signed voucher!
+    let store1 = ClientStore::open(init_dir.clone()).unwrap();
+    let rec1 = store1.get_pen(&gid1).unwrap();
+    assert_eq!(rec1.pen_slug, "myhouse-k7m2");
+    let binding1 = rec1
+        .pen_slug_binding
+        .as_ref()
+        .expect("pen_slug_binding signed");
+    assert_eq!(binding1.pen_slug, "myhouse-k7m2");
+    let reg_state1 = registry.authority_state(gid1).unwrap();
+    reg_state1
+        .verify_pen_slug_binding(binding1)
+        .expect("PenSlugBinding must verify against Layer-0 AuthorityState");
+    let reg_voucher1 = registry
+        .pen_admission_voucher(gid1)
+        .expect("registry captured admission_voucher");
+    assert_eq!(reg_voucher1.pen_slug, "myhouse-k7m2");
+    assert_eq!(reg_voucher1.group_id, gid1_hex);
+    assert_eq!(rec1.admission_voucher, Some(reg_voucher1));
+
+    // 2. `hogman init --offline` -> `hogman pen register --claim-code-stdin` adopts server-assigned
+    //    `<base>-<4char>` slug, re-signs `PenSlugBinding`, and publishes updated `DirectorySnapshot`!
+    let reg_dir = tmp.join("offline-then-claim");
+    let off_out = run_hogman_json(
+        &reg_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "cabin",
+            "--handle",
+            "bob",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid2_hex = off_out["group_id"].as_str().unwrap().to_owned();
+    let gid2 = GroupId::from_hex(&gid2_hex).unwrap();
+
+    let reg_out = run_hogman_json(
+        &reg_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "cabin",
+            "--registry",
+            reg_url,
+            "--claim-code-stdin",
+            "--email",
+            "bob@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        Some("PIG-CCCC-DDDD\n"),
+    )
+    .await;
+    assert_eq!(reg_out["pen"], "cabin-k7m2");
+    assert_eq!(reg_out["pen_slug"], "cabin-k7m2");
+    assert_eq!(reg_out["has_admission_voucher"], true);
+
+    let store2 = ClientStore::open(reg_dir.clone()).unwrap();
+    let rec2 = store2.get_pen(&gid2).unwrap();
+    assert_eq!(rec2.pen_slug, "cabin-k7m2");
+    let binding2 = rec2.pen_slug_binding.as_ref().expect("re-signed binding");
+    assert_eq!(binding2.pen_slug, "cabin-k7m2");
+    registry
+        .authority_state(gid2)
+        .unwrap()
+        .verify_pen_slug_binding(binding2)
+        .expect("re-signed PenSlugBinding verifies");
+    assert_eq!(
+        registry.pen_admission_voucher(gid2).unwrap().pen_slug,
+        "cabin-k7m2"
+    );
+
+    signup_cancel.cancel();
+    let _ = signup_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_admission_voucher_and_claim_code_fail_closed_on_mismatch_symlink_and_oversized() {
+    let tmp = make_temp_dir("voucher-fail-closed");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "guardpen-k7m2",
+            "--handle",
+            "alice",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let gid_hex = init_json["group_id"].as_str().unwrap().to_owned();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let valid_voucher = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid_hex,
+        pen_slug: "guardpen-k7m2".to_owned(),
+        tier: "free".to_owned(),
+        issued_at: now - 5,
+        expires_at: now + 900,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: "bb".repeat(64),
+    };
+
+    // 1. Mismatched group_id fails closed BEFORE touching registry.
+    let mut wrong_gid = valid_voucher.clone();
+    wrong_gid.group_id = "99".repeat(32);
+    let wrong_gid_path = tmp.join("wrong-gid.json");
+    std::fs::write(&wrong_gid_path, serde_json::to_vec(&wrong_gid).unwrap()).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            wrong_gid_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "mismatched voucher group_id MUST fail closed");
+    assert!(err.contains("group_id"), "stderr: {err}");
+
+    // 2. Mismatched pen_slug fails closed.
+    let mut wrong_slug = valid_voucher.clone();
+    wrong_slug.pen_slug = "otherpen-k7m2".to_owned();
+    let wrong_slug_path = tmp.join("wrong-slug.json");
+    std::fs::write(&wrong_slug_path, serde_json::to_vec(&wrong_slug).unwrap()).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            wrong_slug_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "mismatched voucher pen_slug MUST fail closed");
+    assert!(err.contains("pen_slug"), "stderr: {err}");
+
+    // 3. Symlinked voucher file fails closed (O_NOFOLLOW).
+    let real_voucher_path = tmp.join("real-voucher.json");
+    std::fs::write(
+        &real_voucher_path,
+        serde_json::to_vec(&valid_voucher).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let sym_voucher_path = tmp.join("sym-voucher.json");
+        std::os::unix::fs::symlink(&real_voucher_path, &sym_voucher_path).unwrap();
+        let (ok, _, err) = run_hogman(
+            &owner_dir,
+            &[
+                "--allow-insecure-http",
+                "pen",
+                "register",
+                "guardpen-k7m2",
+                "--registry",
+                reg_url,
+                "--admission-voucher-file",
+                sym_voucher_path.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await;
+        assert!(
+            !ok,
+            "symlinked voucher file MUST fail closed via O_NOFOLLOW"
+        );
+        assert!(
+            err.contains("O_NOFOLLOW") || err.contains("symlink"),
+            "stderr: {err}"
+        );
+    }
+
+    // 4. Oversized (> 16 KiB) voucher file fails closed.
+    let big_voucher_path = tmp.join("big-voucher.json");
+    std::fs::write(&big_voucher_path, vec![b' '; 16 * 1024 + 1]).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--admission-voucher-file",
+            big_voucher_path.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "oversized (>16 KiB) voucher file MUST fail closed");
+    assert!(
+        err.contains("size") || err.contains("limit"),
+        "stderr: {err}"
+    );
+
+    // 5. Symlinked & oversized (> 256 B) claim-code files fail closed.
+    let big_code_path = tmp.join("big-code.txt");
+    std::fs::write(&big_code_path, "A".repeat(257)).unwrap();
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            big_code_path.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            "http://127.0.0.1:9",
+        ],
+        None,
+    )
+    .await;
+    assert!(!ok, "oversized (>256 B) claim-code file MUST fail closed");
+    assert!(
+        err.contains("size") || err.contains("limit"),
+        "stderr: {err}"
+    );
+
+    #[cfg(unix)]
+    {
+        let real_code = tmp.join("real-code.txt");
+        std::fs::write(&real_code, "PIG-AAAA-BBBB\n").unwrap();
+        let sym_code = tmp.join("sym-code.txt");
+        std::os::unix::fs::symlink(&real_code, &sym_code).unwrap();
+        let (ok, _, err) = run_hogman(
+            &owner_dir,
+            &[
+                "--allow-insecure-http",
+                "pen",
+                "register",
+                "guardpen-k7m2",
+                "--registry",
+                reg_url,
+                "--claim-code-file",
+                sym_code.to_str().unwrap(),
+                "--email",
+                "alice@example.com",
+                "--signup-url",
+                "http://127.0.0.1:9",
+            ],
+            None,
+        )
+        .await;
+        assert!(
+            !ok,
+            "symlinked claim-code file MUST fail closed via O_NOFOLLOW"
+        );
+        assert!(
+            err.contains("O_NOFOLLOW") || err.contains("symlink"),
+            "stderr: {err}"
+        );
+    }
+
+    // 6. Redirect (302) from signup server fails closed without following redirects!
+    let redir_app = axum::Router::new().route(
+        "/api/v2/admit-pen",
+        axum::routing::post(|| async {
+            (
+                StatusCode::FOUND,
+                [(header::LOCATION, "http://127.0.0.1:9/evil")],
+            )
+        }),
+    );
+    let redir_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_url = format!("http://{redir_addr}");
+    let redir_cancel = CancellationToken::new();
+    let redir_cancel_srv = redir_cancel.clone();
+    let redir_task = tokio::spawn(async move {
+        let _ = axum::serve(redir_listener, redir_app)
+            .with_graceful_shutdown(async move { redir_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let (ok, _, err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "guardpen-k7m2",
+            "--registry",
+            reg_url,
+            "--claim-code-stdin",
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &redir_url,
+        ],
+        Some("PIG-AAAA-BBBB\n"),
+    )
+    .await;
+    assert!(!ok, "redirect from /api/v2/admit-pen MUST fail closed");
+    assert!(err.contains("redirect"), "stderr: {err}");
+
+    redir_cancel.cancel();
+    let _ = redir_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_v2_init_saves_voucher_before_create_pen_and_pen_register_resumes_without_resending_claim_code()
+ {
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = make_temp_dir("v2-init-resume");
+    let owner_dir = tmp.join("owner");
+    let registry = MockRegistry::start().await;
+    registry.set_require_admission_voucher(true);
+    // Simulate transient 503 outage on POST /v2/pens during `hogman init`.
+    registry.set_create_pen_status(Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "registry temporarily unavailable".to_owned(),
+    )));
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    let redeem_count = Arc::new(AtomicUsize::new(0));
+    let redeem_srv = Arc::clone(&redeem_count);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let signup_app = Router::new().route(
+        "/api/v2/admit-pen",
+        post(move |Json(req): Json<Value>| {
+            let counter = Arc::clone(&redeem_srv);
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n > 0 {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({ "error": "claim code already redeemed" })),
+                    );
+                }
+                let gid = req["group_id"].as_str().unwrap_or("");
+                let base_pen = req["pen"].as_str().unwrap_or("");
+                let assigned_pen = format!("{base_pen}-k7m2");
+                let voucher = SignupAdmissionVoucher {
+                    version: "v1".to_owned(),
+                    group_id: gid.to_owned(),
+                    pen_slug: assigned_pen.clone(),
+                    tier: "free".to_owned(),
+                    issued_at: now - 5,
+                    expires_at: now + 900,
+                    nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+                    signature_hex: "cc".repeat(64),
+                };
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "group_id": gid,
+                        "pen": assigned_pen,
+                        "tier": "free",
+                        "voucher": voucher,
+                    })),
+                )
+            }
+        }),
+    );
+    let signup_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let signup_addr = signup_listener.local_addr().unwrap();
+    let signup_url = format!("http://{signup_addr}");
+    let signup_cancel = CancellationToken::new();
+    let signup_cancel_srv = signup_cancel.clone();
+    let signup_task = tokio::spawn(async move {
+        let _ = axum::serve(signup_listener, signup_app)
+            .with_graceful_shutdown(async move { signup_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    let code_file = tmp.join("code.txt");
+    std::fs::write(&code_file, "PIG-ONCE-0001\n").unwrap();
+
+    // 1. `hogman init` redeems the single-use code (count=1), persists the adopted slug + voucher
+    //    + pending Genesis (seq=1) locally, then fails when POST /v2/pens returns 503.
+    let (init_ok, _, init_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "recoverme",
+            "--handle",
+            "alice",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    assert!(!init_ok, "init must report POST /v2/pens 503 failure");
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        1,
+        "signup /api/v2/admit-pen must have been called exactly once"
+    );
+    assert!(
+        init_err.contains("hogman pen register recoverme-k7m2"),
+        "error must include exact retry command with adopted slug: {init_err}"
+    );
+
+    // Verify local ClientStore durably persisted adopted slug, voucher, binding, and pending op 1!
+    let store_after_fail = ClientStore::open(owner_dir.clone()).unwrap();
+    let saved_rec = store_after_fail
+        .find_by_slug("recoverme-k7m2")
+        .expect("adopted free slug must be persisted locally before POST /v2/pens");
+    let gid = saved_rec.group_id;
+    let saved_voucher = saved_rec
+        .admission_voucher
+        .clone()
+        .expect("admission voucher must be persisted locally before POST /v2/pens");
+    assert_eq!(saved_voucher.pen_slug, "recoverme-k7m2");
+    assert_eq!(
+        saved_rec
+            .pen_slug_binding
+            .as_ref()
+            .map(|b| b.pen_slug.as_str()),
+        Some("recoverme-k7m2")
+    );
+    assert!(
+        store_after_fail.load_pending_op(&gid, 1).unwrap().is_some(),
+        "pending Genesis seq=1 must remain persisted on POST /v2/pens failure"
+    );
+
+    // 2. Registry recovers for POST /v2/pens, but PUT /directory hits a transient 503.
+    registry.set_create_pen_status(None);
+    registry.set_put_directory_status(Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "directory temporarily unavailable".to_owned(),
+    )));
+
+    // Passing a claim code while an unexpired saved voucher is present MUST fail closed
+    // WITHOUT calling signup a second time!
+    let (dup_code_ok, _, dup_code_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "recoverme-k7m2",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !dup_code_ok,
+        "must refuse spending a second claim code when unexpired voucher exists"
+    );
+    assert!(
+        dup_code_err.contains("unexpired saved admission voucher"),
+        "stderr: {dup_code_err}"
+    );
+    assert_eq!(redeem_count.load(Ordering::SeqCst), 1);
+
+    // Retry WITHOUT any claim code: POST /v2/pens lands Genesis, clears pending op 1,
+    // and then PUT /directory fails 503.
+    let (dir_fail_ok, _, dir_fail_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "recoverme-k7m2",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(!dir_fail_ok, "must surface PUT /directory 503 failure");
+    assert!(
+        dir_fail_err.contains("hogman pen register recoverme-k7m2"),
+        "stderr: {dir_fail_err}"
+    );
+    assert_eq!(redeem_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        registry.pen_admission_voucher(gid),
+        Some(saved_voucher.clone())
+    );
+    assert!(registry.get_directory_snapshot(&gid).is_none());
+
+    // 3. Clear PUT /directory fault and retry `hogman pen register recoverme-k7m2` (still NO
+    //    claim code!): resumes cleanly, skips duplicate POST /v2/pens, publishes directory!
+    registry.set_put_directory_status(None);
+    let reg_out = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "register",
+            "recoverme-k7m2",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(reg_out["group_id"], gid.to_hex());
+    assert_eq!(reg_out["pen"], "recoverme-k7m2");
+    assert_eq!(reg_out["pen_slug"], "recoverme-k7m2");
+    assert_eq!(reg_out["registry_synced"], true);
+    assert_eq!(reg_out["has_admission_voucher"], true);
+    assert_eq!(reg_out["dir_seq"], 1);
+    assert!(
+        registry.get_directory_snapshot(&gid).is_some(),
+        "resumed pen register must publish initial SignedDirectorySnapshot"
+    );
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        1,
+        "signup /api/v2/admit-pen MUST NEVER be called a second time across retries"
+    );
+
+    signup_cancel.cancel();
+    let _ = signup_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_v2_pen_register_with_claim_code_never_calls_signup_when_pen_already_exists_or_registry_down()
+ {
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = make_temp_dir("v2-no-burn-existing");
+    let owner_dir = tmp.join("owner");
+    let offline_dir = tmp.join("offline");
+    let registry = MockRegistry::start().await;
+    let reg_url_owned = registry.url_str();
+    let reg_url = reg_url_owned.as_str();
+
+    let redeem_count = Arc::new(AtomicUsize::new(0));
+    let redeem_srv = Arc::clone(&redeem_count);
+    let signup_app = Router::new().route(
+        "/api/v2/admit-pen",
+        post(move |Json(_req): Json<Value>| {
+            let counter = Arc::clone(&redeem_srv);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "should never be called" })),
+                )
+            }
+        }),
+    );
+    let signup_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let signup_addr = signup_listener.local_addr().unwrap();
+    let signup_url = format!("http://{signup_addr}");
+    let signup_cancel = CancellationToken::new();
+    let signup_cancel_srv = signup_cancel.clone();
+    let signup_task = tokio::spawn(async move {
+        let _ = axum::serve(signup_listener, signup_app)
+            .with_graceful_shutdown(async move { signup_cancel_srv.cancelled().await })
+            .await;
+    });
+
+    // 1. Initialize and register `alreadyreg` on the mock registry first (no voucher).
+    let init_json = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "alreadyreg",
+            "--handle",
+            "alice",
+            "--registry",
+            reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(init_json["registry_synced"], true);
+
+    let code_file = tmp.join("unspent-code.txt");
+    std::fs::write(&code_file, "PIG-KEEP-SAFE\n").unwrap();
+
+    // Attempting `hogman pen register alreadyreg --claim-code-file ...` MUST detect that the
+    // pen already exists on target_registry and bail with 0 calls to /api/v2/admit-pen!
+    let (ok_existing, _, err_existing) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "alreadyreg",
+            "--registry",
+            reg_url,
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !ok_existing,
+        "pen register with claim code must fail for already-registered pen"
+    );
+    assert!(
+        err_existing.contains("already registered"),
+        "expected already-registered refusal, got stderr: {err_existing}"
+    );
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        0,
+        "/api/v2/admit-pen MUST NEVER be called when pen already exists on registry"
+    );
+
+    // 2. When target_registry is down/unreachable, `pen register --claim-code-file` MUST also
+    //    bail BEFORE calling /api/v2/admit-pen (0 redemptions)!
+    let _off_json = run_hogman_json(
+        &offline_dir,
+        &[
+            "--json",
+            "init",
+            "--offline",
+            "--pen",
+            "regdown",
+            "--handle",
+            "alice",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+        None,
+    )
+    .await;
+    let (ok_down, _, err_down) = run_hogman(
+        &offline_dir,
+        &[
+            "--allow-insecure-http",
+            "pen",
+            "register",
+            "regdown",
+            "--registry",
+            "http://127.0.0.1:9",
+            "--claim-code-file",
+            code_file.to_str().unwrap(),
+            "--email",
+            "alice@example.com",
+            "--signup-url",
+            &signup_url,
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !ok_down,
+        "pen register with claim code must fail when registry is unreachable"
+    );
+    assert!(
+        err_down.contains("before spending claim code"),
+        "expected preflight failure before spending code, got stderr: {err_down}"
+    );
+    assert_eq!(
+        redeem_count.load(Ordering::SeqCst),
+        0,
+        "/api/v2/admit-pen MUST NEVER be called when target_registry is unreachable"
+    );
+
+    signup_cancel.cancel();
+    let _ = signup_task.await;
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}

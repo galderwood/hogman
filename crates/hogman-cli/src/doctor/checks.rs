@@ -146,25 +146,60 @@ fn check_daemon_socket(sock_path: &std::path::Path, checks: &mut Vec<DoctorCheck
             }),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        checks.push(non_unix_daemon_socket_check(sock_path));
+        checks.push(windows_daemon_socket_check(sock_path));
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        checks.push(format_windows_daemon_socket_check(
+            &sock_path.display().to_string(),
+            Err("local daemon IPC is unsupported on this platform".to_owned()),
+        ));
     }
 }
 
+#[cfg(windows)]
+fn windows_daemon_socket_check(sock_path: &std::path::Path) -> DoctorCheck {
+    let pipe_display = sock_path.display().to_string();
+    let probe = match sock_path.to_str() {
+        Some(pipe_name) => hogman_win_proc::probe_windows_pipe_security(pipe_name)
+            .map_err(|err| err.to_string()),
+        None => Err("Windows daemon pipe path is not valid UTF-8".to_owned()),
+    };
+    format_windows_daemon_socket_check(&pipe_display, probe)
+}
+
+/// Formats the `daemon_socket` doctor check result from a Windows named-pipe security probe
+/// (pure helper compiled on all targets for cross-platform unit testing).
 #[cfg(any(not(unix), test))]
-pub(super) fn non_unix_daemon_socket_check(sock_path: &std::path::Path) -> DoctorCheck {
-    DoctorCheck {
-        name: "daemon_socket".to_string(),
-        status: CheckStatus::Warn,
-        detail: format!(
-            "Windows local daemon IPC is not yet implemented (configured path: {})",
-            sock_path.display()
-        ),
-        remediation: Some(
-            "Windows local daemon IPC is not yet implemented; verify the daemon directly with `hogman status` or `hogman service status`."
-                .to_string(),
-        ),
+pub(super) fn format_windows_daemon_socket_check(
+    pipe_name: &str,
+    probe: Result<bool, String>,
+) -> DoctorCheck {
+    match probe {
+        Ok(true) => DoctorCheck {
+            name: "daemon_socket".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!("owner-verified Windows named pipe active at {pipe_name}"),
+            remediation: None,
+        },
+        Ok(false) => DoctorCheck {
+            name: "daemon_socket".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "Windows daemon named pipe not found at {pipe_name} (daemon not running)"
+            ),
+            remediation: Some("Start `hogman daemon` or `hogman service start`.".to_string()),
+        },
+        Err(err) => DoctorCheck {
+            name: "daemon_socket".to_string(),
+            status: CheckStatus::Warn,
+            detail: err,
+            remediation: Some(
+                "Inspect the Windows named pipe owner/ACL or restart `hogman daemon`.".to_string(),
+            ),
+        },
     }
 }
 

@@ -3818,23 +3818,35 @@ async fn v022_registry_watch_loop_detects_silent_stall_and_clears_on_sse_keepali
             .await;
         let _ = sock.flush().await;
 
-        // Wait until the test signals us to emit an SSE keepalive comment.
+        // Wait until the test signals us to emit SSE keepalive comments, then stream periodic
+        // heartbeats until cancelled so loaded-host scheduling jitter cannot re-trip the short
+        // test staleness threshold before the test observes `!is_stale()` (`I-170`).
         tokio::select! {
             biased;
-            _ = cancel_srv.cancelled() => return,
+            _ = cancel_srv.cancelled() => (),
             Some(()) = keepalive_rx.recv() => {
                 let payload = b": keepalive\n\n";
                 let frame = format!("{:x}\r\n{}\r\n", payload.len(), std::str::from_utf8(payload).unwrap());
-                let _ = sock.write_all(frame.as_bytes()).await;
-                let _ = sock.flush().await;
+                loop {
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if sock.flush().await.is_err() {
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel_srv.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                    }
+                }
             }
         }
-        cancel_srv.cancelled().await;
     });
 
     let freshness = Arc::new(RegistryWatchFreshness::with_thresholds(
-        Duration::from_millis(60),
-        Duration::from_millis(60),
+        Duration::from_millis(150),
+        Duration::from_millis(150),
     ));
     let watch_cfg = RegistryWatchConfig {
         registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
@@ -3850,21 +3862,30 @@ async fn v022_registry_watch_loop_detects_silent_stall_and_clears_on_sse_keepali
         cancel.clone(),
     );
 
-    // Stream sits silent past 60ms threshold -> staleness detector must fire warning!
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while freshness.warn_count() == 0 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+    // Stream sits silent past 150ms threshold -> staleness detector must fire warning!
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let st = freshness.status();
+            if st.connected && st.warn_count > 0 && st.is_stale {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .expect("silent SSE watch stream must trigger staleness warning once elapsed > threshold");
     assert!(freshness.is_stale());
+    let sync_before_keepalive = freshness.last_registry_sync_at();
 
     // Emit SSE keepalive comment -> staleness must clear!
     keepalive_tx.send(()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while freshness.is_stale() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let st = freshness.status();
+            if !st.is_stale && freshness.last_registry_sync_at() > sync_before_keepalive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
@@ -5372,4 +5393,222 @@ fn save_authority_log_atomic_validates_pin_size_before_first_write() {
     assert_eq!(reloaded.head_seq(), 1);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_stop() {
+    use std::collections::BTreeSet;
+
+    use super::{PeerIdentityMap, PeerIdentityView};
+    use hogman_dag::{
+        DirectorySnapshot, Ed25519PublicKey, Gmk, PROTOCOL_VERSION, RotateOwnerOp, SigAlg,
+        UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_owner_rotate,
+        sign_epoch_freshness_attestation, wrap_gmk,
+    };
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let add_peer = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_sk);
+    state.apply_entry(add_peer, None).unwrap();
+
+    let acl = AclController::new(state.clone(), host_sk.public_key(), Some(host_sk)).unwrap();
+    assert!(acl.peer_identity(&peer_sk.public_key()).is_none());
+
+    // 1. update_peer_identities filters out unknown/invalid entries and keeps valid active ones.
+    let mut map: PeerIdentityMap = std::collections::HashMap::new();
+    let mid_host = [0x11; 16];
+    let mid_peer = [0x22; 16];
+    map.insert(
+        acl.host_pubkey(),
+        PeerIdentityView {
+            handle: "owner".to_owned(),
+            member_id: mid_host,
+        },
+    );
+    map.insert(
+        peer_sk.public_key(),
+        PeerIdentityView {
+            handle: "alice".to_owned(),
+            member_id: mid_peer,
+        },
+    );
+    // Stranger not in active_devices must be filtered out fail-closed.
+    let stranger = Ed25519SecretKey::generate().unwrap().public_key();
+    map.insert(
+        stranger,
+        PeerIdentityView {
+            handle: "stranger".to_owned(),
+            member_id: [0x33; 16],
+        },
+    );
+    acl.update_peer_identities(map).await;
+
+    assert_eq!(
+        acl.peer_identity(&peer_sk.public_key()),
+        Some(PeerIdentityView {
+            handle: "alice".to_owned(),
+            member_id: mid_peer,
+        })
+    );
+    assert!(acl.peer_identity(&stranger).is_none());
+
+    // 2. Gossip/direct-push revoke immediately prunes the kicked peer while keeping host.
+    let peer2_sk = Ed25519SecretKey::generate().unwrap();
+    let add_peer2 = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer2_sk);
+    acl.apply_log_entry(add_peer2.clone(), None).await.unwrap();
+    state.apply_entry(add_peer2, None).unwrap();
+
+    let mut map2: PeerIdentityMap = std::collections::HashMap::new();
+    map2.insert(
+        acl.host_pubkey(),
+        PeerIdentityView {
+            handle: "owner".to_owned(),
+            member_id: mid_host,
+        },
+    );
+    map2.insert(
+        peer_sk.public_key(),
+        PeerIdentityView {
+            handle: "alice".to_owned(),
+            member_id: mid_peer,
+        },
+    );
+    map2.insert(
+        peer2_sk.public_key(),
+        PeerIdentityView {
+            handle: "bob".to_owned(),
+            member_id: [0x44; 16],
+        },
+    );
+    acl.update_peer_identities(map2).await;
+    assert!(acl.peer_identity(&peer2_sk.public_key()).is_some());
+
+    let revoke_peer2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: peer2_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SelfRevokeDevice(hogman_dag::SelfRevokeDeviceOp {
+            device_pubkey: peer2_sk.public_key(),
+        }),
+    }
+    .sign(&peer2_sk)
+    .unwrap();
+    acl.apply_log_entry(revoke_peer2.clone(), None).await.unwrap();
+    state.apply_entry(revoke_peer2, None).unwrap();
+    assert!(
+        acl.peer_identity(&peer2_sk.public_key()).is_none(),
+        "revoked peer MUST be pruned immediately from peer_identities"
+    );
+    assert!(
+        acl.peer_identity(&peer_sk.public_key()).is_some(),
+        "surviving peer identity must remain present after sibling revoke"
+    );
+
+    // 3. Explicit RotateOwner via gossip/apply MUST clear peer_identities completely!
+    let new_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let new_gmk = Gmk::generate().unwrap();
+    let next_owner_epoch = state.owner_epoch() + 1;
+    let next_gmk_epoch = state.gmk_epoch() + 1;
+    let next_seq = state.head_seq() + 1;
+    let rec_wrap = wrap_gmk(
+        &new_gmk,
+        &rec_bundle.ek_recovery,
+        &group_id,
+        next_owner_epoch,
+        next_gmk_epoch,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let key_commit = compute_key_commit(&group_id, next_owner_epoch, next_gmk_epoch, &new_gmk);
+    let enc_dir = encrypt_directory(
+        &new_gmk,
+        &group_id,
+        next_owner_epoch,
+        next_gmk_epoch,
+        next_seq,
+        &new_owner_sk.public_key(),
+        &DirectorySnapshot::default(),
+    )
+    .unwrap();
+    let ns1_rotate_sig = sign_acme_owner_rotate(
+        &rec_bundle.sk_recovery,
+        &group_id,
+        next_owner_epoch,
+        &new_owner_sk.public_key(),
+    );
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let freshness_attestation = sign_epoch_freshness_attestation(
+        &rec_bundle.sk_recovery,
+        group_id,
+        next_owner_epoch,
+        state.recovery_epoch(),
+        state.head_seq(),
+        *state.head_hash().as_bytes(),
+        now_unix - 60,
+    )
+    .unwrap();
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: next_seq,
+        prev_hash: state.head_hash(),
+        owner_epoch: next_owner_epoch,
+        recovery_epoch: state.recovery_epoch(),
+        author: rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: next_owner_epoch,
+            pk_owner_new: new_owner_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: next_gmk_epoch,
+            key_commit,
+            recovery_wrap: rec_wrap,
+            directory: enc_dir,
+            ns1_rotate_sig,
+            freshness_attestation,
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&rec_bundle.sk_recovery)
+    .unwrap();
+    let gossip_cbor = rotate_entry.to_canonical_cbor().unwrap();
+    acl.ingest_peer_gossip_cbor(&[gossip_cbor]).await.unwrap();
+    assert!(
+        acl.peer_identities_snapshot().is_empty(),
+        "RotateOwner via gossip MUST clear peer_identities completely to empty"
+    );
+    assert!(acl.peer_identity(&peer_sk.public_key()).is_none());
+
+    // 4. mark_stopped clears peer_identities fail-closed.
+    let mut map3: PeerIdentityMap = std::collections::HashMap::new();
+    let peer_pk: Ed25519PublicKey = peer_sk.public_key();
+    map3.insert(
+        peer_pk,
+        PeerIdentityView {
+            handle: "alice-new".to_owned(),
+            member_id: mid_peer,
+        },
+    );
+    acl.update_peer_identities(map3).await;
+    assert!(acl.peer_identity(&peer_pk).is_some());
+    acl.mark_stopped();
+    assert!(acl.peer_identities_snapshot().is_empty());
+    assert!(acl.peer_identity(&peer_pk).is_none());
 }

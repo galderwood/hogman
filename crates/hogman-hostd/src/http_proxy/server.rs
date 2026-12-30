@@ -39,14 +39,12 @@ use crate::acl::{
 };
 use crate::config::{
     DEFAULT_HTTP_HEADER_TIMEOUT, DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER,
-    DEFAULT_TLS_HANDSHAKE_TIMEOUT, FolderRootIdentity, SetCookieGuardMode, ShareConfig,
-    UpstreamTarget,
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, FolderRootIdentity, ShareConfig, UpstreamTarget,
 };
 use crate::folder::{ConfinedFolderServer, HostdBody};
 use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
 use crate::ssrf::{
-    DEFAULT_UPSTREAM_DIAL_TIMEOUT, DialGuard, IdentityHeaderConfig, UpstreamPolicy,
-    is_configured_loopback_host,
+    DEFAULT_UPSTREAM_DIAL_TIMEOUT, DialGuard, UpstreamPolicy, is_configured_loopback_host,
 };
 use crate::{HostdError, Result};
 
@@ -118,13 +116,12 @@ pub(super) enum PreparedBackend {
 /// Used by [`HttpProxyServer::commit_prepared_shares`] to carry over `Arc<ShareRoute>`
 /// (preserving `route_cancel`, concurrency permits, and `ConfinedFolderServer`) on no-op
 /// reloads while invalidating and cancelling `prev_route.route_cancel` whenever ANY field
-/// changes — including `direct_only`, policy flags, on-disk CA PEM bytes, or Unix folder
-/// `(dev, ino)` identity after delete-and-recreate at the same path.
+/// changes — including `direct_only`, policy flags, TLS pin, or Unix folder `(dev, ino)`
+/// identity after delete-and-recreate at the same path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShareRouteKey {
     pub(crate) share: ShareConfig,
     pub(crate) upstream_policy: UpstreamPolicy,
-    pub(crate) upstream_ca_pem_hash: Option<[u8; 32]>,
     pub(crate) max_requests_per_share: usize,
     pub(crate) folder_root_identity: Option<FolderRootIdentity>,
 }
@@ -135,10 +132,11 @@ pub(super) struct ShareRoute {
     pub(super) scope: AclScope,
     pub(super) backend: PreparedBackend,
     pub(super) upstream_policy: UpstreamPolicy,
-    pub(super) identity_headers: IdentityHeaderConfig,
-    pub(super) set_cookie_guard: SetCookieGuardMode,
+    /// Opinionated `v0.2.15` web identity injection: `true` automatically for loopback
+    /// HTTP/HTTPS (`is_configured_loopback_host`) and `UnixSocket` upstreams; `false` for
+    /// LAN IP upstreams and static folders.
+    pub(super) inject_identity_headers: bool,
     pub(super) direct_only: bool,
-    pub(super) forwarded_headers: bool,
     pub(crate) route_cancel: CancellationToken,
     pub(super) concurrency: Arc<Semaphore>,
 }
@@ -336,55 +334,46 @@ impl HttpProxyServer {
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
         let scope = AclScope::from(&share.scope);
 
-        let (backend, upstream_ca_pem_hash, folder_root_identity) = match &share.target {
-            UpstreamTarget::Http { url, upstream_host } => {
+        let (backend, inject_identity_headers, folder_root_identity) = match &share.target {
+            UpstreamTarget::Http { url } => {
                 let (host, port, default_host_hdr) = extract_url_host_port(url, 80)?;
                 let allow_loopback_target = is_configured_loopback_host(&host);
                 (
                     PreparedBackend::Http {
                         host,
                         port,
-                        upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
+                        upstream_host_header: default_host_hdr,
                         allow_loopback_target,
                     },
-                    None,
+                    allow_loopback_target,
                     None,
                 )
             }
-            UpstreamTarget::Https {
-                url,
-                upstream_host,
-                upstream_ca_pem,
-                upstream_cert_sha256,
-                upstream_server_name,
-            } => {
+            UpstreamTarget::Https { url, tls_pin } => {
                 let (host, port, default_host_hdr) = extract_url_host_port(url, 443)?;
                 let allow_loopback_target = is_configured_loopback_host(&host);
-                let tls_name_str = upstream_server_name.as_deref().unwrap_or(&host);
-                let server_name = ServerName::try_from(tls_name_str.to_owned()).map_err(|_| {
-                    HostdError::Config(format!("invalid upstream TLS server name {tls_name_str:?}"))
+                let server_name = ServerName::try_from(host.clone()).map_err(|_| {
+                    HostdError::Config(format!("invalid upstream TLS server name {host:?}"))
                 })?;
-                let (tls_connector, ca_pem_hash) = build_upstream_tls_connector(
-                    upstream_ca_pem.as_deref(),
-                    upstream_cert_sha256.as_deref(),
+                let tls_connector = build_upstream_tls_connector(
+                    tls_pin.as_deref(),
                     &self.default_upstream_roots,
                 )?;
                 (
                     PreparedBackend::Https {
                         host,
                         port,
-                        upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
+                        upstream_host_header: default_host_hdr,
                         server_name,
                         tls_connector,
                         allow_loopback_target,
                     },
-                    ca_pem_hash,
+                    allow_loopback_target,
                     None,
                 )
             }
             UpstreamTarget::UnixSocket {
                 path,
-                upstream_host,
                 access_mode,
                 peer_cred_policy,
             } => {
@@ -393,36 +382,22 @@ impl HttpProxyServer {
                 (
                     PreparedBackend::UnixSocket {
                         path: path.clone(),
-                        upstream_host_header: upstream_host.clone().unwrap_or_else(|| fqdn.clone()),
+                        upstream_host_header: fqdn.clone(),
                         access_mode: *access_mode,
                         peer_cred_policy: *peer_cred_policy,
                     },
-                    None,
+                    true,
                     None,
                 )
             }
-            UpstreamTarget::StaticFolder {
-                root_dir,
-                allow_directory_listing,
-                download_only,
-                trusted_site,
-            } => {
-                let folder = ConfinedFolderServer::open_with_options(
-                    root_dir,
-                    *allow_directory_listing,
-                    *download_only,
-                    *trusted_site,
-                    folder_policy,
-                )?;
+            UpstreamTarget::StaticFolder { root_dir } => {
+                let folder = ConfinedFolderServer::open_with_policy(root_dir, folder_policy)?;
                 let root_identity = folder.root_identity();
                 (
                     PreparedBackend::StaticFolder(Arc::new(folder)),
-                    None,
+                    false,
                     Some(root_identity),
                 )
-            }
-            UpstreamTarget::Game { .. } => {
-                return Ok(None);
             }
         };
 
@@ -431,7 +406,6 @@ impl HttpProxyServer {
         let route_key = ShareRouteKey {
             share: normalized_share,
             upstream_policy,
-            upstream_ca_pem_hash,
             max_requests_per_share: self.config.max_requests_per_share,
             folder_root_identity,
         };
@@ -442,10 +416,8 @@ impl HttpProxyServer {
             scope,
             backend,
             upstream_policy,
-            identity_headers: share.identity_headers,
-            set_cookie_guard: share.set_cookie_guard,
+            inject_identity_headers,
             direct_only: share.direct_only,
-            forwarded_headers: share.forwarded_headers,
             route_cancel: CancellationToken::new(),
             concurrency: Arc::new(Semaphore::new(self.config.max_requests_per_share)),
         });
@@ -1295,11 +1267,7 @@ impl HttpProxyServer {
                     )
                     .await;
                 // Folder server never sets cookies; enforce hardening as defense-in-depth.
-                let _ = enforce_set_cookie_guard(
-                    resp.headers_mut(),
-                    &route.fqdn,
-                    SetCookieGuardMode::Strip,
-                );
+                let _ = enforce_set_cookie_guard(resp.headers_mut(), &route.fqdn);
                 harden_response_headers(resp.headers_mut());
                 resp
             }

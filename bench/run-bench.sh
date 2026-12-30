@@ -1050,11 +1050,11 @@ setup_hogman() {
   wait_hogman_daemon_ready "$NS_HOST" "$host_state"
   wait_hogman_daemon_ready "$NS_CLIENT" "$client_state"
 
-  # 8. Publish game share, web share, and persistent ALPN_STREAM listeners on host.
+  # 8. Publish UDP+TCP listener, web share, and persistent TCP listeners on host.
   ip netns exec "$NS_HOST" env \
     HOGMAN_STATE_DIR="$host_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
-    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} share benchgame "127.0.0.1:$SRV_TCP_PORT" \
-      --pen "$HOGMAN_PEN_SLUG" --game tcp_udp --no-wait >/dev/null
+    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} listen benchgame "127.0.0.1:$SRV_TCP_PORT" \
+      --proto tcp_udp --allow "@benchclient/client" --pen "$HOGMAN_PEN_SLUG" >/dev/null
 
   ip netns exec "$NS_HOST" env \
     HOGMAN_STATE_DIR="$host_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
@@ -1066,50 +1066,52 @@ version = 1
 
 [pens.${HOGMAN_PEN_SLUG}.listeners.benchstream]
 target = "127.0.0.1:${SRV_TCP_PORT}"
-allow_peers = ["@benchclient/client"]
+allow = ["@benchclient/client"]
 
 [pens.${HOGMAN_PEN_SLUG}.listeners.benchbulk]
 target = "127.0.0.1:${SRV_BULK_PORT}"
-allow_peers = ["@benchclient/client"]
+allow = ["@benchclient/client"]
 EOF_TOML
 
   ip netns exec "$NS_HOST" env \
     HOGMAN_STATE_DIR="$host_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
     "$HOGMAN_BIN" ${extra_flags:+$extra_flags} apply "$TMP_DIR/bench-listeners.toml" --yes >/dev/null
 
-  # 9. Client syncs newly published shares and streams.
+  # 9. Client syncs newly published shares and listeners.
   ip netns exec "$NS_CLIENT" env \
     HOGMAN_STATE_DIR="$client_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
     "$HOGMAN_BIN" ${extra_flags:+$extra_flags} sync --pen "$HOGMAN_PEN_SLUG" >/dev/null
 
-  # 10. Start client ALPN_GAME tunnel (`hogman game connect`).
+  # 10. Start client ALPN_GAME tunnel (`hogman --json connect benchgame`).
   local game_log="$TMP_DIR/hogman-game.log"
   ip netns exec "$NS_CLIENT" env \
     HOGMAN_STATE_DIR="$client_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
-    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} game connect benchgame --pen "$HOGMAN_PEN_SLUG" \
+    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} --json connect benchgame --pen "$HOGMAN_PEN_SLUG" \
     >"$game_log" 2>"$TMP_DIR/hogman-game.err" &
   HOGMAN_GAME_PID="$!"
   track_pid "$HOGMAN_GAME_PID"
 
   local waited=0
   while [ "$waited" -lt 150 ]; do
-    HOGMAN_GAME_TCP_PORT="$(sed -n 's/.*Direct-Only Game TCP listening on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$game_log" | head -n 1)"
-    HOGMAN_GAME_UDP_PORT="$(sed -n 's/.*Direct-Only Game UDP listening on 127\.0\.0\.1:\([0-9]*\).*/\1/p' "$game_log" | head -n 1)"
-    if [ -n "$HOGMAN_GAME_TCP_PORT" ] && [ -n "$HOGMAN_GAME_UDP_PORT" ]; then
-      break
+    if [ -s "$game_log" ]; then
+      HOGMAN_GAME_TCP_PORT="$(python3 -c 'import json, sys; raw=open(sys.argv[1]).read().strip(); d=json.loads(raw.splitlines()[0] if raw.startswith("{") and "\n" in raw else raw); print(d["tcp_addr"].rsplit(":",1)[1])' "$game_log" 2>/dev/null || true)"
+      HOGMAN_GAME_UDP_PORT="$(python3 -c 'import json, sys; raw=open(sys.argv[1]).read().strip(); d=json.loads(raw.splitlines()[0] if raw.startswith("{") and "\n" in raw else raw); print(d["udp_addr"].rsplit(":",1)[1])' "$game_log" 2>/dev/null || true)"
+      if [ -n "$HOGMAN_GAME_TCP_PORT" ] && [ -n "$HOGMAN_GAME_UDP_PORT" ]; then
+        break
+      fi
     fi
     sleep 0.2
     waited=$((waited + 1))
   done
   [ -n "$HOGMAN_GAME_TCP_PORT" ] && [ -n "$HOGMAN_GAME_UDP_PORT" ] \
-    || die "hogman game connect failed to publish loopback ports (see $game_log / $TMP_DIR/hogman-game.err)"
+    || die "hogman connect benchgame failed to publish loopback ports (see $game_log / $TMP_DIR/hogman-game.err)"
 
-  # 11. Start client ALPN_STREAM forwarders (`hogman dial --bind 127.0.0.1:0 --json`).
+  # 11. Start client ALPN_STREAM forwarders (`hogman --json connect`).
   local stream_tcp_log="$TMP_DIR/hogman-stream-tcp.log"
   ip netns exec "$NS_CLIENT" env \
     HOGMAN_STATE_DIR="$client_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
-    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} --json dial benchstream \
-      --pen "$HOGMAN_PEN_SLUG" --peer "@benchhost/host" --bind 127.0.0.1:0 \
+    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} --json connect benchstream \
+      --pen "$HOGMAN_PEN_SLUG" --peer "@benchhost/host" \
     >"$stream_tcp_log" 2>"$TMP_DIR/hogman-stream-tcp.err" &
   HOGMAN_STREAM_TCP_PID="$!"
   track_pid "$HOGMAN_STREAM_TCP_PID"
@@ -1117,8 +1119,8 @@ EOF_TOML
   local stream_bulk_log="$TMP_DIR/hogman-stream-bulk.log"
   ip netns exec "$NS_CLIENT" env \
     HOGMAN_STATE_DIR="$client_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
-    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} --json dial benchbulk \
-      --pen "$HOGMAN_PEN_SLUG" --peer "@benchhost/host" --bind 127.0.0.1:0 \
+    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} --json connect benchbulk \
+      --pen "$HOGMAN_PEN_SLUG" --peer "@benchhost/host" \
     >"$stream_bulk_log" 2>"$TMP_DIR/hogman-stream-bulk.err" &
   HOGMAN_STREAM_BULK_PID="$!"
   track_pid "$HOGMAN_STREAM_BULK_PID"
@@ -1136,7 +1138,7 @@ EOF_TOML
     waited=$((waited + 1))
   done
   [ -n "$HOGMAN_STREAM_TCP_PORT" ] && [ -n "$HOGMAN_STREAM_BULK_PORT" ] \
-    || die "hogman dial forwarders failed to bind loopback ports"
+    || die "hogman connect TCP forwarders failed to bind loopback ports"
 
   # 12. Discover local BlindConnectProxy URL (`hogman proxy-url`).
   waited=0

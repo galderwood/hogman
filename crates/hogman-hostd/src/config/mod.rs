@@ -40,9 +40,10 @@ pub use secret_io::{
     is_loopback_control_plane_host, read_private_secret_file, read_validated_pem_file,
     validate_control_plane_url,
 };
+pub use crate::acl::AllowedPeers;
 pub use share::{
-    GAME_PORT_DENYLIST, GAME_PORT_MIN, GameProtocol, SetCookieGuardMode, ShareConfig, ShareScope,
-    UpstreamTarget, is_denied_game_port, parse_spki_sha256_pin, validate_upstream_target,
+    GAME_PORT_DENYLIST, GAME_PORT_MIN, GameProtocol, ShareConfig, ShareScope, UpstreamTarget,
+    is_denied_game_port, parse_spki_sha256_pin, validate_upstream_target,
 };
 pub use shares_file::{
     HOSTD_RUNTIME_MODE_FILE_VERSION, HostdRuntimeModeFile, LOCAL_SHARES_FILE_VERSION,
@@ -52,8 +53,9 @@ pub use shares_file::{
     write_pid_file, write_pid_file_with_mode, write_strict_owner_file,
 };
 pub use streams_file::{
-    LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
-    MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
+    LOCAL_STREAMS_FILE_VERSION, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile,
+    MAX_LOCAL_STREAMS_FILE_BYTES, MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS,
+    default_streams_file_path,
 };
 pub(crate) use target_validation::{FolderRootIdentity, open_validated_folder_dir_with_identity};
 pub use target_validation::{

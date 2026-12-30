@@ -1,4 +1,4 @@
-pub mod mock_registry;
+pub use hogman_test_support::mock_registry;
 
 use std::path::Path;
 
@@ -16,6 +16,31 @@ use hogman_dag::{
     WrapAlg, derive_pen_transport_key, sign_acme_root_grant, sign_device_pop, wrap_gmk,
 };
 use url::Url;
+
+/// Computes the Phase-B `member_id` for a test directory insertion:
+/// - Pre-Phase-B snapshots (`!dir.uses_phase_b_identity()`) keep `None`.
+/// - Phase-B snapshots inherit the existing `member_id` when the normalized handle already exists
+///   in `dir.members`, and otherwise mint a fresh unique non-zero 16-byte `member_id`.
+#[allow(dead_code)]
+pub fn member_id_for_test_directory(
+    dir: &hogman_dag::DirectorySnapshot,
+    handle: &str,
+) -> Option<[u8; hogman_dag::MEMBER_ID_LEN]> {
+    if !dir.uses_phase_b_identity() {
+        return None;
+    }
+    let norm = hogman_dag::normalize_member_handle(handle).ok();
+    if let Some(ref norm_h) = norm
+        && let Some(existing_mid) = dir.members.values().find_map(|p| {
+            (hogman_dag::normalize_member_handle(&p.handle).ok().as_deref() == Some(norm_h.as_str()))
+                .then_some(p.member_id)
+                .flatten()
+        })
+    {
+        return Some(existing_mid);
+    }
+    Some(hogman_cli::ops::generate_unique_member_id(dir).expect("generate unique test member_id"))
+}
 
 /// Directly enrolls `member_dir` into `pen` owned by `owner_dir` via signed Layer-0 `AddDeviceOp`
 /// (+ optional 90-day Root-Pen `IssueCertGrantOp` when `is_server == true`) and updates the
@@ -146,12 +171,13 @@ pub async fn enroll_direct_for_e2e(
     }
 
     let mut dir = owner_rec.directory.clone().expect("owner directory");
+    let member_id = member_id_for_test_directory(&dir, handle);
     dir.members.insert(
         mem_pk,
         MemberProfile {
             handle: handle.to_owned(),
             device_name: device_name.to_owned(),
-            member_id: None,
+            member_id,
         },
     );
     let dir_seq = owner_rec.directory_seq + 1;

@@ -33,9 +33,30 @@
 
 #![deny(unsafe_code)]
 
+pub mod pipe;
+
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+pub use pipe::{
+    MAX_WINDOWS_PIPE_NAME_CHARS, WINDOWS_LOCAL_PIPE_PREFIX, WindowsPipeRole,
+    build_owner_only_pipe_sddl, derive_windows_pipe_name, normalize_windows_state_dir_for_pipe,
+    normalize_windows_state_dir_str, validate_windows_pipe_name, verify_private_pipe_sddl,
+};
+
+#[cfg(windows)]
+pub use pipe::{
+    AuthenticatedNamedPipeClient, AuthenticatedNamedPipeServer, WindowsNamedPipeListener,
+    WindowsPipeAccess, default_windows_pipe_name, probe_windows_pipe_security,
+};
+
+/// Canonical NTFS Mark-of-the-Web (`:Zone.Identifier`) payload marking received files as
+/// Internet Zone (`ZoneId=3`).
+pub const MOTW_ZONE_IDENTIFIER_PAYLOAD: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+
+/// Hard upper bound (`32,768` UTF-16 code units) on `GetFinalPathNameByHandleW` output buffers.
+pub const MAX_WIN32_EXTENDED_PATH_UNITS: usize = 32_768;
 
 /// Maximum retries when `GetExtendedTcpTable` / `GetExtendedUdpTable` reports
 /// `ERROR_INSUFFICIENT_BUFFER` due to concurrent socket table growth.
@@ -117,6 +138,20 @@ pub enum WinProcError {
     /// Windows DPAPI master key state is unavailable (`NTE_BAD_KEY_STATE`), e.g. unloaded user
     /// profile or OpenSSH pubkey S4U logon without cached user DPAPI credentials.
     DpapiKeyStateUnavailable,
+    /// Named pipe failed `FILE_FLAG_FIRST_PIPE_INSTANCE` bind because another process or user
+    /// already holds the pipe name (`ERROR_ACCESS_DENIED` or `ERROR_PIPE_BUSY`).
+    PipeAlreadyHeld { pipe_name: String },
+    /// Named pipe path was not a valid local single-segment `\\.\pipe\<name>` path.
+    InvalidPipeName(String),
+    /// Named pipe kernel object owner or DACL failed strict private-pipe verification.
+    InsecurePipeSecurity(String),
+    /// Timed out waiting on `ERROR_PIPE_BUSY` while connecting to or probing a named pipe.
+    PipeConnectTimeout { pipe_name: String },
+    /// Named pipe does not exist (`ERROR_FILE_NOT_FOUND`).
+    PipeNotFound { pipe_name: String },
+    /// NTFS file identity (`dwVolumeSerialNumber`, `nFileIndexHigh`, `nFileIndexLow`) changed
+    /// between base handle inspection and `:Zone.Identifier` ADS open (TOCTOU swap rejected).
+    FileIdentityMismatch { detail: String },
     /// A Win32 API call failed with an OS error code.
     Win32Error { call: &'static str, code: u32 },
 }
@@ -173,6 +208,22 @@ impl fmt::Display for WinProcError {
             Self::DpapiKeyStateUnavailable => f.write_str(
                 "Windows DPAPI key state is unavailable (NTE_BAD_KEY_STATE): the Windows user profile DPAPI master key is not loaded (for example, an OpenSSH pubkey S4U session without cached logon credentials). Run Hogman from an interactive Windows user session or a logged-in scheduled task.",
             ),
+            Self::PipeAlreadyHeld { pipe_name } => write!(
+                f,
+                "Windows named pipe '{pipe_name}' is already held by another user or process"
+            ),
+            Self::InvalidPipeName(msg) => write!(f, "invalid Windows pipe name: {msg}"),
+            Self::InsecurePipeSecurity(msg) => write!(f, "insecure Windows named pipe: {msg}"),
+            Self::PipeConnectTimeout { pipe_name } => write!(
+                f,
+                "timed out connecting to busy Windows named pipe '{pipe_name}'"
+            ),
+            Self::PipeNotFound { pipe_name } => {
+                write!(f, "Windows named pipe '{pipe_name}' not found")
+            }
+            Self::FileIdentityMismatch { detail } => {
+                write!(f, "Windows file identity mismatch during MOTW stamp: {detail}")
+            }
             Self::Win32Error { call, code } => {
                 write!(f, "Win32 {call} failed with error code {code}")
             }
@@ -659,20 +710,20 @@ pub(crate) fn build_owner_only_dacl_sddl(
 }
 
 #[cfg(windows)]
-mod windows_impl {
+pub(crate) mod windows_impl {
     use std::ffi::c_void;
     use std::mem::{align_of, offset_of, size_of, zeroed};
     use std::net::IpAddr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
     use std::path::Path;
     use std::ptr;
     use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA,
-        ERROR_NOT_SUPPORTED, ERROR_SUCCESS, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree, NO_ERROR, NTE_BAD_KEY_STATE,
+        ERROR_NOT_SUPPORTED, ERROR_SUCCESS, FALSE, GENERIC_WRITE, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, NO_ERROR, NTE_BAD_KEY_STATE,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP_STATE_ESTAB, MIB_TCP6ROW_OWNER_PID,
@@ -698,10 +749,12 @@ mod windows_impl {
         TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, GetDiskFreeSpaceExW,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL,
+        VOLUME_NAME_DOS, WRITE_DAC, WriteFile,
     };
     use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
     use windows_sys::Win32::System::Threading::{
@@ -713,11 +766,11 @@ mod windows_impl {
     use super::{
         HEADROOM_BYTES, MAX_DPAPI_CIPHERTEXT_BYTES, MAX_DPAPI_ENTROPY_BYTES,
         MAX_DPAPI_PLAINTEXT_BYTES, MAX_TABLE_BYTES, MAX_TABLE_RETRIES, MAX_TOKEN_USER_BYTES,
-        MIB_TCP_STATE_ESTAB_VALUE, MIN_PEER_INTEGRITY_RID, TcpRow, UdpRow, WinProcError,
-        build_owner_only_dacl_sddl, decode_win32_ipv4, decode_win32_ipv6, decode_win32_port,
-        match_tcp_peer_pid, normalize_peer_tuple, prepare_win32_extended_path_units,
-        validate_peer_token_isolation, validate_sid_string, validate_table_len,
-        verify_udp_peer_rows,
+        MAX_WIN32_EXTENDED_PATH_UNITS, MIB_TCP_STATE_ESTAB_VALUE, MIN_PEER_INTEGRITY_RID,
+        MOTW_ZONE_IDENTIFIER_PAYLOAD, TcpRow, UdpRow, WinProcError, build_owner_only_dacl_sddl,
+        decode_win32_ipv4, decode_win32_ipv6, decode_win32_port, match_tcp_peer_pid,
+        normalize_peer_tuple, prepare_win32_extended_path_units, validate_peer_token_isolation,
+        validate_sid_string, validate_table_len, verify_udp_peer_rows,
     };
 
     /// Win32 desired access mask for creating a brand-new private file and applying its
@@ -749,10 +802,10 @@ mod windows_impl {
     const _: () = assert!(SECURITY_MANDATORY_MEDIUM_RID as u32 == MIN_PEER_INTEGRITY_RID);
 
     /// RAII wrapper around an owned Win32 `HANDLE` that closes it on drop.
-    struct OwnedHandle(HANDLE);
+    pub(crate) struct OwnedHandle(HANDLE);
 
     impl OwnedHandle {
-        fn new(raw: HANDLE) -> Option<Self> {
+        pub(crate) fn new(raw: HANDLE) -> Option<Self> {
             if raw.is_null() || raw == INVALID_HANDLE_VALUE {
                 None
             } else {
@@ -760,7 +813,7 @@ mod windows_impl {
             }
         }
 
-        fn as_raw(&self) -> HANDLE {
+        pub(crate) fn as_raw(&self) -> HANDLE {
             self.0
         }
     }
@@ -779,14 +832,14 @@ mod windows_impl {
     }
 
     /// RAII wrapper around a Win32 `LocalAlloc`-allocated buffer freed via `LocalFree`.
-    struct LocalAllocGuard(*mut c_void);
+    pub(crate) struct LocalAllocGuard(*mut c_void);
 
     impl LocalAllocGuard {
-        fn new(ptr: *mut c_void) -> Option<Self> {
+        pub(crate) fn new(ptr: *mut c_void) -> Option<Self> {
             if ptr.is_null() { None } else { Some(Self(ptr)) }
         }
 
-        fn as_ptr(&self) -> *mut c_void {
+        pub(crate) fn as_ptr(&self) -> *mut c_void {
             self.0
         }
     }
@@ -1055,7 +1108,11 @@ mod windows_impl {
         })
     }
 
-    fn map_win32_error(call: &'static str, code: u32, pid: Option<u32>) -> WinProcError {
+    pub(crate) fn map_win32_error(
+        call: &'static str,
+        code: u32,
+        pid: Option<u32>,
+    ) -> WinProcError {
         if code == ERROR_ACCESS_DENIED {
             WinProcError::AccessDenied { call, pid }
         } else {
@@ -2031,6 +2088,299 @@ mod windows_impl {
         Ok(plaintext)
     }
 
+    /// Resolves the canonical DOS extended UTF-16 path (`\\?\X:\...` or `\\?\UNC\...`, without
+    /// trailing NUL) of an open file or directory handle via `GetFinalPathNameByHandleW`.
+    #[allow(unsafe_code)]
+    fn final_dos_path_units_for_handle(handle: HANDLE) -> Result<Vec<u16>, WinProcError> {
+        const MAX_PATH_RETRIES: usize = 4;
+        // SAFETY: Sizing query with null buffer and length `0` returns required UTF-16 units
+        // INCLUDING the terminating NUL character, or `0` on failure.
+        let mut needed =
+            unsafe { GetFinalPathNameByHandleW(handle, ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+        if needed == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error("GetFinalPathNameByHandleW", code, None));
+        }
+
+        for _ in 0..MAX_PATH_RETRIES {
+            let needed_usize = needed as usize;
+            if needed_usize == 0 || needed_usize > MAX_WIN32_EXTENDED_PATH_UNITS {
+                return Err(WinProcError::InvalidPath(format!(
+                    "GetFinalPathNameByHandleW path length {needed_usize} exceeds limit {MAX_WIN32_EXTENDED_PATH_UNITS}"
+                )));
+            }
+            let mut buf = vec![0u16; needed_usize];
+            // SAFETY: `buf.as_mut_ptr()` points to `buf.len()` writable `u16` elements.
+            let written = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    VOLUME_NAME_DOS,
+                )
+            };
+            if written == 0 {
+                // SAFETY: `GetLastError` reads thread-local Win32 error state.
+                let code = unsafe { GetLastError() };
+                return Err(map_win32_error("GetFinalPathNameByHandleW", code, None));
+            }
+            let written_usize = written as usize;
+            if written_usize >= buf.len() {
+                // Path grew concurrently (e.g. parent directory rename); retry with reported size.
+                needed = written;
+                continue;
+            }
+            buf.truncate(written_usize);
+            if buf.is_empty() || buf.contains(&0) {
+                return Err(WinProcError::InvalidPath(
+                    "GetFinalPathNameByHandleW returned empty or NUL-containing path".to_owned(),
+                ));
+            }
+            return Ok(buf);
+        }
+
+        Err(WinProcError::InvalidPath(
+            "GetFinalPathNameByHandleW path unstable across retries".to_owned(),
+        ))
+    }
+
+    /// 7-step TOCTOU-proof Mark-of-the-Web (`:Zone.Identifier`, `ZoneId=3`) stamper operating on
+    /// an already-open regular file handle (accepts `&std::fs::File`, `BorrowedHandle<'_>`, or
+    /// `&cap_std::fs::File` via [`AsHandle`]).
+    ///
+    /// Steps:
+    /// 1. `GetFileInformationByHandle` on base handle -> reject reparse points & directories;
+    ///    capture NTFS MFT identity `(dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow)`.
+    /// 2. `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` -> resolve canonical UTF-16 base path.
+    /// 3. `prepare_win32_extended_path_units` -> prove base path has zero embedded `:`, traversal,
+    ///    device prefixes, or disallowed Win32 chars.
+    /// 4. Append compile-time literal `":Zone.Identifier\0"` to validated base path.
+    /// 5. `CreateFileW` with `GENERIC_WRITE | FILE_READ_ATTRIBUTES`, shared read/write/delete,
+    ///    `CREATE_ALWAYS`, and `FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT`.
+    /// 6. `GetFileInformationByHandle` on the ADS handle -> assert non-reparse AND identical
+    ///    `(dwVolumeSerialNumber, nFileIndexHigh, nFileIndexLow)` (100% TOCTOU-proof!).
+    /// 7. Write exact bytes `b"[ZoneTransfer]\r\nZoneId=3\r\n"`, call `FlushFileBuffers`, and
+    ///    close the ADS handle via RAII.
+    #[allow(unsafe_code)]
+    pub fn stamp_motw_zone_identifier_handle(handle: impl AsHandle) -> Result<(), WinProcError> {
+        const ZONE_IDENTIFIER_SUFFIX: &str = ":Zone.Identifier";
+
+        let base_raw = handle.as_handle().as_raw_handle() as HANDLE;
+        if base_raw.is_null() || base_raw == INVALID_HANDLE_VALUE {
+            return Err(WinProcError::Win32Error {
+                call: "stamp_motw_zone_identifier_handle(invalid_handle)",
+                code: 0,
+            });
+        }
+
+        // Step 1: Inspect base handle and capture unique NTFS MFT file identity.
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain POD struct.
+        let mut base_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `base_raw` is a valid borrowed handle and `&mut base_info` is writable.
+        if unsafe { GetFileInformationByHandle(base_raw, &mut base_info) } == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(
+                "GetFileInformationByHandle(base)",
+                code,
+                None,
+            ));
+        }
+        if (base_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(WinProcError::ReparsePoint("<open file handle>".to_owned()));
+        }
+        if (base_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(WinProcError::InvalidPath(
+                "cannot stamp MOTW Zone.Identifier on a directory handle".to_owned(),
+            ));
+        }
+        let base_id = (
+            base_info.dwVolumeSerialNumber,
+            base_info.nFileIndexHigh,
+            base_info.nFileIndexLow,
+        );
+
+        // Step 2 & 3: Resolve canonical DOS path from the handle and validate strictly.
+        let raw_units = final_dos_path_units_for_handle(base_raw)?;
+        let mut ads_wide = prepare_win32_extended_path_units(&raw_units)?;
+
+        // Step 4: Append compile-time static `:Zone.Identifier\0` suffix.
+        let suffix_units: Vec<u16> = ZONE_IDENTIFIER_SUFFIX.encode_utf16().collect();
+        if ads_wide.len().saturating_add(suffix_units.len() + 1) > MAX_WIN32_EXTENDED_PATH_UNITS {
+            return Err(WinProcError::InvalidPath(
+                "Zone.Identifier ADS path exceeds maximum extended path length".to_owned(),
+            ));
+        }
+        ads_wide.extend_from_slice(&suffix_units);
+        ads_wide.push(0);
+
+        // Step 5: Open `:Zone.Identifier` ADS without following reparse points, coexisting with
+        // the already-open base handle.
+        let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT;
+        // SAFETY: `ads_wide` is NUL-terminated UTF-16 valid for the duration of `CreateFileW`.
+        let ads_raw = unsafe {
+            CreateFileW(
+                ads_wide.as_ptr(),
+                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                share_mode,
+                ptr::null(),
+                CREATE_ALWAYS,
+                flags,
+                ptr::null_mut(),
+            )
+        };
+        let ads_handle = match OwnedHandle::new(ads_raw) {
+            Some(h) => h,
+            None => {
+                // SAFETY: `GetLastError` reads thread-local Win32 error state.
+                let code = unsafe { GetLastError() };
+                return Err(map_win32_error("CreateFileW(Zone.Identifier)", code, None));
+            }
+        };
+
+        // Step 6: Prove TOCTOU identity match on the opened ADS handle before writing a byte.
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain POD struct.
+        let mut ads_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `ads_handle.as_raw()` is a live handle opened with `FILE_READ_ATTRIBUTES`.
+        if unsafe { GetFileInformationByHandle(ads_handle.as_raw(), &mut ads_info) } == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(
+                "GetFileInformationByHandle(Zone.Identifier)",
+                code,
+                None,
+            ));
+        }
+        if (ads_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(WinProcError::ReparsePoint(
+                "<Zone.Identifier ADS handle>".to_owned(),
+            ));
+        }
+        let ads_id = (
+            ads_info.dwVolumeSerialNumber,
+            ads_info.nFileIndexHigh,
+            ads_info.nFileIndexLow,
+        );
+        if ads_id != base_id {
+            return Err(WinProcError::FileIdentityMismatch {
+                detail: format!(
+                    "base file identity (vol={:#x}, idx={:#x}:{:#x}) != ADS identity (vol={:#x}, idx={:#x}:{:#x})",
+                    base_id.0, base_id.1, base_id.2, ads_id.0, ads_id.1, ads_id.2
+                ),
+            });
+        }
+
+        // Step 7: Write exact MOTW bytes, flush, and close via RAII.
+        let mut remaining = MOTW_ZONE_IDENTIFIER_PAYLOAD;
+        while !remaining.is_empty() {
+            let mut written: u32 = 0;
+            // SAFETY: `ads_handle.as_raw()` is a live synchronous writable handle and `remaining`
+            // is a valid read-only byte slice of length `<= 26`.
+            let ok = unsafe {
+                WriteFile(
+                    ads_handle.as_raw(),
+                    remaining.as_ptr(),
+                    remaining.len() as u32,
+                    &mut written,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads thread-local Win32 error state.
+                let code = unsafe { GetLastError() };
+                return Err(map_win32_error("WriteFile(Zone.Identifier)", code, None));
+            }
+            let n = written as usize;
+            if n == 0 || n > remaining.len() {
+                return Err(WinProcError::Win32Error {
+                    call: "WriteFile(Zone.Identifier,invalid_count)",
+                    code: 0,
+                });
+            }
+            remaining = &remaining[n..];
+        }
+
+        // SAFETY: `ads_handle.as_raw()` is a valid writable handle.
+        if unsafe { FlushFileBuffers(ads_handle.as_raw()) } == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(
+                "FlushFileBuffers(Zone.Identifier)",
+                code,
+                None,
+            ));
+        }
+        drop(ads_handle);
+        Ok(())
+    }
+
+    /// Convenience wrapper around [`stamp_motw_zone_identifier_handle`] for [`std::fs::File`].
+    pub fn stamp_motw_zone_identifier(file: &std::fs::File) -> Result<(), WinProcError> {
+        stamp_motw_zone_identifier_handle(file)
+    }
+
+    /// Queries free disk bytes available to the calling user on the volume backing an open
+    /// non-reparse directory handle (accepts `&std::fs::File`, `BorrowedHandle<'_>`, or
+    /// `&cap_std::fs::Dir` via [`AsHandle`]).
+    #[allow(unsafe_code)]
+    pub fn available_disk_bytes_on_handle(dir_handle: impl AsHandle) -> Result<u64, WinProcError> {
+        let raw = dir_handle.as_handle().as_raw_handle() as HANDLE;
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(WinProcError::Win32Error {
+                call: "available_disk_bytes_on_handle(invalid_handle)",
+                code: 0,
+            });
+        }
+
+        // Verify the open handle is a real non-reparse directory.
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain POD struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `raw` is a valid borrowed handle and `&mut info` is writable.
+        if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(
+                "GetFileInformationByHandle(disk_space)",
+                code,
+                None,
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(WinProcError::ReparsePoint(
+                "<open directory handle>".to_owned(),
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(WinProcError::InvalidPath(
+                "available_disk_bytes_on_handle requires a directory handle".to_owned(),
+            ));
+        }
+
+        let raw_units = final_dos_path_units_for_handle(raw)?;
+        let mut wide = prepare_win32_extended_path_units(&raw_units)?;
+        wide.push(0);
+
+        let mut free_bytes_available_to_caller: u64 = 0;
+        // SAFETY: `wide` is a NUL-terminated canonical UTF-16 directory path and
+        // `&mut free_bytes_available_to_caller` is a valid writable `u64`.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes_available_to_caller,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error("GetDiskFreeSpaceExW", code, None));
+        }
+        Ok(free_bytes_available_to_caller)
+    }
+
     #[cfg(test)]
     mod tests {
         use std::io::{Read, Write};
@@ -2415,13 +2765,196 @@ mod windows_impl {
 
             let _ = std::fs::remove_dir_all(&root);
         }
+
+        #[test]
+        fn live_motw_zone_identifier_stamps_ntfs_ads_preserves_across_hard_link_and_rejects_dir_and_junction() {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let unique = format!(
+                "hm-wp-motw-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&root).expect("create temp root");
+
+            // 1. Stamp MOTW on an open regular file handle while base handle remains open.
+            let staged_path = root.join("staged-download.bin");
+            {
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&staged_path)
+                    .expect("create staged file");
+                f.write_all(b"untrusted payload").expect("write payload");
+                f.sync_all().expect("sync payload");
+                stamp_motw_zone_identifier_handle(&f)
+                    .expect("stamp_motw_zone_identifier_handle must succeed on NTFS");
+            }
+
+            // Read back `:Zone.Identifier` ADS directly and verify exact Internet Zone payload.
+            let staged_ads_path = format!("{}:Zone.Identifier", staged_path.display());
+            let ads_bytes = std::fs::read(&staged_ads_path).expect("read staged Zone.Identifier");
+            assert_eq!(ads_bytes.as_slice(), MOTW_ZONE_IDENTIFIER_PAYLOAD);
+
+            // 2. Hard-link commit + unlink original preserves `:Zone.Identifier` atomically on NTFS.
+            let committed_path = root.join("committed-download.bin");
+            std::fs::hard_link(&staged_path, &committed_path).expect("hard_link commit");
+            std::fs::remove_file(&staged_path).expect("unlink staged name");
+            let committed_ads_path = format!("{}:Zone.Identifier", committed_path.display());
+            let committed_ads_bytes =
+                std::fs::read(&committed_ads_path).expect("read committed Zone.Identifier");
+            assert_eq!(committed_ads_bytes.as_slice(), MOTW_ZONE_IDENTIFIER_PAYLOAD);
+            assert_eq!(
+                std::fs::read(&committed_path).expect("read committed payload"),
+                b"untrusted payload"
+            );
+
+            // 3. Stamping a directory handle MUST fail closed.
+            let dir_handle = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&root)
+                .expect("open dir handle");
+            assert!(
+                matches!(
+                    stamp_motw_zone_identifier_handle(&dir_handle),
+                    Err(WinProcError::InvalidPath(_))
+                ),
+                "MOTW stamper must reject directory handle"
+            );
+            drop(dir_handle);
+
+            // 4. Stamping an NTFS directory junction reparse point MUST fail closed as ReparsePoint.
+            let target_dir = root.join("real-target");
+            let junction_dir = root.join("junction-link");
+            std::fs::create_dir_all(&target_dir).expect("create target dir");
+            let mklink = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J");
+            assert!(
+                mklink.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&mklink.stderr)
+            );
+            let junction_handle = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&junction_dir)
+                .expect("open junction handle");
+            assert!(
+                matches!(
+                    stamp_motw_zone_identifier_handle(&junction_handle),
+                    Err(WinProcError::ReparsePoint(_))
+                ),
+                "MOTW stamper must reject reparse point handle"
+            );
+            drop(junction_handle);
+
+            let _ = std::fs::remove_dir(&junction_dir);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn live_available_disk_bytes_on_handle_returns_nonzero_and_rejects_file_and_junction() {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let unique = format!(
+                "hm-wp-disk-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&root).expect("create temp root");
+
+            // 1. Open directory handle -> non-zero free disk bytes (also tests BorrowedHandle).
+            let dir_handle = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&root)
+                .expect("open dir handle");
+            let avail = available_disk_bytes_on_handle(dir_handle.as_handle())
+                .expect("available_disk_bytes_on_handle must succeed on directory");
+            assert!(avail > 0, "expected >0 available bytes on system volume");
+            drop(dir_handle);
+
+            // 2. Regular file handle -> rejected with InvalidPath.
+            let file_path = root.join("not-a-dir.txt");
+            let file_handle = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&file_path)
+                .expect("create regular file");
+            assert!(
+                matches!(
+                    available_disk_bytes_on_handle(&file_handle),
+                    Err(WinProcError::InvalidPath(_))
+                ),
+                "available_disk_bytes_on_handle must reject regular file handle"
+            );
+            drop(file_handle);
+
+            // 3. NTFS directory junction handle -> rejected fail-closed with ReparsePoint.
+            let target_dir = root.join("disk-target");
+            let junction_dir = root.join("disk-junction");
+            std::fs::create_dir_all(&target_dir).expect("create target dir");
+            let mklink = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J");
+            assert!(
+                mklink.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&mklink.stderr)
+            );
+            let junction_handle = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&junction_dir)
+                .expect("open junction handle");
+            assert!(
+                matches!(
+                    available_disk_bytes_on_handle(&junction_handle),
+                    Err(WinProcError::ReparsePoint(_))
+                ),
+                "available_disk_bytes_on_handle must reject junction reparse point"
+            );
+            drop(junction_handle);
+
+            let _ = std::fs::remove_dir(&junction_dir);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
 #[cfg(windows)]
 pub use windows_impl::{
     PRIVATE_NEW_FILE_ACCESS_MODE, apply_owner_only_dacl, apply_owner_only_dacl_on_file,
-    current_user_sid_string, dpapi_protect, dpapi_unprotect, read_path_sddl,
+    available_disk_bytes_on_handle, current_user_sid_string, dpapi_protect, dpapi_unprotect,
+    read_path_sddl, stamp_motw_zone_identifier, stamp_motw_zone_identifier_handle,
     verify_pid_matches_current_user, verify_same_user_tcp_peer, verify_same_user_udp_peer,
 };
 

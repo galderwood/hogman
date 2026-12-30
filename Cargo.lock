@@ -1497,43 +1497,99 @@ dependencies = [
 ]
 
 [[package]]
+name = "hogman-api-server"
+version = "0.2.14"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "bytes",
+ "data-encoding",
+ "hex",
+ "hogman-client-core",
+ "hogman-dag",
+ "hogman-net",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iroh",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "hogman-cli"
 version = "0.2.14"
 dependencies = [
  "anyhow",
- "arc-swap",
- "argon2",
  "aws-lc-rs",
  "axum",
  "blake3",
  "bytes",
- "cap-std",
- "chacha20poly1305",
  "ciborium",
  "clap",
- "crossterm",
- "dashmap",
  "data-encoding",
  "futures-util",
  "hex",
  "hogman-acme",
+ "hogman-client-core",
+ "hogman-client-ops",
+ "hogman-daemon",
  "hogman-dag",
- "hogman-darwin-proc",
  "hogman-hostd",
  "hogman-net",
+ "hogman-owner-keys",
+ "hogman-test-support",
+ "hogman-tui",
  "hogman-win-proc",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "iroh",
- "jiff",
  "libc",
  "rand 0.10.5",
- "ratatui",
  "rcgen",
  "reqwest",
- "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "hogman-client-core"
+version = "0.2.14"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "blake3",
+ "ciborium",
+ "data-encoding",
+ "hex",
+ "hogman-dag",
+ "hogman-darwin-proc",
+ "hogman-net",
+ "hogman-win-proc",
+ "http",
+ "hyper",
+ "libc",
+ "rand 0.10.5",
+ "rcgen",
+ "reqwest",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1543,10 +1599,95 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "hogman-client-ops"
+version = "0.2.14"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "axum",
+ "blake3",
+ "bytes",
+ "chacha20poly1305",
+ "ciborium",
+ "hex",
+ "hogman-acme",
+ "hogman-client-core",
+ "hogman-dag",
+ "hogman-hostd",
+ "hogman-net",
+ "hogman-owner-keys",
+ "hogman-test-support",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rand 0.10.5",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
  "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "hogman-daemon"
+version = "0.2.14"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "blake3",
+ "bytes",
+ "cap-std",
+ "ciborium",
+ "dashmap",
+ "futures-util",
+ "hex",
+ "hogman-api-server",
+ "hogman-client-core",
+ "hogman-client-ops",
+ "hogman-dag",
+ "hogman-darwin-proc",
+ "hogman-hostd",
+ "hogman-net",
+ "hogman-owner-keys",
+ "hogman-test-support",
+ "hogman-win-proc",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "iroh",
+ "rand 0.10.5",
+ "rcgen",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
  "url",
  "zeroize",
 ]
@@ -1683,9 +1824,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "hogman-owner-keys"
+version = "0.2.14"
+dependencies = [
+ "argon2",
+ "aws-lc-rs",
+ "chacha20poly1305",
+ "ciborium",
+ "hex",
+ "hogman-client-core",
+ "hogman-dag",
+ "serde",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "hogman-test-support"
+version = "0.2.14"
+dependencies = [
+ "axum",
+ "blake3",
+ "ciborium",
+ "futures-util",
+ "hex",
+ "hogman-dag",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "hogman-tui"
+version = "0.2.14"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "axum",
+ "ciborium",
+ "crossterm",
+ "data-encoding",
+ "hex",
+ "hogman-client-core",
+ "hogman-client-ops",
+ "hogman-daemon",
+ "hogman-dag",
+ "hogman-net",
+ "hogman-owner-keys",
+ "hogman-test-support",
+ "jiff",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "hogman-win-proc"
 version = "0.2.14"
 dependencies = [
+ "blake3",
+ "hex",
+ "tokio",
  "windows-sys 0.61.2",
  "zeroize",
 ]

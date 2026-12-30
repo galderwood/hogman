@@ -6,6 +6,13 @@ members = [
     "crates/hogman-win-proc",
     "crates/hogman-net",
     "crates/hogman-acme",
+    "crates/hogman-client-core",
+    "crates/hogman-owner-keys",
+    "crates/hogman-client-ops",
+    "crates/hogman-api-server",
+    "crates/hogman-daemon",
+    "crates/hogman-tui",
+    "crates/hogman-test-support",
     "crates/hogman-cli",
     "crates/hogman-hostd",
     "crates/hogman-mobile",
@@ -33,6 +40,13 @@ hogman-darwin-proc = { path = "crates/hogman-darwin-proc" }
 hogman-win-proc = { path = "crates/hogman-win-proc" }
 hogman-net = { path = "crates/hogman-net" }
 hogman-acme = { path = "crates/hogman-acme" }
+hogman-client-core = { path = "crates/hogman-client-core" }
+hogman-owner-keys = { path = "crates/hogman-owner-keys" }
+hogman-client-ops = { path = "crates/hogman-client-ops" }
+hogman-api-server = { path = "crates/hogman-api-server" }
+hogman-daemon = { path = "crates/hogman-daemon" }
+hogman-tui = { path = "crates/hogman-tui" }
+hogman-test-support = { path = "crates/hogman-test-support" }
 
 # Direct-first QUIC transport & relay (aligned 1.7.0 family, single noq stack)
 # Note: `fast-apple-datapath` is enabled strictly on `target_os = "macos"` inside `hogman-net`
@@ -101,6 +115,14 @@ anyhow = "1.0.105"
 
 # Test & certificate generation helpers (strictly aws-lc-rs, no ring)
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+
+# Faster dev/test builds & smaller target/ across macOS, Linux, and Windows (RT-4):
+# keep file:line backtraces for workspace crates while stripping third-party DWARF.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 strip = "symbols"

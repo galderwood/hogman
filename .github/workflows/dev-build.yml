@@ -110,7 +110,10 @@ jobs:
           rustup show active-toolchain
           rustc --version
           cargo --version
+          python3 -I deploy/affected-crates.py --check-dev-client-isolation
+          cargo clippy -p hogman-client-core --all-targets --features dev-client --locked -- -D warnings
           cargo clippy -p hogman-cli --all-targets --features dev-client --locked -- -D warnings
+          cargo test --locked -p hogman-client-core --features dev-client --lib
           cargo test --locked -p hogman-cli --features dev-client --lib
           cargo test --locked -p hogman-cli --features dev-client --test dev_client_guards
           ./deploy/test-install-dev.sh

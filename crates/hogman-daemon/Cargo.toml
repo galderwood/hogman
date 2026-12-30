@@ -1,0 +1,71 @@
+[package]
+name = "hogman-daemon"
+description = "Hogman V2 desktop client daemon runtime, blind PQ CONNECT proxy, direct game/stream/send planes, Native Messaging host, and browser setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Strictly NO `dev-client` feature (`RT-12a` / `D-117`): reads compile-time channel flags
+# directly from `hogman_client_core::dev_guard::IS_DEV_CLIENT`.
+#
+# `test-support` gates test-only hooks (`DaemonRuntime::start_with_wake_executor`) so production
+# builds of `hogman-daemon` cannot bypass the SSRF-hardened `LiveWakeHttpExecutor`.
+[features]
+default = []
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+aws-lc-rs = { workspace = true, features = ["unstable"] }
+blake3.workspace = true
+bytes.workspace = true
+cap-std.workspace = true
+ciborium.workspace = true
+dashmap.workspace = true
+hex.workspace = true
+hogman-api-server.workspace = true
+hogman-client-core.workspace = true
+hogman-client-ops.workspace = true
+hogman-dag.workspace = true
+hogman-hostd = { path = "../hogman-hostd" }
+hogman-net = { workspace = true, features = ["portmapper"] }
+hogman-owner-keys.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+iroh.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std", "process"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hogman-darwin-proc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+hogman-win-proc.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+futures-util.workspace = true
+hogman-test-support.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true

@@ -56,8 +56,8 @@ use zeroize::Zeroize;
 
 use crate::acl::{
     ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, ExternalEntriesHook,
-    HOSTD_CLOSE_CODE_REVOKED, MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream,
-    spawn_registry_watch_loop,
+    HOSTD_CLOSE_CODE_REVOKED, MAX_CONCURRENT_REVOCATION_PUSHES, PeerIdentityMap,
+    handle_direct_log_push_stream, spawn_registry_watch_loop,
 };
 use crate::acme_worker::{
     AcmeWorkerParams, PenAdmissionState, new_pen_admission_slot, spawn_acme_worker,
@@ -67,31 +67,41 @@ use crate::config::{
     HostdConfig, LocalStreamsFile, PidFileGuard, ShareConfig, TargetValidationPolicy,
     UpstreamTarget, enforce_inline_share_policy, write_pid_file_with_mode,
 };
-use crate::game_host::GameHostServer;
+use crate::game_host::{GameHostRegistry, GameHostServer, GameListenerSpec, GameReconcileOutcome};
 use crate::http_proxy::{
     CancellableIrohBiStream, DEFAULT_MAX_H2_CONCURRENT_STREAMS, HttpProxyConfig, HttpProxyServer,
     ShareCertResolver,
 };
 use crate::sidecar::{CaBundleReport, load_ca_bundle};
-use crate::ssrf::DialGuard;
+use crate::ssrf::{DialGuard, is_configured_loopback_host};
 use crate::stream_host::{
     StreamHostRegistry, StreamHostServer, StreamReconcileOutcome, StreamServiceSpec, StreamTarget,
 };
 
 /// Computes the exact deterministic ALPN union for a pen endpoint:
-/// - `{ALPN_WEB, ALPN_GAME}` iff `has_shares`
+/// - `{ALPN_WEB}` iff `has_web_or_folder_shares`
+/// - `{ALPN_GAME}` iff `has_game_listeners`
 /// - `{ALPN_STREAM}` iff `has_stream_listeners`
-/// - `{ALPN_REVOCATION_PUSH}` iff `has_shares || has_stream_listeners`
-pub fn compute_endpoint_alpns(has_shares: bool, has_stream_listeners: bool) -> Vec<Vec<u8>> {
+/// - `{ALPN_REVOCATION_PUSH}` iff any of the three is `true`
+///
+/// Decoupling `ALPN_WEB` from `ALPN_GAME` ensures UDP/TCP+UDP-only hosts advertise ONLY
+/// `{ALPN_GAME, ALPN_REVOCATION_PUSH}` with zero `ALPN_WEB` and zero ACME issuance.
+pub fn compute_endpoint_alpns(
+    has_web_or_folder_shares: bool,
+    has_game_listeners: bool,
+    has_stream_listeners: bool,
+) -> Vec<Vec<u8>> {
     let mut alpns = Vec::with_capacity(4);
-    if has_shares {
+    if has_web_or_folder_shares {
         alpns.push(ALPN_WEB.to_vec());
+    }
+    if has_game_listeners {
         alpns.push(ALPN_GAME.to_vec());
     }
     if has_stream_listeners {
         alpns.push(ALPN_STREAM.to_vec());
     }
-    if has_shares || has_stream_listeners {
+    if has_web_or_folder_shares || has_game_listeners || has_stream_listeners {
         alpns.push(ALPN_REVOCATION_PUSH.to_vec());
     }
     alpns
@@ -100,12 +110,27 @@ pub fn compute_endpoint_alpns(has_shares: bool, has_stream_listeners: bool) -> V
 /// Recomputes and applies the exact deterministic ALPN union onto `endpoint`.
 pub fn recompute_endpoint_alpns(
     endpoint: &ManagedPenEndpoint,
-    has_shares: bool,
+    has_web_or_folder_shares: bool,
+    has_game_listeners: bool,
     has_stream_listeners: bool,
 ) -> Result<Vec<Vec<u8>>> {
-    let alpns = compute_endpoint_alpns(has_shares, has_stream_listeners);
+    let alpns = compute_endpoint_alpns(
+        has_web_or_folder_shares,
+        has_game_listeners,
+        has_stream_listeners,
+    );
     endpoint.set_alpns(alpns.clone())?;
     Ok(alpns)
+}
+
+fn share_injects_identity_headers(share: &ShareConfig) -> bool {
+    match &share.target {
+        UpstreamTarget::Http { url } | UpstreamTarget::Https { url, .. } => url
+            .host_str()
+            .is_some_and(is_configured_loopback_host),
+        UpstreamTarget::UnixSocket { .. } => true,
+        UpstreamTarget::StaticFolder { .. } => false,
+    }
 }
 
 /// Crate semantic version.
@@ -183,9 +208,13 @@ pub struct EmbeddedHostdOptions {
     /// `config.host_secret_key_hex` must be empty and `config.host_secret_key_file` must be `None`.
     pub host_secret_key: Option<Ed25519SecretKey>,
     /// Optional caller-owned [`StreamHostRegistry`] shared with the unified daemon's
-    /// `ipc.sock` tunnel manager so `ALPN_STREAM` listeners can be registered before or
+    /// `ipc.sock` tunnel manager so TCP `ALPN_STREAM` listeners can be registered before or
     /// after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
     pub stream_registry: Option<Arc<StreamHostRegistry>>,
+    /// Optional caller-owned [`GameHostRegistry`] shared with the unified daemon's
+    /// `ipc.sock` tunnel manager so UDP / TCP+UDP `ALPN_GAME` listeners can be registered
+    /// before or after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
+    pub game_registry: Option<Arc<GameHostRegistry>>,
     /// When `true`, an external daemon-owned inbound router (`PenInboundRouter`) owns
     /// `endpoint.endpoint().accept()` and `endpoint.set_alpns(...)`. `HostdServer` publishes
     /// its desired hosting ALPNs via [`HostdServer::subscribe_hosting_alpns`] and runs only
@@ -195,6 +224,11 @@ pub struct EmbeddedHostdOptions {
     /// Defaults to `false` so standalone `HostdServer` and existing embedded callers keep
     /// their self-contained accept loop unchanged.
     pub external_inbound_router: bool,
+    /// Optional initial GMK-free read-only [`PeerIdentityMap`] pushed by the unified
+    /// `hogman daemon` when the pen's verified `DirectorySnapshot` has Phase-B format active.
+    /// `None` (default) leaves `peer_identities` empty so `X-Hogman-Handle` and
+    /// `X-Hogman-Member-Id` are omitted fail-closed.
+    pub initial_peer_identities: Option<PeerIdentityMap>,
 }
 
 impl EmbeddedHostdOptions {
@@ -211,7 +245,9 @@ impl EmbeddedHostdOptions {
             on_external_authority_entries: None,
             host_secret_key: None,
             stream_registry: None,
+            game_registry: None,
             external_inbound_router: false,
+            initial_peer_identities: None,
         }
     }
 }
@@ -231,7 +267,12 @@ impl fmt::Debug for EmbeddedHostdOptions {
             )
             .field("has_host_secret_key", &self.host_secret_key.is_some())
             .field("has_stream_registry", &self.stream_registry.is_some())
+            .field("has_game_registry", &self.game_registry.is_some())
             .field("external_inbound_router", &self.external_inbound_router)
+            .field(
+                "initial_peer_identities_len",
+                &self.initial_peer_identities.as_ref().map(std::collections::HashMap::len),
+            )
             .finish()
     }
 }
@@ -562,8 +603,10 @@ impl HostdServer {
             proxy_cfg,
             ca_report.to_root_cert_store(),
         )?;
-        let game_host = GameHostServer::new_with_dial_guard(
+        let game_registry = GameHostRegistry::new();
+        let game_host = GameHostServer::new_with_registry(
             Arc::clone(&acl),
+            Arc::clone(&game_registry),
             config.upstream_policy,
             dial_guard.clone(),
         );
@@ -578,25 +621,48 @@ impl HostdServer {
         let effective_shares = config.resolve_effective_shares(&target_policy)?;
         let prepared_http =
             http_proxy.prepare_shares_with_policy(&effective_shares, &target_policy)?;
-        let prepared_game = game_host.prepare_shares_with_policy(&effective_shares)?;
         let _ = http_proxy.commit_prepared_shares(prepared_http);
-        game_host.commit_prepared_shares(prepared_game);
 
         let initial_share_configs: Vec<ShareConfig> =
             effective_shares.into_iter().map(|(s, _)| s).collect();
+        if initial_share_configs.iter().any(share_injects_identity_headers) {
+            info!(
+                mode = if config.sealed_sidecar {
+                    "sealed"
+                } else {
+                    "standalone"
+                },
+                "standalone/sealed hogman-hostd is GMK-free: loopback/Unix web shares emit X-Hogman-Peer-Id, X-Hogman-Scope, and X-Hogman-Share only; X-Hogman-Handle and X-Hogman-Member-Id require unified hogman daemon"
+            );
+        }
         let has_initial_shares = !initial_share_configs.is_empty();
         let (shares_tx, _) = watch::channel(initial_share_configs);
 
         if let Some(ref streams_path) = config.streams_file
             && let Some(local_streams) = LocalStreamsFile::load_from_file_optional(streams_path)?
         {
-            let stream_specs =
-                local_streams.to_stream_service_specs(&dial_guard, config.sealed_sidecar)?;
-            let _ = stream_registry.reconcile_persistent(stream_specs, &dial_guard)?;
+            let fallback_pen_slug = pen_admission
+                .load()
+                .pen_slug_binding
+                .as_ref()
+                .map(|b| b.pen_slug.clone());
+            let (tcp_specs, game_specs) = local_streams.to_listener_specs(
+                fallback_pen_slug.as_deref(),
+                &config.pen_apex,
+                config.upstream_policy,
+                &dial_guard,
+                config.sealed_sidecar,
+            )?;
+            let _ = stream_registry.reconcile_persistent(tcp_specs, &dial_guard)?;
+            let _ = game_host.reconcile_persistent(game_specs)?;
         }
 
-        let initial_alpns =
-            recompute_endpoint_alpns(&endpoint, has_initial_shares, !stream_registry.is_empty())?;
+        let initial_alpns = recompute_endpoint_alpns(
+            &endpoint,
+            has_initial_shares,
+            !game_host.is_empty(),
+            !stream_registry.is_empty(),
+        )?;
         let server_configs = PerAlpnServerConfigs::build(&endpoint, &initial_alpns);
         let (hosting_alpns_tx, _) = watch::channel(initial_alpns);
 
@@ -753,6 +819,9 @@ impl HostdServer {
         )?;
         acl.attach_cert_resolver(Arc::clone(&cert_resolver));
         acl.set_on_external_entries_hook(opts.on_external_authority_entries);
+        if let Some(identities) = opts.initial_peer_identities {
+            acl.update_peer_identities(identities).await;
+        }
 
         let proxy_cfg = HttpProxyConfig {
             upstream_policy: config.upstream_policy,
@@ -770,8 +839,10 @@ impl HostdServer {
             proxy_cfg,
             ca_report.to_root_cert_store(),
         )?;
-        let game_host = GameHostServer::new_with_dial_guard(
+        let game_registry = opts.game_registry.unwrap_or_default();
+        let game_host = GameHostServer::new_with_registry(
             Arc::clone(&acl),
+            game_registry,
             config.upstream_policy,
             opts.dial_guard.clone(),
         );
@@ -786,9 +857,7 @@ impl HostdServer {
         let effective_shares = config.resolve_effective_shares(&target_policy)?;
         let prepared_http =
             http_proxy.prepare_shares_with_policy(&effective_shares, &target_policy)?;
-        let prepared_game = game_host.prepare_shares_with_policy(&effective_shares)?;
         let _ = http_proxy.commit_prepared_shares(prepared_http);
-        game_host.commit_prepared_shares(prepared_game);
 
         let initial_share_configs: Vec<ShareConfig> =
             effective_shares.into_iter().map(|(s, _)| s).collect();
@@ -798,8 +867,11 @@ impl HostdServer {
         // Enable exact deterministic inbound hosting ALPNs on the shared endpoint only after
         // all validation and share preparation have succeeded cleanly (or publish them to the
         // external daemon-owned `PenInboundRouter` without overwriting non-hosting ALPNs).
-        let initial_alpns =
-            compute_endpoint_alpns(has_initial_shares, !stream_registry.is_empty());
+        let initial_alpns = compute_endpoint_alpns(
+            has_initial_shares,
+            !game_host.is_empty(),
+            !stream_registry.is_empty(),
+        );
         if !opts.external_inbound_router {
             opts.endpoint.set_alpns(initial_alpns.clone())?;
         }
@@ -923,7 +995,8 @@ impl HostdServer {
     }
 
     /// Recomputes and applies the exact deterministic ALPN union onto this server's
-    /// endpoint based on current local shares and live `ALPN_STREAM` listeners.
+    /// endpoint based on current local shares, UDP/TCP+UDP `ALPN_GAME` listeners, and TCP
+    /// `ALPN_STREAM` listeners.
     ///
     /// When running under an external daemon-owned inbound router
     /// (`external_inbound_router = true`), publishes the updated hosting ALPNs via
@@ -939,9 +1012,14 @@ impl HostdServer {
         {
             Vec::new()
         } else {
-            let has_shares = !self.shares_tx.borrow().is_empty();
+            let has_web_or_folder_shares = !self.shares_tx.borrow().is_empty();
+            let has_game_listeners = !self.game_host.is_empty();
             let has_stream_listeners = !self.stream_registry.is_empty();
-            compute_endpoint_alpns(has_shares, has_stream_listeners)
+            compute_endpoint_alpns(
+                has_web_or_folder_shares,
+                has_game_listeners,
+                has_stream_listeners,
+            )
         };
         self.hosting_alpns_tx.send_replace(alpns.clone());
         if !self.external_inbound_router {
@@ -1202,12 +1280,10 @@ impl HostdServer {
         let prepared_http = self
             .http_proxy
             .prepare_shares_with_policy(&effective, &target_policy)?;
-        let prepared_game = self.game_host.prepare_shares_with_policy(&effective)?;
         let share_configs: Vec<ShareConfig> = effective.into_iter().map(|(s, _)| s).collect();
 
         let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
         let removed_http = self.http_proxy.commit_prepared_shares(prepared_http);
-        self.game_host.commit_prepared_shares(prepared_game);
         let count = share_configs.len();
         self.shares_tx.send_replace(share_configs);
         self.recompute_alpns()?;
@@ -1222,10 +1298,10 @@ impl HostdServer {
 
     /// Atomically reloads local shares from `config.shares_file` (merged with inline
     /// `config.shares`), enforcing `0600`/`0400` + `O_NOFOLLOW` file security and full
-    /// target validation (SSRF allowlist, D-92 game ports, folder symlink rejection, and
-    /// forbidden `hostd` self-ports).
+    /// target validation (SSRF allowlist, folder symlink rejection, and forbidden `hostd`
+    /// self-ports).
     ///
-    /// Fails closed WITHOUT modifying existing live HTTP/Folder/Game routes or ACME
+    /// Fails closed WITHOUT modifying existing live HTTP/Folder routes or ACME
     /// state if reading, parsing, validating, or preparing any share fails.
     ///
     /// Returns the new total number of active shares on success.
@@ -1235,23 +1311,20 @@ impl HostdServer {
             build_hostd_target_policy(&self.endpoint, &self.config, &self.dial_guard);
         let config = self.config.clone();
         let http_proxy = Arc::clone(&self.http_proxy);
-        let game_host = Arc::clone(&self.game_host);
 
         let prepared = tokio::task::spawn_blocking(move || {
             let effective = config.resolve_effective_shares(&target_policy)?;
             let prepared_http =
                 http_proxy.prepare_shares_with_policy(&effective, &target_policy)?;
-            let prepared_game = game_host.prepare_shares_with_policy(&effective)?;
             let share_configs: Vec<ShareConfig> = effective.into_iter().map(|(s, _)| s).collect();
-            Ok::<_, HostdError>((share_configs, prepared_http, prepared_game))
+            Ok::<_, HostdError>((share_configs, prepared_http))
         })
         .await
         .map_err(|err| HostdError::Config(format!("share reload task panicked: {err}")))??;
 
-        let (share_configs, prepared_http, prepared_game) = prepared;
+        let (share_configs, prepared_http) = prepared;
         let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
         let removed_http = self.http_proxy.commit_prepared_shares(prepared_http);
-        self.game_host.commit_prepared_shares(prepared_game);
         let count = share_configs.len();
         self.shares_tx.send_replace(share_configs);
         self.recompute_alpns()?;
@@ -1299,13 +1372,44 @@ impl HostdServer {
         Ok(outcome)
     }
 
-    /// Atomically reloads persistent `ALPN_STREAM` listeners from `config.streams_file`
-    /// (enforcing `0600`/`0400` + `O_NOFOLLOW`, `sealed_sidecar` UDS-only policy, and this
-    /// server's live [`DialGuard`]) and immediately recomputes endpoint ALPNs.
+    /// Atomically reconciles persistent UDP / TCP+UDP `ALPN_GAME` listeners in
+    /// [`Self::game_host`] against `specs`, immediately cancelling any active sessions for
+    /// removed/retargeted routes or peers removed from `allowed_peers`, and recomputing
+    /// endpoint ALPNs.
+    pub fn reload_game_listeners(
+        &self,
+        specs: Vec<GameListenerSpec>,
+    ) -> Result<GameReconcileOutcome> {
+        if self.acl.is_stopped() {
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
+        }
+        if self.config.sealed_sidecar && !specs.is_empty() {
+            return Err(HostdError::Config(
+                "sealed sidecar mode permits ONLY UnixSocket TCP stream targets; UDP/TCP+UDP listeners are forbidden"
+                    .to_owned(),
+            ));
+        }
+        let outcome = self.game_host.reconcile_persistent(specs)?;
+        self.recompute_alpns()?;
+        info!(
+            added = outcome.added,
+            updated = outcome.updated,
+            removed = outcome.removed,
+            unchanged = outcome.unchanged,
+            total_persistent = outcome.total_persistent,
+            "reconciled hogman-hostd persistent ALPN_GAME listeners"
+        );
+        Ok(outcome)
+    }
+
+    /// Atomically reloads persistent TCP (`ALPN_STREAM`) AND UDP / TCP+UDP (`ALPN_GAME`)
+    /// listeners from `config.streams_file` (enforcing `0600`/`0400` + `O_NOFOLLOW`,
+    /// `sealed_sidecar` UDS-only policy, and this server's live [`DialGuard`]) and
+    /// immediately recomputes endpoint ALPNs.
     ///
     /// Returns `Ok(None)` if `config.streams_file` is not configured. If the configured file
-    /// was deleted (`ENOENT`), reconciles to zero persistent streams. Fails closed WITHOUT
-    /// modifying existing live listeners if reading, parsing, or validating fails.
+    /// was deleted (`ENOENT`), reconciles both registries to zero persistent listeners. Fails
+    /// closed WITHOUT modifying existing live listeners if reading, parsing, or validating fails.
     pub async fn reload_streams_from_file(&self) -> Result<Option<StreamReconcileOutcome>> {
         let _guard = self.reload_lock.lock().await;
         let Some(streams_path) = self.config.streams_file.clone() else {
@@ -1313,16 +1417,41 @@ impl HostdServer {
         };
         let dial_guard = self.dial_guard.clone();
         let sealed_sidecar = self.config.sealed_sidecar;
-        let specs = tokio::task::spawn_blocking(move || -> Result<Vec<StreamServiceSpec>> {
-            match LocalStreamsFile::load_from_file_optional(&streams_path)? {
-                Some(file) => file.to_stream_service_specs(&dial_guard, sealed_sidecar),
-                None => Ok(Vec::new()),
-            }
-        })
+        let pen_apex = self.config.pen_apex.clone();
+        let upstream_policy = self.config.upstream_policy;
+        let fallback_pen_slug = self
+            .pen_admission
+            .load()
+            .pen_slug_binding
+            .as_ref()
+            .map(|b| b.pen_slug.clone());
+
+        let (tcp_specs, game_specs) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<StreamServiceSpec>, Vec<GameListenerSpec>)> {
+                match LocalStreamsFile::load_from_file_optional(&streams_path)? {
+                    Some(file) => file.to_listener_specs(
+                        fallback_pen_slug.as_deref(),
+                        &pen_apex,
+                        upstream_policy,
+                        &dial_guard,
+                        sealed_sidecar,
+                    ),
+                    None => Ok((Vec::new(), Vec::new())),
+                }
+            },
+        )
         .await
         .map_err(|err| HostdError::Config(format!("streams reload task panicked: {err}")))??;
-        let outcome = self.reload_streams(specs)?;
-        Ok(Some(outcome))
+
+        let tcp_outcome = self.reload_streams(tcp_specs)?;
+        let game_outcome = self.reload_game_listeners(game_specs)?;
+        Ok(Some(StreamReconcileOutcome {
+            added: tcp_outcome.added + game_outcome.added,
+            updated: tcp_outcome.updated + game_outcome.updated,
+            removed: tcp_outcome.removed + game_outcome.removed,
+            unchanged: tcp_outcome.unchanged + game_outcome.unchanged,
+            total_persistent: tcp_outcome.total_persistent + game_outcome.total_persistent,
+        }))
     }
 
     fn clear_share_routes(&self) {
@@ -1331,13 +1460,8 @@ impl HostdServer {
             .http_proxy
             .prepare_shares_with_policy(&[], &default_policy)
             .expect("empty HTTP share table always prepares");
-        let empty_game = self
-            .game_host
-            .prepare_shares_with_policy(&[])
-            .expect("empty game share table always prepares");
         let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
         let _ = self.http_proxy.commit_prepared_shares(empty_http);
-        self.game_host.commit_prepared_shares(empty_game);
         self.shares_tx.send_replace(Vec::new());
     }
 
@@ -1415,6 +1539,7 @@ impl HostdServer {
                     self.server.http_proxy.cert_resolver().clear();
                     self.server.clear_share_routes();
                     self.server.stream_registry.cancel_all();
+                    self.server.game_host.cancel_all();
                     self.server.acl.cancel_all_sessions_and_connections(
                         HOSTD_CLOSE_CODE_REVOKED,
                         b"embedded hostd stopped",
@@ -1504,10 +1629,12 @@ impl HostdServer {
         let inbound_rt = self.inbound_runtime_handle();
         let self_revoked = self.acl.self_revoked_token();
         let mut stream_reg_rx = self.stream_registry.subscribe_changes();
+        let mut game_reg_rx = self.game_host.subscribe_changes();
         let _ = self.recompute_alpns();
         info!(
             peer_id = %hex::encode(self.endpoint.local_peer_id()),
             shares = initial_shares.len(),
+            game_listeners = self.game_host.len(),
             stream_listeners = self.stream_registry.len(),
             embedded = self.embedded,
             sealed_sidecar = self.config.sealed_sidecar,
@@ -1518,10 +1645,11 @@ impl HostdServer {
 
         let mut quarantined = false;
         let mut stream_reg_open = true;
+        let mut game_reg_open = true;
         if self.external_inbound_router {
             // Daemon-owned `PenInboundRouter` exclusively owns `endpoint.endpoint().accept()`
             // and `endpoint.set_alpns(...)`. This control loop handles quarantine, cancellation,
-            // and live stream-registry ALPN updates without racing `accept()`.
+            // and live stream/game registry ALPN updates without racing `accept()`.
             loop {
                 tokio::select! {
                     biased;
@@ -1551,6 +1679,18 @@ impl HostdServer {
                             }
                             Err(_) => {
                                 stream_reg_open = false;
+                            }
+                        }
+                    }
+                    res = game_reg_rx.changed(), if game_reg_open => {
+                        match res {
+                            Ok(()) => {
+                                if let Err(err) = self.recompute_alpns() {
+                                    debug!(%err, "failed recomputing hosting ALPNs after game listener registry update");
+                                }
+                            }
+                            Err(_) => {
+                                game_reg_open = false;
                             }
                         }
                     }
@@ -1586,6 +1726,19 @@ impl HostdServer {
                             }
                             Err(_) => {
                                 stream_reg_open = false;
+                            }
+                        }
+                        continue;
+                    }
+                    res = game_reg_rx.changed(), if game_reg_open => {
+                        match res {
+                            Ok(()) => {
+                                if let Err(err) = self.recompute_alpns() {
+                                    debug!(%err, "failed recomputing endpoint ALPNs after game listener registry update");
+                                }
+                            }
+                            Err(_) => {
+                                game_reg_open = false;
                             }
                         }
                         continue;
@@ -1724,6 +1877,7 @@ impl HostdServer {
             self.clear_share_routes();
         }
         self.stream_registry.cancel_all();
+        self.game_host.cancel_all();
         self.acl
             .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
         worker_cancel.cancel();
@@ -2255,9 +2409,6 @@ pub fn preload_cached_certs_for_config(
     };
     let initial_shares = config.resolve_effective_shares(&startup_policy)?;
     for (share, _) in &initial_shares {
-        if matches!(share.target, UpstreamTarget::Game { .. }) {
-            continue;
-        }
         if authority_state.is_pending_delete() || authority_state.is_frozen() {
             info!(
                 fqdn = %share.fqdn,
@@ -2527,12 +2678,8 @@ mod nit2_tests {
                 scope: crate::config::ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: url::Url::parse("http://127.0.0.1:18080").unwrap(),
-                    upstream_host: None,
                 },
-                identity_headers: crate::ssrf::IdentityHeaderConfig::default(),
-                set_cookie_guard: crate::config::SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: true,
             }],
             config_path: None,
             shares_file: None,
@@ -2584,8 +2731,7 @@ mod nit2_tests {
 
     #[test]
     fn preload_cached_certs_for_config_treats_corrupt_and_mismatched_certs_as_cache_miss() {
-        use crate::config::{SetCookieGuardMode, ShareScope};
-        use crate::ssrf::IdentityHeaderConfig;
+        use crate::config::ShareScope;
         use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
 
         hogman_net::ensure_crypto_provider();
@@ -2730,12 +2876,8 @@ mod nit2_tests {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         };
 
         let cfg = HostdConfig {

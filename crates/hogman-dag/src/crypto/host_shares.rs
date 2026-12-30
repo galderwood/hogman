@@ -36,7 +36,8 @@ pub const HOST_SHARES_MAX_BYTES: usize = 32 * 1024;
 /// Maximum number of [`HostShareEntry`] items permitted inside a single [`HostSharesPayload`].
 pub const HOST_SHARES_MAX_ENTRIES: usize = 256;
 
-/// Minimum allowed `default_port` for `HostShareKind::Game` entries (`#4420`: unprivileged only).
+/// Minimum allowed `default_port` for `HostShareKind::Game` and `HostShareKind::Stream` entries
+/// (`#4420`: unprivileged ports only).
 pub const HOST_SHARES_MIN_GAME_PORT: u16 = 1024;
 
 /// Domain-separated signing context prefixed to [`SignedHostShares`] Ed25519 signatures.
@@ -271,10 +272,12 @@ impl HostShareEntry {
                         "HostShareEntry game_proto is forbidden for kind=stream".to_owned(),
                     ));
                 }
-                if self.default_port.is_some() {
-                    return Err(DagError::CanonicalCbor(
-                        "HostShareEntry default_port is forbidden for kind=stream".to_owned(),
-                    ));
+                if let Some(port) = self.default_port
+                    && port < HOST_SHARES_MIN_GAME_PORT
+                {
+                    return Err(DagError::CanonicalCbor(format!(
+                        "HostShareEntry default_port {port} must be >= {HOST_SHARES_MIN_GAME_PORT}"
+                    )));
                 }
             }
         }

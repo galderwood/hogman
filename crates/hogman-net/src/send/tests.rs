@@ -535,6 +535,63 @@ fn path_validator_rejects_hostile_segments_and_full_unicode_casefold_collisions(
     );
 }
 
+#[test]
+fn path_validator_rejects_win32_forbidden_chars_and_console_devices() {
+    for bad in [
+        "<",
+        ">",
+        "\"",
+        "|",
+        "?",
+        "*",
+        "a<b.txt",
+        "a>b.txt",
+        "say\"hi\".txt",
+        "a|b.txt",
+        "report?v=1.txt",
+        "glob*.txt",
+        "dir/sub<1>/file.txt",
+        "dir/sub>1/file.txt",
+        "dir/sub\"1/file.txt",
+        "dir/sub|1/file.txt",
+        "dir/sub?1/file.txt",
+        "dir/sub*1/file.txt",
+        "CONIN$",
+        "conin$",
+        "ConIn$",
+        "conin$.txt",
+        "CONIN$ .txt",
+        "CONIN$.tar.gz",
+        "dir/conin$.log",
+        "CONOUT$",
+        "conout$",
+        "ConOut$",
+        "conout$.txt",
+        "CONOUT$ .txt",
+        "CONOUT$.tar.gz",
+        "dir/CONOUT$.bin",
+    ] {
+        assert!(
+            validate_send_rel_path(bad).is_err(),
+            "expected Win32-forbidden wire path {bad:?} to be rejected"
+        );
+    }
+
+    // Valid lookalikes remain accepted.
+    for ok in [
+        "CONIN.txt",
+        "CONOUT.txt",
+        "dollars$100.txt",
+        "COM0.txt",
+        "dir/CONIN_backup.log",
+    ] {
+        assert!(
+            validate_send_rel_path(ok).is_ok(),
+            "expected safe wire path {ok:?} to be accepted"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_apfs_tempdir_verifies_nfc_nfd_and_full_unicode_casefold_collisions() {

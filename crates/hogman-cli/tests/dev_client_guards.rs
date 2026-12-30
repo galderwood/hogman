@@ -19,6 +19,12 @@ fn build_channel_defaults_and_service_labels_match_feature_flag() {
     #[cfg(not(feature = "dev-client"))]
     {
         const { assert!(!hogman_cli::dev_guard::IS_DEV_CLIENT) };
+        const { assert!(!hogman_client_core::dev_guard::IS_DEV_CLIENT) };
+        assert_eq!(hogman_client_core::dev_guard::BUILD_CHANNEL_TAG, "prod");
+        assert_eq!(
+            hogman_owner_keys::current_hgo1_env_tag(),
+            hogman_client_core::dev_guard::BUILD_CHANNEL_TAG
+        );
         assert_eq!(DEFAULT_REGISTRY_URL, "https://registry.hogman.network");
         assert_eq!(DEFAULT_SIGNUP_URL, "https://get.hogman.network");
         assert_eq!(DEFAULT_PEN_APEX, "p.hogpen.network");
@@ -36,6 +42,12 @@ fn build_channel_defaults_and_service_labels_match_feature_flag() {
     #[cfg(feature = "dev-client")]
     {
         const { assert!(hogman_cli::dev_guard::IS_DEV_CLIENT) };
+        const { assert!(hogman_client_core::dev_guard::IS_DEV_CLIENT) };
+        assert_eq!(hogman_client_core::dev_guard::BUILD_CHANNEL_TAG, "dev");
+        assert_eq!(
+            hogman_owner_keys::current_hgo1_env_tag(),
+            hogman_client_core::dev_guard::BUILD_CHANNEL_TAG
+        );
         assert_eq!(
             DEFAULT_REGISTRY_URL,
             "https://registry.dev.hogman-test.jp.net"
@@ -434,6 +446,7 @@ mod dev_client_only {
 
     #[tokio::test]
     async fn dns_alias_returning_prod_headers_relays_signing_key_or_door_apex_fails_closed() {
+        hogman_cli::dev_guard::register_prod_release_pins();
         let sk = Ed25519SecretKey::generate().expect("sk");
         let gid = GroupId::generate().expect("gid");
         let gid_hex = gid.to_hex();

@@ -4,11 +4,10 @@
 //! configuration CLI handlers.
 
 use std::io::Write as _;
-use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 
 use hogman_dag::HostShareKind;
 use hogman_dag::names::ShareLabel;
@@ -28,7 +27,7 @@ use crate::state::{
     open_hot_keychain,
 };
 
-use super::args::{CliGameProto, ShareArgs};
+use super::args::ShareArgs;
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, HostdCommand, ShareCommand, note_implicit_pen};
 
@@ -69,196 +68,13 @@ fn resolve_list_pen_target(
     Ok(resolved.pen)
 }
 
-/// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`.
-pub(crate) fn infer_publish_target(
-    raw_target: &str,
-    game: Option<CliGameProto>,
-) -> anyhow::Result<PublishShareTarget> {
-    infer_publish_target_inner(raw_target, game, None)
-}
-
-/// Lexically resolves a CLI folder share target against `base_dir` without calling
-/// `std::fs::canonicalize` (preserving symlink checks in `validate_folder_target`) and without
-/// creating any directories. Rejects interior NUL bytes and any `..` parent directory components
-/// fail-closed before joining.
-fn resolve_cli_folder_target(raw: &str, base_dir: &Path) -> anyhow::Result<PathBuf> {
-    if raw.contains('\0') {
-        bail!(
-            "folder target '{}' must not contain NUL bytes",
-            sanitize_cli_display(raw)
-        );
-    }
-    if raw.split(['/', '\\']).any(|seg| seg == "..")
-        || Path::new(raw)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        bail!(
-            "folder target '{}' must not contain '..' parent directory components",
-            sanitize_cli_display(raw)
-        );
-    }
-
-    let raw_path = Path::new(raw);
-    let joined = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else {
-        base_dir.join(raw_path)
-    };
-
-    let mut normalized = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                bail!(
-                    "folder target '{}' must not contain '..' parent directory components",
-                    sanitize_cli_display(raw)
-                );
-            }
-            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(comp.as_os_str());
-            }
-        }
-    }
-    if !normalized.is_absolute() {
-        bail!(
-            "folder target '{}' could not be resolved to an absolute path",
-            sanitize_cli_display(raw)
-        );
-    }
-    Ok(normalized)
-}
-
 #[cfg(test)]
-pub(crate) fn infer_publish_target_with_base_dir(
-    raw_target: &str,
-    game: Option<CliGameProto>,
-    base_dir: &Path,
-) -> anyhow::Result<PublishShareTarget> {
-    infer_publish_target_inner(raw_target, game, Some(base_dir))
-}
-
-fn infer_publish_target_inner(
-    raw_target: &str,
-    game: Option<CliGameProto>,
-    base_dir_override: Option<&Path>,
-) -> anyhow::Result<PublishShareTarget> {
-    let trimmed = raw_target.trim();
-    if trimmed.is_empty() {
-        bail!("share target must not be empty");
-    }
-
-    if let Some(proto) = game {
-        return Ok(PublishShareTarget::Game {
-            proto: proto.into(),
-            backend_addr: trimmed.to_owned(),
-            default_port: None,
-        });
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Ok(PublishShareTarget::Web {
-            url: trimmed.to_owned(),
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
-            identity_headers: false,
-            allow_lan_identity_headers: false,
-        });
-    }
-
-    // Bare `host:port` web target (e.g. `127.0.0.1:2283`, `[::1]:8080`, `localhost:3000`).
-    if is_bare_host_port(trimmed) {
-        let normalized_url = format!("http://{trimmed}");
-        return Ok(PublishShareTarget::Web {
-            url: normalized_url,
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
-            identity_headers: false,
-            allow_lan_identity_headers: false,
-        });
-    }
-
-    // Folder share detection (excluding other URL schemes such as `ftp://` or `ws://`):
-    // - Explicit filesystem paths (absolute, containing `/` or `\`, or `.`/`..`) resolve lexically
-    //   against `base_dir` without canonicalizing symlinks; on Unix missing targets report a clear
-    //   "does not exist" error without creating directories, while non-Unix flows directly to the
-    //   fail-fast unsupported-folder-share error in `run_share` (`FRIC-028`).
-    // - Bare tokens (e.g. `myfolder`) infer a folder share only if an entry exists at
-    //   `base_dir.join(trimmed)` via `symlink_metadata` (preserving symlink rejection downstream).
-    // Folder shares default to `allow_directory_listing: true`, `download_only: false`,
-    // and `trusted_site: false` (sandboxed static site).
-    let is_url_like = trimmed.contains("://");
-    let has_path_sep = trimmed.contains('/') || trimmed.contains('\\');
-    let is_dot_ref = trimmed == "." || trimmed == "..";
-    if !is_url_like {
-        let resolve_base_dir = || -> anyhow::Result<PathBuf> {
-            match base_dir_override {
-                Some(dir) => Ok(dir.to_path_buf()),
-                None => std::env::current_dir().context(
-                    "failed determining current working directory to resolve relative folder target",
-                ),
-            }
-        };
-        if Path::new(trimmed).is_absolute() || has_path_sep || is_dot_ref {
-            let base_dir = if Path::new(trimmed).is_absolute() {
-                PathBuf::new()
-            } else {
-                resolve_base_dir()?
-            };
-            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
-            #[cfg(unix)]
-            if let Err(err) = std::fs::symlink_metadata(&resolved)
-                && err.kind() == std::io::ErrorKind::NotFound
-            {
-                bail!("folder '{}' does not exist", sanitize_cli_display(trimmed));
-            }
-            return Ok(PublishShareTarget::Folder {
-                root_dir: resolved,
-                allow_directory_listing: true,
-                download_only: false,
-                trusted_site: false,
-            });
-        }
-
-        let base_dir = resolve_base_dir()?;
-        let candidate = base_dir.join(trimmed);
-        if std::fs::symlink_metadata(&candidate).is_ok() {
-            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
-            return Ok(PublishShareTarget::Folder {
-                root_dir: resolved,
-                allow_directory_listing: true,
-                download_only: false,
-                trusted_site: false,
-            });
-        }
-    }
-
-    bail!(
-        "could not infer share type for target '{}': pass an http(s):// URL, host:port, existing directory path, or --game <tcp|udp|tcp_udp> <host:port>",
-        sanitize_cli_display(trimmed)
-    )
-}
-
-fn is_bare_host_port(s: &str) -> bool {
-    if s.parse::<SocketAddr>().is_ok() {
-        return true;
-    }
-    if let Some((host, port_str)) = s.rsplit_once(':')
-        && host.eq_ignore_ascii_case("localhost")
-        && !port_str.is_empty()
-        && port_str.bytes().all(|b| b.is_ascii_digit())
-        && port_str.parse::<u16>().is_ok()
-    {
-        return true;
-    }
-    false
-}
+pub(crate) use crate::ops::{
+    format_ct_log_visibility_notice, infer_publish_target_with_base_dir,
+};
+pub(crate) use crate::ops::{
+    emit_ct_log_notice_once, infer_publish_target, should_emit_ct_log_notice_before_write,
+};
 
 /// Validates a CLI share `<name>` argument against `hogman-dag`'s canonical share slug rules
 /// and returns plain-English guidance (including argument-order hints when the user passes a
@@ -288,13 +104,13 @@ pub(super) fn validate_cli_share_name(name: &str) -> anyhow::Result<()> {
     );
 }
 
-/// Returns clear 1-line stderr warnings when an imperative `hogman share` command replaces an
-/// existing local share in `shares.json` and loosens its host-local `hogman.toml` settings
-/// (`direct_only: true -> false` or web `forwarded_headers: Some(false) -> default true`, `#6289`).
+/// Returns a clear 1-line stderr warning when an imperative `hogman share` command replaces an
+/// existing local share in `shares.json` and loosens its host-local `direct_only = true` setting
+/// (`#6289`).
 pub(crate) fn collect_share_overwrite_loosening_warnings(
     existing: Option<&hogman_hostd::config::LocalShareSpec>,
     slug: &str,
-    new_target: &PublishShareTarget,
+    _new_target: &PublishShareTarget,
     new_direct_only: bool,
 ) -> Vec<String> {
     let Some(existing) = existing else {
@@ -302,19 +118,9 @@ pub(crate) fn collect_share_overwrite_loosening_warnings(
     };
     let safe_slug = sanitize_cli_display(slug);
     let mut warnings = Vec::new();
-    if existing.direct_only
-        && !new_direct_only
-        && !matches!(new_target, PublishShareTarget::Game { .. })
-    {
+    if existing.direct_only && !new_direct_only {
         warnings.push(format!(
             "Warning: replacing share '{safe_slug}' clears its existing direct_only = true setting (pass --direct-only or use 'hogman apply' to preserve hogman.toml settings)."
-        ));
-    }
-    if existing.forwarded_headers == Some(false)
-        && matches!(new_target, PublishShareTarget::Web { .. })
-    {
-        warnings.push(format!(
-            "Warning: replacing share '{safe_slug}' resets forwarded_headers to default true (use 'hogman apply' to preserve hogman.toml settings)."
         ));
     }
     warnings
@@ -340,26 +146,24 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         );
     };
 
-    if args.direct_only && args.game.is_some() {
-        bail!("game shares are already direct-only");
-    }
-
-    let target = infer_publish_target(&raw_target, args.game)?;
-
-    #[cfg(not(unix))]
-    if matches!(target, PublishShareTarget::Folder { .. }) {
-        bail!(
-            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
-        );
-    }
+    let target = infer_publish_target(&raw_target)?;
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
 
+    let existing_pen_gid = resolve_pen(&store, &pen_target.pen_slug)
+        .ok()
+        .map(|p| p.group_id);
+    let emit_ct_notice = matches!(
+        target,
+        PublishShareTarget::Web { .. } | PublishShareTarget::Folder { .. }
+    ) && existing_pen_gid.is_some_and(|gid| {
+        should_emit_ct_log_notice_before_write(&store, &ctx.state_dir, &gid)
+    });
+
     // Inspect any existing local share spec BEFORE overwriting `shares.json` so imperative
-    // `hogman share` warns if it loosens `direct_only = true` or `forwarded_headers = false`
-    // (`@swinherd` `#6289` nit).
+    // `hogman share` warns if it loosens `direct_only = true` (`@swinherd` `#6289` nit).
     let existing_share_spec = resolve_pen(&store, &pen_target.pen_slug)
         .ok()
         .and_then(|pen| {
@@ -387,7 +191,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             pen_target: pen_target.clone(),
             slug: name.clone(),
             target,
-            display_name: None,
             direct_only: args.direct_only,
             shares_file_override: None,
             pid_file_override: None,
@@ -401,6 +204,9 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     for warning in &loosening_warnings {
         eprintln!("{warning}");
     }
+    if emit_ct_notice && out.kind.requires_cert_grant() {
+        emit_ct_log_notice_once(&mut store, &out.group_id, &out.fqdn, ctx.json);
+    }
 
     // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): never write plaintext workstation
     // `hostd.json` / `hostd.key` or install `ServiceKind::Hostd`. Ensure `hogman-daemon` is
@@ -410,45 +216,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     let daemon_running = crate::daemon::is_daemon_running(&ctx.state_dir);
     if daemon_running && !out.hostd_signaled && out.hostd_pid.is_none() {
         out.hostd_signal_note = Some(crate::ops::DAEMON_AUTO_RELOAD_NOTE.to_owned());
-    }
-
-    // Non-TLS share kinds (`Game`, `Stream`) NEVER wait for HTTPS certificates (#4441, RT-9).
-    if !out.kind.requires_cert_grant() {
-        let connect_cmd = format!(
-            "hogman game connect --pen {} {}",
-            sanitize_cli_display(&pen_target.display_target()),
-            sanitize_cli_display(&out.slug),
-        );
-        if ctx.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "group_id": out.group_id.to_hex(),
-                    "pen_slug": out.pen_slug,
-                    "slug": out.slug,
-                    "fqdn": out.fqdn,
-                    "url": out.url,
-                    "kind": out.kind,
-                    "shares_file": out.shares_file,
-                    "shares_seq": out.shares_seq,
-                    "gmk_epoch": out.gmk_epoch,
-                    "registry_synced": out.registry_synced,
-                    "hostd_signaled": out.hostd_signaled,
-                    "hostd_pid": out.hostd_pid,
-                    "hostd_signal_note": out.hostd_signal_note,
-                    "connect_command": connect_cmd,
-                    "cert_status": serde_json::Value::Null,
-                }))?
-            );
-        } else {
-            let use_color = super::style::stdout_color(ctx.json);
-            println!(
-                "{} {}",
-                super::style::ok("Ready:", use_color),
-                super::style::code(&connect_cmd, use_color)
-            );
-        }
-        return Ok(());
     }
 
     // Web / Folder shares: strictly validate `0600` + `O_NOFOLLOW` + owner-UID `cert_status.json`.
@@ -873,8 +640,6 @@ struct ShareListItem {
     url: String,
     display_name: String,
     kind: HostShareKind,
-    game_proto: Option<hogman_dag::GameProtocol>,
-    default_port: Option<u16>,
     host_pubkey: hogman_dag::Ed25519PublicKey,
     grant_active: bool,
 }
@@ -882,6 +647,7 @@ struct ShareListItem {
 struct ShareListState {
     items: Vec<ShareListItem>,
     orphaned_list: Vec<String>,
+    conflicts: Vec<crate::ops::ShareSlugConflict>,
     stream_services: Vec<crate::ops::ResolvedStreamService>,
     cert_file: Option<crate::ops::CertStatusFile>,
     local_shares_direct_only: std::collections::HashMap<String, bool>,
@@ -921,8 +687,6 @@ fn collect_share_list_state(
                 url: r.url,
                 display_name: r.display_name,
                 kind: r.kind,
-                game_proto: r.game_proto,
-                default_port: r.default_port,
                 host_pubkey: r.host_pubkey,
                 grant_active: true,
             },
@@ -954,8 +718,6 @@ fn collect_share_list_state(
             url: s.url,
             display_name: s.display_name,
             kind: HostShareKind::Web,
-            game_proto: None,
-            default_port: None,
             host_pubkey: s.host_pubkey,
             grant_active: false,
         });
@@ -963,6 +725,10 @@ fn collect_share_list_state(
 
     let items: Vec<ShareListItem> = by_fqdn.into_values().collect();
     let orphaned_list: Vec<String> = orphaned_slugs.into_iter().collect();
+    let conflicts = auth_state
+        .as_ref()
+        .map(|st| crate::ops::detect_share_slug_conflicts(st, rec, unix_now_secs()))
+        .unwrap_or_default();
     let stream_services = auth_state
         .as_ref()
         .map(|st| crate::ops::resolve_effective_stream_services(st, rec))
@@ -971,6 +737,7 @@ fn collect_share_list_state(
     Ok(ShareListState {
         items,
         orphaned_list,
+        conflicts,
         stream_services,
         cert_file,
         local_shares_direct_only,
@@ -1024,8 +791,6 @@ fn build_share_list_json_value(
                 "url": r.url,
                 "display_name": r.display_name,
                 "kind": r.kind,
-                "game_proto": r.game_proto,
-                "default_port": r.default_port,
                 "host_pubkey": r.host_pubkey.to_hex(),
                 "grant_active": r.grant_active,
                 "cert_ready": cert_ready,
@@ -1070,6 +835,7 @@ fn build_share_list_json_value(
         "pen": rec.pen_slug,
         "shares": rows,
         "orphaned_shares": orphaned_rows,
+        "share_slug_conflicts": &state.conflicts,
         "stream_services": &state.stream_services,
     })
 }
@@ -1098,6 +864,7 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&json_val)?);
     } else if state.items.is_empty()
         && state.orphaned_list.is_empty()
+        && state.conflicts.is_empty()
         && state.stream_services.is_empty()
     {
         println!(
@@ -1139,6 +906,37 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                 "{}",
                 format_orphaned_share_line(slug, &rec.pen_slug, &rec.pen_apex)
             );
+        }
+        for conflict in &state.conflicts {
+            let safe_slug = sanitize_cli_display(&conflict.share_slug);
+            let safe_pen = sanitize_cli_display(&rec.pen_slug);
+            let hosts: Vec<String> = conflict
+                .competing_hosts
+                .iter()
+                .map(|pk| {
+                    let fp = super::style::short_hex_fingerprint(&pk.to_hex());
+                    match rec.directory.as_ref().and_then(|d| d.members.get(pk)) {
+                        Some(p) => format!(
+                            "@{}/{} [{fp}]",
+                            sanitize_cli_display(&p.handle),
+                            sanitize_cli_display(&p.device_name)
+                        ),
+                        None => format!("[{fp}]"),
+                    }
+                })
+                .collect();
+            if conflict.pinned_host.is_none() && !conflict.orphaned {
+                println!(
+                    "! CONFLICT  {safe_slug}  advertised by multiple hosts: {}  (Owner: `hogman share assign {safe_slug} --device <host> --pen {safe_pen}`)",
+                    hosts.join(", ")
+                );
+            } else if let Some(pinned_pk) = conflict.pinned_host {
+                let pinned_fp = super::style::short_hex_fingerprint(&pinned_pk.to_hex());
+                println!(
+                    "! SHADOWED  {safe_slug}  pinned to [{pinned_fp}], also advertised by {} (ignored)",
+                    hosts.join(", ")
+                );
+            }
         }
         if !state.stream_services.is_empty() {
             if !state.items.is_empty() || !state.orphaned_list.is_empty() {
@@ -1445,35 +1243,21 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use hogman_hostd::config::LocalShareSpec;
 
     fn sample_web_target() -> PublishShareTarget {
         PublishShareTarget::Web {
             url: "http://127.0.0.1:8080".to_owned(),
-            upstream_host: None,
-            upstream_ca_pem: None,
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
-            identity_headers: false,
-            allow_lan_identity_headers: false,
+            tls_pin: None,
         }
     }
 
     fn sample_folder_target() -> PublishShareTarget {
         PublishShareTarget::Folder {
             root_dir: PathBuf::from("/tmp/example"),
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: false,
-        }
-    }
-
-    fn sample_game_target() -> PublishShareTarget {
-        PublishShareTarget::Game {
-            proto: hogman_dag::GameProtocol::Udp,
-            backend_addr: "127.0.0.1:2456".to_owned(),
-            default_port: None,
         }
     }
 
@@ -1511,20 +1295,9 @@ mod tests {
             .is_empty()
         );
 
-        // 4. Existing `direct_only: true` replaced with `--game` (always direct-only) -> silent.
-        assert!(
-            collect_share_overwrite_loosening_warnings(
-                Some(&existing_direct),
-                "app",
-                &sample_game_target(),
-                false
-            )
-            .is_empty()
-        );
-
-        // 5. Existing folder `direct_only: true` replaced with folder `direct_only: false` -> warns.
+        // 4. Existing folder `direct_only: true` replaced with folder `direct_only: false` -> warns.
         let existing_folder_direct =
-            LocalShareSpec::folder("docs", Path::new("/tmp/example"), true).with_direct_only(true);
+            LocalShareSpec::folder("docs", Path::new("/tmp/example")).with_direct_only(true);
         let folder_warns = collect_share_overwrite_loosening_warnings(
             Some(&existing_folder_direct),
             "docs",
@@ -1534,35 +1307,7 @@ mod tests {
         assert_eq!(folder_warns.len(), 1);
         assert!(folder_warns[0].contains("direct_only = true"));
 
-        // 6. Existing web share with `forwarded_headers: Some(false)` replaced -> warns.
-        let existing_no_fwd =
-            LocalShareSpec::web("app", "http://127.0.0.1:8080").with_forwarded_headers(false);
-        let fwd_warns = collect_share_overwrite_loosening_warnings(
-            Some(&existing_no_fwd),
-            "app",
-            &sample_web_target(),
-            false,
-        );
-        assert_eq!(fwd_warns.len(), 1);
-        assert!(fwd_warns[0].contains("forwarded_headers"));
-        assert!(fwd_warns[0].contains("hogman apply"));
-
-        // 7. Existing web share with BOTH `direct_only: true` and `forwarded_headers: Some(false)`
-        //    replaced with default imperative web share -> emits both warnings.
-        let existing_both = LocalShareSpec::web("app", "http://127.0.0.1:8080")
-            .with_direct_only(true)
-            .with_forwarded_headers(false);
-        let both_warns = collect_share_overwrite_loosening_warnings(
-            Some(&existing_both),
-            "app",
-            &sample_web_target(),
-            false,
-        );
-        assert_eq!(both_warns.len(), 2);
-        assert!(both_warns.iter().any(|w| w.contains("direct_only = true")));
-        assert!(both_warns.iter().any(|w| w.contains("forwarded_headers")));
-
-        // 8. Existing web share with default `forwarded_headers: None` -> silent.
+        // 5. Existing web share with default `direct_only: false` -> silent.
         let existing_default = LocalShareSpec::web("app", "http://127.0.0.1:8080");
         assert!(
             collect_share_overwrite_loosening_warnings(
@@ -1573,5 +1318,100 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn v0215_ct_log_visibility_notice_exact_copy_and_once_per_pen_https_only() {
+        use crate::ops::{
+            LOCAL_SHARES_FILE_VERSION, LocalShareSpec, LocalSharesFile, save_local_shares_file,
+        };
+        use crate::state::PenClientRecord;
+        use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+        use url::Url;
+
+        // 1. Exact locked copy (`v0.2.15` §3.6, `#6417`/`#6418`/`#6420`).
+        assert_eq!(
+            format_ct_log_visibility_notice("photos--myfarm.p.hogpen.network"),
+            "Note: HTTPS share names like photos--myfarm.p.hogpen.network appear in public certificate logs. Share contents stay encrypted between viewers and your device."
+        );
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-ct-notice-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let dev = Ed25519SecretKey::generate().unwrap().public_key();
+        let owner = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec = PenClientRecord::new_active(
+            gid,
+            EntryHash([0x11; 32]),
+            "myfarm".to_owned(),
+            hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+            dev,
+            owner,
+            rec_pk,
+            1,
+            1,
+            1,
+            1,
+            EntryHash([0x22; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            Vec::new(),
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        // 2. Zero shares -> notice SHOULD emit!
+        assert!(should_emit_ct_log_notice_before_write(
+            &store, &state_dir, &gid
+        ));
+
+        // 3. Empty shares.json -> notice STILL SHOULD emit on first HTTPS share!
+        let shares_path = default_shares_file_path(&state_dir, &gid);
+        save_local_shares_file(
+            &shares_path,
+            &LocalSharesFile {
+                version: LOCAL_SHARES_FILE_VERSION,
+                pen_slug: Some("myfarm".to_owned()),
+                shares: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(should_emit_ct_log_notice_before_write(
+            &store, &state_dir, &gid
+        ));
+
+        // 4. After emitting once -> `ct_log_notice_shown = true`, never spammed again!
+        emit_ct_log_notice_once(&mut store, &gid, "photos--myfarm.p.hogpen.network", false);
+        assert!(store.get_pen(&gid).unwrap().ct_log_notice_shown);
+        assert!(!should_emit_ct_log_notice_before_write(
+            &store, &state_dir, &gid
+        ));
+
+        // 5. Even if `ct_log_notice_shown` is false (upgraded pen with existing HTTPS share),
+        //    existing HTTPS share in `shares.json` suppresses the first-share notice.
+        store
+            .mutate_pen_atomic(&gid, |r| {
+                r.ct_log_notice_shown = false;
+                Ok(())
+            })
+            .unwrap();
+        save_local_shares_file(
+            &shares_path,
+            &LocalSharesFile {
+                version: LOCAL_SHARES_FILE_VERSION,
+                pen_slug: Some("myfarm".to_owned()),
+                shares: vec![LocalShareSpec::web("photos", "http://127.0.0.1:8080")],
+            },
+        )
+        .unwrap();
+        assert!(!should_emit_ct_log_notice_before_write(
+            &store, &state_dir, &gid
+        ));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

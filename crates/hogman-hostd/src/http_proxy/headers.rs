@@ -5,7 +5,6 @@ use http::{Request, Response, StatusCode, Version};
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::config::SetCookieGuardMode;
 use crate::folder::{HostdBody, full_body};
 use crate::{HostdError, Result};
 
@@ -210,16 +209,11 @@ pub fn is_set_cookie_domain_safe(raw_cookie: &str, exact_share_fqdn: &str) -> bo
 
 /// Applies the Pre-PSL `Set-Cookie` cookie-tossing guard to an upstream response's headers.
 ///
+/// Opinionated `v0.2.15` invariant (always strip):
 /// - Unconditionally removes obsolete `Set-Cookie2` headers.
-/// - In [`SetCookieGuardMode::Strip`], drops any `Set-Cookie` header whose `Domain=`
-///   is wider than or different from `exact_share_fqdn`, preserving host-only and
-///   exact-host cookies.
-/// - In [`SetCookieGuardMode::Reject`], returns `Err` on any offending `Set-Cookie`.
-pub fn enforce_set_cookie_guard(
-    headers: &mut http::HeaderMap,
-    exact_share_fqdn: &str,
-    mode: SetCookieGuardMode,
-) -> std::result::Result<usize, &'static str> {
+/// - Drops any `Set-Cookie` header whose `Domain=` is wider than or different from
+///   `exact_share_fqdn`, preserving host-only and exact-host cookies.
+pub fn enforce_set_cookie_guard(headers: &mut http::HeaderMap, exact_share_fqdn: &str) -> usize {
     // Unconditionally strip obsolete Set-Cookie2 (RFC 2965).
     headers.remove("set-cookie2");
 
@@ -229,7 +223,7 @@ pub fn enforce_set_cookie_guard(
         .cloned()
         .collect();
     if all_cookies.is_empty() {
-        return Ok(0);
+        return 0;
     }
 
     let mut kept = Vec::with_capacity(all_cookies.len());
@@ -242,9 +236,6 @@ pub fn enforce_set_cookie_guard(
             kept.push(val);
         } else {
             stripped_count += 1;
-            if mode == SetCookieGuardMode::Reject {
-                return Err("upstream Set-Cookie Domain attribute wider than share FQDN");
-            }
             warn!(
                 "stripped upstream Set-Cookie with Domain attribute wider than exact share FQDN"
             );
@@ -262,7 +253,7 @@ pub fn enforce_set_cookie_guard(
         }
     }
 
-    Ok(stripped_count)
+    stripped_count
 }
 
 /// Applies mandatory V2 response hardening headers:

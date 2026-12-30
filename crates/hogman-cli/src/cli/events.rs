@@ -20,11 +20,10 @@ use anyhow::bail;
 use hogman_dag::GroupId;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
 use crate::daemon::{
-    DaemonIpcError, EventsConsumer, default_ipc_socket_path, subscribe_events_via_daemon_ipc,
+    DaemonEvent, DaemonIpcError, EventsConsumer, default_ipc_socket_path,
+    subscribe_events_via_daemon_ipc,
 };
-use crate::daemon::DaemonEvent;
 use crate::ops::resolve_pen;
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
@@ -402,62 +401,51 @@ pub(crate) async fn run_events_to_writer<W: io::Write>(
         None => None,
     };
 
-    #[cfg(unix)]
-    {
-        let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-        let mut stream = tokio::select! {
+    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(()),
+        res = subscribe_events_via_daemon_ipc(
+            &ipc_sock,
+            target_group_id_hex.clone(),
+            EventsConsumer::EventsCli,
+        ) => res.map_err(|err| match err {
+            DaemonIpcError::LocalIpc(msg) => anyhow::anyhow!(
+                "hogman daemon is not running or local daemon IPC '{}' is unavailable ({}); start it with `hogman daemon` or `hogman service start`",
+                sanitize_cli_display(&ipc_sock.display().to_string()),
+                sanitize_cli_display(&msg),
+            ),
+            DaemonIpcError::DaemonRejected(msg) => anyhow::anyhow!(
+                "hogman daemon rejected event subscription: {}",
+                sanitize_cli_display(&msg),
+            ),
+        })?,
+    };
+
+    loop {
+        let ev = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            res = subscribe_events_via_daemon_ipc(
-                &ipc_sock,
-                target_group_id_hex.clone(),
-                EventsConsumer::EventsCli,
-            ) => res.map_err(|err| match err {
-                DaemonIpcError::LocalIpc(msg) => anyhow::anyhow!(
-                    "hogman daemon is not running or ipc.sock '{}' is unavailable ({}); start it with `hogman daemon` or `hogman service start`",
-                    sanitize_cli_display(&ipc_sock.display().to_string()),
-                    sanitize_cli_display(&msg),
-                ),
-                DaemonIpcError::DaemonRejected(msg) => anyhow::anyhow!(
-                    "hogman daemon rejected event subscription: {}",
-                    sanitize_cli_display(&msg),
-                ),
-            })?,
+            res = stream.next_event() => match res {
+                Ok(Some(ev)) => ev,
+                Ok(None) => bail!("{EVENT_STREAM_CLOSED_MSG}"),
+                Err(err) => return Err(err.context(EVENT_STREAM_CLOSED_MSG)),
+            },
         };
 
-        loop {
-            let ev = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                res = stream.next_event() => match res {
-                    Ok(Some(ev)) => ev,
-                    Ok(None) => bail!("{EVENT_STREAM_CLOSED_MSG}"),
-                    Err(err) => return Err(err.context(EVENT_STREAM_CLOSED_MSG)),
-                },
-            };
-
-            if let Some(ref want_gid) = target_group_id_hex
-                && ev.group_id() != want_gid.as_str()
-            {
-                continue;
-            }
-
-            let is_target_revoked = target_group_id_hex.is_some() && ev.is_pen_revoked();
-            if !write_daemon_event(writer, &ev, ctx.json)? {
-                return Ok(());
-            }
-            if is_target_revoked {
-                return Ok(());
-            }
+        if let Some(ref want_gid) = target_group_id_hex
+            && ev.group_id() != want_gid.as_str()
+        {
+            continue;
         }
-    }
 
-    #[cfg(not(unix))]
-    {
-        let _ = (&target_group_id_hex, &writer, &cancel);
-        bail!(
-            "hogman events requires Unix ipc.sock (not yet supported on this platform until Windows named-pipe IPC lands)"
-        );
+        let is_target_revoked = target_group_id_hex.is_some() && ev.is_pen_revoked();
+        if !write_daemon_event(writer, &ev, ctx.json)? {
+            return Ok(());
+        }
+        if is_target_revoked {
+            return Ok(());
+        }
     }
 }
 
@@ -859,10 +847,15 @@ mod tests {
             msg.contains("hogman daemon") && msg.contains("ipc.sock"),
             "error must clearly mention hogman daemon / ipc.sock, got: {msg}"
         );
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         assert!(
-            msg.contains("ipc.sock") && msg.contains("not yet supported"),
-            "non-Unix error must clearly mention ipc.sock / not yet supported, got: {msg}"
+            msg.contains("hogman daemon") && msg.contains(r"\\.\pipe\hogman-ipc-"),
+            "Windows error must clearly mention hogman daemon / named pipe, got: {msg}"
+        );
+        #[cfg(not(any(unix, windows)))]
+        assert!(
+            msg.contains("hogman daemon"),
+            "error must clearly mention hogman daemon, got: {msg}"
         );
         assert!(
             !state_dir.join(DAEMON_LOCK_FILE_NAME).exists() && !is_daemon_lock_held(&state_dir),

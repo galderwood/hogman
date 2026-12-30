@@ -12,7 +12,6 @@
 //! - Times out after 10 minutes and returns [`CliHandoffOutcome::TimedOut`] so `hogman init`
 //!   falls back cleanly to manual code paste
 
-use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -36,10 +35,8 @@ use zeroize::Zeroizing;
 use super::admission::{
     MAX_CLAIM_CODE_FILE_BYTES, read_claim_code_stdin_or_prompt, validate_pig_claim_code,
 };
-#[cfg(any(not(unix), test))]
-use super::terminal::MAX_SECRET_LINE_BYTES;
 #[cfg(not(unix))]
-use super::terminal::read_bounded_secret_line;
+use super::terminal::{MAX_SECRET_LINE_BYTES, read_bounded_secret_line};
 use super::terminal::{emit_secret_received_ok, read_structured_secret_line_masked};
 
 /// Maximum accepted `POST /callback` body size in bytes (rejects oversize with HTTP 413).
@@ -175,171 +172,14 @@ fn build_handoff_router(state: HandoffState) -> Router {
         .with_state(state)
 }
 
-/// Returns `true` when the CLI should try launching a browser automatically for `/cli` handoff.
-pub(crate) fn should_open_cli_browser(
-    open_browser: bool,
-    ssh_connection: Option<&OsStr>,
-    ssh_tty: Option<&OsStr>,
-) -> bool {
-    if !open_browser {
-        return false;
-    }
-    let in_ssh =
-        ssh_connection.is_some_and(|v| !v.is_empty()) || ssh_tty.is_some_and(|v| !v.is_empty());
-    !in_ssh
-}
-
-/// Returns the program and argument list used to open `url` in the default macOS browser
-/// (`open -- <url>` prevents leading-dash option injection).
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) fn macos_browser_open_command(url: &str) -> (&'static str, [&str; 2]) {
-    ("open", ["--", url])
-}
-
-/// Returns the program and argument list used to open `url` in the default Linux browser.
-#[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), allow(dead_code))]
-pub(crate) fn linux_browser_open_command(url: &str) -> (&'static str, [&str; 1]) {
-    ("xdg-open", [url])
-}
-
-/// Returns the program and argument list used to open `url` in the default Windows browser
-/// without invoking `cmd.exe` (so `&state=` query parameters are never split by the shell).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) fn windows_browser_open_command(url: &str) -> (&'static str, [&str; 2]) {
-    ("rundll32", ["url.dll,FileProtocolHandler", url])
-}
-
-fn validate_browser_open_url(url: &str) -> std::io::Result<()> {
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to launch browser for non-HTTP(S) or malformed URL",
-        ));
-    }
-    crate::dev_guard::reject_prod_url_str_in_dev_client("browser", url)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()))?;
-    Ok(())
-}
-
-#[cfg(any(target_os = "macos", windows, test))]
-fn check_browser_launcher_status(status: std::process::ExitStatus) -> std::io::Result<()> {
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "OS browser launcher exited with status {status}"
-        )))
-    }
-}
-
-/// Launches the OS default browser for an `http://` or `https://` URL without blocking the
-/// caller, spawning and reaping the child process on a background thread across macOS
-/// (`open -- <url>`), Linux (`xdg-open <url>`), and Windows
-/// (`rundll32 url.dll,FileProtocolHandler <url>`).
-pub(crate) fn open_url_in_browser_nonblocking(url: &str) -> std::io::Result<()> {
-    validate_browser_open_url(url)?;
-
-    let mut cmd = {
-        #[cfg(target_os = "macos")]
-        {
-            let (program, args) = macos_browser_open_command(url);
-            let mut c = std::process::Command::new(program);
-            c.args(args);
-            c
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let (program, args) = linux_browser_open_command(url);
-            let mut c = std::process::Command::new(program);
-            c.args(args);
-            c
-        }
-        #[cfg(windows)]
-        {
-            let (program, args) = windows_browser_open_command(url);
-            let mut c = std::process::Command::new(program);
-            c.args(args);
-            c
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "automatic browser launch is unsupported on this platform",
-            ));
-        }
-    };
-
-    let mut child = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-
-    let _ = std::thread::Builder::new()
-        .name("hogman-browser-reap".to_owned())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-
-    Ok(())
-}
-
-/// Launches the OS default browser for the CLI `/cli` sign-up handoff.
-///
-/// On macOS (`open -- <url>`) and Windows (`rundll32 url.dll,FileProtocolHandler <url>`),
-/// waits for the launcher's exit status so a non-zero exit immediately falls back to the
-/// manual paste prompt instead of waiting out the loopback timeout. On Linux/other Unix,
-/// spawns `xdg-open <url>` non-blocking with a background reaper because `xdg-open` may stay
-/// alive for the lifetime of the browser process.
-fn open_url_in_browser(url: &str) -> std::io::Result<()> {
-    validate_browser_open_url(url)?;
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        open_url_in_browser_nonblocking(url)
-    }
-
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let mut cmd = {
-            #[cfg(target_os = "macos")]
-            {
-                let (program, args) = macos_browser_open_command(url);
-                let mut c = std::process::Command::new(program);
-                c.args(args);
-                c
-            }
-            #[cfg(windows)]
-            {
-                let (program, args) = windows_browser_open_command(url);
-                let mut c = std::process::Command::new(program);
-                c.args(args);
-                c
-            }
-        };
-
-        let status = cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-
-        check_browser_launcher_status(status)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "automatic browser launch is unsupported on this platform",
-        ))
-    }
-}
+#[cfg(all(test, unix))]
+pub(crate) use hogman_client_core::browser_open::check_browser_launcher_status;
+#[cfg(test)]
+pub(crate) use hogman_client_core::browser_open::{
+    linux_browser_open_command, macos_browser_open_command, open_url_in_browser_nonblocking,
+    windows_browser_open_command,
+};
+pub(crate) use hogman_client_core::browser_open::{open_url_in_browser, should_open_cli_browser};
 
 /// Builds the `GET <signup_url>/cli?port=<u16>&state=<hex32>` URL strictly bound to `127.0.0.1:<port>`.
 pub fn build_cli_handoff_url(signup_url: &Url, port: u16, state_hex: &str) -> anyhow::Result<Url> {
@@ -755,6 +595,8 @@ mod tests {
 
     #[test]
     fn should_open_cli_browser_respects_flag_and_ssh_env() {
+        use std::ffi::OsStr;
+
         assert!(should_open_cli_browser(true, None, None));
         assert!(!should_open_cli_browser(false, None, None));
         assert!(!should_open_cli_browser(
@@ -860,63 +702,5 @@ mod tests {
                 .expect("wait_readable_non_regular_fd should succeed");
         let _ = std::fs::remove_file(&path);
         assert!(!ready, "empty regular file must report false (fallback)");
-    }
-
-    #[tokio::test]
-    async fn cancellable_event_paste_callback_win_preserves_subsequent_prompt_input() {
-        use super::super::terminal::{SecretFeedbackMode, read_line_from_event_source};
-        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct CancelOnDrop(Arc<AtomicBool>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let remaining = Arc::new(std::sync::Mutex::new(VecDeque::from([Event::Key(
-            KeyEvent::new_with_kind(KeyCode::Char('m'), KeyModifiers::NONE, KeyEventKind::Press),
-        )])));
-
-        let (tx, rx) = oneshot::channel::<&'static str>();
-        let _ = tx.send("callback-won");
-
-        let cancel_worker = Arc::clone(&cancel);
-        let remaining_worker = Arc::clone(&remaining);
-        let winner = {
-            let cancel_guard = CancelOnDrop(Arc::clone(&cancel));
-            let mut reader = tokio::task::spawn_blocking(move || {
-                let mut sink = Vec::new();
-                read_line_from_event_source(
-                    MAX_SECRET_LINE_BYTES,
-                    true,
-                    SecretFeedbackMode::MaskStars,
-                    &mut sink,
-                    &cancel_worker,
-                    || {
-                        std::thread::sleep(Duration::from_millis(20));
-                        Ok(false)
-                    },
-                    || Ok(remaining_worker.lock().unwrap().pop_front().expect("event")),
-                )
-            });
-            let w = tokio::select! {
-                res = rx => res.unwrap(),
-                _ = &mut reader => "stdin-won",
-            };
-            drop(cancel_guard);
-            let _ = reader.await;
-            w
-        };
-        assert_eq!(winner, "callback-won");
-        assert!(cancel.load(Ordering::Acquire));
-        assert_eq!(
-            remaining.lock().unwrap().len(),
-            1,
-            "subsequent prompt keystroke must remain unconsumed after callback win"
-        );
     }
 }

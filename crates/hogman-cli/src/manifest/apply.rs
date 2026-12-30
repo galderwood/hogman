@@ -10,17 +10,19 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use serde::Serialize;
 use hogman_dag::{
-    AuthorityState, Ed25519SecretKey, HostShareEntry, HostSharesPayload,
+    AuthorityState, Ed25519SecretKey, HostShareEntry, HostShareKind, HostSharesPayload,
     encrypt_and_sign_host_shares,
 };
 use hogman_hostd::config::LocalSharesFile;
 use hogman_hostd::ssrf::DialGuard;
 
 use crate::cli::sanitize_cli_display;
-#[cfg(unix)]
-use crate::daemon::{default_ipc_socket_path, is_daemon_lock_held};
-use crate::daemon::{DialBindTarget, LocalDialsFile, default_dials_file_path};
+use crate::daemon::{
+    ConnectBindTarget, LocalConnectsFile, default_connects_file_path, default_ipc_socket_path,
+    is_daemon_lock_held, is_ipc_endpoint_present,
+};
 use crate::ops::{
     default_hostd_pid_path, default_shares_file_path, default_streams_file_path,
     load_verified_host_context_hot_only, load_verified_pen_gmk, signal_hostd_sighup,
@@ -34,8 +36,8 @@ use crate::state::{
 
 use super::schema::{MAX_MANIFEST_FILE_BYTES, parse_manifest_bytes};
 use super::validate::{
-    PenPlan, PlannedManifest, build_and_validate_pen_plan, format_apply_plan, select_target_pens,
-    validate_platform_constraints,
+    PenPlan, PlanDiffOp, PlannedManifest, build_and_validate_pen_plan, format_apply_plan,
+    select_target_pens, validate_platform_constraints,
 };
 
 /// Options for [`apply_manifest_with_io`].
@@ -103,6 +105,7 @@ pub enum ApplyPenStatus {
     Unchanged,
     Failed,
     Skipped,
+    DryRun,
 }
 
 impl ApplyPenStatus {
@@ -112,8 +115,66 @@ impl ApplyPenStatus {
             Self::Unchanged => "unchanged",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
+            Self::DryRun => "dry_run",
         }
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Structured single-resource change item emitted in `hogman apply --json` / `--dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonChange {
+    pub action: &'static str,
+    pub name: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_badge: Option<&'static str>,
+}
+
+/// Structured security-elevation notice emitted in `hogman apply --json` / `--dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonElevation {
+    pub pen: String,
+    pub resource: String,
+    pub flag: &'static str,
+    pub reason: String,
+    pub effective_target: String,
+}
+
+/// Structured per-pen plan and execution summary emitted in `hogman apply --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonPen {
+    pub pen: String,
+    pub status: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_seq: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub registry_ahead: bool,
+    pub shares: Vec<ApplyJsonChange>,
+    pub listeners: Vec<ApplyJsonChange>,
+    pub connects: Vec<ApplyJsonChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub send: Vec<ApplyJsonChange>,
+    pub elevations: Vec<ApplyJsonElevation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+}
+
+/// Top-level machine-readable JSON output for `hogman apply --json` and `hogman apply --dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonOutput {
+    pub manifest: String,
+    pub status: &'static str,
+    pub dry_run: bool,
+    pub prune: bool,
+    pub declined: bool,
+    pub ok: bool,
+    pub elevations: Vec<ApplyJsonElevation>,
+    pub pens: Vec<ApplyJsonPen>,
 }
 
 /// Per-pen execution summary in [`ApplyReport`].
@@ -141,6 +202,136 @@ impl ApplyReport {
         self.outcomes
             .iter()
             .any(|o| o.status == ApplyPenStatus::Failed)
+    }
+
+    /// Projects this [`ApplyReport`] into a structured [`ApplyJsonOutput`] carrying per-pen
+    /// planned `shares`, `listeners`, `connects` create/update/remove/unchanged diffs and
+    /// required `elevations[]` so `hogman apply --dry-run --json` gives scripts and agents the
+    /// exact same plan as human output (`#6489`).
+    pub fn to_json_output(&self) -> ApplyJsonOutput {
+        let plan_by_slug: BTreeMap<&str, &PenPlan> = self
+            .plan
+            .pens
+            .iter()
+            .map(|p| (p.pen_slug.as_str(), p))
+            .collect();
+
+        let map_elevation = |ev: &super::validate::ElevationItem| ApplyJsonElevation {
+            pen: ev.pen_slug.clone(),
+            resource: ev.resource.clone(),
+            flag: ev.flag.as_str(),
+            reason: ev.reason.clone(),
+            effective_target: ev.effective_target.clone(),
+        };
+
+        let extract_plan_sections = |pen_plan: Option<&PenPlan>| {
+            let mut shares = Vec::new();
+            let mut listeners = Vec::new();
+            let mut connects = Vec::new();
+            let mut send = Vec::new();
+            let mut elevations = Vec::new();
+            let mut notices = Vec::new();
+            if let Some(p) = pen_plan {
+                for item in &p.diff_items {
+                    let action = match item.op {
+                        PlanDiffOp::Add => "create",
+                        PlanDiffOp::Update => "update",
+                        PlanDiffOp::Remove => "remove",
+                        PlanDiffOp::Unchanged => "unchanged",
+                    };
+                    let change = ApplyJsonChange {
+                        action,
+                        name: item.name.clone(),
+                        detail: item.detail.clone(),
+                        target_badge: item.target_badge,
+                    };
+                    match item.category {
+                        "share" => shares.push(change),
+                        "listener" => listeners.push(change),
+                        "connect" => connects.push(change),
+                        "send" => send.push(change),
+                        _ => {}
+                    }
+                }
+                elevations = p.elevations.iter().map(map_elevation).collect();
+                notices = p.info_highlights.clone();
+            }
+            (shares, listeners, connects, send, elevations, notices)
+        };
+
+        let pens: Vec<ApplyJsonPen> = if self.declined && self.outcomes.is_empty() {
+            self.plan
+                .pens
+                .iter()
+                .map(|p| {
+                    let (shares, listeners, connects, send, elevations, notices) =
+                        extract_plan_sections(Some(p));
+                    ApplyJsonPen {
+                        pen: p.pen_slug.clone(),
+                        status: "declined".to_owned(),
+                        message: "declined by operator".to_owned(),
+                        published_seq: None,
+                        registry_ahead: false,
+                        shares,
+                        listeners,
+                        connects,
+                        send,
+                        elevations,
+                        notices,
+                    }
+                })
+                .collect()
+        } else {
+            self.outcomes
+                .iter()
+                .map(|o| {
+                    let pen_plan = plan_by_slug.get(o.pen_slug.as_str()).copied();
+                    let (shares, listeners, connects, send, elevations, notices) =
+                        extract_plan_sections(pen_plan);
+                    ApplyJsonPen {
+                        pen: o.pen_slug.clone(),
+                        status: o.status.as_str().to_owned(),
+                        message: o.message.clone(),
+                        published_seq: o.published_seq,
+                        registry_ahead: o.registry_ahead,
+                        shares,
+                        listeners,
+                        connects,
+                        send,
+                        elevations,
+                        notices,
+                    }
+                })
+                .collect()
+        };
+
+        let status = if self.dry_run {
+            "dry_run"
+        } else if self.declined {
+            "declined"
+        } else if self.has_failure() {
+            "failed"
+        } else if !self.plan.has_any_change() {
+            "unchanged"
+        } else {
+            "applied"
+        };
+
+        ApplyJsonOutput {
+            manifest: self.plan.manifest_display_path.display().to_string(),
+            status,
+            dry_run: self.dry_run,
+            prune: self.plan.prune,
+            declined: self.declined,
+            ok: !self.has_failure(),
+            elevations: self
+                .plan
+                .all_elevations()
+                .into_iter()
+                .map(map_elevation)
+                .collect(),
+            pens,
+        }
     }
 
     /// Formats the deterministic per-pen status table (`@swinherd` `#6204` Q4).
@@ -221,19 +412,15 @@ pub async fn apply_manifest_with_io(
         ClientStore::open(state_dir.to_path_buf())?
     };
 
-    // Determine whether `hogman daemon` `ipc.sock` is currently active on Unix.
-    #[cfg(unix)]
+    // Determine whether `hogman daemon` local IPC is currently active.
     let ipc_sock_path = default_ipc_socket_path(state_dir);
-    #[cfg(unix)]
-    let ipc_active = ipc_sock_path.exists() && is_daemon_lock_held(state_dir);
-    #[cfg(not(unix))]
-    let ipc_active = false;
+    let ipc_active = is_daemon_lock_held(state_dir) && is_ipc_endpoint_present(&ipc_sock_path);
 
-    // Collect existing dial binds/counts from UNTOUCHED pens (so MAX_PERSISTENT_DIALS_TOTAL = 64
+    // Collect existing connect binds/counts from UNTOUCHED pens (so MAX_PERSISTENT_CONNECTS_TOTAL = 64
     // and cross-pen bind uniqueness are enforced across the whole machine in Phase 0!).
     let selected_set: HashSet<&str> = selected_pens.iter().map(String::as_str).collect();
-    let mut untouched_dial_binds: HashSet<DialBindTarget> = HashSet::new();
-    let mut untouched_dial_count: usize = 0;
+    let mut untouched_connect_binds: HashSet<ConnectBindTarget> = HashSet::new();
+    let mut untouched_connect_count: usize = 0;
     for rec in store.list_pens() {
         if !matches!(rec.status, PenLifecycleStatus::Active) {
             continue;
@@ -241,21 +428,21 @@ pub async fn apply_manifest_with_io(
         if selected_set.contains(rec.pen_slug.as_str()) {
             continue;
         }
-        let dials_path = default_dials_file_path(state_dir, &rec.group_id);
-        if let Some(df) = LocalDialsFile::load_from_file_optional(&dials_path)? {
-            untouched_dial_count = untouched_dial_count.saturating_add(df.dials.len());
+        let connects_path = default_connects_file_path(state_dir, &rec.group_id);
+        if let Some(cf) = LocalConnectsFile::load_from_file_optional(&connects_path)? {
+            untouched_connect_count = untouched_connect_count.saturating_add(cf.connects.len());
             let dg = DialGuard::new();
-            if let Ok(validated) = df.validate_entries(&rec.device_pubkey, &dg) {
-                for vd in validated {
-                    untouched_dial_binds.insert(vd.bind);
+            if let Ok(validated) = cf.validate_entries(&rec.device_pubkey, &dg) {
+                for vc in validated {
+                    untouched_connect_binds.insert(vc.bind);
                 }
             }
         }
     }
 
-    // Track cumulative dial binds/counts across earlier targeted pens in this same manifest!
-    let mut cumulative_dial_binds = untouched_dial_binds;
-    let mut cumulative_dial_count = untouched_dial_count;
+    // Track cumulative connect binds/counts across earlier targeted pens in this same manifest!
+    let mut cumulative_connect_binds = untouched_connect_binds;
+    let mut cumulative_connect_count = untouched_connect_count;
 
     let mut pen_contexts: Vec<PenRuntimeContext> = Vec::with_capacity(selected_pens.len());
     let mut plans_for_display: Vec<PenPlan> = Vec::with_capacity(selected_pens.len());
@@ -315,27 +502,27 @@ pub async fn apply_manifest_with_io(
             pen_manifest,
             opts.prune,
             ipc_active,
-            &cumulative_dial_binds,
-            cumulative_dial_count,
+            &cumulative_connect_binds,
+            cumulative_connect_count,
         )?;
 
         if plan.requires_host_active && !state.is_host_active(&rec.device_pubkey) {
             bail!(
-                "Hosting is not enabled on this computer for pen '{pen_slug}' (required to serve shares or listeners; dials-only pens do not require hosting)."
+                "Hosting is not enabled on this computer for pen '{pen_slug}' (required to serve shares or listeners; connects-only pens do not require hosting)."
             );
         }
 
-        // Accumulate this pen's validated desired dials for cross-pen collision checks against
+        // Accumulate this pen's validated desired connects for cross-pen collision checks against
         // subsequent pens in the same multi-pen manifest.
         let dg = DialGuard::new();
-        for vd in plan
-            .desired_dials_file
+        for vc in plan
+            .desired_connects_file
             .validate_entries(&rec.device_pubkey, &dg)?
         {
-            cumulative_dial_binds.insert(vd.bind);
+            cumulative_connect_binds.insert(vc.bind);
         }
-        cumulative_dial_count =
-            cumulative_dial_count.saturating_add(plan.desired_dials_file.dials.len());
+        cumulative_connect_count =
+            cumulative_connect_count.saturating_add(plan.desired_connects_file.connects.len());
 
         plans_for_display.push(plan.clone());
         if let Some(sk_host) = sk_host_opt {
@@ -363,7 +550,7 @@ pub async fn apply_manifest_with_io(
             .map(|p| ApplyPenOutcome {
                 pen_slug: p.pen_slug.clone(),
                 status: if p.has_any_change() {
-                    ApplyPenStatus::Skipped
+                    ApplyPenStatus::DryRun
                 } else {
                     ApplyPenStatus::Unchanged
                 },
@@ -517,7 +704,6 @@ async fn apply_single_pen(
     let current_gmk_epoch = ctx.state.gmk_epoch();
 
     // --- Phase 1: Pre-Publish Live Daemon Validation (`ValidatePenConfig`) ---
-    #[cfg(unix)]
     let daemon_ipc_sock = if ipc_active {
         let sock = default_ipc_socket_path(state_dir);
         match crate::daemon::validate_pen_config_via_daemon_ipc(
@@ -525,7 +711,7 @@ async fn apply_single_pen(
             gid.to_hex(),
             ctx.plan.desired_shares_file.shares.clone(),
             ctx.plan.desired_streams_file.streams.clone(),
-            ctx.plan.desired_dials_file.dials.clone(),
+            ctx.plan.desired_connects_file.connects.clone(),
         )
         .await
         {
@@ -558,8 +744,6 @@ async fn apply_single_pen(
     } else {
         None
     };
-    #[cfg(not(unix))]
-    let _ = ipc_active;
 
     // --- Phase 2: Single Idempotent `SignedHostShares` Publish (outside `.state.lock`) ---
     let mut published_seq: Option<u64> = None;
@@ -682,7 +866,7 @@ async fn apply_single_pen(
     // --- Phase 3: Snapshot previous local files, single `.state.lock` atomic commit, reload ---
     let shares_path = default_shares_file_path(state_dir, &gid);
     let streams_path = default_streams_file_path(state_dir, &gid);
-    let dials_path = default_dials_file_path(state_dir, &gid);
+    let connects_path = default_connects_file_path(state_dir, &gid);
     let pid_path = ctx
         .plan
         .standalone_hostd
@@ -698,14 +882,13 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 None,
                 None,
                 None,
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed snapshotting shares.json before commit: {err}"),
             )
@@ -720,21 +903,20 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 None,
                 None,
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed snapshotting streams.json before commit: {err}"),
             )
             .await;
         }
     };
-    let prev_dials_bytes = match read_optional_existing_bytes(&dials_path) {
+    let prev_connects_bytes = match read_optional_existing_bytes(&connects_path) {
         Ok(b) => b,
         Err(err) => {
             return run_phase3_rollback(
@@ -742,16 +924,15 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
                 None,
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
-                format!("failed snapshotting dials.json before commit: {err}"),
+                format!("failed snapshotting connects.json before commit: {err}"),
             )
             .await;
         }
@@ -764,21 +945,20 @@ async fn apply_single_pen(
             &ctx,
             &shares_path,
             &streams_path,
-            &dials_path,
+            &connects_path,
             prev_shares_bytes.as_deref(),
             prev_streams_bytes.as_deref(),
-            prev_dials_bytes.as_deref(),
+            prev_connects_bytes.as_deref(),
             published_seq,
             &prior_entries_for_rollback,
             gmk_for_rollback.as_ref(),
-            #[cfg(unix)]
             daemon_ipc_sock.as_deref(),
             injected_err.clone(),
         )
         .await;
     }
 
-    let dials_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_dials_file) {
+    let connects_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_connects_file) {
         Ok(b) => b,
         Err(err) => {
             return run_phase3_rollback(
@@ -786,16 +966,15 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
-                format!("failed serializing dials.json: {err}"),
+                format!("failed serializing connects.json: {err}"),
             )
             .await;
         }
@@ -808,14 +987,13 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed serializing shares.json: {err}"),
             )
@@ -830,14 +1008,13 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed serializing streams.json: {err}"),
             )
@@ -845,8 +1022,8 @@ async fn apply_single_pen(
         }
     };
 
-    let write_dials = ctx.plan.dials_changed
-        || (prev_dials_bytes.is_none() && !ctx.plan.desired_dials_file.dials.is_empty());
+    let write_connects = ctx.plan.connects_changed
+        || (prev_connects_bytes.is_none() && !ctx.plan.desired_connects_file.connects.is_empty());
     let write_shares = ctx.plan.shares_changed
         || (prev_shares_bytes.is_none() && !ctx.plan.desired_shares_file.shares.is_empty());
     let write_streams = ctx.plan.streams_changed
@@ -903,18 +1080,18 @@ async fn apply_single_pen(
             Ok(())
         },
         |updated_rec, _root_dir| {
-            // Write dials -> shares -> streams atomically via atomic_write_private (0600 / Windows PROTECTED_DACL).
-            let mut wrote_dials = false;
+            // Write connects -> shares -> streams atomically via atomic_write_private (0600 / Windows PROTECTED_DACL).
+            let mut wrote_connects = false;
             let mut wrote_shares = false;
-            if write_dials {
-                atomic_write_private(&dials_path, &dials_bytes)?;
-                wrote_dials = true;
+            if write_connects {
+                atomic_write_private(&connects_path, &connects_bytes)?;
+                wrote_connects = true;
             }
             if write_shares
                 && let Err(err) = atomic_write_private(&shares_path, &shares_bytes)
             {
-                if wrote_dials {
-                    let _ = restore_file_bytes(&dials_path, prev_dials_bytes.as_deref());
+                if wrote_connects {
+                    let _ = restore_file_bytes(&connects_path, prev_connects_bytes.as_deref());
                 }
                 return Err(err);
             } else if write_shares {
@@ -926,8 +1103,8 @@ async fn apply_single_pen(
                 if wrote_shares {
                     let _ = restore_file_bytes(&shares_path, prev_shares_bytes.as_deref());
                 }
-                if wrote_dials {
-                    let _ = restore_file_bytes(&dials_path, prev_dials_bytes.as_deref());
+                if wrote_connects {
+                    let _ = restore_file_bytes(&connects_path, prev_connects_bytes.as_deref());
                 }
                 return Err(err);
             }
@@ -963,6 +1140,9 @@ async fn apply_single_pen(
                 }
                 updated_rec.reconcile_share_pins_with_state(&ctx.state);
                 for entry in &ctx.plan.desired_host_entries {
+                    if !matches!(entry.kind, HostShareKind::Web | HostShareKind::Folder) {
+                        continue;
+                    }
                     let scope_key = canonical_share_scope_key(&entry.slug);
                     if !updated_rec.orphaned_share_slugs.contains(&scope_key) {
                         updated_rec
@@ -984,14 +1164,13 @@ async fn apply_single_pen(
                 &ctx,
                 &shares_path,
                 &streams_path,
-                &dials_path,
+                &connects_path,
                 prev_shares_bytes.as_deref(),
                 prev_streams_bytes.as_deref(),
-                prev_dials_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("Phase 3 local commit failed: {err}"),
             )
@@ -1000,38 +1179,38 @@ async fn apply_single_pen(
     };
 
     // --- Platform Reload Dispatch ---
+    if let Some(ref sock) = daemon_ipc_sock {
+        if let Err(reload_err) =
+            crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await
+        {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &connects_path,
+                prev_shares_bytes.as_deref(),
+                prev_streams_bytes.as_deref(),
+                prev_connects_bytes.as_deref(),
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                Some(sock.as_path()),
+                format!("hogman daemon ReloadPenConfig failed: {reload_err}"),
+            )
+            .await;
+        }
+        return ApplyPenOutcome {
+            pen_slug,
+            status: ApplyPenStatus::Applied,
+            message: "applied (reloaded hogman daemon)".to_owned(),
+            published_seq: committed_seq,
+            registry_ahead: false,
+        };
+    }
+
     #[cfg(unix)]
     {
-        if let Some(ref sock) = daemon_ipc_sock {
-            if let Err(reload_err) =
-                crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await
-            {
-                return run_phase3_rollback(
-                    store,
-                    &ctx,
-                    &shares_path,
-                    &streams_path,
-                    &dials_path,
-                    prev_shares_bytes.as_deref(),
-                    prev_streams_bytes.as_deref(),
-                    prev_dials_bytes.as_deref(),
-                    published_seq,
-                    &prior_entries_for_rollback,
-                    gmk_for_rollback.as_ref(),
-                    Some(sock.as_path()),
-                    format!("hogman daemon ReloadPenConfig failed: {reload_err}"),
-                )
-                .await;
-            }
-            return ApplyPenOutcome {
-                pen_slug,
-                status: ApplyPenStatus::Applied,
-                message: "applied (reloaded hogman daemon)".to_owned(),
-                published_seq: committed_seq,
-                registry_ahead: false,
-            };
-        }
-
         if ctx.plan.standalone_hostd.is_some() {
             // Standalone hogman-hostd has no control socket: signal via live-flock SIGHUP,
             // NEVER report "applied", and exit non-zero (`@swinherd` `#6204` #1b).
@@ -1071,7 +1250,7 @@ async fn apply_single_pen(
         ApplyPenOutcome {
             pen_slug,
             status: ApplyPenStatus::Applied,
-            message: "saved; daemon watcher will reload".to_owned(),
+            message: "saved; no running hogman daemon found — nothing has reloaded these changes yet".to_owned(),
             published_seq: committed_seq,
             registry_ahead: false,
         }
@@ -1084,14 +1263,14 @@ async fn run_phase3_rollback(
     ctx: &PenRuntimeContext,
     shares_path: &Path,
     streams_path: &Path,
-    dials_path: &Path,
+    connects_path: &Path,
     prev_shares_bytes: Option<&[u8]>,
     prev_streams_bytes: Option<&[u8]>,
-    prev_dials_bytes: Option<&[u8]>,
+    prev_connects_bytes: Option<&[u8]>,
     published_seq: Option<u64>,
     prior_entries: &[HostShareEntry],
     gmk_for_rollback: Option<&hogman_dag::Gmk>,
-    #[cfg(unix)] daemon_ipc_sock: Option<&Path>,
+    daemon_ipc_sock: Option<&Path>,
     cause: String,
 ) -> ApplyPenOutcome {
     let pen_slug = ctx.plan.pen_slug.clone();
@@ -1100,7 +1279,7 @@ async fn run_phase3_rollback(
     let current_gmk_epoch = ctx.state.gmk_epoch();
 
     // 1. Restore local JSON files atomically.
-    let _ = restore_file_bytes(dials_path, prev_dials_bytes);
+    let _ = restore_file_bytes(connects_path, prev_connects_bytes);
     let _ = restore_file_bytes(shares_path, prev_shares_bytes);
     let _ = restore_file_bytes(streams_path, prev_streams_bytes);
     if ctx.plan.accept_incoming_sends_changed {
@@ -1116,7 +1295,6 @@ async fn run_phase3_rollback(
         );
     }
 
-    #[cfg(unix)]
     if let Some(sock) = daemon_ipc_sock {
         let _ = crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await;
     }

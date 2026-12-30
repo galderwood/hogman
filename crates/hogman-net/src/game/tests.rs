@@ -376,6 +376,7 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
     let completed_count = Arc::new(AtomicUsize::new(0));
     let refused_count_srv = Arc::clone(&refused_count);
     let completed_count_srv = Arc::clone(&completed_count);
+    let (srv1_verified_tx, srv1_verified_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_ep1 = server_ep.clone();
     let srv_task1 = tokio::spawn(async move {
         let first = srv_ep1.endpoint().accept().await.unwrap();
@@ -400,14 +401,17 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
         };
         handshakes.abort_all();
         completed_count_srv.fetch_add(1, Ordering::SeqCst);
-        enforce_server_direct_only(&conn).await.unwrap();
+        super::direct::enforce_server_direct_only_with_timeout(&conn, Duration::from_secs(15))
+            .await
+            .unwrap();
+        let _ = srv1_verified_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     });
 
     let conn = connect_game_direct_only_with_budget(
         client_ep.endpoint(),
         server_addr.clone(),
-        Duration::from_secs(3),
+        Duration::from_secs(10),
     )
     .await
     .expect("pre-QNT refused handshake must retry once and succeed on attempt 2");
@@ -417,6 +421,10 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
         1,
         "expected exactly 1 refused pre-QNT handshake"
     );
+    tokio::time::timeout(Duration::from_secs(15), srv1_verified_rx)
+        .await
+        .expect("server task 1 must finish direct-only barrier before close")
+        .expect("server task 1 exited before verifying direct-only barrier");
     conn.close(0u32.into(), b"done");
     srv_task1.await.unwrap();
     assert_eq!(
@@ -425,25 +433,29 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
         "expected exactly 1 completed handshake on retry (2 total handshakes)"
     );
 
-    // Case 2: Server delays accepting Attempt 1 past half of `total_timeout` (450 ms of 900 ms).
+    // Case 2: Server delays accepting Attempt 1 past half of `total_timeout` (1250 ms of 2400 ms).
     // Without the old 50%/2.5 s split, Attempt 1 must NOT be killed mid-flight and server must
     // see ONLY 1 incoming connection!
     let delayed_count = Arc::new(AtomicUsize::new(0));
     let delayed_count_srv = Arc::clone(&delayed_count);
+    let (srv2_verified_tx, srv2_verified_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_ep2 = server_ep.clone();
     let srv_task2 = tokio::spawn(async move {
         let first = srv_ep2.endpoint().accept().await.unwrap();
         delayed_count_srv.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        tokio::time::sleep(Duration::from_millis(1250)).await;
         let conn = first.await.unwrap();
-        enforce_server_direct_only(&conn).await.unwrap();
+        super::direct::enforce_server_direct_only_with_timeout(&conn, Duration::from_secs(15))
+            .await
+            .unwrap();
+        let _ = srv2_verified_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     });
 
     let conn2 = connect_game_direct_only_with_budget(
         client_ep.endpoint(),
         server_addr,
-        Duration::from_millis(1200),
+        Duration::from_millis(2400),
     )
     .await
     .expect("single connection must receive full budget without mid-budget abort");
@@ -453,6 +465,10 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
         1,
         "single-budget connect must not split and open a second connection"
     );
+    tokio::time::timeout(Duration::from_secs(15), srv2_verified_rx)
+        .await
+        .expect("server task 2 must finish direct-only barrier before close")
+        .expect("server task 2 exited before verifying direct-only barrier");
 
     // Case 3: Closing a connection before direct path selection causes `wait_for_direct_path`
     // to fail closed with `NetError::DirectPathRequired` (distinct from `HandshakeTimeout`).

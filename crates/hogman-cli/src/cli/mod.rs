@@ -30,9 +30,12 @@ mod update;
 pub(crate) mod wake;
 
 #[cfg(test)]
+pub(crate) mod ops_cli_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake_tests;
 
-use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -52,11 +55,11 @@ pub use admission::{
     validate_signup_url,
 };
 pub use args::{
-    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DialArgs,
-    DialCommand, ExportArgs, GameCommand, HostdCommand, HostdInitConfigArgs, InboxArgs,
-    InboxCommand, InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand,
-    MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs,
-    ServerCommand, ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
+    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, ConnectArgs,
+    ConnectCommand, ExportArgs, HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand,
+    InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand, MsgArgs,
+    NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs, ServerCommand,
+    ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -68,8 +71,6 @@ pub use pen::{
     resolve_init_prompts_with_proposal_io,
 };
 pub use runtime::run_native_host_multicall;
-#[cfg(test)]
-pub(crate) use runtime::spawn_native_snapshot_watcher;
 pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use status::{
@@ -86,19 +87,11 @@ pub use terminal::{
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 
-/// Dedicated pen apex domain (`p.hogpen.network` in prod; `p.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(not(feature = "dev-client"))]
-pub use hogman_dag::DEFAULT_PEN_APEX;
-/// Dedicated pen apex domain (`p.dev.hogman-test.jp.net` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_PEN_APEX: &str = crate::dev_guard::DEV_DEFAULT_PEN_APEX;
-
-/// Default registry URL used when `--registry` is omitted.
-#[cfg(not(feature = "dev-client"))]
-pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
-/// Default registry URL used when `--registry` is omitted (`hogman-v2-dev` under `--features dev-client`).
-#[cfg(feature = "dev-client")]
-pub const DEFAULT_REGISTRY_URL: &str = crate::dev_guard::DEV_DEFAULT_REGISTRY_URL;
+pub use hogman_client_core::dev_guard::{
+    DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, default_state_dir,
+};
+#[cfg(test)]
+use hogman_client_core::dev_guard::resolve_default_state_dir;
 
 /// Formats the canonical Design v2.1 §4.2 operator warning for a revoked previously authorized
 /// wake publisher (`stderr` only; every string sanitized through [`sanitize_cli_display`]).
@@ -289,71 +282,6 @@ fn format_error_block(
     rendered
 }
 
-fn resolve_default_state_dir(
-    xdg_state_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> anyhow::Result<PathBuf> {
-    #[cfg(not(feature = "dev-client"))]
-    const XDG_DIR_NAME: &str = "hogman";
-    #[cfg(feature = "dev-client")]
-    const XDG_DIR_NAME: &str = "hogman-dev";
-
-    #[cfg(not(feature = "dev-client"))]
-    const HOME_DIR_NAME: &str = ".hogman";
-    #[cfg(feature = "dev-client")]
-    const HOME_DIR_NAME: &str = ".hogman-dev";
-
-    if let Some(xdg) = xdg_state_home
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join(XDG_DIR_NAME));
-    }
-    if let Some(home) = home
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home).join(HOME_DIR_NAME));
-    }
-    bail!(
-        "cannot determine local Hogman state directory: neither XDG_STATE_HOME nor HOME is set \
-         (pass --state-dir or set HOGMAN_STATE_DIR explicitly)"
-    )
-}
-
-/// Resolves the default local state directory cleanly without embedding personal paths
-/// or falling back to world-shared `/tmp`.
-pub fn default_state_dir() -> anyhow::Result<PathBuf> {
-    let xdg = std::env::var_os("XDG_STATE_HOME");
-    let home = std::env::var_os("HOME");
-    #[cfg(windows)]
-    {
-        #[cfg(not(feature = "dev-client"))]
-        const WIN_LOCAL_DIR_NAME: &str = "hogman";
-        #[cfg(feature = "dev-client")]
-        const WIN_LOCAL_DIR_NAME: &str = "hogman-dev";
-
-        #[cfg(not(feature = "dev-client"))]
-        const WIN_PROFILE_DIR_NAME: &str = ".hogman";
-        #[cfg(feature = "dev-client")]
-        const WIN_PROFILE_DIR_NAME: &str = ".hogman-dev";
-
-        if xdg.as_deref().is_none_or(|v| v.is_empty())
-            && home.as_deref().is_none_or(|v| v.is_empty())
-        {
-            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-                && !local_app_data.is_empty()
-            {
-                return Ok(PathBuf::from(local_app_data).join(WIN_LOCAL_DIR_NAME));
-            }
-            if let Some(user_profile) = std::env::var_os("USERPROFILE")
-                && !user_profile.is_empty()
-            {
-                return Ok(PathBuf::from(user_profile).join(WIN_PROFILE_DIR_NAME));
-            }
-        }
-    }
-    resolve_default_state_dir(xdg.as_deref(), home.as_deref())
-}
-
 /// Executes a parsed [`Cli`] invocation.
 pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     if cli.allow_insecure_http {
@@ -466,7 +394,7 @@ fn dispatch_cli_command(
             let a = *args;
             let mut io = knock::StdApproveIo;
             let auto_service_enabled = service::is_auto_service_enabled(&ctx, a.no_service);
-            let (submitted, outcome) = knock::run_pobox_knock(
+            let (submitted, outcome) = knock::run_pobox_knock_with_client_only(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
@@ -475,6 +403,7 @@ fn dispatch_cli_command(
                 a.handle.as_deref(),
                 a.device_name.as_deref(),
                 a.server,
+                a.client_only,
                 a.no_wait,
                 auto_service_enabled,
                 a.registry,
@@ -550,6 +479,7 @@ fn dispatch_cli_command(
         Commands::Approve {
             pen,
             door_id,
+            client_only,
             no_auto_renew,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
@@ -559,6 +489,7 @@ fn dispatch_cli_command(
                 ctx.json,
                 pen.as_deref(),
                 door_id.as_deref(),
+                client_only,
                 no_auto_renew,
                 ctx.password_file.as_deref(),
                 &mut io,
@@ -644,9 +575,8 @@ fn dispatch_cli_command(
             pen,
             target,
             device,
-            all,
             yes,
-        } => Box::pin(async move { kick::run_kick(&ctx, pen, target, device, all, yes).await }),
+        } => Box::pin(async move { kick::run_kick(&ctx, pen, target, device, yes).await }),
         Commands::Member { action } => Box::pin(async move { pen::run_member(&ctx, action).await }),
         Commands::Pen { action } => Box::pin(async move { pen::run_pen(&ctx, action).await }),
         Commands::Pens => Box::pin(async move { pen::run_pen_list(&ctx) }),
@@ -658,9 +588,8 @@ fn dispatch_cli_command(
             Box::pin(async move { share::run_unshare(&ctx, name, pen, offline).await })
         }
         Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action).await }),
-        Commands::Game { action } => Box::pin(async move { runtime::run_game(&ctx, action).await }),
         Commands::Listen(args) => Box::pin(async move { stream::run_listen(&ctx, args).await }),
-        Commands::Dial(args) => Box::pin(async move { stream::run_dial(&ctx, args).await }),
+        Commands::Connect(args) => Box::pin(async move { stream::run_connect(&ctx, args).await }),
         Commands::Recover(args) => Box::pin(async move {
             let a = *args;
             let _ = a.revoke_all_others;
@@ -677,6 +606,7 @@ fn dispatch_cli_command(
                     offline: a.offline,
                     lock: a.lock,
                     no_lock: a.no_lock,
+                    clear_retired_handles: a.clear_retired_handles,
                 },
             )
             .await
@@ -744,14 +674,77 @@ fn dispatch_cli_command(
                     "hogman vt100 is interactive and does not support --json; use hogman status --json"
                 );
             }
+            struct CliDoctorRunner;
+
+            impl hogman_tui::DoctorRunner for CliDoctorRunner {
+                fn run_doctor<'a>(
+                    &'a self,
+                    state_dir: &'a std::path::Path,
+                    using_default_state_dir: bool,
+                    config: &'a crate::config::HogmanConfig,
+                    allow_insecure_http: bool,
+                ) -> hogman_tui::DoctorFuture<'a> {
+                    let state_dir = state_dir.to_path_buf();
+                    let sock_path = config.resolved_daemon_socket_path(&state_dir);
+                    Box::pin(async move {
+                        let (service_env, browser_setup_env) = if using_default_state_dir {
+                            (
+                                Some(crate::service::ServiceEnv::from_system(state_dir.clone())),
+                                Some(crate::browser_setup::BrowserSetupEnv::from_system(
+                                    state_dir.clone(),
+                                )),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        let report = crate::doctor::run_doctor(&crate::doctor::DoctorConfig {
+                            daemon_socket_path: Some(sock_path),
+                            state_dir: Some(state_dir),
+                            service_env,
+                            browser_setup_env,
+                            allow_insecure_http,
+                            ..crate::doctor::DoctorConfig::default()
+                        })
+                        .await;
+                        report
+                            .checks
+                            .into_iter()
+                            .map(|check| hogman_tui::DoctorCheckView {
+                                name: check.name,
+                                status: match check.status {
+                                    crate::doctor::CheckStatus::Pass => {
+                                        hogman_tui::DoctorCheckStatus::Pass
+                                    }
+                                    crate::doctor::CheckStatus::Warn => {
+                                        hogman_tui::DoctorCheckStatus::Warn
+                                    }
+                                    crate::doctor::CheckStatus::Fail => {
+                                        hogman_tui::DoctorCheckStatus::Fail
+                                    }
+                                },
+                                detail: check.detail,
+                                remediation: check.remediation,
+                            })
+                            .collect()
+                    })
+                }
+            }
+
             let owner_unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
             let door = Box::new(crate::tui::PoboxDoorController::with_unlock_cache(
                 ctx.state_dir.clone(),
                 ctx.allow_insecure_http,
                 std::sync::Arc::clone(&owner_unlock_cache),
             ));
+            let launch = crate::tui::TuiLaunchConfig {
+                state_dir: ctx.state_dir.clone(),
+                using_default_state_dir: ctx.using_default_state_dir,
+                allow_insecure_http: ctx.allow_insecure_http,
+                config: ctx.config.clone(),
+                doctor_runner: std::sync::Arc::new(CliDoctorRunner),
+            };
             crate::tui::app::run_terminal_with_door_and_cache(
-                &ctx,
+                &launch,
                 pen,
                 refresh_secs,
                 door,

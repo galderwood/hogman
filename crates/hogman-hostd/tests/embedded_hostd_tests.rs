@@ -27,17 +27,16 @@ use hogman_dag::{
     GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SelfRevokeDeviceOp, SigAlg, SignedLogEntry,
     UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
-use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController};
+use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, AllowedPeers};
 use hogman_hostd::config::{
-    GameProtocol, HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
-    is_denied_game_port,
+    GameProtocol, HostdConfig, ShareConfig, ShareScope, UpstreamTarget, is_denied_game_port,
 };
-use hogman_hostd::game_host::{GameHostServer, send_game_bind_control};
+use hogman_hostd::game_host::{GameHostServer, GameListenerSpec, send_game_bind_control};
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
 };
 use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
-use hogman_hostd::ssrf::{DialGuard, IdentityHeaderConfig, UpstreamPolicy};
+use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::{PeerConnection, PenTransport};
@@ -387,10 +386,19 @@ async fn send_duplex_http1_request(
         .uri("/hello")
         .header(header::HOST, fqdn);
     if spoof_hogman_hdr {
-        req_builder = req_builder.header(
-            HeaderName::from_static("x-hogman-peer-id"),
-            HeaderValue::from_static("spoofed-attacker"),
-        );
+        req_builder = req_builder
+            .header(
+                HeaderName::from_static("x-hogman-peer-id"),
+                HeaderValue::from_static("spoofed-attacker"),
+            )
+            .header(
+                HeaderName::from_static("x-hogman-handle"),
+                HeaderValue::from_static("spoofed-root"),
+            )
+            .header(
+                HeaderName::from_static("x-hogman-member-id"),
+                HeaderValue::from_static("deadbeefdeadbeefdeadbeefdeadbeef"),
+            );
     }
     let req = req_builder.body(Empty::<bytes::Bytes>::new()).unwrap();
     let resp = sender
@@ -449,12 +457,8 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -518,14 +522,10 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
-                upstream_host: None,
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
                 peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }),
         Err(HostdError::Ssrf(_))
     ));
@@ -539,14 +539,10 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::UnixSocket {
                     path: swapped_sock.clone(),
-                    upstream_host: None,
                     access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
                     peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
                 },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: true,
             })
             .expect("non-state Unix path registers cleanly before symlink swap");
 
@@ -624,19 +620,14 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
         dial_guard.clone(),
     );
 
-    // Register game share BEFORE pivot_port is added to forbidden_self_ports.
+    // Register game listener BEFORE pivot_port is added to forbidden_self_ports.
     game_host
-        .register_share(&ShareConfig {
+        .register_listener(GameListenerSpec {
+            service: "mcsrv".to_owned(),
             fqdn: game_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
-            target: UpstreamTarget::Game {
-                protocol: GameProtocol::Tcp,
-                target: game_target,
-            },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
-            direct_only: false,
-            forwarded_headers: true,
+            protocol: GameProtocol::Tcp,
+            target: game_target,
+            allowed_peers: AllowedPeers::AllPenMembers,
         })
         .unwrap();
 
@@ -820,29 +811,21 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         "0 shares and 0 stream listeners must leave endpoint ALPNs empty"
     );
 
-    // Atomically install share route via set_shares_from_configs -> enables hosting ALPNs.
+    // Atomically install share route via set_shares_from_configs -> enables web ALPNs.
     let share_count = server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig { enabled: true },
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }])
         .unwrap();
     assert_eq!(share_count, 1);
     assert_eq!(
         endpoint.alpns(),
-        vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ]
+        vec![ALPN_WEB.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
     );
 
     let run_cancel = CancellationToken::new();
@@ -1103,21 +1086,13 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }])
         .unwrap();
     assert_eq!(
         endpoint.alpns(),
-        vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ]
+        vec![ALPN_WEB.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
     );
 
     let cancel2 = CancellationToken::new();
@@ -1274,34 +1249,26 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         game_port += 1;
     }
     let count = server
-        .set_shares_from_configs(vec![
-            ShareConfig {
-                fqdn: web_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
-                target: UpstreamTarget::Http {
-                    url: loopback_http_url(SocketAddr::from(([127, 0, 0, 1], 18080))),
-                    upstream_host: None,
-                },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
-                direct_only: false,
-                forwarded_headers: true,
+        .set_shares_from_configs(vec![ShareConfig {
+            fqdn: web_fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(SocketAddr::from(([127, 0, 0, 1], 18080))),
             },
-            ShareConfig {
-                fqdn: game_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
-                target: UpstreamTarget::Game {
-                    protocol: GameProtocol::Tcp,
-                    target: SocketAddr::from(([127, 0, 0, 1], game_port)),
-                },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
-                direct_only: false,
-                forwarded_headers: true,
-            },
-        ])
+            direct_only: false,
+        }])
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 1);
+    server
+        .game_host()
+        .reconcile_persistent(vec![GameListenerSpec {
+            service: "mcsrv".to_owned(),
+            fqdn: game_fqdn.to_owned(),
+            protocol: GameProtocol::Tcp,
+            target: SocketAddr::from(([127, 0, 0, 1], game_port)),
+            allowed_peers: AllowedPeers::AllPenMembers,
+        }])
+        .unwrap();
     assert_eq!(server.http_proxy().route_count(), 1);
     assert_eq!(server.game_host().share_count(), 1);
 
@@ -1422,12 +1389,8 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1680,6 +1643,13 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
     // 3. Explicit forbidden external crate denylist for OS keychains, client UI, and client stores.
     let forbidden_external_crates = [
         "hogman-cli",
+        "hogman-client-core",
+        "hogman-owner-keys",
+        "hogman-client-ops",
+        "hogman-test-support",
+        "hogman-daemon",
+        "hogman-api-server",
+        "hogman-tui",
         "hogman-mobile",
         "hogman-darwin-proc",
         "hogman-win-proc",
@@ -1722,9 +1692,13 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
 
     let forbidden_src_tokens = [
         "hogman_cli",
+        "hogman_client_core",
+        "hogman_owner_keys",
         "ClientStore",
         "KeychainStore",
         "LocalFileKeychain",
+        "OwnerKeyVault",
+        "HotKeychain",
         "DaemonRuntime",
         "BlindConnectProxy",
     ];
@@ -1786,12 +1760,8 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: true,
-            forwarded_headers: true,
         }])
         .unwrap();
 
@@ -1804,6 +1774,180 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "backend-ok");
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+
+    backend_cancel.cancel();
+    endpoint.shutdown().await;
+}
+
+#[tokio::test]
+async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_and_updates_live() {
+    use hogman_hostd::acl::{PeerIdentityMap, PeerIdentityView};
+    use tokio::sync::Mutex as TokioMutex;
+
+    hogman_net::ensure_crypto_provider();
+    let pen = EmbeddedTestPen::new();
+    let fqdn = "idhdr--testpen.pens.example";
+
+    // Spawn an echo backend that records incoming request headers.
+    let captured_headers: Arc<TokioMutex<Vec<(String, String)>>> =
+        Arc::new(TokioMutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_headers);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let backend_cancel = CancellationToken::new();
+    let bc = backend_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = bc.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let Ok((tcp, _)) = acc else { break };
+            let cap = Arc::clone(&cap_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let cap = Arc::clone(&cap);
+                    async move {
+                        let pairs: Vec<(String, String)> = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.as_str().to_owned(),
+                                    v.to_str().unwrap_or("<non-utf8>").to_owned(),
+                                )
+                            })
+                            .collect();
+                        *cap.lock().await = pairs;
+                        Ok::<Response<Full<bytes::Bytes>>, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(bytes::Bytes::from_static(b"hdr-ok")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.host_sk.as_bytes(),
+        Vec::new(),
+    );
+    ep_cfg.allow_relay_disabled = true;
+    ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+    let cert_resolver = ShareCertResolver::new();
+    let (certified, cert_der) = generate_single_san_cert(fqdn);
+    cert_resolver.insert_cert(fqdn, certified);
+
+    // Start with empty initial_peer_identities (simulating pre-Phase-B pen or standalone hostd).
+    let opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let config = pen.hostd_config(Vec::new());
+    let server = HostdServer::start_embedded(config, pen.state.clone(), cert_resolver, opts)
+        .await
+        .unwrap();
+    server
+        .set_shares_from_configs(vec![ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(backend_addr),
+            },
+            direct_only: false,
+        }])
+        .unwrap();
+
+    // 1. Pre-Phase-B / empty PeerIdentityMap: spoofed X-Hogman-Handle/Member-Id MUST be stripped
+    //    and omitted while X-Hogman-Peer-Id/Scope/Share are emitted.
+    let send_with_spoof = |server: Arc<HostdServer>,
+                           peer_pk: hogman_dag::Ed25519PublicKey,
+                           cert_der: rustls::pki_types::CertificateDer<'static>| async move {
+        let (client_s, server_s) = tokio::io::duplex(64 * 1024);
+        let proxy = Arc::clone(server.http_proxy());
+        let srv_task = tokio::spawn(async move {
+            proxy
+                .handle_duplex_web_stream(peer_pk, server_s, CancellationToken::new())
+                .await
+        });
+        let (status, _hdrs, body) = send_duplex_http1_request(
+            client_s,
+            fqdn,
+            cert_der,
+            Vec::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        (status, body)
+    };
+
+    let (status, body) = send_with_spoof(Arc::clone(&server), pen.peer_pk, cert_der.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "hdr-ok");
+    {
+        let hdrs = captured_headers.lock().await;
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-peer-id" && v == &pen.peer_pk.to_hex()));
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-scope" && v == "root"));
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-share" && v == fqdn));
+        assert!(
+            !hdrs.iter().any(|(k, _)| k == "x-hogman-handle" || k == "x-hogman-member-id"),
+            "pre-Phase-B / empty map MUST omit X-Hogman-Handle and X-Hogman-Member-Id: {hdrs:?}"
+        );
+    }
+
+    // 2. Push verified Phase-B PeerIdentityMap -> both headers appear atomically!
+    let mid_alice = [0xA1; 16];
+    let mut map: PeerIdentityMap = std::collections::HashMap::new();
+    map.insert(
+        pen.peer_pk,
+        PeerIdentityView {
+            handle: "alice".to_owned(),
+            member_id: mid_alice,
+        },
+    );
+    server.acl().update_peer_identities(map).await;
+
+    let (status, _) = send_with_spoof(Arc::clone(&server), pen.peer_pk, cert_der.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let hdrs = captured_headers.lock().await;
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-handle" && v == "alice"));
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "x-hogman-member-id" && v == &hex::encode(mid_alice))
+        );
+    }
+
+    // 3. Live member rename updates X-Hogman-Handle while X-Hogman-Member-Id stays constant!
+    let mut renamed_map: PeerIdentityMap = std::collections::HashMap::new();
+    renamed_map.insert(
+        pen.peer_pk,
+        PeerIdentityView {
+            handle: "alicia".to_owned(),
+            member_id: mid_alice,
+        },
+    );
+    server.acl().update_peer_identities(renamed_map).await;
+
+    let (status, _) = send_with_spoof(Arc::clone(&server), pen.peer_pk, cert_der.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let hdrs = captured_headers.lock().await;
+        assert!(hdrs.iter().any(|(k, v)| k == "x-hogman-handle" && v == "alicia"));
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "x-hogman-member-id" && v == &hex::encode(mid_alice))
+        );
+    }
 
     backend_cancel.cancel();
     endpoint.shutdown().await;

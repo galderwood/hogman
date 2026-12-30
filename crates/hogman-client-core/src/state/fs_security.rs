@@ -853,6 +853,8 @@ const MAX_WIPE_ZERO_BYTES: u64 = 64 * 1024 * 1024;
 const WIPE_ZERO_CHUNK_BYTES: usize = 64 * 1024;
 /// Filename of the retired Wave 4C-1 PO Box webhook wake store inside `pens/<gid>/`.
 const RETIRED_WAKES_FILENAME: &str = "wakes.json";
+/// Directory name of the retired pre-Wave-4C-2 sealed `SecretDrop` store inside `pobox/<gid>/`.
+const RETIRED_SEALED_SECRETS_DIRNAME: &str = "sealed_secrets";
 
 pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
     #[cfg(windows)]
@@ -975,6 +977,102 @@ pub fn cleanup_retired_wakes_file(state_dir: &Path, group_id: &GroupId) -> Resul
         )));
     }
     cleanup_retired_wakes_file_in_pen_dir(&pens_dir.join(group_id.to_hex()))
+}
+
+/// One-time zero-wipe cleanup for a retired `<pobox_pen_dir>/sealed_secrets/` directory left on
+/// disk by pre-Wave-4C-2 versions (`#6610`).
+///
+/// Strictly refuses symlinks and Windows NTFS reparse points/junctions on `<pobox_pen_dir>`,
+/// `sealed_secrets/`, and every child inside `sealed_secrets/`; zero-wipes every regular file
+/// via [`wipe_and_remove_private_file`]; and removes the empty `sealed_secrets/` directory.
+pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> Result<bool> {
+    let pen_meta = match std::fs::symlink_metadata(pobox_pen_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse_point(&pen_meta) || !pen_meta.file_type().is_dir() {
+        return Err(CliError::Config(format!(
+            "refusing to clean retired {RETIRED_SEALED_SECRETS_DIRNAME}/ inside symlink or non-directory {}",
+            pobox_pen_dir.display()
+        )));
+    }
+
+    let sealed_dir = pobox_pen_dir.join(RETIRED_SEALED_SECRETS_DIRNAME);
+    let sealed_meta = match std::fs::symlink_metadata(&sealed_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse_point(&sealed_meta) || !sealed_meta.file_type().is_dir() {
+        return Err(CliError::Config(format!(
+            "refusing to wipe retired {RETIRED_SEALED_SECRETS_DIRNAME}/ {}: symlink or non-directory",
+            sealed_dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    verify_unix_uid(&sealed_dir, &sealed_meta, "retired sealed_secrets directory")?;
+    #[cfg(windows)]
+    crate::windows_acl::verify_windows_private_owner(&sealed_dir)
+        .map_err(|err| CliError::Config(format!("{err:#}")))?;
+
+    let mut first_refusal: Option<CliError> = None;
+    let read_dir = match std::fs::read_dir(&sealed_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    for entry_res in read_dir {
+        let entry = entry_res?;
+        let child_path = entry.path();
+        let child_meta = match std::fs::symlink_metadata(&child_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(CliError::Io(err)),
+        };
+        if is_symlink_or_reparse_point(&child_meta) || !child_meta.file_type().is_file() {
+            if first_refusal.is_none() {
+                first_refusal = Some(CliError::Config(format!(
+                    "refusing to wipe retired {RETIRED_SEALED_SECRETS_DIRNAME} entry {}: symlink or non-regular file",
+                    child_path.display()
+                )));
+            }
+            continue;
+        }
+        if let Err(err) = wipe_and_remove_private_file(&child_path)
+            && first_refusal.is_none()
+        {
+            first_refusal = Some(err);
+        }
+    }
+
+    if let Some(err) = first_refusal {
+        return Err(err);
+    }
+
+    match std::fs::remove_dir(&sealed_dir) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(CliError::Io(err)),
+    }
+}
+
+/// One-time zero-wipe cleanup for a retired `<state_dir>/pobox/<group_id>/sealed_secrets/`
+/// directory (`#6610`).
+pub fn cleanup_retired_sealed_secrets_dir(state_dir: &Path, group_id: &GroupId) -> Result<bool> {
+    let pobox_dir = state_dir.join("pobox");
+    let pobox_meta = match std::fs::symlink_metadata(&pobox_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if is_symlink_or_reparse_point(&pobox_meta) || !pobox_meta.file_type().is_dir() {
+        return Err(CliError::Config(format!(
+            "refusing to clean retired {RETIRED_SEALED_SECRETS_DIRNAME}/ under symlink or non-directory {}",
+            pobox_dir.display()
+        )));
+    }
+    cleanup_retired_sealed_secrets_dir_in_pobox_dir(&pobox_dir.join(group_id.to_hex()))
 }
 
 struct PrivateTempFileGuard {

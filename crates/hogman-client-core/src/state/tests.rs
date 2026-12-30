@@ -4417,3 +4417,211 @@ fn cleanup_retired_wakes_file_zero_wipes_regular_refuses_symlink_and_ignores_mis
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn cleanup_retired_sealed_secrets_dir_zero_wipes_regular_refuses_symlinks_and_ignores_missing() {
+    let state_dir = temp_dir("retired-sealed-secrets-cleanup");
+    std::fs::create_dir_all(&state_dir).expect("create temp state dir");
+    let gid = GroupId::generate().expect("gid");
+
+    // 1. Missing `pobox/`, `pobox/<gid>/`, and `sealed_secrets/` -> clean Ok(false) no-op.
+    assert!(
+        !cleanup_retired_sealed_secrets_dir(&state_dir, &gid)
+            .expect("missing pobox dir must return Ok(false)")
+    );
+    let pobox_pen_dir = state_dir.join("pobox").join(gid.to_hex());
+    std::fs::create_dir_all(&pobox_pen_dir).expect("create pobox/<gid> dir");
+    assert!(
+        !cleanup_retired_sealed_secrets_dir(&state_dir, &gid)
+            .expect("missing sealed_secrets dir must return Ok(false)")
+    );
+
+    // 2. Regular owner-owned `sealed_secrets/` files -> zero-overwritten (proven via hard links)
+    //    and unlinked, then `sealed_secrets/` removed, returning Ok(true).
+    let sealed_dir = pobox_pen_dir.join("sealed_secrets");
+    std::fs::create_dir_all(&sealed_dir).expect("create sealed_secrets dir");
+    let canary_blob = b"SEALED-SECRET-DROP-CIPHERTEXT-CANARY-BYTES-0123456789";
+    let canary_index = br#"{"version":1,"items":[{"sender_pubkey_hex":"aa","msg_id_hex":"bb","expires_at_unix":1}]}"#;
+    let blob_path = sealed_dir.join(format!("{}_{}.cbor", "aa".repeat(32), "bb".repeat(16)));
+    let index_path = sealed_dir.join("index.json");
+    std::fs::write(&blob_path, canary_blob).expect("write sealed blob");
+    std::fs::write(&index_path, canary_index).expect("write sealed index");
+    let blob_observer = state_dir.join("sealed-blob-hardlink-observer");
+    let index_observer = state_dir.join("sealed-index-hardlink-observer");
+    std::fs::hard_link(&blob_path, &blob_observer).expect("hard link blob");
+    std::fs::hard_link(&index_path, &index_observer).expect("hard link index");
+
+    assert!(
+        cleanup_retired_sealed_secrets_dir(&state_dir, &gid)
+            .expect("regular owner-owned sealed_secrets/ must be zero-wiped and removed")
+    );
+    assert!(
+        std::fs::symlink_metadata(&sealed_dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "sealed_secrets/ directory must be removed after zero-wiping children"
+    );
+    let obs_blob = std::fs::read(&blob_observer).expect("read blob hardlink observer");
+    assert_eq!(obs_blob.len(), canary_blob.len());
+    assert!(
+        obs_blob.iter().all(|&b| b == 0),
+        "sealed_secrets blob inode must be zero-overwritten before unlink"
+    );
+    let obs_index = std::fs::read(&index_observer).expect("read index hardlink observer");
+    assert_eq!(obs_index.len(), canary_index.len());
+    assert!(
+        obs_index.iter().all(|&b| b == 0),
+        "sealed_secrets index.json inode must be zero-overwritten before unlink"
+    );
+    // Repeat call is idempotent Ok(false).
+    assert!(
+        !cleanup_retired_sealed_secrets_dir(&state_dir, &gid)
+            .expect("repeat cleanup after removal must return Ok(false)")
+    );
+
+    // 3. Symlinks (and on Windows also real NTFS directory junctions via `mklink /J`) on
+    //    `pobox/<gid>`, `sealed_secrets/`, or child entries -> refused without following and
+    //    leaving all outside targets untouched!
+    let outside_dir = state_dir.join("outside-sealed-target");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_file = outside_dir.join("precious.cbor");
+    let outside_canary = b"OUTSIDE-SEALED-TARGET-MUST-REMAIN-UNTOUCHED";
+    std::fs::write(&outside_file, outside_canary).expect("write outside file");
+
+    #[cfg(unix)]
+    {
+        // (a) Symlink child inside `sealed_secrets/`.
+        std::fs::create_dir_all(&sealed_dir).expect("recreate sealed_secrets dir");
+        let sym_child = sealed_dir.join("evil-link.cbor");
+        std::os::unix::fs::symlink(&outside_file, &sym_child).expect("symlink child");
+        let err = cleanup_retired_sealed_secrets_dir(&state_dir, &gid)
+            .expect_err("symlink child inside sealed_secrets/ must be refused");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("symlink"),
+            "expected symlink refusal error, got: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&sym_child)
+                .expect("symlink child must remain untouched")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+        std::fs::remove_file(&sym_child).unwrap();
+        std::fs::remove_dir(&sealed_dir).unwrap();
+
+        // (b) Symlinked `sealed_secrets` directory itself.
+        std::os::unix::fs::symlink(&outside_dir, &sealed_dir).expect("symlink sealed_secrets dir");
+        assert!(
+            cleanup_retired_sealed_secrets_dir(&state_dir, &gid).is_err(),
+            "symlinked sealed_secrets/ directory must be refused"
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+        std::fs::remove_file(&sealed_dir).unwrap();
+
+        // (c) Symlinked `pobox/<gid>` directory pointing outside.
+        let gid_sym_pen = GroupId::generate().expect("gid_sym_pen");
+        let outside_pen = state_dir.join("outside-pobox-pen");
+        std::fs::create_dir_all(outside_pen.join("sealed_secrets")).unwrap();
+        let outside_pen_file = outside_pen.join("sealed_secrets").join("keep.cbor");
+        std::fs::write(&outside_pen_file, outside_canary).unwrap();
+        let linked_pen = state_dir.join("pobox").join(gid_sym_pen.to_hex());
+        std::os::unix::fs::symlink(&outside_pen, &linked_pen).expect("symlink pobox/<gid>");
+        assert!(
+            cleanup_retired_sealed_secrets_dir(&state_dir, &gid_sym_pen).is_err(),
+            "symlinked pobox/<gid> directory must be refused"
+        );
+        assert_eq!(std::fs::read(&outside_pen_file).unwrap(), outside_canary);
+        std::fs::remove_file(&linked_pen).unwrap();
+    }
+
+    #[cfg(windows)]
+    {
+        // (a) Real NTFS junction at `sealed_secrets` itself (no admin privileges required).
+        let mklink_sealed = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &sealed_dir.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J for sealed_secrets");
+        assert!(
+            mklink_sealed.status.success(),
+            "mklink /J sealed_secrets failed: {}",
+            String::from_utf8_lossy(&mklink_sealed.stderr)
+        );
+        assert!(
+            cleanup_retired_sealed_secrets_dir(&state_dir, &gid).is_err(),
+            "NTFS junction at sealed_secrets must be refused"
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+        std::fs::remove_dir(&sealed_dir).unwrap();
+
+        // (b) Real NTFS junction child inside `sealed_secrets/`.
+        std::fs::create_dir_all(&sealed_dir).unwrap();
+        let child_junc = sealed_dir.join("child-junction");
+        let mklink_child = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &child_junc.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J for sealed_secrets child");
+        assert!(
+            mklink_child.status.success(),
+            "mklink /J child failed: {}",
+            String::from_utf8_lossy(&mklink_child.stderr)
+        );
+        assert!(
+            cleanup_retired_sealed_secrets_dir(&state_dir, &gid).is_err(),
+            "NTFS junction child inside sealed_secrets/ must be refused"
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+        std::fs::remove_dir(&child_junc).unwrap();
+        std::fs::remove_dir(&sealed_dir).unwrap();
+
+        // (c) Real NTFS junction at `pobox/<gid>`.
+        let gid_junc_pen = GroupId::generate().expect("gid_junc_pen");
+        let outside_pen = state_dir.join("outside-win-pobox-pen");
+        std::fs::create_dir_all(outside_pen.join("sealed_secrets")).unwrap();
+        let outside_pen_file = outside_pen.join("sealed_secrets").join("keep.cbor");
+        std::fs::write(&outside_pen_file, outside_canary).unwrap();
+        let linked_pen = state_dir.join("pobox").join(gid_junc_pen.to_hex());
+        let mklink_pen = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &linked_pen.to_string_lossy(),
+                &outside_pen.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J for pobox/<gid>");
+        assert!(
+            mklink_pen.status.success(),
+            "mklink /J pobox/<gid> failed: {}",
+            String::from_utf8_lossy(&mklink_pen.stderr)
+        );
+        assert!(
+            cleanup_retired_sealed_secrets_dir(&state_dir, &gid_junc_pen).is_err(),
+            "NTFS junction at pobox/<gid> must be refused"
+        );
+        assert_eq!(std::fs::read(&outside_pen_file).unwrap(), outside_canary);
+        std::fs::remove_dir(&linked_pen).unwrap();
+    }
+
+    // 4. Regular file named `sealed_secrets` -> refused and left untouched.
+    std::fs::write(&sealed_dir, b"not-a-dir").unwrap();
+    assert!(
+        cleanup_retired_sealed_secrets_dir(&state_dir, &gid).is_err(),
+        "non-directory file named sealed_secrets must be refused"
+    );
+    assert!(sealed_dir.is_file());
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

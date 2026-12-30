@@ -106,24 +106,19 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
             short_peer_id(host_peer_id),
             sanitize_cli_display(action),
         ),
-        DaemonEvent::MessageReceived {
+        DaemonEvent::PoboxDirectReceived {
             pen,
             group_id: _,
-            kind,
+            app,
             msg_id,
             sender_peer_id,
-            app,
             received_at_unix,
         } => {
             let when = style::format_unix_brief(*received_at_unix);
-            let app_part = app
-                .as_deref()
-                .map(|a| format!(" app={}", sanitize_cli_display(a)))
-                .unwrap_or_default();
             format!(
-                "[{}] message_received kind={}{app_part} id={} from=[{}] ({when})",
+                "[{}] pobox_direct_received app={} id={} from=[{}] ({when})",
                 sanitize_cli_display(pen),
-                sanitize_cli_display(kind),
+                sanitize_cli_display(app),
                 sanitize_cli_display(msg_id),
                 short_peer_id(sender_peer_id),
             )
@@ -131,13 +126,19 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
         DaemonEvent::ShoutReceived {
             pen,
             group_id: _,
+            app,
             msg_id,
             sender_peer_id,
             received_at_unix,
         } => {
             let when = style::format_unix_brief(*received_at_unix);
+            let app_part = if app.is_empty() || app == hogman_dag::pobox::POBOX_APP_SHOUT {
+                String::new()
+            } else {
+                format!(" app={}", sanitize_cli_display(app))
+            };
             format!(
-                "[{}] shout_received id={} from=[{}] ({when})",
+                "[{}] shout_received{app_part} id={} from=[{}] ({when})",
                 sanitize_cli_display(pen),
                 sanitize_cli_display(msg_id),
                 short_peer_id(sender_peer_id),
@@ -401,14 +402,13 @@ mod tests {
                 },
             ),
             (
-                "message_received",
-                DaemonEvent::MessageReceived {
+                "pobox_direct_received",
+                DaemonEvent::PoboxDirectReceived {
                     pen: "demo".to_owned(),
                     group_id: gid.to_owned(),
-                    kind: "agent_result".to_owned(),
+                    app: "ci-bot/v1\x1b[0m".to_owned(),
                     msg_id: "11".repeat(16),
                     sender_peer_id: "bb".repeat(32),
-                    app: Some("ci-bot/v1\x1b[0m".to_owned()),
                     received_at_unix: 1_750_000_000,
                 },
             ),
@@ -417,6 +417,7 @@ mod tests {
                 DaemonEvent::ShoutReceived {
                     pen: "demo".to_owned(),
                     group_id: gid.to_owned(),
+                    app: "shout".to_owned(),
                     msg_id: "22".repeat(16),
                     sender_peer_id: "cc".repeat(32),
                     received_at_unix: 1_750_000_120,
@@ -802,7 +803,7 @@ mod tests {
             assert_eq!(dir_val["pen"], "alpha");
             assert_eq!(dir_val["group_id"], gid_a);
 
-            // Emit MemberJoined, ShareUpdated, MessageReceived for alpha + another ignored beta event.
+            // Emit MemberJoined, ShareUpdated, PoboxDirectReceived for alpha + another ignored beta event.
             bus.publish(DaemonEvent::MemberJoined {
                 pen: "beta".to_owned(),
                 group_id: gid_b.clone(),
@@ -823,13 +824,12 @@ mod tests {
                 share_slug: "web".to_owned(),
                 fqdn: "web--alpha.p.hogpen.network".to_owned(),
             });
-            bus.publish(DaemonEvent::MessageReceived {
+            bus.publish(DaemonEvent::PoboxDirectReceived {
                 pen: "alpha".to_owned(),
                 group_id: gid_a.clone(),
-                kind: "dm".to_owned(),
+                app: "dm".to_owned(),
                 msg_id: "33".repeat(16),
                 sender_peer_id: "bb".repeat(32),
-                app: None,
                 received_at_unix: 1_750_000_000,
             });
             bus.publish(DaemonEvent::PenRevoked {
@@ -854,7 +854,7 @@ mod tests {
             }
             assert!(received_types.contains(&"member_joined".to_owned()));
             assert!(received_types.contains(&"share_updated".to_owned()));
-            assert!(received_types.contains(&"message_received".to_owned()));
+            assert!(received_types.contains(&"pobox_direct_received".to_owned()));
             assert_eq!(received_types.last().map(String::as_str), Some("pen_revoked"));
 
             let (res, flushes) = tokio::time::timeout(Duration::from_secs(2), task)
@@ -896,6 +896,7 @@ mod tests {
             bus.publish(DaemonEvent::ShoutReceived {
                 pen: "beta".to_owned(),
                 group_id: gid_b.clone(),
+                app: "shout".to_owned(),
                 msg_id: "44".repeat(16),
                 sender_peer_id: "cc".repeat(32),
                 received_at_unix: 1_750_000_060,
@@ -930,6 +931,7 @@ mod tests {
                 bus.publish(DaemonEvent::ShoutReceived {
                     pen: "beta".to_owned(),
                     group_id: gid_b.clone(),
+                    app: "shout".to_owned(),
                     msg_id: "55".repeat(16),
                     sender_peer_id: "cc".repeat(32),
                     received_at_unix: 1_750_000_100,
@@ -949,6 +951,7 @@ mod tests {
                 bus.publish(DaemonEvent::ShoutReceived {
                     pen: "beta".to_owned(),
                     group_id: gid_b.clone(),
+                    app: "shout".to_owned(),
                     msg_id: format!("{i:032x}"),
                     sender_peer_id: "cc".repeat(32),
                     received_at_unix: 1_750_000_200 + i as i64,

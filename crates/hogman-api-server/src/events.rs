@@ -4,8 +4,7 @@
 //! Security & bounded-memory invariants (`§3.4`, `§5.1`):
 //! - Bounded `tokio::sync::broadcast` ring of [`DAEMON_EVENT_BUS_CAPACITY`] (`64`) events.
 //!   Slow subscribers experiencing `RecvError::Lagged` MUST disconnect cleanly immediately.
-//! - Strictly metadata-only: NEVER carries raw `SecretDrop` plaintext/ciphertext, raw
-//!   `AgentResult` payloads, `GMK`, or signing keys.
+//! - Strictly metadata-only: NEVER carries raw PO Box envelope payloads, `GMK`, or signing keys.
 
 #![forbid(unsafe_code)]
 
@@ -29,7 +28,7 @@ pub fn format_directory_etag(owner_epoch: u64, gmk_epoch: u64, dir_seq: u64) -> 
 
 /// Metadata-only event emitted by `hogman daemon` onto [`DaemonEventBus`].
 ///
-/// NEVER carries raw `SecretDrop` or `AgentResult` bodies.
+/// NEVER carries raw PO Box envelope payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent {
@@ -68,20 +67,19 @@ pub enum DaemonEvent {
         /// `"added" | "updated" | "removed"`
         action: String,
     },
-    MessageReceived {
+    PoboxDirectReceived {
         pen: String,
         group_id: String,
-        /// `"dm" | "secret_drop" | "agent_result"`
-        kind: String,
+        app: String,
         msg_id: String,
         sender_peer_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        app: Option<String>,
         received_at_unix: i64,
     },
     ShoutReceived {
         pen: String,
         group_id: String,
+        #[serde(default)]
+        app: String,
         msg_id: String,
         sender_peer_id: String,
         received_at_unix: i64,
@@ -121,7 +119,7 @@ impl DaemonEvent {
             | Self::DirectoryUpdated { pen, .. }
             | Self::ShareUpdated { pen, .. }
             | Self::StreamShareUpdated { pen, .. }
-            | Self::MessageReceived { pen, .. }
+            | Self::PoboxDirectReceived { pen, .. }
             | Self::ShoutReceived { pen, .. }
             | Self::PenRevoked { pen, .. }
             | Self::DialStateChanged { pen, .. } => pen,
@@ -136,7 +134,7 @@ impl DaemonEvent {
             | Self::DirectoryUpdated { group_id, .. }
             | Self::ShareUpdated { group_id, .. }
             | Self::StreamShareUpdated { group_id, .. }
-            | Self::MessageReceived { group_id, .. }
+            | Self::PoboxDirectReceived { group_id, .. }
             | Self::ShoutReceived { group_id, .. }
             | Self::PenRevoked { group_id, .. }
             | Self::DialStateChanged { group_id, .. } => group_id,
@@ -151,7 +149,7 @@ impl DaemonEvent {
             Self::DirectoryUpdated { .. } => "directory_updated",
             Self::ShareUpdated { .. } => "share_updated",
             Self::StreamShareUpdated { .. } => "stream_share_updated",
-            Self::MessageReceived { .. } => "message_received",
+            Self::PoboxDirectReceived { .. } => "pobox_direct_received",
             Self::ShoutReceived { .. } => "shout_received",
             Self::PenRevoked { .. } => "pen_revoked",
             Self::DialStateChanged { .. } => "dial_state_changed",
@@ -175,7 +173,7 @@ impl DaemonEvent {
             | Self::DirectoryUpdated { .. }
             | Self::ShareUpdated { .. }
             | Self::StreamShareUpdated { .. }
-            | Self::MessageReceived { .. }
+            | Self::PoboxDirectReceived { .. }
             | Self::ShoutReceived { .. }
             | Self::PenRevoked { .. } => true,
             Self::DialStateChanged { .. } => false,
@@ -427,6 +425,7 @@ mod tests {
             bus.publish(DaemonEvent::ShoutReceived {
                 pen: "dev-lab".to_owned(),
                 group_id: "aa".repeat(32),
+                app: "shout".to_owned(),
                 msg_id: format!("{i:032x}"),
                 sender_peer_id: "bb".repeat(32),
                 received_at_unix: 1_750_000_000 + i as i64,
@@ -454,20 +453,20 @@ mod tests {
         assert_eq!(ev.event_type(), "directory_updated");
         assert!(ev.is_api_visible());
 
-        let msg_ev = DaemonEvent::MessageReceived {
+        let msg_ev = DaemonEvent::PoboxDirectReceived {
             pen: "dev-lab".to_owned(),
             group_id: "11".repeat(32),
-            kind: "secret_drop".to_owned(),
+            app: "hogman.send".to_owned(),
             msg_id: "22".repeat(16),
             sender_peer_id: "33".repeat(32),
-            app: None,
             received_at_unix: 1_750_000_000,
         };
         let msg_val = serde_json::to_value(&msg_ev).unwrap();
-        assert_eq!(msg_val["type"], "message_received");
-        assert!(msg_val.get("app").is_none());
+        assert_eq!(msg_val["type"], "pobox_direct_received");
+        assert_eq!(msg_val["app"], "hogman.send");
+        assert!(msg_val.get("kind").is_none());
         assert!(msg_val.get("body").is_none());
-        assert!(msg_val.get("body_b64").is_none());
+        assert!(msg_val.get("payload_b64").is_none());
 
         let dial_ev = DaemonEvent::DialStateChanged {
             pen: "dev-lab".to_owned(),

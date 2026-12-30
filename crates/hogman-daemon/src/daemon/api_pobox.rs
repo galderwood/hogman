@@ -5,7 +5,7 @@
 //! - `daemon/api_server.rs` NEVER holds any keychain, vault, `ClientStore`, or `DaemonInner` handle.
 //! - This tiny isolated adapter opens strictly [`HotKeychain`] (`open_hot_keychain`), which only
 //!   has type-level access to the 4 hot device/daemon slots (master seed, device hybrid KEM,
-//!   pen GMK, door hybrid KEM) to send ordinary device-signed DMs, `AgentResult`s, and
+//!   pen GMK, door hybrid KEM) to send ordinary device-signed direct envelopes and
 //!   non-pinned (`pinned = false`) shouts.
 //! - ZERO code paths here can reach `sk_owner`, `sk_recovery`, or any Owner custody type.
 
@@ -19,12 +19,11 @@ use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
 
 use hogman_api_server::api_traits::{ApiBoxFuture, ApiPoboxSender, ApiProxyPortLookup};
-use hogman_dag::pobox::MailBody;
-use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
+use hogman_dag::{GroupId, derive_pen_transport_key};
 
 use crate::ops::pobox::{
     RecipientTarget, SendDirectOutcome, SendShoutOutcome, load_or_hydrate_directory,
-    send_agent_result, send_direct_message, send_shout,
+    send_direct_envelope, send_shout_envelope,
 };
 use crate::ops::{
     load_master_seed_readonly, load_or_unwrap_verified_pen_gmk,
@@ -132,11 +131,12 @@ impl DaemonApiPoboxSender {
 }
 
 impl ApiPoboxSender for DaemonApiPoboxSender {
-    fn send_text_dm<'a>(
+    fn send_direct_envelope<'a>(
         &'a self,
         group_id: GroupId,
         target: RecipientTarget,
-        text: String,
+        app: String,
+        payload: Vec<u8>,
     ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
         Box::pin(async move {
             let (mut store, keychain, client, sk_device, local_state) =
@@ -149,62 +149,37 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 local_state,
             )
             .await?;
-            let _gmk =
-                load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state)
-                    .await?;
-            let dir =
-                load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
-                    .await?;
-            send_direct_message(
+            let dir_opt = if matches!(target, RecipientTarget::Handle(_)) {
+                let _gmk = load_or_unwrap_verified_pen_gmk(
+                    &mut store, &keychain, &client, &sk_device, &state,
+                )
+                .await?;
+                Some(
+                    load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            send_direct_envelope(
                 &client,
                 &sk_device,
                 &state,
-                &dir,
+                dir_opt.as_ref(),
                 target,
-                MailBody::TextMessage(text),
-                unix_now_secs(),
-            )
-            .await
-        })
-    }
-
-    fn send_agent_result<'a>(
-        &'a self,
-        group_id: GroupId,
-        recipient_device: Ed25519PublicKey,
-        app: String,
-        content_type: String,
-        body: Vec<u8>,
-    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
-        Box::pin(async move {
-            let (mut store, _keychain, client, sk_device, local_state) =
-                self.prepare_device_context(group_id).await?;
-            let (state, _meta) = sync_authority_state_from_registry_with_local(
-                &mut store,
-                &client,
-                &sk_device,
-                &group_id,
-                local_state,
-            )
-            .await?;
-            send_agent_result(
-                &client,
-                &sk_device,
-                &state,
-                recipient_device,
                 &app,
-                &content_type,
-                &body,
+                payload,
                 unix_now_secs(),
             )
             .await
         })
     }
 
-    fn send_shout<'a>(
+    fn send_shout_envelope<'a>(
         &'a self,
         group_id: GroupId,
-        text: String,
+        app: String,
+        payload: Vec<u8>,
     ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>> {
         Box::pin(async move {
             let (mut store, keychain, client, sk_device, local_state) =
@@ -221,7 +196,17 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state)
                     .await?;
             // Hardcoded `pinned = false`: pinned shouts are Owner-only and forbidden over api.sock.
-            send_shout(&client, &sk_device, &state, &gmk, &text, false, unix_now_secs()).await
+            send_shout_envelope(
+                &client,
+                &sk_device,
+                &state,
+                &gmk,
+                &app,
+                payload,
+                false,
+                unix_now_secs(),
+            )
+            .await
         })
     }
 }

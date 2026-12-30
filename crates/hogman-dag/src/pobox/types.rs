@@ -27,17 +27,23 @@ pub const POBOX_PAD_BUCKETS: &[usize] = &[
     4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 36864, 40960, 45056, 49152,
 ];
 
-/// Fixed 4 KiB bucket padding table for `#pen` shout payloads (max 16 KiB `TextMessage` -> `20480 B` bucket).
+/// Fixed 4 KiB bucket padding table for `#pen` shout payloads (max 16 KiB `AppEnvelope` -> `20480 B` bucket).
 pub const POBOX_SHOUT_PAD_BUCKETS: &[usize] = &[4096, 8192, 12288, 16384, 20480];
 
-/// Maximum UTF-8 byte length for `MailBody::TextMessage`.
-pub const MAX_TEXT_MESSAGE_BYTES: usize = 16 * 1024;
+/// Maximum raw payload byte length for `MailBody::Envelope` on `MailScope::Direct` (fits `POBOX_PAD_BUCKETS` `49152 B`).
+pub const MAX_DIRECT_ENVELOPE_BYTES: usize = 44 * 1024;
 
-/// Maximum raw byte length for `MailBody::SecretDrop`.
-pub const MAX_SECRET_DROP_BYTES: usize = 44 * 1024;
+/// Maximum raw payload byte length for `MailBody::Envelope` on `MailScope::Shout` (fits `POBOX_SHOUT_PAD_BUCKETS` `20480 B`).
+pub const MAX_SHOUT_ENVELOPE_BYTES: usize = 16 * 1024;
 
-/// Maximum raw byte length for `MailBody::AgentResult`.
-pub const MAX_AGENT_RESULT_BYTES: usize = 44 * 1024;
+/// Maximum UTF-8 byte length for `AppEnvelope::app` (`^[a-z0-9][a-z0-9._/-]{0,63}$`).
+pub const MAX_APP_ENVELOPE_APP_LEN: usize = 64;
+
+/// Well-known default `AppEnvelope::app` namespace for human direct messages (`hogman msg`).
+pub const POBOX_APP_DM: &str = "dm";
+
+/// Well-known default `AppEnvelope::app` namespace for `#pen` shouts (`hogman shout`).
+pub const POBOX_APP_SHOUT: &str = "shout";
 
 /// Maximum canonical CBOR byte length for a single `DirectEnvelope` / `OwnerEnvelope` / `ShoutEnvelope` / `SignedMailPayload`.
 pub const MAX_POBOX_ENVELOPE_BYTES: usize = 56 * 1024;
@@ -830,24 +836,108 @@ impl CanonicalCbor for MailScope {
     }
 }
 
-/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, and agent buffers on drop.
+/// Validates an [`AppEnvelope::app`] namespace against `^[a-z0-9][a-z0-9._/-]{0,63}$`.
+pub fn validate_app_namespace(app: &str) -> Result<()> {
+    let bytes = app.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_APP_ENVELOPE_APP_LEN {
+        return Err(DagError::InvalidName(format!(
+            "invalid PO Box app namespace: length {} out of bounds (1..={MAX_APP_ENVELOPE_APP_LEN})",
+            bytes.len()
+        )));
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return Err(DagError::InvalidName(
+            "invalid PO Box app namespace: must start with [a-z0-9]".to_owned(),
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(DagError::InvalidName(
+            "invalid PO Box app namespace: allowed characters are [a-z0-9._/-]".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Generic signed E2EE PO Box application envelope (CBOR tag `8`: `{0: 8, 1: app, 2: payload}`).
 ///
-/// `Debug` is manually redacted to emit only the variant name and byte length (or `pk_device`
-/// for `DeviceAddRequest`).
+/// Zeroizes both `app` and `payload` on drop, and redacts `Debug` so raw `payload` bytes are
+/// never printed or logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppEnvelope {
+    pub app: String,
+    pub payload: Vec<u8>,
+}
+
+impl AppEnvelope {
+    /// Constructs a validated [`AppEnvelope`] (up to [`MAX_DIRECT_ENVELOPE_BYTES`]).
+    pub fn new(app: impl Into<String>, payload: Vec<u8>) -> Result<Self> {
+        let env = Self {
+            app: app.into(),
+            payload,
+        };
+        env.validate()?;
+        Ok(env)
+    }
+
+    /// Validates `app` against `^[a-z0-9][a-z0-9._/-]{0,63}$` and `payload.len() <= 44 KiB`.
+    pub fn validate(&self) -> Result<()> {
+        validate_app_namespace(&self.app)?;
+        if self.payload.len() > MAX_DIRECT_ENVELOPE_BYTES {
+            return Err(DagError::Crypto(format!(
+                "AppEnvelope payload length {} exceeds maximum {MAX_DIRECT_ENVELOPE_BYTES}",
+                self.payload.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for AppEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppEnvelope")
+            .field("app", &self.app)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
+impl Zeroize for AppEnvelope {
+    fn zeroize(&mut self) {
+        self.app.zeroize();
+        self.payload.zeroize();
+    }
+}
+
+impl Drop for AppEnvelope {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AppEnvelope {}
+
+/// Content variant inside `SignedMailPayload`. Zeroizes envelope payload buffers on drop.
+///
+/// `Debug` is manually redacted to emit only the variant name, `app` namespace, and byte length
+/// (or `pk_device` for `DeviceAddRequest`). Never prints raw payload bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub enum MailBody {
-    TextMessage(String),
-    SecretDrop(Vec<u8>),
-    AgentResult(Vec<u8>),
+    /// Generic signed E2EE application envelope (CBOR tag `8`, `MailScope::Direct` `<= 44 KiB`
+    /// or `MailScope::Shout` `<= 16 KiB`).
+    Envelope(AppEnvelope),
+    /// Owner-lane member own-device enrollment request (CBOR tag `4`, `MailScope::Owner` only).
     DeviceAddRequest(Box<DeviceAddBody>),
 }
 
 impl std::fmt::Debug for MailBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TextMessage(s) => write!(f, "TextMessage(len={})", s.len()),
-            Self::SecretDrop(b) => write!(f, "SecretDrop(len={})", b.len()),
-            Self::AgentResult(b) => write!(f, "AgentResult(len={})", b.len()),
+            Self::Envelope(env) => {
+                write!(f, "Envelope(app={:?}, len={})", env.app, env.payload.len())
+            }
             Self::DeviceAddRequest(body) => f
                 .debug_struct("DeviceAddRequest")
                 .field("pk_device", &body.knock_payload.pk_device)
@@ -859,8 +949,7 @@ impl std::fmt::Debug for MailBody {
 impl Zeroize for MailBody {
     fn zeroize(&mut self) {
         match self {
-            Self::TextMessage(s) => s.zeroize(),
-            Self::SecretDrop(b) | Self::AgentResult(b) => b.zeroize(),
+            Self::Envelope(env) => env.zeroize(),
             Self::DeviceAddRequest(_) => {}
         }
     }
@@ -877,33 +966,7 @@ impl ZeroizeOnDrop for MailBody {}
 impl MailBody {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::TextMessage(s) => {
-                if s.len() > MAX_TEXT_MESSAGE_BYTES {
-                    return Err(DagError::Crypto(format!(
-                        "TextMessage length {} exceeds maximum {MAX_TEXT_MESSAGE_BYTES}",
-                        s.len()
-                    )));
-                }
-                Ok(())
-            }
-            Self::SecretDrop(b) => {
-                if b.len() > MAX_SECRET_DROP_BYTES {
-                    return Err(DagError::Crypto(format!(
-                        "SecretDrop length {} exceeds maximum {MAX_SECRET_DROP_BYTES}",
-                        b.len()
-                    )));
-                }
-                Ok(())
-            }
-            Self::AgentResult(b) => {
-                if b.len() > MAX_AGENT_RESULT_BYTES {
-                    return Err(DagError::Crypto(format!(
-                        "AgentResult length {} exceeds maximum {MAX_AGENT_RESULT_BYTES}",
-                        b.len()
-                    )));
-                }
-                Ok(())
-            }
+            Self::Envelope(env) => env.validate(),
             Self::DeviceAddRequest(body) => body.validate(),
         }
     }
@@ -914,22 +977,17 @@ impl CanonicalCbor for MailBody {
         self.validate()?;
         let mut map = CborMapBuilder::new();
         match self {
-            Self::TextMessage(s) => {
-                map.insert(0, cbor_u16(1)).insert_field(1, s)?;
-            }
-            Self::SecretDrop(b) => {
-                map.insert(0, cbor_u16(2)).insert_field(1, b)?;
-            }
-            Self::AgentResult(b) => {
-                map.insert(0, cbor_u16(3)).insert_field(1, b)?;
-            }
+            // Retired tags permanently reserved fail-closed:
+            //   1 (`TextMessage`), 2 (`SecretDrop`), 3 (`AgentResult`),
+            //   5 (`WakeConfig`), 6 (`SendOffer`), 7 (`SendDecision`).
             Self::DeviceAddRequest(body) => {
                 map.insert(0, cbor_u16(4)).insert_field(1, body.as_ref())?;
             }
-            // Tag 5 (`MailBody::WakeConfig`) is retired and permanently reserved fail-closed.
-            // Tags 6 (`MailBody::SendOffer`) and 7 (`MailBody::SendDecision`) are retired
-            // and permanently reserved fail-closed (`hogman-send` uses `AgentResult` with
-            // `app = "hogman.send"` over Core Primitive #4).
+            Self::Envelope(env) => {
+                map.insert(0, cbor_u16(8))
+                    .insert_field(1, &env.app)?
+                    .insert_field(2, &env.payload)?;
+            }
         }
         Ok(map.build())
     }
@@ -937,12 +995,14 @@ impl CanonicalCbor for MailBody {
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
         let body = match expect_u16(r.take_required(0)?)? {
-            1 => Self::TextMessage(r.take_field(1)?),
-            2 => Self::SecretDrop(r.take_field(1)?),
-            3 => Self::AgentResult(r.take_field(1)?),
+            // Retired tags permanently reserved fail-closed:
+            //   1 (`TextMessage`), 2 (`SecretDrop`), 3 (`AgentResult`),
+            //   5 (`WakeConfig`), 6 (`SendOffer`), 7 (`SendDecision`).
             4 => Self::DeviceAddRequest(Box::new(r.take_field(1)?)),
-            // Tag 5 (`WakeConfig`), tag 6 (`SendOffer`), and tag 7 (`SendDecision`) are
-            // retired and permanently reserved fail-closed.
+            8 => Self::Envelope(AppEnvelope {
+                app: r.take_field(1)?,
+                payload: r.take_field(2)?,
+            }),
             other => {
                 return Err(DagError::CanonicalCbor(format!(
                     "invalid PO Box MailBody tag {other}"
@@ -959,13 +1019,13 @@ impl CanonicalCbor for MailBody {
 ///
 /// All owned signing buffers, CBOR `Value` trees, and re-encode buffers are zeroized on drop,
 /// and canonical CBOR serialization pre-allocates with `estimate_cbor_size` to avoid buffer
-/// reallocations that could leave partial `SecretDrop` fragments on freed heap slabs.
+/// reallocations that could leave partial payload fragments on freed heap slabs.
 /// Residual: `ciborium`'s internal streaming decoder scratch buffers are outside Rust ownership
 /// and cannot be zeroized by `hogman-dag`, and `estimate_cbor_size`'s `_ => 1` fallback for
 /// non-exhaustive `ciborium::Value` variants only under-estimates exotic simple values never
 /// constructed by `SignedMailPayload`.
 ///
-/// `Debug` is manually redacted so `body` content is never formatted.
+/// `Debug` is manually redacted so `body` payload content is never formatted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SignedMailPayload {
     pub version: u16,
@@ -1031,19 +1091,7 @@ impl SignedMailPayload {
                 MailScope::Direct {
                     recipient_device_pubkey,
                 },
-                MailBody::TextMessage(_),
-            )
-            | (
-                MailScope::Direct {
-                    recipient_device_pubkey,
-                },
-                MailBody::SecretDrop(_),
-            )
-            | (
-                MailScope::Direct {
-                    recipient_device_pubkey,
-                },
-                MailBody::AgentResult(_),
+                MailBody::Envelope(_),
             ) => {
                 recipient_device_pubkey.validate()?;
             }
@@ -1054,22 +1102,18 @@ impl SignedMailPayload {
                     ));
                 }
             }
-            (MailScope::Shout { gmk_epoch, .. }, MailBody::TextMessage(_)) => {
+            (MailScope::Shout { gmk_epoch, .. }, MailBody::Envelope(env)) => {
                 if *gmk_epoch == 0 {
                     return Err(DagError::Crypto(
                         "Shout scope gmk_epoch must be >= 1".to_owned(),
                     ));
                 }
-            }
-            (MailScope::Shout { .. }, MailBody::SecretDrop(_)) => {
-                return Err(DagError::Unauthorized(
-                    "SecretDrop is forbidden in #pen shouts (Direct only)".to_owned(),
-                ));
-            }
-            (MailScope::Shout { .. }, MailBody::AgentResult(_)) => {
-                return Err(DagError::Unauthorized(
-                    "AgentResult is forbidden in #pen shouts (Direct only)".to_owned(),
-                ));
+                if env.payload.len() > MAX_SHOUT_ENVELOPE_BYTES {
+                    return Err(DagError::Crypto(format!(
+                        "Shout AppEnvelope payload length {} exceeds maximum {MAX_SHOUT_ENVELOPE_BYTES}",
+                        env.payload.len()
+                    )));
+                }
             }
             (scope, body) => {
                 return Err(DagError::Unauthorized(format!(
@@ -1258,16 +1302,20 @@ mod tests {
 
     #[test]
     fn cc12_mail_body_and_signed_mail_payload_traits_and_zeroize_on_drop() {
+        assert_send_sync_clone_zeroize_on_drop::<AppEnvelope>();
         assert_send_sync_clone_zeroize_on_drop::<MailBody>();
         assert_send_sync_clone_zeroize_on_drop::<SignedMailPayload>();
 
-        let mut body = MailBody::SecretDrop(b"top-secret-plaintext-bytes".to_vec());
+        let mut body = MailBody::Envelope(
+            AppEnvelope::new("dm", b"top-secret-plaintext-bytes".to_vec()).unwrap(),
+        );
         body.zeroize();
-        assert!(matches!(&body, MailBody::SecretDrop(b) if b.is_empty()));
+        assert!(matches!(&body, MailBody::Envelope(env) if env.app.is_empty() && env.payload.is_empty()));
 
-        // Retired wire tags 5 (WakeConfig), 6 (SendOffer), and 7 (SendDecision) must remain
+        // Retired wire tags 1 (TextMessage), 2 (SecretDrop), 3 (AgentResult),
+        // 5 (WakeConfig), 6 (SendOffer), and 7 (SendDecision) must remain
         // permanently reserved fail-closed.
-        for retired_tag in [5u16, 6u16, 7u16] {
+        for retired_tag in [1u16, 2u16, 3u16, 5u16, 6u16, 7u16] {
             let mut retired_map = CborMapBuilder::new();
             retired_map
                 .insert(0, cbor_u16(retired_tag))
@@ -1281,6 +1329,29 @@ mod tests {
             );
         }
 
+        // App namespace validation enforces ^[a-z0-9][a-z0-9._/-]{0,63}$.
+        let max_app = format!("a{}", "b".repeat(63));
+        assert_eq!(max_app.len(), MAX_APP_ENVELOPE_APP_LEN);
+        assert!(validate_app_namespace(&max_app).is_ok());
+        assert!(validate_app_namespace(&format!("{max_app}x")).is_err());
+        for bad_app in [
+            "",
+            "UPPER",
+            "-leading-dash",
+            "/leading-slash",
+            ".leading-dot",
+            "_leading-underscore",
+            "has space",
+            "has\r\ncrlf",
+            "app:colon",
+            "app;semi",
+        ] {
+            assert!(
+                validate_app_namespace(bad_app).is_err(),
+                "expected invalid app namespace {bad_app:?} to be rejected fail-closed"
+            );
+        }
+
         let sk = Ed25519SecretKey::generate().unwrap();
         let payload = SignedMailPayload {
             version: POBOX_VERSION,
@@ -1291,7 +1362,9 @@ mod tests {
             scope: MailScope::Direct {
                 recipient_device_pubkey: sk.public_key(),
             },
-            body: MailBody::SecretDrop(b"drop-zeroize-secret-material".to_vec()),
+            body: MailBody::Envelope(
+                AppEnvelope::new("hogman.send", b"drop-zeroize-secret-material".to_vec()).unwrap(),
+            ),
             sig: Ed25519Signature([0xAA; 64]),
         };
         let cloned = payload.clone();

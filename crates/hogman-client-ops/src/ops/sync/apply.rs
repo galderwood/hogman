@@ -35,6 +35,13 @@ fn cleanup_retired_wakes_best_effort(root_dir: &std::path::Path, group_id: &Grou
             "refused or failed cleaning up retired wakes.json during pen sync"
         );
     }
+    if let Err(err) = crate::state::cleanup_retired_sealed_secrets_dir(root_dir, group_id) {
+        warn!(
+            group_id = %group_id.to_hex(),
+            %err,
+            "refused or failed cleaning up retired sealed_secrets/ during pen sync"
+        );
+    }
 }
 
 /// Stage 3 of lock-free sync (`C5`): re-verifies monotonic pins (`R8-82-1` + `directory_seq`)

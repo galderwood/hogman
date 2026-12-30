@@ -3,7 +3,7 @@
 //! Architecture & strict crate isolation (`#![forbid(unsafe_code)]`, zero `dev-client`):
 //! - Consumes ONLY Core Primitive #3 (ephemeral peer-authenticated `ALPN_STREAM` via
 //!   `hogman_client_core::ephemeral_stream`) and Core Primitive #4 (signed E2EE app messages
-//!   via `hogman_client_core::app_msg` + `agent_results/`).
+//!   via `hogman_client_core::app_msg` + `PoboxEnvelopeStore`).
 //! - Allowed workspace dependencies (strictly 4): `hogman-dag`, `hogman-client-core`,
 //!   `hogman-darwin-proc` (`cfg(macos)` quarantine), `hogman-win-proc` (`cfg(windows)` MOTW +
 //!   disk headroom).

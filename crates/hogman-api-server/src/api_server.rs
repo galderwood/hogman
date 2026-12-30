@@ -54,7 +54,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use hogman_dag::names::validate_pen_slug;
-use hogman_dag::pobox::{MAX_AGENT_RESULT_BYTES, MAX_TEXT_MESSAGE_BYTES};
+use hogman_dag::pobox::{
+    MAX_DIRECT_ENVELOPE_BYTES, MAX_SHOUT_ENVELOPE_BYTES, POBOX_APP_DM, POBOX_APP_SHOUT,
+    validate_app_namespace,
+};
 use hogman_dag::{
     AuthorityState, Ed25519PublicKey, GroupId, LogOp, normalize_member_handle,
 };
@@ -63,16 +66,15 @@ use hogman_client_core::cert_status::{
     ShareCertStatus, default_cert_status_path, load_cert_status_file_optional,
 };
 use hogman_client_core::pobox_query::{
-    RecipientTarget, parse_msg_id_hex, query_local_messages, query_local_shouts,
+    RecipientTarget, parse_msg_id_hex, query_local_envelopes,
 };
 use hogman_client_core::share_query::{
     default_shares_file_path, format_short_device_fingerprint, resolve_effective_pen_shares,
     resolve_effective_stream_services,
 };
 use hogman_client_core::state::{
-    AgentResultEnvelope, ClientStore, PenClientRecord, PenLifecycleStatus, ValidatedAuthorityCache,
-    delete_agent_result, list_agent_results_filtered, list_inbox_entries_in_dir,
-    list_sealed_secrets_in_dir, validate_agent_result_app, validate_agent_result_content_type,
+    ClientStore, EnvelopeLane, PenClientRecord, PenLifecycleStatus, PoboxEnvelopeStore,
+    ValidatedAuthorityCache,
 };
 use hogman_client_core::unix_now_secs;
 #[cfg(unix)]
@@ -869,19 +871,10 @@ async fn handle_get_pens(state: &ApiServerState) -> Result<Response<ApiBody>, Ap
                 let proxy_url = ports
                     .get(&p.rec.group_id)
                     .map(|port| format!("http://127.0.0.1:{port}"));
-                let inbox_count = list_inbox_entries_in_dir(&state_dir, &p.rec.group_id)
+                let unread_count = PoboxEnvelopeStore::new(&state_dir, p.rec.group_id)
+                    .list()
                     .map(|v| v.len())
                     .unwrap_or(0);
-                let secret_count = list_sealed_secrets_in_dir(&state_dir, &p.rec.group_id)
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                let ar_count =
-                    list_agent_results_filtered(&state_dir, &p.rec.group_id, None, None, None)
-                        .map(|v| v.len())
-                        .unwrap_or(0);
-                let unread_count = inbox_count
-                    .saturating_add(secret_count)
-                    .saturating_add(ar_count);
 
                 serde_json::json!({
                     "pen_slug": p.rec.pen_slug,
@@ -1198,8 +1191,7 @@ async fn handle_get_messages(
     let params = parse_query_params(query);
     let app_filter = params.get("app").cloned();
     if let Some(ref app) = app_filter {
-        validate_agent_result_app(app)
-            .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        validate_app_namespace(app).map_err(|err| ApiError::bad_request(err.to_string()))?;
     }
     let since = params.get("since").cloned();
     let limit = parse_limit_param(&params)?;
@@ -1207,15 +1199,15 @@ async fn handle_get_messages(
 
     let pen_slug = auth.rec.pen_slug.clone();
     let messages = tokio::task::spawn_blocking(move || {
-        query_local_messages(
+        query_local_envelopes(
             &state_dir,
             &auth.rec.group_id,
             &auth.rec.pen_slug,
             auth.rec.directory.as_ref(),
+            Some(EnvelopeLane::Direct),
             app_filter.as_deref(),
             since.as_deref(),
             Some(limit),
-            false,
         )
     })
     .await
@@ -1241,15 +1233,41 @@ struct ApiSendMessageRequest {
     #[serde(default)]
     peer_id: Option<String>,
     #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
     app: Option<String>,
     #[serde(default)]
-    content_type: Option<String>,
+    text: Option<String>,
     #[serde(default)]
-    body: Option<serde_json::Value>,
-    #[serde(default)]
-    body_b64: Option<String>,
+    payload_b64: Option<String>,
+}
+
+fn decode_api_envelope_payload(
+    text: Option<String>,
+    payload_b64: Option<String>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    let payload = match (text, payload_b64) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "specify either `text` or `payload_b64`, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(ApiError::bad_request(
+                "`text` or `payload_b64` is required",
+            ));
+        }
+        (Some(s), None) => s.into_bytes(),
+        (None, Some(b64)) => data_encoding::BASE64
+            .decode(b64.as_bytes())
+            .map_err(|err| ApiError::bad_request(format!("invalid `payload_b64`: {err}")))?,
+    };
+    if payload.len() > max_bytes {
+        return Err(ApiError::payload_too_large(format!(
+            "envelope payload ({} bytes) exceeds maximum {max_bytes} bytes",
+            payload.len()
+        )));
+    }
+    Ok(payload)
 }
 
 async fn handle_post_messages(
@@ -1266,132 +1284,9 @@ async fn handle_post_messages(
     let req: ApiSendMessageRequest = serde_json::from_slice(&raw_body)
         .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?;
 
-    if let Some(app) = req.app {
-        if req.text.is_some() {
-            return Err(ApiError::bad_request(
-                "specify either `text` or `app` payload, not both",
-            ));
-        }
-        if req.recipient.is_some() {
-            return Err(ApiError::bad_request(
-                "`app` messages require exact 64-hex `peer_id`; `recipient` handle fan-out is forbidden",
-            ));
-        }
-        let peer_hex = req.peer_id.ok_or_else(|| {
-            ApiError::bad_request("`peer_id` (64-hex) is required when `app` is set")
-        })?;
-        if !is_lower_hex_of_len(&peer_hex, 64) {
-            return Err(ApiError::bad_request(
-                "invalid `peer_id`: expected 64 lowercase hex chars",
-            ));
-        }
-        let recipient_pk = Ed25519PublicKey::from_hex(&peer_hex)
-            .map_err(|err| ApiError::bad_request(format!("invalid `peer_id`: {err}")))?;
-        recipient_pk
-            .validate()
-            .map_err(|err| ApiError::bad_request(format!("invalid `peer_id`: {err}")))?;
+    let app = req.app.unwrap_or_else(|| POBOX_APP_DM.to_owned());
+    validate_app_namespace(&app).map_err(|err| ApiError::bad_request(err.to_string()))?;
 
-        validate_agent_result_app(&app).map_err(|err| ApiError::bad_request(err.to_string()))?;
-        let content_type = req
-            .content_type
-            .unwrap_or_else(|| "application/json".to_owned());
-        validate_agent_result_content_type(&content_type)
-            .map_err(|err| ApiError::bad_request(err.to_string()))?;
-
-        let raw_payload: Vec<u8> = match (req.body, req.body_b64) {
-            (Some(_), Some(_)) => {
-                return Err(ApiError::bad_request(
-                    "specify either `body` or `body_b64`, not both",
-                ));
-            }
-            (None, None) => {
-                return Err(ApiError::bad_request(
-                    "`body` or `body_b64` is required when `app` is set",
-                ));
-            }
-            (None, Some(b64)) => data_encoding::BASE64
-                .decode(b64.as_bytes())
-                .map_err(|err| ApiError::bad_request(format!("invalid `body_b64`: {err}")))?,
-            (Some(val), None) => {
-                if content_type == "application/json" {
-                    serde_json::to_vec(&val)
-                        .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?
-                } else if content_type.starts_with("text/") {
-                    let Some(s) = val.as_str() else {
-                        return Err(ApiError::bad_request(
-                            "inline `body` for text/* content_type must be a JSON string",
-                        ));
-                    };
-                    s.as_bytes().to_vec()
-                } else {
-                    return Err(ApiError::bad_request(
-                        "non-JSON/non-text `content_type` requires `body_b64`",
-                    ));
-                }
-            }
-        };
-
-        // Fail-closed validation (depth <= 32, MIME, CBOR <= 44 KiB) before sending.
-        let env = AgentResultEnvelope::new(&app, &content_type, raw_payload.clone())
-            .map_err(|err| ApiError::bad_request(err.to_string()))?;
-        env.validate_for_send()
-            .map_err(|err| ApiError::bad_request(err.to_string()))?;
-        let encoded = env.to_canonical_cbor().map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("exceeds maximum") {
-                ApiError::payload_too_large(msg)
-            } else {
-                ApiError::bad_request(msg)
-            }
-        })?;
-        if encoded.len() > MAX_AGENT_RESULT_BYTES {
-            return Err(ApiError::payload_too_large(format!(
-                "AgentResult CBOR exceeds {MAX_AGENT_RESULT_BYTES} bytes"
-            )));
-        }
-
-        let outcome = state
-            .pobox_sender
-            .send_agent_result(
-                auth.rec.group_id,
-                recipient_pk,
-                app,
-                content_type,
-                raw_payload,
-            )
-            .await
-            .map_err(|err| ApiError::bad_request(err.to_string()))?;
-
-        return Ok(json_response(
-            StatusCode::OK,
-            &serde_json::json!({
-                "pen": auth.rec.pen_slug,
-                "target_devices": outcome.target_devices.len(),
-                "accepted": outcome.accepted_msg_ids.iter().map(hex::encode).collect::<Vec<_>>(),
-                "rejected": outcome.rejected.iter().map(|r| serde_json::json!({
-                    "recipient_device_pubkey": r.recipient_device_pubkey.to_hex(),
-                    "msg_id": hex::encode(r.msg_id),
-                    "reason": r.reason,
-                })).collect::<Vec<_>>(),
-            }),
-        ));
-    }
-
-    // Plaintext DM mode.
-    if req.content_type.is_some() || req.body.is_some() || req.body_b64.is_some() {
-        return Err(ApiError::bad_request(
-            "`content_type`, `body`, and `body_b64` require `app`",
-        ));
-    }
-    let text = req
-        .text
-        .ok_or_else(|| ApiError::bad_request("`text` is required for direct messages"))?;
-    if text.len() > MAX_TEXT_MESSAGE_BYTES {
-        return Err(ApiError::payload_too_large(format!(
-            "text message ({} bytes) exceeds maximum {MAX_TEXT_MESSAGE_BYTES} bytes",
-            text.len()
-        )));
-    }
     let target = match (req.peer_id, req.recipient) {
         (Some(_), Some(_)) => {
             return Err(ApiError::bad_request(
@@ -1400,7 +1295,12 @@ async fn handle_post_messages(
         }
         (None, None) => {
             return Err(ApiError::bad_request(
-                "`peer_id` or `recipient` is required for direct messages",
+                "`peer_id` or `recipient` is required",
+            ));
+        }
+        (None, Some(_)) if app != POBOX_APP_DM => {
+            return Err(ApiError::bad_request(
+                "non-`dm` apps require exact 64-hex `peer_id`; `recipient` handle fan-out is forbidden",
             ));
         }
         (Some(peer_hex), None) => {
@@ -1418,9 +1318,11 @@ async fn handle_post_messages(
         (None, Some(handle)) => RecipientTarget::Handle(handle),
     };
 
+    let payload = decode_api_envelope_payload(req.text, req.payload_b64, MAX_DIRECT_ENVELOPE_BYTES)?;
+
     let outcome = state
         .pobox_sender
-        .send_text_dm(auth.rec.group_id, target, text)
+        .send_direct_envelope(auth.rec.group_id, target, app.clone(), payload)
         .await
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -1428,6 +1330,7 @@ async fn handle_post_messages(
         StatusCode::OK,
         &serde_json::json!({
             "pen": auth.rec.pen_slug,
+            "app": app,
             "target_devices": outcome.target_devices.len(),
             "accepted": outcome.accepted_msg_ids.iter().map(hex::encode).collect::<Vec<_>>(),
             "rejected": outcome.rejected.iter().map(|r| serde_json::json!({
@@ -1446,17 +1349,23 @@ async fn handle_get_shouts(
 ) -> Result<Response<ApiBody>, ApiError> {
     let auth = authorize_active_pen(state, raw_pen).await?;
     let params = parse_query_params(query);
+    let app_filter = params.get("app").cloned();
+    if let Some(ref app) = app_filter {
+        validate_app_namespace(app).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    }
     let since = params.get("since").cloned();
     let limit = parse_limit_param(&params)?;
     let state_dir = state.state_dir.clone();
 
     let pen_slug = auth.rec.pen_slug.clone();
     let shouts = tokio::task::spawn_blocking(move || {
-        query_local_shouts(
+        query_local_envelopes(
             &state_dir,
             &auth.rec.group_id,
             &auth.rec.pen_slug,
             auth.rec.directory.as_ref(),
+            Some(EnvelopeLane::Shout),
+            app_filter.as_deref(),
             since.as_deref(),
             Some(limit),
         )
@@ -1479,7 +1388,12 @@ async fn handle_get_shouts(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApiSendShoutRequest {
-    text: String,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    payload_b64: Option<String>,
     #[serde(default)]
     pin: Option<bool>,
 }
@@ -1502,16 +1416,13 @@ async fn handle_post_shouts(
             "pinned shouts are Owner-only and strictly forbidden over api.sock",
         ));
     }
-    if req.text.len() > MAX_TEXT_MESSAGE_BYTES {
-        return Err(ApiError::payload_too_large(format!(
-            "shout text ({} bytes) exceeds maximum {MAX_TEXT_MESSAGE_BYTES} bytes",
-            req.text.len()
-        )));
-    }
+    let app = req.app.unwrap_or_else(|| POBOX_APP_SHOUT.to_owned());
+    validate_app_namespace(&app).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let payload = decode_api_envelope_payload(req.text, req.payload_b64, MAX_SHOUT_ENVELOPE_BYTES)?;
 
     let outcome = state
         .pobox_sender
-        .send_shout(auth.rec.group_id, req.text)
+        .send_shout_envelope(auth.rec.group_id, app.clone(), payload)
         .await
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -1519,6 +1430,7 @@ async fn handle_post_shouts(
         StatusCode::OK,
         &serde_json::json!({
             "pen": auth.rec.pen_slug,
+            "app": app,
             "msg_id": hex::encode(outcome.msg_id),
             "gmk_epoch": outcome.gmk_epoch,
             "pinned": false,
@@ -1552,14 +1464,14 @@ async fn handle_delete_message(
     let state_dir = state.state_dir.clone();
     let gid = auth.rec.group_id;
     let deleted = tokio::task::spawn_blocking(move || {
-        delete_agent_result(&state_dir, &gid, &sender_pk, &msg_id)
+        PoboxEnvelopeStore::new(state_dir, gid).delete(&sender_pk, &msg_id)
     })
     .await
-    .map_err(|err| ApiError::internal(format!("delete agent result task panicked: {err}")))?
+    .map_err(|err| ApiError::internal(format!("delete envelope task panicked: {err}")))?
     .map_err(|err| ApiError::internal(err.to_string()))?;
 
     if !deleted {
-        return Err(ApiError::not_found("agent result not found"));
+        return Err(ApiError::not_found("message not found"));
     }
 
     Ok(json_response(
@@ -1915,60 +1827,45 @@ mod tests {
         use hogman_client_core::pobox_query::{SendDirectOutcome, SendShoutOutcome};
 
         struct CountingPoboxSender {
-            dm_calls: AtomicUsize,
-            agent_calls: AtomicUsize,
+            direct_calls: AtomicUsize,
             shout_calls: AtomicUsize,
         }
 
         impl CountingPoboxSender {
             fn total_calls(&self) -> usize {
-                self.dm_calls.load(Ordering::SeqCst)
-                    + self.agent_calls.load(Ordering::SeqCst)
+                self.direct_calls.load(Ordering::SeqCst)
                     + self.shout_calls.load(Ordering::SeqCst)
             }
         }
 
         impl ApiPoboxSender for CountingPoboxSender {
-            fn send_text_dm<'a>(
+            fn send_direct_envelope<'a>(
                 &'a self,
                 _group_id: GroupId,
-                _target: RecipientTarget,
-                _text: String,
-            ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
-                self.dm_calls.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async {
-                    Ok(SendDirectOutcome {
-                        target_devices: vec![],
-                        accepted_msg_ids: vec![[0x11; 16]],
-                        accepted_devices: vec![],
-                        rejected: vec![],
-                    })
-                })
-            }
-
-            fn send_agent_result<'a>(
-                &'a self,
-                _group_id: GroupId,
-                recipient_device: Ed25519PublicKey,
+                target: RecipientTarget,
                 _app: String,
-                _content_type: String,
-                _body: Vec<u8>,
+                _payload: Vec<u8>,
             ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
-                self.agent_calls.fetch_add(1, Ordering::SeqCst);
+                self.direct_calls.fetch_add(1, Ordering::SeqCst);
+                let devs = match target {
+                    RecipientTarget::Device(pk) => vec![pk],
+                    RecipientTarget::Handle(_) => vec![],
+                };
                 Box::pin(async move {
                     Ok(SendDirectOutcome {
-                        target_devices: vec![recipient_device],
-                        accepted_msg_ids: vec![[0x22; 16]],
-                        accepted_devices: vec![recipient_device],
+                        target_devices: devs.clone(),
+                        accepted_msg_ids: vec![[0x11; 16]],
+                        accepted_devices: devs,
                         rejected: vec![],
                     })
                 })
             }
 
-            fn send_shout<'a>(
+            fn send_shout_envelope<'a>(
                 &'a self,
                 _group_id: GroupId,
-                _text: String,
+                _app: String,
+                _payload: Vec<u8>,
             ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>> {
                 self.shout_calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async {
@@ -2094,8 +1991,7 @@ mod tests {
         let sock_path = default_api_socket_path(&state_dir);
         let bound = BoundApiSocket::bind(sock_path.clone()).expect("bind test api.sock");
         let sender = Arc::new(CountingPoboxSender {
-            dm_calls: AtomicUsize::new(0),
-            agent_calls: AtomicUsize::new(0),
+            direct_calls: AtomicUsize::new(0),
             shout_calls: AtomicUsize::new(0),
         });
         let limits = ApiServerLimits {
@@ -2156,10 +2052,10 @@ mod tests {
             "peer_id": dev_pk.to_hex(),
             "text": "hello dm"
         })).unwrap());
-        let agent_body = Bytes::from(serde_json::to_vec(&serde_json::json!({
+        let app_body = Bytes::from(serde_json::to_vec(&serde_json::json!({
             "peer_id": dev_pk.to_hex(),
             "app": "ci.bot",
-            "body": {"ok": true}
+            "text": "{\"ok\":true}"
         })).unwrap());
         let shout_body = Bytes::from(serde_json::to_vec(&serde_json::json!({
             "text": "hello shout"
@@ -2169,7 +2065,7 @@ mod tests {
         let (st1, _, _) = send_req(Method::POST, "/v1/pens/rllab/messages", dm_body.clone()).await;
         assert_eq!(st1, StatusCode::OK);
         let (st2, _, _) =
-            send_req(Method::POST, "/v1/pens/rllab/messages", agent_body.clone()).await;
+            send_req(Method::POST, "/v1/pens/rllab/messages", app_body.clone()).await;
         assert_eq!(st2, StatusCode::OK);
         let (st3, _, _) = send_req(Method::POST, "/v1/pens/rllab/shouts", shout_body.clone()).await;
         assert_eq!(st3, StatusCode::OK);
@@ -2313,7 +2209,7 @@ mod tests {
         use hogman_client_core::pobox_query::{RecipientTarget, SendDirectOutcome, SendShoutOutcome};
         use http_body_util::BodyExt as _;
         use hogman_dag::{
-            AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
+            AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
             GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
             PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
             encrypt_directory, sign_device_pop, wrap_gmk,
@@ -2321,28 +2217,20 @@ mod tests {
 
         struct NoopSender;
         impl ApiPoboxSender for NoopSender {
-            fn send_text_dm<'a>(
+            fn send_direct_envelope<'a>(
                 &'a self,
                 _: GroupId,
                 _: RecipientTarget,
-                _: String,
-            ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
-                unreachable!()
-            }
-            fn send_agent_result<'a>(
-                &'a self,
-                _: GroupId,
-                _: Ed25519PublicKey,
-                _: String,
                 _: String,
                 _: Vec<u8>,
             ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
                 unreachable!()
             }
-            fn send_shout<'a>(
+            fn send_shout_envelope<'a>(
                 &'a self,
                 _: GroupId,
                 _: String,
+                _: Vec<u8>,
             ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>> {
                 unreachable!()
             }

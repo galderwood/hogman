@@ -81,7 +81,7 @@ pub struct DeveloperApiConfig {
     pub allow_dial_relay: bool,
     /// Opt-in switch enabling ephemeral peer-authenticated `ALPN_STREAM` tokens on
     /// `<state_dir>/api/dial.sock` AND binding `<state_dir>/api/listen.sock`
-    /// (default `false`, fail-closed so containers cannot dial offers from `agent_results`).
+    /// (default `false`, fail-closed so containers cannot dial offers from `envelopes`).
     #[serde(default)]
     pub allow_ephemeral_streams: bool,
 }

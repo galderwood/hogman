@@ -14,12 +14,12 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
-use hogman_dag::pobox::DoorKind;
+use hogman_dag::pobox::{DoorKind, POBOX_APP_DM, POBOX_APP_SHOUT};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::client_config::HogmanConfig;
 use crate::daemon::{
-    AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView, AdminPenView, AdminShareView,
+    AdminDashboardSnapshot, AdminEnvelopeView, AdminMemberView, AdminPenView, AdminShareView,
     build_admin_dashboard_snapshot,
 };
 use crate::native_host::{check_daemon_socket_status, daemon_snapshot_source};
@@ -27,8 +27,8 @@ use crate::service::{
     CommandRunner, ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status,
 };
 use crate::client_state::{
-    ClientStore, MAX_OWNER_PASSWORD_BYTES, OwnerUnlockCache, PenLifecycleStatus, SentDmEntry,
-    list_door_index, list_sent_dm_entries, strip_single_trailing_newline,
+    ClientStore, EnvelopeLane, MAX_OWNER_PASSWORD_BYTES, OwnerUnlockCache, PenLifecycleStatus,
+    PoboxEnvelopeStore, SentEnvelopeMeta, list_door_index, strip_single_trailing_newline,
 };
 
 use super::config::Vt100Config;
@@ -1131,8 +1131,8 @@ pub struct TuiSnapshot {
     pub services: ServiceHealthSummary,
     /// Unexpired locally tracked PO Box doors keyed by pen slug.
     pub open_doors_by_pen: BTreeMap<String, PersistedDoorBanner>,
-    /// Locally persisted sent DM echo entries keyed by pen slug (`sent_dms.json`).
-    pub sent_dms_by_pen: BTreeMap<String, Vec<SentDmEntry>>,
+    /// Locally persisted sent DM echo entries keyed by pen slug (`sent_envelopes.json`).
+    pub sent_dms_by_pen: BTreeMap<String, Vec<SentEnvelopeMeta>>,
     /// Fatal local state load error (e.g. corrupt/incompatible `client_state.json`), surfaced
     /// prominently in the TUI instead of falling back to `(no pen)`.
     pub state_error: Option<String>,
@@ -1186,7 +1186,7 @@ impl TuiState {
 
     /// Creates a new [`TuiState`] initialized from `snapshot`, optional explicit pen slug, and
     /// validated [`Vt100Config`] preferences (`default_panel`, `default_tab`,
-    /// `show_agent_results`, `bell_on_message`, `muted_pens`, etc.).
+    /// `show_app_envelopes`, `bell_on_message`, `muted_pens`, etc.).
     pub fn new_with_config(
         requested_pen: Option<String>,
         snapshot: TuiSnapshot,
@@ -1198,7 +1198,7 @@ impl TuiState {
         for pen in &snapshot.dashboard.pens {
             seen_message_counts.insert(
                 pen.pen_slug.clone(),
-                pen_total_message_items(pen, config.show_agent_results),
+                pen_total_message_items(pen, config.show_app_envelopes),
             );
             seen_shout_counts.insert(pen.pen_slug.clone(), pen_total_shouts(pen));
         }
@@ -1356,7 +1356,7 @@ impl TuiState {
     /// unread message/shout arrivals without prematurely clearing unseen pens, logging newly
     /// surfaced state errors/warnings once per transition, and reconciling all 4 panel cursors.
     pub fn apply_snapshot(&mut self, snapshot: TuiSnapshot) {
-        let show_agent_results = self.config.show_agent_results;
+        let show_app_envelopes = self.config.show_app_envelopes;
         let prev_state_error = self.snapshot.state_error.clone();
         let prev_warnings = self.snapshot.snapshot_warnings.clone();
         let prev_shout_totals: BTreeMap<String, usize> = self
@@ -1366,7 +1366,7 @@ impl TuiState {
             .iter()
             .map(|p| (p.pen_slug.clone(), pen_total_shouts(p)))
             .collect();
-        let prev_bell_state: BTreeMap<String, (usize, HashSet<(u8, String)>)> = self
+        let prev_bell_state: BTreeMap<String, (usize, HashSet<(String, String)>)> = self
             .snapshot
             .dashboard
             .pens
@@ -1375,8 +1375,8 @@ impl TuiState {
                 (
                     p.pen_slug.clone(),
                     (
-                        pen_total_message_items(p, show_agent_results),
-                        pen_message_item_ids(p, show_agent_results),
+                        pen_total_message_items(p, show_app_envelopes),
+                        pen_message_item_ids(p, show_app_envelopes),
                     ),
                 )
             })
@@ -1387,12 +1387,12 @@ impl TuiState {
         // Track unread message & shout counts per pen. Only mark a pen's messages as seen when
         // the operator is actively viewing `RightTab::Messages` on that pen and not paused.
         for pen in &snapshot.dashboard.pens {
-            let new_total = pen_total_message_items(pen, show_agent_results);
+            let new_total = pen_total_message_items(pen, show_app_envelopes);
             let new_shouts = pen_total_shouts(pen);
             let has_new_bell_item = match prev_bell_state.get(&pen.pen_slug) {
                 Some((prev_total, prev_ids)) => {
                     new_total > *prev_total
-                        || pen_message_item_ids(pen, show_agent_results)
+                        || pen_message_item_ids(pen, show_app_envelopes)
                             .iter()
                             .any(|id| !prev_ids.contains(id))
                 }
@@ -1425,14 +1425,15 @@ impl TuiState {
                 let prev_shouts = prev_shout_totals.get(&pen.pen_slug).copied().unwrap_or(0);
                 if new_shouts > prev_shouts
                     && let Some(latest_shout) = pen
-                        .inbox_messages
+                        .pobox_envelopes
                         .iter()
                         .rev()
-                        .find(|m| is_shout_message(m))
+                        .find(|e| is_human_shout(e))
                 {
                     let sender = sanitize_single_line(&latest_shout.sender_handle);
                     let pen_clean = sanitize_single_line(&pen.pen_slug);
-                    let body_clean = sanitize_single_line(&latest_shout.body_text);
+                    let body_clean =
+                        sanitize_single_line(latest_shout.body_text.as_deref().unwrap_or(""));
                     let snippet = if body_clean.chars().count() > 48 {
                         let mut s: String = body_clean.chars().take(47).collect();
                         s.push('…');
@@ -1496,8 +1497,8 @@ impl TuiState {
         self.sync_all_panel_selections();
     }
 
-    /// Returns the number of unread received messages/secrets (and agents when
-    /// `show_agent_results` is enabled) for `pen_slug` (never counting locally sent DMs as unread).
+    /// Returns the number of unread received human messages (and custom app envelopes when
+    /// `show_app_envelopes` is enabled) for `pen_slug` (never counting locally sent DMs as unread).
     pub fn unread_messages_for_pen(&self, pen_slug: &str) -> usize {
         let Some(pen) = self
             .snapshot
@@ -1508,7 +1509,7 @@ impl TuiState {
         else {
             return 0;
         };
-        let total = pen_total_message_items(pen, self.config.show_agent_results);
+        let total = pen_total_message_items(pen, self.config.show_app_envelopes);
         let seen = self
             .seen_message_counts
             .get(pen_slug)
@@ -1558,10 +1559,10 @@ impl TuiState {
     /// Marks all currently loaded messages and shouts on the active pen as seen.
     fn mark_active_pen_messages_seen(&mut self) {
         self.unread_messages = 0;
-        let show_agent_results = self.config.show_agent_results;
+        let show_app_envelopes = self.config.show_app_envelopes;
         if let Some(pen) = self.active_pen_view() {
             let slug = pen.pen_slug.clone();
-            let total = pen_total_message_items(pen, show_agent_results);
+            let total = pen_total_message_items(pen, show_app_envelopes);
             let shouts = pen_total_shouts(pen);
             self.seen_message_counts.insert(slug.clone(), total);
             self.seen_shout_counts.insert(slug, shouts);
@@ -2333,43 +2334,37 @@ fn live_knock_to_request(k: &PendingDoorKnockView) -> PendingRequestItem {
     }
 }
 
-fn is_shout_message(msg: &AdminInboxMessageView) -> bool {
-    msg.pinned || matches!(msg.kind_label.as_str(), "shout" | "pinned_shout")
+fn is_human_shout(env: &AdminEnvelopeView) -> bool {
+    env.lane == EnvelopeLane::Shout && env.app == POBOX_APP_SHOUT
+}
+
+fn is_human_envelope(env: &AdminEnvelopeView) -> bool {
+    env.app == POBOX_APP_DM || env.app == POBOX_APP_SHOUT
 }
 
 fn pen_total_shouts(pen: &AdminPenView) -> usize {
-    pen.inbox_messages
+    pen.pobox_envelopes
         .iter()
-        .filter(|m| is_shout_message(m))
+        .filter(|e| is_human_shout(e))
         .count()
 }
 
-pub(crate) fn pen_total_message_items(pen: &AdminPenView, show_agent_results: bool) -> usize {
-    let base = pen
-        .inbox_messages
-        .len()
-        .saturating_add(pen.sealed_secrets.len());
-    if show_agent_results {
-        base.saturating_add(pen.agent_results.len())
-    } else {
-        base
-    }
+pub(crate) fn pen_total_message_items(pen: &AdminPenView, show_app_envelopes: bool) -> usize {
+    pen.pobox_envelopes
+        .iter()
+        .filter(|e| show_app_envelopes || is_human_envelope(e))
+        .count()
 }
 
-fn pen_message_item_ids(pen: &AdminPenView, show_agent_results: bool) -> HashSet<(u8, String)> {
-    let mut ids = HashSet::new();
-    for msg in &pen.inbox_messages {
-        ids.insert((0, msg.msg_id_hex.clone()));
-    }
-    for sec in &pen.sealed_secrets {
-        ids.insert((1, sec.msg_id_hex.clone()));
-    }
-    if show_agent_results {
-        for ar in &pen.agent_results {
-            ids.insert((2, ar.msg_id_hex.clone()));
-        }
-    }
-    ids
+fn pen_message_item_ids(
+    pen: &AdminPenView,
+    show_app_envelopes: bool,
+) -> HashSet<(String, String)> {
+    pen.pobox_envelopes
+        .iter()
+        .filter(|e| show_app_envelopes || is_human_envelope(e))
+        .map(|e| (e.sender_pubkey_hex.clone(), e.msg_id_hex.clone()))
+        .collect()
 }
 
 fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot) -> Option<String> {
@@ -2541,7 +2536,7 @@ pub async fn load_tui_snapshot(
             }
             for pen in &snap.pens {
                 if let Ok(gid) = hogman_dag::GroupId::from_hex(&pen.group_id_hex) {
-                    match list_sent_dm_entries(&store, &gid) {
+                    match PoboxEnvelopeStore::for_store(&store, gid).list_sent() {
                         Ok(entries) if !entries.is_empty() => {
                             sent_dms_by_pen.insert(pen.pen_slug.clone(), entries);
                         }

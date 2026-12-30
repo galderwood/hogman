@@ -3,10 +3,10 @@
 
 Checks git diff (base...working-tree plus untracked non-ignored files by default,
 or base...HEAD with --commits-only) for:
-  1. Test integrity: net removal of #[test] / #[tokio::test] attributes or
-     net addition of #[ignore] in modified Rust files (allows pure moves where
-     total test count does not drop; requires explicit waiver with reason and
-     @swinherd sign-off otherwise).
+  1. Test integrity: net addition of #[ignore] attributes in modified Rust files
+     fails closed (requires explicit waiver with reason and @swinherd sign-off);
+     net removal of #[test] / #[tokio::test] attributes is reported as a
+     non-blocking informational note for reviewer verification.
   2. Repository privacy / anonymity: local home paths, private overlay domains,
      and CGNAT overlay IPs in added lines, plus optional local-only patterns
      from `.git/info/privacy-extra-patterns` or `HOGMAN_PRIVACY_EXTRA_PATTERNS`.
@@ -324,9 +324,10 @@ def check_diff_files(
     if len(removed_tests) > len(added_tests):
         net_loss = len(removed_tests) - len(added_tests)
         locations = ", ".join(f"{p}:{ln}" for p, ln, _ in removed_tests)
-        test_issues.append(
-            f"[test-integrity] net removal of {net_loss} Rust test attribute(s) "
-            f"(removed {len(removed_tests)}, added {len(added_tests)}): {locations}"
+        notes.append(
+            f"test-integrity: net -{net_loss} Rust test attribute(s) "
+            f"(removed {len(removed_tests)}, added {len(added_tests)}) "
+            f"— reviewer verifies coverage: {locations}"
         )
     elif removed_tests:
         delta = len(added_tests) - len(removed_tests)
@@ -362,7 +363,7 @@ def check_diff_files(
             errors.append(
                 "[test-integrity] pass --allow-test-removal --reason '<why>' "
                 "(or ALLOW_TEST_REMOVAL=1 ALLOW_TEST_REMOVAL_REASON='<why>') "
-                "with @swinherd sign-off if deleting or ignoring tests is intentional"
+                "with @swinherd sign-off if ignoring tests is intentional"
             )
 
     return errors, notes

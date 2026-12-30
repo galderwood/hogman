@@ -27,17 +27,16 @@ use hogman_dag::{
     GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SelfRevokeDeviceOp, SigAlg, SignedLogEntry,
     UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
-use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController};
+use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, AllowedPeers};
 use hogman_hostd::config::{
-    GameProtocol, HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
-    is_denied_game_port,
+    GameProtocol, HostdConfig, ShareConfig, ShareScope, UpstreamTarget, is_denied_game_port,
 };
-use hogman_hostd::game_host::{GameHostServer, send_game_bind_control};
+use hogman_hostd::game_host::{GameHostServer, GameListenerSpec, send_game_bind_control};
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
 };
 use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
-use hogman_hostd::ssrf::{DialGuard, IdentityHeaderConfig, UpstreamPolicy};
+use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::{PeerConnection, PenTransport};
@@ -458,12 +457,8 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -527,14 +522,10 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
-                upstream_host: None,
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
                 peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }),
         Err(HostdError::Ssrf(_))
     ));
@@ -548,14 +539,10 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::UnixSocket {
                     path: swapped_sock.clone(),
-                    upstream_host: None,
                     access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
                     peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
                 },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: true,
             })
             .expect("non-state Unix path registers cleanly before symlink swap");
 
@@ -633,19 +620,14 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
         dial_guard.clone(),
     );
 
-    // Register game share BEFORE pivot_port is added to forbidden_self_ports.
+    // Register game listener BEFORE pivot_port is added to forbidden_self_ports.
     game_host
-        .register_share(&ShareConfig {
+        .register_listener(GameListenerSpec {
+            service: "mcsrv".to_owned(),
             fqdn: game_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
-            target: UpstreamTarget::Game {
-                protocol: GameProtocol::Tcp,
-                target: game_target,
-            },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
-            direct_only: false,
-            forwarded_headers: true,
+            protocol: GameProtocol::Tcp,
+            target: game_target,
+            allowed_peers: AllowedPeers::AllPenMembers,
         })
         .unwrap();
 
@@ -829,29 +811,21 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         "0 shares and 0 stream listeners must leave endpoint ALPNs empty"
     );
 
-    // Atomically install share route via set_shares_from_configs -> enables hosting ALPNs.
+    // Atomically install share route via set_shares_from_configs -> enables web ALPNs.
     let share_count = server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig { enabled: true },
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }])
         .unwrap();
     assert_eq!(share_count, 1);
     assert_eq!(
         endpoint.alpns(),
-        vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ]
+        vec![ALPN_WEB.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
     );
 
     let run_cancel = CancellationToken::new();
@@ -1112,21 +1086,13 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }])
         .unwrap();
     assert_eq!(
         endpoint.alpns(),
-        vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ]
+        vec![ALPN_WEB.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
     );
 
     let cancel2 = CancellationToken::new();
@@ -1283,34 +1249,26 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         game_port += 1;
     }
     let count = server
-        .set_shares_from_configs(vec![
-            ShareConfig {
-                fqdn: web_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
-                target: UpstreamTarget::Http {
-                    url: loopback_http_url(SocketAddr::from(([127, 0, 0, 1], 18080))),
-                    upstream_host: None,
-                },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
-                direct_only: false,
-                forwarded_headers: true,
+        .set_shares_from_configs(vec![ShareConfig {
+            fqdn: web_fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(SocketAddr::from(([127, 0, 0, 1], 18080))),
             },
-            ShareConfig {
-                fqdn: game_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
-                target: UpstreamTarget::Game {
-                    protocol: GameProtocol::Tcp,
-                    target: SocketAddr::from(([127, 0, 0, 1], game_port)),
-                },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
-                direct_only: false,
-                forwarded_headers: true,
-            },
-        ])
+            direct_only: false,
+        }])
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 1);
+    server
+        .game_host()
+        .reconcile_persistent(vec![GameListenerSpec {
+            service: "mcsrv".to_owned(),
+            fqdn: game_fqdn.to_owned(),
+            protocol: GameProtocol::Tcp,
+            target: SocketAddr::from(([127, 0, 0, 1], game_port)),
+            allowed_peers: AllowedPeers::AllPenMembers,
+        }])
+        .unwrap();
     assert_eq!(server.http_proxy().route_count(), 1);
     assert_eq!(server.game_host().share_count(), 1);
 
@@ -1431,12 +1389,8 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1795,12 +1749,8 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: true,
-            forwarded_headers: true,
         }])
         .unwrap();
 
@@ -1899,12 +1849,8 @@ async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_a
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig { enabled: true },
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }])
         .unwrap();
 

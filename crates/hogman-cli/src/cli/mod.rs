@@ -52,11 +52,11 @@ pub use admission::{
     validate_signup_url,
 };
 pub use args::{
-    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DialArgs,
-    DialCommand, ExportArgs, GameCommand, HostdCommand, HostdInitConfigArgs, InboxArgs,
-    InboxCommand, InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand,
-    MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs,
-    ServerCommand, ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
+    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, ConnectArgs,
+    ConnectCommand, ExportArgs, HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand,
+    InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand, MsgArgs,
+    NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs, ServerCommand,
+    ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -660,9 +660,8 @@ fn dispatch_cli_command(
             Box::pin(async move { share::run_unshare(&ctx, name, pen, offline).await })
         }
         Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action).await }),
-        Commands::Game { action } => Box::pin(async move { runtime::run_game(&ctx, action).await }),
         Commands::Listen(args) => Box::pin(async move { stream::run_listen(&ctx, args).await }),
-        Commands::Dial(args) => Box::pin(async move { stream::run_dial(&ctx, args).await }),
+        Commands::Connect(args) => Box::pin(async move { stream::run_connect(&ctx, args).await }),
         Commands::Recover(args) => Box::pin(async move {
             let a = *args;
             let _ = a.revoke_all_others;

@@ -445,6 +445,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
             }
 
             check_share_certs(state_dir, &pens, now_unix, checks);
+            check_legacy_dials_files(state_dir, &pens, checks);
             check_layer1_identity_and_share_conflicts(&store, &pens, now_unix, checks);
             check_staged_recovery_keys(state_dir, &pens, checks);
             check_owner_key_custody(state_dir, &pens, checks);
@@ -914,6 +915,40 @@ fn check_layer1_identity_and_share_conflicts(
             ),
             remediation: Some(
                 "Pen owner can resolve collisions authoritatively with `hogman share assign <slug> --device <host> --pen <slug>`."
+                    .to_string(),
+            ),
+        });
+    }
+}
+
+/// Warns when a legacy `dials.json` exists alongside an absent `connects.json` (v0.2.15 migration).
+fn check_legacy_dials_files(
+    state_dir: &Path,
+    pens: &[crate::state::PenClientRecord],
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let mut legacy_pens = Vec::new();
+    for pen in pens {
+        let pen_dir = state_dir.join("pens").join(pen.group_id.to_hex());
+        let legacy_dials = pen_dir.join("dials.json");
+        let connects_path = crate::daemon::default_connects_file_path(state_dir, &pen.group_id);
+        let has_legacy = std::fs::symlink_metadata(&legacy_dials).is_ok();
+        let has_connects = std::fs::symlink_metadata(&connects_path).is_ok();
+        if has_legacy && !has_connects {
+            legacy_pens.push(crate::cli::sanitize_cli_display(&pen.pen_slug));
+        }
+    }
+    if !legacy_pens.is_empty() {
+        legacy_pens.sort();
+        checks.push(DoctorCheck {
+            name: "legacy_dials_json".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "legacy dials.json found for pen(s): {}",
+                legacy_pens.join(", ")
+            ),
+            remediation: Some(
+                "Migrate [pens.<slug>.dials] -> [pens.<slug>.connects] in hogman.toml and run 'hogman apply' (then remove the obsolete dials.json)."
                     .to_string(),
             ),
         });

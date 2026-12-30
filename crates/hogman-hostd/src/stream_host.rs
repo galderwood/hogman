@@ -3,33 +3,37 @@
 //! Security & transport invariants:
 //! - Hosted directly inside [`crate::HostdServer`]'s single `accept()` dispatcher alongside
 //!   `ALPN_WEB`, `ALPN_GAME`, and `ALPN_REVOCATION_PUSH`.
-//! - Default-deny explicit per-service `allowed_peers` allowlist (`HashSet<Ed25519PublicKey>`),
+//! - Per-service `AllowedPeers` (`AllPenMembers | Explicit(HashSet<Ed25519PublicKey>)`),
 //!   plus active Layer-0 pen membership & `is_host_active` verification via [`AclController`].
+//!   `AllowedPeers::AllPenMembers` is unconditionally forbidden on `< 1024` / D-92 sensitive
+//!   ports and whenever `http_identity == true`.
 //! - Bounded `StreamBindPreamble` (`<= 8 KiB`, `5 s` timeout, `D-56` fail-closed) with
 //!   automatic Layer-0 peer gossip ingestion and uniform [`StreamBindAck::denied`] responses.
-//! - Direct-only by default (`allow_relay == false`): enforces `enforce_stream_direct_only`
+//! - Direct-only by default (`direct_only == true`): enforces `enforce_stream_direct_only`
 //!   and arms `watch_direct_only` BEFORE sending `StreamBindAck::ok()` or dialing the target,
-//!   and refuses pooling `direct_only` and `allow_relay` services onto the same QUIC connection.
+//!   and refuses pooling `direct_only` and relayed services onto the same QUIC connection.
 //! - Dynamic connection receive-window adjustment via `spawn_stream_path_window_adjuster`
 //!   (`256 KiB` relayed, `8 MiB` direct).
-//! - Per-service (`32`) and per-peer (`8`) concurrent stream caps, idle timeout (`30m` default,
-//!   resetting on read/write in either direction), and immediate teardown on `service_cancel`,
-//!   `acl_cancel` (`hogman kick` / `ALPN_REVOCATION_PUSH`), or `direct_loss`.
-//! - Re-verifies [`DialGuard`] (loopback self-ports & D-92 for TCP; system prefixes +
-//!   `0700` owner-only parent + `SO_PEERCRED` exact UID for Unix sockets) immediately before
-//!   dialing the local target on EVERY accepted stream.
-//! - Opt-in strict HTTP/1.1 identity bridge (`http_identity = true`): when enabled, terminates
-//!   a single HTTP/1.1 request per QUIC bi-stream, strips all hop-by-hop and untrusted ingress
-//!   headers, drops inbound chunked trailers, enforces `D-56` `max_body_bytes`, and injects
-//!   ONLY the 4 GMK-free verified headers (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`,
-//!   `X-Hogman-Service`, `X-Hogman-Scope: root`).
+//! - Fixed internal per-service (`32`) and per-peer (`8`) concurrent stream caps, `64 MiB`
+//!   HTTP/1.1 request body cap, `30 s` response-header timeout, and `30 m` activity-resetting
+//!   idle timeout, with immediate teardown on `service_cancel`, `acl_cancel` (`hogman kick` /
+//!   `ALPN_REVOCATION_PUSH`), or `direct_loss`.
+//! - Re-verifies [`DialGuard`] (loopback self-ports & sensitive-port policy for TCP; system
+//!   prefixes + `0700` owner-only parent + `SO_PEERCRED` exact UID for Unix sockets)
+//!   immediately before dialing the local target on EVERY accepted stream.
+//! - Opt-in strict HTTP/1.1 identity bridge (`http_identity = true`): when enabled (strictly
+//!   with explicit `AllowedPeers::Explicit`), terminates a single HTTP/1.1 request per QUIC
+//!   bi-stream, strips all hop-by-hop and untrusted ingress headers, drops inbound chunked
+//!   trailers, enforces `D-56` `max_body_bytes` (`64 MiB`), and injects ONLY the 4 GMK-free
+//!   verified headers (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`, `X-Hogman-Service`,
+//!   `X-Hogman-Scope: root`).
 //! - **Unix socket backend trust domain**: for `StreamTarget::UnixSocket`, the backend trust
 //!   domain is the **daemon UID** — any local process running under the same UID can connect
 //!   directly to that Unix socket. Co-located containers MUST use the dual-socket pattern and
 //!   NEVER mount the identity-trusted socket directly into untrusted containers.
-//! - **Loopback TCP identity fail-closed**: `http_identity = true` rejects `LoopbackTcp`
-//!   targets unless `allow_loopback_identity_headers = true` is explicitly set (because any
-//!   same-host process can connect directly to loopback and spoof identity headers).
+//! - **Loopback TCP identity elevation**: `http_identity = true` over `LoopbackTcp` is gated
+//!   behind `hogman apply`'s typed elevation confirmation (`E2`) and requires explicit
+//!   `AllowedPeers::Explicit` (`allow = "all"` is unconditionally forbidden).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -51,54 +55,39 @@ use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream, PeerConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED};
+use crate::acl::{AclController, AclScope, AllowedPeers, HOSTD_CLOSE_CODE_REVOKED};
+use crate::config::MAX_STREAM_ALLOWED_PEERS;
 use crate::ssrf::{DialGuard, unmap_ip};
 use crate::{HostdError, Result};
 
-/// Default maximum concurrent streams permitted across one registered `ALPN_STREAM` service.
+/// Fixed per-service concurrent stream limit for `ALPN_STREAM` listeners (`32`).
 pub const DEFAULT_STREAM_MAX_CONCURRENT: usize = 32;
 
-/// Hard upper bound on `max_concurrent_streams` for one `ALPN_STREAM` service (`256`).
-pub const MAX_STREAM_MAX_CONCURRENT: usize = 256;
-
-/// Default maximum concurrent streams permitted per remote peer on one `ALPN_STREAM` service.
+/// Fixed per-peer concurrent stream limit for `ALPN_STREAM` listeners (`8`).
 pub const DEFAULT_STREAM_MAX_PER_PEER: usize = 8;
 
-/// Hard upper bound on `max_streams_per_peer` for one `ALPN_STREAM` service (`64`, matching
-/// `MAX_INFLIGHT_STREAMS_PER_CONNECTION`).
-pub const MAX_STREAM_MAX_PER_PEER: usize = MAX_INFLIGHT_STREAMS_PER_CONNECTION;
-
-/// Default D-56 per-request body byte cap for `http_identity = true` listeners (`64 MiB`).
+/// Fixed D-56 per-request body byte cap for `http_identity = true` listeners (`64 MiB`).
 pub const DEFAULT_STREAM_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Hard upper bound on D-56 `max_body_bytes` for `http_identity = true` listeners (`512 MiB`).
-pub const MAX_STREAM_MAX_BODY_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Default bidirectional idle timeout for an active `ALPN_STREAM` tunnel (`30 minutes`).
+/// Fixed bidirectional idle timeout for an active `ALPN_STREAM` tunnel (`30 minutes`).
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Default timeout for dialing the local TCP or Unix socket upstream target (`5 seconds`).
 pub const DEFAULT_STREAM_UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default timeout waiting for local HTTP/1.1 upstream response headers in seconds (`30 s`).
+/// Fixed timeout waiting for local HTTP/1.1 upstream response headers in seconds (`30 s`).
 pub const DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 30;
 
-/// Minimum allowed HTTP/1.1 upstream response-header timeout in seconds (`1 s`).
-pub const MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 1;
-
-/// Maximum allowed HTTP/1.1 upstream response-header timeout in seconds (`600 s`).
-pub const MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 600;
-
-/// Default timeout waiting for local HTTP/1.1 upstream response headers (`30 seconds`).
+/// Fixed timeout waiting for local HTTP/1.1 upstream response headers (`30 seconds`).
 pub const DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS);
 
-/// Default Direct-Path Barrier timeout for `allow_relay == false` services (`5 seconds`).
+/// Default Direct-Path Barrier timeout for `direct_only == true` services (`5 seconds`).
 pub const DEFAULT_STREAM_DIRECT_BARRIER_TIMEOUT: Duration = STREAM_DIRECT_BARRIER_TIMEOUT;
 
 /// Maximum concurrent in-flight stream handlers per single inbound `ALPN_STREAM` connection
@@ -120,10 +109,6 @@ impl Drop for AbortHandleOnDrop {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamTarget {
     /// Local loopback TCP target (`127.0.0.1:<port>` or `[::1]:<port>`).
-    ///
-    /// When `http_identity` is enabled, `LoopbackTcp` fails closed unless
-    /// `allow_loopback_identity_headers` is also explicitly enabled, because any local
-    /// process on the same host can connect directly to loopback and spoof identity headers.
     LoopbackTcp(SocketAddr),
     /// Local owner-only Unix domain socket path inside a `0700` owner-only directory.
     ///
@@ -134,87 +119,95 @@ pub enum StreamTarget {
     UnixSocket(PathBuf),
 }
 
-/// Privacy-safe observability event emitted when `log_requests = true` on a registered
-/// `ALPN_STREAM` service.
-///
-/// Strictly contains ONLY the 12-hex `peer_id` prefix, service slug, and outcome / HTTP status —
-/// NEVER request headers, paths, query strings, or bodies.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StreamRequestLogEvent {
-    pub peer_prefix: String,
-    pub service: String,
-    pub outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<u16>,
-}
-
 /// Registration specification for one live `ALPN_STREAM` listener service.
 #[derive(Debug, Clone)]
 pub struct StreamServiceSpec {
     pub service: String,
     pub target: StreamTarget,
-    pub allowed_peers: HashSet<Ed25519PublicKey>,
-    pub allow_relay: bool,
-    pub allow_sensitive_port: bool,
-    pub max_concurrent_streams: usize,
-    pub max_streams_per_peer: usize,
-    pub idle_timeout: Duration,
+    pub allowed_peers: AllowedPeers,
+    /// Require direct peer-to-peer path (`true`, default) or allow relay fallback (`false`).
+    pub direct_only: bool,
     /// When `true`, bridges strictly one HTTP/1.1 request per QUIC bi-stream with inbound
     /// header sanitization and verified GMK-free `X-Hogman-*` identity header injection.
-    /// When `false` (default), performs raw bidirectional byte splicing.
+    /// Unconditionally forbidden when `allowed_peers` is [`AllowedPeers::AllPenMembers`].
     pub http_identity: bool,
-    /// Explicit opt-in required to combine `http_identity = true` with a
-    /// [`StreamTarget::LoopbackTcp`] target (rejected fail-closed when `http_identity = false`).
-    pub allow_loopback_identity_headers: bool,
-    /// D-56 per-request body byte cap enforced in `http_identity = true` mode
-    /// (`1..=512 MiB`, default `64 MiB`).
-    pub max_body_bytes: u64,
-    /// Bounded HTTP/1.1 upstream response-header timeout in seconds (`1..=600`, validated
-    /// `<= idle_timeout`, default `30 s`) enforced in `http_identity = true` mode (`DX P0-2`).
-    pub upstream_response_header_timeout_secs: u64,
-    /// Opt-in concise request/stream observability logging (default `false`). When `true`,
-    /// emits ONLY 12-hex `peer_id` prefix, service name, and outcome/HTTP status.
-    pub log_requests: bool,
-    /// Optional non-blocking observer channel receiving [`StreamRequestLogEvent`]s when
-    /// `log_requests == true` (drops events if full; never blocks QUIC I/O).
-    pub request_log_tx: Option<mpsc::Sender<StreamRequestLogEvent>>,
+    max_concurrent_streams: usize,
+    max_streams_per_peer: usize,
+    idle_timeout: Duration,
+    max_body_bytes: u64,
+    upstream_response_header_timeout: Duration,
 }
 
 impl StreamServiceSpec {
-    /// Builds a [`StreamServiceSpec`] with fail-closed defaults:
-    /// `allow_relay = false`, `allow_sensitive_port = false`,
-    /// `http_identity = false`, `allow_loopback_identity_headers = false`,
-    /// `max_body_bytes = 64 MiB`, `max_concurrent_streams = 32`,
-    /// `max_streams_per_peer = 8`, `idle_timeout = 30m`, `log_requests = false`.
+    /// Builds a [`StreamServiceSpec`] with opinionated fail-closed defaults:
+    /// `direct_only = true`, `http_identity = false`, and fixed internal bounds
+    /// (`32` concurrent, `8` per peer, `64 MiB` body, `30 s` response header timeout, `30 m` idle).
     pub fn new(
         service: impl Into<String>,
         target: StreamTarget,
-        allowed_peers: HashSet<Ed25519PublicKey>,
+        allowed_peers: AllowedPeers,
     ) -> Self {
         Self {
             service: service.into(),
             target,
             allowed_peers,
-            allow_relay: false,
-            allow_sensitive_port: false,
+            direct_only: true,
+            http_identity: false,
             max_concurrent_streams: DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: DEFAULT_STREAM_MAX_PER_PEER,
             idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
-            http_identity: false,
-            allow_loopback_identity_headers: false,
             max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
-            upstream_response_header_timeout_secs:
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
-            request_log_tx: None,
+            upstream_response_header_timeout: DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
         }
+    }
+
+    /// Returns `true` iff relay fallback is enabled (`!self.direct_only`).
+    #[inline]
+    pub const fn allow_relay(&self) -> bool {
+        !self.direct_only
+    }
+
+    /// Test-only helper overriding concurrency limits for fast integration tests.
+    #[doc(hidden)]
+    pub fn with_concurrency_for_test(
+        mut self,
+        max_concurrent_streams: usize,
+        max_streams_per_peer: usize,
+    ) -> Self {
+        self.max_concurrent_streams = max_concurrent_streams;
+        self.max_streams_per_peer = max_streams_per_peer;
+        self
+    }
+
+    /// Test-only helper overriding idle timeout for fast integration tests.
+    #[doc(hidden)]
+    pub fn with_idle_timeout_for_test(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        if self.upstream_response_header_timeout > idle_timeout {
+            self.upstream_response_header_timeout = idle_timeout;
+        }
+        self
+    }
+
+    /// Test-only helper overriding HTTP/1.1 max body bytes for fast integration tests.
+    #[doc(hidden)]
+    pub fn with_max_body_bytes_for_test(mut self, max_body_bytes: u64) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// Test-only helper overriding HTTP/1.1 response header timeout for fast integration tests.
+    #[doc(hidden)]
+    pub fn with_response_header_timeout_for_test(mut self, timeout: Duration) -> Self {
+        self.upstream_response_header_timeout = timeout;
+        self
     }
 }
 
 /// Origin of a registered `ALPN_STREAM` service inside [`StreamHostRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamRegistrationSource {
-    /// Ephemeral foreground listener (`hogman listen` tethered to an `ipc.sock` session).
+    /// Ephemeral foreground listener (`hogman listen --temp` tethered to an IPC session).
     Ephemeral,
     /// Persistent daemon-managed listener reconciled from `<state_dir>/pens/<gid>/streams.json`.
     Persistent,
@@ -235,25 +228,17 @@ pub struct StreamReconcileOutcome {
 pub struct StreamServiceInfo {
     pub service: String,
     pub target: StreamTarget,
-    pub allowed_peers: Vec<Ed25519PublicKey>,
-    pub allow_relay: bool,
-    pub allow_sensitive_port: bool,
-    pub active_streams: usize,
-    pub max_concurrent_streams: usize,
-    pub max_streams_per_peer: usize,
-    pub idle_timeout: Duration,
+    pub allowed_peers: AllowedPeers,
+    pub direct_only: bool,
     pub http_identity: bool,
-    pub allow_loopback_identity_headers: bool,
-    pub max_body_bytes: u64,
-    pub upstream_response_header_timeout_secs: u64,
-    pub log_requests: bool,
+    pub active_streams: usize,
     pub persistent: bool,
 }
 
-/// Validates a [`StreamServiceSpec`] fail-closed against slug grammar, non-empty
-/// allowlist, concurrency/timeout/body-size bounds, `http_identity` target trust policy,
-/// loopback & D-92 port policy, [`DialGuard`], and owner-only `0700` Unix socket parent
-/// directory requirements.
+/// Validates a [`StreamServiceSpec`] fail-closed against slug grammar, allowlist policy
+/// (unconditionally forbidding `allow = "all"` on `< 1024`/D-92 sensitive ports and with
+/// `http_identity = true`), fixed internal bounds, loopback policy, [`DialGuard`], and
+/// owner-only `0700` Unix socket parent directory requirements.
 ///
 /// Returns `(validated_slug, canonical_target)`.
 pub fn validate_stream_service_spec(
@@ -263,73 +248,46 @@ pub fn validate_stream_service_spec(
     let service = validate_stream_service_slug(&spec.service)
         .map_err(|err| HostdError::Config(format!("invalid stream service slug: {err}")))?;
 
-    if spec.allowed_peers.is_empty() {
-        return Err(HostdError::Config(
-            "stream service requires at least one allowed peer (default-deny)".to_owned(),
-        ));
+    match &spec.allowed_peers {
+        AllowedPeers::AllPenMembers => {}
+        AllowedPeers::Explicit(peers) => {
+            if peers.is_empty() {
+                return Err(HostdError::Config(format!(
+                    "listener '{service}': requires at least one allowed peer (default-deny)"
+                )));
+            }
+            if peers.len() > MAX_STREAM_ALLOWED_PEERS {
+                return Err(HostdError::Config(format!(
+                    "listener '{service}': allowed_peers count {} exceeds maximum ({MAX_STREAM_ALLOWED_PEERS})",
+                    peers.len()
+                )));
+            }
+        }
     }
-    if spec.max_concurrent_streams == 0 || spec.max_concurrent_streams > MAX_STREAM_MAX_CONCURRENT {
+
+    if spec.http_identity && spec.allowed_peers.is_all() {
         return Err(HostdError::Config(format!(
-            "stream service max_concurrent_streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}, got {}",
-            spec.max_concurrent_streams
+            "listener '{service}': allow = \"all\" cannot be combined with http_identity = true; list explicit @handle/device peers in allow"
         )));
     }
-    if spec.max_streams_per_peer == 0 || spec.max_streams_per_peer > MAX_STREAM_MAX_PER_PEER {
-        return Err(HostdError::Config(format!(
-            "stream service max_streams_per_peer must be in 1..={MAX_STREAM_MAX_PER_PEER}, got {}",
-            spec.max_streams_per_peer
-        )));
-    }
-    if spec.max_streams_per_peer > spec.max_concurrent_streams {
-        return Err(HostdError::Config(format!(
-            "stream service max_streams_per_peer ({}) must not exceed max_concurrent_streams ({})",
-            spec.max_streams_per_peer, spec.max_concurrent_streams
-        )));
-    }
-    if spec.idle_timeout.is_zero() {
-        return Err(HostdError::Config(
-            "stream service idle_timeout must be > 0".to_owned(),
-        ));
-    }
-    if spec.allow_loopback_identity_headers && !spec.http_identity {
-        return Err(HostdError::Config(
-            "allow_loopback_identity_headers requires http_identity = true".to_owned(),
-        ));
-    }
-    if spec.max_body_bytes == 0 || spec.max_body_bytes > MAX_STREAM_MAX_BODY_BYTES {
-        return Err(HostdError::Config(format!(
-            "stream service max_body_bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES}, got {}",
-            spec.max_body_bytes
-        )));
-    }
-    if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
-        ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
-        .contains(&spec.upstream_response_header_timeout_secs)
+
+    if spec.max_concurrent_streams == 0
+        || spec.max_streams_per_peer == 0
+        || spec.max_streams_per_peer > spec.max_concurrent_streams
+        || spec.idle_timeout.is_zero()
+        || spec.max_body_bytes == 0
+        || spec.upstream_response_header_timeout.is_zero()
+        || spec.upstream_response_header_timeout > spec.idle_timeout
     {
         return Err(HostdError::Config(format!(
-            "stream service upstream_response_header_timeout_secs must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}, got {}",
-            spec.upstream_response_header_timeout_secs
-        )));
-    }
-    if spec.idle_timeout >= Duration::from_secs(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
-        && Duration::from_secs(spec.upstream_response_header_timeout_secs) > spec.idle_timeout
-    {
-        return Err(HostdError::Config(format!(
-            "stream service upstream_response_header_timeout_secs ({}) must not exceed idle_timeout ({}s)",
-            spec.upstream_response_header_timeout_secs,
-            spec.idle_timeout.as_secs()
+            "listener '{service}': invalid internal stream bounds"
         )));
     }
 
     let canonical_target = match &spec.target {
         StreamTarget::LoopbackTcp(addr) => {
             let validated =
-                validate_stream_tcp_target(*addr, spec.allow_sensitive_port, dial_guard)?;
-            if spec.http_identity && !spec.allow_loopback_identity_headers {
-                return Err(HostdError::Config(
-                    "http_identity over a loopback TCP target fails closed unless allow_loopback_identity_headers is explicitly set (same-host processes can spoof loopback identity headers; prefer a 0700 owner-only Unix socket target)".to_owned(),
-                ));
-            }
+                validate_stream_tcp_target(&service, *addr, &spec.allowed_peers, dial_guard)?;
             StreamTarget::LoopbackTcp(validated)
         }
         StreamTarget::UnixSocket(path) => {
@@ -342,8 +300,9 @@ pub fn validate_stream_service_spec(
 }
 
 pub(crate) fn validate_stream_tcp_target(
+    service: &str,
     addr: SocketAddr,
-    allow_sensitive_port: bool,
+    allowed_peers: &AllowedPeers,
     dial_guard: &DialGuard,
 ) -> Result<SocketAddr> {
     let canonical_ip = unmap_ip(addr.ip());
@@ -363,9 +322,9 @@ pub(crate) fn validate_stream_tcp_target(
             "stream TCP target loopback port {port} is a forbidden local daemon/proxy port"
         )));
     }
-    if !allow_sensitive_port && is_denied_game_port(port) {
+    if allowed_peers.is_all() && is_denied_game_port(port) {
         return Err(HostdError::Config(format!(
-            "stream TCP target port {port} is a privileged or D-92 sensitive port; set allow_sensitive_port = true in hogman.toml to expose it"
+            "listener '{service}': allow = \"all\" is forbidden on sensitive port {port}; list explicit @handle/device peers in allow"
         )));
     }
     Ok(SocketAddr::new(canonical_ip, port))
@@ -451,18 +410,14 @@ pub struct LiveStreamService {
     source: StreamRegistrationSource,
     service: String,
     target: StreamTarget,
-    allowed_peers: HashSet<Ed25519PublicKey>,
-    allow_relay: bool,
-    allow_sensitive_port: bool,
+    allowed_peers: AllowedPeers,
+    direct_only: bool,
+    http_identity: bool,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
     idle_timeout: Duration,
-    http_identity: bool,
-    allow_loopback_identity_headers: bool,
     max_body_bytes: u64,
-    upstream_response_header_timeout_secs: u64,
-    log_requests: bool,
-    request_log_tx: Option<mpsc::Sender<StreamRequestLogEvent>>,
+    upstream_response_header_timeout: Duration,
     cancel: CancellationToken,
     total_sem: Arc<Semaphore>,
     peer_sems: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
@@ -474,24 +429,18 @@ impl fmt::Debug for LiveStreamService {
             .field("registration_id", &self.registration_id)
             .field("service", &self.service)
             .field("target", &self.target)
-            .field("allowed_peers_count", &self.allowed_peers.len())
-            .field("allow_relay", &self.allow_relay)
-            .field("allow_sensitive_port", &self.allow_sensitive_port)
+            .field("allowed_peers_all", &self.allowed_peers.is_all())
+            .field(
+                "allowed_peers_count",
+                &self.allowed_peers.explicit_peers().map(HashSet::len),
+            )
+            .field("direct_only", &self.direct_only)
+            .field("http_identity", &self.http_identity)
             .field("active_streams", &self.active_streams())
             .field("max_concurrent_streams", &self.max_concurrent_streams)
             .field("max_streams_per_peer", &self.max_streams_per_peer)
             .field("idle_timeout", &self.idle_timeout)
-            .field("http_identity", &self.http_identity)
-            .field(
-                "allow_loopback_identity_headers",
-                &self.allow_loopback_identity_headers,
-            )
             .field("max_body_bytes", &self.max_body_bytes)
-            .field(
-                "upstream_response_header_timeout_secs",
-                &self.upstream_response_header_timeout_secs,
-            )
-            .field("log_requests", &self.log_requests)
             .field("cancelled", &self.cancel.is_cancelled())
             .finish()
     }
@@ -513,33 +462,29 @@ impl LiveStreamService {
     fn matches_spec(&self, target: &StreamTarget, spec: &StreamServiceSpec) -> bool {
         self.target == *target
             && self.allowed_peers == spec.allowed_peers
-            && self.allow_relay == spec.allow_relay
-            && self.allow_sensitive_port == spec.allow_sensitive_port
+            && self.direct_only == spec.direct_only
+            && self.http_identity == spec.http_identity
             && self.max_concurrent_streams == spec.max_concurrent_streams
             && self.max_streams_per_peer == spec.max_streams_per_peer
             && self.idle_timeout == spec.idle_timeout
-            && self.http_identity == spec.http_identity
-            && self.allow_loopback_identity_headers == spec.allow_loopback_identity_headers
             && self.max_body_bytes == spec.max_body_bytes
-            && self.upstream_response_header_timeout_secs
-                == spec.upstream_response_header_timeout_secs
-            && self.log_requests == spec.log_requests
+            && self.upstream_response_header_timeout == spec.upstream_response_header_timeout
     }
 
     pub fn target(&self) -> &StreamTarget {
         &self.target
     }
 
-    pub fn allowed_peers(&self) -> &HashSet<Ed25519PublicKey> {
+    pub fn allowed_peers(&self) -> &AllowedPeers {
         &self.allowed_peers
     }
 
-    pub const fn allow_relay(&self) -> bool {
-        self.allow_relay
+    pub const fn direct_only(&self) -> bool {
+        self.direct_only
     }
 
-    pub const fn allow_sensitive_port(&self) -> bool {
-        self.allow_sensitive_port
+    pub const fn allow_relay(&self) -> bool {
+        !self.direct_only
     }
 
     pub fn active_streams(&self) -> usize {
@@ -563,65 +508,12 @@ impl LiveStreamService {
         self.http_identity
     }
 
-    pub const fn allow_loopback_identity_headers(&self) -> bool {
-        self.allow_loopback_identity_headers
-    }
-
     pub const fn max_body_bytes(&self) -> u64 {
         self.max_body_bytes
     }
 
-    pub const fn upstream_response_header_timeout_secs(&self) -> u64 {
-        self.upstream_response_header_timeout_secs
-    }
-
     pub fn upstream_response_header_timeout(&self) -> Duration {
-        Duration::from_secs(self.upstream_response_header_timeout_secs).min(self.idle_timeout)
-    }
-
-    pub const fn log_requests(&self) -> bool {
-        self.log_requests
-    }
-
-    /// Emits a privacy-safe observability event when `log_requests == true`, containing ONLY
-    /// the 12-hex `peer_id` prefix, service slug, and outcome/HTTP status (never headers,
-    /// query strings, or bodies).
-    pub(crate) fn emit_request_log(
-        &self,
-        peer: &Ed25519PublicKey,
-        outcome: &str,
-        status: Option<u16>,
-    ) {
-        if !self.log_requests {
-            return;
-        }
-        let peer_prefix = hex::encode(&peer.as_bytes()[..6]);
-        if let Some(code) = status {
-            info!(
-                target: "hogman::stream_request",
-                peer = %peer_prefix,
-                service = %self.service,
-                outcome = %outcome,
-                status = code,
-                "ALPN_STREAM request"
-            );
-        } else {
-            info!(
-                target: "hogman::stream_request",
-                peer = %peer_prefix,
-                service = %self.service,
-                outcome = %outcome,
-                "ALPN_STREAM request"
-            );
-        }
-        if let Some(ref tx) = self.request_log_tx {
-            let _ = tx.try_send(StreamRequestLogEvent {
-                peer_prefix,
-                service: self.service.clone(),
-                outcome: outcome.to_owned(),
-                status,
-            });
-        }
+        self.upstream_response_header_timeout.min(self.idle_timeout)
     }
 
     pub fn cancel_token(&self) -> CancellationToken {
@@ -629,23 +521,13 @@ impl LiveStreamService {
     }
 
     pub fn info(&self) -> StreamServiceInfo {
-        let mut peers: Vec<Ed25519PublicKey> = self.allowed_peers.iter().copied().collect();
-        peers.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         StreamServiceInfo {
             service: self.service.clone(),
             target: self.target.clone(),
-            allowed_peers: peers,
-            allow_relay: self.allow_relay,
-            allow_sensitive_port: self.allow_sensitive_port,
-            active_streams: self.active_streams(),
-            max_concurrent_streams: self.max_concurrent_streams,
-            max_streams_per_peer: self.max_streams_per_peer,
-            idle_timeout: self.idle_timeout,
+            allowed_peers: self.allowed_peers.clone(),
+            direct_only: self.direct_only,
             http_identity: self.http_identity,
-            allow_loopback_identity_headers: self.allow_loopback_identity_headers,
-            max_body_bytes: self.max_body_bytes,
-            upstream_response_header_timeout_secs: self.upstream_response_header_timeout_secs,
-            log_requests: self.log_requests,
+            active_streams: self.active_streams(),
             persistent: self.is_persistent(),
         }
     }
@@ -781,17 +663,13 @@ impl StreamHostRegistry {
             service: service.clone(),
             target,
             allowed_peers: spec.allowed_peers,
-            allow_relay: spec.allow_relay,
-            allow_sensitive_port: spec.allow_sensitive_port,
+            direct_only: spec.direct_only,
+            http_identity: spec.http_identity,
             max_concurrent_streams: spec.max_concurrent_streams,
             max_streams_per_peer: spec.max_streams_per_peer,
             idle_timeout: spec.idle_timeout,
-            http_identity: spec.http_identity,
-            allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
             max_body_bytes: spec.max_body_bytes,
-            upstream_response_header_timeout_secs: spec.upstream_response_header_timeout_secs,
-            log_requests: spec.log_requests,
-            request_log_tx: spec.request_log_tx,
+            upstream_response_header_timeout: spec.upstream_response_header_timeout,
             cancel: cancel.clone(),
             total_sem: Arc::new(Semaphore::new(spec.max_concurrent_streams)),
             peer_sems: Arc::new(DashMap::new()),
@@ -911,18 +789,13 @@ impl StreamHostRegistry {
                     service: service.clone(),
                     target,
                     allowed_peers: spec.allowed_peers,
-                    allow_relay: spec.allow_relay,
-                    allow_sensitive_port: spec.allow_sensitive_port,
+                    direct_only: spec.direct_only,
+                    http_identity: spec.http_identity,
                     max_concurrent_streams: spec.max_concurrent_streams,
                     max_streams_per_peer: spec.max_streams_per_peer,
                     idle_timeout: spec.idle_timeout,
-                    http_identity: spec.http_identity,
-                    allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
                     max_body_bytes: spec.max_body_bytes,
-                    upstream_response_header_timeout_secs: spec
-                        .upstream_response_header_timeout_secs,
-                    log_requests: spec.log_requests,
-                    request_log_tx: spec.request_log_tx,
+                    upstream_response_header_timeout: spec.upstream_response_header_timeout,
                     cancel: CancellationToken::new(),
                     total_sem: Arc::new(Semaphore::new(spec.max_concurrent_streams)),
                     peer_sems: Arc::new(DashMap::new()),
@@ -1037,13 +910,13 @@ impl StreamHostRegistry {
     }
 
     /// Returns `true` iff at least one currently registered `ALPN_STREAM` service permits
-    /// relay fallback (`allow_relay == true`).
+    /// relay fallback (`direct_only == false`).
     pub fn any_allow_relay(&self) -> bool {
         self.services
             .read()
             .expect("poisoned")
             .values()
-            .any(|live| live.allow_relay)
+            .any(|live| !live.direct_only)
     }
 
     /// Subscribes to monotonic change notifications emitted on every register/unregister.
@@ -1302,8 +1175,7 @@ impl StreamHostServer {
             send_denied_and_close(&mut send, &mut recv).await;
             return;
         }
-        if !service.allowed_peers().contains(&peer) {
-            service.emit_request_log(&peer, "denied_allowlist", None);
+        if !service.allowed_peers().permits(&peer) {
             send_denied_and_close(&mut send, &mut recv).await;
             return;
         }
@@ -1324,7 +1196,7 @@ impl StreamHostServer {
             return;
         }
 
-        // 6. Enforce per-peer (default 8) and per-service (default 32) concurrent stream caps.
+        // 6. Enforce per-peer (8) and per-service (32) concurrent stream caps.
         let Some(_peer_permit) = service.acquire_peer_permit(peer) else {
             debug!(
                 service = %service.service(),
@@ -1350,15 +1222,16 @@ impl StreamHostServer {
         //    - `http_identity == false` (default): preserve 100% byte-identical raw byte splicing.
         let direct_loss_cancel = policy_state.direct_loss_cancel.clone();
         if service.http_identity() {
+            if service.allowed_peers().is_all() {
+                send_denied_and_close(&mut send, &mut recv).await;
+                return;
+            }
             match service.target() {
                 StreamTarget::LoopbackTcp(addr) => {
-                    if !service.allow_loopback_identity_headers() {
-                        send_denied_and_close(&mut send, &mut recv).await;
-                        return;
-                    }
                     if let Err(err) = validate_stream_tcp_target(
+                        service.service(),
                         *addr,
-                        service.allow_sensitive_port(),
+                        service.allowed_peers(),
                         &self.dial_guard,
                     ) {
                         warn!(%err, service = %service.service(), target = %addr, "ALPN_STREAM HTTP identity TCP target rejected by live DialGuard");
@@ -1424,8 +1297,9 @@ impl StreamHostServer {
         match service.target().clone() {
             StreamTarget::LoopbackTcp(addr) => {
                 if let Err(err) = validate_stream_tcp_target(
+                    service.service(),
                     addr,
-                    service.allow_sensitive_port(),
+                    service.allowed_peers(),
                     &self.dial_guard,
                 ) {
                     warn!(%err, service = %service.service(), target = %addr, "ALPN_STREAM TCP target rejected by live DialGuard");
@@ -1475,7 +1349,6 @@ impl StreamHostServer {
                     let _ = recv.stop(HOSTD_CLOSE_CODE_REVOKED);
                     return;
                 }
-                service.emit_request_log(&peer, "accepted", None);
 
                 // 9. Bidirectional raw byte splice with idle timeout and instant cancel.
                 splice_bidirectional_with_idle_timeout(
@@ -1553,7 +1426,6 @@ impl StreamHostServer {
                         let _ = recv.stop(HOSTD_CLOSE_CODE_REVOKED);
                         return;
                     }
-                    service.emit_request_log(&peer, "accepted", None);
 
                     splice_bidirectional_with_idle_timeout(
                         send,
@@ -1843,7 +1715,7 @@ mod tests {
         StreamServiceSpec::new(
             service,
             StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], port))),
-            peers.iter().copied().collect(),
+            AllowedPeers::Explicit(peers.iter().copied().collect()),
         )
     }
 
@@ -1922,8 +1794,8 @@ mod tests {
 
         let a_live_2 = reg.get("pers-a").unwrap();
         assert!(!a_live_2.cancel_token().is_cancelled());
-        assert!(a_live_2.allowed_peers().contains(&peer_a));
-        assert!(!a_live_2.allowed_peers().contains(&peer_b));
+        assert!(a_live_2.allowed_peers().permits(&peer_a));
+        assert!(!a_live_2.allowed_peers().permits(&peer_b));
 
         // Verify list_services exposes persistent flag accurately.
         let list = reg.list_services();

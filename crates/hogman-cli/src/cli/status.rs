@@ -227,7 +227,10 @@ fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) 
     let mut keys: BTreeSet<String> = BTreeSet::new();
     if let Some(cached) = rec.cached_host_shares.get(host_pk) {
         for entry in cached {
-            if entry.kind == hogman_dag::HostShareKind::Stream {
+            if !matches!(
+                entry.kind,
+                hogman_dag::HostShareKind::Web | hogman_dag::HostShareKind::Folder
+            ) {
                 continue;
             }
             keys.insert(entry.slug.clone());
@@ -249,7 +252,7 @@ fn count_server_stream_services_local(
     host_pk: &Ed25519PublicKey,
 ) -> usize {
     if let Some(st) = auth_state {
-        return crate::ops::resolve_effective_stream_services(st, rec)
+        return crate::ops::resolve_effective_connect_services(st, rec)
             .into_iter()
             .filter(|s| s.host_peer_id == *host_pk)
             .count();
@@ -259,7 +262,12 @@ fn count_server_stream_services_local(
         .map_or(0, |entries| {
             entries
                 .iter()
-                .filter(|e| e.kind == hogman_dag::HostShareKind::Stream && e.validate().is_ok())
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        hogman_dag::HostShareKind::Stream | hogman_dag::HostShareKind::Game
+                    ) && e.validate().is_ok()
+                })
                 .count()
         })
 }
@@ -357,7 +365,7 @@ pub(crate) fn collect_pen_shares_readonly(
                 .and_then(|entries| {
                     entries.iter().find(|e| {
                         e.slug == def.share_slug
-                            && e.kind != HostShareKind::Stream
+                            && matches!(e.kind, HostShareKind::Web | HostShareKind::Folder)
                             && e.validate().is_ok()
                     })
                 });
@@ -628,7 +636,7 @@ fn build_pen_status_view(
     let directory_etag = crate::daemon::format_directory_etag(owner_epoch, gmk_epoch, dir_seq);
     let stream_service_count = auth_state
         .as_ref()
-        .map(|st| crate::ops::resolve_effective_stream_services(st, rec).len())
+        .map(|st| crate::ops::resolve_effective_connect_services(st, rec).len())
         .filter(|&n| n > 0);
 
     let now_unix = crate::ops::unix_now_secs();
@@ -1109,7 +1117,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 let target = match share.url.as_deref() {
                     Some(u) => super::style::url(u, use_color),
                     None => format!(
-                        "hogman game connect --pen {} {}",
+                        "hogman connect --pen {} {}",
                         pen.pen_slug, share.share_slug
                     ),
                 };
@@ -2341,6 +2349,8 @@ mod tests {
         );
         rec.record_verified_authority_head(&state);
         rec.orphaned_share_slugs = BTreeSet::from(["orphanweb".to_owned()]);
+        rec.host_shares_pins
+            .insert(host_dev.public_key(), (state.gmk_epoch(), 1));
         rec.cached_host_shares.insert(
             host_dev.public_key(),
             vec![
@@ -2394,7 +2404,17 @@ mod tests {
         .unwrap();
         let pen = &report.pens[0];
         let slugs: Vec<&str> = pen.shares.iter().map(|s| s.share_slug.as_str()).collect();
-        assert_eq!(slugs, vec!["docs", "mcraft", "pendingweb", "photos"]);
+        assert_eq!(slugs, vec!["docs", "pendingweb", "photos"]);
+        // Both `mcraft` (Game/UDP+TCP listener) and `internalrpc` (Stream/TCP listener) are
+        // counted as listeners (`stream_service_count`), NEVER as browser Shares.
+        let alice_dev = pen
+            .members
+            .iter()
+            .flat_map(|m| m.devices.iter())
+            .find(|d| d.is_this_device)
+            .expect("local host device present");
+        assert_eq!(alice_dev.share_count, Some(2));
+        assert_eq!(alice_dev.stream_service_count, Some(2));
 
         let photos = pen.shares.iter().find(|s| s.share_slug == "photos").unwrap();
         assert_eq!(photos.kind, "web");
@@ -2412,11 +2432,6 @@ mod tests {
             Some("https://docs--homepen.p.hogpen.network/")
         );
         assert!(docs.grant_active);
-
-        let mc = pen.shares.iter().find(|s| s.share_slug == "mcraft").unwrap();
-        assert_eq!(mc.kind, "game");
-        assert_eq!(mc.url, None);
-        assert!(mc.grant_active);
 
         let pending = pen
             .shares
@@ -2439,16 +2454,20 @@ mod tests {
             "plain=\n{plain}"
         );
         assert!(
-            plain.contains("hogman game connect --pen homepen mcraft"),
-            "plain=\n{plain}"
+            plain.contains("2 shares, 2 streams"),
+            "plain should summarize listener count alongside shares:\n{plain}"
         );
         assert!(
             !plain.contains("https://mcraft--homepen"),
-            "Game share must NEVER render https:// URL:\n{plain}"
+            "Game listener must NEVER render https:// URL:\n{plain}"
+        );
+        assert!(
+            !plain.contains("mcraft"),
+            "Game listener must be excluded from browser Shares:\n{plain}"
         );
         assert!(
             !plain.contains("internalrpc"),
-            "Stream share must be excluded from Shares:\n{plain}"
+            "Stream listener must be excluded from browser Shares:\n{plain}"
         );
         assert!(
             plain.contains("cert grant pending"),

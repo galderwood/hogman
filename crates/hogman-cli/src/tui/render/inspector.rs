@@ -599,26 +599,24 @@ fn append_pen_overview_lines(
                         ));
                     }
                 }
-                HostShareKind::Game => {
-                    // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Game.
-                    let cmd = format!("hogman game connect --pen {pen_slug} {slug}");
-                    lines.push((
-                        Line::from(vec![
-                            Span::styled(prefix, theme.bright()),
-                            Span::styled(cmd, theme.base()),
-                        ]),
-                        4,
-                    ));
-                }
-                HostShareKind::Stream => {
-                    // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Stream.
-                    let cmd = if share.host_pubkey_hex.is_empty() {
-                        format!("hogman dial --pen {pen_slug} {slug}")
-                    } else {
+                HostShareKind::Game | HostShareKind::Stream => {
+                    // NEVER emit an https:// URL or OSC 8 link for listeners.
+                    let multi_host = pen
+                        .shares
+                        .iter()
+                        .filter(|s| {
+                            matches!(s.kind, HostShareKind::Stream | HostShareKind::Game)
+                                && s.share_slug == share.share_slug
+                        })
+                        .count()
+                        > 1;
+                    let cmd = if multi_host && !share.host_pubkey_hex.is_empty() {
                         format!(
-                            "hogman dial --pen {pen_slug} {slug} --peer {}",
+                            "hogman connect --pen {pen_slug} {slug} --peer {}",
                             sanitize_single_line(&share.host_pubkey_hex)
                         )
+                    } else {
+                        format!("hogman connect --pen {pen_slug} {slug}")
                     };
                     lines.push((
                         Line::from(vec![
@@ -1015,42 +1013,60 @@ fn append_share_inspector_lines(
                 Some(GameProtocol::Tcp) => "TCP",
                 Some(GameProtocol::Udp) => "UDP",
                 Some(GameProtocol::TcpUdp) => "TCP+UDP",
-                None => "Game",
+                None => "UDP",
             };
             match share.default_port {
-                Some(p) => format!("Game ({proto} :{p}) {badge}"),
-                None => format!("Game ({proto}) {badge}"),
+                Some(p) => format!("Listener ({proto} :{p}) {badge}"),
+                None => format!("Listener ({proto}) {badge}"),
             }
         }
-        HostShareKind::Stream => format!("Stream (ALPN_STREAM) {badge}"),
+        HostShareKind::Stream => format!("Listener (TCP) {badge}"),
     };
     lines.push(kv_row("Kind:", kind_label, theme.bright(), theme));
+
+    let multi_host_listener = matches!(share.kind, HostShareKind::Stream | HostShareKind::Game)
+        && pen
+            .shares
+            .iter()
+            .filter(|s| {
+                matches!(s.kind, HostShareKind::Stream | HostShareKind::Game)
+                    && s.share_slug == share.share_slug
+            })
+            .count()
+            > 1;
 
     let mut osc8_candidate = None;
     match share.kind {
         HostShareKind::Game => {
-            // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Game.
-            let connect_cmd = format!("hogman game connect --pen {pen_slug} {slug}");
+            // NEVER emit an https:// URL or OSC 8 link for listeners.
+            let connect_cmd = if multi_host_listener && !share.host_pubkey_hex.is_empty() {
+                format!(
+                    "hogman connect --pen {pen_slug} {slug} --peer {}",
+                    sanitize_single_line(&share.host_pubkey_hex)
+                )
+            } else {
+                format!("hogman connect --pen {pen_slug} {slug}")
+            };
             lines.push(kv_row("Connect CLI:", connect_cmd, theme.bright(), theme));
         }
         HostShareKind::Stream => {
-            // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Stream (`RT-4`, `RT-9`).
-            let dial_cmd = if share.host_pubkey_hex.is_empty() {
-                format!("hogman dial --pen {pen_slug} {slug}")
-            } else {
+            // NEVER emit an https:// URL or OSC 8 link for listeners (`RT-4`, `RT-9`).
+            let connect_cmd = if multi_host_listener && !share.host_pubkey_hex.is_empty() {
                 format!(
-                    "hogman dial --pen {pen_slug} {slug} --peer {}",
+                    "hogman connect --pen {pen_slug} {slug} --peer {}",
                     sanitize_single_line(&share.host_pubkey_hex)
                 )
+            } else {
+                format!("hogman connect --pen {pen_slug} {slug}")
             };
-            lines.push(kv_row("Dial CLI:", dial_cmd, theme.bright(), theme));
+            lines.push(kv_row("Connect CLI:", connect_cmd, theme.bright(), theme));
             let mode_str = match (share.stream_http_identity, share.stream_allow_relay) {
-                (true, true) => "http-identity, relay-ok (display hints only)",
-                (true, false) => "http-identity (display hint only)",
-                (false, true) => "relay-ok (display hint only)",
-                (false, false) => "raw, direct-only",
+                (true, true) => "http_identity, direct_only=false",
+                (true, false) => "http_identity, direct_only=true",
+                (false, true) => "raw, direct_only=false",
+                (false, false) => "raw, direct_only=true",
             };
-            lines.push(kv_row("Stream Mode:", mode_str.to_owned(), theme.base(), theme));
+            lines.push(kv_row("Listener Mode:", mode_str.to_owned(), theme.base(), theme));
         }
         HostShareKind::Web | HostShareKind::Folder => {
             if let Some(url) = build_validated_share_https_url(&share.fqdn) {
@@ -1110,7 +1126,7 @@ fn append_share_inspector_lines(
     ));
 
     let upstream_str = if share.hosted_by_this_device {
-        let fallback = if share.kind == HostShareKind::Stream {
+        let fallback = if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
             "(configured in local streams.json)"
         } else {
             "(configured in local shares.json)"
@@ -1133,8 +1149,7 @@ fn append_share_inspector_lines(
 
     lines.push((Line::from(""), 0));
     let copy_what = match share.kind {
-        HostShareKind::Game => "connect cmd",
-        HostShareKind::Stream => "dial cmd",
+        HostShareKind::Game | HostShareKind::Stream => "connect cmd",
         HostShareKind::Web | HostShareKind::Folder => "URL",
     };
     let mut actions = Vec::new();
@@ -1146,7 +1161,7 @@ fn append_share_inspector_lines(
     actions.push(Span::styled(format!(" copy {copy_what}  "), theme.dim()));
     actions.push(Span::styled("[n]", theme.bright()));
     actions.push(Span::styled(" new share  ", theme.dim()));
-    if share.kind == HostShareKind::Stream {
+    if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
         actions.push(Span::styled("manage via hogman listen", theme.dim()));
     } else if share.hosted_by_this_device {
         actions.push(Span::styled("[x]", theme.bright()));

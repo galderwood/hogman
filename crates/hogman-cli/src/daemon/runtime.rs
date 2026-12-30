@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use hogman_dag::{CheckpointBlob, Ed25519PublicKey, GroupId, SignedLogEntry};
+use hogman_hostd::game_host::GameHostRegistry;
 use hogman_hostd::ssrf::DialGuard;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointManager};
@@ -45,7 +46,7 @@ use super::api_server::{
 };
 use super::api_server::{default_api_socket_dir, default_api_socket_path};
 use super::developer_api_config::{DeveloperApiConfig, PenAllowMatch, load_developer_api_config};
-use super::dials::{DialSupervisor, EphemeralDialEntry, MAX_PERSISTENT_DIALS_TOTAL};
+use super::connects::{ConnectSupervisor, EphemeralConnectEntry, MAX_PERSISTENT_CONNECTS_TOTAL};
 use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
@@ -79,10 +80,11 @@ pub(super) struct RunningPen {
     pub(super) self_dial_slot: SelfDialSlot,
     pub(super) inbound_router: Arc<PenInboundRouter>,
     pub(super) stream_registry: Arc<StreamHostRegistry>,
-    pub(super) dial_supervisor: Arc<DialSupervisor>,
+    pub(super) game_registry: Arc<GameHostRegistry>,
+    pub(super) connect_supervisor: Arc<ConnectSupervisor>,
     pub(super) api_dial_pool: Arc<ApiDialPool>,
-    pub(super) ephemeral_dials: Arc<DashMap<u64, EphemeralDialEntry>>,
-    pub(super) next_ephemeral_dial_id: AtomicU64,
+    pub(super) ephemeral_connects: Arc<DashMap<u64, EphemeralConnectEntry>>,
+    pub(super) next_ephemeral_connect_id: AtomicU64,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
     pub(super) registered_endpoint_ports: Vec<u16>,
     pub(super) registered_proxy_port: u16,
@@ -108,6 +110,7 @@ impl Drop for RunningPen {
         self.self_dial_slot.store(Arc::new(None));
         self.inbound_router.shutdown_sync();
         self.stream_registry.cancel_all();
+        self.game_registry.cancel_all();
         drop(self.embedded_host.take());
         drop(self.proxy.take());
     }
@@ -130,8 +133,8 @@ pub(crate) struct DaemonInner {
         std::sync::Mutex<HashSet<(GroupId, String, String, u64)>>,
     pub(super) pen_event_state: std::sync::Mutex<HashMap<GroupId, PenEventSnapshot>>,
     pub(super) port_refcounts: std::sync::Mutex<HashMap<u16, usize>>,
-    pub(super) claimed_dial_tcp_binds: std::sync::Mutex<HashSet<SocketAddr>>,
-    pub(super) persistent_dial_slots: Arc<Semaphore>,
+    pub(super) claimed_connect_tcp_binds: std::sync::Mutex<HashSet<SocketAddr>>,
+    pub(super) persistent_connect_slots: Arc<Semaphore>,
     pub(super) inbound_runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
     pub(super) active_pens: Mutex<HashMap<GroupId, RunningPen>>,
     /// Monotonic per-pen teardown generation fence serializing `start_pen_runtime` against
@@ -231,8 +234,8 @@ impl DaemonInner {
             emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
-            claimed_dial_tcp_binds: std::sync::Mutex::new(HashSet::new()),
-            persistent_dial_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_DIALS_TOTAL)),
+            claimed_connect_tcp_binds: std::sync::Mutex::new(HashSet::new()),
+            persistent_connect_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_CONNECTS_TOTAL)),
             inbound_runtime: std::sync::Mutex::new(None),
             active_pens: Mutex::new(HashMap::new()),
             pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
@@ -568,8 +571,8 @@ impl DaemonRuntime {
             emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
-            claimed_dial_tcp_binds: std::sync::Mutex::new(HashSet::new()),
-            persistent_dial_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_DIALS_TOTAL)),
+            claimed_connect_tcp_binds: std::sync::Mutex::new(HashSet::new()),
+            persistent_connect_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_CONNECTS_TOTAL)),
             inbound_runtime: std::sync::Mutex::new(Some(inbound_runtime)),
             active_pens: Mutex::new(HashMap::new()),
             pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
@@ -640,7 +643,7 @@ impl DaemonRuntime {
                         );
                     }
                     Ok(LockFreeSyncOutcome::Applied(res)) => {
-                        let (out, _, _, _, _, _) = *res;
+                        let (out, _, _, _, _, _, _) = *res;
                         if is_pending && out.registry_access_denied && !out.revoked {
                             debug!(
                                 group_id = %group_id.to_hex(),
@@ -1522,8 +1525,8 @@ impl DaemonInner {
         for mut running in drained {
             running.cancel.cancel();
             running.api_dial_pool.shutdown_all();
-            running.dial_supervisor.shutdown(None).await;
-            running.ephemeral_dials.clear();
+            running.connect_supervisor.shutdown(None).await;
+            running.ephemeral_connects.clear();
             running
                 .routes
                 .write()
@@ -1540,6 +1543,7 @@ impl DaemonInner {
             }
             running.self_dial_slot.store(Arc::new(None));
             running.stream_registry.cancel_all();
+            running.game_registry.cancel_all();
             if let Some(embedded_host) = running.embedded_host.take() {
                 stop_embedded_host(
                     embedded_host,

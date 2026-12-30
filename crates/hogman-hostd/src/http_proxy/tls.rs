@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -15,9 +13,7 @@ use rustls::{DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::config::{
-    MAX_ACME_CUSTOM_ROOT_PEM_BYTES, parse_spki_sha256_pin, read_validated_pem_file,
-};
+use crate::config::parse_spki_sha256_pin;
 use crate::{HostdError, Result};
 
 /// Single-SAN TLS certificate store and SNI resolver for `hogman-hostd`.
@@ -125,67 +121,29 @@ pub fn build_tls_acceptor(resolver: Arc<ShareCertResolver>) -> Result<TlsAccepto
 }
 
 pub(super) fn build_upstream_tls_connector(
-    upstream_ca_pem: Option<&Path>,
-    upstream_cert_sha256: Option<&str>,
+    tls_pin: Option<&str>,
     default_roots: &Arc<RootCertStore>,
-) -> Result<(TlsConnector, Option<[u8; 32]>)> {
+) -> Result<TlsConnector> {
     ensure_crypto_provider();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let base_builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| HostdError::Tls(format!("upstream TLS config failed: {err}")))?;
 
-    let (cfg, ca_pem_hash) = if let Some(pin_hex) = upstream_cert_sha256 {
+    let cfg = if let Some(pin_hex) = tls_pin {
         let pin = parse_spki_sha256_pin(pin_hex)?;
         let verifier = Arc::new(SpkiPinServerVerifier::new(pin));
-        (
-            base_builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth(),
-            None,
-        )
-    } else if let Some(ca_path) = upstream_ca_pem {
-        let pem_bytes = read_validated_pem_file(ca_path, MAX_ACME_CUSTOM_ROOT_PEM_BYTES)?;
-        let pem_hash = *blake3::hash(&pem_bytes).as_bytes();
-        let mut reader = io::Cursor::new(&pem_bytes);
-        let mut store = RootCertStore::empty();
-        for item in rustls_pemfile::certs(&mut reader) {
-            let cert = item.map_err(|err| {
-                HostdError::Config(format!(
-                    "failed to parse PEM cert in {}: {err}",
-                    ca_path.display()
-                ))
-            })?;
-            store.add(cert).map_err(|err| {
-                HostdError::Config(format!(
-                    "invalid CA certificate in {}: {err}",
-                    ca_path.display()
-                ))
-            })?;
-        }
-        if store.is_empty() {
-            return Err(HostdError::Config(format!(
-                "upstream_ca_pem {} contains zero valid CA certificates",
-                ca_path.display()
-            )));
-        }
-        (
-            base_builder
-                .with_root_certificates(store)
-                .with_no_client_auth(),
-            Some(pem_hash),
-        )
+        base_builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
     } else {
-        (
-            base_builder
-                .with_root_certificates(Arc::clone(default_roots))
-                .with_no_client_auth(),
-            None,
-        )
+        base_builder
+            .with_root_certificates(Arc::clone(default_roots))
+            .with_no_client_auth()
     };
 
-    Ok((TlsConnector::from(Arc::new(cfg)), ca_pem_hash))
+    Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
 /// Leaf SPKI SHA-256 certificate verifier for LAN HTTPS upstreams with self-signed certs.

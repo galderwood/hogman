@@ -67,8 +67,7 @@ pub use directory::{
     set_pen_members_can_host, set_pen_relays, upgrade_pen_format,
 };
 pub(crate) use host_shares::{
-    build_merged_host_share_entries, collect_existing_host_overrides,
-    extract_port_from_backend_addr, load_verified_host_context_hot_only,
+    build_merged_host_share_entries, load_verified_host_context_hot_only,
 };
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
@@ -77,7 +76,6 @@ pub use host_shares::{
     RemoveHostStreamOutcome, default_hostd_pid_path, default_shares_file_path, publish_host_share,
     publish_host_stream_service, publish_host_stream_service_with_validator, publish_hostd_shares,
     remove_host_share, remove_host_stream_service, restore_host_streams_file,
-    validate_identity_headers_for_upstream, validate_identity_headers_for_web_url,
 };
 pub use hostd_config::{
     DEFAULT_ACME_NS1_URL, InitHostdConfigOutcome, InitHostdConfigRequest,
@@ -86,8 +84,9 @@ pub use hostd_config::{
     strip_stale_hostd_config_pen_slug_binding,
 };
 pub use hogman_hostd::config::{
-    LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
-    MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
+    LOCAL_STREAMS_FILE_VERSION, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile,
+    MAX_LOCAL_STREAMS_FILE_BYTES, MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS,
+    default_streams_file_path,
 };
 #[cfg(unix)]
 pub(crate) use local_shares_io::{StandaloneHostdStatus, probe_standalone_hostd_live};
@@ -126,17 +125,17 @@ pub use server::{
     server_enable,
 };
 pub use share_resolve::{
-    ResolvedGameShare, ResolvedShareRoute, ResolvedStreamService, ShareSlugConflict,
-    active_cert_grant_expiry_for_scope, apply_fetched_host_shares_and_pins,
-    detect_share_slug_conflicts, host_add_seq, host_has_active_https_shares,
-    list_effective_shares, resolve_effective_pen_shares, resolve_effective_stream_services,
-    resolve_game_share, update_share_host_pin,
+    ConnectAlpn, ResolvedConnectService, ResolvedConnectTarget, ResolvedShareRoute,
+    ResolvedStreamService, ShareSlugConflict, active_cert_grant_expiry_for_scope,
+    apply_fetched_host_shares_and_pins, detect_share_slug_conflicts, host_add_seq,
+    host_has_active_https_shares, list_effective_shares, resolve_connect_target_with_tofu,
+    resolve_effective_connect_services, resolve_effective_pen_shares,
+    resolve_effective_stream_services, update_share_host_pin, update_stream_host_pin,
 };
 pub use share_target_validation::{
-    GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalIdentityHeaderConfig,
-    LocalSetCookieGuardMode, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    TargetValidationPolicy, is_denied_game_port, validate_folder_target, validate_game_port,
-    validate_game_target, validate_web_target,
+    GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec,
+    LocalSharesFile, TargetValidationPolicy, is_denied_game_port, validate_folder_target,
+    validate_game_port, validate_game_target, validate_web_target,
 };
 pub(crate) use sync::prepare_pen_sync_with_cache;
 pub use sync::{

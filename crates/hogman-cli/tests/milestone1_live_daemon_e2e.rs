@@ -63,11 +63,8 @@ use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, open_device_ke
 use hogman_dag::GroupId;
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::{AclScope, bootstrap_authority_log_from_registry};
-use hogman_hostd::config::{
-    HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
-};
+use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::ssrf::IdentityHeaderConfig;
 use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
 
 const TEST_PEN_SLUG: &str = "m1farm";
@@ -974,12 +971,8 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse(&format!("http://{app_addr}")).unwrap(),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     });
     if let Some(ref mut acme) = hostd_cfg.acme {
         acme.custom_root_pem_path = Some(pki.ca_pem_path.clone());

@@ -314,7 +314,6 @@ fn format_local_share_upstream(spec: &ops::LocalShareSpec) -> Option<String> {
     match spec.kind {
         ops::LocalShareKind::Web => spec.upstream_url.clone(),
         ops::LocalShareKind::Folder => spec.root_dir.as_ref().map(|p| p.display().to_string()),
-        ops::LocalShareKind::Game => spec.backend_addr.clone(),
     }
 }
 
@@ -538,8 +537,8 @@ fn build_admin_pen_view(
                 fqdn: route.fqdn,
                 display_name: route.display_name,
                 kind: route.kind,
-                game_proto: route.game_proto,
-                default_port: route.default_port,
+                game_proto: None,
+                default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
                 host_pubkey_hex: route.host_pubkey.to_hex(),
@@ -549,23 +548,27 @@ fn build_admin_pen_view(
                 cert_status,
             });
         }
-        for svc in ops::resolve_effective_stream_services(state, rec) {
+        for svc in ops::resolve_effective_connect_services(state, rec) {
             let hosted_by_this_device = svc.local_owned;
             let upstream_target = if hosted_by_this_device {
                 lookup_local_stream_target(&svc.slug)
             } else {
                 None
             };
+            let kind = match svc.alpn {
+                ops::ConnectAlpn::Stream => HostShareKind::Stream,
+                ops::ConnectAlpn::Game => HostShareKind::Game,
+            };
             shares.push(AdminShareView {
                 share_slug: svc.slug.clone(),
-                // Stream services NEVER have an HTTPS FQDN (`RT-4`, `RT-9`).
+                // Listener services NEVER have an HTTPS URL (`RT-4`, `RT-9`).
                 fqdn: String::new(),
                 display_name: svc.slug,
-                kind: HostShareKind::Stream,
-                game_proto: None,
-                default_port: None,
+                kind,
+                game_proto: Some(svc.proto),
+                default_port: svc.default_port,
                 stream_http_identity: svc.http_identity,
-                stream_allow_relay: svc.allow_relay,
+                stream_allow_relay: !svc.direct_only,
                 host_pubkey_hex: svc.host_peer_id.to_hex(),
                 host_device_name: resolve_host_device_name(dir, &svc.host_peer_id),
                 hosted_by_this_device,
@@ -627,8 +630,8 @@ fn build_admin_pen_view(
         }
     }
     shares.sort_by(|a, b| {
-        (a.kind == HostShareKind::Stream)
-            .cmp(&(b.kind == HostShareKind::Stream))
+        matches!(a.kind, HostShareKind::Stream | HostShareKind::Game)
+            .cmp(&matches!(b.kind, HostShareKind::Stream | HostShareKind::Game))
             .then_with(|| a.fqdn.cmp(&b.fqdn))
             .then_with(|| a.share_slug.cmp(&b.share_slug))
             .then_with(|| a.host_pubkey_hex.cmp(&b.host_pubkey_hex))
@@ -637,7 +640,7 @@ fn build_admin_pen_view(
     let mut shares_by_host: HashMap<&str, usize> = HashMap::new();
     let mut streams_by_host: HashMap<&str, usize> = HashMap::new();
     for share in &shares {
-        if share.kind == HostShareKind::Stream {
+        if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
             *streams_by_host
                 .entry(share.host_pubkey_hex.as_str())
                 .or_insert(0) += 1;

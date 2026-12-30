@@ -117,7 +117,7 @@ impl DaemonLockGuard {
                 state_dir.display()
             ),
             Some(DaemonLockHolder::StandaloneStream) => bail!(
-                "a standalone `hogman listen` or `hogman dial` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
+                "a standalone `hogman listen` or `hogman connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
                 state_dir.display()
             ),
             Some(DaemonLockHolder::Daemon) => bail!(

@@ -643,9 +643,9 @@ pub async fn execute_share_publish(
     pen_slug: String,
     slug: String,
     raw_target: String,
-    display_name: Option<String>,
+    _display_name: Option<String>,
 ) -> ActionReport {
-    let target = match crate::cli::share::infer_publish_target(&raw_target, None) {
+    let target = match crate::cli::share::infer_publish_target(&raw_target) {
             Ok(t) => t,
             Err(err) => {
                 let msg = format_safe_error("Invalid share target", err);
@@ -685,9 +685,6 @@ pub async fn execute_share_publish(
         &rec.group_id,
     );
 
-    let clean_display = display_name
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
     let pen_target = PenTarget { pen_slug };
     match publish_host_share(
         &mut store,
@@ -696,7 +693,6 @@ pub async fn execute_share_publish(
             pen_target,
             slug,
             target,
-            display_name: clean_display,
             direct_only: false,
             shares_file_override: None,
             pid_file_override: None,

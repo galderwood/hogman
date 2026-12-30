@@ -852,11 +852,7 @@ pub(crate) fn enforce_inline_share_policy(
                 }
             }
         }
-        UpstreamTarget::Game { target, .. } => {
-            let ip = unmap_ip(target.ip());
-            check_forbidden_self_target(Some(ip), ip.is_loopback(), target.port(), policy)?;
-        }
-        UpstreamTarget::StaticFolder { root_dir, .. } => {
+        UpstreamTarget::StaticFolder { root_dir } => {
             if require_folder_on_disk {
                 let _ = validate_folder_target(root_dir, policy)?;
             } else {

@@ -74,16 +74,17 @@ fn test_pinned_acl(
     )
     .unwrap()
 }
+use hogman_hostd::acl::AllowedPeers;
 use hogman_hostd::config::{
-    GameProtocol, HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
+    GameProtocol, HostdConfig, ShareConfig, ShareScope, UpstreamTarget,
 };
-use hogman_hostd::folder::{ConfinedFolderServer, FOLDER_SANDBOX_CSP, STATIC_SITE_SANDBOX_CSP};
-use hogman_hostd::game_host::send_game_bind_control;
+use hogman_hostd::folder::{ConfinedFolderServer, STATIC_SITE_SANDBOX_CSP};
+use hogman_hostd::game_host::{GameListenerSpec, send_game_bind_control};
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
 };
 use hogman_hostd::sidecar::CaBundleConfig;
-use hogman_hostd::ssrf::{IdentityHeaderConfig, UpstreamPolicy};
+use hogman_hostd::ssrf::UpstreamPolicy;
 use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::game::{UdpFragmenter, UdpReassembler};
 use hogman_net::transport::{PeerConnection, PenTransport};
@@ -603,12 +604,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig { enabled: true },
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -618,12 +615,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig { enabled: false },
-            set_cookie_guard: SetCookieGuardMode::Reject,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -635,12 +628,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -649,12 +638,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://93.184.216.34/").unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -718,8 +703,9 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     assert!(!recorded.contains_key("x_hogman_admin"));
     assert_eq!(recorded.get("x-app-trace").map(String::as_str), Some("123"));
 
-    // 2. Reject mode on Set-Cookie wider Domain= -> 502 Bad Gateway
-    let req_reject_cookie = Request::builder()
+    // 2. Opinionated proxy ALWAYS strips wider Domain= Set-Cookie headers and injects verified
+    //    identity headers on loopback shares while stripping spoofed X-Hogman-* headers.
+    let req_second_share = Request::builder()
         .method(Method::GET)
         .uri("/strict")
         .version(Version::HTTP_11)
@@ -730,19 +716,35 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
         )
         .body(Empty::new())
         .unwrap();
-    let resp_reject_cookie = send_http1_over_tls(
+    let resp_second_share = send_http1_over_tls(
         &proxy,
         &ca,
         pen.peer_pk,
         &strict_fqdn,
         &strict_fqdn,
-        req_reject_cookie,
+        req_second_share,
     )
     .await;
-    assert_eq!(resp_reject_cookie.status(), StatusCode::BAD_GATEWAY);
-    // And verify identity_headers=false stripped X-Hogman-Peer-Id cleanly before upstream!
+    assert_eq!(resp_second_share.status(), StatusCode::OK);
+    let strict_cookies: Vec<&str> = resp_second_share
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        strict_cookies.len(),
+        2,
+        "only host-only and exact-host cookies for strict_fqdn must survive; got {strict_cookies:?}"
+    );
+    assert!(strict_cookies[0].starts_with("sid=hostonly"));
+    assert!(strict_cookies[1].contains(&strict_fqdn));
     let strict_recorded = seen_headers.lock().await.last().cloned().unwrap();
-    assert!(!strict_recorded.contains_key("x-hogman-peer-id"));
+    assert_eq!(
+        strict_recorded.get("x-hogman-peer-id").map(String::as_str),
+        Some(hex::encode(pen.peer_pk.as_bytes()).as_str()),
+        "loopback HTTP share must replace spoofed X-Hogman-Peer-Id with verified peer id"
+    );
 
     // 3. Triple-Lock: SNI != Host -> 421 Misdirected Request
     let req_sni_mismatch = Request::builder()
@@ -882,24 +884,16 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(root_ws_addr),
-                    upstream_host: None,
                 },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: true,
             },
             ShareConfig {
                 fqdn: app_fqdn.clone(),
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(app_ws_addr),
-                    upstream_host: None,
                 },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: true,
             },
         ],
         max_streams_per_peer: 16,
@@ -1131,11 +1125,11 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         assert!(status.success(), "mkfifo failed");
     }
 
-    let server = ConfinedFolderServer::open(&root, true).unwrap();
+    let server = ConfinedFolderServer::open(&root).unwrap();
     let cancel = CancellationToken::new();
     let empty_headers = http::HeaderMap::new();
 
-    // 1. Default static-site mode (`download_only = false`): regular file + baseline security headers
+    // 1. Safe non-active file: served inline with baseline security headers, no CSP, no attachment.
     let resp = server
         .serve_request(&Method::GET, "/hello.txt", &empty_headers, cancel.clone())
         .await;
@@ -1160,10 +1154,9 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"0123456789abcdef");
 
-    // 1b. Static-site mode (`download_only = false`, `trusted_site = false`) serves `/` ->
-    //     `index.html` and active web assets inline WITH opaque-origin `STATIC_SITE_SANDBOX_CSP`
-    //     (strictly without `allow-same-origin`).
-    for inline_path in ["/", "/index.html", "/vector.svg", "/app.js"] {
+    // 1b. Opinionated safe-browsing: `/` serves confined `index.html`, and HTML/SVG serve inline
+    //     WITH opaque-origin `STATIC_SITE_SANDBOX_CSP` (strictly without `allow-same-origin`).
+    for inline_path in ["/", "/index.html", "/vector.svg"] {
         let resp = server
             .serve_request(&Method::GET, inline_path, &empty_headers, cancel.clone())
             .await;
@@ -1174,12 +1167,12 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         );
         assert!(
             resp.headers().get(header::CONTENT_DISPOSITION).is_none(),
-            "default static-site mode must serve {inline_path} inline"
+            "safe-browsing mode must serve HTML/SVG {inline_path} inline"
         );
         let csp = resp
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
-            .expect("default static-site active web asset must emit STATIC_SITE_SANDBOX_CSP")
+            .expect("HTML/SVG asset must emit STATIC_SITE_SANDBOX_CSP")
             .to_str()
             .unwrap();
         assert_eq!(csp, STATIC_SITE_SANDBOX_CSP);
@@ -1200,63 +1193,44 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         assert!(resp.headers().get(header::SET_COOKIE).is_none());
     }
 
-    // 1c. Opt-in `trusted_site = true` drops the sandbox CSP while keeping baseline headers.
-    let trusted_server = ConfinedFolderServer::open_with_options(
-        &root,
-        true,
-        false,
-        true,
-        &hogman_hostd::config::TargetValidationPolicy::default(),
-    )
-    .unwrap();
-    for trusted_path in ["/", "/index.html", "/vector.svg", "/app.js"] {
-        let resp = trusted_server
-            .serve_request(&Method::GET, trusted_path, &empty_headers, cancel.clone())
+    // 1c. Non-HTML/SVG active scripts (`.js`/`.mjs`/`.xml`) are forced `Content-Disposition: attachment`
+    //     alongside `STATIC_SITE_SANDBOX_CSP`!
+    {
+        let resp = server
+            .serve_request(&Method::GET, "/app.js", &empty_headers, cancel.clone())
             .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_none());
-        assert!(
-            resp.headers()
-                .get(header::CONTENT_SECURITY_POLICY)
-                .is_none(),
-            "trusted_site must omit sandbox CSP on {trusted_path}"
-        );
+        let disp = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .expect(".js asset must include Content-Disposition: attachment")
+            .to_str()
+            .unwrap();
+        assert!(disp.starts_with("attachment;"), "got {disp:?} for /app.js");
         assert_eq!(
-            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
-            "nosniff"
-        );
-        assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
-        assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
-        assert_eq!(
-            resp.headers().get(header::REFERRER_POLICY).unwrap(),
-            "same-origin"
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            STATIC_SITE_SANDBOX_CSP
         );
         assert!(resp.headers().get(header::SET_COOKIE).is_none());
     }
 
-    // 2. Opt-in `download_only = true` mode: never auto-serves `index.html`, emits
-    //    `Content-Disposition: attachment` on active web types + `FOLDER_SANDBOX_CSP`!
-    let drop_server = ConfinedFolderServer::open_with_options(
-        &root,
-        true,
-        true,
-        false,
-        &hogman_hostd::config::TargetValidationPolicy::default(),
-    )
-    .unwrap();
-    let drop_root_resp = drop_server
-        .serve_request(&Method::GET, "/", &empty_headers, cancel.clone())
+    // 2. Directory without `index.html` renders safe directory listing with `STATIC_SITE_SANDBOX_CSP`.
+    let listing_dir = root.join("sub");
+    fs::create_dir_all(&listing_dir).unwrap();
+    fs::write(listing_dir.join("notes.txt"), b"sub-note").unwrap();
+    let dir_resp = server
+        .serve_request(&Method::GET, "/sub/", &empty_headers, cancel.clone())
         .await;
-    assert_eq!(drop_root_resp.status(), StatusCode::OK);
+    assert_eq!(dir_resp.status(), StatusCode::OK);
     assert_eq!(
-        drop_root_resp
+        dir_resp
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
             .unwrap(),
-        FOLDER_SANDBOX_CSP
+        STATIC_SITE_SANDBOX_CSP
     );
-    let drop_root_body = String::from_utf8(
-        drop_root_resp
+    let dir_body = String::from_utf8(
+        dir_resp
             .into_body()
             .collect()
             .await
@@ -1266,35 +1240,9 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
     )
     .unwrap();
     assert!(
-        drop_root_body.contains("Index of /"),
-        "download_only mode must render directory listing instead of auto-serving index.html"
+        dir_body.contains("Index of /sub") && dir_body.contains("notes.txt"),
+        "directory without index.html must render listing: {dir_body}"
     );
-
-    for active_path in ["/index.html", "/vector.svg", "/app.js"] {
-        let resp = drop_server
-            .serve_request(&Method::GET, active_path, &empty_headers, cancel.clone())
-            .await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::OK,
-            "expected 200 for {active_path}"
-        );
-        let disp = resp
-            .headers()
-            .get(header::CONTENT_DISPOSITION)
-            .expect("download_only active web type must include Content-Disposition: attachment")
-            .to_str()
-            .unwrap();
-        assert!(
-            disp.starts_with("attachment;"),
-            "got {disp:?} for {active_path}"
-        );
-        assert_eq!(
-            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
-            FOLDER_SANDBOX_CSP
-        );
-        assert!(resp.headers().get(header::SET_COOKIE).is_none());
-    }
 
     // 3. Dotfiles (.git/config, .env) MUST be blocked!
     for dot in ["/.git/config", "/.env"] {
@@ -1461,35 +1409,6 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     let game_tcp_fqdn = format!("mine--mypen.{PEN_APEX}");
     let game_udp_fqdn = format!("valh--mypen.{PEN_APEX}");
 
-    let mut shares = vec![ShareConfig {
-        fqdn: game_tcp_fqdn.clone(),
-        scope: ShareScope::RootPen,
-        target: UpstreamTarget::Game {
-            protocol: if same_port {
-                GameProtocol::TcpUdp
-            } else {
-                GameProtocol::Tcp
-            },
-            target: tcp_addr,
-        },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-        direct_only: false,
-        forwarded_headers: true,
-    }];
-    shares.push(ShareConfig {
-        fqdn: game_udp_fqdn.clone(),
-        scope: ShareScope::RootPen,
-        target: UpstreamTarget::Game {
-            protocol: GameProtocol::Udp,
-            target: udp_addr,
-        },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
-        direct_only: false,
-        forwarded_headers: true,
-    });
-
     let host_cfg = HostdConfig {
         group_id: pen.group_id,
         pen_apex: PEN_APEX.to_owned(),
@@ -1511,7 +1430,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
-        shares,
+        shares: Vec::new(),
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
         tls_handshake_timeout_ms: 5_000,
@@ -1526,6 +1445,33 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     let host = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
         .await
         .unwrap();
+    // Register game listeners on GameHostServer:
+    // - `mine`: explicit peer1 only (proves RT-1 per-listener allowlist blocks peer2!)
+    // - `valh`: AllPenMembers (UDP 4000B fragmented echo + live peer removal test)
+    let mut only_peer1 = std::collections::HashSet::new();
+    only_peer1.insert(pen.peer_pk);
+    host.game_host()
+        .reconcile_persistent(vec![
+            GameListenerSpec {
+                service: "mine".to_owned(),
+                fqdn: game_tcp_fqdn.clone(),
+                protocol: if same_port {
+                    GameProtocol::TcpUdp
+                } else {
+                    GameProtocol::Tcp
+                },
+                target: tcp_addr,
+                allowed_peers: AllowedPeers::Explicit(only_peer1),
+            },
+            GameListenerSpec {
+                service: "valh".to_owned(),
+                fqdn: game_udp_fqdn.clone(),
+                protocol: GameProtocol::Udp,
+                target: udp_addr,
+                allowed_peers: AllowedPeers::AllPenMembers,
+            },
+        ])
+        .unwrap();
     let host_cancel = CancellationToken::new();
     let host_runner = {
         let host = Arc::clone(&host);
@@ -1534,6 +1480,19 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
             let _ = host.run(c).await;
         })
     };
+    // Wait for dynamic ALPN update: UDP/Game-only host MUST advertise ALPN_GAME + ALPN_REVOCATION_PUSH ONLY (zero ALPN_WEB)!
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while host.endpoint().alpns()
+            != vec![
+                hogman_dag::ALPN_GAME.to_vec(),
+                hogman_hostd::acl::ALPN_REVOCATION_PUSH.to_vec(),
+            ]
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("game-only host must advertise strictly [ALPN_GAME, ALPN_REVOCATION_PUSH]");
 
     let mut peer1_ep_cfg = PenEndpointConfig::new(
         *pen.group_id.as_bytes(),
@@ -1572,6 +1531,16 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     g_recv.read_exact(&mut tcp_reply).await.unwrap();
     assert_eq!(&tcp_reply, b"minecraft-chunk-packet");
 
+    // 1b. RT-1: peer2 is NOT in `mine`'s AllowedPeers::Explicit -> GameBindControl MUST reject!
+    let p2_denied_conn = peer2_ep.connect_game(host_addr.clone()).await.unwrap();
+    assert!(
+        send_game_bind_control(&p2_denied_conn, &game_tcp_fqdn)
+            .await
+            .is_err(),
+        "RT-1: unlisted peer2 must be rejected on AllowedPeers::Explicit game listener"
+    );
+    p2_denied_conn.close(0, b"done");
+
     // 2. peer1 connects to UDP game share -> 6-byte fragmented 4,000 B datagram round-trip!
     let udp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
     send_game_bind_control(&udp_conn, &game_udp_fqdn)
@@ -1606,7 +1575,47 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     .expect("fragmented 4000B UDP datagram must echo back via hostd 6B bridge");
     assert_eq!(&echoed[..], &big_payload[..]);
 
-    // 3. Live Root-Pen kick terminates peer1's TCP and UDP game connections immediately!
+    // 2b. RT-1: Live reconcile removing peer1 from `mine` immediately terminates `tcp_conn`
+    //     while leaving `udp_conn` (on `valh`, AllPenMembers) alive!
+    {
+        let mut only_peer2 = std::collections::HashSet::new();
+        only_peer2.insert(pen.peer2_sk.public_key());
+        host.game_host()
+            .reconcile_persistent(vec![
+                GameListenerSpec {
+                    service: "mine".to_owned(),
+                    fqdn: game_tcp_fqdn.clone(),
+                    protocol: if same_port {
+                        GameProtocol::TcpUdp
+                    } else {
+                        GameProtocol::Tcp
+                    },
+                    target: tcp_addr,
+                    allowed_peers: AllowedPeers::Explicit(only_peer2),
+                },
+                GameListenerSpec {
+                    service: "valh".to_owned(),
+                    fqdn: game_udp_fqdn.clone(),
+                    protocol: GameProtocol::Udp,
+                    target: udp_addr,
+                    allowed_peers: AllowedPeers::AllPenMembers,
+                },
+            ])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tcp_conn.is_closed() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("RT-1: removing peer1 from game listener allowlist must close active session");
+        assert!(
+            !udp_conn.is_closed(),
+            "unrelated game listener session must remain alive"
+        );
+    }
+
+    // 3. Live Root-Pen kick terminates peer1's remaining UDP game connection immediately!
     let kick = pen.sign_root_kick(pen.peer_pk);
     host.acl().apply_log_entry(kick, None).await.unwrap();
 
@@ -1838,14 +1847,10 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: sock_path.clone(),
-                upstream_host: Some("sealed-internal.local".to_owned()),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
                 peer_cred_policy: UnixPeerCredPolicy::exact_uid(uid),
             },
-            identity_headers: IdentityHeaderConfig { enabled: true },
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1866,7 +1871,7 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
     let body_json: BTreeMap<String, String> = serde_json::from_slice(resp.body()).unwrap();
     assert_eq!(
         body_json.get("host").map(String::as_str),
-        Some("sealed-internal.local")
+        Some(app_fqdn.as_str())
     );
     assert_eq!(
         body_json.get("x-hogman-peer-id").map(String::as_str),
@@ -1974,15 +1979,9 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Https {
                 url: Url::parse(&format!("https://{up_addr}")).unwrap(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: Some(good_pin),
-                upstream_server_name: None,
+                tls_pin: Some(good_pin),
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1992,15 +1991,9 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Https {
                 url: Url::parse(&format!("https://{up_addr}")).unwrap(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: Some(bad_pin),
-                upstream_server_name: None,
+                tls_pin: Some(bad_pin),
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -2010,12 +2003,8 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -2294,12 +2283,8 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(echo_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig { enabled: true },
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -2308,12 +2293,8 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(h2c_101_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -2322,12 +2303,8 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(bad_accept_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -2534,12 +2511,8 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -2789,12 +2762,8 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:18080").unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }],
         max_streams_per_peer: 32,
         max_requests_per_share: 32,
@@ -3046,12 +3015,8 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(stream_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -3060,12 +3025,8 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -3151,7 +3112,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     let big_data = vec![b'Z'; 200 * 1024]; // > 3 x 64 KiB chunks
     fs::write(folder_dir.join("big.bin"), &big_data).unwrap();
 
-    let folder_srv = ConfinedFolderServer::open(&folder_dir, false).unwrap();
+    let folder_srv = ConfinedFolderServer::open(&folder_dir).unwrap();
     let folder_sem = Arc::new(Semaphore::new(1));
     let folder_permit = Arc::clone(&folder_sem).try_acquire_owned().unwrap();
     let mut folder_resp = folder_srv
@@ -3853,12 +3814,8 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig { enabled: false },
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -3935,12 +3892,8 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://127.0.0.1:18080").unwrap(),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
-            forwarded_headers: true,
         }],
         max_streams_per_peer: 32,
         max_requests_per_share: 32,
@@ -4796,31 +4749,23 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
     )
     .unwrap();
 
-    let make_shares = |forwarded_headers: bool| {
+    let make_shares = || {
         vec![
             ShareConfig {
                 fqdn: app_fqdn.clone(),
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(http_addr),
-                    upstream_host: Some("internal.local:8080".to_owned()),
                 },
-                identity_headers: IdentityHeaderConfig { enabled: false },
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers,
             },
             ShareConfig {
                 fqdn: ws_fqdn.clone(),
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(ws_addr),
-                    upstream_host: None,
                 },
-                identity_headers: IdentityHeaderConfig { enabled: false },
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers,
             },
         ]
     };
@@ -4962,8 +4907,8 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
         }
     };
 
-    // --- Phase A: Default `forwarded_headers = true` across HTTP/1.1, HTTP/2, and wss:// ---
-    proxy.replace_shares(&make_shares(true)).unwrap();
+    // --- Phase A: Opinionated trusted forwarded headers across HTTP/1.1, HTTP/2, and wss:// ---
+    proxy.replace_shares(&make_shares()).unwrap();
 
     // HTTP/1.1
     let r_h1 = send_http1_over_tls(
@@ -4983,8 +4928,8 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
         assert!(
             h1_pairs
                 .iter()
-                .any(|(k, v)| k == "host" && v == "internal.local:8080"),
-            "upstream Host must still honor upstream_host override: {h1_pairs:?}"
+                .any(|(k, v)| k == "host" && v == &http_addr.to_string()),
+            "upstream Host must be derived from target URL: {h1_pairs:?}"
         );
         assert!(
             h1_pairs
@@ -5016,43 +4961,43 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
         assert_headers(captured.last().unwrap(), Some(&ws_fqdn), "WSS enabled");
     }
 
-    // --- Phase B: Opt-out `forwarded_headers = false` across HTTP/1.1, HTTP/2, and wss:// ---
-    proxy.replace_shares(&make_shares(false)).unwrap();
+    // --- Phase B: Verify replace_shares preserves unconditional forwarded-header injection & spoofing scrub ---
+    proxy.replace_shares(&make_shares()).unwrap();
 
-    let r_h1_off = send_http1_over_tls(
+    let r_h1_re = send_http1_over_tls(
         &proxy,
         &ca,
         pen.peer_pk,
         &app_fqdn,
         &app_fqdn,
-        build_spoofed_http_req(Version::HTTP_11, "/h1-off".to_owned(), true),
+        build_spoofed_http_req(Version::HTTP_11, "/h1-re".to_owned(), true),
     )
     .await;
-    assert_eq!(r_h1_off.status(), StatusCode::OK);
+    assert_eq!(r_h1_re.status(), StatusCode::OK);
     {
         let captured = seen_http.lock().await;
-        assert_headers(captured.last().unwrap(), None, "H1 opt-out");
+        assert_headers(captured.last().unwrap(), Some(&app_fqdn), "H1 reload");
     }
 
-    let r_h2_off = send_http2_over_tls(
+    let r_h2_re = send_http2_over_tls(
         &proxy,
         &ca,
         pen.peer_pk,
         &app_fqdn,
         &app_fqdn,
-        build_spoofed_http_req(Version::HTTP_2, format!("https://{app_fqdn}/h2-off"), false),
+        build_spoofed_http_req(Version::HTTP_2, format!("https://{app_fqdn}/h2-re"), false),
     )
     .await;
-    assert_eq!(r_h2_off.status(), StatusCode::OK);
+    assert_eq!(r_h2_re.status(), StatusCode::OK);
     {
         let captured = seen_http.lock().await;
-        assert_headers(captured.last().unwrap(), None, "H2 opt-out");
+        assert_headers(captured.last().unwrap(), Some(&app_fqdn), "H2 reload");
     }
 
-    send_spoofed_wss(Arc::clone(&proxy), &ca, ws_fqdn.clone(), "ws-opt-out").await;
+    send_spoofed_wss(Arc::clone(&proxy), &ca, ws_fqdn.clone(), "ws-reload").await;
     {
         let captured = seen_ws.lock().await;
-        assert_headers(captured.last().unwrap(), None, "WSS opt-out");
+        assert_headers(captured.last().unwrap(), Some(&ws_fqdn), "WSS reload");
     }
 
     http_cancel.cancel();

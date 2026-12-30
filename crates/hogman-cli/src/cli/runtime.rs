@@ -1,5 +1,5 @@
 //! Long-running client runtime and diagnostics command handlers:
-//! `daemon`, `native-host`, `game`, and `doctor`.
+//! `daemon`, `native-host`, and `doctor`.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -15,38 +15,29 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId, derive_pen_transport_key};
-use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::PeerEndpointAddr;
+use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::daemon::{
-    DaemonConfig, DaemonIpcError, DaemonIpcRequest, DaemonLockGuard, DaemonRuntime,
-    RotatingDaemonLog, connect_game_via_daemon_ipc, default_ipc_socket_path, is_daemon_lock_held,
+    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_ipc_socket_path,
+    is_daemon_lock_held,
 };
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
 };
-use crate::game_client::{
-    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
-    GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
-};
+use crate::game_client::verify_game_host_active;
 use crate::native_host::{
     AllowedOrigins, DaemonSnapshotSource, NativeHostError, NativeHostSnapshot,
     chrome_native_manifest_json, firefox_native_manifest_json, run_native_host_loop,
     verify_browser_caller_origin,
 };
-use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
-use crate::state::{
-    ClientStore, PenClientRecord, PenLifecycleStatus, open_device_keychains,
-    validate_control_plane_url,
-};
+use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
 use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
 use super::terminal::sanitize_cli_display;
-use super::{BrowserTarget, CliContext, GameCommand, load_or_init_master_seed};
+use super::{BrowserTarget, CliContext};
 
 /// Polling interval used by `hogman native-host` to push live snapshot updates to Chrome/Firefox.
 const NATIVE_HOST_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -85,256 +76,6 @@ pub(crate) fn verify_pen_game_host(
         })?;
     verify_game_host_active(&state, peer_pk)?;
     Ok((rec, state))
-}
-
-pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::Result<()> {
-    match action {
-        GameCommand::Connect {
-            pen,
-            share_name,
-            share_fqdn,
-            peer,
-            direct_addrs,
-            local_tcp_port,
-            local_udp_port,
-            client_addr,
-            proto,
-        } => {
-            if let Some(ca) = client_addr
-                && !ca.ip().is_loopback()
-            {
-                bail!(
-                    "refusing non-loopback --client-addr {ca}; game tunnel binds loopback (127.0.0.1 / ::1) ONLY"
-                );
-            }
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-            let pen_target = parse_pen_target(&resolved_pen.pen)?;
-
-            let (resolved_fqdn, peer_pk, effective_proto, advisory_default_port) = if let Some(
-                ref name,
-            ) = share_name
-            {
-                let rec = resolve_pen(&store, &pen_target.pen_slug)?.clone();
-                if rec.is_quarantined() {
-                    bail!(
-                        "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership before connecting",
-                        rec.pen_slug,
-                        rec.pen_slug
-                    );
-                }
-                if rec.is_pending_delete() {
-                    bail!(
-                        "pen '{}' is pending deletion; run `hogman pen cancel-delete {}` before connecting",
-                        rec.pen_slug,
-                        rec.pen_slug
-                    );
-                }
-                if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
-                    bail!(
-                        "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
-                        rec.pen_slug,
-                        rec.pen_slug
-                    );
-                }
-                let state = store.load_pen_authority_log(&rec.group_id)?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no local pen state found for '{}'; run `hogman sync --pen {}` first",
-                        rec.pen_slug,
-                        rec.pen_slug
-                    )
-                })?;
-                let resolved =
-                    resolve_game_share(&store, &state, &pen_target, name, unix_now_secs())?;
-                let fqdn = share_fqdn.unwrap_or(resolved.fqdn);
-                let pk = match peer {
-                    Some(ref hex_pk) => {
-                        let parsed = Ed25519PublicKey::from_hex(hex_pk)?;
-                        parsed.validate()?;
-                        parsed
-                    }
-                    None => resolved.host_pubkey,
-                };
-                let game_proto: GameProtocol = proto
-                    .map(Into::into)
-                    .unwrap_or_else(|| resolved.game_proto.into());
-                (fqdn, pk, game_proto, resolved.default_port)
-            } else {
-                let fqdn = share_fqdn.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "pass positional <SHARE_NAME> or explicit --share-fqdn and --peer"
-                    )
-                })?;
-                let peer_hex = peer.ok_or_else(|| {
-                    anyhow::anyhow!("pass positional <SHARE_NAME> or explicit --peer <64-hex>")
-                })?;
-                let pk = Ed25519PublicKey::from_hex(&peer_hex)?;
-                pk.validate()?;
-                let game_proto: GameProtocol =
-                    proto.map(Into::into).unwrap_or(GameProtocol::TcpAndUdp);
-                (fqdn, pk, game_proto, None)
-            };
-
-            let (rec, state) = verify_pen_game_host(&mut store, &pen_target.pen_slug, &peer_pk)?;
-            crate::dev_guard::reject_prod_domain_in_dev_client("pen_apex", &rec.pen_apex)?;
-            crate::dev_guard::reject_prod_domain_in_dev_client("share_fqdn", &resolved_fqdn)?;
-            if peer_pk == rec.device_pubkey {
-                bail!(
-                    "game share is hosted locally on this device — connect directly to its local port instead"
-                );
-            }
-            for relay in &rec.allowed_relay_urls {
-                validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
-            }
-
-            // Atomically acquire `daemon.lock` when entering standalone mode so `hogman daemon`
-            // (RunAtLoad, installer restart, `service start`, or manual start) or a second
-            // standalone `hogman game connect` cannot start mid-session with the same
-            // `sk_transport` (`I-151`). If another process already holds `daemon.lock`, coordinate
-            // over the daemon's dedicated owner-only `ipc.sock` tether and fail closed on any
-            // error — never falling back to a colliding second endpoint.
-            let Some(_standalone_lock) =
-                DaemonLockGuard::try_acquire_for_standalone_game(&ctx.state_dir)?
-            else {
-                let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-                let req_share_fqdn = resolved_fqdn.clone();
-                let req = DaemonIpcRequest::GameConnect {
-                    group_id_hex: rec.group_id.to_hex(),
-                    share_fqdn: resolved_fqdn,
-                    host_pubkey_hex: peer_pk.to_hex(),
-                    direct_addrs,
-                    protocol: effective_proto.into(),
-                    local_tcp_port,
-                    local_udp_port,
-                    advisory_default_port,
-                    client_addr,
-                };
-                let mut session =
-                    connect_game_via_daemon_ipc(&ipc_sock, &req).await.map_err(|err| match err {
-                        DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
-                            "game tunnel to share '{}' failed: {reason}",
-                            sanitize_cli_display(&req_share_fqdn)
-                        ),
-                        DaemonIpcError::LocalIpc(err) => anyhow::anyhow!(
-                            "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
-                            sanitize_cli_display(&ipc_sock.display().to_string())
-                        ),
-                    })?;
-                if let Some(tcp) = session.local_tcp_addr() {
-                    println!("Direct-Only Game TCP listening on {tcp}");
-                }
-                if let Some(udp) = session.local_udp_addr() {
-                    println!("Direct-Only Game UDP listening on {udp}");
-                }
-                println!("Press Ctrl-C to stop.");
-                tokio::select! {
-                    _ = wait_for_shutdown_signal() => {}
-                    closed_reason = session.wait_closed() => {
-                        match closed_reason {
-                            Some(reason) => eprintln!(
-                                "Direct-Only Game tunnel closed ({}).",
-                                sanitize_cli_display(&reason)
-                            ),
-                            None => eprintln!(
-                                "Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended)."
-                            ),
-                        }
-                    }
-                }
-                drop(session);
-                return Ok(());
-            };
-
-            // Enforce legacy hostd exclusion BEFORE binding a standalone `sk_transport` endpoint.
-            crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
-
-            let keychain = open_device_keychains(&ctx.state_dir)?;
-            let master_seed = load_or_init_master_seed(&keychain)?;
-            let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-
-            let mut ep_cfg = PenEndpointConfig::new(
-                *rec.group_id.as_bytes(),
-                *sk_transport.as_bytes(),
-                rec.allowed_relay_urls.clone(),
-            );
-            // Outbound-only standalone client endpoint does not run an inbound accept loop.
-            ep_cfg.alpns = Vec::new();
-            ep_cfg.allow_insecure_http = ctx.allow_insecure_http;
-            if ep_cfg.allowed_relay_urls.is_empty() {
-                ep_cfg.allow_relay_disabled = true;
-            }
-            let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
-
-            let mut host_addr = PeerEndpointAddr::new(*peer_pk.as_bytes());
-            for addr in direct_addrs {
-                host_addr = host_addr.with_direct_addr(addr);
-            }
-            for relay in &rec.allowed_relay_urls {
-                host_addr = host_addr.with_relay_url(relay.clone());
-            }
-
-            let monitor_state_dir = ctx.state_dir.clone();
-            let monitor_pen = pen_target.pen_slug.clone();
-            let monitor_peer_pk = peer_pk;
-            let host_monitor = LiveHostActivityMonitor {
-                check_host_active: Arc::new(move || {
-                    let mut live_store = ClientStore::open(monitor_state_dir.clone())
-                        .map_err(|err| err.to_string())?;
-                    Ok(
-                        verify_pen_game_host(&mut live_store, &monitor_pen, &monitor_peer_pk)
-                            .is_ok(),
-                    )
-                }),
-                check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
-            };
-
-            let tunnel = match GameClientTunnel::start_verified(
-                endpoint.clone(),
-                GameTunnelConfig {
-                    share_fqdn: resolved_fqdn,
-                    host_addr,
-                    protocol: effective_proto,
-                    local_tcp_port,
-                    local_udp_port,
-                    advisory_default_port,
-                    auto_reconnect: true,
-                    client_addr,
-                    udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
-                },
-                &state,
-                Some(host_monitor),
-            )
-            .await
-            {
-                Ok(tunnel) => tunnel,
-                Err(err) => {
-                    endpoint.shutdown().await;
-                    drop(_standalone_lock);
-                    return Err(err.into());
-                }
-            };
-
-            if let Some(tcp) = tunnel.local_tcp_addr() {
-                println!("Direct-Only Game TCP listening on {tcp}");
-            }
-            if let Some(udp) = tunnel.local_udp_addr() {
-                println!("Direct-Only Game UDP listening on {udp}");
-            }
-            println!("Press Ctrl-C to stop.");
-            tokio::select! {
-                _ = wait_for_shutdown_signal() => {}
-                _ = tunnel.closed() => {
-                    eprintln!("Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended).");
-                }
-            }
-            tunnel.shutdown().await;
-            endpoint.shutdown().await;
-            // Release `daemon.lock` only after the standalone ManagedPenEndpoint has fully shut
-            // down so `hogman daemon` cannot race with a still-closing `sk_transport` endpoint.
-            drop(_standalone_lock);
-            Ok(())
-        }
-    }
 }
 
 /// Maps active (`up && port >= 1024`) entries from a live [`NativeHostSnapshot`] onto

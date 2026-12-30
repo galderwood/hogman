@@ -65,9 +65,9 @@ impl HttpProxyServer {
 
         // Prepare sanitized upstream headers:
         // - Unconditionally strip X-Hogman-*, X_Hogman_*, and untrusted proxy/auth headers first!
-        // - Inject verified identity headers only if enabled for this share (including verified
-        //   X-Hogman-Handle + X-Hogman-Member-Id when pushed by unified daemon on Phase-B pens).
-        // - Inject trusted X-Forwarded-Proto: https + X-Forwarded-Host: <route.fqdn> when enabled.
+        // - Inject verified identity headers automatically for loopback HTTP/HTTPS & UnixSocket
+        //   upstreams (`route.inject_identity_headers == true`) and NEVER for LAN IPs.
+        // - ALWAYS inject trusted X-Forwarded-Proto: https + X-Forwarded-Host: <route.fqdn>.
         let mut upstream_headers = client_req.headers().clone();
         strip_hop_by_hop_headers(&mut upstream_headers, is_ws_upgrade);
         let peer_identity = self.acl.peer_identity(&session_guard.peer());
@@ -76,12 +76,10 @@ impl HttpProxyServer {
             &session_guard.peer(),
             IdentityScope::from(route.scope),
             &route.fqdn,
-            &route.identity_headers,
+            route.inject_identity_headers,
             peer_identity.as_ref(),
         );
-        if route.forwarded_headers {
-            inject_trusted_forwarded_headers(&mut upstream_headers, &route.fqdn);
-        }
+        inject_trusted_forwarded_headers(&mut upstream_headers, &route.fqdn);
         if let Ok(hv) = HeaderValue::from_str(&upstream_host_hdr) {
             upstream_headers.insert(header::HOST, hv);
         }
@@ -210,17 +208,7 @@ impl HttpProxyServer {
                 if let Ok(accept_hv) = HeaderValue::from_str(&expected_accept) {
                     resp_headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_hv);
                 }
-                if let Err(msg) =
-                    enforce_set_cookie_guard(&mut resp_headers, &route.fqdn, route.set_cookie_guard)
-                {
-                    conn_task.abort();
-                    warn!(%msg, "rejected 101 Set-Cookie");
-                    debug!(share = %route.fqdn, %msg, "rejected 101 Set-Cookie for share");
-                    return hardened_text_response(
-                        StatusCode::BAD_GATEWAY,
-                        "blocked upstream cookie\n",
-                    );
-                }
+                let _ = enforce_set_cookie_guard(&mut resp_headers, &route.fqdn);
                 harden_response_headers(&mut resp_headers);
 
                 let upstream_upgrade = hyper::upgrade::on(&mut up_resp);
@@ -488,12 +476,7 @@ fn finalize_upstream_response(
     let mut headers = up_resp.headers().clone();
     strip_hop_by_hop_headers(&mut headers, false);
 
-    if let Err(msg) = enforce_set_cookie_guard(&mut headers, &route.fqdn, route.set_cookie_guard) {
-        conn_abort.abort();
-        warn!(%msg, "rejected upstream Set-Cookie");
-        debug!(share = %route.fqdn, %msg, "rejected upstream Set-Cookie for share");
-        return hardened_text_response(StatusCode::BAD_GATEWAY, "blocked upstream cookie\n");
-    }
+    let _ = enforce_set_cookie_guard(&mut headers, &route.fqdn);
     harden_response_headers(&mut headers);
 
     let body = CancellableIncomingBody {

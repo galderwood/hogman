@@ -2739,7 +2739,7 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
     std::fs::write(
         &add_stream_toml,
         format!(
-            "version = 1\n\n[pens.apilab.listeners.tickets]\ntarget = \"127.0.0.1:18099\"\nallow_peers = [\"{}\"]\nhttp_identity = true\nallow_loopback_identity_headers = true\n",
+            "version = 1\n\n[pens.apilab.listeners.tickets]\ntarget = \"127.0.0.1:18099\"\nallow = [\"{}\"]\nhttp_identity = true\n",
             client_pk.to_hex()
         ),
     )
@@ -2814,7 +2814,7 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
     let rem_stream_toml = work.path().join("rem-stream.toml");
     std::fs::write(
         &rem_stream_toml,
-        "version = 1\n\n[pens.apilab.shares.docs]\nkind = \"web\"\ntarget = \"http://127.0.0.1:18080\"\n",
+        "version = 1\n\n[pens.apilab.shares.docs]\ntarget = \"http://127.0.0.1:18080\"\n",
     )
     .unwrap();
     let apply_rem = run_hogman_json(

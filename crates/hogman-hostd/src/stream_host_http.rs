@@ -962,7 +962,6 @@ async fn serve_http_identity_io<S>(
                 status = status.as_u16(),
                 "ALPN_STREAM HTTP identity pre-validation rejected request"
             );
-            service.emit_request_log(&peer, "http_rejected", Some(status.as_u16()));
             write_raw_http1_error_and_close(&mut tracked_stream, status, body, &stream_cancel)
                 .await;
             return;
@@ -1301,22 +1300,21 @@ fn log_and_return(ctx: &HttpIdentityContext, resp: Response<HostdBody>) -> Respo
         status = code,
         "ALPN_STREAM HTTP identity response"
     );
-    ctx.service
-        .emit_request_log(&ctx.peer, "http_response", Some(code));
     resp
 }
 
 async fn dial_verified_upstream(ctx: &HttpIdentityContext) -> Result<BoxedUpstreamIo> {
+    if ctx.service.allowed_peers().is_all() {
+        return Err(HostdError::Forbidden(
+            "http_identity is forbidden with allow = \"all\"".to_owned(),
+        ));
+    }
     match ctx.service.target() {
         StreamTarget::LoopbackTcp(addr) => {
-            if !ctx.service.allow_loopback_identity_headers() {
-                return Err(HostdError::Forbidden(
-                    "loopback identity headers not allowed".to_owned(),
-                ));
-            }
             let validated = validate_stream_tcp_target(
+                ctx.service.service(),
                 *addr,
-                ctx.service.allow_sensitive_port(),
+                ctx.service.allowed_peers(),
                 &ctx.dial_guard,
             )?;
             let tcp = tokio::select! {
@@ -1497,10 +1495,9 @@ mod tests {
         let mut spec = StreamServiceSpec::new(
             "sse-direct-loss",
             StreamTarget::LoopbackTcp(addr),
-            HashSet::from([peer]),
+            crate::acl::AllowedPeers::Explicit(HashSet::from([peer])),
         );
         spec.http_identity = true;
-        spec.allow_loopback_identity_headers = true;
         let _reg = registry.register(spec, &dial_guard).unwrap();
         let live = registry.get("sse-direct-loss").unwrap();
 

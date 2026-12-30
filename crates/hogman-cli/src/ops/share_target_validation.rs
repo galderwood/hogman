@@ -10,9 +10,8 @@ use hogman_dag::GameProtocol;
 
 pub use hogman_hostd::config::{
     LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    MAX_HOSTD_PID_FILE_BYTES, SetCookieGuardMode as LocalSetCookieGuardMode,
+    MAX_HOSTD_PID_FILE_BYTES,
 };
-pub use hogman_hostd::ssrf::IdentityHeaderConfig as LocalIdentityHeaderConfig;
 pub use hogman_net::target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, TargetValidationPolicy, is_denied_game_port,
 };

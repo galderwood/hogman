@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use hogman_dag::Ed25519PublicKey;
 use http::{HeaderMap, HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 pub use hogman_net::target_validation::{
@@ -812,19 +811,6 @@ pub enum IdentityScope {
     RootPen,
 }
 
-/// Opt-in configuration for injecting authenticated `X-Hogman-*` identity headers
-/// toward trusted local upstreams (e.g. sealed `unix://` apps).
-///
-/// Regardless of `enabled`, inbound `X-Hogman-*` and `X_Hogman_*` headers are
-/// ALWAYS stripped unconditionally on ingress.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentityHeaderConfig {
-    /// When `true`, injects `X-Hogman-Peer-Id`, `X-Hogman-Scope`, and `X-Hogman-Share`
-    /// after stripping all caller-supplied `X-Hogman-*` / `X_Hogman_*` headers.
-    #[serde(default)]
-    pub enabled: bool,
-}
-
 /// Validates a target hostname string before DNS resolution, rejecting cloud
 /// metadata hostnames and malformed values unconditionally.
 pub fn validate_upstream_hostname(host: &str) -> Result<()> {
@@ -1026,23 +1012,26 @@ pub fn strip_untrusted_ingress_headers(headers: &mut HeaderMap) {
 }
 
 /// Strips all inbound `X-Hogman-*` / `X_Hogman_*` and trusted-proxy / auth-proxy
-/// headers unconditionally, and if `cfg.enabled` is `true`, injects cryptographically
+/// headers unconditionally, and if `inject_identity` is `true`, injects cryptographically
 /// authenticated peer identity headers.
 ///
-/// When `peer_identity` is `Some(view)` and passes fail-closed validation (`view.is_valid()`),
-/// injects BOTH `x-hogman-handle` and `x-hogman-member-id` (32-char lowercase hex) strictly
-/// together; when `None` or invalid, omits both cleanly while preserving Layer-0 headers.
+/// Opinionated `v0.2.15` web-share invariant:
+/// - `inject_identity` is ALWAYS `true` for loopback HTTP/HTTPS (`127.0.0.1` / `[::1]` /
+///   `localhost`) and Unix-socket upstreams, and ALWAYS `false` for LAN IP upstreams.
+/// - When `peer_identity` is `Some(view)` and passes fail-closed validation (`view.is_valid()`),
+///   injects BOTH `x-hogman-handle` and `x-hogman-member-id` (32-char lowercase hex) strictly
+///   together; when `None` or invalid, omits both cleanly while preserving Layer-0 headers.
 pub fn sanitize_and_inject_identity_headers(
     headers: &mut HeaderMap,
     peer_pubkey: &Ed25519PublicKey,
     scope: IdentityScope,
     share_fqdn: &str,
-    cfg: &IdentityHeaderConfig,
+    inject_identity: bool,
     peer_identity: Option<&crate::acl::PeerIdentityView>,
 ) {
     strip_untrusted_ingress_headers(headers);
 
-    if !cfg.enabled {
+    if !inject_identity {
         return;
     }
 
@@ -1150,7 +1139,7 @@ mod tests {
             &peer,
             IdentityScope::RootPen,
             "app--mypen.pens.example",
-            &IdentityHeaderConfig { enabled: false },
+            false,
             None,
         );
         assert!(disabled_headers.get("x-hogman-peer-id").is_none());
@@ -1167,7 +1156,7 @@ mod tests {
             &peer,
             IdentityScope::RootPen,
             "app--mypen.pens.example",
-            &IdentityHeaderConfig { enabled: true },
+            true,
             None,
         );
         assert!(headers.get("x_hogman_user").is_none());
@@ -1223,7 +1212,7 @@ mod tests {
             &peer,
             IdentityScope::RootPen,
             "app--mypen.pens.example",
-            &IdentityHeaderConfig { enabled: false },
+            false,
             Some(&valid_view),
         );
         assert!(disabled.get("x-hogman-handle").is_none());
@@ -1239,7 +1228,7 @@ mod tests {
             &peer,
             IdentityScope::RootPen,
             "app--mypen.pens.example",
-            &IdentityHeaderConfig { enabled: true },
+            true,
             Some(&valid_view),
         );
         assert_eq!(enabled.get("x-hogman-handle").unwrap(), "alice_01");
@@ -1267,7 +1256,7 @@ mod tests {
                 &peer,
                 IdentityScope::RootPen,
                 "app--mypen.pens.example",
-                &IdentityHeaderConfig { enabled: true },
+                true,
                 Some(&invalid_view),
             );
             assert!(h.get("x-hogman-peer-id").is_some());
@@ -1339,7 +1328,7 @@ mod tests {
             &peer,
             IdentityScope::RootPen,
             "grafana--mypen.pens.example",
-            &IdentityHeaderConfig { enabled: false },
+            false,
             None,
         );
 
@@ -1421,7 +1410,7 @@ mod tests {
             &peer,
             IdentityScope::RootPen,
             verified_fqdn,
-            &IdentityHeaderConfig { enabled: false },
+            false,
             None,
         );
         inject_trusted_forwarded_headers(&mut enabled, verified_fqdn);
@@ -1456,14 +1445,14 @@ mod tests {
         assert_eq!(enabled.get(http::header::CONNECTION).unwrap(), "keep-alive");
         assert_eq!(enabled.get("x-app-safe").unwrap(), "keep-me");
 
-        // 2. forwarded_headers = false: ZERO x-forwarded-* / forwarded / x-real-ip reach upstream.
+        // 2. Without inject_trusted_forwarded_headers: ZERO x-forwarded-* / forwarded / x-real-ip remain.
         let mut disabled = base_headers;
         sanitize_and_inject_identity_headers(
             &mut disabled,
             &peer,
             IdentityScope::RootPen,
             verified_fqdn,
-            &IdentityHeaderConfig { enabled: false },
+            false,
             None,
         );
         for forbidden in [

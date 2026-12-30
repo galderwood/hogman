@@ -18,11 +18,10 @@ use hogman_dag::{
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, LocalIdentityHeaderConfig, LocalSetCookieGuardMode,
-    LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget, PublishHostShareRequest,
-    PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch, TargetValidationPolicy,
-    load_or_init_master_seed, load_verified_pen_gmk, parse_pen_target, publish_host_share,
-    remove_host_share, resolve_game_share, resolve_target_devices, store_device_hybrid_kem,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget,
+    PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch,
+    TargetValidationPolicy, load_or_init_master_seed, load_verified_pen_gmk, parse_pen_target,
+    publish_host_share, resolve_target_devices, store_device_hybrid_kem,
     store_owner_kem_keypair, store_pen_gmk, sync_pen_once, unix_now_secs, validate_folder_target,
     validate_game_target, validate_web_target,
 };
@@ -656,9 +655,9 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
     let real_folder = tmp.join("docs");
     std::fs::create_dir_all(&real_folder).unwrap();
 
-    // 1. JSON schema parity with hogman_hostd::config::LocalSharesFile.
+    // 1. JSON schema parity with hogman_hostd::config::LocalSharesFile (v2: Web | Folder only).
     let file = LocalSharesFile {
-        version: 1,
+        version: hogman_hostd::config::LOCAL_SHARES_FILE_VERSION,
         pen_slug: Some("myfarm".to_owned()),
         shares: vec![
             LocalShareSpec {
@@ -666,68 +665,29 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 fqdn: Some("plex--myfarm.pens.example".to_owned()),
                 kind: LocalShareKind::Web,
                 upstream_url: Some("http://127.0.0.1:32400/".to_owned()),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
+                tls_pin: None,
                 root_dir: None,
-                allow_directory_listing: false,
-                download_only: false,
-                trusted_site: false,
-                game_proto: None,
-                backend_addr: None,
-                identity_headers: LocalIdentityHeaderConfig::default(),
-                set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "files".to_owned(),
                 fqdn: Some("files--myfarm.pens.example".to_owned()),
                 kind: LocalShareKind::Folder,
                 upstream_url: None,
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
+                tls_pin: None,
                 root_dir: Some(real_folder.clone()),
-                allow_directory_listing: true,
-                download_only: true,
-                trusted_site: false,
-                game_proto: None,
-                backend_addr: None,
-                identity_headers: LocalIdentityHeaderConfig::default(),
-                set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: None,
-            },
-            LocalShareSpec {
-                slug: "mc".to_owned(),
-                fqdn: Some("mc--myfarm.pens.example".to_owned()),
-                kind: LocalShareKind::Game,
-                upstream_url: None,
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                root_dir: None,
-                allow_directory_listing: false,
-                download_only: false,
-                trusted_site: false,
-                game_proto: Some("tcp_udp".to_owned()),
-                backend_addr: Some("127.0.0.1:25565".to_owned()),
-                identity_headers: LocalIdentityHeaderConfig::default(),
-                set_cookie_guard: LocalSetCookieGuardMode::Strip,
-                direct_only: false,
-                forwarded_headers: None,
             },
         ],
     };
     let json_text = serde_json::to_string_pretty(&file).unwrap();
     let hostd_parsed: hogman_hostd::config::LocalSharesFile = serde_json::from_str(&json_text)
         .expect("hogman-hostd MUST parse CLI LocalSharesFile identically");
-    assert_eq!(hostd_parsed.version, 1);
-    assert_eq!(hostd_parsed.shares.len(), 3);
+    assert_eq!(
+        hostd_parsed.version,
+        hogman_hostd::config::LOCAL_SHARES_FILE_VERSION
+    );
+    assert_eq!(hostd_parsed.shares.len(), 2);
 
     // 2. Web target SSRF validation.
     let policy = TargetValidationPolicy::with_forbidden_self_ports(vec![9443]);
@@ -854,14 +814,8 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             slug: "bad".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8080".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: None,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -880,7 +834,8 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         "expected uniform #4669 hosting gate error, got: {personal_err}"
     );
 
-    // 2. Server publishes a Web share and a Game share -> writes 0600 shares.json & uploads SignedHostShares.
+    // 2. Server publishes a Web share, a Folder share (cross-platform Unix+Windows `#6472`),
+    //    and a UDP listener (`streams.json` v2 -> `HostShareKind::Game`).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
     let srv_kc = open_device_keychains(&server_dir).unwrap();
     let web_out = publish_host_share(
@@ -891,14 +846,8 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             slug: "plex".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:32400".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: Some("Plex Media".to_owned()),
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -913,18 +862,17 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     assert!(web_out.registry_synced);
     assert!(web_out.shares_file.exists());
 
-    let game_out = publish_host_share(
+    // Cross-platform valid folder publish (`#6472` Windows + Unix parity).
+    let shared_folder = unique_tmp_dir("hm-pub-folder");
+    let folder_out = publish_host_share(
         &mut srv_store,
         &srv_kc,
         PublishHostShareRequest {
             pen_target: parse_pen_target("myfarm").unwrap(),
-            slug: "minecraft".to_owned(),
-            target: PublishShareTarget::Game {
-                proto: GameProtocol::Udp,
-                backend_addr: "127.0.0.1:25565".to_owned(),
-                default_port: None,
+            slug: "photos".to_owned(),
+            target: PublishShareTarget::Folder {
+                root_dir: shared_folder.clone(),
             },
-            display_name: Some("Minecraft".to_owned()),
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -934,80 +882,90 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         },
     )
     .await
-    .unwrap();
-    assert_eq!(game_out.shares_seq, 2);
-    assert_eq!(game_out.kind, HostShareKind::Game);
+    .expect("valid folder share publish must succeed on both Unix and Windows");
+    assert_eq!(folder_out.shares_seq, 2);
+    assert_eq!(folder_out.kind, HostShareKind::Folder);
 
-    // 3. Owner syncs -> receives verified SignedHostShares, pins host, and resolves Game share!
+    let game_spec = hogman_hostd::config::LocalStreamSpec::udp(
+        "minecraft",
+        "127.0.0.1:25565".parse().unwrap(),
+        hogman_hostd::config::LocalAllowedPeers::All,
+    );
+    let game_out = crate::ops::publish_host_stream_service(
+        &mut srv_store,
+        &srv_kc,
+        crate::ops::PublishHostStreamRequest {
+            pen_target: parse_pen_target("myfarm").unwrap(),
+            spec: game_spec,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(game_out.shares_seq, 3);
+    assert_eq!(game_out.service, "minecraft");
+
+    // 3. Owner syncs -> receives verified SignedHostShares, pins host, and resolves UDP listener!
     sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
         .await
         .unwrap();
-    let owner_rec = owner_store.get_pen(&fx.group_id).unwrap();
-    assert_eq!(owner_rec.host_shares_pins.get(&server_pk), Some(&(1, 2)));
+    let owner_rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
+    assert_eq!(owner_rec.host_shares_pins.get(&server_pk), Some(&(1, 3)));
     let state = owner_store
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
         .unwrap();
-    let now = unix_now_secs();
 
-    let resolved_game = resolve_game_share(
-        &owner_store,
+    let resolved_game = crate::ops::resolve_connect_target_with_tofu(
+        Some(&mut owner_store),
         &state,
-        &parse_pen_target("myfarm").unwrap(),
+        &owner_rec,
         "minecraft",
-        now,
+        None,
     )
     .unwrap();
-    assert_eq!(resolved_game.fqdn, "minecraft--myfarm.pens.example");
-    assert_eq!(resolved_game.host_pubkey, server_pk);
-    assert_eq!(resolved_game.game_proto, GameProtocol::Udp);
-    assert_eq!(resolved_game.default_port, Some(25565));
+    assert_eq!(
+        resolved_game.service.game_fqdn.as_deref(),
+        Some("minecraft--myfarm.pens.example")
+    );
+    assert_eq!(resolved_game.service.host_peer_id, server_pk);
+    assert_eq!(resolved_game.service.proto, GameProtocol::Udp);
+    assert_eq!(resolved_game.service.default_port, Some(25565));
 
-    // Attempting resolve_game_share on Web share MUST fail closed!
+    // Attempting connect resolution on Web share `plex` MUST fail closed!
     assert!(
-        resolve_game_share(
-            &owner_store,
-            &state,
-            &parse_pen_target("myfarm").unwrap(),
-            "plex",
-            now,
-        )
-        .is_err()
+        crate::ops::resolve_connect_target_with_tofu(None, &state, &owner_rec, "plex", None)
+            .is_err()
     );
 
-    // 4. Server unshares `minecraft` -> seq=3, client syncs -> `minecraft` is no longer resolvable.
-    let rm = remove_host_share(
+    // 4. Server removes `minecraft` listener -> seq=4, client syncs -> `minecraft` no longer resolvable.
+    let rm = crate::ops::remove_host_stream_service(
         &mut srv_store,
         &srv_kc,
         &parse_pen_target("myfarm").unwrap(),
         "minecraft",
-        None,
-        None,
         false,
         true,
     )
     .await
     .unwrap();
-    assert_eq!(rm.shares_seq, 3);
+    assert_eq!(rm.shares_seq, 4);
     assert!(rm.registry_synced);
 
     sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
         .await
         .unwrap();
+    let owner_rec2 = owner_store.get_pen(&fx.group_id).unwrap().clone();
     let state2 = owner_store
         .load_pen_authority_log(&fx.group_id)
         .unwrap()
         .unwrap();
     assert!(
-        resolve_game_share(
-            &owner_store,
-            &state2,
-            &parse_pen_target("myfarm").unwrap(),
-            "minecraft",
-            now,
-        )
-        .is_err()
+        crate::ops::resolve_connect_target_with_tofu(None, &state2, &owner_rec2, "minecraft", None)
+            .is_err()
     );
+    let _ = std::fs::remove_dir_all(&shared_folder);
 
     // 5. CC-10 #3: Failed registry `put_host_shares` upload MUST leave local `shares.json` AND
     //    `local_host_shares_seq` completely untouched on disk!
@@ -1016,7 +974,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         .get_pen(&fx.group_id)
         .unwrap()
         .local_host_shares_seq;
-    assert_eq!(seq_before, 3);
+    assert_eq!(seq_before, 4);
     fx.registry.set_put_host_shares_status(Some((
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         "simulated registry upload outage".to_owned(),
@@ -1029,14 +987,8 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             slug: "shouldnotpersist".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8088".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: None,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -1347,11 +1299,7 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
                 slug: "steal".to_owned(),
                 target: PublishShareTarget::Folder {
                     root_dir: bad_root.clone(),
-                    allow_directory_listing: false,
-                    download_only: false,
-                    trusted_site: false,
                 },
-                display_name: None,
                 shares_file_override: None,
                 pid_file_override: None,
                 forbidden_self_ports: Vec::new(),
@@ -5502,17 +5450,13 @@ fn make_unix_socket_share(fqdn: &str, sock_path: &str, gid: u32) -> hogman_hostd
         scope: hogman_hostd::config::ShareScope::RootPen,
         target: hogman_hostd::config::UpstreamTarget::UnixSocket {
             path: PathBuf::from(sock_path),
-            upstream_host: None,
             access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid },
             peer_cred_policy: hogman_hostd::sidecar::UnixPeerCredPolicy::shared_gid(
                 Some(hogman_hostd::sidecar::SIDECAR_UID),
                 gid,
             ),
         },
-        identity_headers: Default::default(),
-        set_cookie_guard: Default::default(),
         direct_only: false,
-        forwarded_headers: true,
     }
 }
 
@@ -5719,7 +5663,10 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
     assert_eq!(out3.shares_seq, 2);
     assert_eq!(out3.shares.len(), 2);
     assert_eq!(out3.shares[0].slug, "fleet");
-    assert_eq!(out3.shares[0].display_name.as_deref(), Some("Fleet Console"));
+    assert_eq!(
+        out3.shares[0].display_name, None,
+        "v0.2.15 retires display_name; slug is the display name"
+    );
     assert_eq!(out3.shares[1].slug, "status");
 
     // 5. Re-publishing with empty `shares: []` cleanly clears published shares at shares_seq = 3.
@@ -5831,29 +5778,21 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         999,
     ));
 
-    #[cfg(unix)]
     let folder_root = {
         let dir = unique_tmp_dir("hm-i160-folder");
         std::fs::canonicalize(&dir).unwrap_or(dir)
     };
-    #[cfg(unix)]
     hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
         fqdn: "files--myfarm.pens.example".to_owned(),
         scope: hogman_hostd::config::ShareScope::RootPen,
         target: hogman_hostd::config::UpstreamTarget::StaticFolder {
             root_dir: folder_root.clone(),
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: false,
         },
-        identity_headers: Default::default(),
-        set_cookie_guard: Default::default(),
         direct_only: false,
-        forwarded_headers: true,
     });
     write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
 
-    // Local 0600 shares.json with a Web share (`docs`) and Game share (`arena`).
+    // Local 0600 shares.json with a Web share (`docs`) + streams.json v2 with UDP listener (`arena`).
     let custom_shares_path = host_dir.join("custom-shares.json");
     let mut local_shares = LocalSharesFile::empty(Some("myfarm".to_owned()));
     local_shares.upsert_share(LocalShareSpec {
@@ -5861,43 +5800,23 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         fqdn: Some("docs--myfarm.pens.example".to_owned()),
         kind: LocalShareKind::Web,
         upstream_url: Some("http://127.0.0.1:8080".to_owned()),
-        upstream_host: None,
-        upstream_ca_pem: None,
-        upstream_cert_sha256: None,
-        upstream_server_name: None,
+        tls_pin: None,
         root_dir: None,
-        allow_directory_listing: false,
-        download_only: false,
-        trusted_site: false,
-        game_proto: None,
-        backend_addr: None,
-        identity_headers: LocalIdentityHeaderConfig::default(),
-        set_cookie_guard: LocalSetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: None,
-    });
-    local_shares.upsert_share(LocalShareSpec {
-        slug: "arena".to_owned(),
-        fqdn: Some("arena--myfarm.pens.example".to_owned()),
-        kind: LocalShareKind::Game,
-        upstream_url: None,
-        upstream_host: None,
-        upstream_ca_pem: None,
-        upstream_cert_sha256: None,
-        upstream_server_name: None,
-        root_dir: None,
-        allow_directory_listing: false,
-        download_only: false,
-        trusted_site: false,
-        game_proto: Some("udp".to_owned()),
-        backend_addr: Some("127.0.0.1:27015".to_owned()),
-        identity_headers: LocalIdentityHeaderConfig::default(),
-        set_cookie_guard: LocalSetCookieGuardMode::Strip,
-        direct_only: false,
-        forwarded_headers: None,
     });
     let shares_before = serde_json::to_vec_pretty(&local_shares).unwrap();
     write_private_0600_bytes(&custom_shares_path, &shares_before);
+
+    let custom_streams_path = host_dir.join("custom-streams.json");
+    let mut local_streams = hogman_hostd::config::LocalStreamsFile::new(vec![
+        hogman_hostd::config::LocalStreamSpec::udp(
+            "arena",
+            "127.0.0.1:27015".parse().unwrap(),
+            hogman_hostd::config::LocalAllowedPeers::All,
+        ),
+    ]);
+    local_streams.pen_slug = Some("myfarm".to_owned());
+    local_streams.save_to_file(&custom_streams_path).unwrap();
 
     let out = publish_hostd_shares(
         &mut host_store,
@@ -5907,13 +5826,13 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
             pen: None,
             key_file_override: None,
             shares_file_override: Some(custom_shares_path.clone()),
-            streams_file_override: None,
+            streams_file_override: Some(custom_streams_path.clone()),
             offline: false,
             allow_insecure_http: true,
         },
     )
     .await
-    .expect("merged inline + shares_file publish must succeed");
+    .expect("merged inline + shares_file + streams_file publish must succeed");
 
     assert!(out.changed);
     assert_eq!(out.shares_seq, 1);
@@ -5924,10 +5843,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
     );
 
     let slugs: Vec<&str> = out.shares.iter().map(|s| s.slug.as_str()).collect();
-    #[cfg(unix)]
     assert_eq!(slugs, vec!["arena", "docs", "files", "fleet"]);
-    #[cfg(not(unix))]
-    assert_eq!(slugs, vec!["arena", "docs", "fleet"]);
 
     let arena = out.shares.iter().find(|s| s.slug == "arena").unwrap();
     assert_eq!(arena.kind, HostShareKind::Game);
@@ -5940,11 +5856,8 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
     let fleet = out.shares.iter().find(|s| s.slug == "fleet").unwrap();
     assert_eq!(fleet.kind, HostShareKind::Web);
 
-    #[cfg(unix)]
-    {
-        let files = out.shares.iter().find(|s| s.slug == "files").unwrap();
-        assert_eq!(files.kind, HostShareKind::Folder);
-    }
+    let files = out.shares.iter().find(|s| s.slug == "files").unwrap();
+    assert_eq!(files.kind, HostShareKind::Folder);
 
     // Duplicate FQDN across hostd.json and shares_file MUST fail closed!
     local_shares.upsert_share(LocalShareSpec {
@@ -5952,20 +5865,9 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         fqdn: Some("fleet--myfarm.pens.example".to_owned()),
         kind: LocalShareKind::Web,
         upstream_url: Some("http://127.0.0.1:9090".to_owned()),
-        upstream_host: None,
-        upstream_ca_pem: None,
-        upstream_cert_sha256: None,
-        upstream_server_name: None,
+        tls_pin: None,
         root_dir: None,
-        allow_directory_listing: false,
-        download_only: false,
-        trusted_site: false,
-        game_proto: None,
-        backend_addr: None,
-        identity_headers: LocalIdentityHeaderConfig::default(),
-        set_cookie_guard: LocalSetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: None,
     });
     write_private_0600_bytes(
         &custom_shares_path,
@@ -5993,7 +5895,6 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
     );
 
     // Folder share pointing inside ClientStore root_dir must fail closed!
-    #[cfg(unix)]
     {
         let mut bad_folder_cfg = hostd_cfg.clone();
         bad_folder_cfg.shares = vec![hogman_hostd::config::ShareConfig {
@@ -6001,14 +5902,8 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
             scope: hogman_hostd::config::ShareScope::RootPen,
             target: hogman_hostd::config::UpstreamTarget::StaticFolder {
                 root_dir: std::fs::canonicalize(&host_dir).unwrap_or(host_dir.clone()),
-                allow_directory_listing: true,
-                download_only: false,
-                trusted_site: false,
             },
-            identity_headers: Default::default(),
-            set_cookie_guard: Default::default(),
             direct_only: false,
-            forwarded_headers: true,
         }];
         let bad_folder_cfg_path = host_dir.join("bad-folder-hostd.json");
         write_private_0600_bytes(
@@ -6541,14 +6436,8 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             slug: "webapp".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8080".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: Some("Web App".to_owned()),
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -6565,11 +6454,10 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
     let mut ticket_spec = LocalStreamSpec::tcp(
         "tickets",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 18090)),
-        vec![member_pk.to_hex()],
+        hogman_hostd::config::LocalAllowedPeers::Explicit(vec![member_pk.to_hex()]),
     );
     ticket_spec.http_identity = true;
-    ticket_spec.allow_loopback_identity_headers = true;
-    ticket_spec.allow_relay = true;
+    ticket_spec.direct_only = false;
 
     let st1 = publish_host_stream_service(
         &mut host_store,
@@ -6596,14 +6484,8 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             slug: "docs".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8081".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: Some("Docs".to_owned()),
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -6616,7 +6498,7 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
     .expect("publish docs");
     assert_eq!(web2.shares_seq, 3);
 
-    // 4. Slug collisions fail closed in BOTH directions (`listen --persist` vs `shares.json`,
+    // 4. Slug collisions fail closed in BOTH directions (`listen` vs `shares.json`,
     //    and `hogman share` vs `streams.json`)!
     let collide_stream = publish_host_stream_service(
         &mut host_store,
@@ -6626,7 +6508,7 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             spec: LocalStreamSpec::tcp(
                 "webapp",
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 18091)),
-                vec![member_pk.to_hex()],
+                hogman_hostd::config::LocalAllowedPeers::Explicit(vec![member_pk.to_hex()]),
             ),
             offline: false,
             allow_insecure_http: true,
@@ -6647,14 +6529,8 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             slug: "tickets".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8082".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: None,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -6687,7 +6563,7 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
                 spec: LocalStreamSpec::tcp(
                     "metrics",
                     SocketAddr::from((Ipv4Addr::LOCALHOST, 18092)),
-                    vec![member_pk.to_hex()],
+                    hogman_hostd::config::LocalAllowedPeers::Explicit(vec![member_pk.to_hex()]),
                 ),
                 offline: false,
                 allow_insecure_http: true,
@@ -6907,10 +6783,9 @@ async fn pr1_publish_hostd_shares_supports_streams_file_lexical_sidecar_and_key_
     let mut ollama_spec = LocalStreamSpec::unix(
         "ollama",
         "/run/hogman-in/nonexistent-container-worker.sock",
-        vec![member_pk.to_hex()],
+        hogman_hostd::config::LocalAllowedPeers::Explicit(vec![member_pk.to_hex()]),
     );
     ollama_spec.http_identity = true;
-    ollama_spec.upstream_response_header_timeout_secs = 300;
     streams_file.upsert_stream(ollama_spec);
     streams_file.save_to_file(&streams_path).unwrap();
 

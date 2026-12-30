@@ -29,16 +29,13 @@ use hogman_dag::{
     SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
     sign_device_pop, wrap_gmk,
 };
-use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
-use hogman_hostd::config::{
-    HostdConfig, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
-};
+use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers};
+use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
-use hogman_hostd::ssrf::{DialGuard, IdentityHeaderConfig, UpstreamPolicy};
+use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::stream_host::{
     DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
-    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
     StreamHostRegistry, StreamServiceSpec, StreamTarget, validate_stream_service_spec,
 };
 use hogman_hostd::{
@@ -314,12 +311,8 @@ fn dummy_web_share(port: u16) -> ShareConfig {
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     }
 }
 
@@ -347,10 +340,25 @@ async fn wait_until_alpns(ep: &ManagedPenEndpoint, expected: &[&[u8]]) {
 
 #[tokio::test]
 async fn recompute_endpoint_alpns_truth_table_and_dynamic_hostd_updates() {
-    // 1. Pure truth table across all 4 (has_shares, has_stream_listeners) combinations.
-    assert_eq!(compute_endpoint_alpns(false, false), Vec::<Vec<u8>>::new());
+    // 1. Pure truth table across all 8 (has_web_or_folder_shares, has_game_listeners, has_stream_listeners) combinations.
     assert_eq!(
-        compute_endpoint_alpns(true, false),
+        compute_endpoint_alpns(false, false, false),
+        Vec::<Vec<u8>>::new()
+    );
+    assert_eq!(
+        compute_endpoint_alpns(true, false, false),
+        vec![ALPN_WEB.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
+    );
+    assert_eq!(
+        compute_endpoint_alpns(false, true, false),
+        vec![ALPN_GAME.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
+    );
+    assert_eq!(
+        compute_endpoint_alpns(false, false, true),
+        vec![ALPN_STREAM.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
+    );
+    assert_eq!(
+        compute_endpoint_alpns(true, true, false),
         vec![
             ALPN_WEB.to_vec(),
             ALPN_GAME.to_vec(),
@@ -358,11 +366,23 @@ async fn recompute_endpoint_alpns_truth_table_and_dynamic_hostd_updates() {
         ]
     );
     assert_eq!(
-        compute_endpoint_alpns(false, true),
-        vec![ALPN_STREAM.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
+        compute_endpoint_alpns(true, false, true),
+        vec![
+            ALPN_WEB.to_vec(),
+            ALPN_STREAM.to_vec(),
+            ALPN_REVOCATION_PUSH.to_vec(),
+        ]
     );
     assert_eq!(
-        compute_endpoint_alpns(true, true),
+        compute_endpoint_alpns(false, true, true),
+        vec![
+            ALPN_GAME.to_vec(),
+            ALPN_STREAM.to_vec(),
+            ALPN_REVOCATION_PUSH.to_vec(),
+        ]
+    );
+    assert_eq!(
+        compute_endpoint_alpns(true, true, true),
         vec![
             ALPN_WEB.to_vec(),
             ALPN_GAME.to_vec(),
@@ -375,18 +395,23 @@ async fn recompute_endpoint_alpns_truth_table_and_dynamic_hostd_updates() {
     let ep = pen.bind_endpoint(&pen.host_sk).await;
 
     // Direct recompute_endpoint_alpns helper test.
-    recompute_endpoint_alpns(&ep, false, true).unwrap();
+    recompute_endpoint_alpns(&ep, false, false, true).unwrap();
     assert_eq!(
         ep.alpns(),
         vec![ALPN_STREAM.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
     );
-    recompute_endpoint_alpns(&ep, false, false).unwrap();
+    recompute_endpoint_alpns(&ep, false, true, false).unwrap();
+    assert_eq!(
+        ep.alpns(),
+        vec![ALPN_GAME.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
+    );
+    recompute_endpoint_alpns(&ep, false, false, false).unwrap();
     assert!(ep.alpns().is_empty());
 
     // 2. Dynamic transitions inside live HostdServer::run starting with 0 shares and 1 pre-registered listener!
     let registry = StreamHostRegistry::new();
     let dial_guard = DialGuard::new();
-    let allowed = HashSet::from([pen.peer1_pk]);
+    let allowed = AllowedPeers::Explicit(HashSet::from([pen.peer1_pk]));
     let reg1 = registry
         .register(
             StreamServiceSpec::new(
@@ -423,19 +448,15 @@ async fn recompute_endpoint_alpns_truth_table_and_dynamic_hostd_updates() {
     let run_cancel = cancel.clone();
     let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
 
-    // Adding a share transitions immediately to [ALPN_WEB, ALPN_GAME, ALPN_STREAM, ALPN_REVOCATION_PUSH].
+    // Adding a web share transitions immediately to [ALPN_WEB, ALPN_STREAM, ALPN_REVOCATION_PUSH].
     server
         .set_shares_from_configs(vec![dummy_web_share(19002)])
         .unwrap();
-    wait_until_alpns(
-        &ep,
-        &[ALPN_WEB, ALPN_GAME, ALPN_STREAM, ALPN_REVOCATION_PUSH],
-    )
-    .await;
+    wait_until_alpns(&ep, &[ALPN_WEB, ALPN_STREAM, ALPN_REVOCATION_PUSH]).await;
 
-    // Dropping the last stream listener transitions dynamically to [ALPN_WEB, ALPN_GAME, ALPN_REVOCATION_PUSH].
+    // Dropping the last stream listener transitions dynamically to [ALPN_WEB, ALPN_REVOCATION_PUSH].
     drop(reg1);
-    wait_until_alpns(&ep, &[ALPN_WEB, ALPN_GAME, ALPN_REVOCATION_PUSH]).await;
+    wait_until_alpns(&ep, &[ALPN_WEB, ALPN_REVOCATION_PUSH]).await;
 
     // Clearing all shares transitions to [].
     server.set_shares_from_configs(Vec::new()).unwrap();
@@ -464,18 +485,18 @@ async fn recompute_endpoint_alpns_truth_table_and_dynamic_hostd_updates() {
 #[test]
 fn stream_host_registry_validation_duplicates_and_raii_lifecycle() {
     let peer = Ed25519SecretKey::generate().unwrap().public_key();
-    let allowed = HashSet::from([peer]);
+    let allowed = AllowedPeers::Explicit(HashSet::from([peer]));
     let dial_guard = DialGuard::new();
     dial_guard.add_forbidden_port(29999);
     let registry = StreamHostRegistry::new();
 
-    // 1. Empty allowlist rejected (default-deny).
+    // 1. Empty explicit allowlist rejected (default-deny).
     assert!(matches!(
         registry.register(
             StreamServiceSpec::new(
                 "svc-empty",
                 StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 18080))),
-                HashSet::new(),
+                AllowedPeers::Explicit(HashSet::new()),
             ),
             &dial_guard,
         ),
@@ -495,59 +516,57 @@ fn stream_host_registry_validation_duplicates_and_raii_lifecycle() {
         Err(HostdError::Ssrf(_))
     ));
 
-    // 3. Port 0 ALWAYS rejected even with allow_sensitive_port = true!
-    let mut port_zero = StreamServiceSpec::new(
+    // 3. Port 0 ALWAYS rejected!
+    let port_zero = StreamServiceSpec::new(
         "svc-zero",
         StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 0))),
         allowed.clone(),
     );
-    port_zero.allow_sensitive_port = true;
     assert!(matches!(
         registry.register(port_zero, &dial_guard),
         Err(HostdError::Config(_))
     ));
 
-    // 4. Forbidden DialGuard self-port ALWAYS rejected even with allow_sensitive_port = true!
-    let mut self_port = StreamServiceSpec::new(
+    // 4. Forbidden DialGuard self-port ALWAYS rejected!
+    let self_port = StreamServiceSpec::new(
         "svc-self",
         StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 29999))),
         allowed.clone(),
     );
-    self_port.allow_sensitive_port = true;
     assert!(matches!(
         registry.register(self_port, &dial_guard),
         Err(HostdError::Ssrf(_))
     ));
 
-    // 5. D-92 sensitive & privileged ports rejected by default, allowed with allow_sensitive_port = true.
+    // 5. Hard security invariant: sensitive/privileged ports ALWAYS forbid AllowedPeers::AllPenMembers,
+    //    while AllowedPeers::Explicit permits them (gated by hogman apply E1 elevation).
     for sensitive_port in [22u16, 5432, 6379] {
         assert!(
             matches!(
                 registry.register(
                     StreamServiceSpec::new(
-                        "sens-deny",
+                        "sens-all-deny",
                         StreamTarget::LoopbackTcp(SocketAddr::from((
                             [127, 0, 0, 1],
                             sensitive_port
                         ))),
-                        allowed.clone(),
+                        AllowedPeers::AllPenMembers,
                     ),
                     &dial_guard,
                 ),
                 Err(HostdError::Config(_))
             ),
-            "port {sensitive_port} must be rejected without allow_sensitive_port"
+            "port {sensitive_port} must unconditionally forbid AllowedPeers::AllPenMembers"
         );
 
-        let mut allowed_sens = StreamServiceSpec::new(
+        let allowed_sens = StreamServiceSpec::new(
             format!("sens-ok-{sensitive_port}"),
             StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], sensitive_port))),
             allowed.clone(),
         );
-        allowed_sens.allow_sensitive_port = true;
         let _reg = registry
             .register(allowed_sens, &dial_guard)
-            .expect("allow_sensitive_port must permit privileged/D-92 port");
+            .expect("explicit allowlist must permit privileged/D-92 port");
     }
 
     // 6. Unix socket validation: rejects /tmp/*.sock, /var/run/docker.sock, and 0755 parent; accepts 0700 parent.
@@ -789,8 +808,8 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
     let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
 
     // Register services:
-    // - tcp-echo: peer1 only (direct_only)
-    // - relay-svc: peer1 only (allow_relay = true) -> tests mixed-policy rejection on same conn
+    // - tcp-echo: peer1 only (direct_only = true)
+    // - relay-svc: peer1 only (direct_only = false) -> tests mixed-policy rejection on same conn
     // - uds-echo: peer1 only (direct_only, UDS)
     // - cap-svc: peer1 & peer2 (default per-peer=8, custom total cap test)
     // - idle-svc: peer1 (short 250ms idle timeout)
@@ -799,7 +818,7 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
             StreamServiceSpec::new(
                 "tcp-echo",
                 StreamTarget::LoopbackTcp(tcp_addr),
-                HashSet::from([pen.peer1_pk]),
+                AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
             ),
             &dial_guard,
         )
@@ -808,9 +827,9 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
     let mut relay_spec = StreamServiceSpec::new(
         "relay-svc",
         StreamTarget::LoopbackTcp(tcp_addr),
-        HashSet::from([pen.peer1_pk]),
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
     );
-    relay_spec.allow_relay = true;
+    relay_spec.direct_only = false;
     let _reg_relay = registry.register(relay_spec, &dial_guard).unwrap();
 
     #[cfg(unix)]
@@ -819,7 +838,7 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
             StreamServiceSpec::new(
                 "uds-echo",
                 StreamTarget::UnixSocket(uds_path.clone()),
-                HashSet::from([pen.peer1_pk]),
+                AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
             ),
             &dial_guard,
         )
@@ -829,34 +848,27 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
     let default_cap_spec = StreamServiceSpec::new(
         "cap-default",
         StreamTarget::LoopbackTcp(hold_addr),
-        HashSet::from([pen.peer1_pk, pen.peer2_pk]),
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk, pen.peer2_pk])),
     );
-    assert_eq!(
-        default_cap_spec.max_concurrent_streams,
-        DEFAULT_STREAM_MAX_CONCURRENT
-    );
-    assert_eq!(
-        default_cap_spec.max_streams_per_peer,
-        DEFAULT_STREAM_MAX_PER_PEER
-    );
+    assert_eq!(DEFAULT_STREAM_MAX_CONCURRENT, 32);
+    assert_eq!(DEFAULT_STREAM_MAX_PER_PEER, 8);
     let _reg_cap_default = registry.register(default_cap_spec, &dial_guard).unwrap();
 
     // Total service cap test with 2 peers (max_concurrent = 10, max_per_peer = 8 -> peer1 takes 8, peer2 takes 2, peer2's 3rd fails!)
-    let mut total_cap_spec = StreamServiceSpec::new(
+    let total_cap_spec = StreamServiceSpec::new(
         "cap-total",
         StreamTarget::LoopbackTcp(hold_addr),
-        HashSet::from([pen.peer1_pk, pen.peer2_pk]),
-    );
-    total_cap_spec.max_concurrent_streams = 10;
-    total_cap_spec.max_streams_per_peer = 8;
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk, pen.peer2_pk])),
+    )
+    .with_concurrency_for_test(10, 8);
     let _reg_cap_total = registry.register(total_cap_spec, &dial_guard).unwrap();
 
-    let mut idle_spec = StreamServiceSpec::new(
+    let idle_spec = StreamServiceSpec::new(
         "idle-svc",
         StreamTarget::LoopbackTcp(hold_addr),
-        HashSet::from([pen.peer1_pk]),
-    );
-    idle_spec.idle_timeout = Duration::from_millis(250);
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
+    )
+    .with_idle_timeout_for_test(Duration::from_millis(250));
     let _reg_idle = registry.register(idle_spec, &dial_guard).unwrap();
 
     wait_until_alpns(&host_ep, &[ALPN_STREAM, ALPN_REVOCATION_PUSH]).await;
@@ -1223,7 +1235,7 @@ async fn alpn_stream_preamble_gossip_revocation_enforced_before_bind_ack() {
             StreamServiceSpec::new(
                 "gossip-svc",
                 StreamTarget::LoopbackTcp(tcp_addr),
-                HashSet::from([pen.peer1_pk]),
+                AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
             ),
             &dial_guard,
         )
@@ -1311,7 +1323,7 @@ async fn alpn_stream_unregister_cancels_active_stream_and_clears_alpn() {
             StreamServiceSpec::new(
                 "drop-svc",
                 StreamTarget::LoopbackTcp(hold_addr),
-                HashSet::from([pen.peer1_pk]),
+                AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
             ),
             &dial_guard,
         )
@@ -1380,46 +1392,39 @@ async fn alpn_stream_unregister_cancels_active_stream_and_clears_alpn() {
 #[test]
 fn http_identity_validation_enforces_loopback_opt_in_and_bounds() {
     let peer = Ed25519SecretKey::generate().unwrap().public_key();
-    let allowed = HashSet::from([peer]);
+    let allowed = AllowedPeers::Explicit(HashSet::from([peer]));
     let dial_guard = DialGuard::new();
 
-    // 1. Loopback TCP with http_identity = true FAILS CLOSED without allow_loopback_identity_headers.
-    let mut lb_fail = StreamServiceSpec::new(
+    // 1. Hard security invariant: http_identity = true FAILS CLOSED with AllowedPeers::AllPenMembers!
+    let mut lb_all_fail = StreamServiceSpec::new(
+        "id-tcp-all",
+        StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 18080))),
+        AllowedPeers::AllPenMembers,
+    );
+    lb_all_fail.http_identity = true;
+    assert!(matches!(
+        validate_stream_service_spec(&lb_all_fail, &dial_guard),
+        Err(HostdError::Config(_))
+    ));
+
+    // 2. Loopback TCP with http_identity = true + AllowedPeers::Explicit succeeds (IPv4 & IPv6; gated by hogman apply E2).
+    let mut lb_ok = StreamServiceSpec::new(
         "id-tcp",
         StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 18080))),
         allowed.clone(),
     );
-    lb_fail.http_identity = true;
-    assert!(matches!(
-        validate_stream_service_spec(&lb_fail, &dial_guard),
-        Err(HostdError::Config(_))
-    ));
+    lb_ok.http_identity = true;
+    assert!(validate_stream_service_spec(&lb_ok, &dial_guard).is_ok());
 
-    // 2. Loopback TCP with http_identity = true + allow_loopback_identity_headers = true succeeds (IPv4 & IPv6).
-    lb_fail.allow_loopback_identity_headers = true;
-    assert!(validate_stream_service_spec(&lb_fail, &dial_guard).is_ok());
     let mut lb_v6 = StreamServiceSpec::new(
         "id-tcp6",
         StreamTarget::LoopbackTcp("[::1]:18080".parse().unwrap()),
         allowed.clone(),
     );
     lb_v6.http_identity = true;
-    lb_v6.allow_loopback_identity_headers = true;
     assert!(validate_stream_service_spec(&lb_v6, &dial_guard).is_ok());
 
-    // 3. allow_loopback_identity_headers = true with http_identity = false FAILS CLOSED!
-    let mut opt_without_id = StreamServiceSpec::new(
-        "id-bad-flag",
-        StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], 18080))),
-        allowed.clone(),
-    );
-    opt_without_id.allow_loopback_identity_headers = true;
-    assert!(matches!(
-        validate_stream_service_spec(&opt_without_id, &dial_guard),
-        Err(HostdError::Config(_))
-    ));
-
-    // 4. Unix socket inside 0700 parent succeeds with http_identity = true and allow_loopback_identity_headers = false.
+    // 3. Unix socket inside 0700 parent succeeds with http_identity = true + Explicit, and fails closed with AllPenMembers!
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1444,11 +1449,21 @@ fn http_identity_validation_enforces_loopback_opt_in_and_bounds() {
         uds_id.http_identity = true;
         assert!(validate_stream_service_spec(&uds_id, &dial_guard).is_ok());
 
+        let mut uds_all = StreamServiceSpec::new(
+            "id-uds-all",
+            StreamTarget::UnixSocket(priv_dir.join("app.sock")),
+            AllowedPeers::AllPenMembers,
+        );
+        uds_all.http_identity = true;
+        assert!(matches!(
+            validate_stream_service_spec(&uds_all, &dial_guard),
+            Err(HostdError::Config(_))
+        ));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // 5. Concurrency bounds: max_streams_per_peer in 1..=64, max_concurrent_streams in 1..=256,
-    //    and max_streams_per_peer <= max_concurrent_streams.
+    // 4. Fixed internal defaults (32 concurrent / 8 per peer / 64 MiB body) and test override bounds.
     let base_tcp = || {
         StreamServiceSpec::new(
             "bounds-svc",
@@ -1456,69 +1471,25 @@ fn http_identity_validation_enforces_loopback_opt_in_and_bounds() {
             allowed.clone(),
         )
     };
+    assert_eq!(DEFAULT_STREAM_MAX_BODY_BYTES, 64 * 1024 * 1024);
 
-    let mut s = base_tcp();
-    s.max_streams_per_peer = 0;
     assert!(matches!(
-        validate_stream_service_spec(&s, &dial_guard),
+        validate_stream_service_spec(&base_tcp().with_concurrency_for_test(32, 0), &dial_guard),
         Err(HostdError::Config(_))
     ));
-
-    let mut s = base_tcp();
-    s.max_concurrent_streams = MAX_STREAM_MAX_CONCURRENT;
-    s.max_streams_per_peer = MAX_STREAM_MAX_PER_PEER + 1;
     assert!(matches!(
-        validate_stream_service_spec(&s, &dial_guard),
+        validate_stream_service_spec(&base_tcp().with_concurrency_for_test(0, 8), &dial_guard),
         Err(HostdError::Config(_))
     ));
-
-    let mut s = base_tcp();
-    s.max_concurrent_streams = 0;
     assert!(matches!(
-        validate_stream_service_spec(&s, &dial_guard),
+        validate_stream_service_spec(&base_tcp().with_concurrency_for_test(8, 9), &dial_guard),
         Err(HostdError::Config(_))
     ));
-
-    let mut s = base_tcp();
-    s.max_concurrent_streams = MAX_STREAM_MAX_CONCURRENT + 1;
     assert!(matches!(
-        validate_stream_service_spec(&s, &dial_guard),
+        validate_stream_service_spec(&base_tcp().with_max_body_bytes_for_test(0), &dial_guard),
         Err(HostdError::Config(_))
     ));
-
-    let mut s = base_tcp();
-    s.max_concurrent_streams = 8;
-    s.max_streams_per_peer = 9;
-    assert!(matches!(
-        validate_stream_service_spec(&s, &dial_guard),
-        Err(HostdError::Config(_))
-    ));
-
-    let mut s = base_tcp();
-    s.max_concurrent_streams = MAX_STREAM_MAX_CONCURRENT;
-    s.max_streams_per_peer = MAX_STREAM_MAX_PER_PEER;
-    assert!(validate_stream_service_spec(&s, &dial_guard).is_ok());
-
-    // 6. D-56 max_body_bytes bounds: 1..=512 MiB (0 and >512 MiB rejected fail-closed).
-    assert_eq!(base_tcp().max_body_bytes, DEFAULT_STREAM_MAX_BODY_BYTES);
-    let mut s = base_tcp();
-    s.max_body_bytes = 0;
-    assert!(matches!(
-        validate_stream_service_spec(&s, &dial_guard),
-        Err(HostdError::Config(_))
-    ));
-    let mut s = base_tcp();
-    s.max_body_bytes = MAX_STREAM_MAX_BODY_BYTES + 1;
-    assert!(matches!(
-        validate_stream_service_spec(&s, &dial_guard),
-        Err(HostdError::Config(_))
-    ));
-    let mut s = base_tcp();
-    s.max_body_bytes = 1;
-    assert!(validate_stream_service_spec(&s, &dial_guard).is_ok());
-    let mut s = base_tcp();
-    s.max_body_bytes = MAX_STREAM_MAX_BODY_BYTES;
-    assert!(validate_stream_service_spec(&s, &dial_guard).is_ok());
+    assert!(validate_stream_service_spec(&base_tcp().with_max_body_bytes_for_test(1), &dial_guard).is_ok());
 }
 
 #[tokio::test]
@@ -1544,10 +1515,9 @@ async fn http_identity_rejects_malformed_and_smuggling_requests_before_upstream_
     let mut spec = StreamServiceSpec::new(
         "id-neg",
         StreamTarget::LoopbackTcp(upstream_addr),
-        HashSet::from([pen.peer1_pk]),
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
     );
     spec.http_identity = true;
-    spec.allow_loopback_identity_headers = true;
     let _reg = registry.register(spec, &dial_guard).unwrap();
 
     let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
@@ -1745,11 +1715,10 @@ async fn http_identity_enforces_max_body_bytes_413_declared_and_chunked_without_
     let mut spec = StreamServiceSpec::new(
         "id-cap",
         StreamTarget::LoopbackTcp(upstream_addr),
-        HashSet::from([pen.peer1_pk]),
-    );
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
+    )
+    .with_max_body_bytes_for_test(512);
     spec.http_identity = true;
-    spec.allow_loopback_identity_headers = true;
-    spec.max_body_bytes = 512;
     let _reg = registry.register(spec, &dial_guard).unwrap();
 
     let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
@@ -2071,7 +2040,7 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
         let mut s = StreamServiceSpec::new(
             "uds-id",
             StreamTarget::UnixSocket(uds_path.clone()),
-            HashSet::from([pen.peer1_pk]),
+            AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
         );
         s.http_identity = true;
         registry.register(s, &dial_guard).unwrap()
@@ -2080,20 +2049,18 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
     let mut tcp_spec = StreamServiceSpec::new(
         "tcp-id",
         StreamTarget::LoopbackTcp(tcp_addr),
-        HashSet::from([pen.peer1_pk]),
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
     );
     tcp_spec.http_identity = true;
-    tcp_spec.allow_loopback_identity_headers = true;
     let _reg_tcp = registry.register(tcp_spec, &dial_guard).unwrap();
 
     let mut short_idle_spec = StreamServiceSpec::new(
         "sse-idle-short",
         StreamTarget::LoopbackTcp(tcp_addr),
-        HashSet::from([pen.peer1_pk]),
-    );
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
+    )
+    .with_idle_timeout_for_test(Duration::from_millis(300));
     short_idle_spec.http_identity = true;
-    short_idle_spec.allow_loopback_identity_headers = true;
-    short_idle_spec.idle_timeout = Duration::from_millis(300);
     let _reg_short_idle = registry.register(short_idle_spec, &dial_guard).unwrap();
 
     let _reg_raw = registry
@@ -2101,7 +2068,7 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
             StreamServiceSpec::new(
                 "raw-svc",
                 StreamTarget::LoopbackTcp(raw_addr),
-                HashSet::from([pen.peer1_pk]),
+                AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
             ),
             &dial_guard,
         )
@@ -2290,10 +2257,9 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
         let mut v6_spec = StreamServiceSpec::new(
             "tcp6-id",
             StreamTarget::LoopbackTcp(v6_addr),
-            HashSet::from([pen.peer1_pk]),
+            AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
         );
         v6_spec.http_identity = true;
-        v6_spec.allow_loopback_identity_headers = true;
         let _reg_v6 = registry.register(v6_spec, server.dial_guard()).unwrap();
 
         let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
@@ -2516,8 +2482,6 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
 
 #[tokio::test]
 async fn stream_host_log_requests_and_active_streams_observability() {
-    use hogman_hostd::stream_host::StreamRequestLogEvent;
-
     let pen = TestPen::new();
     let host_ep = pen.bind_endpoint(&pen.host_sk).await;
     let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
@@ -2557,28 +2521,29 @@ async fn stream_host_log_requests_and_active_streams_observability() {
         }
     });
 
-    let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<StreamRequestLogEvent>(32);
     let registry = StreamHostRegistry::new();
     let dial_guard = DialGuard::new();
 
-    let mut raw_spec = StreamServiceSpec::new(
+    let raw_spec = StreamServiceSpec::new(
         "obs-raw",
         StreamTarget::LoopbackTcp(raw_addr),
-        HashSet::from([pen.peer1_pk]),
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
     );
-    raw_spec.log_requests = true;
-    raw_spec.request_log_tx = Some(log_tx.clone());
     let _reg_raw = registry.register(raw_spec, &dial_guard).unwrap();
+
+    let all_spec = StreamServiceSpec::new(
+        "obs-all",
+        StreamTarget::LoopbackTcp(raw_addr),
+        AllowedPeers::AllPenMembers,
+    );
+    let _reg_all = registry.register(all_spec, &dial_guard).unwrap();
 
     let mut http_spec = StreamServiceSpec::new(
         "obs-http",
         StreamTarget::LoopbackTcp(http_addr),
-        HashSet::from([pen.peer1_pk]),
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
     );
     http_spec.http_identity = true;
-    http_spec.allow_loopback_identity_headers = true;
-    http_spec.log_requests = true;
-    http_spec.request_log_tx = Some(log_tx);
     let _reg_http = registry.register(http_spec, &dial_guard).unwrap();
 
     let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
@@ -2600,10 +2565,7 @@ async fn stream_host_log_requests_and_active_streams_observability() {
     let run_cancel = cancel.clone();
     let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
 
-    let p1_prefix = hex::encode(&pen.peer1_pk.as_bytes()[..6]);
-    let p2_prefix = hex::encode(&pen.peer2_pk.as_bytes()[..6]);
-
-    // 1. Unauthorized peer2 denied -> emits `denied_allowlist` with 12-hex prefix.
+    // 1. Unauthorized peer2 denied on Explicit `obs-raw`, but allowed on `AllowedPeers::AllPenMembers` `obs-all`!
     let (p2_conn, _g2) = connect_stream_direct(
         peer2_ep.endpoint(),
         host_ep.local_addr().to_iroh_addr().unwrap(),
@@ -2622,16 +2584,23 @@ async fn stream_host_log_requests_and_active_streams_observability() {
         .unwrap();
         assert_eq!(ack, StreamBindAck::denied());
     }
-    let ev_deny = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+    {
+        let (mut send, mut recv) = p2_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("obs-all").unwrap(),
+        )
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(ev_deny.peer_prefix, p2_prefix);
-    assert_eq!(ev_deny.service, "obs-raw");
-    assert_eq!(ev_deny.outcome, "denied_allowlist");
-    assert_eq!(ev_deny.status, None);
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"all").await.unwrap();
+        send.finish().unwrap();
+        let got = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&got, b"all");
+    }
 
-    // 2. Authorized peer1 raw stream -> `accepted` + live `active_streams` count!
+    // 2. Authorized peer1 raw stream -> live `active_streams` count increments & decrements cleanly!
     let (p1_conn, _g1) = connect_stream_direct(
         peer1_ep.endpoint(),
         host_ep.local_addr().to_iroh_addr().unwrap(),
@@ -2650,15 +2619,6 @@ async fn stream_host_log_requests_and_active_streams_observability() {
         .unwrap();
         assert_eq!(ack, StreamBindAck::ok());
 
-        let ev_acc = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(ev_acc.peer_prefix, p1_prefix);
-        assert_eq!(ev_acc.service, "obs-raw");
-        assert_eq!(ev_acc.outcome, "accepted");
-        assert_eq!(ev_acc.status, None);
-
         // Stream is open -> active_streams MUST be 1!
         let live_info = registry
             .list_services()
@@ -2666,7 +2626,6 @@ async fn stream_host_log_requests_and_active_streams_observability() {
             .find(|s| s.service == "obs-raw")
             .unwrap();
         assert_eq!(live_info.active_streams, 1);
-        assert!(live_info.log_requests);
 
         send.write_all(b"ping").await.unwrap();
         let mut echo = [0u8; 4];
@@ -2694,8 +2653,7 @@ async fn stream_host_log_requests_and_active_streams_observability() {
     .await
     .expect("active_streams should drop back to 0");
 
-    // 3. HTTP identity request with sensitive header, query string, and body -> logs ONLY
-    //    12-hex peer prefix, service name, and HTTP 200 status (zero header/query/body leakage!).
+    // 3. HTTP identity request returns 200 OK.
     {
         let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
         let ack = exchange_stream_bind(
@@ -2706,11 +2664,10 @@ async fn stream_host_log_requests_and_active_streams_observability() {
         .await
         .unwrap();
         assert_eq!(ack, StreamBindAck::ok());
-        let body = b"SECRET_BODY_CANARY_999";
+        let body = b"ok-body";
         let req = format!(
-            "POST /secret-path?token=SECRET_QUERY_CANARY_888 HTTP/1.1\r\n\
+            "POST /check HTTP/1.1\r\n\
              Host: localhost\r\n\
-             Authorization: Bearer SECRET_HEADER_CANARY_777\r\n\
              Content-Length: {}\r\n\r\n",
             body.len()
         );
@@ -2720,28 +2677,8 @@ async fn stream_host_log_requests_and_active_streams_observability() {
         let resp = recv.read_to_end(4096).await.unwrap();
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
     }
-    let ev_http = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(ev_http.peer_prefix, p1_prefix);
-    assert_eq!(ev_http.service, "obs-http");
-    assert_eq!(ev_http.outcome, "http_response");
-    assert_eq!(ev_http.status, Some(200));
-    let serialized = serde_json::to_string(&ev_http).unwrap();
-    for canary in [
-        "SECRET_HEADER_CANARY_777",
-        "SECRET_QUERY_CANARY_888",
-        "SECRET_BODY_CANARY_999",
-        "secret-path",
-    ] {
-        assert!(
-            !serialized.contains(canary),
-            "log event leaked sensitive data {canary}: {serialized}"
-        );
-    }
 
-    // 4. Malformed HTTP request -> emits `http_rejected` with 400 status.
+    // 4. Malformed HTTP request -> returns 400 Bad Request.
     {
         let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
         let ack = exchange_stream_bind(
@@ -2759,14 +2696,6 @@ async fn stream_host_log_requests_and_active_streams_observability() {
         let resp = recv.read_to_end(4096).await.unwrap();
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400 Bad Request"));
     }
-    let ev_bad = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(ev_bad.peer_prefix, p1_prefix);
-    assert_eq!(ev_bad.service, "obs-http");
-    assert_eq!(ev_bad.outcome, "http_rejected");
-    assert_eq!(ev_bad.status, Some(400));
 
     cancel.cancel();
     run_handle.await.unwrap().unwrap();
@@ -2836,40 +2765,38 @@ async fn pr1_response_header_timeout_and_symmetric_stop_sending_preserve_413() {
     let mut spec_short = StreamServiceSpec::new(
         "slow-short",
         StreamTarget::LoopbackTcp(slow_addr),
-        HashSet::from([pen.peer1_pk]),
-    );
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
+    )
+    .with_response_header_timeout_for_test(Duration::from_secs(1));
     spec_short.http_identity = true;
-    spec_short.allow_loopback_identity_headers = true;
-    spec_short.upstream_response_header_timeout_secs = 1;
     let _reg_short = registry.register(spec_short, &dial_guard).unwrap();
 
     // Service B: 3 s response-header timeout -> must 200 OK against 1.4 s slow backend.
     let mut spec_long = StreamServiceSpec::new(
         "slow-long",
         StreamTarget::LoopbackTcp(slow_addr),
-        HashSet::from([pen.peer1_pk]),
-    );
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
+    )
+    .with_response_header_timeout_for_test(Duration::from_secs(3));
     spec_long.http_identity = true;
-    spec_long.allow_loopback_identity_headers = true;
-    spec_long.upstream_response_header_timeout_secs = 3;
     let _reg_long = registry.register(spec_long, &dial_guard).unwrap();
 
     // Service C: raw TCP forward to early-413 backend.
     let spec_raw = StreamServiceSpec::new(
         "raw-413",
         StreamTarget::LoopbackTcp(early_addr),
-        HashSet::from([pen.peer1_pk]),
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
     );
     let _reg_raw = registry.register(spec_raw, &dial_guard).unwrap();
 
     // Validation check: response_header_timeout > idle_timeout fails closed!
-    let mut spec_bad = StreamServiceSpec::new(
+    let spec_bad = StreamServiceSpec::new(
         "bad-to",
         StreamTarget::LoopbackTcp(slow_addr),
-        HashSet::from([pen.peer1_pk]),
-    );
-    spec_bad.idle_timeout = Duration::from_secs(10);
-    spec_bad.upstream_response_header_timeout_secs = 11;
+        AllowedPeers::Explicit(HashSet::from([pen.peer1_pk])),
+    )
+    .with_idle_timeout_for_test(Duration::from_secs(10))
+    .with_response_header_timeout_for_test(Duration::from_secs(11));
     assert!(registry.register(spec_bad, &dial_guard).is_err());
 
     let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
@@ -2987,7 +2914,7 @@ async fn pr1_response_header_timeout_and_symmetric_stop_sending_preserve_413() {
 
 #[tokio::test]
 async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_relay_window() {
-    use hogman_hostd::config::{LocalStreamSpec, LocalStreamsFile};
+    use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile};
 
     let pen = TestPen::new();
     let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
@@ -3019,12 +2946,12 @@ async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_rel
     }
     let streams_path = dir.join("streams.json");
 
-    // 1. Initial streams.json with one direct-only service.
+    // 1. Initial streams.json v2 with one direct-only service.
     let mut initial = LocalStreamsFile::empty();
     initial.upsert_stream(LocalStreamSpec::tcp(
         "worker-a",
         echo_addr,
-        vec![pen.peer1_pk.to_hex()],
+        LocalAllowedPeers::Explicit(vec![pen.peer1_pk.to_hex()]),
     ));
     initial.save_to_file(&streams_path).unwrap();
 
@@ -3068,12 +2995,15 @@ async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_rel
         assert_eq!(&got, b"hello-a");
     }
 
-    // 2. Live reconcile adding a second allow_relay=true service toggles any_allow_relay()
+    // 2. Live reconcile adding a second direct_only=false service toggles any_allow_relay()
     //    dynamically without restarting HostdServer!
     let mut updated = initial.clone();
-    let mut relay_spec =
-        LocalStreamSpec::tcp("worker-r", echo_addr, vec![pen.peer1_pk.to_hex()]);
-    relay_spec.allow_relay = true;
+    let mut relay_spec = LocalStreamSpec::tcp(
+        "worker-r",
+        echo_addr,
+        LocalAllowedPeers::Explicit(vec![pen.peer1_pk.to_hex()]),
+    );
+    relay_spec.direct_only = false;
     updated.upsert_stream(relay_spec);
     updated.save_to_file(&streams_path).unwrap();
 

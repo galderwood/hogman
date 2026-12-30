@@ -389,19 +389,33 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
-            "share",
+            "listen",
             "mc",
             "127.0.0.1:25565",
-            "--game",
-            "tcp",
+            "--proto",
+            "tcp_udp",
+            "--allow",
+            "all",
             "--pen",
             "homelab",
         ],
+        vec!["hogman", "listen", "remove", "mc", "--pen", "homelab"],
         vec!["hogman", "unshare", "immich", "--pen", "homelab"],
         vec!["hogman", "listen", "list"],
         vec!["hogman", "listen", "list", "--pen", "homelab", "--json"],
-        vec!["hogman", "dial", "list"],
-        vec!["hogman", "dial", "list", "--pen", "homelab", "--json"],
+        vec!["hogman", "connect", "list"],
+        vec!["hogman", "connect", "list", "--pen", "homelab", "--json"],
+        vec!["hogman", "connect", "remove", "mc", "--pen", "homelab"],
+        vec![
+            "hogman",
+            "connect",
+            "trust",
+            "mc",
+            "--peer",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--pen",
+            "homelab",
+        ],
         vec!["hogman", "apply"],
         vec!["hogman", "apply", "hogman.toml", "--pen", "homelab", "--dry-run", "--prune"],
         vec!["hogman", "export"],
@@ -422,7 +436,7 @@ fn clap_parses_all_v2_subcommands() {
             "hogman", "share", "pac", "--pen", "myfarm", "--port", "54321",
         ],
         vec!["hogman", "share", "list", "--pen", "homelab"],
-        vec!["hogman", "game", "connect", "--pen", "homelab", "mc"],
+        vec!["hogman", "connect", "--pen", "homelab", "mc"],
         vec![
             "hogman",
             "share",
@@ -474,12 +488,10 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
-            "game",
             "connect",
             "--pen",
             "myfarm",
-            "--share-fqdn",
-            "valheim--myfarm.hogmanpens.example",
+            "valheim",
             "--peer",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
@@ -602,6 +614,10 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "admin", "--no-open"],
         vec!["hogman", "admin", "--logout-all"],
         vec!["hogman", "daemon", "--admin"],
+        // Retired v0.2.15 commands/flags (`share --game`, `game connect`, `dial`) must fail clap cleanly.
+        vec!["hogman", "share", "mc", "127.0.0.1:25565", "--game", "tcp"],
+        vec!["hogman", "game", "connect", "--pen", "homelab", "mc"],
+        vec!["hogman", "dial", "list"],
         // PR 3: ALL 26 removed CLI flags (+ `listen --list`, `dial --list`) MUST fail clap cleanly.
         vec!["hogman", "share", "drop", "/srv/drop", "--download-only"],
         vec!["hogman", "share", "site", "/srv/site", "--trusted-site"],
@@ -1696,20 +1712,12 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         std::fs::create_dir_all(d).unwrap();
     }
 
-    // Folder share defaults to `allow_directory_listing: true`, `download_only: false`, `trusted_site: false`.
-    let folder = super::share::infer_publish_target(videos_dir.to_str().unwrap(), None)
+    // Folder share infers `PublishShareTarget::Folder { root_dir }` cleanly (opinionated safe-browsing).
+    let folder = super::share::infer_publish_target(videos_dir.to_str().unwrap())
         .expect("folder target inferred");
     match folder {
-        PublishShareTarget::Folder {
-            root_dir,
-            allow_directory_listing,
-            download_only,
-            trusted_site,
-        } => {
+        PublishShareTarget::Folder { root_dir } => {
             assert_eq!(root_dir, videos_dir);
-            assert!(allow_directory_listing);
-            assert!(!download_only);
-            assert!(!trusted_site);
         }
         other => panic!("expected Folder target, got {other:?}"),
     }
@@ -1717,24 +1725,23 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     // Relative `./some-folder` resolves cleanly against base_dir on all platforms, and `.\some-folder`
     // resolves cleanly on Windows, while missing explicit paths report `does not exist` and `..`
     // parent traversal fails closed on every platform (`#6082`).
-    let rel_posix = super::share::infer_publish_target_with_base_dir("./some-folder", None, &tmp)
+    let rel_posix = super::share::infer_publish_target_with_base_dir("./some-folder", &tmp)
         .expect("./some-folder resolves cleanly against base_dir");
     assert!(
-        matches!(rel_posix, PublishShareTarget::Folder { ref root_dir, .. } if *root_dir == some_folder_dir),
+        matches!(rel_posix, PublishShareTarget::Folder { ref root_dir } if *root_dir == some_folder_dir),
         "expected resolved Folder target for ./some-folder, got {rel_posix:?}"
     );
 
     #[cfg(not(unix))]
     {
-        let win_rel =
-            super::share::infer_publish_target_with_base_dir(r".\some-folder", None, &tmp)
-                .expect(r".\some-folder must resolve to Folder target on Windows");
+        let win_rel = super::share::infer_publish_target_with_base_dir(r".\some-folder", &tmp)
+            .expect(r".\some-folder must resolve to Folder target on Windows");
         assert!(
-            matches!(win_rel, PublishShareTarget::Folder { ref root_dir, .. } if *root_dir == some_folder_dir),
+            matches!(win_rel, PublishShareTarget::Folder { ref root_dir } if *root_dir == some_folder_dir),
             "expected resolved Folder target for .\\some-folder, got {win_rel:?}"
         );
         let win_missing =
-            super::share::infer_publish_target_with_base_dir(r".\does-not-exist", None, &tmp)
+            super::share::infer_publish_target_with_base_dir(r".\does-not-exist", &tmp)
                 .expect_err(r".\does-not-exist must report does not exist on Windows now that folder shares are supported");
         assert!(
             win_missing.to_string().contains("does not exist"),
@@ -1743,9 +1750,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     }
     #[cfg(unix)]
     {
-        let win_rel_err =
-            super::share::infer_publish_target_with_base_dir(r".\some-folder", None, &tmp)
-                .expect_err(r"on Unix '\' is literal, so missing .\some-folder reports does not exist");
+        let win_rel_err = super::share::infer_publish_target_with_base_dir(r".\some-folder", &tmp)
+            .expect_err(r"on Unix '\' is literal, so missing .\some-folder reports does not exist");
         assert!(
             win_rel_err.to_string().contains("does not exist"),
             "unexpected error for .\\some-folder on Unix: {win_rel_err}"
@@ -1753,7 +1759,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     }
 
     for traversal in ["../other-folder", r"..\other-folder"] {
-        let err = super::share::infer_publish_target_with_base_dir(traversal, None, &tmp)
+        let err = super::share::infer_publish_target_with_base_dir(traversal, &tmp)
             .expect_err(".. traversal must fail closed");
         assert!(
             err.to_string().contains("must not contain '..'"),
@@ -1761,7 +1767,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         );
     }
 
-    // `--download-only` and `--trusted-site` moved strictly to `hogman.toml` (`hogman apply`).
+    // `--download-only`, `--trusted-site`, and `--game` are retired on `hogman share` and in `hogman.toml`.
     assert!(
         Cli::try_parse_from([
             "hogman",
@@ -1785,63 +1791,32 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         "clap must reject removed --trusted-site flag on `hogman share`"
     );
     let drop_toml = format!(
-        "version = 1\n[pens.homelab.shares.drop]\nkind = \"folder\"\npath = {:?}\ndownload_only = true\n",
+        "version = 1\n[pens.homelab.shares.drop]\npath = {:?}\ndownload_only = true\n",
         drop_dir.display().to_string()
     );
-    let parsed_drop = crate::manifest::parse_manifest_bytes(drop_toml.as_bytes()).unwrap();
-    assert_eq!(parsed_drop.pens["homelab"].shares["drop"].download_only, Some(true));
-    assert_eq!(parsed_drop.pens["homelab"].shares["drop"].trusted_site, None);
+    assert!(
+        crate::manifest::parse_manifest_bytes(drop_toml.as_bytes()).is_err(),
+        "removed download_only must fail closed with migration hint"
+    );
 
     let trusted_toml = format!(
-        "version = 1\n[pens.homelab.shares.site]\nkind = \"folder\"\npath = {:?}\ntrusted_site = true\n",
+        "version = 1\n[pens.homelab.shares.site]\npath = {:?}\ntrusted_site = true\n",
         app_dir.display().to_string()
     );
-    let parsed_trusted = crate::manifest::parse_manifest_bytes(trusted_toml.as_bytes()).unwrap();
-    assert_eq!(parsed_trusted.pens["homelab"].shares["site"].trusted_site, Some(true));
-    assert_eq!(parsed_trusted.pens["homelab"].shares["site"].download_only, None);
-
-    // `LocalShareSpec::to_share_config` still rejects `download_only && trusted_site`.
-    let mut conflict_spec = LocalShareSpec::folder("site", app_dir.clone(), true);
-    conflict_spec.download_only = true;
-    conflict_spec.trusted_site = true;
     assert!(
-        conflict_spec
-            .to_share_config(
-                Some("homelab"),
-                "p.hogpen.network",
-                &crate::ops::TargetValidationPolicy::default(),
-            )
-            .is_err(),
-        "download_only and trusted_site must still conflict fail-closed"
+        crate::manifest::parse_manifest_bytes(trusted_toml.as_bytes()).is_err(),
+        "removed trusted_site must fail closed with migration hint"
     );
+
+    // Clean v2 folder `LocalShareSpec` serializes minimal fields only.
+    let folder_spec = LocalShareSpec::folder("site", app_dir.clone());
+    assert_eq!(folder_spec.kind, LocalShareKind::Folder);
+    assert!(!folder_spec.direct_only);
+    let ser_folder = serde_json::to_string(&folder_spec).unwrap();
+    assert!(!ser_folder.contains("download_only"));
+    assert!(!ser_folder.contains("trusted_site"));
 
     let _ = std::fs::remove_dir_all(&tmp);
-
-    // Legacy pre-v0.2.1 LocalShareSpec JSON omitting `download_only` MUST default `download_only`
-    // to `true` and `trusted_site` to `false` so existing shares keep strict drop posture.
-    let legacy_json = r#"{"slug":"videos","kind":"folder","root_dir":"/srv/videos"}"#;
-    let parsed_legacy: LocalShareSpec = serde_json::from_str(legacy_json).unwrap();
-    assert_eq!(parsed_legacy.kind, LocalShareKind::Folder);
-    assert!(parsed_legacy.allow_directory_listing);
-    assert!(parsed_legacy.download_only);
-    assert!(!parsed_legacy.trusted_site);
-
-    // Newly created v0.2.1 static-site share explicitly serializes `"download_only":false`
-    // and omits `"trusted_site"` when false.
-    let mut site_spec = parsed_legacy.clone();
-    site_spec.download_only = false;
-    let ser_site = serde_json::to_string(&site_spec).unwrap();
-    assert!(
-        ser_site.contains("\"download_only\":false"),
-        "download_only=false must serialize explicitly, got: {ser_site}"
-    );
-    assert!(!ser_site.contains("trusted_site"));
-
-    let mut trusted_spec = site_spec;
-    trusted_spec.trusted_site = true;
-    let ser_trusted = serde_json::to_string(&trusted_spec).unwrap();
-    assert!(ser_trusted.contains("\"download_only\":false"));
-    assert!(ser_trusted.contains("\"trusted_site\":true"));
 }
 
 #[tokio::test]
@@ -4695,60 +4670,37 @@ fn step2a_knock_no_wait_visible_and_proxy_url_and_share_identity_headers_cli() {
         "removed --allow-lan-identity-headers flag must fail clap parse"
     );
 
-    // 4. `validate_identity_headers_for_web_url` enforces fail-closed rules for
-    //    allow_lan_identity_headers without identity_headers, LAN without opt-in,
-    //    and succeeds on 127.0.0.1 / localhost / [::1] / LAN with opt-in.
-    assert!(
-        crate::ops::validate_identity_headers_for_web_url(
-            &url::Url::parse("http://127.0.0.1:8000").unwrap(),
-            false,
-            true,
-        )
-        .is_err(),
-        "allow_lan_identity_headers without identity_headers must fail closed"
-    );
-    for lan_target in ["http://192.168.1.50:8000", "https://10.0.0.5:8443"] {
-        let parsed = url::Url::parse(lan_target).unwrap();
+    // 4. Opinionated v0.2.15 web identity headers: automatically ON for loopback & UnixSocket
+    //    and automatically OFF for LAN IPs; removed `identity_headers` / `allow_lan_identity_headers`
+    //    keys in `hogman.toml` fail closed with explicit migration hints!
+    for legacy_toml in [
+        "version = 1\n[pens.lab.shares.app]\ntarget = \"http://127.0.0.1:8000\"\nidentity_headers = true\n",
+        "version = 1\n[pens.lab.shares.app]\ntarget = \"http://192.168.1.50:8000\"\nallow_lan_identity_headers = true\n",
+    ] {
         assert!(
-            crate::ops::validate_identity_headers_for_web_url(&parsed, true, false).is_err(),
-            "LAN target {lan_target} with identity_headers and no allow_lan_identity_headers must fail closed"
+            crate::manifest::parse_manifest_bytes(legacy_toml.as_bytes()).is_err(),
+            "removed identity-header key must fail closed: {legacy_toml}"
         );
-        crate::ops::validate_identity_headers_for_web_url(&parsed, true, true).unwrap();
     }
-    for loopback_target in [
+
+    for loopback_url in [
         "http://127.0.0.1:8000",
         "http://localhost:8000",
         "http://[::1]:8000",
     ] {
-        let parsed = url::Url::parse(loopback_target).unwrap();
-        crate::ops::validate_identity_headers_for_web_url(&parsed, true, false).unwrap();
+        let parsed = url::Url::parse(loopback_url).unwrap();
+        assert!(
+            hogman_hostd::ssrf::is_configured_loopback_host(parsed.host_str().unwrap()),
+            "{loopback_url} must qualify for automatic identity headers"
+        );
     }
-
-    // 5. UDS (`unix://` URL and `UpstreamTarget::UnixSocket`) succeeds with identity_headers
-    //    without requiring allow_lan_identity_headers; Folder and Game targets fail closed!
-    let unix_url = url::Url::parse("unix:///run/hogman-app/app.sock").unwrap();
-    crate::ops::validate_identity_headers_for_web_url(&unix_url, true, false).unwrap();
-    let uds_target = hogman_hostd::config::UpstreamTarget::UnixSocket {
-        path: std::path::PathBuf::from("/run/hogman-app/app.sock"),
-        upstream_host: None,
-        access_mode: Default::default(),
-        peer_cred_policy: Default::default(),
-    };
-    crate::ops::validate_identity_headers_for_upstream(&uds_target, true, false).unwrap();
-    let folder_target = hogman_hostd::config::UpstreamTarget::StaticFolder {
-        root_dir: std::path::PathBuf::from("/srv/files"),
-        allow_directory_listing: true,
-        download_only: false,
-        trusted_site: false,
-    };
-    assert!(
-        crate::ops::validate_identity_headers_for_upstream(&folder_target, true, false).is_err()
-    );
-    let game_target = hogman_hostd::config::UpstreamTarget::Game {
-        protocol: hogman_hostd::config::GameProtocol::Udp,
-        target: "127.0.0.1:25565".parse().unwrap(),
-    };
-    assert!(crate::ops::validate_identity_headers_for_upstream(&game_target, true, false).is_err());
+    for lan_url in ["http://192.168.1.50:8000", "https://10.0.0.5:8443"] {
+        let parsed = url::Url::parse(lan_url).unwrap();
+        assert!(
+            !hogman_hostd::ssrf::is_configured_loopback_host(parsed.host_str().unwrap()),
+            "LAN target {lan_url} must NEVER receive automatic identity headers"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4788,36 +4740,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
     let keychain = open_device_keychains(&state_dir).unwrap();
 
-    // 1. LAN target with identity_headers=true and allow_lan_identity_headers=false MUST fail closed!
-    let lan_err = publish_host_share(
-        &mut store,
-        &keychain,
-        PublishHostShareRequest {
-            pen_target: parse_pen_target("idpen").unwrap(),
-            slug: "lanfail".to_owned(),
-            target: PublishShareTarget::Web {
-                url: "http://192.168.1.50:8000".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: true,
-                allow_lan_identity_headers: false,
-            },
-            display_name: None,
-            shares_file_override: None,
-            pid_file_override: None,
-            forbidden_self_ports: Vec::new(),
-            offline: true,
-            allow_insecure_http: true,
-            direct_only: false,
-        },
-    )
-    .await
-    .expect_err("LAN share with identity_headers without allow_lan_identity_headers must fail");
-    assert!(lan_err.to_string().contains("allow_lan_identity_headers"));
-
-    // 2. Loopback target with identity_headers=true persists IdentityHeaderConfig { enabled: true }!
+    // 1. Loopback web share publishes cleanly into shares.json v2 (hostd enables identity headers automatically).
     let loop_out = publish_host_share(
         &mut store,
         &keychain,
@@ -4826,14 +4749,8 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
             slug: "hello".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8000".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: true,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: None,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -4845,7 +4762,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     .await
     .unwrap();
 
-    // 3. LAN target with allow_lan_identity_headers=true ALSO succeeds and persists enabled=true!
+    // 2. LAN web share publishes cleanly into shares.json v2 (hostd keeps identity headers OFF for LAN).
     let _lan_ok = publish_host_share(
         &mut store,
         &keychain,
@@ -4854,14 +4771,8 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
             slug: "lanok".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://192.168.1.50:8000".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: true,
-                allow_lan_identity_headers: true,
+                tls_pin: None,
             },
-            display_name: None,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -4876,18 +4787,19 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     let shares_file = load_local_shares_file_optional(&loop_out.shares_file)
         .unwrap()
         .expect("shares.json must exist");
+    assert_eq!(shares_file.version, hogman_hostd::config::LOCAL_SHARES_FILE_VERSION);
     let hello_spec = shares_file
         .shares
         .iter()
         .find(|s| s.slug == "hello")
         .expect("hello share must exist");
-    assert!(hello_spec.identity_headers.enabled);
+    assert_eq!(hello_spec.upstream_url.as_deref(), Some("http://127.0.0.1:8000/"));
     let lan_spec = shares_file
         .shares
         .iter()
         .find(|s| s.slug == "lanok")
         .expect("lanok share must exist");
-    assert!(lan_spec.identity_headers.enabled);
+    assert_eq!(lan_spec.upstream_url.as_deref(), Some("http://192.168.1.50:8000/"));
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
@@ -4898,21 +4810,22 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
 
     let mut root = Cli::command();
 
-    // PR 3: `share`, `listen`, and `dial` stay strictly within <= 3 visible flags, expose
-    // `listen list` / `dial list`, omit all removed flags from `--help`, and display the
-    // 1-line `after_help` discoverability pointer to `hogman.toml + hogman apply`.
+    // v0.2.15 unified CLI: `share`, `listen`, and `connect` stay strictly within <= 3 visible
+    // flags, expose `listen list`/`remove` and `connect list`/`remove`/`trust`, retire `game`
+    // and `dial`, and display clear `after_help` pointers to `hogman.toml + hogman apply`.
     let share_help = root
         .find_subcommand_mut("share")
         .unwrap()
         .render_help()
         .to_string();
-    for kept_flag in ["--pen", "--game", "--direct-only"] {
+    for kept_flag in ["--pen", "--direct-only"] {
         assert!(
             share_help.contains(kept_flag),
             "share --help must expose {kept_flag}:\n{share_help}"
         );
     }
     for removed_flag in [
+        "--game",
         "--download-only",
         "--identity-headers",
         "--allow-lan-identity-headers",
@@ -4928,8 +4841,8 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         );
     }
     assert!(
-        share_help.contains("For persistent config and advanced options (download-only, identity headers, trusted sites, policies), use hogman.toml + hogman apply"),
-        "share --help missing after_help hogman.toml pointer:\n{share_help}"
+        share_help.contains("hogman.toml + hogman apply") && share_help.contains("hogman listen"),
+        "share --help missing after_help pointer:\n{share_help}"
     );
 
     let listen_help = root
@@ -4937,13 +4850,14 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         .unwrap()
         .render_help()
         .to_string();
-    for kept_item in ["--pen", "--allow-peer", "  list"] {
+    for kept_item in ["--allow", "--proto", "--pen", "  list", "  remove"] {
         assert!(
             listen_help.contains(kept_item),
             "listen --help must expose {kept_item}:\n{listen_help}"
         );
     }
     for removed_flag in [
+        "--allow-peer",
         "--max-streams-per-peer",
         "--max-concurrent-streams",
         "--max-body-bytes",
@@ -4963,45 +4877,33 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         );
     }
     assert!(
-        listen_help.contains("is_host=true"),
-        "listen --help must explain is_host=true hosting requirement:\n{listen_help}"
-    );
-    assert!(
-        listen_help.contains("For persistent listeners and advanced options (HTTP identity, relay fallback, sensitive ports, limits), use hogman.toml + hogman apply"),
+        listen_help.contains("hogman.toml + hogman apply"),
         "listen --help missing after_help hogman.toml pointer:\n{listen_help}"
     );
 
-    let dial_help = root
-        .find_subcommand_mut("dial")
+    assert!(root.find_subcommand("dial").is_none(), "dial must be retired");
+    assert!(root.find_subcommand("game").is_none(), "game must be retired");
+
+    let connect_help = root
+        .find_subcommand_mut("connect")
         .unwrap()
         .render_help()
         .to_string();
-    for kept_item in ["--pen", "--peer", "--bind", "  list"] {
+    for kept_item in ["--pen", "--port", "--stdio", "  list", "  remove", "  trust"] {
         assert!(
-            dial_help.contains(kept_item),
-            "dial --help must expose {kept_item}:\n{dial_help}"
+            connect_help.contains(kept_item),
+            "connect --help must expose {kept_item}:\n{connect_help}"
         );
     }
-    for removed_flag in [
-        "--http",
-        "--allow-relay",
-        "--list",
-        "--persist",
-        "--remove",
-        "--name",
-    ] {
+    for removed_flag in ["--http", "--allow-relay", "--list", "--persist", "--bind"] {
         assert!(
-            !dial_help.contains(removed_flag),
-            "dial --help must NOT expose removed flag {removed_flag}:\n{dial_help}"
+            !connect_help.contains(removed_flag),
+            "connect --help must NOT expose removed flag {removed_flag}:\n{connect_help}"
         );
     }
     assert!(
-        dial_help.contains("is_host=true"),
-        "dial --help must explain remote is_host=true requirement:\n{dial_help}"
-    );
-    assert!(
-        dial_help.contains("For persistent dials and advanced options (HTTP mode, relay fallback), use hogman.toml + hogman apply"),
-        "dial --help missing after_help hogman.toml pointer:\n{dial_help}"
+        connect_help.contains("hogman.toml + hogman apply"),
+        "connect --help missing after_help hogman.toml pointer:\n{connect_help}"
     );
 
     // FRIC-017: `msg --content-type` is visible with MIME `<type>/<subtype>` help text.
@@ -5217,17 +5119,13 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
         scope: hogman_hostd::config::ShareScope::RootPen,
         target: hogman_hostd::config::UpstreamTarget::UnixSocket {
             path: std::path::PathBuf::from(sock_path),
-            upstream_host: None,
             access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid: 999 },
             peer_cred_policy: hogman_hostd::sidecar::UnixPeerCredPolicy::shared_gid(
                 Some(hogman_hostd::sidecar::SIDECAR_UID),
                 999,
             ),
         },
-        identity_headers: Default::default(),
-        set_cookie_guard: Default::default(),
         direct_only: false,
-        forwarded_headers: true,
     });
     hostd_cfg.save_to_file(&cfg_path).unwrap();
     let cfg_bytes_before = std::fs::read(&cfg_path).unwrap();
@@ -5414,10 +5312,10 @@ fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
         ("./sub/./nested", nested.clone()),
     ];
     for (raw, expected) in cases {
-        let target = super::share::infer_publish_target_with_base_dir(raw, None, &tmp)
+        let target = super::share::infer_publish_target_with_base_dir(raw, &tmp)
             .unwrap_or_else(|err| panic!("expected Folder target for {raw:?}, got: {err}"));
         match target {
-            PublishShareTarget::Folder { root_dir, .. } => {
+            PublishShareTarget::Folder { root_dir } => {
                 assert!(root_dir.is_absolute(), "resolved path must be absolute: {root_dir:?}");
                 assert_eq!(root_dir, expected, "unexpected resolved path for {raw:?}");
                 #[cfg(unix)]
@@ -5431,31 +5329,15 @@ fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
         }
     }
 
-    // Folder upstream still rejects `identity_headers` fail-closed.
-    assert!(
-        crate::ops::validate_identity_headers_for_upstream(
-            &hogman_hostd::config::UpstreamTarget::StaticFolder {
-                root_dir: myfolder.clone(),
-                allow_directory_listing: true,
-                download_only: false,
-                trusted_site: false,
-            },
-            true,
-            false,
-        )
-        .is_err(),
-        "folder share with identity_headers must fail closed"
-    );
-
     // Interior NUL fails closed.
     assert!(
-        super::share::infer_publish_target_with_base_dir("./bad\0dir", None, &tmp).is_err(),
+        super::share::infer_publish_target_with_base_dir("./bad\0dir", &tmp).is_err(),
         "interior NUL must fail closed"
     );
 
     // 2. Parent directory `..` traversal fails closed before joining on all platforms.
     for traversal in ["..", "../sibling", "./a/../b", "/tmp/a/../b", r"..\sibling"] {
-        let err = super::share::infer_publish_target_with_base_dir(traversal, None, &tmp)
+        let err = super::share::infer_publish_target_with_base_dir(traversal, &tmp)
             .expect_err(".. traversal must fail closed");
         assert!(
             err.to_string().contains("must not contain '..'"),
@@ -5470,10 +5352,10 @@ fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
         std::os::unix::fs::symlink(&myfolder, &link).unwrap();
         let policy = crate::ops::TargetValidationPolicy::default();
         for raw_link in ["./link-to-dir", "link-to-dir"] {
-            let target = super::share::infer_publish_target_with_base_dir(raw_link, None, &tmp)
+            let target = super::share::infer_publish_target_with_base_dir(raw_link, &tmp)
                 .unwrap_or_else(|err| panic!("symlink {raw_link:?} must reach validate_folder_target, got: {err}"));
             match target {
-                PublishShareTarget::Folder { root_dir, .. } => {
+                PublishShareTarget::Folder { root_dir } => {
                     assert_eq!(
                         root_dir, link,
                         "symlink {raw_link:?} MUST NOT be canonicalized to target directory"
@@ -5491,7 +5373,7 @@ fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
     // 4. Nonexistent explicit paths report `folder '...' does not exist` on both Unix and Windows
     //    without creating any directories.
     for missing in ["missing/dir", "./missing", r"a\b"] {
-        let err = super::share::infer_publish_target_with_base_dir(missing, None, &tmp)
+        let err = super::share::infer_publish_target_with_base_dir(missing, &tmp)
             .expect_err("nonexistent explicit path must fail");
         let expected_msg = format!("folder '{missing}' does not exist");
         assert!(
@@ -5504,7 +5386,7 @@ fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
 
     // 5. Unsupported URL schemes and nonexistent bare tokens still fail with `could not infer share type`.
     for non_folder in ["ftp://host/path", "ws://127.0.0.1:8080/ws", "unknown-token"] {
-        let err = super::share::infer_publish_target_with_base_dir(non_folder, None, &tmp)
+        let err = super::share::infer_publish_target_with_base_dir(non_folder, &tmp)
             .expect_err("non-HTTP URL / unknown token must fail closed");
         assert!(
             err.to_string().contains("could not infer share type"),
@@ -5852,28 +5734,22 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     ));
     std::fs::create_dir_all(&tmp).unwrap();
 
-    // 1. `hogman share --game --direct-only` fails closed in `run_share` with exact message.
-    let cli_game_direct = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        tmp.to_str().unwrap(),
-        "share",
-        "mcsrv",
-        "127.0.0.1:25565",
-        "--game",
-        "tcp",
-        "--direct-only",
-        "--offline",
-    ])
-    .unwrap();
-    let game_err = run_cli(cli_game_direct)
-        .await
-        .expect_err("share --game --direct-only must fail closed");
+    // 1. `hogman share --game` is retired in v0.2.15 and rejected cleanly by clap.
     assert!(
-        game_err
-            .to_string()
-            .contains("game shares are already direct-only"),
-        "unexpected --game --direct-only error: {game_err}"
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            tmp.to_str().unwrap(),
+            "share",
+            "mcsrv",
+            "127.0.0.1:25565",
+            "--game",
+            "tcp",
+            "--direct-only",
+            "--offline",
+        ])
+        .is_err(),
+        "retired `share --game` flag must be rejected by clap"
     );
 
     // 2. Initialize an offline hosting pen.
@@ -5980,7 +5856,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     }
     store.save_pen_authority_log(&state).unwrap();
 
-    // Publish two local web shares (one direct_only=true, one direct_only=false) and one local game share.
+    // Publish two local web shares (one direct_only=true, one direct_only=false).
     let out_direct = publish_host_share(
         &mut store,
         &kc,
@@ -5991,14 +5867,8 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
             slug: "movies".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8096".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: Some("Movies".to_owned()),
             direct_only: true,
             shares_file_override: None,
             pid_file_override: None,
@@ -6021,14 +5891,8 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
             slug: "notes".to_owned(),
             target: PublishShareTarget::Web {
                 url: "http://127.0.0.1:8097".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: None,
             direct_only: false,
             shares_file_override: None,
             pid_file_override: None,
@@ -6040,31 +5904,6 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     .await
     .unwrap();
     assert!(!out_normal.direct_only);
-
-    let _out_game = publish_host_share(
-        &mut store,
-        &kc,
-        PublishHostShareRequest {
-            pen_target: PenTarget {
-                pen_slug: "lab".to_owned(),
-            },
-            slug: "mcsrv".to_owned(),
-            target: PublishShareTarget::Game {
-                proto: hogman_dag::GameProtocol::Tcp,
-                backend_addr: "127.0.0.1:25565".to_owned(),
-                default_port: Some(25565),
-            },
-            display_name: None,
-            direct_only: false,
-            shares_file_override: None,
-            pid_file_override: None,
-            forbidden_self_ports: Vec::new(),
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .unwrap();
 
     // Verify `shares.json` persisted `direct_only: true` for `movies` and `false` for `notes`.
     let shares_path = default_shares_file_path(&tmp, &gid);
@@ -6164,10 +6003,6 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     let notes_row = find_row("notes");
     assert_eq!(notes_row["local_owned"], true);
     assert_eq!(notes_row["direct_only"], false);
-
-    let game_row = find_row("mcsrv");
-    assert_eq!(game_row["local_owned"], true);
-    assert_eq!(game_row["direct_only"], true);
 
     let remote_row = find_row("remapp");
     assert_eq!(remote_row["local_owned"], false);
@@ -6325,10 +6160,10 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
             .collect()
     };
 
-    // Exact visible flag counts locked at <= 3 with ZERO carve-outs!
+    // Exact visible flag counts locked at <= 3 with ZERO new carve-outs!
     assert_eq!(
         count_visible_opts(root.find_subcommand("share").unwrap()),
-        vec!["pen", "game", "direct_only"]
+        vec!["pen", "direct_only"]
     );
     assert_eq!(
         count_visible_opts(root.find_subcommand("unshare").unwrap()),
@@ -6336,7 +6171,7 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
     );
     assert_eq!(
         count_visible_opts(root.find_subcommand("listen").unwrap()),
-        vec!["pen", "allow_peers"]
+        vec!["allow", "proto", "pen"]
     );
     assert_eq!(
         count_visible_opts(
@@ -6348,17 +6183,44 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
         vec!["pen"]
     );
     assert_eq!(
-        count_visible_opts(root.find_subcommand("dial").unwrap()),
-        vec!["pen", "peer", "bind"]
+        count_visible_opts(
+            root.find_subcommand("listen")
+                .unwrap()
+                .find_subcommand("remove")
+                .unwrap()
+        ),
+        vec!["pen"]
+    );
+    assert_eq!(
+        count_visible_opts(root.find_subcommand("connect").unwrap()),
+        vec!["pen", "port", "stdio"]
     );
     assert_eq!(
         count_visible_opts(
-            root.find_subcommand("dial")
+            root.find_subcommand("connect")
                 .unwrap()
                 .find_subcommand("list")
                 .unwrap()
         ),
         vec!["pen"]
+    );
+    assert_eq!(
+        count_visible_opts(
+            root.find_subcommand("connect")
+                .unwrap()
+                .find_subcommand("remove")
+                .unwrap()
+        ),
+        vec!["pen"]
+    );
+    assert_eq!(
+        count_visible_opts(
+            root.find_subcommand("connect")
+                .unwrap()
+                .find_subcommand("trust")
+                .unwrap()
+        ),
+        vec!["peer", "pen"]
     );
     assert_eq!(
         count_visible_opts(root.find_subcommand("apply").unwrap()),
@@ -6377,15 +6239,15 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
     for (sub, expected) in [
         (
             "share",
-            "For persistent config and advanced options (download-only, identity headers, trusted sites, policies), use hogman.toml + hogman apply",
+            "For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply.",
         ),
         (
             "listen",
-            "For persistent listeners and advanced options (HTTP identity, relay fallback, sensitive ports, limits), use hogman.toml + hogman apply",
+            "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply",
         ),
         (
-            "dial",
-            "For persistent dials and advanced options (HTTP mode, relay fallback), use hogman.toml + hogman apply",
+            "connect",
+            "For persistent background connects and Unix socket binds, use hogman.toml + hogman apply",
         ),
     ] {
         let help = root
@@ -6399,7 +6261,7 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
         );
     }
 
-    // `hogman listen list` and `hogman dial list` work with optional `--pen` and global `--json`.
+    // `hogman listen list` and `hogman connect list` work with optional `--pen` and global `--json`.
     match Cli::try_parse_from(["hogman", "listen", "list", "--pen", "lab", "--json"])
         .unwrap()
         .command
@@ -6410,14 +6272,14 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
         }) => assert_eq!(pen.as_deref(), Some("lab")),
         other => panic!("unexpected listen list parse: {other:?}"),
     }
-    match Cli::try_parse_from(["hogman", "dial", "list", "--pen", "lab", "--json"])
+    match Cli::try_parse_from(["hogman", "connect", "list", "--pen", "lab", "--json"])
         .unwrap()
         .command
     {
-        Commands::Dial(DialArgs {
-            action: Some(DialCommand::List { pen }),
+        Commands::Connect(ConnectArgs {
+            action: Some(ConnectCommand::List { pen }),
             ..
         }) => assert_eq!(pen.as_deref(), Some("lab")),
-        other => panic!("unexpected dial list parse: {other:?}"),
+        other => panic!("unexpected connect list parse: {other:?}"),
     }
 }

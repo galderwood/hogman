@@ -15,6 +15,63 @@
 //!      `active_sessions` when `apply_log_entry` runs, so it is GUARANTEED to be cancelled!
 //!    - No concurrent kick can EVER race past registration.
 
+use std::collections::HashSet;
+
+use hogman_dag::Ed25519PublicKey;
+
+/// Peer authorization policy for a hosted TCP (`ALPN_STREAM`) or UDP/TCP+UDP (`ALPN_GAME`)
+/// listener.
+///
+/// Hard security invariants (enforced across CLI, manifest validation, `streams.json`,
+/// `stream_host.rs`, and `game_host.rs`):
+/// - [`AllowedPeers::AllPenMembers`] is unconditionally forbidden on `< 1024` / D-92 sensitive
+///   ports and whenever `http_identity == true`.
+/// - [`AllowedPeers::Explicit`] is default-deny and must contain `1..=128` valid Ed25519 keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedPeers {
+    /// Every active, non-revoked Layer-0 pen member (verified by `AclController`).
+    AllPenMembers,
+    /// Default-deny explicit set of verified Layer-0 Ed25519 device public keys.
+    Explicit(HashSet<Ed25519PublicKey>),
+}
+
+impl AllowedPeers {
+    /// Returns `true` iff `peer` is permitted by this listener's allowlist (always evaluated
+    /// strictly AFTER `AclController` verifies active, non-revoked Layer-0 pen membership).
+    pub fn permits(&self, peer: &Ed25519PublicKey) -> bool {
+        match self {
+            Self::AllPenMembers => true,
+            Self::Explicit(set) => set.contains(peer),
+        }
+    }
+
+    /// Returns `true` iff this listener authorizes all active Layer-0 pen members.
+    pub const fn is_all(&self) -> bool {
+        matches!(self, Self::AllPenMembers)
+    }
+
+    /// Returns the explicit allowlist set, or `None` when [`Self::AllPenMembers`].
+    pub fn explicit_peers(&self) -> Option<&HashSet<Ed25519PublicKey>> {
+        match self {
+            Self::AllPenMembers => None,
+            Self::Explicit(set) => Some(set),
+        }
+    }
+
+    /// Returns deterministically sorted explicit peer public keys (empty when
+    /// [`Self::AllPenMembers`]).
+    pub fn sorted_explicit_peers(&self) -> Vec<Ed25519PublicKey> {
+        match self {
+            Self::AllPenMembers => Vec::new(),
+            Self::Explicit(set) => {
+                let mut peers: Vec<Ed25519PublicKey> = set.iter().copied().collect();
+                peers.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                peers
+            }
+        }
+    }
+}
+
 mod apply;
 mod bootstrap;
 mod controller;

@@ -10,9 +10,9 @@ use crate::game_client::GameProtocol;
 
 use super::DEFAULT_PEN_APEX;
 
-const SHARE_AFTER_HELP: &str = "For persistent config and advanced options (download-only, identity headers, trusted sites, policies), use hogman.toml + hogman apply";
-const LISTEN_AFTER_HELP: &str = "For persistent listeners and advanced options (HTTP identity, relay fallback, sensitive ports, limits), use hogman.toml + hogman apply";
-const DIAL_AFTER_HELP: &str = "For persistent dials and advanced options (HTTP mode, relay fallback), use hogman.toml + hogman apply";
+const SHARE_AFTER_HELP: &str = "For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
+const LISTEN_AFTER_HELP: &str = "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply";
+const CONNECT_AFTER_HELP: &str = "For persistent background connects and Unix socket binds, use hogman.toml + hogman apply";
 
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
@@ -286,7 +286,7 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Publish a local web/folder/game share (`hogman share <name> <target>`), list shares (`hogman share list`), or assign a share slug (`hogman share assign`).
+    /// Publish a local web or folder HTTPS share (`hogman share <name> <target>`), list shares (`hogman share list`), or assign a share slug (`hogman share assign`).
     Share(ShareArgs),
 
     /// Remove a local host share from `shares.json` and publish updated `SignedHostShares`.
@@ -310,21 +310,13 @@ pub enum Commands {
         action: HostdCommand,
     },
 
-    /// Connect to a Direct-Only `ALPN_GAME` port share (0 game bytes relayed).
-    Game {
-        #[command(subcommand)]
-        action: GameCommand,
-    },
-
-    /// Expose a local loopback TCP port or Unix socket over ephemeral direct-only `ALPN_STREAM`
-    /// (requires `is_host=true` on this device; only the pen owner can enable hosting with
-    /// `hogman server enable`), or list listeners (`hogman listen list`).
+    /// Expose a local loopback TCP, UDP, or TCP+UDP service over your pen (persisted by default;
+    /// pass `--temp` for a foreground ephemeral listener), or list/remove listeners.
     Listen(ListenArgs),
 
-    /// Dial a remote peer's direct-only `ALPN_STREAM` service (remote listener must have hosting
-    /// enabled with `is_host=true`; ephemeral stdio pipe or local `--bind` forwarder), or list
-    /// dials (`hogman dial list`).
-    Dial(DialArgs),
+    /// Connect to a remote peer's TCP, UDP, or TCP+UDP listener (binds a local loopback port by
+    /// default; pass `--stdio` for raw TCP piping), or manage connects and TOFU host trust pins.
+    Connect(ConnectArgs),
 
     /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
     ///
@@ -400,10 +392,10 @@ pub enum Commands {
         refresh_secs: Option<u64>,
     },
 
-    /// Reconcile local shares, persistent listeners, and persistent dials from a declarative `hogman.toml`.
+    /// Reconcile local shares, persistent listeners, and persistent connects from a declarative `hogman.toml`.
     Apply(ApplyArgs),
 
-    /// Export this machine's local shares, persistent listeners, and persistent dials as `hogman.toml` (read-only, zero network, secret-free).
+    /// Export this machine's local shares, persistent listeners, and persistent connects as `hogman.toml` (read-only, zero network, secret-free).
     Export(ExportArgs),
 
     /// Send a file or folder directly peer-to-peer to another device in your pen (direct UDP only, zero relay bytes).
@@ -526,7 +518,7 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Remove unlisted shares, persistent listeners, and persistent dials in targeted pen(s) only.
+    /// Remove unlisted shares, persistent listeners, and persistent connects in targeted pen(s) only.
     #[arg(long)]
     pub prune: bool,
 
@@ -534,7 +526,7 @@ pub struct ApplyArgs {
     #[arg(long, hide = true)]
     pub yes: bool,
 
-    /// Authorize newly introduced or retargeted security elevations (`trusted_site`, `allow_lan_identity_headers`, `allow_sensitive_port`, `allow_loopback_identity_headers`).
+    /// Authorize newly introduced or retargeted security elevations (sensitive-port listeners, loopback `http_identity`, or `accept_incoming_sends` on an owner-vault machine).
     #[arg(long, hide = true)]
     pub allow_unsafe: bool,
 
@@ -1094,7 +1086,8 @@ pub enum MemberCommand {
     },
 }
 
-/// Arguments for `hogman listen <service> <target> --allow-peer <peer>` or `hogman listen list`.
+/// Arguments for `hogman listen <name> <target> --allow <all|@handle/device|64-hex> [--proto tcp|udp|tcp_udp] [--pen <slug>]`,
+/// `hogman listen list`, or `hogman listen remove <name>`.
 #[derive(Debug, Args)]
 #[command(
     args_conflicts_with_subcommands = true,
@@ -1105,73 +1098,133 @@ pub struct ListenArgs {
     #[command(subcommand)]
     pub action: Option<ListenCommand>,
 
-    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-    #[arg(long)]
-    pub pen: Option<String>,
-
     /// Service slug (`3..=20` lowercase ASCII `[a-z0-9-]`, no `--`, not reserved).
     #[arg(required = true)]
     pub service: Option<String>,
 
-    /// Local target to expose (`127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`).
+    /// Local loopback target (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
     #[arg(required = true)]
     pub target: Option<String>,
 
-    /// Allowed remote peer(s): 64-hex `peer_id` or `@handle/device` (required, repeatable).
-    #[arg(long = "allow-peer", required = true, value_name = "PEER")]
-    pub allow_peers: Vec<String>,
+    /// Allowed remote peer(s): `all`, `@handle/device`, or 64-hex `peer_id` (required, repeatable).
+    #[arg(long = "allow", required = true, value_name = "PEER_OR_ALL")]
+    pub allow: Vec<String>,
+
+    /// Listener transport protocol (`tcp` default, `udp`, or `tcp_udp`).
+    #[arg(long, value_enum, default_value_t = CliGameProto::Tcp)]
+    pub proto: CliGameProto,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+
+    /// Run as a foreground temporary listener tethered to this process (do not write streams.json or advertise).
+    #[arg(long, hide = true)]
+    pub temp: bool,
+
+    /// Persist locally to `streams.json` without uploading `SignedHostShares` to `hogman-registry`.
+    #[arg(long, hide = true, conflicts_with = "temp")]
+    pub offline: bool,
 }
 
 /// Subcommands for `hogman listen`.
 #[derive(Debug, Subcommand)]
 pub enum ListenCommand {
-    /// List persistent and active ephemeral `ALPN_STREAM` listeners.
+    /// List persistent and active ephemeral TCP / UDP / TCP+UDP listeners.
     List {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
     },
+
+    /// Remove a persistent listener from `streams.json` and reload the daemon.
+    Remove {
+        /// Listener service slug to remove.
+        name: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Update local `streams.json` without uploading `SignedHostShares` to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
 }
 
-/// Arguments for `hogman dial <service> [--peer <peer>] [--bind <addr|sock>]` or `hogman dial list`.
+/// Arguments for `hogman connect <name> [--pen <slug>] [--port <local_port>] [--stdio]`,
+/// `hogman connect list`, `hogman connect remove <name>`, or `hogman connect trust <name> --peer <64-hex>`.
 #[derive(Debug, Args)]
 #[command(
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true,
-    after_help = DIAL_AFTER_HELP
+    after_help = CONNECT_AFTER_HELP
 )]
-pub struct DialArgs {
+pub struct ConnectArgs {
     #[command(subcommand)]
-    pub action: Option<DialCommand>,
+    pub action: Option<ConnectCommand>,
+
+    /// Remote listener service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
+    #[arg(required = true)]
+    pub service: Option<String>,
 
     /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
     #[arg(long)]
     pub pen: Option<String>,
 
-    /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
-    #[arg(required = true)]
-    pub service: Option<String>,
+    /// Explicit local loopback (`127.0.0.1`) port (`1024..=65535`, non-denylist).
+    #[arg(long, value_name = "PORT", conflicts_with = "stdio")]
+    pub port: Option<u16>,
 
-    /// Remote host peer (`is_host=true`): 64-hex `peer_id` or `@handle/device`.
-    /// Optional when exactly one active non-self host advertises `<SERVICE>` in
-    /// `SignedHostShares` (fails closed on 0 or >= 2 matches; production/automated dials
-    /// should pass `--peer` explicitly).
-    #[arg(long, value_name = "PEER")]
+    /// Bridge stdin/stdout directly to a single TCP stream (for ProxyCommand/scripts; TCP listeners only).
+    #[arg(long, conflicts_with = "port")]
+    pub stdio: bool,
+
+    /// Explicit remote host override (`@handle/device` or 64-hex `peer_id`; for unadvertised `--temp` listeners or disambiguation).
+    #[arg(long, hide = true, value_name = "PEER")]
     pub peer: Option<String>,
 
-    /// Bind a hardened local forwarder (`127.0.0.1:0`, `127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`) instead of bridging stdio.
-    #[arg(long, value_name = "ADDR_OR_SOCK")]
-    pub bind: Option<String>,
+    /// Explicit direct peer endpoint address hint(s) (`<ip>:<port>`) for direct-only LAN/test dialing without a relay.
+    #[arg(long = "addr", hide = true, value_name = "IP:PORT")]
+    pub direct_addrs: Vec<SocketAddr>,
 }
 
-/// Subcommands for `hogman dial`.
+/// Subcommands for `hogman connect`.
 #[derive(Debug, Subcommand)]
-pub enum DialCommand {
-    /// List persistent and active daemon-proxied ephemeral `ALPN_STREAM` dials.
+pub enum ConnectCommand {
+    /// List persistent connects (from `connects.json`) and live foreground connect sessions.
     List {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
+    },
+
+    /// Remove a persistent connect from `connects.json` and tear down its daemon forwarder.
+    Remove {
+        /// Persistent connect name to remove.
+        name: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
+    /// Update the local TOFU host trust pin for a listener after verifying a host change.
+    Trust {
+        /// Listener service slug to pin.
+        name: String,
+
+        /// Exact 64-hex Ed25519 peer public key of the active host to trust.
+        #[arg(long, value_name = "64_HEX_PEER")]
+        peer: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Confirm trust pin update non-interactively (required when not attached to a TTY).
+        #[arg(short = 'y', long, hide = true)]
+        yes: bool,
     },
 }
 
@@ -1185,19 +1238,14 @@ pub struct ShareArgs {
     /// Share slug (`3..=20` lowercase RFC 1123 chars, no `--`).
     pub name: Option<String>,
 
-    /// Local target to share (`http(s)://...`, `host:port`, existing directory path, or
-    /// `<ip>:<port>` / `localhost:<port>` with `--game`).
+    /// Local target to share (`http(s)://...`, `host:port`, or existing directory path).
     pub target: Option<String>,
 
     /// Pen target (`<pen>`).
     #[arg(long)]
     pub pen: Option<String>,
 
-    /// Publish as a Direct-Only `ALPN_GAME` port share (`tcp`, `udp`, or `tcp_udp`).
-    #[arg(long, value_enum)]
-    pub game: Option<CliGameProto>,
-
-    /// Require a direct peer-to-peer UDP path for this web or folder share (refuse relay fallback with HTTP 503; host-local only; rejected with `--game`).
+    /// Require a direct peer-to-peer UDP path for this web or folder share (refuse relay fallback with HTTP 503; host-local only).
     ///
     /// Privacy note: Direct paths reveal each side's public IP and UDP port. Hogman already tries a direct path on every share; `direct_only` only refuses to fall back to a relay when that fails.
     #[arg(long)]
@@ -1547,47 +1595,6 @@ pub enum HostdCommand {
         /// Validate, sign, and update local state pins without uploading `SignedHostShares` to `hogman-registry`.
         #[arg(long)]
         offline: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum GameCommand {
-    /// Connect a local loopback TCP/UDP game port to a remote peer strictly over Direct-Only `ALPN_GAME`.
-    Connect {
-        /// Pen target (`<pen>`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Verified game share slug from `SignedHostShares` / `DirectorySnapshot` (resolves host, FQDN, protocol, and advisory default port).
-        share_name: Option<String>,
-
-        /// Explicit target game share FQDN override (required if `share_name` is omitted).
-        #[arg(long, hide = true)]
-        share_fqdn: Option<String>,
-
-        /// Explicit remote host Ed25519 peer public key (64 hex chars; required if `share_name` is omitted).
-        #[arg(long, hide = true)]
-        peer: Option<String>,
-
-        /// Direct IP:port hint for the remote game host.
-        #[arg(long = "addr", hide = true)]
-        direct_addrs: Vec<SocketAddr>,
-
-        /// Explicit local loopback (`127.0.0.1`) TCP port (`0` uses advisory default_port or ephemeral).
-        #[arg(long, default_value_t = 0, hide = true)]
-        local_tcp_port: u16,
-
-        /// Explicit local loopback (`127.0.0.1`) UDP port (`0` uses advisory default_port or ephemeral).
-        #[arg(long, default_value_t = 0, hide = true)]
-        local_udp_port: u16,
-
-        /// Optional explicit loopback UDP client address to lock game replies to.
-        #[arg(long, hide = true)]
-        client_addr: Option<SocketAddr>,
-
-        /// Protocol(s) to tunnel locally (defaults to share's declared protocol, or `tcp_udp` when connecting explicitly).
-        #[arg(long, value_enum)]
-        proto: Option<CliGameProto>,
     },
 }
 

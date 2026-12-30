@@ -12,8 +12,8 @@ mod api_dial_adapter;
 mod api_pobox;
 mod api_server;
 mod autorenew;
+mod connects;
 mod developer_api_config;
-mod dials;
 mod events;
 mod hosting;
 mod inbound_router;
@@ -74,12 +74,13 @@ pub use developer_api_config::{
     MAX_DEVELOPER_API_CONFIG_BYTES, PenAllowMatch, developer_api_config_path,
     load_developer_api_config,
 };
-pub use dials::{
-    DIAL_BACKOFF_INITIAL, DIAL_BACKOFF_MAX, DIAL_BIND_ERROR_RETRY_INTERVAL,
-    DIAL_IDLE_CONN_CLOSE_AFTER, DIAL_SLEEP_WAKE_JUMP_THRESHOLD, DIAL_STATE_MIN_EMIT_INTERVAL,
-    DialBindTarget, DialEventDamper, DialListEntry, EphemeralDialEntry, LOCAL_DIALS_FILE_VERSION,
-    LocalDialSpec, LocalDialsFile, MAX_LOCAL_DIALS_FILE_BYTES, MAX_PERSISTENT_DIALS_PER_PEN,
-    MAX_PERSISTENT_DIALS_TOTAL, SleepWakeDetector, ValidatedDialSpec, default_dials_file_path,
+pub use connects::{
+    CONNECT_BACKOFF_INITIAL, CONNECT_BACKOFF_MAX, CONNECT_BIND_ERROR_RETRY_INTERVAL,
+    CONNECT_IDLE_CONN_CLOSE_AFTER, CONNECT_SLEEP_WAKE_JUMP_THRESHOLD,
+    CONNECT_STATE_MIN_EMIT_INTERVAL, ConnectBindTarget, ConnectEventDamper, ConnectListEntry,
+    EphemeralConnectEntry, LOCAL_CONNECTS_FILE_VERSION, LocalConnectSpec, LocalConnectsFile,
+    MAX_LOCAL_CONNECTS_FILE_BYTES, MAX_PERSISTENT_CONNECTS_PER_PEN, MAX_PERSISTENT_CONNECTS_TOTAL,
+    SleepWakeDetector, ValidatedConnectSpec, default_connects_file_path,
 };
 pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_directory_etag};
 pub use ipc::{
@@ -94,11 +95,12 @@ pub use ipc::{
     MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry, connect_game_via_daemon_ipc,
     connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
     connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
-    list_dials_via_daemon_ipc, list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc,
+    list_connects_via_daemon_ipc, list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc,
     receive_accept_via_daemon_ipc, receive_clean_via_daemon_ipc, receive_decline_via_daemon_ipc,
     receive_list_via_daemon_ipc, receive_listen_via_daemon_ipc, receive_set_enabled_via_daemon_ipc,
-    reload_dials_via_daemon_ipc, reload_pen_config_via_daemon_ipc, reload_streams_via_daemon_ipc,
-    start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc, validate_pen_config_via_daemon_ipc,
+    reload_connects_via_daemon_ipc, reload_pen_config_via_daemon_ipc,
+    reload_streams_via_daemon_ipc, start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+    validate_pen_config_via_daemon_ipc,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use inbound_router::{

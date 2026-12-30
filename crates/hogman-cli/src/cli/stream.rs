@@ -1,16 +1,21 @@
-//! CLI handlers and shared peer/target resolution for ephemeral direct-only `ALPN_STREAM` tunnels:
-//! - `hogman listen [--pen <slug>] <service> <target> --allow-peer <peer> [...]`
+//! CLI handlers and shared peer/target resolution for unified tunneling:
+//! - `hogman listen <name> <target> --allow <all|@handle/device|64-hex> [--proto tcp|udp|tcp_udp] [--pen <slug>]`
 //! - `hogman listen list [--pen <slug>] [--json]`
-//! - `hogman dial [--pen <slug>] <service> [--peer <peer>] [--bind <127.0.0.1:0 | /path.sock>] [--json]`
-//! - `hogman dial list [--pen <slug>] [--json]`
+//! - `hogman listen remove <name> [--pen <slug>] [--json]`
+//! - `hogman connect <name> [--pen <slug>] [--port <local_port>] [--stdio] [--json]`
+//! - `hogman connect list [--pen <slug>] [--json]`
+//! - `hogman connect remove <name> [--pen <slug>] [--json]`
+//! - `hogman connect trust <name> --peer <64-hex> [--pen <slug>] [--json]`
 //!
-//! Persistent listeners/dials and advanced options (`http_identity`, `allow_relay`,
-//! `allow_sensitive_port`, HTTP dial mode, concurrency/body limits, request logging) are
-//! configured declaratively via `hogman.toml` + `hogman apply`.
+//! Sensitive ports (`< 1024` or D-92 denylist), `direct_only = false` (relay fallback),
+//! `http_identity = true`, Unix domain sockets, and persistent `connects` are configured
+//! declaratively via `hogman.toml` + `hogman apply`.
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::io::{self, IsTerminal, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,12 +27,15 @@ use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519PublicKey, format_device_name_for_render,
     normalize_member_handle, sanitize_device_name_for_render,
 };
+use hogman_hostd::acl::AllowedPeers;
+use hogman_hostd::config::LocalAllowedPeers;
 use hogman_hostd::ssrf::unmap_ip;
+use hogman_net::target_validation::is_denied_game_port;
 
 use crate::ops::device_name_matches_query;
 
-use super::args::{DialArgs, DialCommand, ListenArgs, ListenCommand};
 use super::CliContext;
+use super::args::{ConnectArgs, ConnectCommand, ListenArgs, ListenCommand};
 use super::terminal::sanitize_cli_display;
 
 /// Parsed loopback TCP or absolutized Unix domain socket endpoint argument.
@@ -69,12 +77,30 @@ fn short_fingerprint(pk: &Ed25519PublicKey) -> String {
     format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
 }
 
-/// Resolves a CLI `--allow-peer` / `--peer` argument strictly against verified Layer-0
+fn format_short_peer_label(
+    directory: Option<&DirectorySnapshot>,
+    pk: &Ed25519PublicKey,
+) -> String {
+    let fp = short_fingerprint(pk);
+    match directory.and_then(|d| d.members.get(pk)) {
+        Some(profile) => format!(
+            "@{}/{} [{}]",
+            sanitize_cli_display(&sanitize_device_name_for_render(&profile.handle)),
+            sanitize_cli_display(&format_device_name_for_render(&profile.device_name, pk)),
+            fp
+        ),
+        None => format!("[{fp}]"),
+    }
+}
+
+/// Resolves a CLI `--allow` / `--peer` argument strictly against verified Layer-0
 /// `state.active_devices()` and decrypted `DirectorySnapshot`:
 /// - Accepts a 64-hex `Ed25519PublicKey` (verified active in `state`; if `require_host`,
 ///   verified `state.is_host_active`).
 /// - Accepts `@handle/device` or `handle/device` (strips optional single leading `@`, splits
 ///   on first `/`, matches `normalize_member_handle` + `device_name_matches_query`).
+/// - Fails closed on bare `@handle` (without `/device`), listing every active device under
+///   that handle so the caller can pick an exact `@handle/device`.
 /// - Fails closed on ambiguity, listing every matching active device's `[XXXX-XXXX]`
 ///   short fingerprint AND full 64-hex `peer_id` so the user can disambiguate cleanly.
 pub fn resolve_stream_peer_arg(
@@ -118,6 +144,45 @@ pub fn resolve_stream_peer_arg(
     // 2. `@handle/device` or `handle/device`.
     let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let Some((raw_handle, raw_device)) = stripped.split_once('/') else {
+        // Bare handle guard (§1.1.1): never silently expand `@alice` to all of Alice's devices;
+        // list every active device under `@alice` so the user can specify `@alice/<device>`.
+        if let Ok(norm_handle) = normalize_member_handle(stripped)
+            && let Some(dir) = directory
+        {
+            let mut active_devs: Vec<(String, String, bool)> = state
+                .active_devices()
+                .iter()
+                .filter_map(|(pk, dev_rec)| {
+                    let profile = dir.members.get(pk)?;
+                    if normalize_member_handle(&profile.handle).ok().as_deref()
+                        != Some(norm_handle.as_str())
+                    {
+                        return None;
+                    }
+                    let dev_name = format_device_name_for_render(&profile.device_name, pk);
+                    let is_host = dev_rec.is_host && state.is_host_active(pk);
+                    Some((dev_name, short_fingerprint(pk), is_host))
+                })
+                .collect();
+            active_devs.sort();
+            if !active_devs.is_empty() {
+                let mut listing = String::new();
+                for (dev_name, fp, is_host) in &active_devs {
+                    let host_tag = if *is_host { " (SERVER)" } else { "" };
+                    listing.push_str(&format!(
+                        "\n  - @{}/{} [{}]{host_tag}",
+                        sanitize_cli_display(&norm_handle),
+                        sanitize_cli_display(dev_name),
+                        fp
+                    ));
+                }
+                bail!(
+                    "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device.\nActive devices for @{}:{listing}",
+                    sanitize_cli_display(trimmed),
+                    sanitize_cli_display(&norm_handle),
+                );
+            }
+        }
         bail!(
             "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device",
             sanitize_cli_display(trimmed)
@@ -214,106 +279,71 @@ pub fn resolve_stream_peer_arg(
     }
 }
 
-/// Resolves the target remote host for `hogman dial <service>` when `--peer` is omitted (`RT-9`).
-///
-/// Queries [`crate::ops::resolve_effective_stream_services`] excluding `self`
-/// (`host_peer_id != rec.device_pubkey`):
-/// - **0 matches:** fails closed with guidance to pass `--peer <peer>`.
-/// - **1 unique match:** returns that host's verified [`ResolvedStreamPeer`].
-/// - **>= 2 matches:** fails closed on ambiguity, listing each competing
-///   `@handle/device (<12-hex>)` host and requiring explicit `--peer`.
-///
-/// Discovery hints (`http_identity`, `allow_relay`) are strictly display-only and NEVER
-/// auto-enable HTTP dial mode or relay fallback.
-/// Formats a sanitized stderr notice identifying the host auto-resolved from
-/// `SignedHostShares` discovery when `hogman dial <service>` is invoked without `--peer`
-/// (`#5890`). Always emitted on stderr (never stdout) so `--json` pipelines stay clean.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn format_auto_resolved_stream_peer_notice(
-    service: &str,
-    peer: &ResolvedStreamPeer,
-) -> String {
-    let target = match (&peer.handle, &peer.device_name) {
-        (Some(handle), Some(dev)) => format!(
-            "@{}/{} [{}]",
-            sanitize_cli_display(handle),
-            sanitize_cli_display(dev),
-            sanitize_cli_display(&peer.short_fingerprint),
-        ),
-        (Some(handle), None) => format!(
-            "@{} [{}]",
-            sanitize_cli_display(handle),
-            sanitize_cli_display(&peer.short_fingerprint),
-        ),
-        _ => format!("[{}]", sanitize_cli_display(&peer.short_fingerprint)),
-    };
-    format!(
-        "Resolved stream '{}' -> {} (pin --peer for sensitive services)",
-        sanitize_cli_display(service),
-        target,
-    )
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn resolve_stream_dial_peer_from_discovery(
-    state: &AuthorityState,
-    rec: &crate::state::PenClientRecord,
-    service: &str,
-) -> anyhow::Result<ResolvedStreamPeer> {
-    let matches: Vec<crate::ops::ResolvedStreamService> =
-        crate::ops::resolve_effective_stream_services(state, rec)
-            .into_iter()
-            .filter(|s| s.slug == service && s.host_peer_id != rec.device_pubkey)
-            .collect();
-
-    match matches.len() {
-        0 => bail!(
-            "no active host advertises stream '{}' in pen '{}'; pass --peer <peer> for unadvertised or ephemeral listeners",
-            sanitize_cli_display(service),
-            sanitize_cli_display(&rec.pen_slug),
-        ),
-        1 => {
-            let svc = &matches[0];
-            Ok(ResolvedStreamPeer {
-                peer_id: svc.host_peer_id,
-                handle: svc
-                    .host_handle
-                    .as_deref()
-                    .map(sanitize_device_name_for_render),
-                device_name: svc
-                    .host_device_name
-                    .as_deref()
-                    .map(|d| format_device_name_for_render(d, &svc.host_peer_id)),
-                is_host: true,
-                short_fingerprint: short_fingerprint(&svc.host_peer_id),
-            })
-        }
-        n => {
-            let mut lines = String::new();
-            for svc in &matches {
-                let hex = svc.host_peer_id.to_hex();
-                let prefix12 = &hex[..12];
-                let label = match (&svc.host_handle, &svc.host_device_name) {
-                    (Some(h), Some(d)) => format!(
-                        "@{}/{} ({prefix12}) peer_id={hex}",
-                        sanitize_cli_display(&sanitize_device_name_for_render(h)),
-                        sanitize_cli_display(&format_device_name_for_render(d, &svc.host_peer_id)),
-                    ),
-                    _ => format!("({prefix12}) peer_id={hex}"),
-                };
-                lines.push_str(&format!("\n  - {label}"));
-            }
-            bail!(
-                "multiple active hosts ({n}) advertise stream '{}' in pen '{}':{lines}\npass --peer <peer> to disambiguate",
-                sanitize_cli_display(service),
-                sanitize_cli_display(&rec.pen_slug),
-            );
-        }
+/// Parses the `<target>` argument for `hogman listen` CLI (`§1.1.1`):
+/// - Accepts `127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>` (normalized to `127.0.0.1:<port>`).
+/// - Rejects port 0, bare `:port`, non-loopback LAN IPs, and Unix socket paths (directing Unix
+///   socket listeners to `hogman.toml` + `hogman apply`).
+pub fn parse_listen_cli_tcp_target(raw: &str) -> anyhow::Result<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!(
+            "invalid listener target: expected 127.0.0.1:<port>, [::1]:<port>, or localhost:<port>"
+        );
     }
+
+    if trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.ends_with(".sock")
+    {
+        bail!(
+            "Unix socket listener target '{}' is not supported on the `hogman listen` CLI; configure it under `[pens.<slug>.listeners.<name>]` in `hogman.toml` and run `hogman apply`",
+            sanitize_cli_display(trimmed)
+        );
+    }
+
+    if trimmed.starts_with(':') {
+        bail!(
+            "invalid listener target '{}': bare ':port' is rejected; pass 127.0.0.1:<port>, [::1]:<port>, or localhost:<port>",
+            sanitize_cli_display(trimmed)
+        );
+    }
+
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        let port: u16 = port_str.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid port in listener target '{}': expected 1..=65535",
+                sanitize_cli_display(trimmed)
+            )
+        })?;
+        if port == 0 {
+            bail!("listener target port must be in 1..=65535, got 0");
+        }
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+
+    let addr = trimmed.parse::<SocketAddr>().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid listener target '{}': expected 127.0.0.1:<port>, [::1]:<port>, or localhost:<port>",
+            sanitize_cli_display(trimmed)
+        )
+    })?;
+    let ip = unmap_ip(addr.ip());
+    if !ip.is_loopback() {
+        bail!(
+            "refusing non-loopback listener target {addr}; loopback (127.0.0.1:<port>, [::1]:<port>, or localhost:<port>) ONLY"
+        );
+    }
+    if addr.port() == 0 {
+        bail!("listener target port must be in 1..=65535, got 0");
+    }
+    Ok(SocketAddr::new(ip, addr.port()))
 }
 
-/// Parses a `<target>` (for `hogman listen`) or `--bind` (for `hogman dial`) argument into
-/// either a loopback `SocketAddr` or an absolutized Unix domain socket `PathBuf`.
+/// Parses an endpoint argument into either a loopback `SocketAddr` or an absolutized Unix domain
+/// socket `PathBuf`.
 pub fn parse_stream_endpoint_arg(
     raw: &str,
     allow_port_zero: bool,
@@ -392,10 +422,104 @@ fn normalize_curdir_components(path: &Path) -> PathBuf {
     out
 }
 
+/// Parsed `--allow` policy for `hogman listen`.
+#[derive(Debug, Clone)]
+enum ParsedListenAllow {
+    All,
+    Explicit(Vec<ResolvedStreamPeer>),
+}
+
+fn parse_listen_allow_args(
+    state: &AuthorityState,
+    directory: Option<&DirectorySnapshot>,
+    raw_allows: &[String],
+) -> anyhow::Result<ParsedListenAllow> {
+    if raw_allows.is_empty() {
+        bail!("at least one --allow <all | @handle/device | 64-hex> is required (default-deny)");
+    }
+
+    let mut saw_all = false;
+    let mut explicit_raw: Vec<&str> = Vec::new();
+    for raw in raw_allows {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("all") {
+            saw_all = true;
+            continue;
+        }
+        if trimmed == "*" || trimmed.eq_ignore_ascii_case("pen") {
+            bail!(
+                "invalid --allow value '{}': use `--allow all` for all pen members, or `--allow @handle/device` (or 64-hex peer_id)",
+                sanitize_cli_display(trimmed)
+            );
+        }
+        explicit_raw.push(trimmed);
+    }
+
+    if saw_all {
+        if !explicit_raw.is_empty() {
+            bail!(
+                "`--allow all` cannot be combined with explicit peer selectors; use either `--allow all` alone or explicit `--allow @handle/device` peer(s)"
+            );
+        }
+        return Ok(ParsedListenAllow::All);
+    }
+
+    let mut resolved_peers: Vec<ResolvedStreamPeer> = Vec::with_capacity(explicit_raw.len());
+    let mut seen_pks: HashSet<Ed25519PublicKey> = HashSet::new();
+    for raw_peer in explicit_raw {
+        let resolved = resolve_stream_peer_arg(state, directory, raw_peer, false)?;
+        if seen_pks.insert(resolved.peer_id) {
+            resolved_peers.push(resolved);
+        }
+    }
+    Ok(ParsedListenAllow::Explicit(resolved_peers))
+}
+
 #[derive(Debug, Serialize)]
-struct StreamDialBindJson {
-    addr: String,
+struct StreamConnectBindJson {
+    service: String,
+    proto: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    udp_addr: Option<String>,
     relayed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ListenPersistJson {
+    pen: String,
+    service: String,
+    target: String,
+    proto: String,
+    direct_only: bool,
+    allow: serde_json::Value,
+    registry_synced: bool,
+    connect_command: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ListenRemoveJson {
+    pen: String,
+    service: String,
+    registry_synced: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectRemoveJson {
+    pen: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectTrustJson {
+    pen: String,
+    service: String,
+    peer_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_peer_id: Option<String>,
 }
 
 fn build_standalone_dial_guard(
@@ -499,14 +623,14 @@ struct StreamListenListJson {
 }
 
 #[derive(Debug, Serialize)]
-struct StreamDialListJson {
+struct StreamConnectListJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pen: Option<String>,
     daemon_running: bool,
-    dials: Vec<crate::daemon::DialListEntry>,
+    connects: Vec<crate::daemon::ConnectListEntry>,
 }
 
-fn format_stream_dial_ipc_error(
+fn format_connect_ipc_error(
     ipc_sock: &Path,
     peer_prefix: &str,
     service: &str,
@@ -514,7 +638,7 @@ fn format_stream_dial_ipc_error(
 ) -> anyhow::Error {
     match err {
         crate::daemon::DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
-            "stream dial to peer {peer_prefix} service '{}' failed: {reason}",
+            "connect to peer {peer_prefix} service '{}' failed: {reason}",
             sanitize_cli_display(service)
         ),
         crate::daemon::DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
@@ -531,7 +655,7 @@ fn format_stream_listen_ipc_error(
 ) -> anyhow::Error {
     match err {
         crate::daemon::DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
-            "stream listener registration for service '{}' failed: {reason}",
+            "listener registration for service '{}' failed: {reason}",
             sanitize_cli_display(service)
         ),
         crate::daemon::DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
@@ -614,7 +738,7 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
                 sanitize_cli_display(&ipc_sock.display().to_string())
             );
         }
-        // Daemon is stopped: read persisted `streams.json` entries across matching active pens.
+        // Daemon is stopped: read persisted `streams.json` v2 entries across matching active pens.
         let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
         let mut offline_services = Vec::new();
         for rec in store.list_pens() {
@@ -634,19 +758,22 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
                         .map(|a| a.to_string())
                         .or(spec.target_unix)
                         .unwrap_or_default();
+                    let (allow_all, allowed_peers_count) = match &spec.allowed_peers {
+                        LocalAllowedPeers::All => (true, 0),
+                        LocalAllowedPeers::Explicit(v) => (false, v.len()),
+                    };
                     offline_services.push(StreamServiceListEntry {
                         pen_slug: rec.pen_slug.clone(),
                         group_id: rec.group_id.to_hex(),
                         service: spec.service,
                         target,
+                        proto: spec.proto.as_str().to_owned(),
                         persistent: true,
                         http_identity: spec.http_identity,
-                        allow_relay: spec.allow_relay,
-                        log_requests: spec.log_requests,
-                        allowed_peers_count: spec.allowed_peers.len(),
+                        direct_only: spec.direct_only,
+                        allow_all,
+                        allowed_peers_count,
                         active_streams: 0,
-                        max_concurrent_streams: spec.max_concurrent_streams,
-                        max_streams_per_peer: spec.max_streams_per_peer,
                     });
                 }
             }
@@ -662,7 +789,7 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
             .await
             .map_err(|err| match err {
                 DaemonIpcError::DaemonRejected(reason) => {
-                    anyhow::anyhow!("failed listing stream listeners: {reason}")
+                    anyhow::anyhow!("failed listing listeners: {reason}")
                 }
                 DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
                     "failed querying hogman daemon via '{}': {local_err}",
@@ -686,90 +813,155 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
 
     if services.is_empty() {
         if !daemon_running {
-            println!("No stream listeners configured (hogman daemon is not running).");
+            println!("No listeners configured (hogman daemon is not running).");
         } else {
             match pen_filter_slug {
                 Some(slug) => println!(
-                    "No active stream listeners in pen '{}'.",
+                    "No active listeners in pen '{}'.",
                     sanitize_cli_display(&slug)
                 ),
-                None => println!("No active stream listeners."),
+                None => println!("No active listeners."),
             }
         }
         return Ok(());
     }
 
     if daemon_running {
-        println!("Stream listeners:");
+        println!("Listeners:");
     } else {
-        println!("Persistent stream listeners (hogman daemon is not running):");
+        println!("Persistent listeners (hogman daemon is not running):");
     }
     for entry in &services {
         let kind = if entry.persistent {
             "persistent"
         } else {
-            "ephemeral"
+            "temp"
         };
         let mode = if entry.http_identity {
-            "http-identity"
+            ", http-identity"
         } else {
-            "raw"
+            ""
         };
-        let path = if entry.allow_relay { "relay-ok" } else { "direct" };
-        let log_tag = if entry.log_requests { " log-requests" } else { "" };
+        let peers_desc = if entry.allow_all {
+            "allow=all".to_owned()
+        } else {
+            format!("peers={}", entry.allowed_peers_count)
+        };
         println!(
-            "  {} (pen {}) -> {}  [{kind}, {mode}, {path}{log_tag}, peers={}, streams={}/{} (per-peer max {})]",
+            "  {} (pen {}) -> {}  [proto={}, direct_only={}, {kind}{mode}, {peers_desc}, active={}]",
             sanitize_cli_display(&entry.service),
             sanitize_cli_display(&entry.pen_slug),
             sanitize_cli_display(&entry.target),
-            entry.allowed_peers_count,
+            sanitize_cli_display(&entry.proto),
+            entry.direct_only,
             entry.active_streams,
-            entry.max_concurrent_streams,
-            entry.max_streams_per_peer,
+        );
+    }
+    Ok(())
+}
+
+async fn run_listen_remove(
+    ctx: &CliContext,
+    name: String,
+    pen: Option<String>,
+    offline: bool,
+) -> anyhow::Result<()> {
+    use crate::daemon::{
+        default_ipc_socket_path, is_ipc_endpoint_present, reload_streams_via_daemon_ipc,
+    };
+    use crate::ops::{parse_pen_target, remove_host_stream_service};
+    use crate::state::{ClientStore, open_hot_keychain};
+
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
+    let pen_target = parse_pen_target(&resolved_pen.pen)?;
+    let (rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
+
+    let out = remove_host_stream_service(
+        &mut store,
+        &keychain,
+        &pen_target,
+        &name,
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+
+    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    if is_ipc_endpoint_present(&ipc_sock)
+        && let Err(err) = reload_streams_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex()).await
+    {
+        eprintln!(
+            "Warning: updated streams.json, but daemon reload failed: {}",
+            sanitize_cli_display(&err.to_string())
+        );
+    }
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ListenRemoveJson {
+                pen: out.pen_slug,
+                service: out.service,
+                registry_synced: out.registry_synced,
+            })?
+        );
+    } else {
+        let sync_note = if out.registry_synced { "" } else { " (offline)" };
+        println!(
+            "Removed listener '{}' from pen '{}'{sync_note}.",
+            sanitize_cli_display(&out.service),
+            sanitize_cli_display(&out.pen_slug),
         );
     }
     Ok(())
 }
 
 pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Result<()> {
-    use std::collections::HashSet;
-
     use hogman_dag::derive_pen_transport_key;
-    use hogman_dag::names::validate_share_slug;
+    use hogman_dag::names::{ShareLabel, validate_share_slug};
     use hogman_hostd::acl::spawn_registry_watch_loop;
     use hogman_hostd::config::{
         DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig,
-        RegistryWatchConfig,
+        LocalStreamSpec, RegistryWatchConfig,
     };
+    use hogman_hostd::game_host::{GameHostRegistry, GameListenerSpec};
     use hogman_hostd::http_proxy::ShareCertResolver;
     use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
-    use hogman_hostd::stream_host::{
-        DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
-        DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS, StreamHostRegistry,
-        StreamServiceSpec, StreamTarget,
-    };
+    use hogman_hostd::stream_host::{StreamHostRegistry, StreamServiceSpec, StreamTarget};
     use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use tokio_util::sync::CancellationToken;
 
     use crate::daemon::{
         DaemonIpcRequest, DaemonLockGuard, connect_stream_listen_via_daemon_ipc,
-        default_ipc_socket_path,
+        default_ipc_socket_path, is_ipc_endpoint_present, reload_streams_via_daemon_ipc,
     };
-    use crate::ops::parse_pen_target;
+    use crate::ops::{
+        PublishHostStreamRequest, parse_pen_target, publish_host_stream_service,
+        restore_host_streams_file,
+    };
     use crate::state::{ClientStore, open_hot_keychain, validate_control_plane_url};
 
     let ListenArgs {
         action,
-        pen,
         service,
         target,
-        allow_peers,
+        allow,
+        proto,
+        pen,
+        temp,
+        offline,
     } = args;
 
-    if let Some(ListenCommand::List { pen }) = action {
-        return run_listen_list(ctx, pen).await;
+    match action {
+        Some(ListenCommand::List { pen }) => return run_listen_list(ctx, pen).await,
+        Some(ListenCommand::Remove { name, pen, offline }) => {
+            return run_listen_remove(ctx, name, pen, offline).await;
+        }
+        None => {}
     }
 
     let service = service.ok_or_else(|| {
@@ -781,20 +973,17 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
 
     validate_share_slug(&service).map_err(|err| {
         anyhow::anyhow!(
-            "invalid stream service name '{}': {err} (must be 3-20 lowercase letters, digits, or single hyphens, starting and ending with a letter or digit, and not reserved)",
+            "invalid listener name '{}': {err} (must be 3-20 lowercase letters, digits, or single hyphens, starting and ending with a letter or digit, and not reserved)",
             sanitize_cli_display(&service)
         )
     })?;
-    let parsed_target = parse_stream_endpoint_arg(&target, false)?;
-    #[cfg(not(unix))]
-    if matches!(parsed_target, StreamEndpointArg::Unix(_)) {
-        bail!(
-            "Unix domain socket targets are not supported on Windows; pass a loopback TCP address such as 127.0.0.1:<port>"
-        );
-    }
-    if allow_peers.is_empty() {
-        bail!("at least one --allow-peer <64-hex | @handle/device> is required (default-deny)");
-    }
+    let target_addr = parse_listen_cli_tcp_target(&target)?;
+    let dag_proto: hogman_dag::GameProtocol = proto.into();
+    let hostd_proto: hogman_hostd::config::GameProtocol = match proto {
+        super::args::CliGameProto::Tcp => hogman_hostd::config::GameProtocol::Tcp,
+        super::args::CliGameProto::Udp => hogman_hostd::config::GameProtocol::Udp,
+        super::args::CliGameProto::TcpAndUdp => hogman_hostd::config::GameProtocol::TcpUdp,
+    };
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
@@ -811,61 +1000,182 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         bail!("{}", format_listen_not_host_error(&rec, &state, is_owner));
     }
 
-    // Resolve all `--allow-peer` entries ONCE at startup and never re-resolve handles later.
-    let mut resolved_peers: Vec<ResolvedStreamPeer> = Vec::with_capacity(allow_peers.len());
-    let mut seen_pks: HashSet<Ed25519PublicKey> = HashSet::new();
-    for raw_peer in &allow_peers {
-        let resolved = resolve_stream_peer_arg(&state, rec.directory.as_ref(), raw_peer, false)?;
-        if seen_pks.insert(resolved.peer_id) {
-            resolved_peers.push(resolved);
+    // Resolve `--allow` ONCE at startup and never re-resolve handles later.
+    let parsed_allow = parse_listen_allow_args(&state, rec.directory.as_ref(), &allow)?;
+
+    // Sensitive-port guard (§1.1.1): CLI never opens `< 1024` or D-92 denylist ports, and
+    // `allow = "all"` is unconditionally forbidden on sensitive ports everywhere!
+    if is_denied_game_port(target_addr.port()) {
+        if matches!(parsed_allow, ParsedListenAllow::All) {
+            bail!(
+                "listener '{}': allow = \"all\" is forbidden on sensitive port {}; list explicit @handle/device peers in allow (and configure sensitive-port listeners in hogman.toml + `hogman apply`)",
+                sanitize_cli_display(&service),
+                target_addr.port()
+            );
+        }
+        bail!(
+            "listener '{}' targets sensitive port {}; sensitive-port listeners must be configured in `hogman.toml` and applied via `hogman apply` (typed elevation confirmation)",
+            sanitize_cli_display(&service),
+            target_addr.port()
+        );
+    }
+
+    let (allow_all, allowed_peer_ids_hex, allowed_pks): (
+        bool,
+        Vec<String>,
+        HashSet<Ed25519PublicKey>,
+    ) = match &parsed_allow {
+        ParsedListenAllow::All => (true, Vec::new(), HashSet::new()),
+        ParsedListenAllow::Explicit(peers) => {
+            let hexes = peers.iter().map(|p| p.peer_id.to_hex()).collect();
+            let pks = peers.iter().map(|p| p.peer_id).collect();
+            (false, hexes, pks)
+        }
+    };
+
+    // Default mode: persist in `streams.json` v2 + publish `SignedHostShares` + reload daemon!
+    if !temp {
+        let local_allow = if allow_all {
+            LocalAllowedPeers::All
+        } else {
+            LocalAllowedPeers::Explicit(allowed_peer_ids_hex.clone())
+        };
+        let mut spec = LocalStreamSpec::tcp(service.clone(), target_addr, local_allow);
+        spec.proto = hostd_proto;
+        spec.direct_only = true;
+        spec.http_identity = false;
+
+        let keychain = open_hot_keychain(&ctx.state_dir)?;
+        let out = publish_host_stream_service(
+            &mut store,
+            &keychain,
+            PublishHostStreamRequest {
+                pen_target: pen_target.clone(),
+                spec,
+                offline,
+                allow_insecure_http: ctx.allow_insecure_http,
+            },
+        )
+        .await?;
+
+        let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+        if is_ipc_endpoint_present(&ipc_sock)
+            && let Err(reload_err) =
+                reload_streams_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex()).await
+        {
+            // Roll back `streams.json` + `SignedHostShares` cleanly if the live daemon rejected
+            // the new listener (for example, live ephemeral collision or DialGuard conflict).
+            let _ = restore_host_streams_file(
+                &mut store,
+                &keychain,
+                &pen_target,
+                out.prev_streams_file,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await;
+            return Err(format_stream_listen_ipc_error(&ipc_sock, &service, reload_err));
+        }
+
+        super::service::maybe_auto_setup_daemon_on_share(ctx, offline);
+
+        let connect_cmd = format!(
+            "hogman connect --pen {} {}",
+            sanitize_cli_display(&out.pen_slug),
+            sanitize_cli_display(&out.service),
+        );
+        if ctx.json {
+            let allow_json = if allow_all {
+                serde_json::Value::String("all".to_owned())
+            } else {
+                serde_json::Value::Array(
+                    allowed_peer_ids_hex
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                )
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ListenPersistJson {
+                    pen: out.pen_slug,
+                    service: out.service,
+                    target: target_addr.to_string(),
+                    proto: dag_proto.as_str().to_owned(),
+                    direct_only: true,
+                    allow: allow_json,
+                    registry_synced: out.registry_synced,
+                    connect_command: connect_cmd,
+                })?
+            );
+        } else {
+            let allow_summary = match &parsed_allow {
+                ParsedListenAllow::All => "all pen members".to_owned(),
+                ParsedListenAllow::Explicit(peers) => format!("{} peer(s)", peers.len()),
+            };
+            let offline_note = if out.registry_synced { "" } else { " (offline)" };
+            println!(
+                "Listening '{}' -> {} in pen '{}' [proto={}, direct_only=true, allow={allow_summary}]{offline_note}",
+                sanitize_cli_display(&out.service),
+                target_addr,
+                sanitize_cli_display(&out.pen_slug),
+                dag_proto.as_str(),
+            );
+            println!("Connect from an allowed peer: {connect_cmd}");
+        }
+        return Ok(());
+    }
+
+    // `--temp` foreground ephemeral mode: tethered to this CLI process (no streams.json write,
+    // no SignedHostShares publication).
+    match &parsed_allow {
+        ParsedListenAllow::All => {
+            eprintln!(
+                "Temporary listener '{}' (pen '{}', proto={}, direct_only=true): allowing ALL active pen members.",
+                sanitize_cli_display(&service),
+                sanitize_cli_display(&rec.pen_slug),
+                dag_proto.as_str(),
+            );
+        }
+        ParsedListenAllow::Explicit(peers) => {
+            eprintln!(
+                "Allowlisted peer_id(s) for temporary listener '{}' (pen '{}', proto={}, direct_only=true):",
+                sanitize_cli_display(&service),
+                sanitize_cli_display(&rec.pen_slug),
+                dag_proto.as_str(),
+            );
+            for peer in peers {
+                eprintln!("  - {}", peer.display_label());
+            }
         }
     }
 
-    let allowed_peer_ids_hex: Vec<String> =
-        resolved_peers.iter().map(|p| p.peer_id.to_hex()).collect();
-
-    eprintln!(
-        "Allowlisted peer_id(s) for stream service '{}' (pen '{}'):",
-        sanitize_cli_display(&service),
-        sanitize_cli_display(&rec.pen_slug)
-    );
-    for peer in &resolved_peers {
-        eprintln!("  - {}", peer.display_label());
-    }
-
-    let (target_tcp, target_unix) = match &parsed_target {
-        StreamEndpointArg::Tcp(addr) => (Some(*addr), None),
-        StreamEndpointArg::Unix(path) => (None, Some(path.clone())),
-    };
-
-    // Acquire `daemon.lock` when entering standalone mode; if already held, coordinate over `ipc.sock`!
+    // Acquire `daemon.lock` when entering standalone mode; if already held, coordinate over `ipc.sock`.
     let Some(standalone_lock) = DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
     else {
         let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+        let ipc_proto = crate::daemon::GameProtocolIpc::from(
+            crate::game_client::GameProtocol::from(proto),
+        );
         let req = DaemonIpcRequest::StreamListen {
             group_id_hex: rec.group_id.to_hex(),
             service: service.clone(),
-            target_tcp,
-            target_unix,
+            target_tcp: Some(target_addr),
+            target_unix: None,
+            proto: ipc_proto,
+            allow_all,
             allowed_peer_ids_hex,
-            allow_sensitive_port: false,
-            allow_relay: false,
+            direct_only: true,
             http_identity: false,
-            allow_loopback_identity_headers: false,
-            max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
-            max_concurrent_streams: DEFAULT_STREAM_MAX_CONCURRENT,
-            max_streams_per_peer: DEFAULT_STREAM_MAX_PER_PEER,
-            upstream_response_header_timeout_secs:
-                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            log_requests: false,
         };
         let mut session = connect_stream_listen_via_daemon_ipc(&ipc_sock, &req)
             .await
             .map_err(|err| format_stream_listen_ipc_error(&ipc_sock, &service, err))?;
         eprintln!(
-            "Listening for stream service '{}' -> {} (via hogman daemon). Press Ctrl-C to stop.",
+            "Listening (temporary) for '{}' -> {} [proto={}, direct_only=true] (via hogman daemon). Press Ctrl-C to stop.",
             sanitize_cli_display(&service),
-            sanitize_cli_display(&target)
+            target_addr,
+            dag_proto.as_str(),
         );
         let shutdown = super::runtime::wait_for_shutdown_signal();
         tokio::pin!(shutdown);
@@ -876,7 +1186,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
                     match notice {
                         Some(n) if n.event == "closed" => {
                             eprintln!(
-                                "Stream listener '{}' closed ({}).",
+                                "Temporary listener '{}' closed ({}).",
                                 sanitize_cli_display(&service),
                                 sanitize_cli_display(&n.reason)
                             );
@@ -885,7 +1195,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
                         Some(_) => {}
                         None => {
                             eprintln!(
-                                "Stream listener '{}' closed (daemon disconnected).",
+                                "Temporary listener '{}' closed (daemon disconnected).",
                                 sanitize_cli_display(&service)
                             );
                             break;
@@ -898,7 +1208,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         return Ok(());
     };
 
-    // Standalone mode: daemon is NOT running and we hold `daemon.lock`.
+    // Standalone `--temp` mode: daemon is NOT running and we hold `daemon.lock`.
     crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
     for relay in &rec.allowed_relay_urls {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
@@ -926,29 +1236,56 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
     let dial_guard = build_standalone_dial_guard(&ctx.state_dir, &endpoint);
 
+    let allowed_peers = if allow_all {
+        AllowedPeers::AllPenMembers
+    } else {
+        AllowedPeers::Explicit(allowed_pks)
+    };
+
+    let mut stream_reg_guard = None;
+    let mut game_reg_guard = None;
     let stream_registry = StreamHostRegistry::new();
-    let stream_target = match parsed_target {
-        StreamEndpointArg::Tcp(addr) => StreamTarget::LoopbackTcp(addr),
-        #[cfg(unix)]
-        StreamEndpointArg::Unix(path) => StreamTarget::UnixSocket(path),
-        #[cfg(not(unix))]
-        StreamEndpointArg::Unix(_) => {
-            endpoint.shutdown().await;
-            drop(standalone_lock);
-            bail!(
-                "Unix domain socket targets are not supported on Windows; pass a loopback TCP address such as 127.0.0.1:<port>"
-            );
+    let game_registry = GameHostRegistry::new();
+    let reg_cancel: CancellationToken;
+
+    if dag_proto == hogman_dag::GameProtocol::Tcp {
+        let spec = StreamServiceSpec::new(
+            service.clone(),
+            StreamTarget::LoopbackTcp(target_addr),
+            allowed_peers,
+        );
+        match stream_registry.register(spec, &dial_guard) {
+            Ok(reg) => {
+                reg_cancel = reg.cancel_token();
+                stream_reg_guard = Some(reg);
+            }
+            Err(err) => {
+                endpoint.shutdown().await;
+                drop(standalone_lock);
+                return Err(err.into());
+            }
         }
-    };
-    let spec = StreamServiceSpec::new(service.clone(), stream_target, seen_pks);
-    let registration = match stream_registry.register(spec, &dial_guard) {
-        Ok(reg) => reg,
-        Err(err) => {
-            endpoint.shutdown().await;
-            drop(standalone_lock);
-            return Err(err.into());
+    } else {
+        let fqdn = ShareLabel::new(&service, &rec.pen_slug)?.to_fqdn(&rec.pen_apex)?;
+        let spec = GameListenerSpec::new(
+            service.clone(),
+            fqdn,
+            hostd_proto,
+            target_addr,
+            allowed_peers,
+        );
+        match game_registry.register_ephemeral(spec, UpstreamPolicy::default(), &dial_guard) {
+            Ok(reg) => {
+                reg_cancel = reg.cancel_token();
+                game_reg_guard = Some(reg);
+            }
+            Err(err) => {
+                endpoint.shutdown().await;
+                drop(standalone_lock);
+                return Err(err.into());
+            }
         }
-    };
+    }
 
     let hostd_cfg = HostdConfig {
         group_id: rec.group_id,
@@ -987,12 +1324,14 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     opts.dial_guard = dial_guard;
     opts.host_secret_key = Some(sk_transport);
     opts.stream_registry = Some(Arc::clone(&stream_registry));
+    opts.game_registry = Some(Arc::clone(&game_registry));
 
     let server =
         match HostdServer::start_embedded(hostd_cfg, state, ShareCertResolver::new(), opts).await {
             Ok(srv) => srv,
             Err(err) => {
-                drop(registration);
+                drop(stream_reg_guard);
+                drop(game_reg_guard);
                 endpoint.shutdown().await;
                 drop(standalone_lock);
                 return Err(err.into());
@@ -1018,7 +1357,8 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
             host_cancel.clone(),
         )),
         Err(err) => {
-            drop(registration);
+            drop(stream_reg_guard);
+            drop(game_reg_guard);
             endpoint.shutdown().await;
             drop(standalone_lock);
             return Err(err);
@@ -1028,12 +1368,12 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     let run_srv = Arc::clone(&server);
     let run_cancel = host_cancel.clone();
     let mut server_task = tokio::spawn(async move { run_srv.run(run_cancel).await });
-    let reg_cancel = registration.cancel_token();
 
     eprintln!(
-        "Listening for stream service '{}' -> {} (standalone mode). Press Ctrl-C to stop.",
+        "Listening (temporary) for '{}' -> {} [proto={}, direct_only=true] (standalone mode). Press Ctrl-C to stop.",
         sanitize_cli_display(&service),
-        sanitize_cli_display(&target)
+        target_addr,
+        dag_proto.as_str(),
     );
 
     let shutdown = super::runtime::wait_for_shutdown_signal();
@@ -1042,14 +1382,14 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         _ = &mut shutdown => {}
         _ = reg_cancel.cancelled() => {
             eprintln!(
-                "Stream listener '{}' stopped (host demoted or revoked).",
+                "Temporary listener '{}' stopped (host demoted or revoked).",
                 sanitize_cli_display(&service)
             );
         }
         res = &mut server_task => {
             if let Ok(Err(err)) = res {
                 eprintln!(
-                    "Stream standalone host exited with error: {}",
+                    "Standalone listener host exited with error: {}",
                     sanitize_cli_display(&err.to_string())
                 );
             }
@@ -1057,7 +1397,8 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     }
 
     host_cancel.cancel();
-    drop(registration);
+    drop(stream_reg_guard);
+    drop(game_reg_guard);
     if let Some(h) = watch_handle {
         h.abort();
     }
@@ -1072,11 +1413,11 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     Ok(())
 }
 
-async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
+async fn run_connect_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     use crate::daemon::{
-        DaemonIpcError, DialListEntry, LocalDialsFile, default_dials_file_path,
+        ConnectListEntry, DaemonIpcError, LocalConnectsFile, default_connects_file_path,
         default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
-        list_dials_via_daemon_ipc,
+        list_connects_via_daemon_ipc,
     };
     use crate::ops::{parse_pen_target, resolve_pen};
     use crate::state::{ClientStore, PenLifecycleStatus};
@@ -1093,15 +1434,15 @@ async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<
     let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
     let sock_missing = !is_ipc_endpoint_present(&ipc_sock);
 
-    let (daemon_running, dials) = if sock_missing {
+    let (daemon_running, connects) = if sock_missing {
         if is_daemon_lock_held(&ctx.state_dir) {
             bail!(
-                "another standalone tunnel session holds daemon.lock without '{}'; cannot query active dials",
+                "another standalone tunnel session holds daemon.lock without '{}'; cannot query active connects",
                 sanitize_cli_display(&ipc_sock.display().to_string())
             );
         }
         let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-        let mut offline_dials = Vec::new();
+        let mut offline_connects = Vec::new();
         for rec in store.list_pens() {
             if !matches!(rec.status, PenLifecycleStatus::Active) {
                 continue;
@@ -1111,42 +1452,51 @@ async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<
             {
                 continue;
             }
-            let dials_path = default_dials_file_path(&ctx.state_dir, &rec.group_id);
-            if let Some(file) = LocalDialsFile::load_from_file_optional(&dials_path)? {
-                for spec in file.dials {
+            let connects_path = default_connects_file_path(&ctx.state_dir, &rec.group_id);
+            if let Some(file) = LocalConnectsFile::load_from_file_optional(&connects_path)? {
+                for spec in file.connects {
                     let bind = spec
                         .bind_tcp
                         .map(|a| a.to_string())
                         .or(spec.bind_unix)
                         .unwrap_or_default();
-                    offline_dials.push(DialListEntry {
+                    let peer_id = spec
+                        .peer_id
+                        .or_else(|| {
+                            rec.pinned_stream_hosts
+                                .get(&spec.service)
+                                .map(Ed25519PublicKey::to_hex)
+                        })
+                        .unwrap_or_default();
+                    offline_connects.push(ConnectListEntry {
                         pen_slug: rec.pen_slug.clone(),
                         group_id: rec.group_id.to_hex(),
                         name: spec.name,
                         service: spec.service,
-                        peer_id: spec.peer_id,
+                        peer_id,
+                        proto: "auto".to_owned(),
                         bind,
                         state: "stopped".to_owned(),
                         last_error_reason: None,
                         persistent: true,
-                        http_mode: spec.http_mode,
-                        allow_relay: spec.allow_relay,
+                        http_mode: false,
+                        direct_only: true,
                     });
                 }
             }
         }
-        offline_dials.sort_by(|a, b| {
+        offline_connects.sort_by(|a, b| {
             a.pen_slug
                 .cmp(&b.pen_slug)
                 .then_with(|| a.name.cmp(&b.name))
         });
-        (false, offline_dials)
+        (false, offline_connects)
     } else {
-        let list = list_dials_via_daemon_ipc(&ipc_sock, group_id_hex)
+        let list = list_connects_via_daemon_ipc(&ipc_sock, group_id_hex)
             .await
             .map_err(|err| match err {
                 DaemonIpcError::DaemonRejected(reason) => {
-                    anyhow::anyhow!("failed listing stream dials: {reason}")
+                    anyhow::anyhow!("failed listing connects: {reason}")
                 }
                 DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
                     "failed querying hogman daemon via '{}': {local_err}",
@@ -1159,59 +1509,64 @@ async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<
     if ctx.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&StreamDialListJson {
+            serde_json::to_string_pretty(&StreamConnectListJson {
                 pen: pen_filter_slug,
                 daemon_running,
-                dials,
+                connects,
             })?
         );
         return Ok(());
     }
 
-    if dials.is_empty() {
+    if connects.is_empty() {
         if !daemon_running {
-            println!("No stream dials configured (hogman daemon is not running).");
+            println!("No persistent connects configured (hogman daemon is not running).");
         } else {
             match pen_filter_slug {
                 Some(slug) => println!(
-                    "No active or persistent stream dials in pen '{}'.",
+                    "No active or persistent connects in pen '{}'.",
                     sanitize_cli_display(&slug)
                 ),
-                None => println!("No active or persistent stream dials."),
+                None => println!("No active or persistent connects."),
             }
         }
         return Ok(());
     }
 
     if daemon_running {
-        println!("Stream dials:");
+        println!("Connects:");
     } else {
-        println!("Persistent stream dials (hogman daemon is not running):");
+        println!("Persistent connects (hogman daemon is not running):");
     }
-    for entry in &dials {
+    for entry in &connects {
         let kind = if entry.persistent {
             "persistent"
         } else {
-            "ephemeral"
+            "foreground"
         };
         let http_tag = if entry.http_mode { ", http" } else { "" };
-        let relay_tag = if entry.allow_relay {
-            ", relay-ok"
+        let path_tag = if entry.direct_only {
+            ", direct_only=true"
         } else {
-            ", direct"
+            ", direct_only=false"
         };
-        let peer_short: String = entry.peer_id.chars().take(12).collect();
+        let peer_part = if entry.peer_id.is_empty() {
+            "tofu".to_owned()
+        } else {
+            let peer_short: String = entry.peer_id.chars().take(12).collect();
+            format!("[{}]", sanitize_cli_display(&peer_short))
+        };
         let err_part = entry
             .last_error_reason
             .as_deref()
             .map(|r| format!(" ({})", sanitize_cli_display(r)))
             .unwrap_or_default();
         println!(
-            "  {} (pen {}, service={}, peer=[{}]) -> {}  [{kind}{http_tag}{relay_tag}, state={}{err_part}]",
+            "  {} (pen {}, service={}, proto={}, peer={peer_part}) -> {}  [{kind}{http_tag}{path_tag}, state={}{err_part}]",
             sanitize_cli_display(&entry.name),
             sanitize_cli_display(&entry.pen_slug),
             sanitize_cli_display(&entry.service),
-            sanitize_cli_display(&peer_short),
+            sanitize_cli_display(&entry.proto),
             sanitize_cli_display(&entry.bind),
             sanitize_cli_display(&entry.state),
         );
@@ -1219,8 +1574,211 @@ async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<
     Ok(())
 }
 
-pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result<()> {
+async fn run_connect_remove(
+    ctx: &CliContext,
+    name: String,
+    pen: Option<String>,
+) -> anyhow::Result<()> {
+    use crate::daemon::{
+        LocalConnectsFile, default_connects_file_path, default_ipc_socket_path,
+        is_ipc_endpoint_present, reload_connects_via_daemon_ipc,
+    };
+    use crate::ops::parse_pen_target;
+    use crate::state::ClientStore;
+
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
+    let pen_target = parse_pen_target(&resolved_pen.pen)?;
+    let (rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
+
+    let connects_path = default_connects_file_path(&ctx.state_dir, &rec.group_id);
+    let mut file = LocalConnectsFile::load_from_file_optional(&connects_path)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no persistent connect '{}' found in pen '{}' (connects.json does not exist)",
+                sanitize_cli_display(&name),
+                sanitize_cli_display(&rec.pen_slug),
+            )
+        })?;
+    let before = file.connects.len();
+    file.connects.retain(|c| c.name != name);
+    if file.connects.len() == before {
+        bail!(
+            "no persistent connect '{}' found in pen '{}'",
+            sanitize_cli_display(&name),
+            sanitize_cli_display(&rec.pen_slug),
+        );
+    }
+    file.save_to_file(&connects_path)?;
+
+    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    if is_ipc_endpoint_present(&ipc_sock)
+        && let Err(err) = reload_connects_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex()).await
+    {
+        eprintln!(
+            "Warning: updated connects.json, but daemon reload failed: {}",
+            sanitize_cli_display(&err.to_string())
+        );
+    }
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConnectRemoveJson {
+                pen: rec.pen_slug,
+                name,
+            })?
+        );
+    } else {
+        println!(
+            "Removed persistent connect '{}' from pen '{}'.",
+            sanitize_cli_display(&name),
+            sanitize_cli_display(&rec.pen_slug),
+        );
+    }
+    Ok(())
+}
+
+fn confirm_connect_trust_tty(
+    service: &str,
+    pen_slug: &str,
+    old_label: Option<(&str, &str)>,
+    new_label: &str,
+    new_hex: &str,
+) -> anyhow::Result<bool> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        bail!(
+            "non-interactive invocation of `hogman connect trust` requires `--yes` after verifying the host key"
+        );
+    }
+    if let Some((old_disp, old_hex)) = old_label {
+        eprintln!(
+            "Updating trust pin for listener '{}' in pen '{}':",
+            sanitize_cli_display(service),
+            sanitize_cli_display(pen_slug),
+        );
+        eprintln!("  Previous host: {old_disp} (peer_id={old_hex})");
+        eprintln!("  New host:      {new_label} (peer_id={new_hex})");
+    }
+    eprint!(
+        "Trust '{}' -> {new_label} (peer_id={new_hex})? [y/N]: ",
+        sanitize_cli_display(service),
+    );
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let answer = line.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+async fn run_connect_trust(
+    ctx: &CliContext,
+    name: String,
+    peer: String,
+    pen: Option<String>,
+    yes: bool,
+) -> anyhow::Result<()> {
+    use hogman_net::stream::validate_stream_service_slug;
+
+    use crate::daemon::{
+        default_ipc_socket_path, is_ipc_endpoint_present, reload_connects_via_daemon_ipc,
+    };
+    use crate::ops::{parse_pen_target, update_stream_host_pin};
+    use crate::state::ClientStore;
+
+    let norm_name = validate_stream_service_slug(&name)?;
+    let trimmed_peer = peer.trim();
+    if trimmed_peer.len() != 64 || !trimmed_peer.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "invalid --peer '{}': `hogman connect trust` requires an exact 64-hex Ed25519 peer public key",
+            sanitize_cli_display(trimmed_peer)
+        );
+    }
+    let new_pk = Ed25519PublicKey::from_hex(&trimmed_peer.to_ascii_lowercase())?;
+    new_pk.validate()?;
+
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
+    let pen_target = parse_pen_target(&resolved_pen.pen)?;
+    let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
+
+    if new_pk == rec.device_pubkey {
+        bail!("refusing to pin this device itself as remote host for '{norm_name}'");
+    }
+    if !state.is_host_active(&new_pk) {
+        bail!(
+            "peer {} is not an active host (is_host=true) in verified Layer-0 state for pen '{}'",
+            new_pk.to_hex(),
+            sanitize_cli_display(&rec.pen_slug),
+        );
+    }
+
+    let new_label = format_short_peer_label(rec.directory.as_ref(), &new_pk);
+    let new_hex = new_pk.to_hex();
+    let old_pin = rec.pinned_stream_hosts.get(&norm_name).copied();
+    let old_info = old_pin.map(|old_pk| {
+        (
+            format_short_peer_label(rec.directory.as_ref(), &old_pk),
+            old_pk.to_hex(),
+        )
+    });
+
+    if !yes {
+        let confirmed = confirm_connect_trust_tty(
+            &norm_name,
+            &rec.pen_slug,
+            old_info.as_ref().map(|(l, h)| (l.as_str(), h.as_str())),
+            &new_label,
+            &new_hex,
+        )?;
+        if !confirmed {
+            bail!("aborted trust pin update for '{}'", sanitize_cli_display(&norm_name));
+        }
+    }
+
+    let prev = update_stream_host_pin(&mut store, &state, &rec.group_id, &norm_name, new_pk)?;
+
+    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    if is_ipc_endpoint_present(&ipc_sock) {
+        let _ = reload_connects_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex()).await;
+    }
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConnectTrustJson {
+                pen: rec.pen_slug,
+                service: norm_name,
+                peer_id: new_hex,
+                previous_peer_id: prev.map(|p| p.to_hex()),
+            })?
+        );
+    } else {
+        println!(
+            "Trusted '{}' -> {new_label} in pen '{}'.",
+            sanitize_cli_display(&norm_name),
+            sanitize_cli_display(&rec.pen_slug),
+        );
+    }
+    Ok(())
+}
+
+fn is_daemon_addr_in_use_error(err: &crate::daemon::DaemonIpcError) -> bool {
+    match err {
+        crate::daemon::DaemonIpcError::DaemonRejected(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("address already in use")
+                || lower.contains("addrinuse")
+                || lower.contains("already bound")
+                || lower.contains("in use")
+        }
+        crate::daemon::DaemonIpcError::LocalIpc(_) => false,
+    }
+}
+
+pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::Result<()> {
     use hogman_dag::derive_pen_transport_key;
+    use hogman_dag::names::ShareLabel;
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use hogman_net::stream::validate_stream_service_slug;
     use hogman_net::transport::PeerEndpointAddr;
@@ -1229,53 +1787,66 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
     use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcRequest, DaemonLockGuard, MAX_DAEMON_GOSSIP_ENTRIES,
-        connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
-        default_ipc_socket_path, extract_recent_gossip_cbor,
+        connect_game_via_daemon_ipc, connect_stream_dial_bind_via_daemon_ipc,
+        connect_stream_dial_stdio_via_daemon_ipc, default_ipc_socket_path,
+        extract_recent_gossip_cbor,
     };
-    use crate::game_client::DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL;
-    use crate::ops::parse_pen_target;
+    use crate::game_client::{
+        DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
+        GameProtocol, GameTunnelConfig, LiveHostActivityMonitor,
+    };
+    use crate::ops::{ConnectAlpn, parse_pen_target, resolve_connect_target_with_tofu};
     use crate::state::{ClientStore, open_hot_keychain, validate_control_plane_url};
     use crate::stream_forward::{
         StreamClientConnection, StreamLocalForwarder, build_stream_bind_preamble,
         splice_quic_and_stream,
     };
 
-    let DialArgs {
+    let ConnectArgs {
         action,
-        pen,
         service,
+        pen,
+        port,
+        stdio,
         peer,
-        bind,
+        direct_addrs,
     } = args;
 
-    if let Some(DialCommand::List { pen }) = action {
-        return run_dial_list(ctx, pen).await;
+    match action {
+        Some(ConnectCommand::List { pen }) => return run_connect_list(ctx, pen).await,
+        Some(ConnectCommand::Remove { name, pen }) => {
+            return run_connect_remove(ctx, name, pen).await;
+        }
+        Some(ConnectCommand::Trust {
+            name,
+            peer,
+            pen,
+            yes,
+        }) => return run_connect_trust(ctx, name, peer, pen, yes).await,
+        None => {}
     }
 
     let service = service.ok_or_else(|| {
-        anyhow::anyhow!("missing required <SERVICE> argument (or run `hogman dial list`)")
+        anyhow::anyhow!("missing required <SERVICE> argument (or run `hogman connect list`)")
     })?;
-
     let service = validate_stream_service_slug(&service)?;
-    let parsed_bind = match bind.as_deref() {
-        Some(raw) => Some(parse_stream_endpoint_arg(raw, true)?),
-        None => None,
-    };
-    #[cfg(not(unix))]
-    if matches!(parsed_bind, Some(StreamEndpointArg::Unix(_))) {
+
+    if ctx.json && stdio {
         bail!(
-            "Unix domain socket --bind paths are not supported on Windows; pass a loopback TCP address such as --bind 127.0.0.1:0"
+            "--json cannot be used in --stdio mode (stdout is reserved for raw stream bytes); omit --stdio for local loopback bind mode"
         );
     }
 
-    if ctx.json && parsed_bind.is_none() {
+    if let Some(local_port) = port
+        && (local_port < 1024 || is_denied_game_port(local_port))
+    {
         bail!(
-            "--json cannot be used in stdio mode (stdout is reserved for raw stream bytes); pass --bind <127.0.0.1:0 | /path.sock>"
+            "invalid --port {local_port}: local loopback port must be >= 1024 and not in the sensitive-port denylist"
         );
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let resolved_pen = if parsed_bind.is_some() {
+    let resolved_pen = if !stdio {
         ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?
     } else {
         resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?
@@ -1283,30 +1854,46 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
-    let resolved_peer = match peer.as_deref() {
+    let explicit_peer_pk = match peer.as_deref() {
         Some(raw_peer) => {
             let p = resolve_stream_peer_arg(&state, rec.directory.as_ref(), raw_peer, true)?;
             if p.peer_id == rec.device_pubkey {
                 bail!(
-                    "refusing self-dial to local device; connect directly to the local service instead"
+                    "refusing self-connect to local device; connect directly to the local service instead"
                 );
             }
-            p
+            Some(p.peer_id)
         }
-        None => {
-            let p = resolve_stream_dial_peer_from_discovery(&state, &rec, &service)?;
-            eprintln!("{}", format_auto_resolved_stream_peer_notice(&service, &p));
-            p
-        }
+        None => None,
     };
 
-    let peer_hex = resolved_peer.peer_id.to_hex();
+    let target = resolve_connect_target_with_tofu(
+        Some(&mut store),
+        &state,
+        &rec,
+        &service,
+        explicit_peer_pk,
+    )?;
+    if let Some(notice) = &target.newly_pinned_notice {
+        eprintln!("{notice}");
+    }
+    if let Some(warning) = &target.override_warning {
+        eprintln!("{warning}");
+    }
 
-    let (bind_tcp, bind_unix) = match &parsed_bind {
-        Some(StreamEndpointArg::Tcp(addr)) => (Some(*addr), None),
-        Some(StreamEndpointArg::Unix(path)) => (None, Some(path.clone())),
-        None => (None, None),
-    };
+    let svc = target.service;
+    let host_pk = svc.host_peer_id;
+    let peer_hex = host_pk.to_hex();
+    let peer_prefix = &peer_hex[..12];
+    let host_label = format_short_peer_label(rec.directory.as_ref(), &host_pk);
+
+    if stdio && svc.alpn == ConnectAlpn::Game {
+        bail!(
+            "--stdio is supported only for TCP listeners; service '{}' uses {}",
+            sanitize_cli_display(&service),
+            svc.proto.as_str(),
+        );
+    }
 
     let emit_relay_warning = |relayed: bool| {
         if relayed {
@@ -1316,41 +1903,246 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
         }
     };
 
-    let print_bound_output = |addr_str: &str, relayed: bool| -> anyhow::Result<()> {
+    // -------------------------------------------------------------------------
+    // Branch A: UDP / TCP+UDP listeners (`ALPN_GAME`, strictly Direct-Only)
+    // -------------------------------------------------------------------------
+    if svc.alpn == ConnectAlpn::Game {
+        let game_proto: GameProtocol = svc.proto.into();
+        let share_fqdn = match svc.game_fqdn {
+            Some(fqdn) => fqdn,
+            None => ShareLabel::new(&service, &rec.pen_slug)?.to_fqdn(&rec.pen_apex)?,
+        };
+        let (local_tcp_port, local_udp_port) = match (port, game_proto) {
+            (Some(p), GameProtocol::Tcp) => (p, 0),
+            (Some(p), GameProtocol::Udp) => (0, p),
+            (Some(p), GameProtocol::TcpAndUdp) => (p, p),
+            (None, _) => (0, 0),
+        };
+        let advisory_default_port = if port.is_none() {
+            svc.default_port
+        } else {
+            None
+        };
+
+        let print_game_bound =
+            |tcp_addr: Option<SocketAddr>, udp_addr: Option<SocketAddr>| -> anyhow::Result<()> {
+                if let Some(adv) = advisory_default_port {
+                    let actual_port = udp_addr.or(tcp_addr).map(|a| a.port());
+                    if actual_port.is_some_and(|p| p != adv) {
+                        let shown = udp_addr
+                            .or(tcp_addr)
+                            .map(|a| a.to_string())
+                            .unwrap_or_default();
+                        eprintln!(
+                            "default port {adv} busy locally; listening on {shown}"
+                        );
+                    }
+                }
+                if ctx.json {
+                    let primary = udp_addr.or(tcp_addr).map(|a| a.to_string());
+                    println!(
+                        "{}",
+                        serde_json::to_string(&StreamConnectBindJson {
+                            service: service.clone(),
+                            proto: svc.proto.as_str().to_owned(),
+                            addr: primary,
+                            tcp_addr: tcp_addr.map(|a| a.to_string()),
+                            udp_addr: udp_addr.map(|a| a.to_string()),
+                            relayed: false,
+                        })?
+                    );
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(t) = tcp_addr {
+                        parts.push(format!("tcp {t}"));
+                    }
+                    if let Some(u) = udp_addr {
+                        parts.push(format!("udp {u}"));
+                    }
+                    println!(
+                        "Listening on {} -> {} ({host_label}, {}) — Ctrl-C to stop",
+                        parts.join(", "),
+                        sanitize_cli_display(&service),
+                        svc.proto.as_str(),
+                    );
+                }
+                Ok(())
+            };
+
+        let Some(standalone_lock) =
+            DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
+        else {
+            let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+            let req = DaemonIpcRequest::GameConnect {
+                group_id_hex: rec.group_id.to_hex(),
+                share_fqdn,
+                host_pubkey_hex: peer_hex.clone(),
+                direct_addrs: direct_addrs.clone(),
+                protocol: game_proto.into(),
+                local_tcp_port,
+                local_udp_port,
+                advisory_default_port,
+                client_addr: None,
+            };
+            let mut session = connect_game_via_daemon_ipc(&ipc_sock, &req)
+                .await
+                .map_err(|err| format_connect_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
+            print_game_bound(session.local_tcp_addr(), session.local_udp_addr())?;
+
+            tokio::select! {
+                _ = super::runtime::wait_for_shutdown_signal() => {}
+                closed_reason = session.wait_closed() => {
+                    match closed_reason {
+                        Some(reason) => eprintln!(
+                            "Connect forwarder closed ({}).",
+                            sanitize_cli_display(&reason)
+                        ),
+                        None => eprintln!("Connect forwarder closed."),
+                    }
+                }
+            }
+            drop(session);
+            return Ok(());
+        };
+
+        // Standalone ALPN_GAME mode.
+        crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
+        for relay in &rec.allowed_relay_urls {
+            validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
+        }
+
+        let keychain = open_hot_keychain(&ctx.state_dir)?;
+        let master_seed = super::load_or_init_master_seed(&keychain)?;
+        let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
+        if sk_transport.public_key() != rec.device_pubkey {
+            drop(standalone_lock);
+            bail!("derived device transport key does not match stored device_pubkey");
+        }
+
+        let mut ep_cfg = PenEndpointConfig::new(
+            *rec.group_id.as_bytes(),
+            *sk_transport.as_bytes(),
+            rec.allowed_relay_urls.clone(),
+        );
+        ep_cfg.alpns = Vec::new();
+        ep_cfg.allow_insecure_http = ctx.allow_insecure_http;
+        if ep_cfg.allowed_relay_urls.is_empty() {
+            ep_cfg.allow_relay_disabled = true;
+        }
+        let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
+
+        let mut host_addr = PeerEndpointAddr::new(*host_pk.as_bytes());
+        for addr in &direct_addrs {
+            host_addr = host_addr.with_direct_addr(*addr);
+        }
+        for relay in &rec.allowed_relay_urls {
+            host_addr = host_addr.with_relay_url(relay.clone());
+        }
+
+        let mon_dir = ctx.state_dir.clone();
+        let mon_pen = pen_target.pen_slug.clone();
+        let host_monitor = LiveHostActivityMonitor {
+            check_host_active: Arc::new(move || {
+                let mut live_store =
+                    ClientStore::open(mon_dir.clone()).map_err(|e| e.to_string())?;
+                Ok(super::runtime::verify_pen_game_host(&mut live_store, &mon_pen, &host_pk)
+                    .is_ok())
+            }),
+            check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
+        };
+
+        let tunnel_cfg = GameTunnelConfig {
+            share_fqdn,
+            host_addr,
+            protocol: game_proto,
+            local_tcp_port,
+            local_udp_port,
+            advisory_default_port,
+            auto_reconnect: true,
+            client_addr: None,
+            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
+        };
+
+        let tunnel = match GameClientTunnel::start_verified(
+            Arc::clone(&endpoint),
+            tunnel_cfg,
+            &state,
+            Some(host_monitor),
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(err) => {
+                endpoint.shutdown().await;
+                drop(standalone_lock);
+                bail!(
+                    "connect to peer {peer_prefix} service '{}' failed: {err}",
+                    sanitize_cli_display(&service)
+                );
+            }
+        };
+
+        print_game_bound(tunnel.local_tcp_addr(), tunnel.local_udp_addr())?;
+        tokio::select! {
+            _ = super::runtime::wait_for_shutdown_signal() => {}
+            _ = tunnel.closed() => {
+                eprintln!("Connect forwarder closed.");
+            }
+        }
+        tunnel.shutdown().await;
+        endpoint.shutdown().await;
+        drop(standalone_lock);
+        return Ok(());
+    }
+
+    // -------------------------------------------------------------------------
+    // Branch B: TCP listeners (`ALPN_STREAM`)
+    // -------------------------------------------------------------------------
+    let http_mode = !stdio && svc.http_identity;
+    let allow_relay = !svc.direct_only;
+
+    let print_tcp_bound = |addr_str: &str, relayed: bool, fallback_from: Option<u16>| -> anyhow::Result<()> {
+        if let Some(adv) = fallback_from {
+            eprintln!("default port {adv} busy locally; listening on {addr_str}");
+        }
         if ctx.json {
             println!(
                 "{}",
-                serde_json::to_string(&StreamDialBindJson {
-                    addr: addr_str.to_owned(),
+                serde_json::to_string(&StreamConnectBindJson {
+                    service: service.clone(),
+                    proto: "tcp".to_owned(),
+                    addr: Some(addr_str.to_owned()),
+                    tcp_addr: Some(addr_str.to_owned()),
+                    udp_addr: None,
                     relayed,
                 })?
             );
         } else {
-            println!("{addr_str}");
+            println!(
+                "Listening on {addr_str} -> {} ({host_label}, tcp) — Ctrl-C to stop",
+                sanitize_cli_display(&service),
+            );
         }
         Ok(())
     };
 
-    let peer_prefix = &peer_hex[..12];
-
-    // Acquire `daemon.lock` when entering standalone mode; if already held, coordinate over `ipc.sock`!
+    // Acquire `daemon.lock` when entering standalone mode; if already held, coordinate over `ipc.sock`.
     let Some(standalone_lock) = DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
     else {
         let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-        let req = DaemonIpcRequest::StreamDial {
-            group_id_hex: rec.group_id.to_hex(),
-            service: service.clone(),
-            target_peer_hex: peer_hex.clone(),
-            bind_tcp,
-            bind_unix,
-            http_mode: false,
-            allow_relay: false,
-        };
-
-        if parsed_bind.is_none() {
+        if stdio {
+            let req = DaemonIpcRequest::StreamDial {
+                group_id_hex: rec.group_id.to_hex(),
+                service: service.clone(),
+                target_peer_hex: peer_hex.clone(),
+                bind_tcp: None,
+                bind_unix: None,
+                http_mode: false,
+                allow_relay,
+            };
             let session = connect_stream_dial_stdio_via_daemon_ipc(&ipc_sock, &req)
                 .await
-                .map_err(|err| format_stream_dial_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
+                .map_err(|err| format_connect_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
             emit_relay_warning(session.relayed());
             let cancel = CancellationToken::new();
             let sig_cancel = cancel.clone();
@@ -1365,28 +2157,65 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
             return res;
         }
 
-        let mut session = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &req)
-            .await
-            .map_err(|err| format_stream_dial_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
+        // Default TCP loopback bind via daemon IPC: try explicit `--port`, else validated
+        // advisory `default_port` with clean `AddrInUse` fallback to `127.0.0.1:0`.
+        let preferred_port = port.or(svc.default_port);
+        let initial_bind = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            preferred_port.unwrap_or(0),
+        );
+        let make_req = |addr: SocketAddr| DaemonIpcRequest::StreamDial {
+            group_id_hex: rec.group_id.to_hex(),
+            service: service.clone(),
+            target_peer_hex: peer_hex.clone(),
+            bind_tcp: Some(addr),
+            bind_unix: None,
+            http_mode,
+            allow_relay,
+        };
+
+        let (mut session, fallback_from) =
+            match connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &make_req(initial_bind)).await
+            {
+                Ok(s) => (s, None),
+                Err(err)
+                    if port.is_none()
+                        && svc.default_port.is_some()
+                        && is_daemon_addr_in_use_error(&err) =>
+                {
+                    let ephem = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                    let s = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &make_req(ephem))
+                        .await
+                        .map_err(|e| format_connect_ipc_error(&ipc_sock, peer_prefix, &service, e))?;
+                    (s, svc.default_port)
+                }
+                Err(err) => {
+                    return Err(format_connect_ipc_error(
+                        &ipc_sock,
+                        peer_prefix,
+                        &service,
+                        err,
+                    ));
+                }
+            };
+
         emit_relay_warning(session.relayed());
         let bound_str = if let Some(tcp) = session.local_tcp_addr() {
             tcp.to_string()
-        } else if let Some(unix) = session.local_unix_path() {
-            unix.display().to_string()
         } else {
-            bail!("daemon IPC response omitted bound address");
+            bail!("daemon IPC response omitted bound TCP address");
         };
-        print_bound_output(&bound_str, session.relayed())?;
+        print_tcp_bound(&bound_str, session.relayed(), fallback_from)?;
 
         tokio::select! {
             _ = super::runtime::wait_for_shutdown_signal() => {}
             closed_reason = session.wait_closed() => {
                 match closed_reason {
                     Some(reason) => eprintln!(
-                        "Stream forwarder closed ({}).",
+                        "Connect forwarder closed ({}).",
                         sanitize_cli_display(&reason)
                     ),
-                    None => eprintln!("Stream forwarder closed."),
+                    None => eprintln!("Connect forwarder closed."),
                 }
             }
         }
@@ -1394,7 +2223,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
         return Ok(());
     };
 
-    // Standalone mode: daemon is NOT running and we hold `daemon.lock`.
+    // Standalone ALPN_STREAM mode: daemon is NOT running and we hold `daemon.lock`.
     crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
     for relay in &rec.allowed_relay_urls {
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
@@ -1421,7 +2250,10 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
     let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
     let dial_guard = build_standalone_dial_guard(&ctx.state_dir, &endpoint);
 
-    let mut peer_addr = PeerEndpointAddr::new(*resolved_peer.peer_id.as_bytes());
+    let mut peer_addr = PeerEndpointAddr::new(*host_pk.as_bytes());
+    for addr in &direct_addrs {
+        peer_addr = peer_addr.with_direct_addr(*addr);
+    }
     for relay in &rec.allowed_relay_urls {
         peer_addr = peer_addr.with_relay_url(relay.clone());
     }
@@ -1429,13 +2261,13 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
     let preamble = build_stream_bind_preamble(&service, &gossip)?;
 
     let stream_conn =
-        match StreamClientConnection::connect(&endpoint, &peer_addr, false).await {
+        match StreamClientConnection::connect(&endpoint, &peer_addr, allow_relay).await {
             Ok(c) => Arc::new(c),
             Err(err) => {
                 endpoint.shutdown().await;
                 drop(standalone_lock);
                 bail!(
-                    "stream dial to peer {peer_prefix} service '{}' failed: {err}",
+                    "connect to peer {peer_prefix} service '{}' failed: {err}",
                     sanitize_cli_display(&service)
                 );
             }
@@ -1443,12 +2275,11 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
     let relayed = stream_conn.is_relayed();
     let direct_loss = stream_conn.direct_loss_token();
 
-    // Periodic local Layer-0 authority re-check so offline/synced host demotion tears down standalone dial.
+    // Periodic local Layer-0 authority re-check so offline/synced host demotion tears down standalone connect.
     let session_cancel = CancellationToken::new();
     let mon_cancel = session_cancel.clone();
     let mon_dir = ctx.state_dir.clone();
     let mon_pen = pen_target.pen_slug.clone();
-    let mon_target = resolved_peer.peer_id;
     let mon_direct = direct_loss.clone();
     let monitor_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL);
@@ -1469,7 +2300,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
                             return false;
                         };
                         verify_pen_active_and_load_state(&mut st, &pen_c)
-                            .is_ok_and(|(_, auth)| auth.is_host_active(&mon_target))
+                            .is_ok_and(|(_, auth)| auth.is_host_active(&host_pk))
                     })
                     .await
                     .unwrap_or(false);
@@ -1482,8 +2313,8 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
         }
     });
 
-    let outcome: anyhow::Result<()> = match parsed_bind {
-        None => match stream_conn.open_bound_stream(&preamble).await {
+    let outcome: anyhow::Result<()> = if stdio {
+        match stream_conn.open_bound_stream(&preamble).await {
             Ok((send, recv)) => {
                 emit_relay_warning(relayed);
                 let sig_cancel = session_cancel.clone();
@@ -1504,71 +2335,73 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
                 Ok(())
             }
             Err(err) => Err(anyhow::anyhow!(
-                "stream dial to peer {peer_prefix} service '{}' failed: {err}",
+                "connect to peer {peer_prefix} service '{}' failed: {err}",
                 sanitize_cli_display(&service)
             )),
-        },
-        Some(StreamEndpointArg::Tcp(addr)) => {
-            let fwd_res = StreamLocalForwarder::start_tcp(
-                addr,
-                false,
-                Arc::clone(&stream_conn),
-                preamble,
-                |bound| {
-                    dial_guard.add_forbidden_port(bound.port());
-                },
-            )
-            .await;
-            match fwd_res {
-                Ok(forwarder) => {
-                    emit_relay_warning(relayed);
-                    let bound = forwarder.local_tcp_addr().expect("TCP bound addr");
-                    print_bound_output(&bound.to_string(), relayed)?;
-                    tokio::select! {
-                        _ = super::runtime::wait_for_shutdown_signal() => {}
-                        _ = session_cancel.cancelled() => {}
-                        _ = stream_conn.connection().closed() => {}
-                    }
-                    forwarder.shutdown().await;
-                    dial_guard.remove_forbidden_port(bound.port());
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
         }
-        #[cfg(unix)]
-        Some(StreamEndpointArg::Unix(path)) => {
-            match StreamLocalForwarder::start_unix(
-                &path,
-                &dial_guard,
-                false,
-                Arc::clone(&stream_conn),
-                preamble,
-            ) {
-                Ok(forwarder) => {
-                    emit_relay_warning(relayed);
-                    let bound = forwarder.local_unix_path().expect("Unix bound path");
-                    print_bound_output(&bound.display().to_string(), relayed)?;
-                    tokio::select! {
-                        _ = super::runtime::wait_for_shutdown_signal() => {}
-                        _ = session_cancel.cancelled() => {}
-                        _ = stream_conn.connection().closed() => {}
-                    }
-                    forwarder.shutdown().await;
-                    Ok(())
+    } else {
+        let preferred_port = port.or(svc.default_port);
+        let initial_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            preferred_port.unwrap_or(0),
+        );
+        let start_res = StreamLocalForwarder::start_tcp(
+            initial_addr,
+            http_mode,
+            Arc::clone(&stream_conn),
+            preamble.clone(),
+            |bound| {
+                dial_guard.add_forbidden_port(bound.port());
+            },
+        )
+        .await;
+        let (fwd_res, fallback_from) = match start_res {
+            Ok(fwd) => (Ok(fwd), None),
+            Err(err) if port.is_none() && svc.default_port.is_some() => {
+                let is_busy = err
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                    .any(|e| e.kind() == io::ErrorKind::AddrInUse);
+                if is_busy {
+                    let ephem = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                    let r = StreamLocalForwarder::start_tcp(
+                        ephem,
+                        http_mode,
+                        Arc::clone(&stream_conn),
+                        preamble,
+                        |bound| {
+                            dial_guard.add_forbidden_port(bound.port());
+                        },
+                    )
+                    .await;
+                    (r, svc.default_port)
+                } else {
+                    (Err(err), None)
                 }
-                Err(err) => Err(err),
             }
+            Err(err) => (Err(err), None),
+        };
+        match fwd_res {
+            Ok(forwarder) => {
+                emit_relay_warning(relayed);
+                let bound = forwarder.local_tcp_addr().expect("TCP bound addr");
+                print_tcp_bound(&bound.to_string(), relayed, fallback_from)?;
+                tokio::select! {
+                    _ = super::runtime::wait_for_shutdown_signal() => {}
+                    _ = session_cancel.cancelled() => {}
+                    _ = stream_conn.connection().closed() => {}
+                }
+                forwarder.shutdown().await;
+                dial_guard.remove_forbidden_port(bound.port());
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
-        #[cfg(not(unix))]
-        Some(StreamEndpointArg::Unix(_)) => Err(anyhow::anyhow!(
-            "Unix domain socket --bind paths are not supported on Windows; pass a loopback TCP address such as --bind 127.0.0.1:0"
-        )),
     };
 
     session_cancel.cancel();
     monitor_task.abort();
-    stream_conn.close(b"standalone stream dial ended");
+    stream_conn.close(b"standalone connect ended");
     endpoint.shutdown().await;
     drop(standalone_lock);
     outcome
@@ -1585,7 +2418,7 @@ mod tests {
         sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
     };
 
-    use crate::cli::{Cli, Commands};
+    use crate::cli::{Cli, CliGameProto, Commands};
 
     fn build_test_pen_with_devices(
         specs: &[(&str, &str, bool)],
@@ -1729,7 +2562,7 @@ mod tests {
         // Non-host rejected when require_host == true
         assert!(resolve_stream_peer_arg(&state, Some(&dir), "@alice/laptop", true).is_err());
         assert!(resolve_stream_peer_arg(&state, Some(&dir), &keys[1].to_hex(), true).is_err());
-        // Non-host allowed when require_host == false (e.g. `hogman listen --allow-peer`)
+        // Non-host allowed when require_host == false (e.g. `hogman listen --allow`)
         assert_eq!(
             resolve_stream_peer_arg(&state, Some(&dir), "@alice/laptop", false)
                 .unwrap()
@@ -1748,8 +2581,16 @@ mod tests {
         assert!(ambig.contains(&keys[2].to_hex()), "err={ambig}");
         assert!(ambig.contains(&keys[3].to_hex()), "err={ambig}");
 
+        // Bare handle `@alice` MUST fail closed AND list every active device under `@alice` (§1.1.1)!
+        let bare_err = resolve_stream_peer_arg(&state, Some(&dir), "@alice", false)
+            .unwrap_err()
+            .to_string();
+        assert!(bare_err.contains("@alice/gpu-box"), "err={bare_err}");
+        assert!(bare_err.contains("@alice/laptop"), "err={bare_err}");
+        assert!(bare_err.contains(&short_fingerprint(&keys[0])), "err={bare_err}");
+        assert!(bare_err.contains(&short_fingerprint(&keys[1])), "err={bare_err}");
+
         // Invalid syntax rejected
-        assert!(resolve_stream_peer_arg(&state, Some(&dir), "@alice", false).is_err());
         assert!(resolve_stream_peer_arg(&state, Some(&dir), "@alice/", false).is_err());
         assert!(resolve_stream_peer_arg(&state, Some(&dir), "/laptop", false).is_err());
     }
@@ -1768,7 +2609,7 @@ mod tests {
         assert!(parse_stream_endpoint_arg("127.0.0.1:0", false).is_err());
         // Non-loopback IP rejected
         assert!(parse_stream_endpoint_arg("192.168.1.10:22", false).is_err());
-        // Hostname:port typo rejected
+        // Hostname:port typo rejected by parse_stream_endpoint_arg
         assert!(parse_stream_endpoint_arg("localhost:22", false).is_err());
         // Parent traversal rejected
         assert!(parse_stream_endpoint_arg("../escape.sock", false).is_err());
@@ -1780,25 +2621,39 @@ mod tests {
             }
             other => panic!("expected Unix, got {other:?}"),
         }
+
+        // `parse_listen_cli_tcp_target` accepts localhost:<port>, rejects :port, LAN, and UDS!
+        assert_eq!(
+            parse_listen_cli_tcp_target("localhost:25565").unwrap(),
+            "127.0.0.1:25565".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_listen_cli_tcp_target("[::1]:2456").unwrap(),
+            "[::1]:2456".parse::<SocketAddr>().unwrap()
+        );
+        assert!(parse_listen_cli_tcp_target(":25565").is_err());
+        assert!(parse_listen_cli_tcp_target("192.168.1.10:25565").is_err());
+        assert!(parse_listen_cli_tcp_target("/run/app.sock").is_err());
+        assert!(parse_listen_cli_tcp_target("127.0.0.1:0").is_err());
     }
 
     #[test]
     fn clap_parses_listen_and_dial_subcommands() {
-        // `hogman listen` requires `<SERVICE>`, `<TARGET>`, and `--allow-peer`.
+        // `hogman listen` requires `<SERVICE>`, `<TARGET>`, and `--allow`.
         assert!(Cli::try_parse_from(["hogman", "listen"]).is_err());
-        assert!(Cli::try_parse_from(["hogman", "listen", "box-ssh", "127.0.0.1:22"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "listen", "box-ssh", "127.0.0.1:18022"]).is_err());
 
         let parsed = Cli::try_parse_from([
             "hogman",
             "listen",
             "--pen",
             "dev-lab",
-            "box-ssh",
-            "127.0.0.1:18022",
-            "--allow-peer",
-            "@alice/laptop",
-            "--allow-peer",
-            "@bob/box",
+            "valheim",
+            "127.0.0.1:2456",
+            "--proto",
+            "udp",
+            "--allow",
+            "all",
         ])
         .expect("parse hogman listen");
         match parsed.command {
@@ -1807,18 +2662,24 @@ mod tests {
                 pen,
                 service,
                 target,
-                allow_peers,
+                allow,
+                proto,
+                temp,
+                offline,
             }) => {
                 assert!(action.is_none());
                 assert_eq!(pen.as_deref(), Some("dev-lab"));
-                assert_eq!(service.as_deref(), Some("box-ssh"));
-                assert_eq!(target.as_deref(), Some("127.0.0.1:18022"));
-                assert_eq!(allow_peers, vec!["@alice/laptop", "@bob/box"]);
+                assert_eq!(service.as_deref(), Some("valheim"));
+                assert_eq!(target.as_deref(), Some("127.0.0.1:2456"));
+                assert_eq!(allow, vec!["all"]);
+                assert_eq!(proto, CliGameProto::Udp);
+                assert!(!temp);
+                assert!(!offline);
             }
             other => panic!("expected Listen, got {other:?}"),
         }
 
-        // `hogman listen list [--pen <slug>] [--json]` parses cleanly without service/target/--allow-peer.
+        // `hogman listen list [--pen <slug>] [--json]` and `hogman listen remove <name>`
         let list_parsed =
             Cli::try_parse_from(["hogman", "listen", "list", "--pen", "dev-lab", "--json"])
                 .expect("parse hogman listen list");
@@ -1828,42 +2689,65 @@ mod tests {
                 action: Some(ListenCommand::List { pen }),
                 service,
                 target,
-                allow_peers,
+                allow,
                 ..
             }) => {
                 assert_eq!(pen.as_deref(), Some("dev-lab"));
                 assert!(service.is_none());
                 assert!(target.is_none());
-                assert!(allow_peers.is_empty());
+                assert!(allow.is_empty());
             }
             other => panic!("expected Listen list, got {other:?}"),
+        }
+        let rm_parsed =
+            Cli::try_parse_from(["hogman", "listen", "remove", "valheim", "--pen", "dev-lab"])
+                .expect("parse hogman listen remove");
+        match rm_parsed.command {
+            Commands::Listen(ListenArgs {
+                action: Some(ListenCommand::Remove { name, pen, offline }),
+                ..
+            }) => {
+                assert_eq!(name, "valheim");
+                assert_eq!(pen.as_deref(), Some("dev-lab"));
+                assert!(!offline);
+            }
+            other => panic!("expected Listen remove, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["hogman", "listen", "list"]).is_ok());
         assert!(Cli::try_parse_from(["hogman", "listen", "list", "api"]).is_err());
         assert!(
-            Cli::try_parse_from(["hogman", "listen", "list", "--allow-peer", "@alice/laptop"])
-                .is_err()
+            Cli::try_parse_from(["hogman", "listen", "list", "--allow", "@alice/laptop"]).is_err()
         );
 
-        // Removed `hogman listen` flags (11 flags + `--list`) MUST fail clap parsing cleanly!
-        for bad_listen in [
+        // Retired legacy commands & flags MUST fail clap parsing cleanly!
+        for bad in [
+            vec!["hogman", "game", "connect", "minecraft"],
+            vec!["hogman", "dial", "ollama"],
+            vec!["hogman", "share", "mc", "127.0.0.1:25565", "--game"],
             vec!["hogman", "listen", "--list"],
+            vec![
+                "hogman",
+                "listen",
+                "api",
+                "127.0.0.1:18080",
+                "--allow-peer",
+                "@alice/laptop",
+            ],
             vec![
                 "hogman",
                 "listen",
                 "--persist",
                 "tickets",
                 "127.0.0.1:18080",
-                "--allow-peer",
+                "--allow",
                 "@alice/laptop",
             ],
-            vec!["hogman", "listen", "--remove", "tickets"],
             vec![
                 "hogman",
                 "listen",
                 "ssh-box",
                 "127.0.0.1:22",
-                "--allow-peer",
+                "--allow",
                 "@alice/laptop",
                 "--allow-sensitive-port",
             ],
@@ -1872,7 +2756,7 @@ mod tests {
                 "listen",
                 "api",
                 "127.0.0.1:18080",
-                "--allow-peer",
+                "--allow",
                 "@alice/laptop",
                 "--allow-relay",
             ],
@@ -1881,179 +2765,133 @@ mod tests {
                 "listen",
                 "api",
                 "127.0.0.1:18080",
-                "--allow-peer",
+                "--allow",
                 "@alice/laptop",
                 "--http-identity",
             ],
-            vec![
-                "hogman",
-                "listen",
-                "api",
-                "127.0.0.1:18080",
-                "--allow-peer",
-                "@alice/laptop",
-                "--allow-loopback-identity-headers",
-            ],
-            vec![
-                "hogman",
-                "listen",
-                "api",
-                "127.0.0.1:18080",
-                "--allow-peer",
-                "@alice/laptop",
-                "--max-body-bytes",
-                "4096",
-            ],
-            vec![
-                "hogman",
-                "listen",
-                "api",
-                "127.0.0.1:18080",
-                "--allow-peer",
-                "@alice/laptop",
-                "--max-streams-per-peer",
-                "16",
-            ],
-            vec![
-                "hogman",
-                "listen",
-                "api",
-                "127.0.0.1:18080",
-                "--allow-peer",
-                "@alice/laptop",
-                "--max-concurrent-streams",
-                "64",
-            ],
-            vec![
-                "hogman",
-                "listen",
-                "api",
-                "127.0.0.1:18080",
-                "--allow-peer",
-                "@alice/laptop",
-                "--response-header-timeout",
-                "120",
-            ],
-            vec![
-                "hogman",
-                "listen",
-                "api",
-                "127.0.0.1:18080",
-                "--allow-peer",
-                "@alice/laptop",
-                "--log-requests",
-            ],
         ] {
             assert!(
-                Cli::try_parse_from(bad_listen.clone()).is_err(),
-                "removed listen flag must fail clap parsing: {bad_listen:?}"
+                Cli::try_parse_from(bad.clone()).is_err(),
+                "retired command/flag must fail clap parsing: {bad:?}"
             );
         }
 
-        let dial_parsed = Cli::try_parse_from([
+        // `hogman connect` parses default bind, `--port`, `--stdio`, hidden `--peer`, `list`,
+        // `remove`, and `trust`!
+        let conn_parsed = Cli::try_parse_from([
             "hogman",
-            "dial",
+            "connect",
             "--pen",
             "dev-lab",
             "ollama",
+            "--port",
+            "11434",
             "--peer",
             "@alice/gpu-box",
-            "--bind",
-            "127.0.0.1:0",
             "--json",
         ])
-        .expect("parse hogman dial");
-        assert!(dial_parsed.json);
-        match dial_parsed.command {
-            Commands::Dial(DialArgs {
+        .expect("parse hogman connect");
+        assert!(conn_parsed.json);
+        match conn_parsed.command {
+            Commands::Connect(ConnectArgs {
                 action,
                 pen,
                 service,
+                port,
+                stdio,
                 peer,
-                bind,
+                direct_addrs,
             }) => {
                 assert!(action.is_none());
                 assert_eq!(pen.as_deref(), Some("dev-lab"));
                 assert_eq!(service.as_deref(), Some("ollama"));
+                assert_eq!(port, Some(11434));
+                assert!(!stdio);
                 assert_eq!(peer.as_deref(), Some("@alice/gpu-box"));
-                assert_eq!(bind.as_deref(), Some("127.0.0.1:0"));
+                assert!(direct_addrs.is_empty());
             }
-            other => panic!("expected Dial, got {other:?}"),
+            other => panic!("expected Connect, got {other:?}"),
         }
 
-        // `hogman dial list [--pen <slug>] [--json]` parses cleanly and rejects conflicting args.
-        let dial_list = Cli::try_parse_from(["hogman", "dial", "list", "--pen", "dev-lab", "--json"])
-            .expect("parse hogman dial list");
-        assert!(dial_list.json);
-        match dial_list.command {
-            Commands::Dial(DialArgs {
-                action: Some(DialCommand::List { pen }),
+        // `--stdio` conflicts with `--port`
+        assert!(
+            Cli::try_parse_from(["hogman", "connect", "ssh-box", "--stdio", "--port", "2222"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["hogman", "connect", "ssh-box", "--stdio"]).is_ok());
+
+        let conn_list =
+            Cli::try_parse_from(["hogman", "connect", "list", "--pen", "dev-lab", "--json"])
+                .expect("parse hogman connect list");
+        assert!(conn_list.json);
+        match conn_list.command {
+            Commands::Connect(ConnectArgs {
+                action: Some(ConnectCommand::List { pen }),
                 service,
+                port,
+                stdio,
                 peer,
-                bind,
                 ..
             }) => {
                 assert_eq!(pen.as_deref(), Some("dev-lab"));
                 assert!(service.is_none());
+                assert!(port.is_none());
+                assert!(!stdio);
                 assert!(peer.is_none());
-                assert!(bind.is_none());
             }
-            other => panic!("expected Dial list, got {other:?}"),
+            other => panic!("expected Connect list, got {other:?}"),
         }
-        assert!(Cli::try_parse_from(["hogman", "dial"]).is_err());
-        assert!(Cli::try_parse_from(["hogman", "dial", "list"]).is_ok());
-        assert!(Cli::try_parse_from(["hogman", "dial", "list", "tickets"]).is_err());
-        assert!(Cli::try_parse_from(["hogman", "dial", "list", "--peer", "@a/b"]).is_err());
 
-        // Removed `hogman dial` flags (5 flags + `--list`) MUST fail clap parsing cleanly!
-        for bad_dial in [
-            vec!["hogman", "dial", "--list"],
-            vec![
-                "hogman",
-                "dial",
-                "--persist",
-                "tickets",
-                "--peer",
-                "@alice/box",
-                "--bind",
-                "127.0.0.1:18080",
-            ],
-            vec!["hogman", "dial", "--remove", "tickets"],
-            vec![
-                "hogman",
-                "dial",
-                "tickets",
-                "--peer",
-                "@alice/box",
-                "--bind",
-                "127.0.0.1:18080",
-                "--name",
-                "alias",
-            ],
-            vec![
-                "hogman",
-                "dial",
-                "tickets",
-                "--peer",
-                "@alice/box",
-                "--bind",
-                "127.0.0.1:0",
-                "--http",
-            ],
-            vec![
-                "hogman",
-                "dial",
-                "tickets",
-                "--peer",
-                "@alice/box",
-                "--allow-relay",
-            ],
-        ] {
-            assert!(
-                Cli::try_parse_from(bad_dial.clone()).is_err(),
-                "removed dial flag must fail clap parsing: {bad_dial:?}"
-            );
+        let conn_rm =
+            Cli::try_parse_from(["hogman", "connect", "remove", "ollama", "--pen", "dev-lab"])
+                .expect("parse hogman connect remove");
+        match conn_rm.command {
+            Commands::Connect(ConnectArgs {
+                action: Some(ConnectCommand::Remove { name, pen }),
+                ..
+            }) => {
+                assert_eq!(name, "ollama");
+                assert_eq!(pen.as_deref(), Some("dev-lab"));
+            }
+            other => panic!("expected Connect remove, got {other:?}"),
         }
+
+        let peer_hex = "11".repeat(32);
+        let conn_trust = Cli::try_parse_from([
+            "hogman",
+            "connect",
+            "trust",
+            "ollama",
+            "--peer",
+            &peer_hex,
+            "--pen",
+            "dev-lab",
+            "--yes",
+        ])
+        .expect("parse hogman connect trust");
+        match conn_trust.command {
+            Commands::Connect(ConnectArgs {
+                action:
+                    Some(ConnectCommand::Trust {
+                        name,
+                        peer,
+                        pen,
+                        yes,
+                    }),
+                ..
+            }) => {
+                assert_eq!(name, "ollama");
+                assert_eq!(peer, peer_hex);
+                assert_eq!(pen.as_deref(), Some("dev-lab"));
+                assert!(yes);
+            }
+            other => panic!("expected Connect trust, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["hogman", "connect"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "connect", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["hogman", "connect", "list", "tickets"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "connect", "list", "--peer", "@a/b"]).is_err());
     }
 
     #[cfg(unix)]
@@ -2062,7 +2900,7 @@ mod tests {
         use crate::daemon::DaemonIpcError;
 
         let sock = PathBuf::from("/tmp/fake/ipc.sock");
-        let remote_err = format_stream_dial_ipc_error(
+        let remote_err = format_connect_ipc_error(
             &sock,
             "a1b2c3d4e5f6",
             "my-api",
@@ -2072,20 +2910,16 @@ mod tests {
         )
         .to_string();
         assert!(
-            remote_err.contains("stream dial to peer a1b2c3d4e5f6 service 'my-api' failed:"),
+            remote_err.contains("connect to peer a1b2c3d4e5f6 service 'my-api' failed:"),
             "err={remote_err}"
         );
         assert!(remote_err.contains("zero stream bytes relayed"), "err={remote_err}");
         assert!(
             !remote_err.contains("state lock"),
-            "remote dial error must never blame state lock: {remote_err}"
-        );
-        assert!(
-            !remote_err.contains("game bytes"),
-            "ALPN_STREAM error must never mention game bytes: {remote_err}"
+            "remote connect error must never blame state lock: {remote_err}"
         );
 
-        let local_err = format_stream_dial_ipc_error(
+        let local_err = format_connect_ipc_error(
             &sock,
             "a1b2c3d4e5f6",
             "my-api",
@@ -2145,14 +2979,15 @@ mod tests {
     fn pr3_dial_optional_peer_clap_and_fail_closed_discovery_resolution() {
         use hogman_dag::{HostShareEntry, HostShareKind};
 
-        // Clap allows omitting `--peer` on foreground `hogman dial` (stdio or `--bind`) while
-        // `hogman dial list` rejects `--peer`.
-        assert!(Cli::try_parse_from(["hogman", "dial", "tickets"]).is_ok());
+        use crate::ops::{ConnectAlpn, resolve_connect_target_with_tofu};
+
+        // Clap allows omitting `--peer` on foreground `hogman connect` while `connect list`
+        // rejects `--peer`.
+        assert!(Cli::try_parse_from(["hogman", "connect", "tickets"]).is_ok());
         assert!(
-            Cli::try_parse_from(["hogman", "dial", "tickets", "--bind", "127.0.0.1:18080"]).is_ok()
+            Cli::try_parse_from(["hogman", "connect", "tickets", "--port", "18080"]).is_ok()
         );
-        assert!(Cli::try_parse_from(["hogman", "dial", "list", "--peer", "@a/b"]).is_err());
-        assert!(Cli::try_parse_from(["hogman", "dial", "--list", "--peer", "@a/b"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "connect", "list", "--peer", "@a/b"]).is_err());
 
         let (state, dir, keys) = build_test_pen_with_devices(&[
             ("alice", "srv-a", true),
@@ -2182,16 +3017,16 @@ mod tests {
         );
 
         // 0 matches -> fail closed with guidance to pass `--peer`.
-        let err0 = resolve_stream_dial_peer_from_discovery(&state, &rec, "tickets")
+        let err0 = resolve_connect_target_with_tofu(None, &state, &rec, "tickets", None)
             .expect_err("0 matches must fail closed");
         let msg0 = err0.to_string();
         assert!(
-            msg0.contains("no active host advertises stream 'tickets'")
-                && msg0.contains("pass --peer"),
+            msg0.contains("no remote host is currently advertising listener 'tickets'")
+                && msg0.contains("--peer"),
             "msg0={msg0}"
         );
 
-        // Advertise `tickets` on Host A only (with display hints true).
+        // Advertise `tickets` on Host A only (with http_identity + allow_relay).
         rec.host_shares_pins.insert(host_a, (state.gmk_epoch(), 1));
         rec.cached_host_shares.insert(
             host_a,
@@ -2205,35 +3040,24 @@ mod tests {
                 stream_allow_relay: true,
             }],
         );
-        let resolved = resolve_stream_dial_peer_from_discovery(&state, &rec, "tickets")
+        let resolved = resolve_connect_target_with_tofu(None, &state, &rec, "tickets", None)
             .expect("unique non-self host must resolve");
-        assert_eq!(resolved.peer_id, host_a);
-        assert_eq!(resolved.handle.as_deref(), Some("alice"));
-        assert!(resolved.is_host);
-        let notice = format_auto_resolved_stream_peer_notice("tickets", &resolved);
+        assert_eq!(resolved.service.host_peer_id, host_a);
+        assert_eq!(resolved.service.alpn, ConnectAlpn::Stream);
+        assert!(resolved.service.http_identity);
+        assert!(!resolved.service.direct_only);
+        let notice = resolved.newly_pinned_notice.expect("first-connect pin notice");
         assert!(
-            notice.contains("@alice/srv-a")
-                && notice.contains(&resolved.short_fingerprint)
-                && notice.contains("pin --peer"),
+            notice.contains("Pinned 'tickets'") && notice.contains("@alice/srv-a"),
             "notice={notice}"
         );
-        let mut unlabeled = resolved.clone();
-        unlabeled.handle = None;
-        unlabeled.device_name = None;
-        let unlabeled_notice = format_auto_resolved_stream_peer_notice("tick\x1b[31mets", &unlabeled);
-        assert!(
-            !unlabeled_notice.contains('\x1b')
-                && unlabeled_notice.contains(&unlabeled.short_fingerprint)
-                && unlabeled_notice.contains("pin --peer"),
-            "unlabeled_notice={unlabeled_notice}"
-        );
 
-        // Self-exclusion: if local device is Host A, Host A's own stream is excluded (0 matches).
+        // Self-exclusion: if local device is Host A, Host A's own listener is excluded.
         let mut self_rec = rec.clone();
         self_rec.device_pubkey = host_a;
         assert!(
-            resolve_stream_dial_peer_from_discovery(&state, &self_rec, "tickets").is_err(),
-            "self-hosted stream must be excluded from discovery resolution"
+            resolve_connect_target_with_tofu(None, &state, &self_rec, "tickets", None).is_err(),
+            "self-hosted listener must be excluded from unpinned resolution"
         );
 
         // 2 competing hosts advertise `tickets` -> fail closed listing BOTH hosts!
@@ -2250,16 +3074,16 @@ mod tests {
                 stream_allow_relay: false,
             }],
         );
-        let err2 = resolve_stream_dial_peer_from_discovery(&state, &rec, "tickets")
+        let err2 = resolve_connect_target_with_tofu(None, &state, &rec, "tickets", None)
             .expect_err("ambiguous >= 2 matches must fail closed");
         let msg2 = err2.to_string();
         assert!(
             msg2.contains("@alice/srv-a")
-                && msg2.contains(&host_a.to_hex()[..12])
+                && msg2.contains(&host_a.to_hex())
                 && msg2.contains("@bob/srv-b")
-                && msg2.contains(&host_b.to_hex()[..12])
-                && msg2.contains("pass --peer"),
-            "ambiguity error must list both hosts and require --peer: {msg2}"
+                && msg2.contains(&host_b.to_hex())
+                && msg2.contains("hogman connect trust"),
+            "ambiguity error must list both hosts and trust command: {msg2}"
         );
     }
 
@@ -2267,21 +3091,21 @@ mod tests {
     fn pr1_listen_cli_parses_response_header_timeout_and_enforces_share_slug_bounds() {
         use clap::Parser;
         use hogman_dag::names::validate_share_slug;
-        use hogman_hostd::config::{LocalStreamSpec, LocalStreamsFile};
+        use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile};
         use hogman_hostd::ssrf::DialGuard;
         use hogman_net::stream::validate_stream_service_slug;
 
         use crate::cli::Cli;
         use crate::manifest::parse_manifest_bytes;
 
-        // `--response-header-timeout` moved strictly to `hogman.toml` (`response_header_timeout_secs`).
+        // Removed tuning flags & `--allow-peer` fail clap parsing cleanly.
         assert!(
             Cli::try_parse_from([
                 "hogman",
                 "listen",
                 "ollama",
                 "127.0.0.1:11434",
-                "--allow-peer",
+                "--allow",
                 "@alice/laptop",
                 "--response-header-timeout",
                 "300",
@@ -2290,56 +3114,79 @@ mod tests {
             "removed --response-header-timeout flag must fail clap parsing"
         );
 
-        // Declarative `hogman.toml` parses valid `response_header_timeout_secs = 300`, and
-        // `LocalStreamsFile` enforces the exact `1..=600` bounds!
+        // Slim 11-field `hogman.toml` parses clean `http_identity = true` and rejects removed
+        // tuning key `response_header_timeout_secs` with an explicit migration hint!
         let toml_ok = r#"
 version = 1
 
 [pens.lab.listeners.ollama]
 target = "127.0.0.1:11434"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
+direct_only = true
 http_identity = true
-allow_loopback_identity_headers = true
+"#;
+        let parsed = parse_manifest_bytes(toml_ok.as_bytes()).expect("valid 11-field manifest");
+        assert!(parsed.pens["lab"].listeners["ollama"].http_identity);
+
+        let toml_legacy = r#"
+version = 1
+
+[pens.lab.listeners.ollama]
+target = "127.0.0.1:11434"
+allow = ["@alice/laptop"]
 response_header_timeout_secs = 300
 "#;
-        let parsed = parse_manifest_bytes(toml_ok.as_bytes()).expect("valid manifest parses");
-        assert_eq!(
-            parsed.pens["lab"].listeners["ollama"].response_header_timeout_secs,
-            300
+        let legacy_err = parse_manifest_bytes(toml_legacy.as_bytes())
+            .expect_err("removed response_header_timeout_secs must fail closed")
+            .to_string();
+        assert!(
+            legacy_err.contains("response_header_timeout_secs"),
+            "legacy_err={legacy_err}"
         );
 
+        // `LocalStreamsFile` v2 validates TCP & UDP listeners cleanly and rejects `allow = "all"`
+        // with `http_identity = true` or sensitive ports!
         let dg = DialGuard::new();
         let peer_hex = "11".repeat(32);
-        let mut valid_spec =
-            LocalStreamSpec::tcp("ollama", "127.0.0.1:11434".parse().unwrap(), vec![peer_hex.clone()]);
+        let mut valid_spec = LocalStreamSpec::tcp(
+            "ollama",
+            "127.0.0.1:11434".parse().unwrap(),
+            LocalAllowedPeers::Explicit(vec![peer_hex]),
+        );
         valid_spec.http_identity = true;
-        valid_spec.allow_loopback_identity_headers = true;
-        valid_spec.upstream_response_header_timeout_secs = 300;
         assert!(
             LocalStreamsFile::new(vec![valid_spec])
-                .to_stream_service_specs(&dg, false)
+                .to_listener_specs(
+                    Some("lab"),
+                    "pens.example",
+                    hogman_hostd::ssrf::UpstreamPolicy::default(),
+                    &dg,
+                    false,
+                )
                 .is_ok()
         );
 
-        for bad in [0u64, 601u64] {
-            let mut bad_spec = LocalStreamSpec::tcp(
-                "ollama",
-                "127.0.0.1:11434".parse().unwrap(),
-                vec![peer_hex.clone()],
-            );
-            bad_spec.http_identity = true;
-            bad_spec.allow_loopback_identity_headers = true;
-            bad_spec.upstream_response_header_timeout_secs = bad;
-            assert!(
-                LocalStreamsFile::new(vec![bad_spec])
-                    .to_stream_service_specs(&dg, false)
-                    .is_err(),
-                "response_header_timeout_secs {bad} must fail LocalStreamsFile validation"
-            );
-        }
+        let mut bad_all_http = LocalStreamSpec::tcp(
+            "ollama",
+            "127.0.0.1:11434".parse().unwrap(),
+            LocalAllowedPeers::All,
+        );
+        bad_all_http.http_identity = true;
+        assert!(
+            LocalStreamsFile::new(vec![bad_all_http])
+                .to_listener_specs(
+                    Some("lab"),
+                    "pens.example",
+                    hogman_hostd::ssrf::UpstreamPolicy::default(),
+                    &dg,
+                    false,
+                )
+                .is_err(),
+            "allow = all with http_identity = true must fail closed"
+        );
 
         // New `hogman listen` CLI invocations enforce `validate_share_slug` (`3..=20`, no `--`,
-        // not reserved), while wire `StreamBindPreamble` / `LocalDialSpec` retain `3..=32`.
+        // not reserved), while wire `StreamBindPreamble` / `LocalConnectSpec` retain `3..=32`.
         let long_32 = "a-very-long-service-slug-28c";
         assert!(validate_share_slug(long_32).is_err());
         assert!(validate_stream_service_slug(long_32).is_ok());
@@ -2348,12 +3195,42 @@ response_header_timeout_secs = 300
         assert!(validate_share_slug("ollama").is_ok());
     }
 
+    #[test]
+    fn parse_listen_allow_args_rejects_star_pen_and_mixed_all() {
+        let (state, dir, keys) = build_test_pen_with_devices(&[
+            ("alice", "laptop", false),
+            ("bob", "desktop", true),
+        ]);
+
+        assert!(matches!(
+            parse_listen_allow_args(&state, Some(&dir), &["all".to_owned()]).unwrap(),
+            ParsedListenAllow::All
+        ));
+        assert!(parse_listen_allow_args(&state, Some(&dir), &["*".to_owned()]).is_err());
+        assert!(parse_listen_allow_args(&state, Some(&dir), &["pen".to_owned()]).is_err());
+        assert!(
+            parse_listen_allow_args(
+                &state,
+                Some(&dir),
+                &["all".to_owned(), "@alice/laptop".to_owned()],
+            )
+            .is_err()
+        );
+        match parse_listen_allow_args(&state, Some(&dir), &["@alice/laptop".to_owned()]).unwrap() {
+            ParsedListenAllow::Explicit(peers) => {
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].peer_id, keys[0]);
+            }
+            other => panic!("expected Explicit, got {other:?}"),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn fric020_persist_dial_unix_bind_rejects_symlink_non_socket_and_live_socket() {
         use std::os::unix::fs::PermissionsExt;
 
-        use crate::manifest::validate_persist_dial_unix_bind_target;
+        use crate::manifest::validate_persist_connect_unix_bind_target;
 
         let mut rnd = [0u8; 6];
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
@@ -2365,13 +3242,13 @@ response_header_timeout_secs = 300
 
         // 1. Non-existent socket inside a valid 0700 non-symlink directory -> OK.
         let clean_sock = good_dir.join("ok.sock");
-        validate_persist_dial_unix_bind_target(&clean_sock, false)
+        validate_persist_connect_unix_bind_target(&clean_sock, false)
             .expect("non-existent path in 0700 parent must be accepted");
 
-        // 2. Existing regular file at target -> rejected before writing dials.json.
+        // 2. Existing regular file at target -> rejected before writing connects.json.
         let reg_file = good_dir.join("regular.sock");
         std::fs::write(&reg_file, b"not a socket").unwrap();
-        let err_reg = validate_persist_dial_unix_bind_target(&reg_file, false)
+        let err_reg = validate_persist_connect_unix_bind_target(&reg_file, false)
             .expect_err("regular file target must be rejected");
         assert!(
             err_reg.to_string().contains("non-socket"),
@@ -2381,7 +3258,7 @@ response_header_timeout_secs = 300
         // 3. Existing directory at target -> rejected.
         let sub_dir = good_dir.join("dir.sock");
         std::fs::create_dir(&sub_dir).unwrap();
-        let err_dir = validate_persist_dial_unix_bind_target(&sub_dir, false)
+        let err_dir = validate_persist_connect_unix_bind_target(&sub_dir, false)
             .expect_err("directory target must be rejected");
         assert!(
             err_dir.to_string().contains("non-socket"),
@@ -2391,7 +3268,7 @@ response_header_timeout_secs = 300
         // 4. Existing symlink at target (even dangling or pointing to a socket) -> rejected.
         let sym_target = good_dir.join("sym.sock");
         std::os::unix::fs::symlink(&clean_sock, &sym_target).unwrap();
-        let err_sym = validate_persist_dial_unix_bind_target(&sym_target, true)
+        let err_sym = validate_persist_connect_unix_bind_target(&sym_target, true)
             .expect_err("symlink target must always be rejected");
         assert!(
             err_sym.to_string().contains("symlink"),
@@ -2401,8 +3278,9 @@ response_header_timeout_secs = 300
         // 5. Symlink parent directory -> rejected by O_NOFOLLOW parent check.
         let sym_parent = base.join("egress-link");
         std::os::unix::fs::symlink(&good_dir, &sym_parent).unwrap();
-        let err_sym_parent = validate_persist_dial_unix_bind_target(&sym_parent.join("a.sock"), false)
-            .expect_err("symlink parent dir must be rejected");
+        let err_sym_parent =
+            validate_persist_connect_unix_bind_target(&sym_parent.join("a.sock"), false)
+                .expect_err("symlink parent dir must be rejected");
         assert!(
             err_sym_parent.to_string().contains("O_NOFOLLOW")
                 || err_sym_parent.to_string().contains("symlink")
@@ -2410,20 +3288,21 @@ response_header_timeout_secs = 300
             "err_sym_parent={err_sym_parent}"
         );
 
-        // 6. Live Unix socket at target -> rejected for a new dial, allowed for in-place upsert,
+        // 6. Live Unix socket at target -> rejected for a new connect, allowed for in-place upsert,
         //    and stale socket (ECONNREFUSED after listener drop) -> allowed.
         let live_sock = good_dir.join("live.sock");
         let listener = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
-        let err_live = validate_persist_dial_unix_bind_target(&live_sock, false)
+        let err_live = validate_persist_connect_unix_bind_target(&live_sock, false)
             .expect_err("live unrelated socket must be rejected");
         assert!(
             err_live.to_string().contains("live Unix socket"),
             "err_live={err_live}"
         );
-        validate_persist_dial_unix_bind_target(&live_sock, true)
-            .expect("in-place upsert of same dial over its own live same-UID socket must be allowed");
+        validate_persist_connect_unix_bind_target(&live_sock, true).expect(
+            "in-place upsert of same connect over its own live same-UID socket must be allowed",
+        );
         drop(listener);
-        validate_persist_dial_unix_bind_target(&live_sock, false)
+        validate_persist_connect_unix_bind_target(&live_sock, false)
             .expect("stale same-UID socket returning ECONNREFUSED must be allowed");
 
         let _ = std::fs::remove_dir_all(&base);

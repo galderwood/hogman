@@ -664,7 +664,8 @@ async fn run_receive_set_enabled(
     prompt_io: &mut dyn SendPromptIo,
 ) -> anyhow::Result<()> {
     use crate::daemon::{
-        default_ipc_socket_path, is_daemon_lock_held, receive_set_enabled_via_daemon_ipc,
+        default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
+        receive_set_enabled_via_daemon_ipc,
     };
     use crate::state::{ClientStore, PenLifecycleStatus};
 
@@ -693,7 +694,7 @@ async fn run_receive_set_enabled(
     }
 
     let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let daemon_live = ipc_sock.exists() && is_daemon_lock_held(&ctx.state_dir);
+    let daemon_live = is_ipc_endpoint_present(&ipc_sock) && is_daemon_lock_held(&ctx.state_dir);
     if daemon_live {
         receive_set_enabled_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex(), enabled)
             .await
@@ -741,7 +742,8 @@ async fn run_receive_clean(
     dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use crate::daemon::{
-        default_ipc_socket_path, is_daemon_lock_held, receive_clean_via_daemon_ipc,
+        default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
+        receive_clean_via_daemon_ipc,
     };
     use crate::state::ClientStore;
 
@@ -762,7 +764,7 @@ async fn run_receive_clean(
     };
 
     let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let cleaned = if ipc_sock.exists() && is_daemon_lock_held(&ctx.state_dir) {
+    let cleaned = if is_ipc_endpoint_present(&ipc_sock) && is_daemon_lock_held(&ctx.state_dir) {
         receive_clean_via_daemon_ipc(&ipc_sock, gid_hex, resolved_dir)
             .await
             .map_err(|err| anyhow::anyhow!("failed cleaning partial transfers: {err}"))?

@@ -7,7 +7,6 @@ use super::websocket::{
     validate_websocket_upgrade_response,
 };
 use super::*;
-use crate::config::SetCookieGuardMode;
 
 #[test]
 fn triple_lock_enforces_exact_4_way_equality_and_header_rules() {
@@ -139,7 +138,7 @@ fn set_cookie_guard_blocks_wider_domains_and_preserves_exact_and_host_only() {
         HeaderValue::from_static("legacy=1"),
     );
 
-    let stripped = enforce_set_cookie_guard(&mut headers, fqdn, SetCookieGuardMode::Strip).unwrap();
+    let stripped = enforce_set_cookie_guard(&mut headers, fqdn);
     assert_eq!(stripped, 3);
     assert!(headers.get("set-cookie2").is_none());
 
@@ -462,7 +461,7 @@ fn peer_semaphores_prune_back_to_zero_across_50_peers_and_h2_limit_is_wired() {
 fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
     use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
-    use crate::ssrf::{DialGuard, IdentityHeaderConfig};
+    use crate::ssrf::DialGuard;
 
     hogman_net::ensure_crypto_provider();
     let acl = make_unit_proxy_acl();
@@ -481,14 +480,10 @@ fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
         scope: ShareScope::RootPen,
         target: UpstreamTarget::UnixSocket {
             path: state_dir.join("daemon.sock"),
-            upstream_host: None,
             access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
             peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     assert!(matches!(
         proxy.register_share(&evil_share),
@@ -537,49 +532,24 @@ fn peer_stream_permit_concurrent_acquire_and_drop_never_leaks_semaphore() {
 #[cfg(unix)]
 #[test]
 fn upstream_ca_pem_rejects_symlinks_and_world_writable_files() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!(
-        "hm-proxy-ca-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    let key_pair = rcgen::KeyPair::generate().unwrap();
-    let mut params = rcgen::CertificateParams::new(vec!["upstream.example".to_owned()]).unwrap();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let pem = params.self_signed(&key_pair).unwrap().pem();
-
-    let ca_path = dir.join("ca.pem");
-    std::fs::write(&ca_path, &pem).unwrap();
-    std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
     let default_roots = std::sync::Arc::new(rustls::RootCertStore::empty());
+    let valid_pin = format!("sha256:{}", "cd".repeat(32));
     assert!(
-        super::tls::build_upstream_tls_connector(Some(&ca_path), None, &default_roots).is_ok(),
-        "valid private upstream_ca_pem must succeed"
+        super::tls::build_upstream_tls_connector(Some(&valid_pin), &default_roots).is_ok(),
+        "valid sha256: SPKI pin must succeed"
     );
-
-    // Symlink must fail closed via O_NOFOLLOW.
-    let link_path = dir.join("ca-link.pem");
-    std::os::unix::fs::symlink(&ca_path, &link_path).unwrap();
     assert!(
-        super::tls::build_upstream_tls_connector(Some(&link_path), None, &default_roots).is_err(),
-        "symlink upstream_ca_pem must fail closed"
+        super::tls::build_upstream_tls_connector(Some(&"cd".repeat(32)), &default_roots).is_ok(),
+        "valid bare 64-hex SPKI pin must succeed"
     );
-
-    // World-writable PEM file must fail closed.
-    std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o666)).unwrap();
     assert!(
-        super::tls::build_upstream_tls_connector(Some(&ca_path), None, &default_roots).is_err(),
-        "world-writable upstream_ca_pem must fail closed"
+        super::tls::build_upstream_tls_connector(None, &default_roots).is_ok(),
+        "default root store connector must succeed"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        super::tls::build_upstream_tls_connector(Some("not-a-pin"), &default_roots).is_err(),
+        "malformed tls_pin must fail closed"
+    );
 }
 
 fn make_unit_proxy_acl_with_peer() -> (
@@ -878,7 +848,6 @@ async fn direct_only_unknown_path_returns_503_h1_and_h2_without_reading_body_or_
     use super::path_ctx::WebStreamPathContext;
     use crate::acl::HOSTD_CLOSE_CODE_REVOKED;
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
-    use crate::ssrf::IdentityHeaderConfig;
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -898,12 +867,8 @@ async fn direct_only_unknown_path_returns_503_h1_and_h2_without_reading_body_or_
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: true,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1112,7 +1077,6 @@ async fn direct_only_relayed_wait_does_not_starve_permit_and_always_direct_succe
     use super::path_ctx::{WebConnectionPathContext, WebStreamPathContext};
     use crate::acl::HOSTD_CLOSE_CODE_REVOKED;
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
-    use crate::ssrf::IdentityHeaderConfig;
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -1140,12 +1104,8 @@ async fn direct_only_relayed_wait_does_not_starve_permit_and_always_direct_succe
             scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
-                upstream_host: None,
             },
-            identity_headers: IdentityHeaderConfig::default(),
-            set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: true,
-            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1257,7 +1217,6 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
     use super::path_ctx::{WebConnectionPathContext, WebStreamPathContext};
     use crate::acl::{HOSTD_CLOSE_CODE_DIRECT_LOST, HOSTD_CLOSE_CODE_REVOKED};
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
-    use crate::ssrf::IdentityHeaderConfig;
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -1291,36 +1250,24 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(direct_up),
-                    upstream_host: None,
                 },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: true,
-                forwarded_headers: true,
             },
             ShareConfig {
                 fqdn: direct_ws_fqdn.to_owned(),
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(ws_up),
-                    upstream_host: None,
                 },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: true,
-                forwarded_headers: true,
             },
             ShareConfig {
                 fqdn: sibling_fqdn.to_owned(),
                 scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(sib_up),
-                    upstream_host: None,
                 },
-                identity_headers: IdentityHeaderConfig::default(),
-                set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
-                forwarded_headers: true,
             },
         ])
         .unwrap();
@@ -1588,7 +1535,6 @@ async fn share_route_key_noop_reload_carries_over_route_cancel_and_invalidation_
     use tokio_util::sync::CancellationToken;
 
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
-    use crate::ssrf::IdentityHeaderConfig;
 
     hogman_net::ensure_crypto_provider();
     let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
@@ -1615,24 +1561,16 @@ async fn share_route_key_noop_reload_carries_over_route_cancel_and_invalidation_
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: loopback_http_url(http_up),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     let ws_cfg = ShareConfig {
         fqdn: ws_fqdn.to_owned(),
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: loopback_http_url(ws_up),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     proxy
         .replace_shares(&[http_cfg.clone(), ws_cfg.clone()])
@@ -1781,7 +1719,6 @@ async fn folder_recreate_at_same_path_invalidates_route_key_replaces_dir_and_can
     use tokio_util::sync::CancellationToken;
 
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
-    use crate::ssrf::IdentityHeaderConfig;
 
     hogman_net::ensure_crypto_provider();
     let base = std::env::temp_dir().join(format!(
@@ -1814,14 +1751,8 @@ async fn folder_recreate_at_same_path_invalidates_route_key_replaces_dir_and_can
         scope: ShareScope::RootPen,
         target: UpstreamTarget::StaticFolder {
             root_dir: folder_path.clone(),
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: false,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     proxy.replace_shares(std::slice::from_ref(&folder_cfg)).unwrap();
     let orig_cancel = proxy.route_cancel_token_for_test(fqdn).unwrap();
@@ -1894,33 +1825,9 @@ async fn folder_recreate_at_same_path_invalidates_route_key_replaces_dir_and_can
 #[cfg(unix)]
 #[test]
 fn share_route_key_ca_pem_rotation_invalidates_route_cancel() {
-    use std::os::unix::fs::PermissionsExt;
-
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
-    use crate::ssrf::IdentityHeaderConfig;
 
     hogman_net::ensure_crypto_provider();
-    let dir = std::env::temp_dir().join(format!(
-        "hm-ca-rot-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    let gen_ca_pem = |cn: &str| {
-        let kp = rcgen::KeyPair::generate().unwrap();
-        let mut params = rcgen::CertificateParams::new(vec![cn.to_owned()]).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params.self_signed(&kp).unwrap().pem()
-    };
-
-    let ca_path = dir.join("ca.pem");
-    std::fs::write(&ca_path, gen_ca_pem("ca-v1.example")).unwrap();
-    std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
     let acl = make_unit_proxy_acl();
     let resolver = ShareCertResolver::new();
     let proxy = HttpProxyServer::new(
@@ -1932,44 +1839,38 @@ fn share_route_key_ca_pem_rotation_invalidates_route_cancel() {
     .unwrap();
 
     let fqdn = "tlsapp--mypen.pens.example";
-    let cfg = ShareConfig {
+    let mut cfg = ShareConfig {
         fqdn: fqdn.to_owned(),
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Https {
             url: url::Url::parse("https://127.0.0.1:8443").unwrap(),
-            upstream_host: None,
-            upstream_ca_pem: Some(ca_path.clone()),
-            upstream_cert_sha256: None,
-            upstream_server_name: None,
+            tls_pin: Some(format!("sha256:{}", "11".repeat(32))),
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
     proxy.replace_shares(std::slice::from_ref(&cfg)).unwrap();
     let orig_cancel = proxy.route_cancel_token_for_test(fqdn).unwrap();
 
-    // No-op reload with unchanged CA PEM preserves route_cancel.
+    // No-op reload with unchanged tls_pin preserves route_cancel.
     proxy.replace_shares(std::slice::from_ref(&cfg)).unwrap();
     assert!(!orig_cancel.is_cancelled());
 
-    // Overwrite CA PEM on disk with a new CA cert -> BLAKE3 hash mismatch cancels old route_cancel!
-    std::fs::write(&ca_path, gen_ca_pem("ca-v2.example")).unwrap();
-    std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Rotating tls_pin cancels old route_cancel!
+    cfg.target = UpstreamTarget::Https {
+        url: url::Url::parse("https://127.0.0.1:8443").unwrap(),
+        tls_pin: Some(format!("sha256:{}", "22".repeat(32))),
+    };
     proxy.replace_shares(&[cfg]).unwrap();
     assert!(
         orig_cancel.is_cancelled(),
-        "rotating upstream_ca_pem bytes on disk must invalidate ShareRouteKey and cancel route_cancel"
+        "rotating tls_pin must invalidate ShareRouteKey and cancel route_cancel"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn share_route_key_forwarded_headers_toggle_invalidates_route_cancel() {
     use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
-    use crate::ssrf::IdentityHeaderConfig;
+    use crate::ssrf::UpstreamPolicy;
 
     hogman_net::ensure_crypto_provider();
     let acl = make_unit_proxy_acl();
@@ -1977,36 +1878,55 @@ fn share_route_key_forwarded_headers_toggle_invalidates_route_cancel() {
     let proxy = HttpProxyServer::new(
         acl,
         resolver,
-        HttpProxyConfig::default(),
+        HttpProxyConfig {
+            upstream_policy: UpstreamPolicy {
+                allow_lan_upstreams: true,
+                allow_public_upstreams: false,
+            },
+            ..HttpProxyConfig::default()
+        },
         rustls::RootCertStore::empty(),
     )
     .unwrap();
 
     let fqdn = "app--mypen.pens.example";
-    let mut cfg = ShareConfig {
+    let loopback_cfg = ShareConfig {
         fqdn: fqdn.to_owned(),
         scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
-            upstream_host: None,
         },
-        identity_headers: IdentityHeaderConfig::default(),
-        set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
-        forwarded_headers: true,
     };
-    proxy.replace_shares(std::slice::from_ref(&cfg)).unwrap();
+    proxy
+        .replace_shares(std::slice::from_ref(&loopback_cfg))
+        .unwrap();
+    assert!(
+        proxy.routes.load().get(fqdn).unwrap().inject_identity_headers,
+        "loopback HTTP share must auto-enable inject_identity_headers"
+    );
     let orig_cancel = proxy.route_cancel_token_for_test(fqdn).unwrap();
 
     // No-op reload preserves route_cancel.
-    proxy.replace_shares(std::slice::from_ref(&cfg)).unwrap();
+    proxy.replace_shares(std::slice::from_ref(&loopback_cfg)).unwrap();
     assert!(!orig_cancel.is_cancelled());
 
-    // Live toggle forwarded_headers: true -> false invalidates ShareRouteKey and cancels route_cancel.
-    cfg.forwarded_headers = false;
-    proxy.replace_shares(&[cfg]).unwrap();
+    // Switching upstream from loopback to LAN disables inject_identity_headers and cancels old route_cancel!
+    let lan_cfg = ShareConfig {
+        fqdn: fqdn.to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Http {
+            url: url::Url::parse("http://192.168.1.50:8080").unwrap(),
+        },
+        direct_only: false,
+    };
+    proxy.replace_shares(&[lan_cfg]).unwrap();
     assert!(
         orig_cancel.is_cancelled(),
-        "toggling forwarded_headers must invalidate ShareRouteKey and cancel route_cancel"
+        "retargeting share from loopback to LAN must cancel route_cancel"
+    );
+    assert!(
+        !proxy.routes.load().get(fqdn).unwrap().inject_identity_headers,
+        "LAN IP HTTP share must NEVER inject identity headers"
     );
 }

@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use hogman_acme::ShareFqdn;
@@ -6,33 +5,43 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode, validate_unix_socket_path};
-use crate::ssrf::{
-    IdentityHeaderConfig, UpstreamPolicy, validate_upstream_hostname, validate_upstream_ip,
-};
+use crate::ssrf::{UpstreamPolicy, validate_upstream_hostname, validate_upstream_ip};
 use crate::{HostdError, Result};
 
 pub use hogman_net::target_validation::{GAME_PORT_DENYLIST, GAME_PORT_MIN, is_denied_game_port};
 
-/// Transport protocol for a Direct-Only game port share.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Transport protocol for a hosted TCP (`ALPN_STREAM`) or Direct-Only UDP/TCP+UDP (`ALPN_GAME`)
+/// listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GameProtocol {
+    #[default]
     Tcp,
     Udp,
     TcpUdp,
 }
 
 impl GameProtocol {
-    /// Returns `true` if TCP streams are enabled for this game share.
+    /// Returns `true` if TCP streams are enabled for this listener.
     #[inline]
     pub const fn allows_tcp(self) -> bool {
         matches!(self, Self::Tcp | Self::TcpUdp)
     }
 
-    /// Returns `true` if 6-byte framed UDP datagrams are enabled for this game share.
+    /// Returns `true` if 6-byte framed UDP datagrams are enabled for this listener.
     #[inline]
     pub const fn allows_udp(self) -> bool {
         matches!(self, Self::Udp | Self::TcpUdp)
+    }
+
+    /// Returns the canonical lowercase string label (`"tcp"`, `"udp"`, or `"tcp_udp"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::TcpUdp => "tcp_udp",
+        }
     }
 }
 
@@ -44,65 +53,28 @@ pub enum ShareScope {
     RootPen,
 }
 
-/// How `hostd` handles an upstream `Set-Cookie` header whose `Domain=` is wider
-/// than the exact share FQDN (pre-PSL cookie-tossing defense).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SetCookieGuardMode {
-    /// Strip any offending `Set-Cookie` header while preserving host-only and exact-host cookies.
-    #[default]
-    Strip,
-    /// Reject the entire upstream response with `502 Bad Gateway` if an offending `Set-Cookie` is seen.
-    Reject,
-}
-
-const fn default_true() -> bool {
-    true
-}
-
 fn is_false(v: &bool) -> bool {
     !*v
 }
 
-fn is_true(v: &bool) -> bool {
-    *v
-}
-
-/// Strictly local-only upstream backend definition for a Hogman share.
+/// Strictly local-only upstream backend definition for an HTTPS web or confined folder share.
 ///
 /// Never accepted from remote Layer-0 or Layer-1 authority payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UpstreamTarget {
     /// Plain HTTP reverse proxy target (e.g. `http://127.0.0.1:8080`).
-    Http {
-        url: Url,
-        /// Optional explicit `Host` header sent upstream (defaults to upstream authority).
-        #[serde(default)]
-        upstream_host: Option<String>,
-    },
-    /// HTTPS reverse proxy target (e.g. `https://192.168.1.10:8006`) with explicit trust pinning.
+    Http { url: Url },
+    /// HTTPS reverse proxy target (e.g. `https://192.168.1.10:8006`) with optional SPKI pin.
     Https {
         url: Url,
-        /// Optional explicit `Host` header sent upstream.
-        #[serde(default)]
-        upstream_host: Option<String>,
-        /// Optional PEM CA certificate file used strictly for this share's HTTPS upstream.
-        #[serde(default)]
-        upstream_ca_pem: Option<PathBuf>,
-        /// Optional 64-hex-char SHA-256 pin of the upstream leaf certificate's SPKI DER bytes.
-        #[serde(default)]
-        upstream_cert_sha256: Option<String>,
-        /// Optional TLS SNI / hostname override for verification when using `upstream_ca_pem`.
-        #[serde(default)]
-        upstream_server_name: Option<String>,
+        /// Optional SPKI SHA-256 pin (`64` hex chars or `"sha256:<64-hex>"`) for self-signed HTTPS.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_pin: Option<String>,
     },
     /// Local Unix domain socket upstream (default in 3-container sealed sidecar mode).
     UnixSocket {
         path: PathBuf,
-        /// Optional `Host` header sent to the Unix socket app (defaults to share FQDN).
-        #[serde(default)]
-        upstream_host: Option<String>,
         /// Filesystem permission mode expected for the socket parent directory.
         #[serde(default)]
         access_mode: UnixSocketAccessMode,
@@ -111,30 +83,20 @@ pub enum UpstreamTarget {
         peer_cred_policy: UnixPeerCredPolicy,
     },
     /// Confined static folder served via `cap-std` (never follows symlinks outside root).
-    StaticFolder {
-        root_dir: PathBuf,
-        /// Whether to render a directory listing for directories without an `index.html`.
-        #[serde(default = "default_true")]
-        allow_directory_listing: bool,
-        /// Strict download-only drop mode: disables `index.html` auto-serving and enforces
-        /// `Content-Disposition: attachment` on active web types plus `FOLDER_SANDBOX_CSP`.
-        /// Defaults to `true` when omitted during deserialization so legacy configs preserve
-        /// their pre-v0.2.1 sandboxed-download posture on upgrade.
-        #[serde(default = "default_true")]
-        download_only: bool,
-        /// Opt-in flag disabling `STATIC_SITE_SANDBOX_CSP` for fully trusted static sites.
-        /// Conflicts with `download_only`.
-        #[serde(default, skip_serializing_if = "is_false")]
-        trusted_site: bool,
-    },
-    /// Direct-Only `ALPN_GAME` port share forwarding strictly to a local game server socket.
-    Game {
-        protocol: GameProtocol,
-        target: SocketAddr,
-    },
+    /// Always runs in opinionated safe-browsing mode (serves `index.html` else listing;
+    /// `.html`/`.svg` inline under `STATIC_SITE_SANDBOX_CSP`, `.xml`/`.js`/`.mjs` as attachment
+    /// under `STATIC_SITE_SANDBOX_CSP`, safe media/PDF/text inline).
+    StaticFolder { root_dir: PathBuf },
 }
 
-/// Complete local configuration for one share hosted by `hogman-hostd`.
+/// Complete local configuration for one HTTPS web or folder share hosted by `hogman-hostd`.
+///
+/// Opinionated `v0.2.15` security invariants applied unconditionally by `HttpProxyServer`:
+/// - `X-Hogman-*` / `X_Hogman_*` and untrusted proxy/auth headers are ALWAYS stripped on ingress.
+/// - Verified identity headers are ALWAYS injected for loopback HTTP/HTTPS and Unix-socket
+///   upstreams, and NEVER injected for LAN IP upstreams.
+/// - Trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <fqdn>` are ALWAYS injected.
+/// - Wider-domain `Set-Cookie` and obsolete `Set-Cookie2` are ALWAYS stripped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareConfig {
     /// Canonical lowercase V2 FQDN (`<share>--<pen>.<apex>`).
@@ -143,22 +105,10 @@ pub struct ShareConfig {
     pub scope: ShareScope,
     /// Strictly local upstream target.
     pub target: UpstreamTarget,
-    /// Opt-in identity header forwarding (`X-Hogman-*` is ALWAYS stripped on ingress first).
-    #[serde(default)]
-    pub identity_headers: IdentityHeaderConfig,
-    /// Optional per-share override of `Set-Cookie` wider-domain handling.
-    #[serde(default)]
-    pub set_cookie_guard: SetCookieGuardMode,
-    /// Host-local direct-P2P-only enforcement for Web and Folder shares.
-    /// Never published in `SignedHostShares`. Forbidden on `UpstreamTarget::Game`.
+    /// Host-local direct-P2P-only enforcement for Web and Folder shares (default `false`).
+    /// Never published in `SignedHostShares`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub direct_only: bool,
-    /// Host-local trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <share-fqdn>`
-    /// injection for proxied Web shares (defaults to `true`; set to `false` to opt out for
-    /// strict host-allowlist apps such as Rails `config.hosts`).
-    /// Never published in `SignedHostShares`. Ignored on `StaticFolder` and `Game` shares.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub forwarded_headers: bool,
 }
 
 impl ShareConfig {
@@ -168,12 +118,6 @@ impl ShareConfig {
             HostdError::Config(format!("invalid share FQDN {:?}: {err}", self.fqdn))
         })?;
 
-        if self.direct_only && matches!(self.target, UpstreamTarget::Game { .. }) {
-            return Err(HostdError::Config(
-                "game shares are already direct-only".to_owned(),
-            ));
-        }
-
         validate_upstream_target(&self.target, policy)?;
         Ok(parsed)
     }
@@ -182,7 +126,7 @@ impl ShareConfig {
 /// Validates a single local [`UpstreamTarget`] against SSRF & sidecar invariants.
 pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy) -> Result<()> {
     match target {
-        UpstreamTarget::Http { url, .. } => {
+        UpstreamTarget::Http { url } => {
             if url.scheme() != "http" {
                 return Err(HostdError::Config(format!(
                     "Http target must use http:// scheme, got {}",
@@ -191,11 +135,7 @@ pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy
             }
             validate_http_like_url(url, policy)?;
         }
-        UpstreamTarget::Https {
-            url,
-            upstream_cert_sha256,
-            ..
-        } => {
+        UpstreamTarget::Https { url, tls_pin } => {
             if url.scheme() != "https" {
                 return Err(HostdError::Config(format!(
                     "Https target must use https:// scheme, got {}",
@@ -203,7 +143,7 @@ pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy
                 )));
             }
             validate_http_like_url(url, policy)?;
-            if let Some(pin) = upstream_cert_sha256 {
+            if let Some(pin) = tls_pin {
                 parse_spki_sha256_pin(pin)?;
             }
         }
@@ -218,36 +158,12 @@ pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy
             validate_unix_socket_path(raw)?;
             peer_cred_policy.validate()?;
         }
-        UpstreamTarget::StaticFolder {
-            root_dir,
-            download_only,
-            trusted_site,
-            ..
-        } => {
+        UpstreamTarget::StaticFolder { root_dir } => {
             if root_dir.as_os_str().is_empty() {
                 return Err(HostdError::Config(
                     "StaticFolder root_dir must not be empty".to_owned(),
                 ));
             }
-            if *download_only && *trusted_site {
-                return Err(HostdError::Config(
-                    "StaticFolder cannot enable both download_only and trusted_site".to_owned(),
-                ));
-            }
-        }
-        UpstreamTarget::Game { target, .. } => {
-            let port = target.port();
-            if is_denied_game_port(port) {
-                if port < GAME_PORT_MIN {
-                    return Err(HostdError::Config(format!(
-                        "Game target port {port} is privileged/invalid; must be in {GAME_PORT_MIN}..=65535"
-                    )));
-                }
-                return Err(HostdError::Config(format!(
-                    "Game target port {port} is forbidden by the D-92 sensitive-service denylist"
-                )));
-            }
-            validate_upstream_ip(target.ip(), policy)?;
         }
     }
     Ok(())
@@ -273,17 +189,23 @@ fn validate_http_like_url(url: &Url, policy: &UpstreamPolicy) -> Result<()> {
     Ok(())
 }
 
-/// Parses a 64-character hex SHA-256 SPKI fingerprint into a 32-byte digest.
+/// Parses a 64-character hex SHA-256 SPKI fingerprint (with optional case-insensitive
+/// `"sha256:"` prefix) into a 32-byte digest.
 pub fn parse_spki_sha256_pin(hex_pin: &str) -> Result<[u8; 32]> {
     let trimmed = hex_pin.trim();
-    if trimmed.len() != 64 {
+    let raw_hex = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    if raw_hex.len() != 64 {
         return Err(HostdError::Config(format!(
-            "upstream_cert_sha256 must be 64 hex chars (32 bytes), got {} chars",
-            trimmed.len()
+            "tls_pin must be 64 hex chars (optionally prefixed with 'sha256:'), got {} hex chars",
+            raw_hex.len()
         )));
     }
-    let decoded = hex::decode(trimmed)
-        .map_err(|err| HostdError::Config(format!("invalid hex in upstream_cert_sha256: {err}")))?;
+    let decoded = hex::decode(raw_hex)
+        .map_err(|err| HostdError::Config(format!("invalid hex in tls_pin: {err}")))?;
     let mut out = [0u8; 32];
     out.copy_from_slice(&decoded);
     Ok(out)

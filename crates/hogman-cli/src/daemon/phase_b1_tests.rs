@@ -1731,14 +1731,8 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
             slug: "photos".to_owned(),
             target: ops::PublishShareTarget::Web {
                 url: "http://127.0.0.1:8080".to_owned(),
-                upstream_host: None,
-                upstream_ca_pem: None,
-                upstream_cert_sha256: None,
-                upstream_server_name: None,
-                identity_headers: false,
-                allow_lan_identity_headers: false,
+                tls_pin: None,
             },
-            display_name: None,
             direct_only: false,
             shares_file_override: None,
             pid_file_override: None,
@@ -1755,32 +1749,28 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
         "expected actionable server enable guidance, got: {msg}"
     );
 
-    // 2. Game share succeeds cleanly without any CertGrant!
-    let game_out = ops::publish_host_share(
+    // 2. UDP/TCP+UDP listener (`hogman listen --proto tcp_udp`) succeeds cleanly without any CertGrant!
+    let game_spec = hogman_hostd::config::LocalStreamSpec::tcp_udp(
+        "mcraft",
+        "127.0.0.1:25565".parse().unwrap(),
+        hogman_hostd::config::LocalAllowedPeers::All,
+    );
+    let game_out = ops::publish_host_stream_service(
         &mut host_store,
         &host_kc,
-        ops::PublishHostShareRequest {
+        ops::PublishHostStreamRequest {
             pen_target: PenTarget {
                 pen_slug: "myfarm".to_owned(),
             },
-            slug: "mcraft".to_owned(),
-            target: ops::PublishShareTarget::Game {
-                proto: hogman_dag::GameProtocol::Tcp,
-                backend_addr: "127.0.0.1:25565".to_owned(),
-                default_port: Some(25565),
-            },
-            display_name: None,
-            direct_only: false,
-            shares_file_override: None,
-            pid_file_override: None,
-            forbidden_self_ports: Vec::new(),
+            spec: game_spec,
             offline: false,
             allow_insecure_http: true,
         },
     )
     .await
-    .expect("Game share must succeed even when host has no active CertGrant");
-    assert_eq!(game_out.kind, HostShareKind::Game);
+    .expect("UDP/game listener must succeed even when host has no active CertGrant");
+    assert_eq!(game_out.service, "mcraft");
+    assert!(game_out.registry_synced);
 
     fx.shutdown().await;
 }

@@ -411,3 +411,66 @@ fn surface_area_lockfile_daemon_inbound_listeners_exact_set() {
         "hogman-daemon inbound listener surface drift detected — update requires Rule 2 Pre-Code Surface-Delta Review"
     );
 }
+
+#[test]
+fn surface_area_lockfile_daemon_no_sk_owner_loading() {
+    // Relocated-binary guard (`#6634`): fails closed under CI / HOGMAN_REQUIRE_SOURCE_AUDIT;
+    // skips cleanly on local non-CI standalone `.exe` runs outside a checkout.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if workspace_root_if_available(manifest_dir).is_none() {
+        eprintln!(
+            "skipping daemon sk_owner-free source audit: relocated test binary without checkout"
+        );
+        return;
+    }
+
+    const FORBIDDEN_OWNER_SECRET_TOKENS: &[&str] = &[
+        "try_load_unattended",
+        "load_owner_secret",
+        "open_owner_vault(",
+        "open_owner_vault_with_cache",
+        "store_owner_secret_key",
+        "unlock_owner_vault",
+        "load_pending_owner_secret_key",
+        "load_pending_owner_kem_keypair",
+        "load_owner_kem_keypair",
+        "store_owner_kem_keypair",
+    ];
+
+    let src_dir = manifest_dir.join("src");
+    let prod_files = collect_prod_rs_files(&src_dir);
+    assert!(
+        !prod_files.is_empty(),
+        "expected production Rust sources under {}",
+        src_dir.display()
+    );
+
+    for path in prod_files {
+        let rel = path
+            .strip_prefix(&src_dir)
+            .expect("path inside src_dir")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let code = prod_source_without_comments(&path);
+
+        for &forbidden in FORBIDDEN_OWNER_SECRET_TOKENS {
+            assert!(
+                !code.contains(forbidden),
+                "hogman-daemon production file '{rel}' MUST NOT reference forbidden cold owner-key token `{forbidden}` (`I-137`)"
+            );
+        }
+
+        // Only `daemon/snapshots.rs` may call `open_owner_vault_readonly` (strictly for
+        // non-decrypting `inspect_owner_state` metadata inspection).
+        if code.contains("open_owner_vault_readonly") {
+            assert_eq!(
+                rel, "daemon/snapshots.rs",
+                "only daemon/snapshots.rs may call open_owner_vault_readonly for non-decrypting inspect_owner_state metadata inspection (found in '{rel}')"
+            );
+            assert!(
+                code.contains("inspect_owner_state"),
+                "daemon/snapshots.rs open_owner_vault_readonly usage must be paired with non-decrypting inspect_owner_state"
+            );
+        }
+    }
+}

@@ -844,12 +844,11 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
             "unsigned 403 must never confirm revocation"
         );
     }
-    // Each un-throttled sync tries transport key + fallback owner key (2 HTTP calls),
-    // so 1 sync = 2 HTTP hits (not 20!).
+    // `hogman-daemon` never performs an sk_owner 403 fallback (`I-137`), so 1 sync = 1 HTTP hit.
     let hits_after_burst = slow_hits.load(Ordering::SeqCst) - 100;
-    assert!(
-        hits_after_burst <= 2,
-        "C5: 10 rapid Deny hints within cooldown MUST trigger at most 1 sync (got {hits_after_burst} HTTP hits)"
+    assert_eq!(
+        hits_after_burst, 1,
+        "C5/I-137: 10 rapid Deny hints within cooldown MUST trigger exactly 1 hot-key HTTP hit (zero sk_owner fallback; got {hits_after_burst})"
     );
 
     // After cooldown expires (reset deterministically without wall-clock sleep),
@@ -862,9 +861,9 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
         RevocationAction::KeepRunning
     );
     let hits_after_cooldown = slow_hits.load(Ordering::SeqCst) - 100;
-    assert!(
-        hits_after_cooldown > hits_after_burst && hits_after_cooldown <= 4,
-        "expected fresh sync after cooldown elapsed (before={hits_after_burst}, after={hits_after_cooldown})"
+    assert_eq!(
+        hits_after_cooldown, 2,
+        "expected exactly 1 fresh hot-key sync after cooldown elapsed (before={hits_after_burst}, after={hits_after_cooldown})"
     );
 
     daemon.shutdown_shared().await;
@@ -2500,7 +2499,6 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
 
     let mut store = ClientStore::open(dir_path.clone()).unwrap();
     let inner_kc = open_hot_keychain(&dir_path).unwrap();
-    let owner_vault = open_owner_vault(&dir_path).unwrap();
     let master_seed = load_or_init_master_seed(&inner_kc).unwrap();
 
     let (active_dag, _, active_rec) =
@@ -2595,7 +2593,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
     let revoked_err = apply_pen_sync_result(
         &mut store,
         &fault_kc,
-        &owner_vault,
+        None,
         &prepared_revoked,
         FetchedPenSync::Revoked {
             state: Box::new(revoked_dag.state),
@@ -2731,4 +2729,137 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
             .as_bytes(),
         active_gmk.as_bytes()
     );
+}
+
+#[tokio::test]
+async fn run035_sse_healthy_fallback_sync_interval_policy_and_watcher_state() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use axum::Router;
+    use axum::response::sse::{Event, Sse};
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
+
+    use super::reconcile::effective_fallback_sync_interval;
+    use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher_with_health};
+    use super::{
+        DEFAULT_DAEMON_SYNC_INTERVAL, DEFAULT_SHARES_WATCH_INTERVAL,
+        DEFAULT_SSE_HEALTHY_SYNC_INTERVAL,
+    };
+
+    // 1. Default idle-hygiene constants (`RUN-035`).
+    assert_eq!(DEFAULT_SHARES_WATCH_INTERVAL, Duration::from_secs(5));
+    assert_eq!(DEFAULT_DAEMON_SYNC_INTERVAL, Duration::from_secs(30));
+    assert_eq!(DEFAULT_SSE_HEALTHY_SYNC_INTERVAL, Duration::from_secs(300));
+
+    // 2. Fallback sync interval policy:
+    //    - Default 30s config + SSE healthy -> 300s (5 minutes)
+    //    - Default 30s config + SSE unhealthy -> immediately drops to 30s
+    //    - Any non-default override (tests / custom config) -> honored verbatim (200ms floor).
+    assert_eq!(
+        effective_fallback_sync_interval(DEFAULT_DAEMON_SYNC_INTERVAL, true),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        effective_fallback_sync_interval(DEFAULT_DAEMON_SYNC_INTERVAL, false),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        effective_fallback_sync_interval(Duration::from_millis(500), true),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        effective_fallback_sync_interval(Duration::from_millis(500), false),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        effective_fallback_sync_interval(Duration::from_secs(60), true),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        effective_fallback_sync_interval(Duration::from_millis(50), false),
+        Duration::from_millis(200)
+    );
+
+    // 3. Live SSE watcher flips `sse_healthy` true on verified 200 OK stream and false on close.
+    type SseTx = mpsc::Sender<Result<Event, std::convert::Infallible>>;
+    let stream_tx_slot: Arc<TokioMutex<Option<SseTx>>> = Arc::new(TokioMutex::new(None));
+    let connected_notify = Arc::new(Notify::new());
+    let slot_for_srv = Arc::clone(&stream_tx_slot);
+    let conn_for_srv = Arc::clone(&connected_notify);
+    let app = Router::new().route(
+        "/v2/pens/{gid}/watch",
+        get(move || {
+            let slot = Arc::clone(&slot_for_srv);
+            let conn = Arc::clone(&conn_for_srv);
+            async move {
+                let (tx, rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(4);
+                let _ = tx.send(Ok(Event::default().comment("keepalive"))).await;
+                *slot.lock().await = Some(tx);
+                conn.notify_one();
+                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|item| (item, rx))
+                });
+                Sse::new(stream)
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_cancel_c = srv_cancel.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { srv_cancel_c.cancelled().await })
+            .await;
+    });
+
+    let sse_healthy = Arc::new(AtomicBool::new(false));
+    let sse_state_notify = Arc::new(Notify::new());
+    let cancel = CancellationToken::new();
+    let watcher = spawn_pen_sse_watcher_with_health(
+        PenSseWatchParams {
+            group_id: hogman_dag::GroupId([9u8; 32]),
+            registry_url: Url::parse(&format!("http://{addr}")).unwrap(),
+            proxy: None,
+            sk_transport: Ed25519SecretKey::generate().unwrap(),
+            head_seq: Arc::new(AtomicU64::new(1)),
+            sync_notify: Arc::new(Notify::new()),
+            allow_insecure_http: true,
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30),
+            cancel: cancel.clone(),
+        },
+        Arc::clone(&sse_healthy),
+        Arc::clone(&sse_state_notify),
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sse_healthy.load(Ordering::Acquire) {
+            sse_state_notify.notified().await;
+        }
+    })
+    .await
+    .expect("SSE watcher must set sse_healthy=true on verified 200 OK SSE stream");
+
+    // Close the server-side SSE stream -> watcher must immediately flip sse_healthy back to false!
+    tokio::time::timeout(Duration::from_secs(3), connected_notify.notified())
+        .await
+        .ok();
+    drop(stream_tx_slot.lock().await.take());
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while sse_healthy.load(Ordering::Acquire) {
+            sse_state_notify.notified().await;
+        }
+    })
+    .await
+    .expect("SSE watcher must set sse_healthy=false immediately when stream closes");
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher).await;
+    srv_cancel.cancel();
+    let _ = srv_task.await;
 }

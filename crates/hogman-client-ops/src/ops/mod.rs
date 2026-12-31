@@ -135,7 +135,7 @@ pub use share_target_validation::{
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
     PHASE_B_IDENTITY_UPGRADE_MSG, PreparedPenSync, SyncPenOutcome, apply_pen_sync_result,
-    decrypt_latest_directory,
+    decrypt_latest_directory, fetch_pen_sync_network,
     fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
     map_canonical_cbor_upgrade_error, prepare_pen_sync, prepare_pen_sync_with_cache,

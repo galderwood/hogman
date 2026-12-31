@@ -3,7 +3,7 @@
 //! lock-free registry sync (`C5`), verified Layer-0 route table updates (`C4`), and teardown.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -11,7 +11,6 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -24,9 +23,8 @@ use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, ResolvedConnectService, ResolvedShareRoute, SyncPenOutcome};
 use crate::state::{
-    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
-    PenLifecycleStatus, open_hot_keychain, open_owner_vault, open_owner_vault_readonly,
-    validate_control_plane_url,
+    ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, PenLifecycleStatus,
+    open_hot_keychain, validate_control_plane_url,
 };
 
 use super::stream_pool::PenStreamPool;
@@ -44,6 +42,24 @@ use super::sync_loop::{
     HostSharesAutoRepublishState, PenSseWatchParams, PoboxWake, PoboxWakeSignal,
     spawn_pen_sse_watcher_with_pobox, spawn_pobox_wake_worker_for_pen,
 };
+
+/// Computes the effective periodic fallback sync interval for one active pen (`RUN-035`):
+/// - Under the default production cadence (`configured_sync_interval == DEFAULT_DAEMON_SYNC_INTERVAL`):
+///   uses [`super::DEFAULT_SSE_HEALTHY_SYNC_INTERVAL`] (`300 s`) while the pen's signed SSE `/watch`
+///   stream is connected and healthy, and drops immediately to `DEFAULT_DAEMON_SYNC_INTERVAL` (`30 s`)
+///   whenever SSE is disconnected or unhealthy.
+/// - Any non-default `sync_interval` override (e.g. fast deterministic test cadences) is honored
+///   verbatim (subject to the `200 ms` floor).
+pub(super) fn effective_fallback_sync_interval(
+    configured_sync_interval: Duration,
+    sse_healthy: bool,
+) -> Duration {
+    if configured_sync_interval == super::DEFAULT_DAEMON_SYNC_INTERVAL && sse_healthy {
+        super::DEFAULT_SSE_HEALTHY_SYNC_INTERVAL
+    } else {
+        configured_sync_interval.max(Duration::from_millis(200))
+    }
+}
 
 struct PenSnapshotFromDisk {
     rec: PenClientRecord,
@@ -781,6 +797,8 @@ impl DaemonInner {
         let pen_cancel = self.cancel.child_token();
         let head_seq = Arc::new(AtomicU64::new(rec.head_seq));
         let sync_notify = Arc::new(Notify::new());
+        let sse_healthy = Arc::new(AtomicBool::new(false));
+        let sse_state_notify = Arc::new(Notify::new());
 
         let (pobox_wake, pobox_worker) = spawn_pobox_wake_worker_for_pen(
             self.config.state_dir.clone(),
@@ -817,6 +835,8 @@ impl DaemonInner {
                 },
                 self.config.state_dir.clone(),
                 pobox_wake.clone(),
+                Arc::clone(&sse_healthy),
+                Arc::clone(&sse_state_notify),
             )),
             Err(err) => {
                 tracing::error!(
@@ -831,6 +851,8 @@ impl DaemonInner {
         let sync_task = self.spawn_pen_reconcile_loop(
             rec.group_id,
             Arc::clone(&sync_notify),
+            sse_healthy,
+            sse_state_notify,
             pobox_wake.clone(),
             pen_cancel.clone(),
         );
@@ -957,16 +979,16 @@ impl DaemonInner {
         self: &Arc<Self>,
         group_id: GroupId,
         sync_notify: Arc<Notify>,
+        sse_healthy: Arc<AtomicBool>,
+        sse_state_notify: Arc<Notify>,
         pobox_wake: PoboxWakeSignal,
         pen_cancel: CancellationToken,
     ) -> JoinHandle<()> {
         let inner_weak = Arc::downgrade(self);
-        let interval_dur = self.config.sync_interval.max(Duration::from_millis(200));
+        let configured_sync_interval = self.config.sync_interval;
         let republish_timing = self.config.auto_republish_timing;
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval_dur);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ticker.tick().await;
+            let mut last_sync_at = tokio::time::Instant::now();
             let mut auto_republish = HostSharesAutoRepublishState::new(republish_timing);
 
             // Evaluate once on pen startup in case initial startup sync already observed a
@@ -984,8 +1006,14 @@ impl DaemonInner {
                     Cancel,
                     RepublishDue,
                     SyncNotify,
+                    SseStateChanged,
                     PeriodicTick,
                 }
+                let effective_interval = effective_fallback_sync_interval(
+                    configured_sync_interval,
+                    sse_healthy.load(Ordering::Acquire),
+                );
+                let next_periodic_deadline = last_sync_at + effective_interval;
                 let wake = {
                     let republish_sleep = async {
                         match auto_republish.next_deadline() {
@@ -998,7 +1026,8 @@ impl DaemonInner {
                         _ = pen_cancel.cancelled() => LoopWake::Cancel,
                         _ = republish_sleep => LoopWake::RepublishDue,
                         _ = sync_notify.notified() => LoopWake::SyncNotify,
-                        _ = ticker.tick() => LoopWake::PeriodicTick,
+                        _ = sse_state_notify.notified() => LoopWake::SseStateChanged,
+                        _ = tokio::time::sleep_until(next_periodic_deadline) => LoopWake::PeriodicTick,
                     }
                 };
                 if pen_cancel.is_cancelled() {
@@ -1024,6 +1053,16 @@ impl DaemonInner {
                         continue;
                     }
                     LoopWake::SyncNotify => false,
+                    LoopWake::SseStateChanged => {
+                        let updated_interval = effective_fallback_sync_interval(
+                            configured_sync_interval,
+                            sse_healthy.load(Ordering::Acquire),
+                        );
+                        if last_sync_at.elapsed() < updated_interval {
+                            continue;
+                        }
+                        true
+                    }
                     LoopWake::PeriodicTick => true,
                 };
                 match inner.sync_and_apply_pen_outcome(group_id, true).await {
@@ -1039,6 +1078,7 @@ impl DaemonInner {
                         break;
                     }
                     Ok(Some(out)) => {
+                        last_sync_at = tokio::time::Instant::now();
                         if !out.registry_access_denied && !pen_cancel.is_cancelled() {
                             // Trigger #3 (`DX-07`/`RT-04`): drain queued direct + shout PO Box
                             // mail on periodic reconcile ticks so mail queued while offline is
@@ -1054,6 +1094,7 @@ impl DaemonInner {
                         }
                     }
                     Err(err) => {
+                        last_sync_at = tokio::time::Instant::now();
                         debug!(
                             group_id = %group_id.to_hex(),
                             %err,
@@ -1384,25 +1425,8 @@ impl DaemonInner {
             }
         };
 
-        // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
-        let state_dir = self.config.state_dir.clone();
-        let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-            let owner_vault = open_owner_vault_readonly(&state_dir);
-            match owner_vault.try_load_unattended(group_id) {
-                Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
-                Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
-                Err(err) => {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        %err,
-                        "failed loading owner signing key for reconcile sync owner fallback"
-                    );
-                    None
-                }
-            }
-        })
-        .await
-        {
+        // Stage 2 (ZERO locks, ZERO sk_owner access — `I-137`): async registry fetch + crypto verification.
+        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
             Ok(res) => res,
             Err(err) => {
                 let removed_locally = {
@@ -1423,7 +1447,8 @@ impl DaemonInner {
             }
         };
 
-        // Stage 3 (brief lock): reload latest disk pins, verify monotonic invariants, persist atomically.
+        // Stage 3 (brief lock, strictly hot keychain — ZERO owner vault): reload latest disk pins,
+        // verify monotonic invariants, persist atomically when changed.
         let result = {
             let _guard = self.store_lock.lock().await;
             let sd = self.config.state_dir.clone();
@@ -1433,12 +1458,11 @@ impl DaemonInner {
                     return Ok(None);
                 }
                 let hot = open_hot_keychain(&sd)?;
-                let owner = open_owner_vault(&sd)?;
                 let device_pubkey = prepared.rec.device_pubkey;
                 let (outcome, state_opt) = match ops::apply_pen_sync_result(
                     &mut store,
                     &hot,
-                    &owner,
+                    None,
                     &prepared,
                     fetched,
                     false,

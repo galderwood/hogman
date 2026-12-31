@@ -128,8 +128,14 @@ pub use sync_loop::{
     PoboxWake, SseEvent, SseLineParser, handle_pobox_wake_with_bus, spawn_pen_sse_watcher,
 };
 
-/// Default background reconciliation interval for each active pen (30 seconds).
+/// Default background reconciliation interval for each active pen when SSE `/watch` is
+/// disconnected or unhealthy (30 seconds).
 pub const DEFAULT_DAEMON_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default fallback reconciliation interval for an active pen whose signed SSE `/watch`
+/// stream is connected and healthy (5 minutes, `RUN-035`). SSE-pushed events still trigger
+/// immediate syncs, and dropping SSE immediately falls back to [`DEFAULT_DAEMON_SYNC_INTERVAL`].
+pub const DEFAULT_SSE_HEALTHY_SYNC_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Default initial reconnect backoff for the registry SSE `/watch` stream (1 second).
 pub const DEFAULT_SSE_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -149,7 +155,8 @@ pub struct DaemonConfig {
     /// Optional override path for the opt-in `<state_dir>/api/api.sock` developer API socket
     /// (defaults to `<state_dir>/api/api.sock` when `<state_dir>/developer_api.json` has `enabled: true`).
     pub api_socket_path: Option<PathBuf>,
-    /// Periodic reconciliation interval per active pen (default `30 s`).
+    /// Periodic reconciliation interval per active pen (default `30 s`; automatically backs off
+    /// to [`DEFAULT_SSE_HEALTHY_SYNC_INTERVAL`] (`300 s`) while SSE `/watch` is healthy).
     pub sync_interval: Duration,
     /// Initial SSE reconnect backoff (default `1 s`).
     pub sse_initial_backoff: Duration,
@@ -165,7 +172,7 @@ pub struct DaemonConfig {
     pub direct_addrs: HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>,
     /// Optional explicit ACME DNS-01 configuration override for embedded hosting (tests / custom CA).
     pub acme_override: Option<hogman_hostd::config::AcmeHostdConfig>,
-    /// Debounced polling interval for `pens/*/shares.json` live share watching (default `200 ms`).
+    /// Debounced polling interval for `pens/*/shares.json` live share watching (default `5 s`).
     pub shares_watch_interval: Duration,
     /// Anti-thundering-herd jitter and bounded backoff policy for automatic post-GMK-rotation
     /// `SignedHostShares` republish (default `2..=45 s` jitter, `5 s..=300 s` backoff).

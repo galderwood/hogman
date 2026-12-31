@@ -7,14 +7,17 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+use hogman_dag::names::ShareLabel;
+use hogman_dag::pobox::DoorKind;
 use hogman_dag::{
     Ed25519PublicKey, HostShareKind, MAX_ADDITIONAL_REVOKE_DEVICES, normalize_member_handle,
 };
-use hogman_dag::names::ShareLabel;
-use hogman_dag::pobox::DoorKind;
+
+use crate::daemon::AdminPenView;
 
 use super::super::commands::check_pen_mutable;
 use super::super::osc8::build_validated_share_https_url;
+use super::super::render::format_stream_connect_cmd;
 use super::super::sanitize::sanitize_single_line;
 use super::super::state::{
     ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset, FocusPanel, KickMemberDeviceSummary,
@@ -26,23 +29,12 @@ use super::modals::handle_modal_key_event;
 #[cfg(any(windows, test))]
 use super::modals::reject_confirmation_rapid_burst;
 
-/// Maximum inter-key gap considered part of a queued rapid-burst paste on Windows
-/// (where `crossterm` never emits `Event::Paste`).
 #[cfg(any(windows, test))]
 pub(crate) const RAPID_BURST_KEY_GAP: Duration = Duration::from_millis(20);
-
-/// Maximum gap between a prior keypress and `Enter` treated as a pasted newline burst
-/// inside confirmation modals (blocks 2-key `"y\n"` clipboard pastes).
 #[cfg(any(windows, test))]
 pub(crate) const RAPID_BURST_ENTER_GAP: Duration = Duration::from_millis(35);
-
-/// Quiet interval required after a detected rapid-burst paste before confirmation keys are
-/// accepted again, draining any trailing pasted characters and `Enter`.
 #[cfg(any(windows, test))]
 pub(crate) const RAPID_BURST_COOLDOWN: Duration = Duration::from_millis(150);
-
-/// Minimum consecutive sub-`RAPID_BURST_KEY_GAP` intervals (2 gaps = 3 rapid keys) that
-/// trigger rapid-burst paste suppression inside confirmation modals.
 #[cfg(any(windows, test))]
 const RAPID_BURST_MIN_GAPS: u32 = 2;
 
@@ -54,9 +46,7 @@ enum RapidBurstDecision {
     BlockedRepeat,
 }
 
-/// Rapid-burst keystroke detector defending `N3` confirmation modals on Windows consoles
-/// where bracketed paste is disabled and `crossterm` delivers clipboard pastes as queued
-/// `Event::Key` events containing `KeyCode::Enter`.
+/// Rapid-burst keystroke detector defending `N3` confirmation modals on Windows consoles.
 #[cfg(any(windows, test))]
 #[derive(Debug, Default)]
 pub(crate) struct RapidBurstPasteGuard {
@@ -68,13 +58,13 @@ pub(crate) struct RapidBurstPasteGuard {
 #[cfg(any(windows, test))]
 impl RapidBurstPasteGuard {
     fn record_non_confirmation_key(&mut self, now: Instant) {
-        if self.suppress_until.is_some_and(|until| now < until) {
-            self.suppress_until = Some(now + RAPID_BURST_COOLDOWN);
-        } else {
-            self.suppress_until = None;
-        }
-        if let Some(prev) = self.last_key_at
-            && now.saturating_duration_since(prev) < RAPID_BURST_KEY_GAP
+        self.suppress_until = self
+            .suppress_until
+            .filter(|&until| now < until)
+            .map(|_| now + RAPID_BURST_COOLDOWN);
+        if self
+            .last_key_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < RAPID_BURST_KEY_GAP)
         {
             self.rapid_streak = self.rapid_streak.saturating_add(1);
         } else {
@@ -97,9 +87,7 @@ impl RapidBurstPasteGuard {
         }
         self.suppress_until = None;
 
-        let dt = self
-            .last_key_at
-            .map(|prev| now.saturating_duration_since(prev));
+        let dt = self.last_key_at.map(|prev| now.saturating_duration_since(prev));
         self.last_key_at = Some(now);
 
         if code == KeyCode::Enter && dt.is_some_and(|d| d < RAPID_BURST_ENTER_GAP) {
@@ -107,7 +95,6 @@ impl RapidBurstPasteGuard {
             self.suppress_until = Some(now + RAPID_BURST_COOLDOWN);
             return RapidBurstDecision::BlockedFirst;
         }
-
         if dt.is_some_and(|d| d < RAPID_BURST_KEY_GAP) {
             self.rapid_streak = self.rapid_streak.saturating_add(1);
             if self.rapid_streak >= RAPID_BURST_MIN_GAPS {
@@ -117,14 +104,10 @@ impl RapidBurstPasteGuard {
         } else {
             self.rapid_streak = 0;
         }
-
         RapidBurstDecision::Allowed
     }
 }
 
-/// Processes a key event through [`RapidBurstPasteGuard`] before [`handle_key_event_at`],
-/// preventing queued rapid-burst keystrokes containing `Enter` from bypassing `N3`
-/// confirmation modals on Windows.
 #[cfg(any(windows, test))]
 pub(crate) fn handle_key_event_with_burst_guard_at(
     state: &mut TuiState,
@@ -137,21 +120,15 @@ pub(crate) fn handle_key_event_with_burst_guard_at(
     if kind == KeyEventKind::Release {
         return KeyAction::None;
     }
-    if modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
-    {
+    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c' | 'C')) {
         state.should_quit = true;
         return KeyAction::Quit;
     }
 
-    let in_confirmation = state
-        .modal
-        .as_ref()
-        .is_some_and(ModalState::is_confirmation);
+    let in_confirmation = state.modal.as_ref().is_some_and(ModalState::is_confirmation);
     if kind == KeyEventKind::Repeat && (code == KeyCode::Enter || in_confirmation) {
         return KeyAction::None;
     }
-
     if in_confirmation {
         if code == KeyCode::Esc {
             guard.clear_burst_on_escape(now);
@@ -163,21 +140,15 @@ pub(crate) fn handle_key_event_with_burst_guard_at(
                 reject_confirmation_rapid_burst(state);
                 return KeyAction::None;
             }
-            RapidBurstDecision::BlockedRepeat => {
-                return KeyAction::None;
-            }
+            RapidBurstDecision::BlockedRepeat => return KeyAction::None,
         }
     } else {
         guard.record_non_confirmation_key(now);
     }
-
     handle_key_event_at(state, code, modifiers, kind, now)
 }
 
-/// Handles a bracketed paste event fail-closed (`N3`):
-/// - STRICTLY disabled inside confirmation modals (`Approve*`, `KickDevice`, `RemoveShare`).
-/// - Rejects all multi-line pastes (`\r` / `\n`) and oversize pastes (`> 4096` bytes before or
-///   after sanitization) in editable non-confirmation modals (`NewShare`, `ComposeMessage`).
+/// Handles a bracketed paste event fail-closed (`N3`) across all plain and masked modals.
 pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
     let Some(ref mut modal) = state.modal else {
         return;
@@ -188,25 +159,11 @@ pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
         state.push_log(LogLevel::Warn, msg);
         return;
     }
-    if let Some(secret_input) = modal.active_secret_input_mut() {
-        match secret_input.paste(raw) {
-            Ok(()) => {
-                modal.set_error(None);
-            }
-            Err(err) => {
-                modal.set_error(Some(err.clone()));
-                state.push_log(LogLevel::Warn, err);
-            }
-        }
-        return;
-    }
     let Some(input) = modal.active_input_mut() else {
         return;
     };
     match input.paste(raw) {
-        Ok(()) => {
-            modal.set_error(None);
-        }
+        Ok(()) => modal.set_error(None),
         Err(err) => {
             modal.set_error(Some(err.clone()));
             state.push_log(LogLevel::Warn, err);
@@ -215,11 +172,8 @@ pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
 }
 
 /// Resolves the strictly allowlisted clipboard copy payload for the `y` hotkey.
-///
-/// NEVER copies arbitrary secret plaintext, message bodies, or unvalidated URLs.
 pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String), String> {
     if let Some(ModalState::OpenDoorLive { ref pen_slug }) = state.modal {
-        // Strictly match the modal's `pen_slug` — never fall back to another pen's active door.
         let door = state
             .active_door
             .as_ref()
@@ -235,11 +189,9 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
             "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
         ));
     }
-
     let Some(pen) = state.active_pen_view() else {
         return Err("No active pen selected.".to_owned());
     };
-
     match state.focus {
         FocusPanel::Pens => Ok((
             pen.pen_slug.clone(),
@@ -248,10 +200,7 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
         FocusPanel::Members => match state.selected_member_row() {
             Ok(Some(MemberPanelRow::Member(group))) => {
                 let handle = format!("@{}", group.handle);
-                Ok((
-                    handle.clone(),
-                    format!("handle {}", sanitize_single_line(&handle)),
-                ))
+                Ok((handle.clone(), format!("handle {}", sanitize_single_line(&handle))))
             }
             Ok(Some(MemberPanelRow::Device(dev))) => Ok((
                 dev.fingerprint.clone(),
@@ -263,22 +212,7 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
         FocusPanel::Shares => match state.selected_share() {
             Ok(Some(share)) => match share.kind {
                 HostShareKind::Stream => {
-                    let multi_host = pen
-                        .shares
-                        .iter()
-                        .filter(|s| {
-                            s.kind == HostShareKind::Stream && s.share_slug == share.share_slug
-                        })
-                        .count()
-                        > 1;
-                    let cmd = if multi_host && !share.host_pubkey_hex.is_empty() {
-                        format!(
-                            "hogman connect --pen {} {} --peer {}",
-                            pen.pen_slug, share.share_slug, share.host_pubkey_hex
-                        )
-                    } else {
-                        format!("hogman connect --pen {} {}", pen.pen_slug, share.share_slug)
-                    };
+                    let cmd = format_stream_connect_cmd(pen, share);
                     Ok((cmd.clone(), format!("'{}'", sanitize_single_line(&cmd))))
                 }
                 HostShareKind::Web | HostShareKind::Folder => {
@@ -305,24 +239,14 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
             }
             Ok(Some(DoorPanelRow::Request(req))) => {
                 let fp = req.fingerprint().to_owned();
-                Ok((
-                    fp.clone(),
-                    format!("request Key ID {}", sanitize_single_line(&fp)),
-                ))
+                Ok((fp.clone(), format!("request Key ID {}", sanitize_single_line(&fp))))
             }
             Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
         },
     }
 }
 
-/// Resolves and strictly validates the `https://<fqdn>` share URL for the uppercase `O`
-/// ("open share in browser") hotkey on `[3] Shares`.
-///
-/// Fails closed unless:
-/// - the active pen has `status == "active"`,
-/// - the selected share is non-stale and is a `Web` or `Folder` share (never `Game`),
-/// - `ShareLabel::parse_fqdn(&share.fqdn, &pen.pen_apex)` succeeds and matches `pen.pen_slug`, and
-/// - `build_validated_share_https_url(&share.fqdn)` returns a strictly valid HTTPS URL.
+/// Resolves and strictly validates the `https://<fqdn>` share URL for the uppercase `O` hotkey.
 pub(crate) fn resolve_open_share_url(state: &TuiState) -> Result<(String, String), String> {
     let Some(pen) = state.active_pen_view() else {
         return Err("No active pen selected.".to_owned());
@@ -337,26 +261,17 @@ pub(crate) fn resolve_open_share_url(state: &TuiState) -> Result<(String, String
     let share = match state.selected_share() {
         Ok(Some(s)) => s,
         Ok(None) => return Err("No share selected.".to_owned()),
-        Err(_) => {
-            return Err("Selection changed after refresh — move with j/k first.".to_owned());
-        }
+        Err(_) => return Err("Selection changed after refresh — move with j/k first.".to_owned()),
     };
-    match share.kind {
-        HostShareKind::Stream => {
-            return Err(
-                "Listeners use hogman connect, not a browser — press y to copy the connect command."
-                    .to_owned(),
-            );
-        }
-        HostShareKind::Web | HostShareKind::Folder => {}
+    if share.kind == HostShareKind::Stream {
+        return Err(
+            "Listeners use hogman connect, not a browser — press y to copy the connect command."
+                .to_owned(),
+        );
     }
     match ShareLabel::parse_fqdn(&share.fqdn, &pen.pen_apex) {
         Ok(label) if label.pen() == pen.pen_slug => {}
-        _ => {
-            return Err(
-                "Share FQDN does not match this active pen — browser open refused.".to_owned(),
-            );
-        }
+        _ => return Err("Share FQDN does not match this active pen — browser open refused.".to_owned()),
     }
     let url = build_validated_share_https_url(&share.fqdn).ok_or_else(|| {
         "Share FQDN failed strict HTTPS validation — browser open refused.".to_owned()
@@ -364,23 +279,28 @@ pub(crate) fn resolve_open_share_url(state: &TuiState) -> Result<(String, String
     Ok((url, share.share_slug.clone()))
 }
 
-/// Returns `true` (and sets a busy toast) if a foreground async operation is already in progress.
 fn reject_if_busy(state: &mut TuiState, now: Instant) -> bool {
     if state.busy_status.is_some() || state.in_flight_commit.is_some() {
-        state.set_toast(
-            LogLevel::Warn,
-            "Operation in progress — wait for it to finish.",
-            now,
-        );
+        state.set_toast(LogLevel::Warn, "Operation in progress — wait for it to finish.", now);
         true
     } else {
         false
     }
 }
 
-/// Processes a single key event against `state`, enforcing `KeyEventKind::Repeat` rejection on
-/// `Enter` and confirmation modals, 500ms confirmation debounce, fail-closed mutation guards, and
-/// the full conflict-free `lazygit` keymap.
+fn require_mutable_active_pen(state: &mut TuiState, now: Instant) -> Option<AdminPenView> {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return None;
+    };
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return None;
+    }
+    Some(pen)
+}
+
 pub(crate) fn handle_key_event_at(
     state: &mut TuiState,
     code: KeyCode,
@@ -388,339 +308,183 @@ pub(crate) fn handle_key_event_at(
     kind: KeyEventKind,
     now: Instant,
 ) -> KeyAction {
-    // Reject release events universally.
     if kind == KeyEventKind::Release {
         return KeyAction::None;
     }
-
-    // Ctrl-C always quits cleanly (even on repeat or while busy/modal).
-    if modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
-    {
+    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c' | 'C')) {
         state.should_quit = true;
         return KeyAction::Quit;
     }
-
-    // Reject KeyEventKind::Repeat on Enter universally, and reject Repeat on ALL confirmation
-    // modal keys so held keys can never accidentally confirm destructive/privileged actions.
-    if kind == KeyEventKind::Repeat {
-        if code == KeyCode::Enter {
-            return KeyAction::None;
-        }
-        if state
-            .modal
-            .as_ref()
-            .is_some_and(ModalState::is_confirmation)
-        {
-            return KeyAction::None;
-        }
+    if kind == KeyEventKind::Repeat
+        && (code == KeyCode::Enter
+            || state.modal.as_ref().is_some_and(ModalState::is_confirmation))
+    {
+        return KeyAction::None;
     }
-
-    // Route to active modal if one is open.
     if state.modal.is_some() {
         return handle_modal_key_event(state, code, modifiers, now);
     }
 
-    // Right-pane scrolling (MacBook-friendly Ctrl-U/Ctrl-D, J/K, PgUp/PgDn).
-    if modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(code, KeyCode::Char('u') | KeyCode::Char('U'))
-    {
-        state.scroll_right_up(10);
-        return KeyAction::None;
-    }
-    if modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(code, KeyCode::Char('d') | KeyCode::Char('D'))
-    {
-        state.scroll_right_down(10);
-        return KeyAction::None;
+    let no_ctrl = !modifiers.contains(KeyModifiers::CONTROL);
+    let no_mod = no_ctrl && !modifiers.contains(KeyModifiers::ALT);
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        match code {
+            KeyCode::Char('u' | 'U') => {
+                state.scroll_right_up(10);
+                return KeyAction::None;
+            }
+            KeyCode::Char('d' | 'D') => {
+                state.scroll_right_down(10);
+                return KeyAction::None;
+            }
+            _ => {}
+        }
     }
 
     match code {
-        KeyCode::PageUp => {
-            state.scroll_right_up(10);
-            KeyAction::None
-        }
-        KeyCode::PageDown => {
-            state.scroll_right_down(10);
-            KeyAction::None
-        }
-        KeyCode::Char('K') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            state.scroll_right_up(3);
-            KeyAction::None
-        }
-        KeyCode::Char('J') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            state.scroll_right_down(3);
-            KeyAction::None
-        }
-        KeyCode::Char('[') | KeyCode::Left
-            if !modifiers.contains(KeyModifiers::CONTROL)
-                && !modifiers.contains(KeyModifiers::ALT) =>
-        {
-            state.set_right_tab(state.right_tab.prev());
-            KeyAction::None
-        }
-        KeyCode::Char(']') | KeyCode::Right
-            if !modifiers.contains(KeyModifiers::CONTROL)
-                && !modifiers.contains(KeyModifiers::ALT) =>
-        {
-            state.set_right_tab(state.right_tab.next());
-            KeyAction::None
-        }
-        KeyCode::Char('?') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            state.open_modal_at(ModalState::Help, now);
-            KeyAction::None
-        }
-        KeyCode::Char('q') if !modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::PageUp => state.scroll_right_up(10),
+        KeyCode::PageDown => state.scroll_right_down(10),
+        KeyCode::Char('K') if no_ctrl => state.scroll_right_up(3),
+        KeyCode::Char('J') if no_ctrl => state.scroll_right_down(3),
+        KeyCode::Char('[') | KeyCode::Left if no_mod => state.set_right_tab(state.right_tab.prev()),
+        KeyCode::Char(']') | KeyCode::Right if no_mod => state.set_right_tab(state.right_tab.next()),
+        KeyCode::Char('?') if no_ctrl => state.open_modal_at(ModalState::Help, now),
+        KeyCode::Char('q') if no_ctrl => {
             state.should_quit = true;
-            KeyAction::Quit
+            return KeyAction::Quit;
         }
-        KeyCode::Char(d @ '1'..='4')
-            if !modifiers.contains(KeyModifiers::CONTROL)
-                && !modifiers.contains(KeyModifiers::ALT) =>
-        {
+        KeyCode::Char(d @ '1'..='4') if no_mod => {
             if let Some(panel) = FocusPanel::from_digit(d as u8 - b'0') {
                 return set_focus_panel(state, panel);
             }
-            KeyAction::None
         }
-        KeyCode::Tab => {
-            let next = state.focus.next();
-            set_focus_panel(state, next)
+        KeyCode::Tab => return set_focus_panel(state, state.focus.next()),
+        KeyCode::BackTab => return set_focus_panel(state, state.focus.prev()),
+        KeyCode::Char('j') | KeyCode::Down if no_ctrl => {
+            return move_focused_selection(state, ListMove::Next);
         }
-        KeyCode::BackTab => {
-            let prev = state.focus.prev();
-            set_focus_panel(state, prev)
+        KeyCode::Char('k') | KeyCode::Up if no_ctrl => {
+            return move_focused_selection(state, ListMove::Prev);
         }
-        KeyCode::Char('j') | KeyCode::Down if !modifiers.contains(KeyModifiers::CONTROL) => {
-            move_focused_selection(state, ListMove::Next)
+        KeyCode::Char('g') | KeyCode::Home if no_ctrl => {
+            return move_focused_selection(state, ListMove::Home);
         }
-        KeyCode::Char('k') | KeyCode::Up if !modifiers.contains(KeyModifiers::CONTROL) => {
-            // `k` is STRICTLY Up — NEVER Kick!
-            move_focused_selection(state, ListMove::Prev)
+        KeyCode::Char('G') | KeyCode::End if no_ctrl => {
+            return move_focused_selection(state, ListMove::End);
         }
-        KeyCode::Char('g') | KeyCode::Home if !modifiers.contains(KeyModifiers::CONTROL) => {
-            move_focused_selection(state, ListMove::Home)
-        }
-        KeyCode::Char('G') | KeyCode::End if !modifiers.contains(KeyModifiers::CONTROL) => {
-            move_focused_selection(state, ListMove::End)
-        }
-        KeyCode::Char('y') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            match resolve_copy_payload(state) {
-                Ok((payload, label)) => KeyAction::CopyToClipboard { payload, label },
-                Err(msg) => {
-                    state.set_toast(LogLevel::Warn, msg, now);
-                    KeyAction::None
-                }
-            }
-        }
-        KeyCode::Char('O') if !modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('y') if no_ctrl => match resolve_copy_payload(state) {
+            Ok((payload, label)) => return KeyAction::CopyToClipboard { payload, label },
+            Err(msg) => state.set_toast(LogLevel::Warn, msg, now),
+        },
+        KeyCode::Char('O') if no_ctrl => {
             if state.focus != FocusPanel::Shares {
                 state.set_toast(
                     LogLevel::Info,
                     "Select a web/folder share in [3] Shares and press O to open in browser.",
                     now,
                 );
-                return KeyAction::None;
-            }
-            match resolve_open_share_url(state) {
-                Ok((url, share_slug)) => KeyAction::OpenShareInBrowser { url, share_slug },
-                Err(msg) => {
-                    state.set_toast(LogLevel::Warn, msg, now);
-                    KeyAction::None
+            } else {
+                match resolve_open_share_url(state) {
+                    Ok((url, share_slug)) => {
+                        return KeyAction::OpenShareInBrowser { url, share_slug };
+                    }
+                    Err(msg) => state.set_toast(LogLevel::Warn, msg, now),
                 }
             }
         }
-        KeyCode::Char('o') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            trigger_open_door(state, now)
+        KeyCode::Char('o') if no_ctrl && !reject_if_busy(state, now) => {
+            return trigger_open_door(state, now);
         }
-        KeyCode::Char('c') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            trigger_close_door(state, now)
+        KeyCode::Char('c') if no_ctrl && !reject_if_busy(state, now) => {
+            return trigger_close_door(state, now);
         }
-        KeyCode::Char('a') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
+        KeyCode::Char('a') if no_ctrl && !reject_if_busy(state, now) => {
             trigger_approve_request(state, now);
-            KeyAction::None
         }
-        KeyCode::Char('x' | 'd') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            match state.focus {
-                FocusPanel::Members => trigger_kick_device(state, now),
-                FocusPanel::Shares => trigger_remove_share(state, now),
-                _ => {
-                    state.set_toast(
-                        LogLevel::Info,
-                        "Select a device in [2] to kick or a local share in [3] to remove.",
-                        now,
-                    );
-                }
-            }
-            KeyAction::None
-        }
-        KeyCode::Char('n') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            trigger_new_share(state, now);
-            KeyAction::None
-        }
-        KeyCode::Char('m') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            trigger_compose(state, ComposeMode::Direct, now);
-            KeyAction::None
-        }
-        KeyCode::Char('s') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            trigger_compose(state, ComposeMode::Shout, now);
-            KeyAction::None
-        }
-        KeyCode::Char('r') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            let Some(pen_slug) = state.active_pen.clone() else {
-                state.set_toast(LogLevel::Warn, "No active pen selected to sync.", now);
-                return KeyAction::None;
-            };
-            KeyAction::SyncPen { pen_slug }
-        }
-        KeyCode::Char('D') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            state.set_right_tab(RightTab::Activity);
-            KeyAction::RunDoctor
-        }
-        KeyCode::Char('U') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
-            }
-            let Some(pen) = state.active_pen_view().cloned() else {
-                state.set_toast(LogLevel::Warn, "No active pen selected.", now);
-                return KeyAction::None;
-            };
-            if !pen.owner_vault_sealed {
-                state.set_toast(
-                    LogLevel::Info,
-                    "Active pen's owner key is not password-sealed (use `hogman key lock` to enable).",
-                    now,
-                );
-                return KeyAction::None;
-            }
-            if state.is_pen_vault_unlocked(&pen.group_id_hex) {
-                state.set_toast(
-                    LogLevel::Info,
-                    format!(
-                        "Owner vault for '{}' is already unlocked (press L to lock).",
-                        sanitize_single_line(&pen.pen_slug)
-                    ),
-                    now,
-                );
-                return KeyAction::None;
-            }
-            state.open_modal_at(
-                ModalState::UnlockOwnerVault {
-                    pen_slug: pen.pen_slug,
-                    group_id_hex: pen.group_id_hex,
-                    input: super::super::state::SecretModalInput::default(),
-                    error: None,
-                    has_pending_action: false,
-                },
+        KeyCode::Char('x' | 'd') if no_ctrl && !reject_if_busy(state, now) => match state.focus {
+            FocusPanel::Members => trigger_kick_device(state, now),
+            FocusPanel::Shares => trigger_remove_share(state, now),
+            _ => state.set_toast(
+                LogLevel::Info,
+                "Select a device in [2] to kick or a local share in [3] to remove.",
                 now,
-            );
-            KeyAction::None
+            ),
+        },
+        KeyCode::Char('n') if no_ctrl && !reject_if_busy(state, now) => trigger_new_share(state, now),
+        KeyCode::Char('m') if no_ctrl && !reject_if_busy(state, now) => {
+            trigger_compose(state, ComposeMode::Direct, now)
         }
-        KeyCode::Char('L') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if reject_if_busy(state, now) {
-                return KeyAction::None;
+        KeyCode::Char('s') if no_ctrl && !reject_if_busy(state, now) => {
+            trigger_compose(state, ComposeMode::Shout, now)
+        }
+        KeyCode::Char('r') if no_ctrl && !reject_if_busy(state, now) => {
+            match state.active_pen.clone() {
+                Some(pen_slug) => return KeyAction::SyncPen { pen_slug },
+                None => state.set_toast(LogLevel::Warn, "No active pen selected to sync.", now),
             }
-            KeyAction::LockOwnerVaults
         }
-        KeyCode::Char(' ') if !modifiers.contains(KeyModifiers::CONTROL) => {
-            if state.focus == FocusPanel::Members {
-                match state.selected_member_row() {
-                    Ok(Some(MemberPanelRow::Member(group))) => {
-                        state.toggle_member_expanded(&group.handle);
-                        state.reset_details_scroll();
-                    }
-                    Ok(Some(MemberPanelRow::Device(dev))) => {
-                        state.collapse_member_and_select(&dev.handle);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        state.set_toast(
-                            LogLevel::Warn,
-                            "Selection changed after refresh — move with j/k first.",
-                            now,
-                        );
-                    }
+        KeyCode::Char('D') if no_ctrl && !reject_if_busy(state, now) => {
+            state.set_right_tab(RightTab::Activity);
+            return KeyAction::RunDoctor;
+        }
+        KeyCode::Char('U') if no_ctrl && !reject_if_busy(state, now) => {
+            trigger_unlock_owner_vault(state, now);
+        }
+        KeyCode::Char('L') if no_ctrl && !reject_if_busy(state, now) => {
+            return KeyAction::LockOwnerVaults;
+        }
+        KeyCode::Char(' ') if no_ctrl && state.focus == FocusPanel::Members => {
+            match state.selected_member_row() {
+                Ok(Some(MemberPanelRow::Member(group))) => {
+                    state.toggle_member_expanded(&group.handle);
+                    state.reset_details_scroll();
                 }
+                Ok(Some(MemberPanelRow::Device(dev))) => {
+                    state.collapse_member_and_select(&dev.handle);
+                }
+                Ok(None) => {}
+                Err(_) => state.set_toast(
+                    LogLevel::Warn,
+                    "Selection changed after refresh — move with j/k first.",
+                    now,
+                ),
             }
-            KeyAction::None
         }
         KeyCode::Enter => match state.focus {
-            FocusPanel::Pens => set_focus_panel(state, FocusPanel::Members),
+            FocusPanel::Pens => return set_focus_panel(state, FocusPanel::Members),
             FocusPanel::DoorsRequests => {
                 if reject_if_busy(state, now) {
                     return KeyAction::None;
                 }
                 match state.selected_door_row() {
-                    Ok(Some(DoorPanelRow::Request(_))) => {
-                        trigger_approve_request(state, now);
-                        KeyAction::None
-                    }
-                    Ok(Some(_)) => trigger_open_door(state, now),
-                    Ok(None) => KeyAction::None,
-                    Err(_) => {
-                        state.set_toast(
-                            LogLevel::Warn,
-                            "Selection changed after refresh — try again.",
-                            now,
-                        );
-                        KeyAction::None
-                    }
-                }
-            }
-            FocusPanel::Members => {
-                match state.selected_member_row() {
-                    Ok(Some(MemberPanelRow::Member(group))) => {
-                        state.toggle_member_expanded(&group.handle);
-                        state.reset_details_scroll();
-                    }
-                    Ok(Some(MemberPanelRow::Device(_))) => {
-                        state.set_right_tab(RightTab::Details);
-                    }
+                    Ok(Some(DoorPanelRow::Request(_))) => trigger_approve_request(state, now),
+                    Ok(Some(_)) => return trigger_open_door(state, now),
                     Ok(None) => {}
-                    Err(_) => {
-                        state.set_toast(
-                            LogLevel::Warn,
-                            "Selection changed after refresh — move with j/k first.",
-                            now,
-                        );
-                    }
+                    Err(_) => state.set_toast(
+                        LogLevel::Warn,
+                        "Selection changed after refresh — try again.",
+                        now,
+                    ),
                 }
-                KeyAction::None
             }
-            FocusPanel::Shares => {
-                state.set_right_tab(RightTab::Details);
-                KeyAction::None
-            }
+            FocusPanel::Members => match state.selected_member_row() {
+                Ok(Some(MemberPanelRow::Member(group))) => {
+                    state.toggle_member_expanded(&group.handle);
+                    state.reset_details_scroll();
+                }
+                Ok(Some(MemberPanelRow::Device(_))) => state.set_right_tab(RightTab::Details),
+                Ok(None) => {}
+                Err(_) => state.set_toast(
+                    LogLevel::Warn,
+                    "Selection changed after refresh — move with j/k first.",
+                    now,
+                ),
+            },
+            FocusPanel::Shares => state.set_right_tab(RightTab::Details),
         },
-        _ => KeyAction::None,
+        _ => {}
     }
+    KeyAction::None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -735,10 +499,10 @@ fn set_focus_panel(state: &mut TuiState, panel: FocusPanel) -> KeyAction {
     state.focus = panel;
     state.reset_details_scroll();
     if panel == FocusPanel::DoorsRequests
-        && let Some(slug) = state.active_pen.clone()
+        && let Some(pen_slug) = state.active_pen.clone()
     {
         return KeyAction::RefreshApprovals {
-            pen_slug: slug,
+            pen_slug,
             auto_handle_recovery: false,
         };
     }
@@ -770,8 +534,42 @@ fn move_focused_selection(state: &mut TuiState, mv: ListMove) -> KeyAction {
     KeyAction::None
 }
 
-/// Opens [`ModalState::OpenDoorConfig`] explicitly targeting `pen_slug` (never silently falling
-/// back to whichever pen is currently selected in `[1] Pens`).
+fn trigger_unlock_owner_vault(state: &mut TuiState, now: Instant) {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return;
+    };
+    if !pen.owner_vault_sealed {
+        state.set_toast(
+            LogLevel::Info,
+            "Active pen's owner key is not password-sealed (use `hogman key lock` to enable).",
+            now,
+        );
+        return;
+    }
+    if state.is_pen_vault_unlocked(&pen.group_id_hex) {
+        state.set_toast(
+            LogLevel::Info,
+            format!(
+                "Owner vault for '{}' is already unlocked (press L to lock).",
+                sanitize_single_line(&pen.pen_slug)
+            ),
+            now,
+        );
+        return;
+    }
+    state.open_modal_at(
+        ModalState::UnlockOwnerVault {
+            pen_slug: pen.pen_slug,
+            group_id_hex: pen.group_id_hex,
+            input: ModalInput::masked(),
+            error: None,
+            has_pending_action: false,
+        },
+        now,
+    );
+}
+
 pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now: Instant) {
     let Some(pen) = state
         .snapshot
@@ -783,10 +581,7 @@ pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now
     else {
         state.set_toast(
             LogLevel::Warn,
-            format!(
-                "Pen '{}' is no longer available.",
-                sanitize_single_line(pen_slug)
-            ),
+            format!("Pen '{}' is no longer available.", sanitize_single_line(pen_slug)),
             now,
         );
         return;
@@ -796,16 +591,15 @@ pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now
         state.set_toast(LogLevel::Warn, msg, now);
         return;
     }
-    let door_kind = if pen.local_is_owner {
-        DoorKind::JoinPen
-    } else {
-        DoorKind::AddOwnDevice
-    };
     state.open_modal_at(
         ModalState::OpenDoorConfig {
             pen_slug: pen.pen_slug,
             local_is_owner: pen.local_is_owner,
-            door_kind,
+            door_kind: if pen.local_is_owner {
+                DoorKind::JoinPen
+            } else {
+                DoorKind::AddOwnDevice
+            },
             ttl_preset: DoorTtlPreset::OneHour,
             error: None,
         },
@@ -818,18 +612,8 @@ fn trigger_open_door(state: &mut TuiState, now: Instant) -> KeyAction {
         state.set_toast(LogLevel::Warn, "No active pen selected.", now);
         return KeyAction::None;
     };
-    // Reopening the live borderless key band for an already-open live door is always allowed.
-    if state
-        .active_door
-        .as_ref()
-        .is_some_and(|d| d.pen_slug == pen.pen_slug)
-    {
-        state.open_modal_at(
-            ModalState::OpenDoorLive {
-                pen_slug: pen.pen_slug,
-            },
-            now,
-        );
+    if state.active_door.as_ref().is_some_and(|d| d.pen_slug == pen.pen_slug) {
+        state.open_modal_at(ModalState::OpenDoorLive { pen_slug: pen.pen_slug }, now);
         return KeyAction::None;
     }
     if let Err(msg) = check_pen_mutable(&pen) {
@@ -848,8 +632,6 @@ fn trigger_open_door(state: &mut TuiState, now: Instant) -> KeyAction {
     KeyAction::None
 }
 
-/// Closes an open PO Box door for the explicit `pen_slug` (allowed on frozen / pending_delete /
-/// quarantined / pending pens so operators can always wipe local door secrets).
 pub(super) fn trigger_close_door_for_pen(
     state: &mut TuiState,
     pen_slug: &str,
@@ -858,10 +640,7 @@ pub(super) fn trigger_close_door_for_pen(
     if !state.pen_has_open_door(pen_slug) {
         state.set_toast(
             LogLevel::Info,
-            format!(
-                "No open PO Box door on '{}'.",
-                sanitize_single_line(pen_slug)
-            ),
+            format!("No open PO Box door on '{}'.", sanitize_single_line(pen_slug)),
             now,
         );
         return KeyAction::None;
@@ -886,46 +665,32 @@ pub(super) fn trigger_close_door_for_pen(
 }
 
 fn trigger_close_door(state: &mut TuiState, now: Instant) -> KeyAction {
-    let Some(pen_slug) = state.active_pen.clone() else {
-        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
-        return KeyAction::None;
-    };
-    trigger_close_door_for_pen(state, &pen_slug, now)
+    match state.active_pen.clone() {
+        Some(pen_slug) => trigger_close_door_for_pen(state, &pen_slug, now),
+        None => {
+            state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+            KeyAction::None
+        }
+    }
 }
 
 fn trigger_approve_request(state: &mut TuiState, now: Instant) {
-    let Some(pen) = state.active_pen_view().cloned() else {
-        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+    let Some(pen) = require_mutable_active_pen(state, now) else {
         return;
     };
-    if let Err(msg) = check_pen_mutable(&pen) {
-        state.push_log(LogLevel::Warn, &msg);
-        state.set_toast(LogLevel::Warn, msg, now);
-        return;
-    }
     let selected_req = if state.focus == FocusPanel::DoorsRequests {
         match state.selected_door_row() {
             Ok(Some(DoorPanelRow::Request(req))) => Some(req),
-            Ok(Some(_)) => state
-                .pending_requests_for_pen(&pen.pen_slug)
-                .into_iter()
-                .next(),
+            Ok(Some(_)) => state.pending_requests_for_pen(&pen.pen_slug).into_iter().next(),
             Ok(None) => None,
             Err(_) => {
-                state.set_toast(
-                    LogLevel::Warn,
-                    "Selection changed after refresh — try again.",
-                    now,
-                );
+                state.set_toast(LogLevel::Warn, "Selection changed after refresh — try again.", now);
                 return;
             }
         }
     } else {
         state.focus = FocusPanel::DoorsRequests;
-        state
-            .pending_requests_for_pen(&pen.pen_slug)
-            .into_iter()
-            .next()
+        state.pending_requests_for_pen(&pen.pen_slug).into_iter().next()
     };
 
     let Some(req) = selected_req else {
@@ -1139,11 +904,7 @@ fn trigger_kick_device(state: &mut TuiState, now: Instant) {
             return;
         }
         Err(_) => {
-            state.set_toast(
-                LogLevel::Warn,
-                "Selection changed after refresh — try again.",
-                now,
-            );
+            state.set_toast(LogLevel::Warn, "Selection changed after refresh — try again.", now);
             return;
         }
     };
@@ -1172,15 +933,9 @@ fn trigger_kick_device(state: &mut TuiState, now: Instant) {
 }
 
 fn trigger_new_share(state: &mut TuiState, now: Instant) {
-    let Some(pen) = state.active_pen_view().cloned() else {
-        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+    let Some(pen) = require_mutable_active_pen(state, now) else {
         return;
     };
-    if let Err(msg) = check_pen_mutable(&pen) {
-        state.push_log(LogLevel::Warn, &msg);
-        state.set_toast(LogLevel::Warn, msg, now);
-        return;
-    }
     if !pen.local_is_host {
         let msg = format!(
             "This device is not an active host server for '{}' — publish shares from a host device.",
@@ -1198,7 +953,6 @@ fn trigger_new_share(state: &mut TuiState, now: Instant) {
             active_field: NewShareField::Slug,
             slug: ModalInput::default(),
             target: ModalInput::default(),
-            display_name: ModalInput::default(),
             error: None,
         },
         now,
@@ -1206,15 +960,9 @@ fn trigger_new_share(state: &mut TuiState, now: Instant) {
 }
 
 fn trigger_remove_share(state: &mut TuiState, now: Instant) {
-    let Some(pen) = state.active_pen_view().cloned() else {
-        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+    let Some(pen) = require_mutable_active_pen(state, now) else {
         return;
     };
-    if let Err(msg) = check_pen_mutable(&pen) {
-        state.push_log(LogLevel::Warn, &msg);
-        state.set_toast(LogLevel::Warn, msg, now);
-        return;
-    }
     let share = match state.selected_share() {
         Ok(Some(s)) => s.clone(),
         Ok(None) => {
@@ -1222,11 +970,7 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
             return;
         }
         Err(_) => {
-            state.set_toast(
-                LogLevel::Warn,
-                "Selection changed after refresh — try again.",
-                now,
-            );
+            state.set_toast(LogLevel::Warn, "Selection changed after refresh — try again.", now);
             return;
         }
     };
@@ -1268,15 +1012,9 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
 }
 
 fn trigger_compose(state: &mut TuiState, mode: ComposeMode, now: Instant) {
-    let Some(pen) = state.active_pen_view().cloned() else {
-        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+    let Some(pen) = require_mutable_active_pen(state, now) else {
         return;
     };
-    if let Err(msg) = check_pen_mutable(&pen) {
-        state.push_log(LogLevel::Warn, &msg);
-        state.set_toast(LogLevel::Warn, msg, now);
-        return;
-    }
     let mut prefill_recipient = String::new();
     if state.focus == FocusPanel::Members {
         match state.selected_member_row() {

@@ -7,13 +7,10 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use hogman_dag::names::ShareLabel;
 use hogman_dag::pobox::{DoorKind, POBOX_DEFAULT_MAX_DROPS};
 
-use super::super::commands::{
-    ModalConfirmDecision, check_pen_mutable, evaluate_modal_confirmation,
-};
+use super::super::commands::{ModalConfirmDecision, check_pen_mutable, evaluate_modal_confirmation};
 use super::super::sanitize::sanitize_single_line;
 use super::super::state::{
-    ComposeField, ComposeMode, LogLevel, MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState,
-    TuiState,
+    ComposeField, ComposeMode, LogLevel, ModalInput, ModalInputInsert, ModalState, TuiState,
 };
 use super::keys::{resolve_copy_payload, trigger_close_door_for_pen};
 use super::{DoorKnockDecision, KeyAction};
@@ -38,13 +35,13 @@ pub(super) fn reject_confirmation_rapid_burst(state: &mut TuiState) {
 /// `pending_delete` / `frozen` / `quarantined` / `pending` (or disappearing) while a modal is
 /// already open can never execute a mutation.
 fn check_modal_pen_mutable(state: &mut TuiState, pen_slug: &str, now: Instant) -> bool {
-    let pen = state
+    let err_msg = match state
         .snapshot
         .dashboard
         .pens
         .iter()
-        .find(|p| p.pen_slug == pen_slug);
-    let err_msg = match pen {
+        .find(|p| p.pen_slug == pen_slug)
+    {
         Some(view) => match check_pen_mutable(view) {
             Ok(()) => return true,
             Err(msg) => msg,
@@ -66,13 +63,12 @@ pub(super) fn handle_modal_key_event(
     modifiers: KeyModifiers,
     now: Instant,
 ) -> KeyAction {
-    // Esc closes every modal cleanly.
     if code == KeyCode::Esc {
         state.close_modal();
         return KeyAction::None;
     }
 
-    // Handle non-text-input modals first.
+    // Non-text-input modals.
     match state.modal.as_mut() {
         Some(ModalState::Help) => {
             if code == KeyCode::Char('?') {
@@ -104,9 +100,8 @@ pub(super) fn handle_modal_key_event(
             door_id_hex,
             ..
         }) => {
-            if matches!(code, KeyCode::Char('c')) && !modifiers.contains(KeyModifiers::CONTROL) {
-                let pen = pen_slug.clone();
-                let did = door_id_hex.clone();
+            if code == KeyCode::Char('c') && !modifiers.contains(KeyModifiers::CONTROL) {
+                let (pen, did) = (pen_slug.clone(), door_id_hex.clone());
                 state.close_modal();
                 return KeyAction::CloseDoor {
                     pen_slug: Some(pen),
@@ -132,28 +127,20 @@ pub(super) fn handle_modal_key_event(
                     *ttl_preset = ttl_preset.next();
                     *error = None;
                 }
-                KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::Tab
-                | KeyCode::BackTab
-                | KeyCode::Char(' ') => {
-                    if *local_is_owner {
-                        *door_kind = match *door_kind {
-                            DoorKind::JoinPen => DoorKind::AddOwnDevice,
-                            DoorKind::AddOwnDevice => DoorKind::JoinPen,
-                        };
-                        *error = None;
-                    }
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char(' ')
+                    if *local_is_owner =>
+                {
+                    *door_kind = match *door_kind {
+                        DoorKind::JoinPen => DoorKind::AddOwnDevice,
+                        DoorKind::AddOwnDevice => DoorKind::JoinPen,
+                    };
+                    *error = None;
                 }
                 KeyCode::Enter => {
                     let pen = pen_slug.clone();
                     let ttl_secs = ttl_preset.secs();
                     let own_device = *door_kind == DoorKind::AddOwnDevice;
-                    let drops = if *door_kind == DoorKind::JoinPen {
-                        POBOX_DEFAULT_MAX_DROPS
-                    } else {
-                        1
-                    };
+                    let max_drops = if own_device { 1 } else { POBOX_DEFAULT_MAX_DROPS };
                     if !check_modal_pen_mutable(state, &pen, now) {
                         return KeyAction::None;
                     }
@@ -161,7 +148,7 @@ pub(super) fn handle_modal_key_event(
                     return KeyAction::OpenDoor {
                         pen_slug: pen,
                         ttl_secs,
-                        max_drops: drops,
+                        max_drops,
                         own_device,
                     };
                 }
@@ -172,7 +159,7 @@ pub(super) fn handle_modal_key_event(
         _ => {}
     }
 
-    // Shortcuts inside `NewShare`, `ComposeMessage`, and approval modals (`Tab` toggles client-only).
+    // Modal-specific field navigation and mode toggles.
     match state.modal.as_mut() {
         Some(ModalState::ApproveKnock {
             client_only,
@@ -193,17 +180,15 @@ pub(super) fn handle_modal_key_event(
             *error = None;
             return KeyAction::None;
         }
-        Some(ModalState::NewShare { active_field, .. }) => match code {
-            KeyCode::Tab | KeyCode::Down => {
-                *active_field = active_field.next();
-                return KeyAction::None;
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                *active_field = active_field.prev();
-                return KeyAction::None;
-            }
-            _ => {}
-        },
+        Some(ModalState::NewShare { active_field, .. })
+            if matches!(
+                code,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down
+            ) =>
+        {
+            *active_field = active_field.toggle();
+            return KeyAction::None;
+        }
         Some(ModalState::ComposeMessage {
             is_owner,
             mode,
@@ -214,14 +199,14 @@ pub(super) fn handle_modal_key_event(
             ..
         }) => {
             if modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(code, KeyCode::Char('t') | KeyCode::Char('T'))
+                && matches!(code, KeyCode::Char('t' | 'T'))
             {
                 *mode = match *mode {
                     ComposeMode::Direct => ComposeMode::Shout,
                     ComposeMode::Shout => ComposeMode::Direct,
                 };
                 *active_field = match *mode {
-                    ComposeMode::Direct if recipient.text.trim().is_empty() => {
+                    ComposeMode::Direct if recipient.as_str().trim().is_empty() => {
                         ComposeField::Recipient
                     }
                     _ => ComposeField::Body,
@@ -233,7 +218,7 @@ pub(super) fn handle_modal_key_event(
                 return KeyAction::None;
             }
             if modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(code, KeyCode::Char('p') | KeyCode::Char('P'))
+                && matches!(code, KeyCode::Char('p' | 'P'))
             {
                 if *mode == ComposeMode::Shout && *is_owner {
                     *pinned = !*pinned;
@@ -257,85 +242,47 @@ pub(super) fn handle_modal_key_event(
         _ => {}
     }
 
-    // Submit on Enter.
     if code == KeyCode::Enter {
         return submit_active_modal(state, now);
     }
 
-    // End-of-buffer line editing inside the non-length-leaking owner-vault unlock modal.
-    // Invisible mid-buffer navigation (Left/Right/Home/End/Delete) is intentionally ignored
-    // because the fixed-width pulsing indicator does not reveal cursor column.
-    let mut cap_warn = false;
-    let mut cap_limit = MAX_INPUT_BYTES;
+    // Unified single-line UTF-8 editing for both plain and masked `ModalInput`.
+    let mut cap_warn_msg: Option<String> = None;
     if let Some(ref mut modal) = state.modal
-        && let Some(secret_input) = modal.active_secret_input_mut()
+        && let Some(input) = modal.active_input_mut()
     {
         let ctrl_only =
             modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT);
         let alt_only =
             modifiers.contains(KeyModifiers::ALT) && !modifiers.contains(KeyModifiers::CONTROL);
+        let masked = input.is_masked();
+        let max_bytes = input.max_bytes();
         match code {
-            KeyCode::Char('u' | 'U') if ctrl_only => {
-                secret_input.clear();
+            KeyCode::Char('u' | 'U') if masked && ctrl_only => {
+                input.clear();
                 modal.set_error(None);
             }
-            KeyCode::Backspace => {
-                secret_input.backspace();
+            // Masked inputs ignore mid-buffer navigation so typing stays predictably at EOF.
+            KeyCode::Left if !masked => input.move_left(),
+            KeyCode::Right if !masked => input.move_right(),
+            KeyCode::Home if !masked => input.move_home(),
+            KeyCode::End if !masked => input.move_end(),
+            KeyCode::Delete if !masked => {
+                input.delete_char();
                 modal.set_error(None);
             }
-            KeyCode::Char(ch) if !ctrl_only && !alt_only && !ch.is_control() => {
-                match secret_input.insert_char(ch) {
-                    ModalInputInsert::Inserted => modal.set_error(None),
-                    ModalInputInsert::SaturatedFirst => {
-                        cap_warn = true;
-                        cap_limit = crate::client_state::MAX_OWNER_PASSWORD_BYTES;
-                        modal.set_error(Some(format!(
-                            "Password limit reached ({} bytes).",
-                            crate::client_state::MAX_OWNER_PASSWORD_BYTES
-                        )));
-                    }
-                    ModalInputInsert::SaturatedRepeat => {}
-                }
-            }
-            _ => {}
-        }
-        if cap_warn {
-            state.push_log(
-                LogLevel::Warn,
-                format!("Password limit reached ({cap_limit} bytes)."),
-            );
-        }
-        return KeyAction::None;
-    }
-
-    // Standard UTF-8 line editing inside any modal with an active `ModalInput`.
-    if let Some(ref mut modal) = state.modal
-        && let Some(input) = modal.active_input_mut()
-    {
-        match code {
-            KeyCode::Left => input.move_left(),
-            KeyCode::Right => input.move_right(),
-            KeyCode::Home => input.move_home(),
-            KeyCode::End => input.move_end(),
             KeyCode::Backspace => {
                 input.backspace();
                 modal.set_error(None);
             }
-            KeyCode::Delete => {
-                input.delete_char();
-                modal.set_error(None);
-            }
-            KeyCode::Char(ch)
-                if !modifiers.contains(KeyModifiers::CONTROL)
-                    && !modifiers.contains(KeyModifiers::ALT) =>
-            {
+            KeyCode::Char(ch) if !ctrl_only && !alt_only && (!masked || !ch.is_control()) => {
                 match input.insert_char(ch) {
                     ModalInputInsert::Inserted => modal.set_error(None),
                     ModalInputInsert::SaturatedFirst => {
-                        cap_warn = true;
-                        modal.set_error(Some(format!(
-                            "Input limit reached ({MAX_INPUT_BYTES} bytes)."
-                        )));
+                        let kind = if masked { "Password" } else { "Input" };
+                        let msg = format!("{kind} limit reached ({max_bytes} bytes).");
+                        modal.set_error(Some(msg.clone()));
+                        cap_warn_msg = Some(msg);
                     }
                     ModalInputInsert::SaturatedRepeat => {}
                 }
@@ -343,13 +290,34 @@ pub(super) fn handle_modal_key_event(
             _ => {}
         }
     }
-    if cap_warn {
-        state.push_log(
-            LogLevel::Warn,
-            format!("Input limit reached ({MAX_INPUT_BYTES} bytes)."),
-        );
+    if let Some(msg) = cap_warn_msg {
+        state.push_log(LogLevel::Warn, msg);
     }
     KeyAction::None
+}
+
+fn decline_door_knock_action(
+    pen_slug: String,
+    door_id_hex: String,
+    knock_id: String,
+    from_live_door: bool,
+) -> KeyAction {
+    if from_live_door {
+        KeyAction::ResolveLiveKnock {
+            pen_slug,
+            door_id_hex: door_id_hex.clone(),
+            decision: DoorKnockDecision::Decline {
+                door_id_hex,
+                knock_id,
+            },
+        }
+    } else {
+        KeyAction::DeclineDoorDrop {
+            pen_slug,
+            door_id_hex,
+            knock_id,
+        }
+    }
 }
 
 fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
@@ -390,7 +358,8 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         return KeyAction::None;
     }
 
-    let confirm_decision = match &modal_snapshot {
+    // Evaluate confirmation modals once and handle `Invalid` uniformly across all 8 variants.
+    let confirmed = match &modal_snapshot {
         ModalState::ApproveKnock { input, .. }
         | ModalState::ApproveEscalation { input, .. }
         | ModalState::ApproveOwnerDeviceAdd { input, .. }
@@ -399,7 +368,16 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::KickDevice { input, .. }
         | ModalState::KickMember { input, .. }
         | ModalState::RemoveShare { input, .. } => {
-            Some(evaluate_modal_confirmation(&modal_snapshot, &input.text))
+            match evaluate_modal_confirmation(&modal_snapshot, input.as_str()) {
+                ModalConfirmDecision::Confirmed => Some(true),
+                ModalConfirmDecision::Declined => Some(false),
+                ModalConfirmDecision::Invalid(err) => {
+                    if let Some(ref mut m) = state.modal {
+                        m.set_error(Some(err));
+                    }
+                    return KeyAction::None;
+                }
+            }
         }
         _ => None,
     };
@@ -418,110 +396,72 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             pending_restore_member_id,
             from_live_door,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                if door_kind == DoorKind::JoinPen && is_owner_handle_collision {
-                    state.open_modal_at(
-                        ModalState::ApproveEscalation {
-                            pen_slug,
-                            door_id_hex,
-                            knock_id,
-                            handle,
-                            device_name,
-                            fingerprint,
-                            client_only: false,
-                            required_token: "OWNER-HANDLE".to_owned(),
-                            restore_member_id: None,
-                            from_live_door,
-                            input: ModalInput::default(),
-                            error: None,
-                        },
-                        now,
-                    );
-                    return KeyAction::None;
-                }
-                if door_kind == DoorKind::JoinPen
-                    && let Some(restore_mid) = pending_restore_member_id
-                {
-                    let required_handle =
-                        hogman_dag::normalize_member_handle_for_write(&handle)
-                            .unwrap_or_else(|_| handle.clone());
-                    state.open_modal_at(
-                        ModalState::ApproveEscalation {
-                            pen_slug,
-                            door_id_hex,
-                            knock_id,
-                            handle,
-                            device_name,
-                            fingerprint,
-                            client_only,
-                            required_token: required_handle,
-                            restore_member_id: Some(restore_mid),
-                            from_live_door,
-                            input: ModalInput::default(),
-                            error: None,
-                        },
-                        now,
-                    );
-                    return KeyAction::None;
-                }
+        } => {
+            if !confirmed.expect("confirmation modal") {
                 state.close_modal();
-                if from_live_door {
-                    KeyAction::ResolveLiveKnock {
+                return decline_door_knock_action(pen_slug, door_id_hex, knock_id, from_live_door);
+            }
+            if door_kind == DoorKind::JoinPen
+                && (is_owner_handle_collision || pending_restore_member_id.is_some())
+            {
+                let (required_token, restore_member_id, esc_client_only) =
+                    if is_owner_handle_collision {
+                        ("OWNER-HANDLE".to_owned(), None, false)
+                    } else {
+                        let req_h = hogman_dag::normalize_member_handle_for_write(&handle)
+                            .unwrap_or_else(|_| handle.clone());
+                        (req_h, pending_restore_member_id, client_only)
+                    };
+                state.open_modal_at(
+                    ModalState::ApproveEscalation {
                         pen_slug,
-                        door_id_hex: door_id_hex.clone(),
-                        decision: DoorKnockDecision::Approve {
-                            door_id_hex,
-                            knock_id,
-                            client_only,
-                            confirm_owner_handle: false,
-                            confirm_restore_handle: None,
-                        },
-                    }
-                } else if door_kind == DoorKind::JoinPen {
-                    KeyAction::CommitJoinApproval {
-                        pen_slug,
+                        door_id_hex,
+                        knock_id,
+                        handle,
+                        device_name,
+                        fingerprint,
+                        client_only: esc_client_only,
+                        required_token,
+                        restore_member_id,
+                        from_live_door,
+                        input: ModalInput::default(),
+                        error: None,
+                    },
+                    now,
+                );
+                return KeyAction::None;
+            }
+            state.close_modal();
+            if from_live_door {
+                KeyAction::ResolveLiveKnock {
+                    pen_slug,
+                    door_id_hex: door_id_hex.clone(),
+                    decision: DoorKnockDecision::Approve {
                         door_id_hex,
                         knock_id,
                         client_only,
                         confirm_owner_handle: false,
                         confirm_restore_handle: None,
-                    }
-                } else {
-                    KeyAction::CommitAddOwnForward {
-                        pen_slug,
-                        door_id_hex,
-                        knock_id,
-                        client_only,
-                    }
+                    },
+                }
+            } else if door_kind == DoorKind::JoinPen {
+                KeyAction::CommitJoinApproval {
+                    pen_slug,
+                    door_id_hex,
+                    knock_id,
+                    client_only,
+                    confirm_owner_handle: false,
+                    confirm_restore_handle: None,
+                }
+            } else {
+                KeyAction::CommitAddOwnForward {
+                    pen_slug,
+                    door_id_hex,
+                    knock_id,
+                    client_only,
                 }
             }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
-                if from_live_door {
-                    KeyAction::ResolveLiveKnock {
-                        pen_slug,
-                        door_id_hex: door_id_hex.clone(),
-                        decision: DoorKnockDecision::Decline {
-                            door_id_hex,
-                            knock_id,
-                        },
-                    }
-                } else {
-                    KeyAction::DeclineDoorDrop {
-                        pen_slug,
-                        door_id_hex,
-                        knock_id,
-                    }
-                }
-            }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
-            }
-        },
+        }
         ModalState::ApproveEscalation {
             pen_slug,
             door_id_hex,
@@ -531,95 +471,62 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             restore_member_id,
             from_live_door,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                state.close_modal();
-                let (effective_client_only, confirm_owner_handle, confirm_restore_handle) =
-                    if restore_member_id.is_some() {
-                        (client_only, false, Some(required_token))
-                    } else {
-                        (false, required_token == "OWNER-HANDLE", None)
-                    };
-                if from_live_door {
-                    KeyAction::ResolveLiveKnock {
-                        pen_slug,
-                        door_id_hex: door_id_hex.clone(),
-                        decision: DoorKnockDecision::Approve {
-                            door_id_hex,
-                            knock_id,
-                            client_only: effective_client_only,
-                            confirm_owner_handle,
-                            confirm_restore_handle,
-                        },
-                    }
+        } => {
+            state.close_modal();
+            if !confirmed.expect("confirmation modal") {
+                state.push_log(
+                    LogLevel::Warn,
+                    format!("Approval declined (required {required_token})."),
+                );
+                return decline_door_knock_action(pen_slug, door_id_hex, knock_id, from_live_door);
+            }
+            let (effective_client_only, confirm_owner_handle, confirm_restore_handle) =
+                if restore_member_id.is_some() {
+                    (client_only, false, Some(required_token))
                 } else {
-                    KeyAction::CommitJoinApproval {
-                        pen_slug,
+                    (false, required_token == "OWNER-HANDLE", None)
+                };
+            if from_live_door {
+                KeyAction::ResolveLiveKnock {
+                    pen_slug,
+                    door_id_hex: door_id_hex.clone(),
+                    decision: DoorKnockDecision::Approve {
                         door_id_hex,
                         knock_id,
                         client_only: effective_client_only,
                         confirm_owner_handle,
                         confirm_restore_handle,
-                    }
+                    },
+                }
+            } else {
+                KeyAction::CommitJoinApproval {
+                    pen_slug,
+                    door_id_hex,
+                    knock_id,
+                    client_only: effective_client_only,
+                    confirm_owner_handle,
+                    confirm_restore_handle,
                 }
             }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
-                state.push_log(
-                    LogLevel::Warn,
-                    format!("Approval declined (required {required_token})."),
-                );
-                if from_live_door {
-                    KeyAction::ResolveLiveKnock {
-                        pen_slug,
-                        door_id_hex: door_id_hex.clone(),
-                        decision: DoorKnockDecision::Decline {
-                            door_id_hex,
-                            knock_id,
-                        },
-                    }
-                } else {
-                    KeyAction::DeclineDoorDrop {
-                        pen_slug,
-                        door_id_hex,
-                        knock_id,
-                    }
-                }
-            }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
-            }
-        },
+        }
         ModalState::ApproveOwnerDeviceAdd {
             pen_slug,
             msg_id_hex,
             client_only,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                state.close_modal();
-                KeyAction::CommitOwnerDeviceAdd {
-                    pen_slug,
-                    msg_id_hex,
-                    client_only,
-                }
-            }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
+        } => {
+            state.close_modal();
+            if !confirmed.expect("confirmation modal") {
                 state.push_log(LogLevel::Warn, "Owner device-add request skipped.");
                 state.set_toast(LogLevel::Warn, "Skipped device-add request.", now);
-                KeyAction::None
+                return KeyAction::None;
             }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
+            KeyAction::CommitOwnerDeviceAdd {
+                pen_slug,
+                msg_id_hex,
+                client_only,
             }
-        },
+        }
         ModalState::ApproveBackfill {
             pen_slug,
             door_id_hex,
@@ -629,36 +536,27 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             is_owner_handle_collision,
             pending_restore_member_id,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                state.close_modal();
-                let confirm_restore_handle = pending_restore_member_id.map(|_| {
-                    hogman_dag::normalize_member_handle_for_write(&handle)
-                        .unwrap_or_else(|_| handle.clone())
-                });
-                KeyAction::CommitJoinBackfill {
-                    pen_slug,
-                    door_id_hex,
-                    knock_id,
-                    handle,
-                    device_name,
-                    confirm_owner_handle: is_owner_handle_collision,
-                    confirm_restore_handle,
-                }
-            }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
+        } => {
+            state.close_modal();
+            if !confirmed.expect("confirmation modal") {
                 state.push_log(LogLevel::Warn, "Directory backfill skipped.");
                 state.set_toast(LogLevel::Warn, "Skipped directory backfill.", now);
-                KeyAction::None
+                return KeyAction::None;
             }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
+            let confirm_restore_handle = pending_restore_member_id.map(|_| {
+                hogman_dag::normalize_member_handle_for_write(&handle)
+                    .unwrap_or_else(|_| handle.clone())
+            });
+            KeyAction::CommitJoinBackfill {
+                pen_slug,
+                door_id_hex,
+                knock_id,
+                handle,
+                device_name,
+                confirm_owner_handle: is_owner_handle_collision,
+                confirm_restore_handle,
             }
-        },
+        }
         ModalState::ApproveOwnDeviceBackfill {
             pen_slug,
             door_id_hex,
@@ -667,132 +565,89 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             device_name,
             input,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                let typed_sas = input.text.trim().to_owned();
-                state.close_modal();
-                KeyAction::CommitOwnDeviceBackfill {
-                    pen_slug,
-                    door_id_hex,
-                    knock_id,
-                    handle,
-                    device_name,
-                    typed_sas,
-                }
-            }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
+        } => {
+            state.close_modal();
+            if !confirmed.expect("confirmation modal") {
                 state.push_log(LogLevel::Warn, "Own-device directory backfill skipped.");
-                state.set_toast(
-                    LogLevel::Warn,
-                    "Skipped own-device directory backfill.",
-                    now,
-                );
-                KeyAction::None
+                state.set_toast(LogLevel::Warn, "Skipped own-device directory backfill.", now);
+                return KeyAction::None;
             }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
+            KeyAction::CommitOwnDeviceBackfill {
+                pen_slug,
+                door_id_hex,
+                knock_id,
+                handle,
+                device_name,
+                typed_sas: input.as_str().trim().to_owned(),
             }
-        },
+        }
         ModalState::KickDevice {
             pen_slug,
             handle,
             device_name,
             device_pubkey_hex,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                state.close_modal();
-                let target_summary = format!(
+        } => {
+            state.close_modal();
+            if !confirmed.expect("confirmation modal") {
+                state.push_log(LogLevel::Warn, "Kick canceled.");
+                return KeyAction::None;
+            }
+            KeyAction::KickDevice {
+                pen_slug,
+                device_pubkey_hex,
+                target_summary: format!(
                     "@{} / {}",
                     sanitize_single_line(&handle),
                     sanitize_single_line(&device_name)
-                );
-                KeyAction::KickDevice {
-                    pen_slug,
-                    device_pubkey_hex,
-                    target_summary,
-                }
+                ),
             }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
-                state.push_log(LogLevel::Warn, "Kick canceled.");
-                KeyAction::None
-            }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
-            }
-        },
+        }
         ModalState::KickMember {
             pen_slug,
             handle,
             expected_pks,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                state.close_modal();
-                KeyAction::KickMember {
-                    pen_slug,
-                    handle,
-                    expected_pks: expected_pks.into_iter().collect(),
-                }
-            }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
+        } => {
+            state.close_modal();
+            if !confirmed.expect("confirmation modal") {
                 state.push_log(LogLevel::Warn, "Kick canceled.");
-                KeyAction::None
+                return KeyAction::None;
             }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
+            KeyAction::KickMember {
+                pen_slug,
+                handle,
+                expected_pks: expected_pks.into_iter().collect(),
             }
-        },
+        }
         ModalState::RemoveShare {
             pen_slug,
             share_slug,
             ..
-        } => match confirm_decision.expect("confirmation modal") {
-            ModalConfirmDecision::Confirmed => {
-                state.close_modal();
-                KeyAction::RemoveShare {
-                    pen_slug,
-                    share_slug,
-                }
+        } => {
+            state.close_modal();
+            if !confirmed.expect("confirmation modal") {
+                return KeyAction::None;
             }
-            ModalConfirmDecision::Declined => {
-                state.close_modal();
-                KeyAction::None
+            KeyAction::RemoveShare {
+                pen_slug,
+                share_slug,
             }
-            ModalConfirmDecision::Invalid(err) => {
-                if let Some(ref mut m) = state.modal {
-                    m.set_error(Some(err));
-                }
-                KeyAction::None
-            }
-        },
+        }
         ModalState::NewShare {
             pen_slug,
             slug,
             target,
-            display_name,
             ..
         } => {
-            let slug_clean = slug.text.trim().to_ascii_lowercase();
+            let slug_clean = slug.as_str().trim().to_ascii_lowercase();
             if let Err(err) = ShareLabel::new(&slug_clean, &pen_slug) {
                 if let Some(ref mut m) = state.modal {
                     m.set_error(Some(sanitize_single_line(&err.to_string())));
                 }
                 return KeyAction::None;
             }
-            let target_clean = target.text.trim().to_owned();
+            let target_clean = target.as_str().trim().to_owned();
             if target_clean.is_empty() {
                 if let Some(ref mut m) = state.modal {
                     m.set_error(Some(
@@ -801,16 +656,11 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 }
                 return KeyAction::None;
             }
-            let display_opt = {
-                let d = display_name.text.trim();
-                (!d.is_empty()).then(|| d.to_owned())
-            };
             state.close_modal();
             KeyAction::PublishShare {
                 pen_slug,
                 slug: slug_clean,
                 target: target_clean,
-                display_name: display_opt,
             }
         }
         ModalState::ComposeMessage {
@@ -822,7 +672,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             pinned,
             ..
         } => {
-            let body_clean = body.text.trim().to_owned();
+            let body_clean = body.as_str().trim().to_owned();
             if body_clean.is_empty() {
                 if let Some(ref mut m) = state.modal {
                     m.set_error(Some("Message cannot be empty.".to_owned()));
@@ -831,7 +681,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             }
             match mode {
                 ComposeMode::Direct => {
-                    let rec_clean = recipient.text.trim().trim_start_matches('@').to_owned();
+                    let rec_clean = recipient.as_str().trim().trim_start_matches('@').to_owned();
                     if rec_clean.is_empty() {
                         if let Some(ref mut m) = state.modal {
                             m.set_error(Some("Recipient @handle is required.".to_owned()));
@@ -861,7 +711,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             input,
             ..
         } => {
-            if input.as_str().is_empty() {
+            if input.is_empty() {
                 if let Some(ref mut m) = state.modal {
                     m.set_error(Some("Owner password cannot be empty.".to_owned()));
                 }

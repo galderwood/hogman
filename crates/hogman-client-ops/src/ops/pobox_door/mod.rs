@@ -18,6 +18,7 @@
 
 mod approve;
 mod knock;
+pub mod workflow;
 
 #[cfg(test)]
 pub(crate) mod tests;

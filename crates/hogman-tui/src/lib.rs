@@ -15,9 +15,10 @@
 //!   control/BiDi characters as `\u{xxxx}`.
 //! - Emits zero `\x1b` bytes into Ratatui `Buffer` cells; validated HTTPS OSC 8 hyperlinks and
 //!   allowlisted OSC 52 clipboard payloads are emitted post-flush, with OSC 8 cleared under modals.
-//! - Requires explicit typed confirmation (`y`/`yes` + `Enter`, or exact case-sensitive `KICK`,
-//!   `SERVER`, or `OWNER-HANDLE` + `Enter`) with 500ms `Enter` debounce, key-repeat rejection,
-//!   and bracketed paste blocking before executing destructive or privileged actions.
+//! - Requires explicit typed confirmation (`y`/`yes` + `Enter`, 6-digit SAS, or exact
+//!   case-sensitive `KICK`, `OWNER-HANDLE`, or restore handle + `Enter`) with 500ms `Enter`
+//!   debounce, key-repeat rejection, and bracketed paste blocking before executing destructive or
+//!   privileged actions.
 
 #![forbid(unsafe_code)]
 
@@ -37,7 +38,7 @@ pub mod tracing_sink;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use hogman_client_core::{CliError, config as client_config, registry_client};
+pub(crate) use hogman_client_core::{config as client_config, registry_client};
 pub(crate) use hogman_client_ops::{ops, service};
 pub(crate) use hogman_daemon::{daemon, native_host};
 

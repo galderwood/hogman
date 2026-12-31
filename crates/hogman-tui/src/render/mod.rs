@@ -566,6 +566,28 @@ pub(super) fn status_style(status: &str, theme: &Theme) -> Style {
     }
 }
 
+/// Formats the CLI `hogman connect` command for a stream/listener share (appending `--peer`
+/// when multiple hosts advertise the same stream slug in `pen`).
+pub(crate) fn format_stream_connect_cmd(
+    pen: &crate::daemon::AdminPenView,
+    share: &crate::daemon::AdminShareView,
+) -> String {
+    let multi_host = pen
+        .shares
+        .iter()
+        .filter(|s| s.kind == hogman_dag::HostShareKind::Stream && s.share_slug == share.share_slug)
+        .count()
+        > 1;
+    if multi_host && !share.host_pubkey_hex.is_empty() {
+        format!(
+            "hogman connect --pen {} {} --peer {}",
+            pen.pen_slug, share.share_slug, share.host_pubkey_hex
+        )
+    } else {
+        format!("hogman connect --pen {} {}", pen.pen_slug, share.share_slug)
+    }
+}
+
 pub(crate) fn kv_line(
     label: &'static str,
     value: impl Into<String>,

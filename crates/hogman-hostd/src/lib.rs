@@ -120,6 +120,9 @@ pub enum HostdError {
     #[error("configuration error: {0}")]
     Config(String),
 
+    #[error("legacy schema version: {0}")]
+    LegacySchemaVersion(String),
+
     #[error("SSRF / egress policy violation: {0}")]
     Ssrf(String),
 

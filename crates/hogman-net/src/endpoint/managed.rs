@@ -232,8 +232,15 @@ impl ManagedPenEndpoint {
         };
 
         let initial_alpns = std::mem::take(&mut config.alpns);
+        // Hogman never sends 0-RTT application data (every connection awaits full 1-RTT
+        // handshake completion, preamble exchange, and direct-path enforcement). Disabling
+        // TLS 1.3 session ticket caching avoids RFC 9000 §7.4.1 / RFC 9221 §3
+        // `0-RTT accepted with incompatible transport parameters` failures when a host
+        // transitions `ALPN_STREAM` from UDP-enabled (`max_datagram_frame_size > 0`) to
+        // TCP-only (`datagram_receive_buffer_size(None)`) or tightens transport limits.
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&config.secret_key_bytes))
+            .max_tls_tickets(0)
             .clear_address_lookup()
             .relay_mode(relay_mode)
             .min_relay_protocol_version(RelayProtocolVersion::V3)

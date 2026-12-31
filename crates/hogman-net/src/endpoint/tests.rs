@@ -704,3 +704,141 @@ async fn shutdown_all_closed_fence_rejects_post_shutdown_activate_pen() {
     assert!(matches!(post_err, NetError::Closed), "got {post_err:?}");
     assert!(mgr.active_pen_ids().is_empty());
 }
+
+#[tokio::test]
+async fn alpn_stream_udp_to_tcp_transition_does_not_fail_with_0rtt_transport_param_mismatch() {
+    use crate::ALPN_STREAM;
+    use crate::stream::{
+        connect_stream_direct, connect_stream_udp_direct, server_stream_transport_config,
+    };
+
+    ensure_crypto_provider();
+
+    let pen_id = [0xD1; 32];
+    let mut host_cfg = PenEndpointConfig::new(pen_id, [0xD2; 32], Vec::new());
+    host_cfg.allow_relay_disabled = true;
+    host_cfg.https_probes = false;
+    host_cfg.alpns = vec![ALPN_STREAM.to_vec()];
+    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+    let mut client_cfg = PenEndpointConfig::new(pen_id, [0xD3; 32], Vec::new());
+    client_cfg.allow_relay_disabled = true;
+    client_cfg.https_probes = false;
+    client_cfg.alpns = Vec::new();
+    client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+    let host_ep = ManagedPenEndpoint::bind(host_cfg)
+        .await
+        .expect("bind host endpoint");
+    let client_ep = ManagedPenEndpoint::bind(client_cfg)
+        .await
+        .expect("bind persistent client endpoint");
+
+    let udp_server_cfg = Arc::new(
+        host_ep
+            .endpoint()
+            .create_server_config_builder(vec![ALPN_STREAM.to_vec()])
+            .set_transport_config(server_stream_transport_config(false, true))
+            .build(),
+    );
+    let tcp_only_server_cfg = Arc::new(
+        host_ep
+            .endpoint()
+            .create_server_config_builder(vec![ALPN_STREAM.to_vec()])
+            .set_transport_config(server_stream_transport_config(false, false))
+            .build(),
+    );
+
+    let host_addr = host_ep
+        .local_addr()
+        .to_iroh_addr()
+        .expect("host iroh addr");
+
+    let server_ep = Arc::clone(&host_ep);
+    let server_task = tokio::spawn(async move {
+        // Phase 1: host advertises UDP-capable ALPN_STREAM (max_datagram_frame_size > 0).
+        let incoming1 = server_ep
+            .endpoint()
+            .accept()
+            .await
+            .expect("phase 1 incoming");
+        let conn1 = incoming1
+            .accept_with(udp_server_cfg)
+            .expect("phase 1 accept_with")
+            .await
+            .expect("phase 1 server handshake");
+        let (mut send1, mut recv1) = conn1.accept_bi().await.expect("phase 1 accept_bi");
+        let req1 = recv1.read_to_end(64).await.expect("phase 1 read");
+        assert_eq!(req1, b"phase1-udp");
+        send1.write_all(b"ack-udp").await.expect("phase 1 write");
+        send1.finish().expect("phase 1 finish");
+        let _ = conn1.closed().await;
+
+        // Phase 2: host removes its last UDP listener and switches ALPN_STREAM to TCP-only
+        // (datagram_receive_buffer_size(None), omitting max_datagram_frame_size).
+        let incoming2 = server_ep
+            .endpoint()
+            .accept()
+            .await
+            .expect("phase 2 incoming");
+        let conn2 = incoming2
+            .accept_with(tcp_only_server_cfg)
+            .expect("phase 2 accept_with")
+            .await
+            .expect("phase 2 server handshake");
+        let (mut send2, mut recv2) = conn2.accept_bi().await.expect("phase 2 accept_bi");
+        let req2 = recv2.read_to_end(64).await.expect("phase 2 read");
+        assert_eq!(req2, b"phase2-tcp");
+        send2.write_all(b"ack-tcp").await.expect("phase 2 write");
+        send2.finish().expect("phase 2 finish");
+        let _ = conn2.closed().await;
+    });
+
+    // Phase 1 client connect: UDP-capable ALPN_STREAM on the persistent ManagedPenEndpoint.
+    let (conn1, _guard1) =
+        connect_stream_udp_direct(client_ep.endpoint(), host_addr.clone(), Duration::from_secs(5))
+            .await
+            .expect("phase 1 UDP ALPN_STREAM connect must succeed");
+    assert!(
+        conn1.max_datagram_size().is_some(),
+        "phase 1 UDP server config must advertise datagram support"
+    );
+    {
+        let (mut send1, mut recv1) = conn1.open_bi().await.expect("phase 1 open_bi");
+        send1.write_all(b"phase1-udp").await.expect("phase 1 write");
+        send1.finish().expect("phase 1 finish");
+        let resp1 = recv1.read_to_end(64).await.expect("phase 1 read");
+        assert_eq!(resp1, b"ack-udp");
+    }
+    conn1.close(0u32.into(), b"phase1-done");
+
+    // Phase 2 client connect: same persistent ManagedPenEndpoint connects to the same peer on
+    // ALPN_STREAM after the host transitions to TCP-only (datagram_receive_buffer_size(None)).
+    // Without `.max_tls_tickets(0)`, iroh caches a TLS 1.3 0-RTT ticket remembering
+    // `max_datagram_frame_size > 0` and noq-proto aborts with
+    // `0-RTT accepted with incompatible transport parameters`.
+    let (conn2, _guard2) =
+        connect_stream_direct(client_ep.endpoint(), host_addr, Duration::from_secs(5))
+            .await
+            .expect("phase 2 TCP-only ALPN_STREAM connect must succeed after UDP->TCP transition");
+    assert!(
+        conn2.max_datagram_size().is_none(),
+        "phase 2 TCP-only server config must preserve datagram_receive_buffer_size(None)"
+    );
+    {
+        let (mut send2, mut recv2) = conn2.open_bi().await.expect("phase 2 open_bi");
+        send2.write_all(b"phase2-tcp").await.expect("phase 2 write");
+        send2.finish().expect("phase 2 finish");
+        let resp2 = recv2.read_to_end(64).await.expect("phase 2 read");
+        assert_eq!(resp2, b"ack-tcp");
+    }
+    conn2.close(0u32.into(), b"phase2-done");
+
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server task timed out")
+        .expect("server task join");
+
+    client_ep.shutdown().await;
+    host_ep.shutdown().await;
+}

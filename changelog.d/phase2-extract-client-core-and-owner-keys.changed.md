@@ -1,1 +1,0 @@
-- Extracted `hogman-client-core` (hot-only client state, config, registry HTTP client, dev-client guard root, ACL/socket/PAC/lock-log primitives) and `hogman-owner-keys` (cold `HGO1` owner vault and unified device keychains) out of `hogman-cli`, enforcing `#![forbid(unsafe_code)]`, single-source `dev-client` feature isolation, and crate-boundary lockfile checks.

@@ -565,8 +565,8 @@ pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Pat
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if wiped > 0 {
                 debug!(
-                    wiped,
-                    "daemon startup zero-wiped retired sealed_secrets/ directories"
+                    removed_dirs = wiped,
+                    "daemon startup cleaned up retired sealed_secrets/ directories"
                 );
             }
             return;
@@ -607,8 +607,8 @@ pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Pat
     }
     if wiped > 0 {
         debug!(
-            wiped,
-            "daemon startup zero-wiped retired sealed_secrets/ directories"
+            removed_dirs = wiped,
+            "daemon startup cleaned up retired sealed_secrets/ directories"
         );
     }
 }

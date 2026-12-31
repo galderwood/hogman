@@ -11,6 +11,7 @@ use super::DEFAULT_PEN_APEX;
 const SHARE_AFTER_HELP: &str = "For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
 const LISTEN_AFTER_HELP: &str = "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply";
 const CONNECT_AFTER_HELP: &str = "For persistent background connects and Unix socket binds, use hogman.toml + hogman apply";
+const MSG_AFTER_HELP: &str = "Note: PO Box envelopes are not for raw secrets — decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.";
 
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
@@ -733,6 +734,7 @@ pub struct KnockArgs {
 
 /// Arguments for `hogman msg`.
 #[derive(Debug, Args)]
+#[command(after_help = MSG_AFTER_HELP)]
 pub struct MsgArgs {
     /// Positional arguments: `<recipient> <text>` for handle DMs, or optional inline
     /// `<payload>` when `--peer` is set.

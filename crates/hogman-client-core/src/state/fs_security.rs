@@ -980,11 +980,13 @@ pub fn cleanup_retired_wakes_file(state_dir: &Path, group_id: &GroupId) -> Resul
 }
 
 /// One-time zero-wipe cleanup for a retired `<pobox_pen_dir>/sealed_secrets/` directory left on
-/// disk by pre-Wave-4C-2 versions (`#6610`).
+/// disk by pre-Wave-4C-2 versions (`#6610`, `D-127`).
 ///
 /// Strictly refuses symlinks and Windows NTFS reparse points/junctions on `<pobox_pen_dir>`,
-/// `sealed_secrets/`, and every child inside `sealed_secrets/`; zero-wipes every regular file
-/// via [`wipe_and_remove_private_file`]; and removes the empty `sealed_secrets/` directory.
+/// `sealed_secrets/`, and every child inside `sealed_secrets/`; emits a single secret-free
+/// `tracing::warn!` (file count only) BEFORE zero-wiping when at least one regular file is
+/// present; zero-wipes every regular file via [`wipe_and_remove_private_file`]; and removes the
+/// empty `sealed_secrets/` directory.
 pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> Result<bool> {
     let pen_meta = match std::fs::symlink_metadata(pobox_pen_dir) {
         Ok(meta) => meta,
@@ -1017,6 +1019,7 @@ pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> 
         .map_err(|err| CliError::Config(format!("{err:#}")))?;
 
     let mut first_refusal: Option<CliError> = None;
+    let mut regular_files: Vec<PathBuf> = Vec::new();
     let read_dir = match std::fs::read_dir(&sealed_dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1039,7 +1042,18 @@ pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> 
             }
             continue;
         }
-        if let Err(err) = wipe_and_remove_private_file(&child_path)
+        regular_files.push(child_path);
+    }
+
+    if !regular_files.is_empty() {
+        tracing::warn!(
+            wiped_file_count = regular_files.len(),
+            "retired pre-Wave-4C-2 SecretDrop store (sealed_secrets/) is non-empty and is being zero-wiped and removed on upgrade per D-127; unread legacy secret drops are discarded; use `hogman send` for sensitive file transfers or app-layer encryption over `hogman msg --app`"
+        );
+    }
+
+    for child_path in &regular_files {
+        if let Err(err) = wipe_and_remove_private_file(child_path)
             && first_refusal.is_none()
         {
             first_refusal = Some(err);

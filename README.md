@@ -49,10 +49,10 @@ hogman knock hgd1.<...>            # on the joining device (or `hogman knock --s
 hogman approve                     # confirm the 6-digit code (owners admit directly; members forward to pen owner)
 hogman close                       # optional: close an open door early
 
-# 4. Send encrypted messages, secret drops, and pen shouts via the PO Box
-hogman msg @bob "hello"            # direct message (or --secret-file <path> for a sealed secret drop, <= 44 KiB)
-hogman shout "dinner at 6"         # GMK-encrypted #pen shout (--pin for pen owners)
-hogman inbox                       # sync and display messages (read-secret <id> --out <path> [--force])
+# 4. Send encrypted messages, app envelopes, and pen shouts via the PO Box
+hogman msg @bob "hello"            # direct message (or --peer @bob/laptop --app <ns> for typed app envelopes, <= 44 KiB)
+hogman shout "dinner at 6"         # GMK-encrypted #pen shout (--pin for pen owners; <= 16 KiB)
+hogman inbox                       # sync and display messages (`hogman inbox read --sender <peer> <id>` for app envelopes)
 
 # 5. Send a file or folder directly peer-to-peer (macOS / Linux; direct-only UDP, zero relay bytes)
 hogman receive                     # on the recipient (one-shot foreground listener; or `hogman receive enable` for always-on / vt100)
@@ -63,7 +63,7 @@ hogman receive list                # inspect pending offers and resumable partia
 **Choosing between `hogman send`, `hogman share`, and `hogman msg`:**
 - `hogman send <target> <file-or-folder>`: ad-hoc, direct-only P2P file or folder transfer between two online pen devices. Requires no hosting role or ACME certificate, verifies every `256 KiB` chunk with BLAKE3, resumes interrupted transfers safely, stamps macOS `com.apple.quarantine` before commit, and never falls back to a relay. Receiving is strictly opt-in: background receiving stays off by default until you run one-shot `hogman receive` or enable persistent receiving with `hogman receive enable` (or `accept_incoming_sends = true` in `hogman.toml`, which prompts an explicit warning and confirmation on devices holding an `HGO1` owner vault). Always-on desktop recipients can also accept or decline live `[SND]` offers from `hogman vt100` (`[4] Doors & Requests`). Windows currently fails closed until `I-156` (named-pipe daemon IPC, native reparse-point confinement, and Mark-of-the-Web `Zone.Identifier` stamping) lands.
 - `hogman share <name> <target>`: always-on hosted HTTPS web app, static folder, or game server served by a host device (`is_host=true`).
-- `hogman msg <@handle>`: offline, store-and-forward E2E encrypted PO Box text messages and sealed secret drops (`<= 44 KiB`).
+- `hogman msg <@handle>` / `hogman shout`: offline, store-and-forward E2E encrypted PO Box envelopes (`<= 44 KiB` direct, `<= 16 KiB` shouts). PO Box envelopes are **not** for raw secrets: decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.
 
 Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. On default installs, the owner key and embedded hosting share one machine and user (so compromising the local daemon compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server running `hogman hostd`, and `hogman open` (or `hogman open --own-device`) / `hogman knock` / `hogman approve`. Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
 

@@ -4688,12 +4688,11 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
     );
 
     // Generic PO Box envelope CLI surface: `--content-type`, `--secret-file`, and `read-secret`
-    // are removed; `msg --app` + `inbox read` + `inbox delete` are exposed cleanly.
-    let msg_help = root
-        .find_subcommand_mut("msg")
-        .unwrap()
-        .render_help()
-        .to_string();
+    // are removed; `msg --app` + `inbox read` + `inbox delete` are exposed cleanly, and
+    // `msg --help` warns that PO Box envelopes are not for raw secrets (D-127).
+    let msg_cmd = root.find_subcommand_mut("msg").unwrap();
+    let msg_help = msg_cmd.render_help().to_string();
+    let msg_long_help = msg_cmd.render_long_help().to_string();
     assert!(
         msg_help.contains("--app") && msg_help.contains("--peer"),
         "msg --help must expose --peer and --app:\n{msg_help}"
@@ -4702,6 +4701,16 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         !msg_help.contains("--content-type") && !msg_help.contains("--secret-file"),
         "msg --help must NOT expose removed --content-type or --secret-file:\n{msg_help}"
     );
+    for rendered in [&msg_help, &msg_long_help] {
+        assert!(
+            rendered.contains("not for raw secrets")
+                && rendered.contains("hogman inbox")
+                && rendered.contains("/v1/pens/{pen}/messages")
+                && rendered.contains("hogman send")
+                && rendered.contains("hogman msg --app"),
+            "msg help must carry D-127 secret guidance:\n{rendered}"
+        );
+    }
 
     // `inbox --standalone` stays intentionally hidden; `inbox read` and `inbox delete` are visible;
     // FRIC-013: `--since` documents both `--watch` and `--shouts`.

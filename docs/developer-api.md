@@ -285,40 +285,40 @@ Privacy notes:
 
 ## 4. PO Box Messaging & Inbox CLI
 
-PO Box messages are end-to-end encrypted and stored in the pen's local state directory after daemon sync.
+PO Box envelopes (`hogman msg`, `hogman shout`, `hogman inbox`, `/v1/pens/{pen}/messages`) are end-to-end encrypted in transit and stored locally in `PoboxEnvelopeStore` (`envelopes/index.json` + `0600` `.bin` payloads) after daemon sync.
+
+**Not for raw secrets:** Decrypted PO Box payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.
 
 ### Sending messages (`hogman msg`, `hogman shout`)
 
-- **Typed single-device `AgentResult` (`--peer` + `--app`):**
+- **Typed single-device app envelopes (`--peer` + `--app`):**
 
 ```sh
-hogman msg --pen <slug> --peer <64-hex|@handle/device> --app <namespace> [--content-type <type/subtype>] '{"ok":true}'
+hogman msg --pen <slug> --peer <64-hex|@handle/device> --app <namespace> '{"ok":true}'
 hogman msg --pen <slug> --peer @bob/worker --app ci/v1 --stdin < result.json
 hogman msg --pen <slug> --peer @bob/worker --app ci/v1 --file ./result.json
 ```
 
-  - `--app`: `^[a-z0-9][a-z0-9._/-]{0,63}$`.
-  - `--content-type` (visible on `hogman msg --help`): MIME `<type>/<subtype>`, default `application/json` (e.g. `text/plain` or `application/octet-stream`; JSON nesting depth `<= 32` is enforced on send for `application/json`).
-  - Canonical CBOR envelope limit is `44 KiB` (`D-56` reject-don't-truncate).
-  - `--peer` targets strictly one verified active device (never fans out to a multi-device handle).
-- **Direct messages & shouts:** `hogman msg <handle> "<text>"`, `hogman msg <handle> --secret-file <path>`, and `hogman shout [--pen <slug>] [--pin] "<text>"` (`--pin` is owner-only).
+  - `--app`: `^[a-z0-9][a-z0-9._/-]{0,63}$` (defaults to `"dm"` on `hogman msg` and `"shout"` on `hogman shout`).
+  - Payloads are opaque bytes (`<= 44 KiB` direct, `<= 16 KiB` shout; `D-56` reject-don't-truncate).
+  - `--peer` targets strictly one verified active device (required for all non-`"dm"` apps; never fans out to a multi-device handle).
+- **Direct messages & shouts:** `hogman msg <handle> "<text>"` (fans out `app = "dm"` to every active non-revoked device of `<handle>`) and `hogman shout [--pen <slug>] [--app <namespace>] [--pin] "<text>"` (`--pin` is owner-only).
 
 ### Reading, deleting, and watching (`hogman inbox`)
 
-- **One-shot inbox summary (`hogman inbox [--pen <slug>] [--json]`):**
-  - Syncs local PO Box state and returns the raw local summary object: `{"pen", "messages": [...], "sealed_secrets": [...], "agent_results": [...]}` (plus `"warnings"` if a sync step warned).
-  - Note that this raw summary uses local store field names — `messages[]` items carry `kind` (`"direct_text" | "shout" | "pinned_shout"`), `sender_pubkey_hex`, `msg_id_hex`, `sent_at_unix`, `received_at_unix`, optional `shout_seq`, and `body_text`; `sealed_secrets[]` carries metadata only (`sender_pubkey_hex`, `msg_id_hex`, `expires_at_unix`); `agent_results[]` carries metadata only (`sender_pubkey_hex`, `msg_id_hex`, `sent_at_unix`, `received_at_unix`, `expires_at_unix`, `byte_len`, optional `app`/`content_type`).
-  - By contrast, `inbox --watch --json`, `inbox --shouts --json`, `inbox read-result --json`, and `api.sock` (`GET /messages`, `GET /shouts`) all emit the unified `UnifiedMessageView` schema: `kind` (`"dm" | "shout" | "secret_drop" | "agent_result"`), `pen`, `msg_id`, `sender_peer_id`, optional `sender_handle`, optional `sender_device_name`, `received_at_unix`, optional `sent_at_unix`/`shout_seq`/`pinned`/`app`/`content_type`/`envelope_valid`/`byte_len`/`expires_at_unix`, `body` or `body_b64`, and `cursor`.
-- **Read one stored `AgentResult` without deleting it:**
+- **One-shot inbox summary (`hogman inbox [--pen <slug>] [--app <namespace>] [--json]`):**
+  - Syncs local PO Box state and returns `{"pen", "messages": [EnvelopeView...]}` (plus `"warnings"` if a sync step warned).
+  - `hogman inbox --json`, `inbox --watch --json`, `inbox --shouts --json`, `inbox read --json`, and `api.sock` (`GET /messages`, `GET /shouts`) all emit the unified `EnvelopeView` schema: `lane` (`"direct" | "shout"`), `pen`, `app`, `msg_id`, `sender_peer_id`, optional `sender_handle`, optional `sender_device_name`, `sent_at_unix`, `received_at_unix`, `expires_at_unix`, optional `shout_seq`, optional `pinned`, `byte_len`, optional `text` (when payload bytes are valid UTF-8), optional `payload_b64`, and `cursor`.
+- **Read one stored envelope without deleting it:**
 
 ```sh
-hogman inbox read-result --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--json]
+hogman inbox read --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--out <path>] [--json]
 ```
 
-  - Reads strictly from the local `agent_results/` store (never decrypts `SecretDrop`s).
-  - Fault-isolated: malformed CBOR or invalid/deeply-nested JSON returns `envelope_valid: false` with `body_b64` in `--json` mode, or `<binary N bytes; pass --json for body_b64>` in human mode.
+  - Reads from the local `envelopes/` store without deleting it; optional `--out <path>` writes raw payload bytes to a `0600` file (refusing to overwrite an existing file unless hidden `--force` is passed).
+  - Non-UTF-8 payloads print `<binary N bytes; pass --json for payload_b64 or --out <path>>` in human mode and carry `payload_b64` in `--json` mode.
   - `--sender` accepts a 64-hex `peer_id` or an unambiguous `@handle/device` (bare or ambiguous handles fail closed).
-- **Delete a consumed `AgentResult`:**
+- **Delete a consumed envelope:**
 
 ```sh
 hogman inbox delete --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--json]
@@ -329,15 +329,15 @@ hogman inbox delete --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--
 
 ```sh
 hogman inbox --watch [--pen <slug>] [--app <namespace>] [--from-start | --since <cursor>] --json
-hogman inbox --watch --shouts [--pen <slug>] [--from-start | --since <cursor>] --json
+hogman inbox --watch --shouts [--pen <slug>] [--app <namespace>] [--from-start | --since <cursor>] --json
 ```
 
   - Streams indefinitely until interrupted (`SIGINT`/`SIGTERM`), the daemon disconnects, or the pen is revoked (for bounded snapshots, use `hogman inbox --json` or `hogman inbox --shouts --json`).
   - Connects to the running daemon over `<state_dir>/ipc.sock` (`op: "events"`, zero polling; does not require `api.sock` to be enabled).
-  - Emits compact single-line NDJSON (`UnifiedMessageView`) flushed per line when `--json` is set.
+  - Emits compact single-line NDJSON (`EnvelopeView`) flushed per line when `--json` is set.
   - Default cold-start streams only newly arriving messages after startup; pass `--from-start` to replay existing local history first, or `--since <cursor>` to resume after a prior cursor (`<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or numeric shout sequence for `--shouts`).
   - Combining `--watch --shouts` filters both initial replay and live events strictly to `#pen` shouts.
-  - Running `hogman inbox --shouts [--since <seq>] [--json]` without `--watch` returns local shout history one-shot (`{"pen", "shouts": [UnifiedMessageView...], "next_cursor": "<seq>" | null}`).
+  - Running `hogman inbox --shouts [--app <namespace>] [--since <seq>] [--json]` without `--watch` returns local shout history one-shot (`{"pen", "shouts": [EnvelopeView...], "next_cursor": "<seq>" | null}`).
 
 ---
 
@@ -402,39 +402,41 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 | `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed` and `transfer_*` P2P file-send events) |
 | `GET /v1/pens/{pen}/members` | Active verified devices (`handle`, `device_name`, `peer_id`, `fingerprint`, `is_host`, `is_self`) |
 | `GET /v1/pens/{pen}/shares` | Verified `Web`/`Folder`/`Game` shares (`shares[]`: `share_slug`, `fqdn`, `kind`, `host_peer_id`, `cert_ready`, `local_owned`) and discovered `ALPN_STREAM` services (`stream_services[]`: `slug`, `host_peer_id`, `host_handle`, `host_device_name`, `http_identity`, `allow_relay`, `local_owned`) |
-| `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local DMs, `AgentResult`s, and metadata-only `SecretDrop` entries |
-| `POST /v1/pens/{pen}/messages` | Send a text DM (`peer_id` or `recipient` + `text`) or typed `AgentResult` (`peer_id` + `app` + `body`/`body_b64`) |
-| `GET /v1/pens/{pen}/shouts[?since=&limit=]` | Local `#pen` shout history |
-| `POST /v1/pens/{pen}/shouts` | Post a non-pinned `#pen` shout (`{"text":"..."}`) |
-| `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` | Zero-wipe and tombstone a local `AgentResult` (non-idempotent: repeat `DELETE` returns `404`) |
+| `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local direct PO Box envelopes (DMs and custom `--app` envelopes; returns decrypted payloads — not for raw secrets) |
+| `POST /v1/pens/{pen}/messages` | Send a direct PO Box envelope (`recipient` or `peer_id` for `app="dm"`, or exact `peer_id` + `app` + `text`/`payload_b64`) |
+| `GET /v1/pens/{pen}/shouts[?app=&since=&limit=]` | Local `#pen` shout envelopes |
+| `POST /v1/pens/{pen}/shouts` | Post a non-pinned `#pen` shout envelope (`{"text":"..."}` or `{"app":"...","payload_b64":"..."}`) |
+| `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` | Zero-wipe and tombstone a local PO Box envelope (non-idempotent: repeat `DELETE` returns `404`) |
 
 ### Key request/response shapes
 
-- **Shouts write/read asymmetry:** `POST /v1/pens/{pen}/shouts` accepts `{"text":"..."}` (passing `"pin":true` returns `403 Forbidden`) and returns `200 OK` with `seq`:
+- **Shouts write/read shape:** `POST /v1/pens/{pen}/shouts` accepts `{"text":"..."}` (or `{"app":"...","text":"..."}` / `{"app":"...","payload_b64":"..."}`; passing `"pin":true` returns `403 Forbidden`) and returns `200 OK` with `seq`:
 
 ```json
-{"pen":"dev-lab","msg_id":"<32-hex>","gmk_epoch":1,"pinned":false,"seq":42}
+{"pen":"dev-lab","app":"shout","msg_id":"<32-hex>","gmk_epoch":1,"pinned":false,"seq":42}
 ```
 
-  Whereas `GET /v1/pens/{pen}/shouts` returns `200 OK` with `UnifiedMessageView` items in `shouts[]` whose message content is in `body` (not `text`), alongside `shout_seq`, `cursor`, and top-level `next_cursor` (`null` when `shouts` is empty):
+  `GET /v1/pens/{pen}/shouts[?app=&since=&limit=]` returns `200 OK` with `EnvelopeView` items in `shouts[]`, alongside `shout_seq`, `cursor`, and top-level `next_cursor` (`null` when `shouts` is empty):
 
 ```json
 {
   "pen": "dev-lab",
   "shouts": [
     {
-      "kind": "shout",
+      "lane": "shout",
       "pen": "dev-lab",
+      "app": "shout",
       "msg_id": "<32-hex>",
       "sender_peer_id": "<64-hex>",
       "sender_handle": "alice",
       "sender_device_name": "laptop",
       "sent_at_unix": 1750000000,
       "received_at_unix": 1750000001,
+      "expires_at_unix": 1750604801,
       "shout_seq": 42,
-      "pinned": false,
-      "body": "deploy complete",
       "byte_len": 15,
+      "text": "deploy complete",
+      "payload_b64": "ZGVwbG95IGNvbXBsZXRl",
       "cursor": "42"
     }
   ],
@@ -443,13 +445,13 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 ```
 
 - **Messages read/write/delete:**
-  - `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` returns `{"pen":"<slug>","messages":[<UnifiedMessageView>...],"next_cursor":"<cursor>"|null}` (DMs, `AgentResult`s, and metadata-only `SecretDrop`s; shouts are served separately by `GET /shouts`).
-  - `POST /v1/pens/{pen}/messages` returns `{"pen":"<slug>","target_devices":1,"accepted":["<32-hex>"],"rejected":[]}` (each `rejected[]` item contains `recipient_device_pubkey`, `msg_id`, and `reason`).
-  - `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` (64-hex `sender_peer_id`, 32-hex `msg_id`) returns `200 OK` with `{"deleted":true,"pen":"<slug>","sender_peer_id":"<64-hex>","msg_id":"<32-hex>"}` on first deletion, and `404 Not Found` (`{"error":"agent result not found"}`) on any repeat `DELETE` once deleted.
+  - `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` returns `{"pen":"<slug>","messages":[<EnvelopeView>...],"next_cursor":"<cursor>"|null}` (direct PO Box envelopes across `"dm"` and custom `--app` namespaces; shouts are served separately by `GET /shouts`). Because decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`, PO Box envelopes are **not** for raw secrets — use `hogman send` for sensitive file transfers (direct-only, pull-only P2P) or encrypt secrets at the app layer before sending over `hogman msg --app`.
+  - `POST /v1/pens/{pen}/messages` returns `{"pen":"<slug>","app":"<ns>","target_devices":1,"accepted":["<32-hex>"],"rejected":[]}` (each `rejected[]` item contains `recipient_device_pubkey`, `msg_id`, and `reason`).
+  - `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` (64-hex `sender_peer_id`, 32-hex `msg_id`) returns `200 OK` with `{"deleted":true,"pen":"<slug>","sender_peer_id":"<64-hex>","msg_id":"<32-hex>"}` on first deletion, and `404 Not Found` (`{"error":"message not found"}`) on any repeat `DELETE` once deleted.
 
 ### Compile-time `sk_owner` exclusion and read/send separation
 
-- **Compile-time `sk_owner` exclusion & host-only P2P send isolation:** `api.sock` never opens or touches `sk_owner`. Owner-only operations (approving knocks, kicking devices, rotating keys, enabling/disabling servers, pinning shouts), `SecretDrop` decryption, and host-filesystem P2P file transfers (`hogman send` / `hogman receive`, `transfer_*` events) do not exist on `api.sock` — containers attached to `api.sock` cannot inspect, trigger, accept, or decline host file transfers.
+- **Compile-time `sk_owner` exclusion & host-only P2P send isolation:** `api.sock` never opens or touches `sk_owner`. Owner-only operations (approving knocks, kicking devices, rotating keys, enabling/disabling servers, pinning shouts) and host-filesystem P2P file transfers (`hogman send` / `hogman receive`, `transfer_*` events) do not exist on `api.sock` — containers attached to `api.sock` cannot inspect, trigger, accept, or decline host file transfers. Because `GET /v1/pens/{pen}/messages` exposes decrypted PO Box envelope payloads, never send raw secrets over PO Box envelopes; use `hogman send` for sensitive file transfers or encrypt secrets at the app layer before sending over `hogman msg --app`.
 - **Lethal Trifecta note (reads + sends on one socket):** `api.sock` exposes both read endpoints (`GET`) and outbound send endpoints (`POST /v1/pens/{pen}/messages`, `POST /v1/pens/{pen}/shouts`) on a single socket. If an agent or worker processes untrusted external input alongside private pen data and should only have read access, do **not** mount `api.sock` directly into that worker — place a small external `GET`-only Unix socket proxy in front of `api.sock` (blocking `POST` and `DELETE`) so prompt injection cannot exfiltrate data through outbound messages.
 
 ---

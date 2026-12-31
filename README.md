@@ -57,13 +57,13 @@ hogman msg @bob "hello"            # direct message (or --peer @bob/laptop --app
 hogman shout "dinner at 6"         # GMK-encrypted #pen shout (--pin for pen owners; <= 16 KiB)
 hogman inbox                       # sync and display messages (`hogman inbox --watch --json` streams live via daemon)
 
-# 5. Send a file or folder directly peer-to-peer (direct-only, pull-only, zero relay bytes)
+# 5. Send a file or folder directly peer-to-peer (direct-only, pull-only, refuses relay fallback)
 hogman send @bob report.pdf        # on the sender (offers transfer over PO Box and waits for recipient to pull)
 hogman receive                     # on the recipient (accepts the offer and pulls directly from the sender)
 ```
 
 **Choosing between `hogman send`, `hogman share`, `hogman listen`, and `hogman msg`:**
-- `hogman send <target> <file-or-folder>`: ad-hoc, direct-only, pull-only P2P file or folder transfer between two pen devices built on ephemeral peer-authenticated `ALPN_STREAM` tokens and PO Box offers (`crates/hogman-send`). Requires no hosting role or ACME certificate, verifies every `256 KiB` chunk with BLAKE3, resumes interrupted transfers safely, stamps macOS `com.apple.quarantine` / Windows `Zone.Identifier` before commit, and never falls back to a relay. Recipients explicitly pull via `hogman receive` — nothing is written to disk automatically.
+- `hogman send <target> <file-or-folder>`: ad-hoc, direct-only, pull-only P2P file or folder transfer between two pen devices built on ephemeral peer-authenticated `ALPN_STREAM` tokens and PO Box offers (`crates/hogman-send`). Requires no hosting role or ACME certificate, verifies every `256 KiB` chunk with BLAKE3, resumes interrupted transfers safely, stamps macOS `com.apple.quarantine` / Windows `Zone.Identifier` before commit, and refuses relay fallback (aborting if the direct path drops). Recipients explicitly pull via `hogman receive` — nothing is written to disk automatically.
 - `hogman share <name> <target>`: always-on hosted HTTPS web app or confined static folder served by a host device (`is_host=true`).
 - `hogman listen` / `hogman connect`: peer-authenticated TCP, UDP, TCP+UDP, or Unix-socket tunnels over unified `ALPN_STREAM` (with optional `http_identity = true` for `X-Hogman-*` headers).
 - `hogman msg <@handle>` / `hogman shout`: offline, store-and-forward E2E encrypted PO Box envelopes (`<= 44 KiB` direct, `<= 16 KiB` shouts). PO Box envelopes are **not** for raw secrets: decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.

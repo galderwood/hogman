@@ -1779,7 +1779,8 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             (report, grant_id)
         }
 
-        // 1. Unsealed owner pen < 7d stays Warn.
+        // 1. Unsealed owner pen < 7d stays Warn and recommends manual `hogman grant renew` without
+        //    advertising removed daemon auto-renewal (`I-179`).
         let (unsealed_3d, _) = run_case(false, 3).await;
         let c1 = unsealed_3d
             .checks
@@ -1787,6 +1788,12 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             .find(|c| c.name == "cert_grants")
             .unwrap();
         assert_eq!(c1.status, CheckStatus::Warn);
+        let c1_rem = c1.remediation.as_deref().unwrap_or("");
+        assert!(c1_rem.contains("hogman grant renew"), "c1_rem={c1_rem}");
+        assert!(
+            !c1_rem.to_ascii_lowercase().contains("auto-renew"),
+            "doctor Warn must not advertise removed auto-renewal: {c1_rem}"
+        );
 
         // 2. Sealed active-owner pen 7d..=14d stays Warn.
         let (sealed_10d, _) = run_case(true, 10).await;
@@ -1809,10 +1816,16 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
         assert!(c3.detail.contains("sealpen"));
         assert!(!c3.detail.contains(&grant_id_3d.to_hex()));
         assert!(
-            c3.remediation
-                .as_deref()
-                .unwrap_or("")
-                .contains("hogman grant renew")
+            !c3.detail.to_ascii_lowercase().contains("unattended"),
+            "doctor Fail detail must not imply unattended renewal exists: {}",
+            c3.detail
+        );
+        let c3_rem = c3.remediation.as_deref().unwrap_or("");
+        assert!(c3_rem.contains("hogman grant renew"), "c3_rem={c3_rem}");
+        assert!(
+            !c3_rem.to_ascii_lowercase().contains("auto-renew")
+                && !c3_rem.to_ascii_lowercase().contains("unattended"),
+            "doctor Fail remediation must not advertise removed auto-renewal: {c3_rem}"
         );
 
         // 4. Sealed active-owner pen already expired (-1d) also fails.

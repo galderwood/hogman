@@ -537,23 +537,25 @@ pub(super) fn sweep_retired_wakes_files_on_startup(state_dir: &std::path::Path) 
     }
 }
 
-/// Best-effort idempotent startup sweep zero-wiping any leftover retired
-/// `<state_dir>/pobox/<gid>/sealed_secrets/` directories left on disk by pre-Wave-4C-2
-/// versions (`#6610`). Never panics or crashes the daemon on error; logs warnings if a leftover
-/// entry is refused (e.g., symlink, reparse point, or non-owner-owned).
-pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Path) {
+fn sweep_retired_pobox_subdir_on_startup(
+    state_dir: &std::path::Path,
+    subdir_label: &str,
+    cleanup_by_pen: fn(&std::path::Path, &GroupId) -> hogman_client_core::Result<bool>,
+    cleanup_in_pobox_dir: fn(&std::path::Path) -> hogman_client_core::Result<bool>,
+) {
     let mut wiped = 0usize;
     let mut seen = std::collections::HashSet::new();
     if let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) {
         for pen in store.list_pens() {
             seen.insert(pen.group_id.to_hex());
-            match crate::state::cleanup_retired_sealed_secrets_dir(state_dir, &pen.group_id) {
+            match cleanup_by_pen(state_dir, &pen.group_id) {
                 Ok(true) => wiped += 1,
                 Ok(false) => {}
                 Err(err) => warn!(
                     group_id = %pen.group_id.to_hex(),
+                    subdir = subdir_label,
                     %err,
-                    "daemon startup retired sealed_secrets/ cleanup refused/failed"
+                    "daemon startup retired PO Box subdir cleanup refused/failed"
                 ),
             }
         }
@@ -566,20 +568,26 @@ pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Pat
             if wiped > 0 {
                 debug!(
                     removed_dirs = wiped,
-                    "daemon startup cleaned up retired sealed_secrets/ directories"
+                    subdir = subdir_label,
+                    "daemon startup cleaned up retired PO Box directories"
                 );
             }
             return;
         }
         Err(err) => {
-            warn!(%err, "daemon startup retired sealed_secrets/ sweep failed inspecting pobox dir");
+            warn!(
+                subdir = subdir_label,
+                %err,
+                "daemon startup retired PO Box subdir sweep failed inspecting pobox dir"
+            );
             return;
         }
     };
     if crate::state::is_symlink_or_reparse_point(&pobox_meta) || !pobox_meta.file_type().is_dir() {
         warn!(
             path = %pobox_dir.display(),
-            "daemon startup retired sealed_secrets/ sweep refused symlink or non-directory pobox dir"
+            subdir = subdir_label,
+            "daemon startup retired PO Box subdir sweep refused symlink or non-directory pobox dir"
         );
         return;
     }
@@ -594,13 +602,14 @@ pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Pat
                 continue;
             }
             let pobox_pen_dir = entry.path();
-            match crate::state::cleanup_retired_sealed_secrets_dir_in_pobox_dir(&pobox_pen_dir) {
+            match cleanup_in_pobox_dir(&pobox_pen_dir) {
                 Ok(true) => wiped += 1,
                 Ok(false) => {}
                 Err(err) => warn!(
                     path = %pobox_pen_dir.display(),
+                    subdir = subdir_label,
                     %err,
-                    "daemon startup retired sealed_secrets/ cleanup refused/failed"
+                    "daemon startup retired PO Box subdir cleanup refused/failed"
                 ),
             }
         }
@@ -608,15 +617,43 @@ pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Pat
     if wiped > 0 {
         debug!(
             removed_dirs = wiped,
-            "daemon startup cleaned up retired sealed_secrets/ directories"
+            subdir = subdir_label,
+            "daemon startup cleaned up retired PO Box directories"
         );
     }
+}
+
+/// Best-effort idempotent startup sweep zero-wiping any leftover retired
+/// `<state_dir>/pobox/<gid>/sealed_secrets/` directories left on disk by pre-Wave-4C-2
+/// versions (`#6610`). Never panics or crashes the daemon on error; logs warnings if a leftover
+/// entry is refused (e.g., symlink, reparse point, or non-owner-owned).
+pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Path) {
+    sweep_retired_pobox_subdir_on_startup(
+        state_dir,
+        "sealed_secrets/",
+        crate::state::cleanup_retired_sealed_secrets_dir,
+        crate::state::cleanup_retired_sealed_secrets_dir_in_pobox_dir,
+    );
+}
+
+/// Best-effort idempotent startup sweep zero-wiping any leftover retired
+/// `<state_dir>/pobox/<gid>/agent_results/` directories left on disk by `v0.2.14` versions.
+/// Never panics or crashes the daemon on error; logs warnings if a leftover entry is refused
+/// (e.g., symlink, reparse point, or non-owner-owned).
+pub(super) fn sweep_retired_agent_results_on_startup(state_dir: &std::path::Path) {
+    sweep_retired_pobox_subdir_on_startup(
+        state_dir,
+        "agent_results/",
+        crate::state::cleanup_retired_agent_results_dir,
+        crate::state::cleanup_retired_agent_results_dir_in_pobox_dir,
+    );
 }
 
 /// Best-effort idempotent startup sweep migrating any legacy `v0.2.14`
 /// `<state_dir>/pobox/<gid>/{inbox.json,sent_dms.json}` files for active pens into the unified
 /// `envelopes/` + `sent_envelopes.json` stores and zero-wiping the legacy files after atomic
-/// commit. Logs a warning if a legacy file is corrupt or refused without aborting daemon boot.
+/// commit. Migrates whichever legacy file is valid while logging path-scoped warnings for any
+/// corrupt/refused file without aborting daemon boot.
 pub(super) fn migrate_legacy_pobox_files_on_startup(state_dir: &std::path::Path, now_unix: i64) {
     let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) else {
         return;
@@ -626,11 +663,12 @@ pub(super) fn migrate_legacy_pobox_files_on_startup(state_dir: &std::path::Path,
             continue;
         }
         let env_store = crate::state::PoboxEnvelopeStore::new(state_dir, pen.group_id);
-        if let Err(err) = env_store.migrate_legacy_v1_files_if_present(now_unix) {
+        let (_outcome, warnings) = env_store.migrate_legacy_v1_files_best_effort(now_unix);
+        for warning in warnings {
             warn!(
                 group_id = %pen.group_id.to_hex(),
-                %err,
-                "daemon startup legacy PO Box v1 migration failed; leaving legacy file untouched"
+                warning = %warning,
+                "daemon startup legacy PO Box v1 migration warning; leaving corrupt legacy file untouched"
             );
         }
     }
@@ -2166,6 +2204,86 @@ mod pobox_tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].msg_id_hex, msg_id_hex);
         assert_eq!(good_store.shout_cursor().unwrap(), 4);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn startup_sweeps_retired_agent_results_and_isolates_corrupt_legacy_inbox_from_valid_sent() {
+        use crate::state::{PenClientRecord, PoboxEnvelopeStore, atomic_write_private};
+        use hogman_dag::{Ed25519SecretKey, EntryHash};
+
+        let mut rnd = [0u8; 6];
+        SystemRandom::new().fill(&mut rnd).unwrap();
+        let state_dir =
+            std::env::temp_dir().join(format!("hm-daemon-agent-res-sweep-{}", hex::encode(rnd)));
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let now = 1_750_000_000i64;
+
+        let gid = GroupId::generate().unwrap();
+        let orphan_gid = GroupId::generate().unwrap();
+        let pk = Ed25519SecretKey::generate().unwrap().public_key();
+        store
+            .upsert_pen(PenClientRecord::new_active(
+                gid,
+                EntryHash::from_bytes([0x22; 32]),
+                "mixed-pen".to_owned(),
+                "p.hogpen.network".to_owned(),
+                pk,
+                pk,
+                pk,
+                1,
+                1,
+                1,
+                1,
+                EntryHash::from_bytes([0x22; 32]),
+                Url::parse("https://registry.example").unwrap(),
+                vec![],
+                None,
+            ))
+            .unwrap();
+        drop(store);
+
+        let pen_pobox = state_dir.join("pobox").join(gid.to_hex());
+        let bad_inbox = pen_pobox.join("inbox.json");
+        let good_sent = pen_pobox.join("sent_dms.json");
+        atomic_write_private(&bad_inbox, b"{corrupt}").unwrap();
+        atomic_write_private(
+            &good_sent,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{
+                    "msg_id_hex": hex::encode([0x55u8; 16]),
+                    "recipient": "bob",
+                    "sent_at_unix": now - 10,
+                    "body_text": "startup migrated sent echo",
+                    "delivered_devices": 1
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let active_ar = pen_pobox.join("agent_results");
+        let orphan_ar = state_dir
+            .join("pobox")
+            .join(orphan_gid.to_hex())
+            .join("agent_results");
+        std::fs::create_dir_all(&active_ar).unwrap();
+        std::fs::create_dir_all(&orphan_ar).unwrap();
+        std::fs::write(active_ar.join("a.bin"), b"active-blob").unwrap();
+        std::fs::write(orphan_ar.join("b.bin"), b"orphan-blob").unwrap();
+
+        sweep_retired_agent_results_on_startup(&state_dir);
+        migrate_legacy_pobox_files_on_startup(&state_dir, now);
+
+        assert!(!active_ar.exists(), "active pen agent_results/ must be removed");
+        assert!(!orphan_ar.exists(), "orphan pen agent_results/ must be removed");
+        assert!(bad_inbox.exists(), "corrupt inbox.json must remain untouched");
+        assert!(!good_sent.exists(), "valid sent_dms.json must be migrated & wiped");
+        let sent = PoboxEnvelopeStore::new(&state_dir, gid).list_sent().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body_text, "startup migrated sent echo");
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

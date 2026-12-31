@@ -34,6 +34,135 @@ use super::{BrowserTarget, CliContext};
 /// Polling interval used by `hogman native-host` to push live snapshot updates to Chrome/Firefox.
 const NATIVE_HOST_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Chunk size read per blocking `std::io::Read::read` call on the detached stdin OS thread.
+const DETACHED_STDIN_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Bounded channel capacity (in 32 KiB chunks -> <= 128 KiB in flight) providing backpressure
+/// on large piped uploads while keeping RAM bounded.
+const DETACHED_STDIN_CHANNEL_CAPACITY: usize = 4;
+
+/// Non-blocking `tokio::io::AsyncRead` wrapper backed by a dedicated detached `std::thread`
+/// outside Tokio's blocking thread pool.
+///
+/// Unlike `tokio::io::stdin()`, an in-flight blocking `read(0)` on a still-open pipe or console
+/// never occupies a Tokio blocking worker thread and therefore never blocks `Runtime::drop()` or
+/// `Runtime::shutdown_timeout()` when the remote peer closes or a shutdown signal cancels the
+/// splice (`RUN-038b`).
+pub(crate) struct DetachedStdin {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    offset: usize,
+    eof: bool,
+}
+
+impl std::fmt::Debug for DetachedStdin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetachedStdin")
+            .field("pending_remaining", &self.pending.len().saturating_sub(self.offset))
+            .field("eof", &self.eof)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DetachedStdin {
+    /// Spawns a dedicated `hogman-stdin` OS thread reading `std::io::stdin()` into a bounded
+    /// channel.
+    pub(crate) fn new() -> Self {
+        Self::from_reader(std::io::stdin())
+    }
+
+    /// Spawns a dedicated `hogman-stdin` OS thread reading an arbitrary blocking `Read` source
+    /// into a bounded channel.
+    pub(crate) fn from_reader<R>(mut reader: R) -> Self
+    where
+        R: std::io::Read + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(
+            DETACHED_STDIN_CHANNEL_CAPACITY,
+        );
+        let thread_tx = tx.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("hogman-stdin".to_owned())
+            .spawn(move || {
+                let mut buf = vec![0u8; DETACHED_STDIN_CHUNK_BYTES];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if thread_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            let _ = thread_tx.blocking_send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })
+        {
+            let _ = tx.try_send(Err(err));
+        }
+        Self {
+            rx,
+            pending: Vec::new(),
+            offset: 0,
+            eof: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for DetachedStdin {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if buf.remaining() == 0 || this.eof {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if this.offset < this.pending.len() {
+            let available = &this.pending[this.offset..];
+            let to_copy = available.len().min(buf.remaining());
+            buf.put_slice(&available[..to_copy]);
+            this.offset += to_copy;
+            if this.offset == this.pending.len() {
+                this.pending = Vec::new();
+                this.offset = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+
+        loop {
+            match this.rx.poll_recv(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => {
+                    this.eof = true;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    this.eof = true;
+                    return std::task::Poll::Ready(Err(err));
+                }
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let to_copy = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..to_copy]);
+                    if to_copy < chunk.len() {
+                        this.pending = chunk;
+                        this.offset = to_copy;
+                    }
+                    return std::task::Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+}
+
 /// Returns `true` when `socket_path` has a live accepting daemon listener (or fails closed when
 /// the socket exists and its liveness cannot be proven dead). A nonexistent socket or a stale
 /// Unix socket returning `ConnectionRefused` returns `false`.
@@ -273,7 +402,7 @@ async fn run_native_host_stdio_loop(sock_path: PathBuf) -> anyhow::Result<()> {
     .await;
 
     let res = run_native_host_loop(
-        tokio::io::stdin(),
+        DetachedStdin::new(),
         tokio::io::stdout(),
         source,
         Some(watch_rx),
@@ -457,24 +586,188 @@ pub(super) async fn run_daemon(
     Ok(())
 }
 
-pub(super) async fn wait_for_shutdown_signal() {
+/// Pre-installed shutdown signal waiter (`SIGINT` + Unix `SIGTERM`).
+///
+/// Installing before spawning the signal watcher task guarantees the Unix `SIGTERM` handler is
+/// registered before stdio splice writes any ready/banner output to the caller.
+pub(super) struct ShutdownSignal {
     #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    pub(super) fn install() -> Self {
+        #[cfg(unix)]
+        {
+            let sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            Self { sigterm }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    pub(super) async fn wait(self) {
+        #[cfg(unix)]
+        {
+            match self.sigterm {
+                Some(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                None => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+pub(super) async fn wait_for_shutdown_signal() {
+    ShutdownSignal::install().wait().await;
+}
+
+#[cfg(test)]
+mod detached_stdin_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn assert_async_read_send_unpin<T: tokio::io::AsyncRead + Send + Unpin>() {}
+
+    #[tokio::test]
+    async fn detached_stdin_small_buf_reads_preserve_100kib_payload_and_clean_eof() {
+        assert_async_read_send_unpin::<DetachedStdin>();
+
+        let expected: Vec<u8> = (0..(100 * 1024usize))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        let mut reader = DetachedStdin::from_reader(std::io::Cursor::new(expected.clone()));
+
+        let mut received = Vec::with_capacity(expected.len());
+        let mut small = [0u8; 7];
+        loop {
+            let n = reader.read(&mut small).await.expect("read chunk");
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&small[..n]);
+        }
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        // Repeated reads after EOF continue returning 0 immediately.
+        assert_eq!(reader.read(&mut small).await.expect("post-eof read"), 0);
+    }
+
+    #[tokio::test]
+    async fn detached_stdin_retries_eintr_and_propagates_fatal_io_error() {
+        struct EintrThenDataThenErr {
+            step: u8,
+        }
+
+        impl std::io::Read for EintrThenDataThenErr {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    )),
+                    2 => {
+                        let data = b"after-eintr";
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated read error",
+                    )),
+                }
+            }
+        }
+
+        let mut reader = DetachedStdin::from_reader(EintrThenDataThenErr { step: 0 });
+        let mut first = [0u8; 16];
+        let n = reader.read(&mut first).await.expect("data after EINTR");
+        assert_eq!(&first[..n], b"after-eintr");
+
+        let err = reader
+            .read(&mut first)
+            .await
+            .expect_err("fatal read error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn detached_stdin_drop_while_blocked_does_not_block_tokio_runtime_shutdown() {
+        struct BlockingReader {
+            started_tx: Option<std::sync::mpsc::SyncSender<()>>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl std::io::Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.release_rx.recv();
+                Ok(0)
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        rt.block_on(async move {
+            let mut stdin = DetachedStdin::from_reader(BlockingReader {
+                started_tx: Some(started_tx),
+                release_rx,
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("detached reader thread entered blocking read()");
+
+            let cancel = CancellationToken::new();
+            let cancel_fire = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                cancel_fire.cancel();
+            });
+
+            let mut buf = [0u8; 64];
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = stdin.read(&mut buf) => panic!("blocking reader unexpectedly returned early"),
+            }
+            drop(stdin);
+        });
+
+        // Prove Tokio runtime drops IMMEDIATELY (well under 200 ms) even though the detached
+        // `hogman-stdin` OS thread is STILL blocked inside `read()`!
+        let drop_started = std::time::Instant::now();
+        drop(rt);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(200),
+            "Runtime::drop() must not wait on DetachedStdin OS thread (took {:?})",
+            drop_started.elapsed()
+        );
+
+        // Cleanly release the test's blocking reader thread before returning.
+        let _ = release_tx.send(());
     }
 }
 

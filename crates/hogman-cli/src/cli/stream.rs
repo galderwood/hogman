@@ -1782,6 +1782,7 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
                     err,
                 )
             })?;
+        let shutdown_sig = super::runtime::ShutdownSignal::install();
         emit_relay_warning(session.relayed());
         let target_banner = format_connect_stdio_target_banner(
             &service,
@@ -1797,11 +1798,15 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
         let cancel = CancellationToken::new();
         let sig_cancel = cancel.clone();
         let sig_task = tokio::spawn(async move {
-            super::runtime::wait_for_shutdown_signal().await;
+            shutdown_sig.wait().await;
             sig_cancel.cancel();
         });
         let res = session
-            .splice(tokio::io::stdin(), StdioStdout::new(), cancel)
+            .splice(
+                super::runtime::DetachedStdin::new(),
+                StdioStdout::new(),
+                cancel,
+            )
             .await;
         sig_task.abort();
         return res;
@@ -2133,12 +2138,13 @@ pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Re
 
             let (remote_peer, stream_io) = tokio::select! {
                 biased;
-                _ = tokio::signal::ctrl_c() => {
+                _ = super::runtime::wait_for_shutdown_signal() => {
                     return Ok(());
                 }
                 res = listener.accept() => res?,
             };
 
+            let shutdown_sig = super::runtime::ShutdownSignal::install();
             emit_stderr_json_line(&EphemeralStreamAcceptedStderrEvent {
                 event: "accepted",
                 peer_id: remote_peer.peer_id.to_hex(),
@@ -2151,12 +2157,12 @@ pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Re
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_sig = cancel.clone();
             let sig_task = tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                shutdown_sig.wait().await;
                 cancel_sig.cancel();
             });
             let res = splice_ephemeral_io_and_stdio(
                 stream_io,
-                tokio::io::stdin(),
+                super::runtime::DetachedStdin::new(),
                 StdioStdout::new(),
                 cancel,
             )
@@ -2196,15 +2202,16 @@ pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Re
             };
             let (_info, stream_io) = ephemeral_stream_dial(&ipc_path, params).await?;
 
+            let shutdown_sig = super::runtime::ShutdownSignal::install();
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancel_sig = cancel.clone();
             let sig_task = tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                shutdown_sig.wait().await;
                 cancel_sig.cancel();
             });
             let res = splice_ephemeral_io_and_stdio(
                 stream_io,
-                tokio::io::stdin(),
+                super::runtime::DetachedStdin::new(),
                 StdioStdout::new(),
                 cancel,
             )

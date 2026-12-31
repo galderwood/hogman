@@ -2228,3 +2228,88 @@ fn d129_windows_addon_task_xml_utf16le_bom_sid_escaping_and_temp_cleanup() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_4401_group_writable_0775_dir_emits_homebrew_hint_while_failing_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = make_temp_dir("macos-4401-hint");
+
+    // 1. Immediate parent dir with 0775 (Apple Silicon Homebrew default) fails closed with hint.
+    let gw_parent = tmp.join("brew-bin");
+    std::fs::create_dir_all(&gw_parent).unwrap();
+    std::fs::set_permissions(&gw_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let bin_in_parent = create_test_binary(&gw_parent, "penhq", 0o755);
+    let parent_err = verify_executable_binary(&bin_in_parent)
+        .expect_err("0775 parent directory MUST still fail closed on macOS");
+    let parent_msg = parent_err.to_string();
+    assert!(parent_msg.contains("group- or world-writable"), "{parent_msg}");
+    assert!(
+        parent_msg.contains(&format!(
+            "(on macOS Homebrew, tighten with 'chmod g-w {}' or point exec[0] at a binary/venv you own)",
+            gw_parent.display()
+        )),
+        "expected actionable macOS Homebrew hint on 0775 parent, got: {parent_msg}"
+    );
+
+    // 2. Ancestor dir with 0775 (e.g. Homebrew Cellar) fails closed with the same hint.
+    let gw_anc = tmp.join("brew-cellar");
+    std::fs::create_dir_all(&gw_anc).unwrap();
+    std::fs::set_permissions(&gw_anc, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let safe_child = gw_anc.join("bin");
+    std::fs::create_dir_all(&safe_child).unwrap();
+    std::fs::set_permissions(&safe_child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bin_in_anc = create_test_binary(&safe_child, "penhq", 0o755);
+    let anc_err = verify_executable_binary(&bin_in_anc)
+        .expect_err("0775 ancestor directory MUST still fail closed on macOS");
+    let anc_msg = anc_err.to_string();
+    let canon_anc = std::fs::canonicalize(&gw_anc).unwrap();
+    assert!(
+        anc_msg.contains(&format!(
+            "(on macOS Homebrew, tighten with 'chmod g-w {}' or point exec[0] at a binary/venv you own)",
+            canon_anc.display()
+        )),
+        "expected actionable macOS Homebrew hint on 0775 ancestor, got: {anc_msg}"
+    );
+
+    // 3. Direct verify_ancestor_dir_policy check: 0775 emits hint; 0777 world-writable does NOT emit chmod g-w.
+    let my_uid = crate::peer_uid::current_uid().unwrap();
+    let direct_775 = verify_ancestor_dir_policy(
+        Path::new("/opt/homebrew/bin/tool"),
+        Path::new("/opt/homebrew/bin"),
+        true,
+        true,
+        false,
+        my_uid,
+        0o775,
+        my_uid,
+    )
+    .expect_err("0775 parent must fail closed");
+    assert!(
+        direct_775.to_string().contains(
+            "(on macOS Homebrew, tighten with 'chmod g-w /opt/homebrew/bin' or point exec[0] at a binary/venv you own)"
+        ),
+        "unexpected 0775 policy error: {direct_775}"
+    );
+
+    let direct_777 = verify_ancestor_dir_policy(
+        Path::new("/opt/world/bin/tool"),
+        Path::new("/opt/world/bin"),
+        true,
+        true,
+        false,
+        my_uid,
+        0o777,
+        my_uid,
+    )
+    .expect_err("0777 parent must fail closed");
+    assert!(
+        !direct_777.to_string().contains("chmod g-w"),
+        "0777 world-writable error must not emit chmod g-w hint: {direct_777}"
+    );
+
+    let _ = std::fs::set_permissions(&gw_parent, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::set_permissions(&gw_anc, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

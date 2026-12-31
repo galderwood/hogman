@@ -94,9 +94,11 @@ impl HogmanManifest {
 #[serde(deny_unknown_fields)]
 pub struct ServiceManifestEntry {
     /// OS `argv` array (`1..=64` entries).
-    /// Supports strictly `{home}` and `{state_dir}` placeholders (other `{...}` or `$` fail closed).
+    /// Supports strictly `{home}` and `{state_dir}` placeholders plus `{{` / `}}` literal-brace
+    /// escapes (other `{...}`, stray braces, or `$` fail closed).
     pub exec: Vec<String>,
-    /// Optional absolute working directory (supports strictly `{home}` and `{state_dir}`).
+    /// Optional absolute working directory (supports strictly `{home}` and `{state_dir}` plus
+    /// `{{` / `}}` literal-brace escapes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }
@@ -366,12 +368,13 @@ fn resolve_placeholder_base(
     })
 }
 
-/// Deterministically expands ONLY exact built-in `{home}` and `{state_dir}` tokens in a
-/// `[services.<name>]` `exec` argument or `cwd` value (single-pass, normalizing both bases
-/// uniformly via [`resolve_clean_absolute_path`] and stripping any Windows `\\?\` prefix), and
-/// FAILS CLOSED on any other `{...}` placeholder (e.g. `{HOME}`, `{foo}`, `{}`) or any `$`
-/// environment-variable syntax (e.g. `$HOME`, `${USER}`) instead of silently passing them
-/// through (`#6792`).
+/// Deterministically expands ONLY exact built-in `{home}` and `{state_dir}` tokens and
+/// `{{` / `}}` literal-brace escapes in a `[services.<name>]` `exec` argument or `cwd` value
+/// (strictly single-pass with zero re-scanning, normalizing both bases uniformly via
+/// [`resolve_clean_absolute_path`] and stripping any Windows `\\?\` prefix), and FAILS CLOSED
+/// on any other `{...}` placeholder (e.g. `{HOME}`, `{foo}`, `{handle}`, `{}`), unclosed `{`,
+/// stray single `}`, or any `$` environment-variable syntax (e.g. `$HOME`, `${USER}`) instead of
+/// silently passing them through (`#6792`).
 pub fn expand_service_placeholders(
     field_label: &str,
     raw: &str,
@@ -381,7 +384,7 @@ pub fn expand_service_placeholders(
     const HOME_TOKEN: &str = "{home}";
     const STATE_DIR_TOKEN: &str = "{state_dir}";
 
-    if !raw.contains('{') && !raw.contains('$') {
+    if !raw.contains('{') && !raw.contains('}') && !raw.contains('$') {
         return Ok(raw.to_owned());
     }
 
@@ -391,7 +394,13 @@ pub fn expand_service_placeholders(
     let mut i = 0usize;
     while i < raw.len() {
         let rest = &raw[i..];
-        if rest.starts_with(HOME_TOKEN) {
+        if rest.starts_with("{{") {
+            out.push('{');
+            i += 2;
+        } else if rest.starts_with("}}") {
+            out.push('}');
+            i += 2;
+        } else if rest.starts_with(HOME_TOKEN) {
             let home_str = match cached_home_str {
                 Some(ref s) => s.as_str(),
                 None => {
@@ -421,7 +430,11 @@ pub fn expand_service_placeholders(
             let token_end = rest.find('}').map(|pos| pos + 1).unwrap_or(rest.len());
             let bad_token = &rest[..token_end];
             bail!(
-                "{field_label}: unsupported placeholder {bad_token:?} (only '{{home}}' and '{{state_dir}}' are supported in [services.<name>])"
+                "{field_label}: unsupported placeholder {bad_token:?} (only '{{home}}' and '{{state_dir}}' are supported in [services.<name>]; use '{{{{' and '}}}}' for literal braces)"
+            );
+        } else if rest.starts_with('}') {
+            bail!(
+                "{field_label}: stray closing brace '}}' (only '{{home}}' and '{{state_dir}}' are supported in [services.<name>]; use '}}}}' for a literal '}}')"
             );
         } else if rest.starts_with('$') {
             bail!(
@@ -434,6 +447,21 @@ pub fn expand_service_placeholders(
         }
     }
     Ok(out)
+}
+
+fn escape_service_braces(raw: &str) -> String {
+    if !raw.contains('{') && !raw.contains('}') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn try_shorten_prefix(value: &str, prefix: &str, token: &str) -> Option<String> {
@@ -503,27 +531,35 @@ fn shorten_single_path_value(
     None
 }
 
-/// Shortens `<state_dir>` prefix first (on strict `/` / `\` / exact-match path boundaries)
-/// to `{state_dir}`, then `$HOME` prefix to `{home}` for portable `hogman export` output.
+/// Escapes literal `{` -> `{{` and `}` -> `}}` FIRST, then shortens `<state_dir>` prefix
+/// (on strict `/` / `\` / exact-match path boundaries) to `{state_dir}` and `$HOME` prefix
+/// to `{home}` for lossless, portable `hogman export` -> `hogman apply` round-trips.
 pub fn shorten_service_placeholders(
     raw: &str,
     home_dir: Option<&Path>,
     state_dir: &Path,
 ) -> String {
-    let state_prefixes = collect_prefix_candidates(state_dir);
-    let home_prefixes = home_dir
+    let escaped = escape_service_braces(raw);
+    let state_prefixes: Vec<String> = collect_prefix_candidates(state_dir)
+        .into_iter()
+        .map(|p| escape_service_braces(&p))
+        .collect();
+    let home_prefixes: Vec<String> = home_dir
         .map(collect_prefix_candidates)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| escape_service_braces(&p))
+        .collect();
 
-    if let Some(short) = shorten_single_path_value(raw, &state_prefixes, &home_prefixes) {
+    if let Some(short) = shorten_single_path_value(&escaped, &state_prefixes, &home_prefixes) {
         return short;
     }
     // Also shorten `--flag=<path>` arguments cleanly on strict path boundaries.
-    if raw.starts_with("--")
-        && let Some((flag, val)) = raw.split_once('=')
+    if escaped.starts_with("--")
+        && let Some((flag, val)) = escaped.split_once('=')
         && let Some(short_val) = shorten_single_path_value(val, &state_prefixes, &home_prefixes)
     {
         return format!("{flag}={short_val}");
     }
-    raw.to_owned()
+    escaped
 }

@@ -3332,3 +3332,259 @@ target = "http://127.0.0.1:18081"
     );
     let _ = addon_bin;
 }
+
+#[test]
+fn d129_schema_services_literal_brace_escaping_single_pass_and_fail_closed() {
+    use super::schema::{expand_service_placeholders, shorten_service_placeholders};
+
+    #[cfg(windows)]
+    let (home_base, state_base, sep) = (r"C:\opt\example-home", r"C:\opt\example-home\.hogman", "\\");
+    #[cfg(not(windows))]
+    let (home_base, state_base, sep) = ("/opt/example-home", "/opt/example-home/.hogman", "/");
+    let home = Path::new(home_base);
+    let state = Path::new(state_base);
+
+    // 1. Single-pass `{{` / `}}` literal-brace escaping (ZERO re-scanning!).
+    assert_eq!(
+        expand_service_placeholders("test", "{{home}}", Some(home), state).unwrap(),
+        "{home}",
+        "`{{home}}` must yield literal `{{home}}`, never expanding to $HOME"
+    );
+    assert_eq!(
+        expand_service_placeholders("test", "{{state_dir}}", Some(home), state).unwrap(),
+        "{state_dir}",
+        "`{{state_dir}}` must yield literal `{{state_dir}}`, never expanding to state_dir"
+    );
+    assert_eq!(
+        expand_service_placeholders(
+            "test",
+            "notify {{handle}} in {{pen}}",
+            Some(home),
+            state
+        )
+        .unwrap(),
+        "notify {handle} in {pen}"
+    );
+    assert_eq!(
+        expand_service_placeholders(
+            "test",
+            ".[] | {{name: .name, id: .id}}",
+            Some(home),
+            state
+        )
+        .unwrap(),
+        ".[] | {name: .name, id: .id}"
+    );
+    assert_eq!(
+        expand_service_placeholders("test", "{{{home}}}", Some(home), state).unwrap(),
+        format!("{{{home_base}}}")
+    );
+    assert_eq!(
+        expand_service_placeholders(
+            "test",
+            "{home}/bin/hook --arg {{handle}} --state {state_dir}/api.sock",
+            Some(home),
+            state
+        )
+        .unwrap(),
+        format!("{home_base}/bin/hook --arg {{handle}} --state {state_base}/api.sock")
+    );
+
+    // 2. Bare unknown `{...}`, unclosed `{`, lone `}`, and `$` MUST STILL fail closed!
+    for bad in [
+        "{handle}",
+        "{HOME}",
+        "{foo}",
+        "{}",
+        "{unclosed",
+        "{{{",
+        "}",
+        "foo}bar",
+        "{{}",
+        "{{{handle}}}",
+        "$HOME/bin/tool",
+        "${USER}",
+        "echo $FOO",
+    ] {
+        let err = expand_service_placeholders("services.penhq.exec[1]", bad, Some(home), state)
+            .expect_err(&format!("input {bad:?} MUST fail closed"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("{home}") && msg.contains("{state_dir}"),
+            "expected actionable error for {bad:?}, got: {msg}"
+        );
+    }
+
+    // 3. `shorten_service_placeholders` escapes `{` -> `{{` / `}` -> `}}` FIRST, then shortens
+    //    `<state_dir>` and `$HOME` on strict path boundaries for lossless round-trips!
+    let roundtrip_cases = [
+        (
+            "notify {handle} from {pen}".to_owned(),
+            "notify {{handle}} from {{pen}}".to_owned(),
+        ),
+        (
+            ".[] | {name: .name}".to_owned(),
+            ".[] | {{name: .name}}".to_owned(),
+        ),
+        ("{home}".to_owned(), "{{home}}".to_owned()),
+        ("{state_dir}".to_owned(), "{{state_dir}}".to_owned()),
+        (
+            format!("{home_base}{sep}scripts{sep}{{handle}}.sh"),
+            format!("{{home}}{sep}scripts{sep}{{{{handle}}}}.sh"),
+        ),
+        (
+            format!("--config={state_base}{sep}hooks{sep}{{handle}}.json"),
+            format!("--config={{state_dir}}{sep}hooks{sep}{{{{handle}}}}.json"),
+        ),
+        ("echo }".to_owned(), "echo }}".to_owned()),
+    ];
+    for (unescaped, expected_exported) in roundtrip_cases {
+        let exported = shorten_service_placeholders(&unescaped, Some(home), state);
+        assert_eq!(exported, expected_exported, "shorten mismatch for {unescaped:?}");
+        let re_expanded = expand_service_placeholders("test", &exported, Some(home), state)
+            .expect("exported value must expand cleanly");
+        assert_eq!(
+            re_expanded, unescaped,
+            "round-trip expand(shorten(x)) must equal x"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d129_literal_braces_export_apply_roundtrip_and_yes_stderr_plan_prints_unescaped_argv() {
+    use super::apply::{ApplyServiceStatus, apply_manifest_with_io_and_service_runtime};
+    use super::export::{ExportOptions, export_manifest_with_home};
+    use crate::service::{ServiceEnv, ServicePlatform, load_services_ledger_optional};
+
+    let root = unique_tmp_dir("hm-d129-braces-rt");
+    let home_dir = root.join("home");
+    let state_dir = home_dir.join(".hogman");
+    let bin_dir = home_dir.join(".local/bin");
+    let units_dir = root.join("LaunchAgents");
+    let penhq_bin = make_test_addon_binary(&bin_dir, "penhq");
+    let hogman_bin = make_test_addon_binary(&bin_dir, "hogman");
+    let canon_penhq = std::fs::canonicalize(&penhq_bin).unwrap();
+
+    let svc_env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(home_dir.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: state_dir.clone(),
+        service_dir_override: Some(units_dir.clone()),
+        uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: Some(hogman_bin),
+    };
+    let keychain = open_hot_keychain(&state_dir).unwrap();
+
+    let manifest_path = root.join("hogman.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"version = 1
+
+[services.penhq]
+exec = [
+    "{home}/.local/bin/penhq",
+    "--wake-hook-cmd",
+    "notify {{handle}} from {{home}}",
+    "--jq",
+    ".[] | {{name: .name}}",
+]
+"#,
+    )
+    .unwrap();
+
+    // 1. Apply with `--yes`: stderr plan MUST print the actual unescaped argv that will run!
+    let mut io_yes = MockPromptIo::non_tty();
+    let runner1 = RecordingServiceRunner::ok();
+    let rep1 = apply_manifest_with_io_and_service_runtime(
+        &state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path),
+            yes: true,
+            ..Default::default()
+        },
+        &mut io_yes,
+        &svc_env,
+        &runner1,
+    )
+    .await
+    .expect("apply manifest with escaped braces");
+    assert!(!rep1.has_failure());
+    assert_eq!(rep1.service_outcomes[0].status, ApplyServiceStatus::Applied);
+
+    let printed_plan = io_yes
+        .plans_printed
+        .first()
+        .expect("--yes MUST print resolved service plan to stderr");
+    assert!(
+        printed_plan.contains("notify {handle} from {home}")
+            && printed_plan.contains(".[] | {name: .name}")
+            && !printed_plan.contains("{{handle}}")
+            && !printed_plan.contains("{{home}}"),
+        "--yes stderr plan must print unescaped runtime argv, got:\n{printed_plan}"
+    );
+
+    let ledger = load_services_ledger_optional(&state_dir).unwrap();
+    assert_eq!(
+        ledger.services["penhq"].exec,
+        vec![
+            canon_penhq.display().to_string(),
+            "--wake-hook-cmd".to_owned(),
+            "notify {handle} from {home}".to_owned(),
+            "--jq".to_owned(),
+            ".[] | {name: .name}".to_owned(),
+        ]
+    );
+
+    // 2. `hogman export` re-escapes `{handle}` -> `{{handle}}`, `{home}` -> `{{home}}`, and
+    //    shortens `exec[0]` to `{home}/.local/bin/penhq`.
+    let exported = export_manifest_with_home(
+        &state_dir,
+        &ExportOptions {
+            pen: None,
+            out_file: None,
+        },
+        Some(&home_dir),
+    )
+    .expect("export services with literal braces");
+    let exp_exec = &exported.manifest.services.as_ref().unwrap()["penhq"].exec;
+    assert_eq!(
+        exp_exec,
+        &vec![
+            "{home}/.local/bin/penhq".to_owned(),
+            "--wake-hook-cmd".to_owned(),
+            "notify {{handle}} from {{home}}".to_owned(),
+            "--jq".to_owned(),
+            ".[] | {{name: .name}}".to_owned(),
+        ]
+    );
+
+    // 3. Re-applying exported TOML round-trips losslessly with ZERO changes!
+    let roundtrip_path = root.join("exported.toml");
+    std::fs::write(&roundtrip_path, &exported.toml).unwrap();
+    let runner2 = RecordingServiceRunner::ok();
+    let mut io2 = MockPromptIo::non_tty();
+    let rep2 = apply_manifest_with_io_and_service_runtime(
+        &state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(roundtrip_path),
+            yes: true,
+            ..Default::default()
+        },
+        &mut io2,
+        &svc_env,
+        &runner2,
+    )
+    .await
+    .expect("exported manifest with literal braces must round-trip losslessly");
+    assert!(!rep2.plan.has_any_change());
+    assert!(runner2.calls().is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -937,9 +937,13 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
         ("crates/hogman-hostd/src/config/hostd.rs", "cert_status.json"),
         ("crates/hogman-hostd/src/config/streams_file.rs", "streams.json"),
         ("crates/hogman-net/src/cert_status.rs", "cert_status.json"),
-        // Per-pen `<state_dir>/pobox/<gid>/` files (envelopes & sent echo are confidential).
+        // Per-pen `<state_dir>/pobox/<gid>/` files (envelopes & sent echo are confidential;
+        // inbox.json / sent_dms.json are legacy v0.2.14 read+zero-wipe migration inputs into
+        // envelopes/ and sent_envelopes.json — zero new persistent state schemas).
+        ("crates/hogman-client-core/src/state/pobox.rs", "inbox.json"),
         ("crates/hogman-client-core/src/state/pobox.rs", "index.json"),
         ("crates/hogman-client-core/src/state/pobox.rs", "replay.json"),
+        ("crates/hogman-client-core/src/state/pobox.rs", "sent_dms.json"),
         ("crates/hogman-client-core/src/state/pobox.rs", "sent_envelopes.json"),
     ]
     .into_iter()

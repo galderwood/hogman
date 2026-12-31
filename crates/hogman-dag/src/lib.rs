@@ -273,3 +273,150 @@ mod tests {
         }
     }
 }
+
+/// Surface-Area Lockfile for `hogman-dag` (Playbook Step 3, `AGENTS.md` Rule 2).
+///
+/// Any PR adding OR removing an ALPN constant or enum variant here MUST first land a 1-page
+/// Pre-Code Surface-Delta Review independently reviewed by `@swinherd` / owner.
+#[cfg(test)]
+mod surface_area_lockfile {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use crate::pobox::{AppEnvelope, MailBody};
+    use crate::test_support::source_audit::{
+        collect_prod_rs_files, extract_alpn_symbol_names, prod_source_without_comments,
+        workspace_root_if_available,
+    };
+    use crate::{ALPN_STREAM, ALPN_WEB, HostShareKind, StreamProto};
+
+    /// Exhaustive compile-time lock on [`MailBody`] variants (NEVER add `_ =>`).
+    fn mail_body_variant_name(body: &MailBody) -> &'static str {
+        match body {
+            MailBody::Envelope(_) => "Envelope",
+            MailBody::DeviceAddRequest(_) => "DeviceAddRequest",
+        }
+    }
+
+    /// Exhaustive compile-time lock on [`HostShareKind`] variants (NEVER add `_ =>`).
+    fn host_share_kind_spec(kind: HostShareKind) -> (u8, &'static str) {
+        match kind {
+            HostShareKind::Web => (1, "web"),
+            HostShareKind::Folder => (2, "folder"),
+            HostShareKind::Stream => (4, "stream"),
+        }
+    }
+
+    /// Exhaustive compile-time lock on [`StreamProto`] variants (NEVER add `_ =>`).
+    fn stream_proto_spec(proto: StreamProto) -> (u8, &'static str) {
+        match proto {
+            StreamProto::Tcp => (1, "tcp"),
+            StreamProto::Udp => (2, "udp"),
+            StreamProto::TcpUdp => (3, "tcp_udp"),
+        }
+    }
+
+    #[test]
+    fn surface_area_lockfile_dag_alpns_exact_set() {
+        // Always pin exact wire byte strings (runs even on relocated Windows test binaries).
+        assert_eq!(ALPN_WEB, b"hogman-web/2");
+        assert_eq!(ALPN_STREAM, b"hogman-stream/1");
+
+        // Relocated-binary guard (`#6634`): fail closed under CI / HOGMAN_REQUIRE_SOURCE_AUDIT;
+        // skip cleanly on local non-CI standalone `.exe` runs outside a checkout.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if workspace_root_if_available(manifest_dir).is_some() {
+            let src_dir = manifest_dir.join("src");
+            let mut actual: BTreeSet<(String, String)> = BTreeSet::new();
+            for path in collect_prod_rs_files(&src_dir) {
+                let rel = path
+                    .strip_prefix(manifest_dir)
+                    .expect("path inside manifest_dir")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let code = prod_source_without_comments(&path);
+                for name in extract_alpn_symbol_names(&code) {
+                    actual.insert((rel.clone(), name));
+                }
+            }
+
+            let expected: BTreeSet<(String, String)> = [
+                ("src/lib.rs".to_owned(), "ALPN_STREAM".to_owned()),
+                ("src/lib.rs".to_owned(), "ALPN_WEB".to_owned()),
+            ]
+            .into_iter()
+            .collect();
+
+            assert_eq!(
+                actual, expected,
+                "hogman-dag ALPN surface drift detected — update requires Rule 2 Pre-Code Surface-Delta Review"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_area_lockfile_mail_body_exhaustive() {
+        let env_body = MailBody::Envelope(AppEnvelope {
+            app: "hogman.chat".to_owned(),
+            payload: b"ok".to_vec(),
+        });
+        assert_eq!(mail_body_variant_name(&env_body), "Envelope");
+
+        // Keep exhaustive variant check live across both variants without needing full knock fixtures.
+        let check_fn: fn(&MailBody) -> &'static str = mail_body_variant_name;
+        assert_eq!(check_fn(&env_body), "Envelope");
+    }
+
+    #[test]
+    fn surface_area_lockfile_host_share_kind_exhaustive() {
+        let all = [
+            HostShareKind::Web,
+            HostShareKind::Folder,
+            HostShareKind::Stream,
+        ];
+        let mut decoded_tags: BTreeSet<(u8, &'static str)> = BTreeSet::new();
+        for kind in all {
+            let (tag, label) = host_share_kind_spec(kind);
+            assert_eq!(kind.as_u8(), tag);
+            assert_eq!(kind.as_str(), label);
+            assert_eq!(HostShareKind::from_u8(tag).unwrap(), kind);
+            decoded_tags.insert((tag, label));
+        }
+
+        // Fail closed across all 256 possible u8 wire tags (including retired tag 3).
+        let mut actual_from_u8: BTreeSet<(u8, &'static str)> = BTreeSet::new();
+        for raw in 0u8..=u8::MAX {
+            if let Ok(kind) = HostShareKind::from_u8(raw) {
+                actual_from_u8.insert(host_share_kind_spec(kind));
+            }
+        }
+        assert_eq!(
+            actual_from_u8, decoded_tags,
+            "HostShareKind wire tags drifted — update requires Rule 2 Pre-Code Surface-Delta Review"
+        );
+    }
+
+    #[test]
+    fn surface_area_lockfile_stream_proto_exhaustive() {
+        let all = [StreamProto::Tcp, StreamProto::Udp, StreamProto::TcpUdp];
+        let mut decoded_tags: BTreeSet<(u8, &'static str)> = BTreeSet::new();
+        for proto in all {
+            let (tag, label) = stream_proto_spec(proto);
+            assert_eq!(proto.as_u8(), tag);
+            assert_eq!(proto.as_str(), label);
+            assert_eq!(StreamProto::from_u8(tag).unwrap(), proto);
+            decoded_tags.insert((tag, label));
+        }
+
+        let mut actual_from_u8: BTreeSet<(u8, &'static str)> = BTreeSet::new();
+        for raw in 0u8..=u8::MAX {
+            if let Ok(proto) = StreamProto::from_u8(raw) {
+                actual_from_u8.insert(stream_proto_spec(proto));
+            }
+        }
+        assert_eq!(
+            actual_from_u8, decoded_tags,
+            "StreamProto wire tags drifted — update requires Rule 2 Pre-Code Surface-Delta Review"
+        );
+    }
+}

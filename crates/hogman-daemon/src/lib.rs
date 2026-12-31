@@ -27,3 +27,6 @@ pub(crate) mod state {
 
 #[cfg(test)]
 pub(crate) use hogman_test_support::mock_registry;
+
+#[cfg(test)]
+mod surface_area_lockfile_tests;

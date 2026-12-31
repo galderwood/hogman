@@ -710,7 +710,7 @@ fn build_pen_status_view(
                 ));
             }
         }
-        for exp in crate::daemon::collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix) {
+        for exp in crate::ops::collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix) {
             let host_fp = crate::ops::format_device_fingerprint(&exp.host_pubkey);
             let scope = sanitize_cli_display(&exp.scope_label);
             let status_desc = if exp.remaining_secs <= 0 {
@@ -720,7 +720,7 @@ fn build_pen_status_view(
                 format!("expires in <= {days}d")
             };
             if is_sealed_active_owner
-                && exp.remaining_secs < crate::daemon::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
+                && exp.remaining_secs < crate::ops::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
             {
                 cert_grant_fail = true;
                 errors.push(format!(
@@ -728,17 +728,8 @@ fn build_pen_status_view(
                 ));
             } else {
                 cert_grant_warn = true;
-                let action = if is_sealed_active_owner {
-                    format!(
-                        "owner vault is password-sealed (unattended renewal disabled); run `hogman grant renew --pen {safe_slug}`"
-                    )
-                } else {
-                    format!(
-                        "ensure `hogman daemon` is running on the owner device or run `hogman grant renew --pen {safe_slug}`"
-                    )
-                };
                 warnings.push(format!(
-                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — {action}"
+                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — run `hogman grant renew --pen {safe_slug}`"
                 ));
             }
         }

@@ -601,7 +601,6 @@ impl DoorController for PoboxDoorController {
                         client_only,
                         confirm_owner_handle,
                         confirm_restore_handle.as_deref(),
-                        false,
                     )
                     .await?;
                     self.dismiss_live_knock(&door_id_hex, &knock_id);

@@ -206,7 +206,6 @@ pub fn apply_pen_sync_result(
                         pd_rec.directory_seq = 0;
                         pd_rec.pen_slug_binding = None;
                         pd_rec.reset_host_shares_for_new_epoch();
-                        pd_rec.auto_renew_grants.clear();
                     }
                     pd_rec.record_verified_authority_head(&state);
                     pd_rec.status = PenLifecycleStatus::PendingDelete {

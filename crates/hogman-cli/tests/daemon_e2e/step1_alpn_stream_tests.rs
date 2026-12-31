@@ -1276,13 +1276,12 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
         out_ambig.stderr
     );
 
-    // 2. Standalone `hogman listen --temp` acquires `daemon.lock` (no daemon running!), rejects a
-    //    second standalone `hogman listen --temp` when `daemon.lock` is held without `ipc.sock`, and
-    //    releases `daemon.lock` cleanly on SIGINT!
+    // 2. Without a running `hogman daemon`, BOTH `hogman listen --temp` and `hogman connect`
+    //    fail closed with an actionable `"hogman daemon is not running"` error without grabbing
+    //    `daemon.lock`!
     assert!(!is_daemon_lock_held(&host_dir));
-    let mut standalone = cli_tokio_cmd(
-        &host_dir,
-        &[
+    let out_listen_no_daemon = cli(&host_dir)
+        .run(&[
             "--allow-insecure-http",
             "listen",
             "--pen",
@@ -1292,60 +1291,51 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             &be_addr.to_string(),
             "--allow",
             &bob1_pk.to_hex(),
-        ],
-    )
-    .stdin(Stdio::null())
-    .spawn()
-    .expect("spawn standalone hogman listen --temp");
-
-    let mut st_lines = BufReader::new(standalone.stderr.take().unwrap()).lines();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Ok(Some(line)) = st_lines.next_line().await {
-            if line.contains("standalone mode") {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for standalone hogman listen startup");
-    assert!(
-        is_daemon_lock_held(&host_dir),
-        "standalone hogman listen must hold daemon.lock"
-    );
-
-    let out_second = cli(&host_dir)
-        .run(&[
-            "--allow-insecure-http",
-            "listen",
-            "--pen",
-            "misclab",
-            "--temp",
-            "second-svc",
-            &be_addr.to_string(),
-            "--allow",
-            &bob1_pk.to_hex(),
         ])
         .await;
-    assert!(!out_second.success());
     assert!(
-        out_second.stderr.contains("ipc.sock") && out_second.stderr.contains("refusing to bind"),
-        "expected fail-closed refusal when daemon.lock held without ipc.sock:\n{}",
-        out_second.stderr
+        !out_listen_no_daemon.success(),
+        "listen --temp without running daemon must fail closed"
     );
-
-    let pid = standalone.id().unwrap();
-    let _ = Command::new("kill")
-        .args(["-INT", &pid.to_string()])
-        .status()
-        .await;
-    let st_exit = tokio::time::timeout(Duration::from_secs(5), standalone.wait())
-        .await
-        .expect("standalone listen exit timeout")
-        .expect("standalone listen wait");
-    assert!(st_exit.success(), "standalone listen should exit cleanly on SIGINT");
+    assert!(
+        out_listen_no_daemon
+            .stderr
+            .contains("hogman daemon is not running")
+            && out_listen_no_daemon.stderr.contains("hogman daemon"),
+        "expected actionable daemon-not-running error for listen --temp:\n{}",
+        out_listen_no_daemon.stderr
+    );
     assert!(
         !is_daemon_lock_held(&host_dir),
-        "daemon.lock must be released after standalone listen exits"
+        "failed listen --temp must not leave daemon.lock held"
+    );
+
+    let out_connect_no_daemon = cli(&cli_dir)
+        .run(&[
+            "--allow-insecure-http",
+            "connect",
+            "rel-echo",
+            "--pen",
+            "misclab",
+            "--peer",
+            "alice/srv",
+        ])
+        .await;
+    assert!(
+        !out_connect_no_daemon.success(),
+        "connect without running daemon must fail closed"
+    );
+    assert!(
+        out_connect_no_daemon
+            .stderr
+            .contains("hogman daemon is not running")
+            && out_connect_no_daemon.stderr.contains("hogman daemon"),
+        "expected actionable daemon-not-running error for connect:\n{}",
+        out_connect_no_daemon.stderr
+    );
+    assert!(
+        !is_daemon_lock_held(&cli_dir),
+        "failed connect must not leave daemon.lock held"
     );
 
     // 3. Ephemeral TCP `hogman --json connect` with explicit `--peer` binds loopback TCP and works!

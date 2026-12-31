@@ -7,6 +7,7 @@ use hogman_dag::{
     derive_pen_transport_key, sign_device_pop, wrap_gmk,
 };
 
+use crate::cli::args::GrantCommand;
 use crate::state::ClientStore;
 
 use super::*;
@@ -226,7 +227,6 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--door-id",
             "00000000000000000000000000000000",
-            "--no-auto-renew",
         ],
         vec!["hogman", "msg", "@alice", "hello", "--pen", "myfarm"],
         vec![
@@ -308,15 +308,6 @@ fn clap_parses_all_v2_subcommands() {
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--ttl-days",
             "30",
-        ],
-        vec![
-            "hogman",
-            "issue-grant",
-            "--pen",
-            "myfarm",
-            "--server",
-            "nas",
-            "--auto-renew",
         ],
         vec![
             "hogman",
@@ -547,7 +538,21 @@ fn clap_parses_all_v2_subcommands() {
             "--offline",
         ],
         vec!["hogman", "sync", "--pen", "myfarm", "--save-registry"],
-        // B-M1: explicit `issue-grant` is opt-in (`--auto-renew`, default false), never `--no-auto-renew`.
+        // Retired background auto-renew flags (`--no-auto-renew`, `--auto-renew`) must fail clap cleanly.
+        vec![
+            "hogman",
+            "approve",
+            "--pen",
+            "myfarm",
+            "--no-auto-renew",
+        ],
+        vec![
+            "hogman",
+            "server",
+            "enable",
+            "nas",
+            "--no-auto-renew",
+        ],
         vec![
             "hogman",
             "issue-grant",
@@ -556,6 +561,15 @@ fn clap_parses_all_v2_subcommands() {
             "--server",
             "nas",
             "--no-auto-renew",
+        ],
+        vec![
+            "hogman",
+            "issue-grant",
+            "--pen",
+            "myfarm",
+            "--server",
+            "nas",
+            "--auto-renew",
         ],
         // Retired local Admin UI command and daemon flag must be rejected (#4904).
         vec!["hogman", "admin"],
@@ -757,7 +771,7 @@ fn clap_parses_all_v2_subcommands() {
         );
     }
 
-    // Verify `issue-grant` defaults `auto_renew` to false and opts in via `--auto-renew`.
+    // Verify `issue-grant` and `grant renew --ttl-days` parse cleanly.
     let ig_default = Cli::try_parse_from([
         "hogman",
         "issue-grant",
@@ -768,38 +782,38 @@ fn clap_parses_all_v2_subcommands() {
         "--ttl-days",
         "7",
     ])
-    .expect("parse default issue-grant");
+    .expect("parse issue-grant");
     match ig_default.command {
-        Commands::IssueGrant {
-            ttl_days,
-            auto_renew,
-            ..
-        } => {
+        Commands::IssueGrant { ttl_days, .. } => {
             assert_eq!(ttl_days, 7);
-            assert!(!auto_renew, "issue-grant must default auto_renew=false");
         }
         other => panic!("unexpected command: {other:?}"),
     }
-    let ig_opt_in = Cli::try_parse_from([
+    let gr_default = Cli::try_parse_from(["hogman", "grant", "renew", "--pen", "myfarm"])
+        .expect("parse default grant renew");
+    match gr_default.command {
+        Commands::Grant {
+            action: GrantCommand::Renew { ttl_days, .. },
+        } => {
+            assert_eq!(ttl_days, 90, "grant renew must default --ttl-days to 90");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let gr_custom = Cli::try_parse_from([
         "hogman",
-        "issue-grant",
+        "grant",
+        "renew",
         "--pen",
         "myfarm",
-        "--server",
-        "nas",
         "--ttl-days",
-        "7",
-        "--auto-renew",
+        "14",
     ])
-    .expect("parse opt-in issue-grant");
-    match ig_opt_in.command {
-        Commands::IssueGrant {
-            ttl_days,
-            auto_renew,
-            ..
+    .expect("parse custom ttl grant renew");
+    match gr_custom.command {
+        Commands::Grant {
+            action: GrantCommand::Renew { ttl_days, .. },
         } => {
-            assert_eq!(ttl_days, 7);
-            assert!(auto_renew, "issue-grant --auto-renew must opt in");
+            assert_eq!(ttl_days, 14, "grant renew must accept custom --ttl-days");
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -3669,7 +3683,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let missing_log = assert_clean(
         "missing_local_pen_state",
-        &runtime::verify_pen_stream_host(&mut store, "alpha", &dev_sk.public_key()).unwrap_err(),
+        &super::stream::verify_pen_active_and_load_state(&mut store, "alpha").unwrap_err(),
     );
     assert!(
         missing_log.contains("no local pen state found")
@@ -3679,7 +3693,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let frozen_err = assert_clean(
         "frozen_pen",
-        &runtime::verify_pen_stream_host(&mut store, "bravo", &dev_sk.public_key()).unwrap_err(),
+        &super::stream::verify_pen_active_and_load_state(&mut store, "bravo").unwrap_err(),
     );
     assert!(
         frozen_err.contains("hogman recover --pen bravo"),
@@ -3688,7 +3702,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
 
     let quarantined_err = assert_clean(
         "quarantined_pen",
-        &runtime::verify_pen_stream_host(&mut store, "charlie", &dev_sk.public_key()).unwrap_err(),
+        &super::stream::verify_pen_active_and_load_state(&mut store, "charlie").unwrap_err(),
     );
     assert!(
         quarantined_err.contains("hogman recover --pen charlie"),
@@ -4712,7 +4726,7 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         );
     }
 
-    // `inbox --standalone` stays intentionally hidden; `inbox read` and `inbox delete` are visible;
+    // `inbox --standalone` is removed; `inbox read` and `inbox delete` are visible;
     // FRIC-013: `--since` documents both `--watch` and `--shouts`.
     let inbox_help = root
         .find_subcommand_mut("inbox")
@@ -4721,7 +4735,11 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         .to_string();
     assert!(
         !inbox_help.contains("--standalone"),
-        "inbox --help must keep --standalone hidden:\n{inbox_help}"
+        "inbox --help must not list removed --standalone:\n{inbox_help}"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "inbox", "--watch", "--standalone"]).is_err(),
+        "removed `inbox --watch --standalone` must fail clap parse"
     );
     assert!(
         inbox_help.contains("  read") && inbox_help.contains("  delete"),

@@ -195,7 +195,7 @@ hogman_dag::cbor_map!(Hgo1KdfParams, validate = Self::validate_cbor {
 });
 
 /// Authenticated cleartext metadata stored in `HGO1` key `4` so `hogman daemon`, `status`,
-/// `doctor`, `leave`, and `autorenew` inspect ownership and staged epochs without decrypting.
+/// `doctor`, and `leave` inspect ownership and staged epochs without decrypting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hgo1PublicMeta {
     pub staged_epoch: Option<u64>,

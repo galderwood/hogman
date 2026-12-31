@@ -17,10 +17,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
 
 use hogman_cli::cli::{ApprovePromptIo, execute_kick_with_io};
-use hogman_cli::daemon::{
-    AUTO_RENEW_THRESHOLD_SECS, DaemonConfig, DaemonRuntime, build_admin_dashboard_snapshot,
-    run_autorenew_pass_for_pen,
-};
+use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, build_admin_dashboard_snapshot};
 #[cfg(unix)]
 use hogman_cli::daemon::default_ipc_socket_path;
 use hogman_cli::doctor::{DoctorConfig, run_doctor};
@@ -162,7 +159,6 @@ async fn enroll_member(
         "approved_device_pubkey": pk.to_hex(),
         "is_host": is_server,
         "auto_cert_grant_id": grant_id.map(|g| g.to_hex()),
-        "auto_renew_enabled": is_server && !no_auto_renew,
     });
     (approved, String::new())
 }
@@ -518,16 +514,16 @@ async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare(
 }
 
 // ============================================================================
-// 2. Auto 90-day Root-Pen CertGrant on `--server` approve (verifying prompt) +
-//    owner daemon auto-renew at <= 30d + doctor warning at <= 14d + `--no-auto-renew`
+// 2. Auto 90-day Root-Pen CertGrant on `--server` approve + `hogman grant renew`
+//    at <= 30d (default 90d & custom `--ttl-days`) + `hogman doctor` warning at <= 14d
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_opt_out() {
-    let tmp = make_temp_dir("autorenew");
+async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
+    let tmp = make_temp_dir("grant-renew");
     let owner_dir = tmp.join("owner");
-    let srv_auto_dir = tmp.join("srv-auto");
-    let srv_optout_dir = tmp.join("srv-optout");
+    let srv1_dir = tmp.join("srv1");
+    let srv2_dir = tmp.join("srv2");
 
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
@@ -550,9 +546,9 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
     .await;
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
 
-    let _ = enroll_member(
+    let (srv1_approved, _) = enroll_member(
         &owner_dir,
-        &srv_auto_dir,
+        &srv1_dir,
         "renewpen",
         &reg_url,
         "srv1",
@@ -562,27 +558,27 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         false,
     )
     .await;
-
-    // Second server approved with `--no-auto-renew` opt-out!
-    let (optout_approved, _) = enroll_member(
+    let (srv2_approved, _) = enroll_member(
         &owner_dir,
-        &srv_optout_dir,
+        &srv2_dir,
         "renewpen",
         &reg_url,
         "srv2",
         "srv2-box",
         true,
         None,
-        true, // --no-auto-renew
+        false,
     )
     .await;
-    assert_eq!(optout_approved["auto_renew_enabled"], false);
+    let srv1_pk =
+        Ed25519PublicKey::from_hex(srv1_approved["approved_device_pubkey"].as_str().unwrap())
+            .unwrap();
     let srv2_pk =
-        Ed25519PublicKey::from_hex(optout_approved["approved_device_pubkey"].as_str().unwrap())
+        Ed25519PublicKey::from_hex(srv2_approved["approved_device_pubkey"].as_str().unwrap())
             .unwrap();
 
-    // Assign one active HTTPS share to each host so `v0.2.15` active-HTTPS-only auto-renewal
-    // and doctor expiry monitoring treat `srv1` and `srv2` as active HTTPS hosts (not idle).
+    // Assign one active HTTPS share to each host so `v0.2.15` active-HTTPS-only expiry
+    // monitoring and `hogman grant renew` treat `srv1` and `srv2` as active HTTPS hosts.
     let _ = run_hogman_json(
         &owner_dir,
         &[
@@ -614,36 +610,28 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
     )
     .await;
 
-    // Verify owner has auto_renew_grants ONLY for srv1 (not srv2!).
-    let owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let rec = owner_store.get_pen(&gid).unwrap().clone();
-    assert_eq!(rec.auto_renew_grants.len(), 1);
-    let srv1_pk = rec.auto_renew_grants[0].host_pubkey;
-    assert_ne!(srv1_pk, srv2_pk);
-    let orig_exp = rec.auto_renew_grants[0].expires_at_unix;
+    // Fresh 90-day grants: `hogman grant renew` reports 0 due renewals and skips both hosts.
+    let early_renew = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "grant",
+            "renew",
+            "--pen",
+            "renewpen",
+        ],
+    )
+    .await;
+    assert_eq!(early_renew["renewed"].as_array().unwrap().len(), 0);
+    assert_eq!(early_renew["skipped_not_due"], 2);
 
-    // Trigger owner auto-renew pass at `orig_exp - 20 days` (<= 30d threshold!):
-    // srv1's grant MUST be automatically renewed (+90d), while srv2 is untouched!
-    let store_lock = tokio::sync::Mutex::new(());
-    let simulated_now = orig_exp - (AUTO_RENEW_THRESHOLD_SECS - 10 * 86_400);
-    let pass_report = run_autorenew_pass_for_pen(&owner_dir, gid, &store_lock, true, simulated_now)
-        .await
-        .expect("autorenew pass should succeed");
-    assert_eq!(
-        pass_report.renewed.len(),
-        1,
-        "srv1 grant must auto-renew at <= 30d"
-    );
-
-    // Issue a short 7-day CertGrant for srv2 (<= 14d threshold!)
-    // WITHOUT `--auto-renew` (default is opt-in, B-M1!): verify zero `auto_renew_grants` entry
-    // is recorded for srv2, `run_autorenew_pass_for_pen` NEVER widens it to 90 days, and
-    // `hogman doctor` emits a `cert_grants` warning!
-    // First revoke srv2's auto-issued 90d grant so only the explicit 7d grant below exists.
+    // Replace srv2's 90d grant with an explicit 7-day CertGrant (<= 14d threshold):
+    // verify `hogman doctor` emits a `cert_grants` `<= 14d` warning!
     {
         let mut s = ClientStore::open(owner_dir.clone()).unwrap();
         let owner_vault = open_owner_vault(&owner_dir).unwrap();
-        let gid_hex_to_revoke = optout_approved["auto_cert_grant_id"]
+        let gid_hex_to_revoke = srv2_approved["auto_cert_grant_id"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -658,7 +646,7 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         .await
         .unwrap();
     }
-    let short_default = run_hogman_json(
+    let _short_grant = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
@@ -673,35 +661,6 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         ],
     )
     .await;
-    assert_eq!(
-        short_default["auto_renew_enabled"], false,
-        "B-M1: issue-grant without --auto-renew must default auto_renew_enabled=false"
-    );
-    let short_default_exp = short_default["expires_at_unix"].as_i64().unwrap();
-    {
-        let s = ClientStore::open(owner_dir.clone()).unwrap();
-        let r = s.get_pen(&gid).unwrap();
-        assert!(
-            !r.auto_renew_grants.iter().any(|g| g.host_pubkey == srv2_pk),
-            "B-M1: default issue-grant --ttl-days 7 must record ZERO auto_renew_grants entry for srv2"
-        );
-    }
-    let no_widen_pass = run_autorenew_pass_for_pen(
-        &owner_dir,
-        gid,
-        &store_lock,
-        true,
-        short_default_exp - 86_400,
-    )
-    .await
-    .expect("autorenew pass should succeed");
-    assert!(
-        !no_widen_pass
-            .renewed
-            .iter()
-            .any(|a| a.host_pubkey == srv2_pk),
-        "B-M1: default 7-day issue-grant must NEVER be auto-renewed or widened to 90 days"
-    );
 
     let doc_report = run_doctor(&DoctorConfig {
         state_dir: Some(owner_dir.clone()),
@@ -719,63 +678,67 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         grant_check.detail
     );
 
-    // B-M1 opt-in: `hogman issue-grant --ttl-days 7 --auto-renew` records `ttl_days: 7`,
-    // does NOT renew on day 1 (> 1/3 TTL remaining), and once <= 1/3 TTL remains (~2 days left)
-    // renews ONLY for 7 days (never 90 days!).
-    let short_optin = run_hogman_json(
+    // Run `hogman grant renew --pen renewpen --ttl-days 21`: MUST renew ONLY srv2 (expiring in 7d <= 30d)
+    // with exact 21d TTL, leaving srv1 (still ~90d remaining) untouched!
+    let custom_renew = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "issue-grant",
+            "grant",
+            "renew",
             "--pen",
             "renewpen",
-            "--server",
-            "srv2",
             "--ttl-days",
-            "7",
-            "--auto-renew",
+            "21",
         ],
     )
     .await;
-    assert_eq!(short_optin["auto_renew_enabled"], true);
-    let short_optin_exp = short_optin["expires_at_unix"].as_i64().unwrap();
-    {
-        let s = ClientStore::open(owner_dir.clone()).unwrap();
-        let r = s.get_pen(&gid).unwrap();
-        let srv2_ar = r
-            .auto_renew_grants
-            .iter()
-            .find(|g| g.host_pubkey == srv2_pk)
-            .expect("opt-in --auto-renew must record AutoRenewGrantRecord");
-        assert_eq!(srv2_ar.ttl_days, 7);
-    }
-    let day1_pass = run_autorenew_pass_for_pen(
+    let renewed_arr = custom_renew["renewed"].as_array().unwrap();
+    assert_eq!(renewed_arr.len(), 1, "only srv2 (7d <= 30d) must renew");
+    assert_eq!(renewed_arr[0]["host_pubkey"], srv2_pk.to_hex());
+    assert_eq!(renewed_arr[0]["ttl_days"], 21);
+    assert_eq!(custom_renew["skipped_not_due"], 1);
+    assert_ne!(srv1_pk, srv2_pk);
+
+    // Now run default `hogman grant renew --pen renewpen` (default 90d TTL): srv2 now has 21d <= 30d
+    // remaining, so it renews up to 90d and clears the `<= 14d` doctor warning!
+    let default_renew = run_hogman_json(
         &owner_dir,
-        gid,
-        &store_lock,
-        true,
-        short_optin_exp - 6 * 86_400,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "grant",
+            "renew",
+            "--pen",
+            "renewpen",
+        ],
     )
-    .await
-    .unwrap();
+    .await;
+    let renewed_default = default_renew["renewed"].as_array().unwrap();
+    assert_eq!(renewed_default.len(), 1);
+    assert_eq!(renewed_default[0]["host_pubkey"], srv2_pk.to_hex());
+    assert_eq!(renewed_default[0]["ttl_days"], 90);
     assert!(
-        !day1_pass.renewed.iter().any(|a| a.host_pubkey == srv2_pk),
-        "7-day --auto-renew grant MUST NOT renew on day 1 (> 1/3 TTL left)"
+        registry
+            .authority_state(gid)
+            .unwrap()
+            .effective_active_grants()
+            .any(|(_, g)| g.host_pubkey == srv2_pk && g.expires_at_unix > unix_now() + 80 * 86_400),
+        "default grant renew must commit fresh 90d CertGrant to Layer-0"
     );
-    let due_7d_now = short_optin_exp - 2 * 86_400;
-    let due_7d_pass = run_autorenew_pass_for_pen(&owner_dir, gid, &store_lock, true, due_7d_now)
-        .await
-        .unwrap();
-    let srv2_renewed = due_7d_pass
-        .renewed
-        .iter()
-        .find(|a| a.host_pubkey == srv2_pk)
-        .expect("7-day --auto-renew grant must renew at <= 1/3 TTL remaining");
-    assert_eq!(
-        srv2_renewed.expires_at_unix,
-        due_7d_now + 7 * 86_400,
-        "B-M1: renewed 7-day grant MUST keep 7-day TTL and NEVER widen to 90 days"
+
+    let doc_after = run_doctor(&DoctorConfig {
+        state_dir: Some(owner_dir.clone()),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        !doc_after
+            .checks
+            .iter()
+            .any(|c| c.name == "cert_grants" && c.detail.contains("<= 14d")),
+        "doctor cert_grants warning must clear after grant renew"
     );
 
     registry.shutdown().await;
@@ -965,7 +928,6 @@ async fn e2e_kick_handle_and_issue_grant() {
     )
     .await;
     assert_eq!(grant["host_pubkey"], nas_pk.to_hex());
-    assert_eq!(grant["auto_renew_enabled"], false);
 
     // `hogman kick --pen opsfarm alice` MUST exclude owner's own device on handle match!
     let (self_kick_ok, _, _) = run_hogman(

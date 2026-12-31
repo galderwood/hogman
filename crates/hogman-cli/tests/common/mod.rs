@@ -15,8 +15,7 @@ use hogman_cli::ops::{
 };
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, PenClientRecord, open_hot_keychain,
-    open_owner_vault,
+    ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault,
 };
 use hogman_dag::{
     AddDeviceOp, CanonicalCbor, Ed25519PublicKey, GrantId, HybridKemKeyPair, IssueCertGrantOp,
@@ -601,7 +600,7 @@ pub async fn enroll_direct_for_e2e(
     handle: &str,
     device_name: &str,
     is_server: bool,
-    no_auto_renew: bool,
+    _unused_no_auto_renew: bool,
 ) -> (Ed25519PublicKey, Option<GrantId>) {
     std::fs::create_dir_all(member_dir).expect("create member_dir");
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).expect("open owner store");
@@ -664,7 +663,6 @@ pub async fn enroll_direct_for_e2e(
         .expect("append add device");
 
     let mut grant_id_opt = None;
-    let mut auto_grant_opt = None;
     if is_server {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -706,16 +704,6 @@ pub async fn enroll_direct_for_e2e(
             .await
             .expect("append grant");
         grant_id_opt = Some(grant_id);
-        if !no_auto_renew {
-            auto_grant_opt = Some(AutoRenewGrantRecord {
-                grant_id,
-                host_pubkey: mem_pk,
-                scope: AutoRenewScope::RootPen,
-                ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                last_renewed_at_unix: now_unix,
-                expires_at_unix,
-            });
-        }
     }
 
     let mut dir = owner_rec.directory.clone().expect("owner directory");
@@ -755,9 +743,6 @@ pub async fn enroll_direct_for_e2e(
             r.record_verified_authority_head(&state);
             r.directory = Some(dir);
             r.directory_seq = dir_seq;
-            if let Some(g) = auto_grant_opt.clone() {
-                r.auto_renew_grants.push(g);
-            }
             Ok(())
         })
         .expect("update owner pen");

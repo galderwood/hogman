@@ -3,18 +3,18 @@
 Concrete setups for exposing and consuming private inference, distributed build, and tool
 servers over Hogman V2 direct-first P2P `ALPN_STREAM` tunnels.
 
-All recipes below declare persistent listeners and dials in `hogman.toml` and reconcile
+All recipes below declare persistent listeners and connects in `hogman.toml` and reconcile
 them with `hogman apply hogman.toml` (run `hogman export -o hogman.toml` on an existing
-host to start from live state). Every recipe keeps `allow_relay = false` (direct P2P only)
-by default so heavy compute traffic never touches `hogman-relay`, and keeps application
-policy (route filtering, model allowlists, load balancing) outside Hogman's Rust core.
+host to start from live state, and preview any manifest with `hogman apply hogman.toml --dry-run`).
+Every recipe keeps `direct_only = true` (direct P2P only, the default) so heavy compute traffic
+never touches `hogman-relay`, and keeps application policy (route filtering, model allowlists,
+load balancing) outside Hogman's Rust core.
 
 ---
 
 ## 1. Native macOS / Linux Ollama or `llama-server`
 
-Expose a local Metal/CUDA inference server with verified peer identity headers and enough
-headroom for concurrent router probes and cold 32B-70B model loads:
+Expose a local Metal/CUDA inference server with verified peer identity headers:
 
 ```toml
 # hogman.toml on the GPU host:
@@ -22,12 +22,9 @@ version = 1
 
 [pens.lab.listeners.ollama]
 target = "127.0.0.1:11434"
-allow_peers = ["@alice/laptop", "@router/gateway"]
+allow = ["@alice/laptop", "@router/gateway"]
+direct_only = true
 http_identity = true
-allow_loopback_identity_headers = true
-response_header_timeout_secs = 300
-max_streams_per_peer = 64
-max_concurrent_streams = 64
 ```
 
 ```bash
@@ -35,25 +32,27 @@ hogman apply hogman.toml
 ```
 
 Notes:
-- `response_header_timeout_secs = 300` raises the default `30 s` HTTP upstream response-header
-  timeout (bounds: `1..=600`, must not exceed `idle_timeout`) so cold model loads do not
-  fail with `504 Gateway Timeout`.
-- `max_streams_per_peer = 64` and `max_concurrent_streams = 64` prevent a pool router or
-  bursty IDE client from hitting the default `8` streams/peer cap (which returns uniform `denied`).
-- Prefer a `0700` owner-only Unix socket target (`target_unix`) when your reverse proxy
-  supports UDS so you do not need `allow_loopback_identity_headers = true`.
+- Setting `http_identity = true` on a loopback TCP target triggers the `hogman apply`
+  elevation gate (confirm interactively in a TTY, or pass `--yes --allow-unsafe`
+  non-interactively). Prefer a `0600` owner-only Unix socket inside a `0700` directory
+  (`target = "/abs/path.sock"`) when your reverse proxy supports UDS so no loopback
+  elevation is needed.
+- TCP listeners enforce fixed internal bounds (`32` max concurrent streams, `8` max streams
+  per peer, `64 MiB` max HTTP request body, `30 s` upstream response-header timeout). If a
+  model takes longer than `30 s` to warm up on first load, pre-load it or front it with a
+  proxy that streams headers promptly.
 
-On the client workstation:
+On the client workstation (framing and `direct_only` are auto-detected from the host's
+verified `SignedHostShares` — no `http` toggle is needed on connects):
 
 ```toml
 # hogman.toml on the client workstation:
 version = 1
 
-[pens.lab.dials.ollama]
+[pens.lab.connects.ollama]
 service = "ollama"
 peer = "@gpu-box/workstation"
 bind = "127.0.0.1:11434"
-http = true
 ```
 
 ```bash
@@ -104,12 +103,10 @@ install -d -m 0700 /run/user/$(id -u)/ollama-gate
 version = 1
 
 [pens.lab.listeners.ollama]
-target_unix = "/run/user/1000/ollama-gate/proxy.sock"
-allow_peers = ["@alice/laptop"]
+target = "/run/user/1000/ollama-gate/proxy.sock"
+allow = ["@alice/laptop"]
+direct_only = true
 http_identity = true
-response_header_timeout_secs = 300
-max_streams_per_peer = 64
-max_concurrent_streams = 64
 ```
 
 ```bash
@@ -118,8 +115,7 @@ hogman apply hogman.toml
 
 ### Pausing or Draining a Gaming / Workstation GPU Host Without Pruning `hogman.toml`
 
-To temporarily take a GPU host out of rotation while preserving `streams.json` and
-`allowed_peers`:
+To temporarily take a GPU host out of rotation while preserving `streams.json` and `allow`:
 - Stop the local inference daemon (`systemctl --user stop ollama` or stop `llama-server`):
   `http_identity = true` returns `502 Bad Gateway` immediately without changing Hogman config.
 - Or return `503 Service Unavailable` from the fronting Caddy/Nginx proxy while existing
@@ -129,8 +125,7 @@ To temporarily take a GPU host out of rotation while preserving `streams.json` a
 
 ## 2. `llama.cpp --rpc` Distributed Inference
 
-`llama.cpp` RPC workers speak a raw binary protocol over TCP (no `http = true` or
-`http_identity = true`):
+`llama.cpp` RPC workers speak a raw binary protocol over TCP (leave `http_identity` omitted):
 
 ```bash
 # On the remote GPU node:
@@ -143,14 +138,15 @@ version = 1
 
 [pens.lab.listeners.llama-rpc]
 target = "127.0.0.1:50052"
-allow_peers = ["@main/workstation"]
+allow = ["@main/workstation"]
+direct_only = true
 ```
 
 ```toml
 # hogman.toml on the coordinator machine:
 version = 1
 
-[pens.lab.dials.llama-rpc]
+[pens.lab.connects.llama-rpc]
 service = "llama-rpc"
 peer = "@gpu-node/worker"
 bind = "127.0.0.1:50052"
@@ -172,7 +168,9 @@ connectivity is lost.
 
 ### Nix Remote Builder (SSH over `ALPN_STREAM`)
 
-`hogman.toml` is the only supported path for `allow_sensitive_port = true` (required for port `22`):
+Exposing a sensitive port such as `22` triggers the `hogman apply` `sensitive_port` elevation
+gate (confirm interactively in a TTY, or pass `--yes --allow-unsafe` non-interactively) and
+requires an explicit `allow` list (`allow = "all"` is forbidden):
 
 ```toml
 # hogman.toml on the build server:
@@ -180,15 +178,15 @@ version = 1
 
 [pens.lab.listeners.nix-ssh]
 target = "127.0.0.1:22"
-allow_peers = ["@alice/laptop"]
-allow_sensitive_port = true
+allow = ["@alice/laptop"]
+direct_only = true
 ```
 
 ```toml
 # hogman.toml on the client laptop:
 version = 1
 
-[pens.lab.dials.nix-ssh]
+[pens.lab.connects.nix-ssh]
 service = "nix-ssh"
 peer = "@builder/linux"
 bind = "127.0.0.1:2222"
@@ -213,21 +211,19 @@ version = 1
 
 [pens.lab.listeners.nix-cache]
 target = "127.0.0.1:5000"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
+direct_only = true
 http_identity = true
-allow_loopback_identity_headers = true
-response_header_timeout_secs = 120
 ```
 
 ```toml
 # hogman.toml on the client:
 version = 1
 
-[pens.lab.dials.nix-cache]
+[pens.lab.connects.nix-cache]
 service = "nix-cache"
 peer = "@builder/linux"
 bind = "127.0.0.1:5000"
-http = true
 ```
 
 ---
@@ -248,29 +244,30 @@ buildkitd --addr unix:///run/user/$(id -u)/buildkit/buildkitd.sock
 version = 1
 
 [pens.lab.listeners.buildkit]
-target_unix = "/run/user/1000/buildkit/buildkitd.sock"
-allow_peers = ["@alice/laptop"]
+target = "/run/user/1000/buildkit/buildkitd.sock"
+allow = ["@alice/laptop"]
+direct_only = true
 ```
 
 ```bash
 # On the client workstation:
-install -d -m 0700 /run/user/$(id -u)/hogman-dials
+install -d -m 0700 /run/user/$(id -u)/hogman-connects
 ```
 
 ```toml
 # hogman.toml on the client workstation:
 version = 1
 
-[pens.lab.dials.buildkit]
+[pens.lab.connects.buildkit]
 service = "buildkit"
 peer = "@builder/linux"
-bind_unix = "/run/user/1000/hogman-dials/buildkitd.sock"
+bind = "/run/user/1000/hogman-connects/buildkitd.sock"
 ```
 
 ```bash
 hogman apply hogman.toml
 docker buildx create --name remote-p2p --driver remote \
-  unix:///run/user/$(id -u)/hogman-dials/buildkitd.sock
+  unix:///run/user/$(id -u)/hogman-connects/buildkitd.sock
 docker buildx use remote-p2p
 ```
 
@@ -278,8 +275,8 @@ docker buildx use remote-p2p
 
 ## 5. Remote MCP Servers (Streamable HTTP / SSE)
 
-Expose an HTTP MCP server with verified peer identity headers and an elevated response-header
-timeout for slow tool invocations:
+Expose an HTTP MCP server with verified peer identity headers (confirm the loopback
+`http_identity` elevation gate during `hogman apply`, or front it with a `0600` Unix socket):
 
 ```toml
 # hogman.toml on the tool host:
@@ -287,23 +284,19 @@ version = 1
 
 [pens.lab.listeners.mcp-tools]
 target = "127.0.0.1:8787"
-allow_peers = ["@alice/laptop"]
+allow = ["@alice/laptop"]
+direct_only = true
 http_identity = true
-allow_loopback_identity_headers = true
-response_header_timeout_secs = 300
-max_streams_per_peer = 32
-max_concurrent_streams = 64
 ```
 
 ```toml
 # hogman.toml on the client workstation:
 version = 1
 
-[pens.lab.dials.mcp-tools]
+[pens.lab.connects.mcp-tools]
 service = "mcp-tools"
 peer = "@tools/host"
 bind = "127.0.0.1:8787"
-http = true
 ```
 
 Run `hogman apply hogman.toml` on each machine. The MCP server receives `X-Hogman-Peer-Id`,

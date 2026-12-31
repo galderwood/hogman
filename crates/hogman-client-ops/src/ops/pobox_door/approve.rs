@@ -30,8 +30,8 @@ use crate::ops::sync::{
 use crate::ops::{load_owner_kem_keypair, load_verified_pen_gmk, unix_now_secs};
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, HotKeychainStore, OwnerKeyVaultStore,
-    PenClientRecord, PendingMemberRestore, delete_door_secret,
+    ClientStore, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord, PendingMemberRestore,
+    delete_door_secret,
 };
 
 use super::POBOX_MAX_ACK_BATCH;
@@ -126,7 +126,6 @@ pub struct PoboxApprovedDevice {
     pub auto_cert_grant_id: Option<GrantId>,
     pub auto_cert_grant_seq: Option<u64>,
     pub auto_cert_expires_at_unix: Option<i64>,
-    pub auto_renew_enabled: bool,
     /// 6-digit verification SAS displayed to the approver for `JoinPen` door approvals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sas: Option<String>,
@@ -153,7 +152,6 @@ async fn commit_pobox_add_device(
     remove_retired_handle: Option<&str>,
     device_name: String,
     is_host: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<PoboxApprovedDevice> {
     let group_id = state.group_id();
     let current_gmk = load_verified_pen_gmk(hot, state)?;
@@ -197,7 +195,6 @@ async fn commit_pobox_add_device(
     let mut auto_cert_grant_id = None;
     let mut auto_cert_grant_seq = None;
     let mut auto_cert_expires_at_unix = None;
-    let mut auto_renew_record: Option<AutoRenewGrantRecord> = None;
 
     if is_host {
         let grant_id = GrantId::generate()?;
@@ -243,19 +240,8 @@ async fn commit_pobox_add_device(
         auto_cert_grant_id = Some(grant_id);
         auto_cert_grant_seq = Some(grant_commit.seq);
         auto_cert_expires_at_unix = Some(expires_at_unix);
-        if !no_auto_renew {
-            auto_renew_record = Some(AutoRenewGrantRecord {
-                grant_id,
-                host_pubkey: device_pubkey,
-                scope: AutoRenewScope::RootPen,
-                ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                last_renewed_at_unix: now_unix,
-                expires_at_unix,
-            });
-        }
     }
 
-    let auto_renew_enabled = auto_renew_record.is_some();
     store.mutate_pen_with_locked_post_commit(
         &group_id,
         Some(state),
@@ -264,9 +250,6 @@ async fn commit_pobox_add_device(
             updated_rec.owner_epoch = state.owner_epoch();
             updated_rec.recovery_epoch = state.recovery_epoch();
             updated_rec.gmk_epoch = state.gmk_epoch();
-            if let Some(ar) = auto_renew_record {
-                updated_rec.record_auto_renew_grant(ar);
-            }
             Ok(())
         },
         |_, _| Ok(()),
@@ -310,7 +293,6 @@ async fn commit_pobox_add_device(
         auto_cert_grant_id,
         auto_cert_grant_seq,
         auto_cert_expires_at_unix,
-        auto_renew_enabled,
         sas: None,
         door_closed: false,
     })
@@ -710,7 +692,6 @@ pub async fn approve_pobox_join_drop(
     confirm_owner_handle: bool,
     confirmed_restore_handle: Option<&str>,
     close_door_after: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<PoboxApprovedDevice> {
     if drop.door_kind != DoorKind::JoinPen {
         bail!("expected a JoinPen door drop");
@@ -904,7 +885,6 @@ pub async fn approve_pobox_join_drop(
         consumed_restore.then_some(final_handle.as_str()),
         drop.knock.device_name.clone(),
         effective_is_host,
-        no_auto_renew,
     )
     .await?;
     if consumed_restore {
@@ -1080,7 +1060,6 @@ pub async fn approve_pobox_owner_own_device_drop(
     drop: &VerifiedPoboxDrop,
     sas_confirmed: bool,
     client_only: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<PoboxApprovedDevice> {
     if drop.door_kind != DoorKind::AddOwnDevice {
         bail!("expected an AddOwnDevice door drop");
@@ -1211,7 +1190,6 @@ pub async fn approve_pobox_owner_own_device_drop(
         None,
         drop.knock.device_name.clone(),
         effective_is_host,
-        no_auto_renew,
     )
     .await?;
     approved.sas = Some(drop.sas.clone());
@@ -1436,7 +1414,6 @@ pub async fn process_pobox_owner_request(
     sk_owner: &Ed25519SecretKey,
     req: &VerifiedOwnerDeviceAdd,
     client_only: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<OwnerRequestAction> {
     if req.knock.wants_host {
         bail!("DeviceAddRequest cannot request host/server role");
@@ -1614,7 +1591,6 @@ pub async fn process_pobox_owner_request(
         None,
         req.knock.device_name.clone(),
         effective_is_host,
-        no_auto_renew,
     )
     .await?;
 
@@ -1646,7 +1622,7 @@ pub async fn approve_pobox_owner_requests(
             continue;
         }
         let action = process_pobox_owner_request(
-            store, hot, owner, client, sk_owner, req, false, false,
+            store, hot, owner, client, sk_owner, req, false,
         )
         .await?;
         actions.push(action);

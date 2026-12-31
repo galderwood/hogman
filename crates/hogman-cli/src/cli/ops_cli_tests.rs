@@ -28,19 +28,15 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, PenClientRecord, open_hot_keychain,
-    open_owner_vault,
+    ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ApproveCommitOptions {
-    pub(crate) no_auto_renew: bool,
-}
+pub(crate) struct ApproveCommitOptions {}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ApproveInviteOutcome {
     pub(crate) auto_cert_grant_id: Option<GrantId>,
-    pub(crate) auto_renew_enabled: bool,
 }
 
 fn unique_tmp_dir(prefix: &str) -> PathBuf {
@@ -216,7 +212,7 @@ impl LivePenFixture {
         device_name: &str,
         is_server: bool,
         _for_handle: Option<&str>,
-        opts: ApproveCommitOptions,
+        _opts: ApproveCommitOptions,
     ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ApproveInviteOutcome) {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
@@ -276,8 +272,6 @@ impl LivePenFixture {
             .unwrap();
 
         let mut auto_cert_grant_id = None;
-        let mut auto_renew_enabled = false;
-        let mut new_auto_grant = None;
         if is_server {
             let now_unix = unix_now_secs();
             let grant_id = GrantId::generate().unwrap();
@@ -317,17 +311,6 @@ impl LivePenFixture {
                 .await
                 .unwrap();
             auto_cert_grant_id = Some(grant_id);
-            if !opts.no_auto_renew {
-                auto_renew_enabled = true;
-                new_auto_grant = Some(AutoRenewGrantRecord {
-                    grant_id,
-                    host_pubkey: dev_pk,
-                    scope: AutoRenewScope::RootPen,
-                    ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix,
-                });
-            }
         }
 
         let mut dir = owner_rec.directory.clone().unwrap();
@@ -364,9 +347,6 @@ impl LivePenFixture {
                 r.record_verified_authority_head(&state);
                 r.directory = Some(dir);
                 r.directory_seq = dir_seq;
-                if let Some(g) = new_auto_grant.clone() {
-                    r.auto_renew_grants.push(g);
-                }
                 Ok(())
             })
             .unwrap();
@@ -399,10 +379,7 @@ impl LivePenFixture {
         (
             dev_dir,
             dev_pk,
-            ApproveInviteOutcome {
-                auto_cert_grant_id,
-                auto_renew_enabled,
-            },
+            ApproveInviteOutcome { auto_cert_grant_id },
         )
     }
 
@@ -2458,7 +2435,6 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         false,
         None,
         true,
-        false,
     )
     .await
     .expect("quarantined recovering owner holding rotated sk_owner_new must approve fresh device");
@@ -2945,7 +2921,7 @@ async fn v0215_kick_interactive_device_picker_tty_non_tty_and_owner_secondary() 
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
         let hot = open_hot_keychain(&fx.owner_dir).unwrap();
         let vault = open_owner_vault(&fx.owner_dir).unwrap();
-        crate::ops::server_enable(&mut store, &hot, &vault, "myfarm", alice2_pk, false, true)
+        crate::ops::server_enable(&mut store, &hot, &vault, "myfarm", alice2_pk, true)
             .await
             .expect("promote alice-nas to host");
     }
@@ -3165,7 +3141,7 @@ async fn v0215_kick_typed_kick_escalation_and_commit_time_toctou_drift_abort() {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
         let hot = open_hot_keychain(&fx.owner_dir).unwrap();
         let vault = open_owner_vault(&fx.owner_dir).unwrap();
-        crate::ops::server_enable(&mut store, &hot, &vault, "myfarm", bob2_pk, false, true)
+        crate::ops::server_enable(&mut store, &hot, &vault, "myfarm", bob2_pk, true)
             .await
             .expect("promote bob-nas to host");
     }

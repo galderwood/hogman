@@ -551,16 +551,6 @@ fn append_pen_overview_lines(
             );
         }
     }
-    if !pen.auto_renew_audit.is_empty() {
-        b.section(format!("Recent Auto-Renewals ({}):", pen.auto_renew_audit.len()), theme.dim());
-        for entry in pen.auto_renew_audit.iter().rev().take(3) {
-            b.styled(
-                format!("  host {} ({}) renewed", abbreviate_hex(&entry.host_pubkey_hex, 8, 4), sanitize_single_line(&entry.scope)),
-                theme.ok(),
-                2,
-            );
-        }
-    }
     if !pen.staged_recovery_keys.is_empty() {
         b.section("Staged Recovery Keys:", theme.warn());
         for note in &pen.staged_recovery_keys {
@@ -677,10 +667,7 @@ fn append_device_inspector_lines(
     b.kv("Key ID:", sanitize_single_line(&dev.fingerprint), theme.bright());
     b.kv("Ed25519 Pub:", abbreviate_hex(&dev.device_pubkey_hex, 8, 8), theme.dim());
     let grant_str = match dev.active_cert_grant_expires_at_unix {
-        Some(exp) => {
-            let rem = format_remaining_ttl(exp, crate::ops::unix_now_secs());
-            if dev.auto_renew_enabled { format!("{rem} (auto-renew)") } else { rem }
-        }
+        Some(exp) => format_remaining_ttl(exp, crate::ops::unix_now_secs()),
         None if dev.is_host => "none / expired".to_owned(),
         None => "none (personal device)".to_owned(),
     };

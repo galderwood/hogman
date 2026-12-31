@@ -38,25 +38,22 @@ const DAEMON_ACQUIRE_WOULDBLOCK_RETRIES: usize = 5;
 /// Delay between bounded retry attempts in [`DaemonLockGuard::acquire`].
 const DAEMON_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// Identifies which long-running process currently owns `<state_dir>/daemon.lock`.
+/// Identifies the active holder tag stored inside `<state_dir>/daemon.lock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonLockHolder {
     Daemon,
-    StandaloneStream,
 }
 
 impl DaemonLockHolder {
     const fn label(self) -> &'static [u8] {
         match self {
             Self::Daemon => b"daemon\n",
-            Self::StandaloneStream => b"stream\n",
         }
     }
 
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "daemon" => Some(Self::Daemon),
-            "stream" => Some(Self::StandaloneStream),
             _ => None,
         }
     }
@@ -81,8 +78,7 @@ fn read_lock_holder(file: &File) -> Option<DaemonLockHolder> {
 }
 
 /// Exclusive cross-process advisory file lock held by a running `DaemonRuntime`
-/// or standalone `hogman listen` / `hogman connect` session on `<state_dir>/daemon.lock`
-/// (`O_NOFOLLOW`, `0600` on Unix, regular-file & same-UID verified).
+/// on `<state_dir>/daemon.lock` (`O_NOFOLLOW`, `0600` on Unix, regular-file & same-UID verified).
 ///
 /// The lock file inode is intentionally NOT unlinked on drop to avoid flock inode-swap races.
 #[derive(Debug)]
@@ -95,51 +91,21 @@ impl DaemonLockGuard {
     /// Acquires the exclusive non-blocking lock on `<state_dir>/daemon.lock` for
     /// `hogman daemon`, retrying briefly on `WouldBlock` (`5 * 20 ms = 100 ms` max) to absorb
     /// transient read-only probes (`is_daemon_running` / `is_daemon_lock_held`). Fails closed
-    /// if another daemon or standalone tunnel session remains holding the lock, or immediately
-    /// if `<state_dir>` / `daemon.lock` violates symlink, regular-file, ownership, or
-    /// permission invariants.
+    /// if another daemon remains holding the lock, or immediately if `<state_dir>` /
+    /// `daemon.lock` violates symlink, regular-file, ownership, or permission invariants.
     pub fn acquire(state_dir: &Path) -> anyhow::Result<Self> {
-        let mut last_holder = None;
         for attempt in 0..=DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
-            match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::Daemon)? {
-                Ok(guard) => return Ok(guard),
-                Err(holder) => {
-                    last_holder = holder;
-                    if attempt < DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
-                        thread::sleep(DAEMON_ACQUIRE_RETRY_DELAY);
-                    }
-                }
+            if let Ok(guard) = Self::try_acquire_with_holder(state_dir, DaemonLockHolder::Daemon)? {
+                return Ok(guard);
+            }
+            if attempt < DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
+                thread::sleep(DAEMON_ACQUIRE_RETRY_DELAY);
             }
         }
-        match last_holder {
-            Some(DaemonLockHolder::StandaloneStream) => bail!(
-                "a standalone `hogman listen` or `hogman connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
-                state_dir.display()
-            ),
-            Some(DaemonLockHolder::Daemon) => bail!(
-                "another hogman daemon is already running for state directory {}",
-                state_dir.display()
-            ),
-            None => bail!(
-                "another hogman daemon is already running (or a standalone tunnel session holds the lock) for state directory {}",
-                state_dir.display()
-            ),
-        }
-    }
-
-    /// Attempts to acquire the exclusive non-blocking lock on `<state_dir>/daemon.lock` for a
-    /// standalone `hogman listen` or `hogman connect` session.
-    ///
-    /// - Returns `Ok(Some(guard))` if the lock was acquired (caller MUST hold `guard` until its
-    ///   standalone `ManagedPenEndpoint` has shut down).
-    /// - Returns `Ok(None)` ONLY when another process already holds `daemon.lock` (`WouldBlock`),
-    ///   signaling the caller to coordinate over `ipc.sock` fail-closed.
-    /// - Returns `Err(...)` on any symlink, non-regular file, ownership, permission, or I/O error.
-    pub fn try_acquire_for_standalone_stream(state_dir: &Path) -> anyhow::Result<Option<Self>> {
-        match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::StandaloneStream)? {
-            Ok(guard) => Ok(Some(guard)),
-            Err(_holder) => Ok(None),
-        }
+        bail!(
+            "another hogman daemon is already running for state directory {}",
+            state_dir.display()
+        )
     }
 
     fn try_acquire_with_holder(
@@ -249,8 +215,7 @@ pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
     }
 }
 
-/// Returns `true` when `<state_dir>/daemon.lock` is actively held by `hogman daemon`
-/// (specifically holder `Daemon`, NOT a standalone `hogman listen`/`connect` session).
+/// Returns `true` when `<state_dir>/daemon.lock` is actively held by `hogman daemon`.
 ///
 /// Fails closed (returns `false`) when `daemon.lock` is missing, unlocked, unreadable,
 /// or fails symlink/regular-file/UID checks. On non-Unix platforms where mandatory file
@@ -582,66 +547,16 @@ mod tests {
         drop(guard);
         assert!(!is_daemon_lock_held(&dir));
         let _guard2 = DaemonLockGuard::acquire(&dir).expect("re-acquire after release succeeds");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn standalone_stream_lock_blocks_daemon_with_clear_error_and_vice_versa() {
-        let dir = temp_dir("stream-lock");
-        assert!(!is_daemon_lock_held(&dir));
-
-        // Order 1: standalone stream session acquires first -> daemon fails closed naming it,
-        // and a second standalone session sees WouldBlock (Ok(None)).
-        let stream_guard = DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
-            .expect("standalone stream lock acquire")
-            .expect("lock should be free");
-        assert!(is_daemon_lock_held(&dir));
-
-        let daemon_err = DaemonLockGuard::acquire(&dir)
-            .expect_err("daemon start must fail closed while standalone stream session holds lock");
-        let err_msg = daemon_err.to_string();
-        #[cfg(unix)]
-        assert!(
-            err_msg.contains("standalone `hogman listen` or `hogman connect` session"),
-            "daemon error must name standalone stream session, got: {err_msg}"
-        );
-        #[cfg(not(unix))]
-        assert!(
-            err_msg.contains("standalone tunnel session holds the lock"),
-            "non-Unix daemon lock error must mention standalone tunnel session (mandatory LockFileEx blocks holder read), got: {err_msg}"
-        );
-
-        assert!(
-            DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
-                .expect("second standalone try_acquire returns Ok(None)")
-                .is_none(),
-            "second standalone stream session must observe WouldBlock"
-        );
-
-        drop(stream_guard);
-        assert!(!is_daemon_lock_held(&dir));
-
-        // Order 2: daemon acquires first -> standalone stream session observes Ok(None) (signals
-        // ipc.sock coordination) instead of binding a second endpoint.
-        let daemon_guard = DaemonLockGuard::acquire(&dir).expect("daemon lock acquire after drop");
-        assert!(
-            DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
-                .expect("standalone try_acquire while daemon holds lock")
-                .is_none(),
-            "standalone stream session must yield to running daemon"
-        );
-        drop(daemon_guard);
-
-        // Security invariant: symlink daemon.lock returns Err (never Ok(None)).
         #[cfg(unix)]
         {
-            let sym_dir = temp_dir("stream-lock-sym");
+            let sym_dir = temp_dir("daemon-lock-sym");
             let victim = sym_dir.join("victim.txt");
             std::fs::write(&victim, b"keep").unwrap();
             std::os::unix::fs::symlink(&victim, sym_dir.join(DAEMON_LOCK_FILE_NAME)).unwrap();
             assert!(
-                DaemonLockGuard::try_acquire_for_standalone_stream(&sym_dir).is_err(),
-                "symlink daemon.lock must fail closed with Err, not Ok(None)"
+                DaemonLockGuard::acquire(&sym_dir).is_err(),
+                "symlink daemon.lock must fail closed"
             );
             assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
             let _ = std::fs::remove_dir_all(&sym_dir);
@@ -651,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn fric034_is_daemon_running_distinguishes_daemon_from_standalone_holders() {
+    fn fric034_is_daemon_running_detects_daemon_lock_and_refuses_symlinks() {
         let dir = temp_dir("daemon-running-holder");
         assert!(!is_daemon_running(&dir));
 
@@ -659,16 +574,6 @@ mod tests {
         assert!(is_daemon_running(&dir));
         drop(daemon_guard);
         assert!(!is_daemon_running(&dir));
-
-        let stream_guard = DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
-            .expect("acquire standalone stream lock")
-            .expect("lock free");
-        #[cfg(unix)]
-        assert!(
-            !is_daemon_running(&dir),
-            "StandaloneStream holder must NOT be reported as running hogman daemon"
-        );
-        drop(stream_guard);
 
         #[cfg(unix)]
         {

@@ -1,10 +1,14 @@
-//! Narrow in-memory stream-dial adapter (`DaemonApiStreamDialer`) and per-pen collision-free
-//! connection pool (`ApiDialPool`) for `<state_dir>/api/dial.sock` (Compute Substrate v4 §4.3–§4.5).
+//! Unified per-pen collision-free `ALPN_STREAM` connection pool (`PenStreamPool`),
+//! sleep/wake invalidation hook ([`SleepWakeDetector`]), and narrow in-memory `dial.sock`
+//! adapters ([`DaemonApiStreamDialer`], [`DaemonApiEphemeralStreamHost`]).
+//!
+//! Used uniformly by `dial.sock`, persistent `ConnectSupervisor` (TCP/HTTP-identity), and
+//! ephemeral `ipc.sock` `StreamDial` (TCP stdio/bind). UDP and TCP+UDP services stay on their
+//! dedicated 1-connection-per-service direct-only `StreamUdpTunnel` path (`Wave 4A`).
 //!
 //! Security & compile-time isolation invariants (`#5608`):
-//! - ZERO `store_lock`, ZERO `ClientStore`, ZERO `KeychainStore`, ZERO disk I/O, ZERO Ed25519
-//!   re-verification on the dial path — authorizes strictly from in-memory `active_pens` and
-//!   `RunningPen.routes`.
+//! - ZERO store lock, ZERO disk I/O, ZERO keychain access, ZERO Ed25519 re-verification on the
+//!   hot dial path — authorizes strictly from in-memory `active_pens` and `RunningPen.routes`.
 //! - Pool keys strictly by `(Ed25519PublicKey, String /* service */, bool /* allow_relay */)`
 //!   so two services with distinct `allow_relay` policies on the same host never collide via
 //!   `hostd`'s `ConnectionPolicyState` (`Sec P0-2`).
@@ -18,22 +22,29 @@
 //!   TOCTOU window (`Sec P0-3`).
 //! - Single-flight connect runs in an independent pool-owned task (waiters capped at `16`/peer)
 //!   so one caller's short `timeout_ms` never aborts another caller's healthy holepunch (`Sec P1-3`).
+//! - Detects host sleep/wake jumps (`> 15 s` wall-vs-monotonic divergence) to notify
+//!   `endpoint.network_change()` and drop stale idle pooled connections (`RT-6`).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use iroh::endpoint::VarInt;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info};
 
+use hogman_api_server::api_traits::{
+    AcceptedApiEphemeralStream, ApiBoxFuture, ApiEphemeralStreamHost, ApiListenParams,
+    ApiRegisteredEphemeralListener,
+};
 use hogman_dag::{Ed25519PublicKey, GroupId};
 use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::transport::PeerEndpointAddr;
@@ -45,22 +56,20 @@ use crate::stream_forward::{
 
 use super::api_dial::{
     API_DIAL_DEFAULT_DIRECT_TIMEOUT_MS, API_DIAL_DEFAULT_RELAY_TIMEOUT_MS, API_DIAL_MAX_TIMEOUT_MS,
-    ApiDialError, ApiDialErrorCode, ApiDialParams, ApiDialTarget, ApiStreamDialer, OpenedApiStream,
-    TokenBucketRateLimiter,
-};
-use super::ephemeral_stream::{EphemeralDialError, EphemeralListenerReceiver, EphemeralRegisterError};
-use hogman_api_server::api_traits::{
-    AcceptedApiEphemeralStream, ApiBoxFuture, ApiEphemeralStreamHost, ApiListenParams,
-    ApiRegisteredEphemeralListener,
+    API_DIAL_UNIFORM_DENIED_MESSAGE, ApiDialError, ApiDialErrorCode, ApiDialParams, ApiDialTarget,
+    ApiStreamDialer, OpenedApiStream, TokenBucketRateLimiter,
 };
 use super::developer_api_config::DeveloperApiConfig;
+use super::ephemeral_stream::{
+    EphemeralDialError, EphemeralListenerReceiver, EphemeralRegisterError,
+};
 use super::resolver::LivePenRouteTable;
 use super::runtime::DaemonInner;
 
-/// Maximum cached idle/active QUIC connections retained per pen in `ApiDialPool` (`Sec P0-4`).
+/// Maximum cached idle/active QUIC connections retained per pen in [`PenStreamPool`] (`Sec P0-4`).
 pub const MAX_API_DIAL_CACHED_CONNS_PER_PEN: usize = 64;
 
-/// Idle duration after which an unused cached `dial.sock` QUIC connection is closed (`5 min`).
+/// Idle duration after which an unused cached pooled QUIC connection is closed (`5 min`).
 pub const API_DIAL_IDLE_CONN_CLOSE_AFTER: Duration = Duration::from_secs(300);
 
 /// Maximum concurrent callers waiting on in-flight QUIC connects for the same peer (`Sec P1-3`).
@@ -78,15 +87,126 @@ pub const API_DIAL_PEER_CONNECT_BURST: u64 = 16;
 /// Steady per-peer refill rate for unpooled QUIC connection handshakes (connects/sec).
 pub const API_DIAL_PEER_CONNECT_REFILL_PER_SEC: u64 = 4;
 
-const API_DIAL_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
-const API_DIAL_STREAM_ABORT_CODE: u32 = 1;
+/// Wall-clock vs monotonic-clock jump threshold triggering `endpoint.network_change()` (`15 s`, `RT-6`).
+pub const CONNECT_SLEEP_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+
+const POOL_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const POOL_STREAM_ABORT_CODE: u32 = 1;
+
+/// Detects host sleep/wake jumps by comparing wall-clock [`SystemTime`] against monotonic
+/// [`Instant`] elapsed intervals (`> 15 s` divergence -> call `endpoint.network_change()`, `RT-6`).
+#[derive(Debug, Clone)]
+pub struct SleepWakeDetector {
+    last_mono: Instant,
+    last_wall: SystemTime,
+    threshold: Duration,
+}
+
+impl Default for SleepWakeDetector {
+    fn default() -> Self {
+        Self::new(CONNECT_SLEEP_WAKE_JUMP_THRESHOLD)
+    }
+}
+
+impl SleepWakeDetector {
+    pub fn new(threshold: Duration) -> Self {
+        Self {
+            last_mono: Instant::now(),
+            last_wall: SystemTime::now(),
+            threshold,
+        }
+    }
+
+    /// Checks whether a sleep/wake clock jump exceeding `threshold` occurred since the previous
+    /// observation and advances the stored baseline.
+    pub fn check_jumped(&mut self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
+        let jumped = match now_wall.duration_since(self.last_wall) {
+            Ok(wall_elapsed) => wall_elapsed.abs_diff(mono_elapsed) > self.threshold,
+            Err(backwards) => backwards.duration() > self.threshold,
+        };
+        self.last_mono = now_mono;
+        self.last_wall = now_wall;
+        jumped
+    }
+}
 
 /// Pool key strictly isolating `(peer_id, service, allow_relay)` (`Sec P0-2`).
-pub(crate) type ApiDialPoolKey = (Ed25519PublicKey, String, bool);
+pub(crate) type PenStreamPoolKey = (Ed25519PublicKey, String, bool);
 
-/// Configurable tuning knobs for [`ApiDialPool`] (production defaults match v4 §4.4–§4.5).
+/// Typed error returned by [`PenStreamPool`] distinguishing local Layer-0 revocation from
+/// uniform remote `StreamBindAck::Denied` (`RT-2`) and direct-path vs handshake timeouts (`FRIC-024`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PenStreamError {
+    BadRequest(String),
+    Forbidden(String),
+    LocalDenied(String),
+    RemoteDenied,
+    DirectRequired {
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
+    Timeout(String),
+    Unavailable {
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
+    RateLimited {
+        message: String,
+        retry_after_ms: u64,
+    },
+}
+
+impl PenStreamError {
+    pub(crate) fn into_api_dial_error(self) -> ApiDialError {
+        match self {
+            Self::BadRequest(m) => ApiDialError::bad_request(m),
+            Self::Forbidden(m) => ApiDialError::forbidden(m),
+            Self::LocalDenied(m) => ApiDialError::denied(m),
+            Self::RemoteDenied => ApiDialError::remote_denied(),
+            Self::DirectRequired {
+                message,
+                retry_after_ms: Some(ms),
+            } => ApiDialError::with_retry_after_ms(ApiDialErrorCode::DirectRequired, message, ms),
+            Self::DirectRequired {
+                message,
+                retry_after_ms: None,
+            } => ApiDialError::direct_required(message),
+            Self::Timeout(m) => ApiDialError::timeout(m),
+            Self::Unavailable {
+                message,
+                retry_after_ms: Some(ms),
+            } => ApiDialError::with_retry_after_ms(ApiDialErrorCode::Unavailable, message, ms),
+            Self::Unavailable {
+                message,
+                retry_after_ms: None,
+            } => ApiDialError::unavailable(message),
+            Self::RateLimited {
+                message,
+                retry_after_ms,
+            } => ApiDialError::rate_limited(message, retry_after_ms),
+        }
+    }
+}
+
+impl fmt::Display for PenStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRequest(m)
+            | Self::Forbidden(m)
+            | Self::LocalDenied(m)
+            | Self::DirectRequired { message: m, .. }
+            | Self::Timeout(m)
+            | Self::Unavailable { message: m, .. }
+            | Self::RateLimited { message: m, .. } => f.write_str(m),
+            Self::RemoteDenied => f.write_str(API_DIAL_UNIFORM_DENIED_MESSAGE),
+        }
+    }
+}
+
+/// Configurable tuning knobs for [`PenStreamPool`] (production defaults match v4 §4.4–§4.5).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ApiDialPoolConfig {
+pub(crate) struct PenStreamPoolConfig {
     pub max_cached_conns: usize,
     pub idle_close_after: Duration,
     pub idle_sweep_interval: Duration,
@@ -95,31 +215,33 @@ pub(crate) struct ApiDialPoolConfig {
     pub negative_backoff_max_ms: u64,
     pub peer_connect_burst: u64,
     pub peer_connect_refill_per_sec: u64,
+    pub sleep_wake_threshold: Duration,
 }
 
-impl Default for ApiDialPoolConfig {
+impl Default for PenStreamPoolConfig {
     fn default() -> Self {
         Self {
             max_cached_conns: MAX_API_DIAL_CACHED_CONNS_PER_PEN,
             idle_close_after: API_DIAL_IDLE_CONN_CLOSE_AFTER,
-            idle_sweep_interval: API_DIAL_IDLE_SWEEP_INTERVAL,
+            idle_sweep_interval: POOL_IDLE_SWEEP_INTERVAL,
             max_connect_waiters_per_peer: MAX_API_DIAL_CONNECT_WAITERS_PER_PEER,
             negative_backoff_initial_ms: API_DIAL_NEGATIVE_BACKOFF_INITIAL_MS,
             negative_backoff_max_ms: API_DIAL_NEGATIVE_BACKOFF_MAX_MS,
             peer_connect_burst: API_DIAL_PEER_CONNECT_BURST,
             peer_connect_refill_per_sec: API_DIAL_PEER_CONNECT_REFILL_PER_SEC,
+            sleep_wake_threshold: CONNECT_SLEEP_WAKE_JUMP_THRESHOLD,
         }
     }
 }
 
-struct ApiConnSlot {
+struct PoolConnSlot {
     conn: Arc<StreamClientConnection>,
     active_streams: AtomicUsize,
     last_idle_since: StdMutex<Option<Instant>>,
     cached: AtomicBool,
 }
 
-impl ApiConnSlot {
+impl PoolConnSlot {
     fn new(conn: Arc<StreamClientConnection>, cached: bool) -> Self {
         Self {
             conn,
@@ -136,13 +258,16 @@ impl ApiConnSlot {
 }
 
 struct SlotStreamGuard {
-    slot: Arc<ApiConnSlot>,
+    slot: Arc<PoolConnSlot>,
 }
 
 impl SlotStreamGuard {
-    fn acquire(slot: Arc<ApiConnSlot>) -> Self {
+    fn acquire(slot: Arc<PoolConnSlot>) -> Self {
         slot.active_streams.fetch_add(1, Ordering::AcqRel);
-        *slot.last_idle_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *slot
+            .last_idle_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         Self { slot }
     }
 }
@@ -157,7 +282,7 @@ impl Drop for SlotStreamGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             if !self.slot.cached.load(Ordering::Acquire) {
-                self.slot.conn.close(b"api_dial_uncached_done");
+                self.slot.conn.close(b"stream_pool_uncached_done");
             }
         }
     }
@@ -170,7 +295,7 @@ struct PeerCancelEntry {
 }
 
 struct PeerCancelGuard {
-    pool: Weak<ApiDialPool>,
+    pool: Weak<PenStreamPool>,
     peer_id: Ed25519PublicKey,
     generation: u64,
 }
@@ -195,14 +320,14 @@ impl Drop for PeerCancelGuard {
     }
 }
 
-struct ApiStreamCompositeGuard {
+struct PoolStreamCompositeGuard {
     _slot_guard: SlotStreamGuard,
     _peer_cancel_guard: PeerCancelGuard,
 }
 
 #[derive(Clone)]
 struct InFlightConnectOk {
-    slot: Arc<ApiConnSlot>,
+    slot: Arc<PoolConnSlot>,
     _pin: Arc<SlotStreamGuard>,
 }
 
@@ -210,6 +335,23 @@ struct InFlightConnectOk {
 struct ConnectFailure {
     code: ApiDialErrorCode,
     message: String,
+}
+
+impl ConnectFailure {
+    fn into_pool_error(self) -> PenStreamError {
+        match self.code {
+            ApiDialErrorCode::Denied => PenStreamError::LocalDenied(self.message),
+            ApiDialErrorCode::DirectRequired => PenStreamError::DirectRequired {
+                message: self.message,
+                retry_after_ms: None,
+            },
+            ApiDialErrorCode::Timeout => PenStreamError::Timeout(self.message),
+            _ => PenStreamError::Unavailable {
+                message: self.message,
+                retry_after_ms: None,
+            },
+        }
+    }
 }
 
 struct InFlightConnect {
@@ -225,7 +367,7 @@ struct NegativeBackoffEntry {
 }
 
 struct PeerWaiterGuard {
-    pool: Weak<ApiDialPool>,
+    pool: Weak<PenStreamPool>,
     peer_id: Ed25519PublicKey,
 }
 
@@ -248,9 +390,9 @@ impl Drop for PeerWaiterGuard {
     }
 }
 
-/// Per-pen collision-free `ALPN_STREAM` connection pool and TOCTOU-free revocation registry
-/// owned by [`super::runtime::RunningPen`].
-pub(crate) struct ApiDialPool {
+/// Unified per-pen collision-free `ALPN_STREAM` connection pool and TOCTOU-free revocation
+/// registry owned by [`super::runtime::RunningPen`].
+pub(crate) struct PenStreamPool {
     group_id: GroupId,
     pen_slug: String,
     local_device_pubkey: Ed25519PublicKey,
@@ -259,18 +401,19 @@ pub(crate) struct ApiDialPool {
     routes_version: watch::Sender<u64>,
     pen_cancel: CancellationToken,
     allow_insecure_http: bool,
-    config: ApiDialPoolConfig,
-    cache: StdMutex<HashMap<ApiDialPoolKey, Arc<ApiConnSlot>>>,
-    in_flight_connects: StdMutex<HashMap<ApiDialPoolKey, InFlightConnect>>,
+    config: PenStreamPoolConfig,
+    cache: StdMutex<HashMap<PenStreamPoolKey, Arc<PoolConnSlot>>>,
+    in_flight_connects: StdMutex<HashMap<PenStreamPoolKey, InFlightConnect>>,
     peer_connect_waiters: StdMutex<HashMap<Ed25519PublicKey, usize>>,
     peer_connect_limiters: StdMutex<HashMap<Ed25519PublicKey, Arc<TokenBucketRateLimiter>>>,
     negative_backoff: StdMutex<HashMap<(Ed25519PublicKey, bool), NegativeBackoffEntry>>,
     active_peer_cancels: StdMutex<HashMap<Ed25519PublicKey, PeerCancelEntry>>,
     next_cancel_gen: AtomicU64,
+    sleep_detector: StdMutex<SleepWakeDetector>,
     watcher_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
-impl ApiDialPool {
+impl PenStreamPool {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         group_id: GroupId,
@@ -291,7 +434,7 @@ impl ApiDialPool {
             routes_version,
             pen_cancel,
             allow_insecure_http,
-            ApiDialPoolConfig::default(),
+            PenStreamPoolConfig::default(),
         )
     }
 
@@ -305,7 +448,7 @@ impl ApiDialPool {
         routes_version: watch::Sender<u64>,
         pen_cancel: CancellationToken,
         allow_insecure_http: bool,
-        config: ApiDialPoolConfig,
+        config: PenStreamPoolConfig,
     ) -> Arc<Self> {
         let mut routes_rx = routes_version.subscribe();
         let pool = Arc::new(Self {
@@ -325,6 +468,7 @@ impl ApiDialPool {
             negative_backoff: StdMutex::new(HashMap::new()),
             active_peer_cancels: StdMutex::new(HashMap::new()),
             next_cancel_gen: AtomicU64::new(1),
+            sleep_detector: StdMutex::new(SleepWakeDetector::new(config.sleep_wake_threshold)),
             watcher_task: StdMutex::new(None),
         });
 
@@ -360,11 +504,17 @@ impl ApiDialPool {
                                 )
                             };
                             p.revoke_inactive_peers(local_active, &active_hosts);
+                            // Route updates may supply fresh addresses/relays; clear negative backoff.
+                            p.negative_backoff
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clear();
                         }
                         _ = idle_tick.tick() => {
                             let Some(p) = weak_pool.upgrade() else {
                                 break;
                             };
+                            p.check_sleep_wake_and_invalidate().await;
                             p.evict_expired_idle_conns(Instant::now());
                         }
                     }
@@ -388,6 +538,99 @@ impl ApiDialPool {
             task.abort();
         }
         self.drain_runtime_state(b"pen_revoked");
+    }
+
+    /// Checks whether the host experienced a sleep/wake clock jump (`> threshold`). If so,
+    /// notifies `endpoint.network_change()` and closes all idle pooled connections while leaving
+    /// active in-flight streams undisturbed (`RT-6`).
+    pub(crate) async fn check_sleep_wake_and_invalidate(&self) -> bool {
+        self.check_sleep_wake_with_clock(Instant::now(), SystemTime::now())
+            .await
+    }
+
+    async fn check_sleep_wake_with_clock(&self, now_mono: Instant, now_wall: SystemTime) -> bool {
+        let jumped = self
+            .sleep_detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_jumped(now_mono, now_wall);
+        if jumped {
+            info!(
+                pen = %self.pen_slug,
+                "detected wall-clock jump > {}s (sleep/wake); notifying endpoint network_change and evicting idle pooled connections",
+                self.config.sleep_wake_threshold.as_secs()
+            );
+            self.endpoint.endpoint().network_change().await;
+            self.evict_all_idle_conns(b"network change after sleep/wake");
+            self.negative_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        jumped
+    }
+
+    fn evict_all_idle_conns(&self, reason: &[u8]) {
+        let evicted: Vec<Arc<StreamClientConnection>> = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let idle_keys: Vec<PenStreamPoolKey> = cache
+                .iter()
+                .filter_map(|(k, slot)| {
+                    if slot.active_streams.load(Ordering::Acquire) == 0 {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut out = Vec::with_capacity(idle_keys.len());
+            for key in idle_keys {
+                if let Some(slot) = cache.remove(&key) {
+                    slot.cached.store(false, Ordering::Release);
+                    out.push(Arc::clone(&slot.conn));
+                }
+            }
+            out
+        };
+        for conn in evicted {
+            conn.close(reason);
+        }
+    }
+
+    /// Evicts a specific `(peer_id, service, allow_relay)` cache slot (if present) and closes its
+    /// underlying QUIC connection.
+    pub(crate) fn evict_key(&self, key: &PenStreamPoolKey, reason: &[u8]) {
+        let removed = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        if let Some(slot) = removed {
+            slot.cached.store(false, Ordering::Release);
+            slot.conn.close(reason);
+        }
+    }
+
+    /// Evicts both direct-only and relayed cached connections for `(peer_id, service)`.
+    pub(crate) fn evict_peer_service(&self, peer_id: Ed25519PublicKey, service: &str, reason: &[u8]) {
+        self.evict_key(&(peer_id, service.to_owned(), false), reason);
+        self.evict_key(&(peer_id, service.to_owned(), true), reason);
+    }
+
+    /// Returns `true` when `key` currently has a healthy cached QUIC connection in the pool.
+    pub(crate) fn has_healthy_cached_conn(&self, key: &PenStreamPoolKey) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(key).is_some_and(|slot| slot.is_healthy())
+    }
+
+    /// Clears negative-connect backoff entries for `peer_id` (invoked when direct hints update).
+    pub(crate) fn clear_negative_backoff(&self, peer_id: Ed25519PublicKey) {
+        let mut backoff = self
+            .negative_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        backoff.remove(&(peer_id, false));
+        backoff.remove(&(peer_id, true));
     }
 
     fn drain_runtime_state(&self, reason: &[u8]) {
@@ -456,7 +699,7 @@ impl ApiDialPool {
                 .in_flight_connects
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let to_remove: Vec<ApiDialPoolKey> = in_flight
+            let to_remove: Vec<PenStreamPoolKey> = in_flight
                 .keys()
                 .filter(|(pk, _, _)| !local_active || !active_hosts.contains(pk))
                 .cloned()
@@ -475,7 +718,7 @@ impl ApiDialPool {
 
         let conns: Vec<Arc<StreamClientConnection>> = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let to_remove: Vec<ApiDialPoolKey> = cache
+            let to_remove: Vec<PenStreamPoolKey> = cache
                 .keys()
                 .filter(|(pk, _, _)| !local_active || !active_hosts.contains(pk))
                 .cloned()
@@ -497,7 +740,7 @@ impl ApiDialPool {
     fn evict_expired_idle_conns(&self, now: Instant) {
         let expired: Vec<Arc<StreamClientConnection>> = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let to_evict: Vec<ApiDialPoolKey> = cache
+            let to_evict: Vec<PenStreamPoolKey> = cache
                 .iter()
                 .filter_map(|(k, slot)| {
                     if slot.active_streams.load(Ordering::Acquire) == 0 {
@@ -526,7 +769,7 @@ impl ApiDialPool {
             out
         };
         for conn in expired {
-            conn.close(b"api_dial_idle_timeout");
+            conn.close(b"stream_pool_idle_timeout");
         }
 
         // Prune expired negative-connect backoff records so the map stays bounded.
@@ -535,8 +778,7 @@ impl ApiDialPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         backoff.retain(|_, entry| {
-            now.saturating_duration_since(entry.next_retry_after)
-                < Duration::from_secs(60)
+            now.saturating_duration_since(entry.next_retry_after) < Duration::from_secs(60)
         });
     }
 
@@ -544,10 +786,10 @@ impl ApiDialPool {
         &self,
         peer_id: Ed25519PublicKey,
         extra_direct_hints: &[SocketAddr],
-    ) -> Result<(PeerEndpointAddr, Vec<Vec<u8>>), ApiDialError> {
+    ) -> Result<(PeerEndpointAddr, Vec<Vec<u8>>), PenStreamError> {
         if peer_id == self.local_device_pubkey {
-            return Err(ApiDialError::bad_request(
-                "cannot dial local device peer_id",
+            return Err(PenStreamError::BadRequest(
+                "cannot dial local device peer_id".to_owned(),
             ));
         }
         let (local_active, peer_active_host, relays, route_direct, gossip) = {
@@ -561,13 +803,13 @@ impl ApiDialPool {
             )
         };
         if !local_active {
-            return Err(ApiDialError::forbidden(
-                "local device is not an active member of this pen",
+            return Err(PenStreamError::Forbidden(
+                "local device is not an active member of this pen".to_owned(),
             ));
         }
         if !peer_active_host {
-            return Err(ApiDialError::denied(
-                "peer is not an active host in this pen",
+            return Err(PenStreamError::LocalDenied(
+                "peer is not an active host in this pen".to_owned(),
             ));
         }
 
@@ -615,13 +857,13 @@ impl ApiDialPool {
         }
     }
 
-    /// Atomically verifies `!pen_cancel && !server_cancel && !direct_loss && active_hosts`
+    /// Atomically verifies `!pen_cancel && !caller_cancel && !direct_loss && active_hosts`
     /// under `active_peer_cancels` -> `routes.read()` and registers an active stream cancellation
     /// handle (`Sec P0-3` + `Sec P0-4`).
     fn register_active_stream_if_authorized(
         self: &Arc<Self>,
         peer_id: Ed25519PublicKey,
-        server_cancel: &CancellationToken,
+        caller_cancel: &CancellationToken,
         direct_loss_cancel: &CancellationToken,
     ) -> Option<(CancellationToken, PeerCancelGuard)> {
         let mut cancels = self
@@ -629,7 +871,7 @@ impl ApiDialPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if self.pen_cancel.is_cancelled()
-            || server_cancel.is_cancelled()
+            || caller_cancel.is_cancelled()
             || direct_loss_cancel.is_cancelled()
         {
             return None;
@@ -664,7 +906,7 @@ impl ApiDialPool {
         ))
     }
 
-    fn try_borrow_cached_slot(&self, key: &ApiDialPoolKey) -> (Option<SlotStreamGuard>, bool) {
+    fn try_borrow_cached_slot(&self, key: &PenStreamPoolKey) -> (Option<SlotStreamGuard>, bool) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = cache.get(key) {
             if slot.is_healthy() {
@@ -678,7 +920,7 @@ impl ApiDialPool {
         (None, false)
     }
 
-    fn evict_slot_if_same(&self, key: &ApiDialPoolKey, slot: &Arc<ApiConnSlot>, reason: &[u8]) {
+    fn evict_slot_if_same(&self, key: &PenStreamPoolKey, slot: &Arc<PoolConnSlot>, reason: &[u8]) {
         let removed = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.get(key).is_some_and(|cur| Arc::ptr_eq(cur, slot)) {
@@ -698,9 +940,9 @@ impl ApiDialPool {
     /// [`SlotStreamGuard`] held while the single-flight connect delivers the slot to waiters.
     fn cache_or_pin_new_slot(
         &self,
-        key: &ApiDialPoolKey,
+        key: &PenStreamPoolKey,
         new_conn: Arc<StreamClientConnection>,
-    ) -> (Arc<ApiConnSlot>, Arc<SlotStreamGuard>) {
+    ) -> (Arc<PoolConnSlot>, Arc<SlotStreamGuard>) {
         let (slot, pin, evicted_conn) = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let mut evicted_conn: Option<Arc<StreamClientConnection>> = None;
@@ -738,7 +980,7 @@ impl ApiDialPool {
                 }
             };
 
-            let slot = Arc::new(ApiConnSlot::new(new_conn, can_cache));
+            let slot = Arc::new(PoolConnSlot::new(new_conn, can_cache));
             let pin = Arc::new(SlotStreamGuard::acquire(Arc::clone(&slot)));
             if can_cache {
                 cache.insert(key.clone(), Arc::clone(&slot));
@@ -747,7 +989,7 @@ impl ApiDialPool {
         };
 
         if let Some(evicted) = evicted_conn {
-            evicted.close(b"api_dial_cache_lru_evicted");
+            evicted.close(b"stream_pool_cache_lru_evicted");
         }
         (slot, pin)
     }
@@ -791,7 +1033,7 @@ impl ApiDialPool {
         &self,
         peer_id: Ed25519PublicKey,
         allow_relay: bool,
-    ) -> Result<(), ApiDialError> {
+    ) -> Result<(), PenStreamError> {
         let now = Instant::now();
         let map = self
             .negative_backoff
@@ -806,11 +1048,16 @@ impl ApiDialPool {
                 .as_millis()
                 .clamp(1, self.config.negative_backoff_max_ms as u128)
                 as u64;
-            return Err(ApiDialError::with_retry_after_ms(
-                entry.last_code,
-                "recent peer connect failed; retry after backoff",
-                rem_ms,
-            ));
+            return Err(match entry.last_code {
+                ApiDialErrorCode::DirectRequired => PenStreamError::DirectRequired {
+                    message: "recent peer connect failed; retry after backoff".to_owned(),
+                    retry_after_ms: Some(rem_ms),
+                },
+                _ => PenStreamError::Unavailable {
+                    message: "recent peer connect failed; retry after backoff".to_owned(),
+                    retry_after_ms: Some(rem_ms),
+                },
+            });
         }
         Ok(())
     }
@@ -853,20 +1100,32 @@ impl ApiDialPool {
     #[allow(clippy::too_many_arguments)]
     async fn connect_single_flight(
         self: &Arc<Self>,
-        key: ApiDialPoolKey,
+        key: PenStreamPoolKey,
         peer_addr: PeerEndpointAddr,
         caller_timeout: Duration,
         caller_deadline: tokio::time::Instant,
         bypass_backoff: bool,
-        server_cancel: &CancellationToken,
+        caller_cancel: &CancellationToken,
         routes_rx: &mut watch::Receiver<u64>,
-    ) -> Result<SlotStreamGuard, ApiDialError> {
+    ) -> Result<SlotStreamGuard, PenStreamError> {
         let peer_id = key.0;
         let allow_relay = key.2;
 
         let _waiter_guard = self.try_acquire_peer_waiter(peer_id).ok_or_else(|| {
-            ApiDialError::rate_limited("too many concurrent connects waiting for peer", 100)
+            PenStreamError::RateLimited {
+                message: "too many concurrent connects waiting for peer".to_owned(),
+                retry_after_ms: 100,
+            }
         })?;
+
+        let default_budget = Duration::from_millis(if allow_relay {
+            API_DIAL_DEFAULT_RELAY_TIMEOUT_MS
+        } else {
+            API_DIAL_DEFAULT_DIRECT_TIMEOUT_MS
+        });
+        let connect_budget = caller_timeout
+            .max(default_budget)
+            .min(Duration::from_millis(API_DIAL_MAX_TIMEOUT_MS));
 
         // Check whether an independent single-flight connect is ALREADY running for `key`.
         let mut result_rx = {
@@ -882,10 +1141,10 @@ impl ApiDialPool {
                     self.check_negative_backoff(peer_id, allow_relay)?;
                 }
                 if let Err(retry_after_ms) = self.check_peer_connect_rate_limit(peer_id) {
-                    return Err(ApiDialError::rate_limited(
-                        "peer connection handshake rate limit exceeded",
+                    return Err(PenStreamError::RateLimited {
+                        message: "peer connection handshake rate limit exceeded".to_owned(),
                         retry_after_ms,
-                    ));
+                    });
                 }
 
                 let mut in_flight = self
@@ -911,14 +1170,6 @@ impl ApiDialPool {
                     // caller's short `timeout_ms` (`Sec P1-3` / `DX P1-1`).
                     let pool_bg = Arc::clone(self);
                     let key_bg = key.clone();
-                    let default_budget = Duration::from_millis(if allow_relay {
-                        API_DIAL_DEFAULT_RELAY_TIMEOUT_MS
-                    } else {
-                        API_DIAL_DEFAULT_DIRECT_TIMEOUT_MS
-                    });
-                    let connect_budget = caller_timeout
-                        .max(default_budget)
-                        .min(Duration::from_millis(API_DIAL_MAX_TIMEOUT_MS));
 
                     tokio::spawn(async move {
                         let mut bg_routes_rx = pool_bg.routes_version.subscribe();
@@ -968,8 +1219,8 @@ impl ApiDialPool {
                                             .to_owned(),
                                     })
                                 } else {
-                                    let (slot, pin) =
-                                        pool_bg.cache_or_pin_new_slot(&key_bg, Arc::clone(&new_conn));
+                                    let (slot, pin) = pool_bg
+                                        .cache_or_pin_new_slot(&key_bg, Arc::clone(&new_conn));
                                     // Re-check once after cache insertion so a microsecond-race
                                     // revocation cannot leave a revoked peer cached.
                                     if slot_cancel.is_cancelled()
@@ -1008,7 +1259,7 @@ impl ApiDialPool {
                                     peer_id = %peer_id.to_hex(),
                                     code = fail.code.as_str(),
                                     err = %fail.message,
-                                    "dial.sock single-flight QUIC connect failed"
+                                    "stream pool single-flight QUIC connect failed"
                                 );
                                 Err(fail)
                             }
@@ -1027,32 +1278,88 @@ impl ApiDialPool {
             }
         };
 
-        // Wait up to caller's own `caller_deadline` without aborting the independent connect task.
+        // When `caller_timeout >= connect_budget`, add a small 250ms slack so the inner
+        // `connect_typed_with_timeout` completes first and delivers its exact `DirectRequired` vs
+        // `Timeout` ("handshake timed out") classification rather than racing the waiter deadline.
+        let wait_deadline = if caller_timeout >= connect_budget {
+            caller_deadline + Duration::from_millis(250)
+        } else {
+            caller_deadline
+        };
+
+        // Wait up to `wait_deadline` without aborting the independent connect task (`Sec P1-3`).
         let wait_outcome = tokio::select! {
             biased;
-            _ = server_cancel.cancelled() => return Err(ApiDialError::unavailable("daemon is shutting down")),
-            _ = self.pen_cancel.cancelled() => return Err(ApiDialError::denied("pen stopped or revoked")),
-            _ = self.wait_until_peer_inactive(peer_id, routes_rx) => {
-                return Err(ApiDialError::denied("peer is not an active host in this pen"));
+            _ = caller_cancel.cancelled() => {
+                return Err(PenStreamError::Unavailable {
+                    message: "stream dial cancelled".to_owned(),
+                    retry_after_ms: None,
+                });
             }
-            res = tokio::time::timeout_at(caller_deadline, result_rx.wait_for(|v| v.is_some())) => {
+            _ = self.pen_cancel.cancelled() => {
+                return Err(PenStreamError::LocalDenied("pen stopped or revoked".to_owned()));
+            }
+            _ = self.wait_until_peer_inactive(peer_id, routes_rx) => {
+                return Err(PenStreamError::LocalDenied("peer is not an active host in this pen".to_owned()));
+            }
+            res = tokio::time::timeout_at(wait_deadline, result_rx.wait_for(|v| v.is_some())) => {
                 match res {
                     Ok(Ok(guard)) => guard.clone().expect("wait_for guaranteed Some"),
-                    Ok(Err(_)) => return Err(ApiDialError::unavailable("connect task cancelled")),
-                    Err(_) => return Err(ApiDialError::timeout("timed out connecting to peer")),
+                    Ok(Err(_)) => return Err(PenStreamError::Unavailable {
+                        message: "connect task cancelled".to_owned(),
+                        retry_after_ms: None,
+                    }),
+                    Err(_) => return Err(PenStreamError::Timeout("timed out connecting to peer (handshake timed out)".to_owned())),
                 }
             }
         };
 
         match wait_outcome {
             Ok(connected) => Ok(SlotStreamGuard::acquire(Arc::clone(&connected.slot))),
-            Err(fail) => Err(ApiDialError::new(fail.code, fail.message)),
+            Err(fail) => Err(fail.into_pool_error()),
         }
     }
 
+    /// Ensures a healthy pooled QUIC connection exists for `(peer_id, service, allow_relay)`
+    /// without opening a bi-stream, returning `relayed: bool` (used by `ipc.sock` `--bind`
+    /// sessions to verify reachability and report relay status before printing the bind address).
+    pub(crate) async fn ensure_connected(
+        self: &Arc<Self>,
+        peer_id: Ed25519PublicKey,
+        service: String,
+        allow_relay: bool,
+        timeout: Duration,
+        extra_direct_hints: Vec<SocketAddr>,
+        caller_cancel: CancellationToken,
+    ) -> Result<bool, PenStreamError> {
+        self.check_sleep_wake_and_invalidate().await;
+        let caller_deadline = tokio::time::Instant::now() + timeout;
+        let mut routes_rx = self.routes_version.subscribe();
+        let (peer_addr, _gossip) =
+            self.resolve_peer_addr_and_gossip(peer_id, &extra_direct_hints)?;
+        let key: PenStreamPoolKey = (peer_id, service, allow_relay);
+
+        let (cached_guard, had_dead_cached) = self.try_borrow_cached_slot(&key);
+        if let Some(slot_guard) = cached_guard {
+            return Ok(slot_guard.slot.conn.is_relayed());
+        }
+
+        let slot_guard = self
+            .connect_single_flight(
+                key,
+                peer_addr,
+                timeout,
+                caller_deadline,
+                had_dead_cached,
+                &caller_cancel,
+                &mut routes_rx,
+            )
+            .await?;
+        Ok(slot_guard.slot.conn.is_relayed())
+    }
+
     /// Opens a bound `ALPN_STREAM` bi-stream to `(peer_id, service, allow_relay)` bounded by
-    /// `timeout`, reusing a healthy pooled connection or connecting single-flight, and performing
-    /// atomic TOCTOU-free revocation registration strictly before returning.
+    /// `timeout`, mapping errors directly to [`ApiDialError`] for `dial.sock`.
     pub(crate) async fn open_stream(
         self: &Arc<Self>,
         peer_id: Ed25519PublicKey,
@@ -1060,34 +1367,66 @@ impl ApiDialPool {
         allow_relay: bool,
         timeout: Duration,
         extra_direct_hints: Vec<SocketAddr>,
-        server_cancel: CancellationToken,
+        caller_cancel: CancellationToken,
     ) -> Result<OpenedApiStream, ApiDialError> {
+        self.open_stream_typed(
+            peer_id,
+            service,
+            allow_relay,
+            timeout,
+            extra_direct_hints,
+            caller_cancel,
+        )
+        .await
+        .map_err(PenStreamError::into_api_dial_error)
+    }
+
+    /// Opens a bound `ALPN_STREAM` bi-stream to `(peer_id, service, allow_relay)` bounded by
+    /// `timeout`, reusing a healthy pooled connection or connecting single-flight, and performing
+    /// atomic TOCTOU-free revocation registration strictly before returning.
+    pub(crate) async fn open_stream_typed(
+        self: &Arc<Self>,
+        peer_id: Ed25519PublicKey,
+        service: String,
+        allow_relay: bool,
+        timeout: Duration,
+        extra_direct_hints: Vec<SocketAddr>,
+        caller_cancel: CancellationToken,
+    ) -> Result<OpenedApiStream, PenStreamError> {
+        self.check_sleep_wake_and_invalidate().await;
         let caller_deadline = tokio::time::Instant::now() + timeout;
         let mut routes_rx = self.routes_version.subscribe();
 
         let (_peer_addr, gossip_cbor) =
             self.resolve_peer_addr_and_gossip(peer_id, &extra_direct_hints)?;
         let preamble = build_stream_bind_preamble(&service, &gossip_cbor)
-            .map_err(|err| ApiDialError::bad_request(err.to_string()))?;
+            .map_err(|err| PenStreamError::BadRequest(err.to_string()))?;
 
-        let key: ApiDialPoolKey = (peer_id, service.clone(), allow_relay);
+        let key: PenStreamPoolKey = (peer_id, service.clone(), allow_relay);
 
         // 1. Fast path: try an existing healthy cached QUIC connection for `(peer_id, service, allow_relay)`.
         let (cached_guard, mut had_dead_cached) = self.try_borrow_cached_slot(&key);
         if let Some(slot_guard) = cached_guard {
             let open_res = tokio::select! {
                 biased;
-                _ = server_cancel.cancelled() => return Err(ApiDialError::unavailable("daemon is shutting down")),
-                _ = self.pen_cancel.cancelled() => return Err(ApiDialError::denied("pen stopped or revoked")),
+                _ = caller_cancel.cancelled() => {
+                    return Err(PenStreamError::Unavailable {
+                        message: "stream dial cancelled".to_owned(),
+                        retry_after_ms: None,
+                    });
+                }
+                _ = self.pen_cancel.cancelled() => {
+                    return Err(PenStreamError::LocalDenied("pen stopped or revoked".to_owned()));
+                }
                 _ = self.wait_until_peer_inactive(peer_id, &mut routes_rx) => {
-                    return Err(ApiDialError::denied("peer is not an active host in this pen"));
+                    return Err(PenStreamError::LocalDenied("peer is not an active host in this pen".to_owned()));
                 }
                 res = tokio::time::timeout_at(
                     caller_deadline,
                     slot_guard.slot.conn.open_bound_stream_typed(&preamble),
                 ) => match res {
                     Ok(r) => r,
-                    Err(_) => return Err(ApiDialError::timeout("timed out opening stream")),
+                    Err(_) => return Err(PenStreamError::Timeout("timed out opening stream".to_owned())),
                 },
             };
 
@@ -1097,14 +1436,14 @@ impl ApiDialPool {
                     let Some((peer_cancel, peer_cancel_guard)) = self
                         .register_active_stream_if_authorized(
                             peer_id,
-                            &server_cancel,
+                            &caller_cancel,
                             &direct_loss_cancel,
                         )
                     else {
-                        let _ = send.reset(VarInt::from_u32(API_DIAL_STREAM_ABORT_CODE));
-                        let _ = recv.stop(VarInt::from_u32(API_DIAL_STREAM_ABORT_CODE));
-                        return Err(ApiDialError::denied(
-                            "peer is not an active host in this pen",
+                        let _ = send.reset(VarInt::from_u32(POOL_STREAM_ABORT_CODE));
+                        let _ = recv.stop(VarInt::from_u32(POOL_STREAM_ABORT_CODE));
+                        return Err(PenStreamError::LocalDenied(
+                            "peer is not an active host in this pen".to_owned(),
                         ));
                     };
                     let relayed = slot_guard.slot.conn.is_relayed();
@@ -1118,7 +1457,7 @@ impl ApiDialPool {
                         recv,
                         cancel: peer_cancel,
                         direct_loss_cancel,
-                        _guard: Box::new(ApiStreamCompositeGuard {
+                        _guard: Box::new(PoolStreamCompositeGuard {
                             _slot_guard: slot_guard,
                             _peer_cancel_guard: peer_cancel_guard,
                         }),
@@ -1126,7 +1465,7 @@ impl ApiDialPool {
                 }
                 Err(StreamOpenError::Denied(_)) => {
                     // Uniform anti-oracle; keep healthy cached QUIC conn (`RT-2`).
-                    return Err(ApiDialError::remote_denied());
+                    return Err(PenStreamError::RemoteDenied);
                 }
                 Err(StreamOpenError::DirectLoss(_)) => {
                     self.evict_slot_if_same(&key, &slot_guard.slot, b"direct path lost");
@@ -1146,7 +1485,7 @@ impl ApiDialPool {
         let (peer_addr, gossip_cbor) =
             self.resolve_peer_addr_and_gossip(peer_id, &extra_direct_hints)?;
         let preamble = build_stream_bind_preamble(&service, &gossip_cbor)
-            .map_err(|err| ApiDialError::bad_request(err.to_string()))?;
+            .map_err(|err| PenStreamError::BadRequest(err.to_string()))?;
 
         let slot_guard = self
             .connect_single_flight(
@@ -1155,7 +1494,7 @@ impl ApiDialPool {
                 timeout,
                 caller_deadline,
                 had_dead_cached,
-                &server_cancel,
+                &caller_cancel,
                 &mut routes_rx,
             )
             .await?;
@@ -1163,17 +1502,24 @@ impl ApiDialPool {
         // 3. Open bound stream on the freshly connected QUIC connection.
         let open_res = tokio::select! {
             biased;
-            _ = server_cancel.cancelled() => return Err(ApiDialError::unavailable("daemon is shutting down")),
-            _ = self.pen_cancel.cancelled() => return Err(ApiDialError::denied("pen stopped or revoked")),
+            _ = caller_cancel.cancelled() => {
+                return Err(PenStreamError::Unavailable {
+                    message: "stream dial cancelled".to_owned(),
+                    retry_after_ms: None,
+                });
+            }
+            _ = self.pen_cancel.cancelled() => {
+                return Err(PenStreamError::LocalDenied("pen stopped or revoked".to_owned()));
+            }
             _ = self.wait_until_peer_inactive(peer_id, &mut routes_rx) => {
-                return Err(ApiDialError::denied("peer is not an active host in this pen"));
+                return Err(PenStreamError::LocalDenied("peer is not an active host in this pen".to_owned()));
             }
             res = tokio::time::timeout_at(
                 caller_deadline,
                 slot_guard.slot.conn.open_bound_stream_typed(&preamble),
             ) => match res {
                 Ok(r) => r,
-                Err(_) => return Err(ApiDialError::timeout("timed out opening stream")),
+                Err(_) => return Err(PenStreamError::Timeout("timed out opening stream".to_owned())),
             },
         };
 
@@ -1183,15 +1529,15 @@ impl ApiDialPool {
                 let Some((peer_cancel, peer_cancel_guard)) = self
                     .register_active_stream_if_authorized(
                         peer_id,
-                        &server_cancel,
+                        &caller_cancel,
                         &direct_loss_cancel,
                     )
                 else {
-                    let _ = send.reset(VarInt::from_u32(API_DIAL_STREAM_ABORT_CODE));
-                    let _ = recv.stop(VarInt::from_u32(API_DIAL_STREAM_ABORT_CODE));
+                    let _ = send.reset(VarInt::from_u32(POOL_STREAM_ABORT_CODE));
+                    let _ = recv.stop(VarInt::from_u32(POOL_STREAM_ABORT_CODE));
                     self.evict_slot_if_same(&key, &slot_guard.slot, b"peer_revoked");
-                    return Err(ApiDialError::denied(
-                        "peer is not an active host in this pen",
+                    return Err(PenStreamError::LocalDenied(
+                        "peer is not an active host in this pen".to_owned(),
                     ));
                 };
                 let relayed = slot_guard.slot.conn.is_relayed();
@@ -1205,26 +1551,32 @@ impl ApiDialPool {
                     recv,
                     cancel: peer_cancel,
                     direct_loss_cancel,
-                    _guard: Box::new(ApiStreamCompositeGuard {
+                    _guard: Box::new(PoolStreamCompositeGuard {
                         _slot_guard: slot_guard,
                         _peer_cancel_guard: peer_cancel_guard,
                     }),
                 })
             }
-            Err(StreamOpenError::Denied(_)) => Err(ApiDialError::remote_denied()),
+            Err(StreamOpenError::Denied(_)) => Err(PenStreamError::RemoteDenied),
             Err(StreamOpenError::DirectLoss(msg)) => {
                 self.evict_slot_if_same(&key, &slot_guard.slot, b"direct path lost");
-                Err(ApiDialError::direct_required(msg))
+                Err(PenStreamError::DirectRequired {
+                    message: msg,
+                    retry_after_ms: None,
+                })
             }
             Err(StreamOpenError::Transport(msg)) => {
                 self.evict_slot_if_same(&key, &slot_guard.slot, b"transport error");
-                Err(ApiDialError::unavailable(msg))
+                Err(PenStreamError::Unavailable {
+                    message: msg,
+                    retry_after_ms: None,
+                })
             }
         }
     }
 
     #[cfg(test)]
-    fn cached_len(&self) -> usize {
+    pub(crate) fn cached_len(&self) -> usize {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
@@ -1238,7 +1590,7 @@ impl ApiDialPool {
 }
 
 /// Narrow production [`ApiStreamDialer`] holding only `Weak<DaemonInner>` and calling one narrow
-/// in-memory `DaemonInner` helper (zero `ClientStore`, zero `store_lock`, zero keychain).
+/// in-memory `DaemonInner` helper (zero disk I/O, zero store lock, zero keychain).
 pub(crate) struct DaemonApiStreamDialer {
     inner: Weak<DaemonInner>,
     config: DeveloperApiConfig,
@@ -1320,7 +1672,7 @@ impl ApiStreamDialer for DaemonApiStreamDialer {
 }
 
 /// Narrow production [`ApiEphemeralStreamHost`] holding only `Weak<DaemonInner>` (zero
-/// `ClientStore`, zero `store_lock`, zero keychain; preserves `#5608` and `RT-15`).
+/// disk I/O, zero store lock, zero keychain; preserves `#5608` and `RT-15`).
 pub(crate) struct DaemonApiEphemeralStreamHost {
     inner: Weak<DaemonInner>,
     config: DeveloperApiConfig,
@@ -1422,8 +1774,33 @@ mod tests {
         ManagedPenEndpoint::bind(cfg).await.expect("bind ep")
     }
 
+    #[test]
+    fn sleep_wake_detector_flags_wall_clock_jumps_over_threshold() {
+        let mut det = SleepWakeDetector::new(Duration::from_secs(15));
+        let t0_mono = det.last_mono;
+        let t0_wall = det.last_wall;
+
+        // Normal 5s tick -> no jump.
+        assert!(!det.check_jumped(
+            t0_mono + Duration::from_secs(5),
+            t0_wall + Duration::from_secs(5),
+        ));
+
+        // Sleep/wake: monotonic moved 1s, wall-clock jumped 60s -> detected!
+        assert!(det.check_jumped(
+            t0_mono + Duration::from_secs(6),
+            t0_wall + Duration::from_secs(65),
+        ));
+
+        // Subsequent normal tick -> no jump.
+        assert!(!det.check_jumped(
+            t0_mono + Duration::from_secs(11),
+            t0_wall + Duration::from_secs(70),
+        ));
+    }
+
     #[tokio::test]
-    async fn api_dial_pool_lru_idle_eviction_never_evicts_busy_and_revocation_cancels_uncached() {
+    async fn pen_stream_pool_lru_idle_eviction_never_evicts_busy_and_revocation_cancels_uncached() {
         let gid = GroupId::generate().unwrap();
         let client_sk = Ed25519SecretKey::generate().unwrap();
         let server_sk = Ed25519SecretKey::generate().unwrap();
@@ -1471,7 +1848,6 @@ mod tests {
                             if StreamBindPreamble::read_from(&mut recv).await.is_ok()
                                 && StreamBindAck::ok().write_to(&mut send).await.is_ok()
                             {
-                                // Keep stream open until client closes or cancels.
                                 let _ = recv.read_to_end(1024).await;
                             }
                         });
@@ -1490,7 +1866,7 @@ mod tests {
         let pen_cancel = CancellationToken::new();
 
         // Tiny pool cap of 2 to test LRU-idle eviction + uncached busy fallback!
-        let pool = ApiDialPool::new_with_config(
+        let pool = PenStreamPool::new_with_config(
             gid,
             "lab".to_owned(),
             client_pk,
@@ -1499,11 +1875,11 @@ mod tests {
             routes_version.clone(),
             pen_cancel.clone(),
             true,
-            ApiDialPoolConfig {
+            PenStreamPoolConfig {
                 max_cached_conns: 2,
                 idle_close_after: Duration::from_secs(60),
                 idle_sweep_interval: Duration::from_secs(60),
-                ..ApiDialPoolConfig::default()
+                ..PenStreamPoolConfig::default()
             },
         );
 
@@ -1552,9 +1928,37 @@ mod tests {
         assert!(!s3.cancel.is_cancelled());
         assert_eq!(pool.active_peer_cancels_len(), 1);
 
-        // Drop s1 so `svc-one` becomes idle; opening `svc-four` MUST LRU-evict idle `svc-one`
-        // while keeping busy `svc-two` intact.
+        // Drop s1 so `svc-one` becomes idle; sleep/wake invalidation MUST evict idle `svc-one`
+        // while keeping busy `svc-two` intact!
         drop(s1);
+        let (base_mono, base_wall) = {
+            let det = pool.sleep_detector.lock().unwrap();
+            (det.last_mono, det.last_wall)
+        };
+        assert!(
+            pool.check_sleep_wake_with_clock(
+                base_mono + Duration::from_secs(1),
+                base_wall + Duration::from_secs(60),
+            )
+            .await,
+            "wall-clock jump > 15s must trigger sleep/wake invalidation"
+        );
+        assert_eq!(
+            pool.cached_len(),
+            1,
+            "sleep/wake must evict idle svc-one while preserving busy svc-two"
+        );
+        assert!(
+            !pool.has_healthy_cached_conn(&(server_pk, "svc-one".to_owned(), false)),
+            "idle svc-one must be evicted on sleep/wake"
+        );
+        assert!(
+            pool.has_healthy_cached_conn(&(server_pk, "svc-two".to_owned(), false)),
+            "busy svc-two must survive sleep/wake"
+        );
+
+        // Open `svc-four` (fills second slot) then drop `s2` and open `svc-five` to verify
+        // LRU-idle eviction picks idle `svc-two` while keeping busy `svc-four`.
         let s4 = pool
             .open_stream(
                 server_pk,
@@ -1565,18 +1969,31 @@ mod tests {
                 server_cancel.clone(),
             )
             .await
-            .expect("open svc-four evicting idle svc-one");
+            .expect("open svc-four");
+        assert_eq!(pool.cached_len(), 2);
+        drop(s2);
+        let s5 = pool
+            .open_stream(
+                server_pk,
+                "svc-five".to_owned(),
+                false,
+                Duration::from_secs(5),
+                Vec::new(),
+                server_cancel.clone(),
+            )
+            .await
+            .expect("open svc-five evicting idle svc-two");
         assert_eq!(pool.cached_len(), 2);
 
         // Now demote `server_pk` in `routes` and bump `routes_version`: ALL active streams
-        // (BOTH cached `s2`, `s4` AND uncached one-shot `s3`!) MUST be cancelled immediately!
+        // (BOTH cached `s4`, `s5` AND uncached one-shot `s3`!) MUST be cancelled immediately!
         routes.write().unwrap().active_hosts.remove(&server_pk);
         routes_version.send_modify(|v| *v = v.wrapping_add(1));
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            s2.cancel.cancelled().await;
             s3.cancel.cancelled().await;
             s4.cancel.cancelled().await;
+            s5.cancel.cancelled().await;
         })
         .await
         .expect("revocation must immediately cancel both cached and uncached active streams");
@@ -1584,7 +2001,7 @@ mod tests {
         // Cached connections for revoked peer must also be drained.
         assert_eq!(pool.cached_len(), 0);
 
-        drop((s2, s3, s4));
+        drop((s3, s4, s5));
         pool.shutdown_all();
         srv_cancel.cancel();
         let _ = srv_task.await;
@@ -1593,7 +2010,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_dial_pool_negative_backoff_caps_at_2000ms_and_waiter_cap_enforced() {
+    async fn pen_stream_pool_negative_backoff_caps_at_2000ms_and_waiter_cap_enforced() {
         let gid = GroupId::generate().unwrap();
         let client_sk = Ed25519SecretKey::generate().unwrap();
         let peer_pk = Ed25519SecretKey::generate().unwrap().public_key();
@@ -1608,7 +2025,7 @@ mod tests {
         let (routes_version, _rx) = watch::channel(0u64);
         let pen_cancel = CancellationToken::new();
 
-        let pool = ApiDialPool::new_with_config(
+        let pool = PenStreamPool::new_with_config(
             gid,
             "lab".to_owned(),
             client_sk.public_key(),
@@ -1617,9 +2034,9 @@ mod tests {
             routes_version,
             pen_cancel,
             true,
-            ApiDialPoolConfig {
+            PenStreamPoolConfig {
                 max_connect_waiters_per_peer: 2,
-                ..ApiDialPoolConfig::default()
+                ..PenStreamPoolConfig::default()
             },
         );
 
@@ -1628,7 +2045,8 @@ mod tests {
             pool.record_connect_failure(peer_pk, false, ApiDialErrorCode::Unavailable);
             let err = pool
                 .check_negative_backoff(peer_pk, false)
-                .expect_err("backoff must reject immediately after failure");
+                .expect_err("backoff must reject immediately after failure")
+                .into_api_dial_error();
             assert_eq!(err.code, ApiDialErrorCode::Unavailable);
             let retry_ms = err
                 .retry_after_ms

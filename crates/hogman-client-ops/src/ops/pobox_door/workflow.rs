@@ -844,7 +844,7 @@ pub async fn inspect_pen_pending_approvals(
             if req.already_active || req.already_revoked {
                 if auto_handle_recovery {
                     let action = process_pobox_owner_request(
-                        &mut store, &hot, &owner, &client, sk_owner, &req, false, false,
+                        &mut store, &hot, &owner, &client, sk_owner, &req, false,
                     )
                     .await?;
                     if let OwnerRequestAction::BackfilledDirectoryAndAcked {
@@ -886,7 +886,6 @@ pub enum ApprovalAction {
         client_only: bool,
         confirm_owner_handle: bool,
         confirm_restore_handle: Option<String>,
-        no_auto_renew: bool,
     },
     JoinBackfill {
         pen_slug: String,
@@ -900,7 +899,6 @@ pub enum ApprovalAction {
         door_id_hex: String,
         knock_id: String,
         client_only: bool,
-        no_auto_renew: bool,
     },
     AddOwnBackfill {
         pen_slug: String,
@@ -912,7 +910,6 @@ pub enum ApprovalAction {
         pen_slug: String,
         msg_id_hex: String,
         client_only: bool,
-        no_auto_renew: bool,
     },
     DeclineDrop {
         pen_slug: String,
@@ -962,7 +959,6 @@ pub async fn approve_verified_door_drop(
     client_only: bool,
     confirm_owner_handle: bool,
     confirm_restore_handle: Option<&str>,
-    no_auto_renew: bool,
 ) -> anyhow::Result<ApprovalOutcome> {
     match drop.door_kind {
         DoorKind::JoinPen => {
@@ -980,7 +976,6 @@ pub async fn approve_verified_door_drop(
                 confirm_owner_handle,
                 confirm_restore_handle,
                 door_max_drops == 1,
-                no_auto_renew,
             ))
             .await?;
             Ok(ApprovalOutcome::ApprovedJoin(Box::new(approved)))
@@ -1002,7 +997,6 @@ pub async fn approve_verified_door_drop(
                     drop,
                     true,
                     client_only,
-                    no_auto_renew,
                 ))
                 .await?;
                 Ok(ApprovalOutcome::ApprovedOwnerOwnDevice(Box::new(approved)))
@@ -1071,7 +1065,6 @@ pub async fn commit_approval(
                 client_only,
                 confirm_owner_handle,
                 confirm_restore_handle,
-                no_auto_renew,
                 ..
             } => Box::pin(async move {
                 let door_id = parse_door_id_hex(&door_id_hex)?;
@@ -1097,7 +1090,6 @@ pub async fn commit_approval(
                     client_only,
                     confirm_owner_handle,
                     confirm_restore_handle.as_deref(),
-                    no_auto_renew,
                 )
                 .await
             })
@@ -1173,7 +1165,6 @@ pub async fn commit_approval(
                 door_id_hex,
                 knock_id,
                 client_only,
-                no_auto_renew,
                 ..
             } => Box::pin(async move {
                 let door_id = parse_door_id_hex(&door_id_hex)?;
@@ -1200,7 +1191,6 @@ pub async fn commit_approval(
                     client_only,
                     false,
                     None,
-                    no_auto_renew,
                 )
                 .await
             })
@@ -1281,7 +1271,6 @@ pub async fn commit_approval(
             ApprovalAction::OwnerDeviceAdd {
                 msg_id_hex,
                 client_only,
-                no_auto_renew,
                 ..
             } => Box::pin(async move {
                 let msg_id_bytes = hex::decode(msg_id_hex.trim())
@@ -1315,7 +1304,6 @@ pub async fn commit_approval(
                         &sk_owner,
                         req,
                         client_only,
-                        no_auto_renew,
                     )
                     .await?,
                 ))

@@ -1950,3 +1950,41 @@ target = "http://127.0.0.1:9090"
     assert_eq!(pen_v2["connects"][0]["action"], "remove");
     assert_eq!(pen_v2["connects"][0]["name"], "remote-db");
 }
+
+#[test]
+fn compute_recipes_doc_toml_snippets_parse_cleanly_under_locked_schema() {
+    let doc = include_str!("../../../../docs/compute-recipes.md");
+    let mut in_toml = false;
+    let mut buf = String::new();
+    let mut checked = 0usize;
+
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if !in_toml && trimmed == "```toml" {
+            in_toml = true;
+            buf.clear();
+            continue;
+        }
+        if in_toml && trimmed == "```" {
+            in_toml = false;
+            checked += 1;
+            let parsed = super::schema::parse_manifest_bytes(buf.as_bytes()).unwrap_or_else(|err| {
+                panic!("docs/compute-recipes.md TOML snippet #{checked} failed locked schema:\n{buf}\nerr: {err:#}")
+            });
+            assert_eq!(parsed.version, super::MANIFEST_VERSION);
+            assert!(
+                !parsed.pens.is_empty(),
+                "docs/compute-recipes.md TOML snippet #{checked} must declare a pen"
+            );
+            continue;
+        }
+        if in_toml {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert!(
+        checked >= 10,
+        "expected >= 10 TOML snippets in docs/compute-recipes.md, checked {checked}"
+    );
+}

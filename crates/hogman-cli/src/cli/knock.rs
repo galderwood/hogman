@@ -1437,7 +1437,6 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
     json: bool,
     pen: Option<&str>,
     door_id_hex: Option<&str>,
-    no_auto_renew: bool,
     io: &mut IO,
 ) -> anyhow::Result<usize> {
     run_pobox_approve_with_password_file(
@@ -1447,7 +1446,6 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
         pen,
         door_id_hex,
         false,
-        no_auto_renew,
         None,
         io,
     )
@@ -1462,7 +1460,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     pen: Option<&str>,
     door_id_hex: Option<&str>,
     client_only: bool,
-    no_auto_renew: bool,
     password_file: Option<&Path>,
     io: &mut IO,
 ) -> anyhow::Result<usize> {
@@ -1715,7 +1712,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         drop,
                         true,
                         client_only,
-                        no_auto_renew,
                     )
                     .await?;
                     approved_count += 1;
@@ -1968,7 +1964,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         confirm_owner_handle,
                         confirmed_restore_handle.as_deref(),
                         close_door_after,
-                        no_auto_renew,
                     )
                     .await?;
                     approved_count += 1;
@@ -2086,7 +2081,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             sk_owner,
             req,
             client_only,
-            no_auto_renew,
         )
         .await?;
         match action {
@@ -2328,13 +2322,10 @@ mod tests {
     async fn approve_on(
         dir: &Path,
         json: bool,
-        no_auto_renew: bool,
         replies: &[&str],
     ) -> anyhow::Result<(usize, ScriptedIo)> {
         let mut io = io_non_int(replies);
-        let n =
-            Box::pin(run_pobox_approve(dir, true, json, Some("farm"), None, no_auto_renew, &mut io))
-                .await?;
+        let n = Box::pin(run_pobox_approve(dir, true, json, Some("farm"), None, &mut io)).await?;
         Ok((n, io))
     }
 
@@ -2429,7 +2420,7 @@ mod tests {
         }
 
         async fn approve(&self, json: bool, replies: &[&str]) -> anyhow::Result<(usize, ScriptedIo)> {
-            Box::pin(approve_on(self.owner_dir.path(), json, false, replies)).await
+            Box::pin(approve_on(self.owner_dir.path(), json, replies)).await
         }
 
         async fn enroll_member_on_door(
@@ -3062,7 +3053,7 @@ mod tests {
         let junk_id = compute_door_drop_id(&junk);
         fx.mock.lock().unwrap().doors.get_mut(&door_hex).unwrap().1.push(junk);
 
-        let (fwd1, _) = approve_on(member_dir.path(), false, false, &[]).await.unwrap();
+        let (fwd1, _) = approve_on(member_dir.path(), false, &[]).await.unwrap();
         assert_eq!(fwd1, 0);
         assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&junk_id));
         assert!(
@@ -3099,7 +3090,7 @@ mod tests {
         let active_id = compute_door_drop_id(&sealed_active);
         fx.mock.lock().unwrap().doors.get_mut(&door_hex).unwrap().1.push(sealed_active);
 
-        let (fwd2, dev_add_io2) = approve_on(member_dir.path(), false, false, &[]).await.unwrap();
+        let (fwd2, dev_add_io2) = approve_on(member_dir.path(), false, &[]).await.unwrap();
         assert_eq!(fwd2, 0);
         assert!(dev_add_io2.prompts().contains("Skipping already-active device"));
         assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&active_id));
@@ -3120,7 +3111,7 @@ mod tests {
         )
         .await;
 
-        let (fwd_y, dev_add_io_bare_y) = approve_on(member_dir.path(), false, false, &["y"]).await.unwrap();
+        let (fwd_y, dev_add_io_bare_y) = approve_on(member_dir.path(), false, &["y"]).await.unwrap();
         assert_eq!(fwd_y, 0);
         assert!(
             dev_add_io_bare_y
@@ -3130,7 +3121,7 @@ mod tests {
         assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
 
         let (fwd3, dev_add_io3) =
-            approve_on(member_dir.path(), false, false, &[phone.sas.as_str()]).await.unwrap();
+            approve_on(member_dir.path(), false, &[phone.sas.as_str()]).await.unwrap();
         assert_eq!(fwd3, 1);
         assert!(dev_add_io3.prompts().contains(&phone.sas));
         assert!(dev_add_io3.prompts().contains("Handle:      alice"));
@@ -3302,7 +3293,7 @@ mod tests {
         )
         .await;
 
-        let member_eof_err = approve_on(alice_dir.path(), false, false, &[])
+        let member_eof_err = approve_on(alice_dir.path(), false, &[])
             .await
             .expect_err("non-owner approve on non-TTY EOF with pending AddOwnDevice drop must fail closed");
         assert!(
@@ -3312,7 +3303,7 @@ mod tests {
         );
 
         assert_eq!(
-            approve_on(alice_dir.path(), false, false, &[phone_knock.sas.as_str()])
+            approve_on(alice_dir.path(), false, &[phone_knock.sas.as_str()])
                 .await
                 .unwrap()
                 .0,
@@ -3758,7 +3749,6 @@ mod tests {
             Some("farm"),
             None,
             false,
-            false,
             Some(&pw_file),
             &mut approve_io,
         )
@@ -3867,7 +3857,6 @@ mod tests {
             &batch.drops[0],
             true,
             false,
-            false,
         )
         .await
         .expect_err("defense-in-depth retired_handles check must reject retired inherited handle");
@@ -3962,7 +3951,6 @@ mod tests {
                 false,
                 None,
                 false,
-                false,
             )
             .await
             .expect_err("approve_pobox_join_drop must reject reserved 'own-device' handle");
@@ -4046,7 +4034,6 @@ mod tests {
                 false,
                 None,
                 false,
-                false,
             ))
             .await
             .expect_err("JoinPen approve on exhausted Phase-B pen must fail closed");
@@ -4117,7 +4104,7 @@ mod tests {
             )
             .await;
             assert_eq!(
-                approve_on(alice1_dir.path(), false, false, &[a2_knock.sas.as_str()])
+                approve_on(alice1_dir.path(), false, &[a2_knock.sas.as_str()])
                     .await
                     .unwrap()
                     .0,
@@ -4363,7 +4350,7 @@ mod tests {
         // 2. CLI with empty stdin (EOF) MUST fail closed.
         let mut eof_io = io_non_int(&[]);
         let eof_err =
-            run_pobox_approve(fx.owner_dir.path(), true, false, Some("farm"), None, false, &mut eof_io)
+            run_pobox_approve(fx.owner_dir.path(), true, false, Some("farm"), None, &mut eof_io)
                 .await
                 .expect_err("missing SAS (EOF) must fail closed on own-device backfill");
         assert!(
@@ -4561,13 +4548,13 @@ mod tests {
             assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
 
             // Part B: Non-owner member `approve` with 0 open doors (human + --json).
-            let (n_em, empty_mem_io) = approve_on(alice1_dir.path(), false, true, &[]).await.unwrap();
+            let (n_em, empty_mem_io) = approve_on(alice1_dir.path(), false, &[]).await.unwrap();
             assert_eq!(n_em, 0);
             assert!(
                 empty_mem_io.outputs().contains("No pending own-device requests for pen 'farm'.")
                     && empty_mem_io.outputs().contains("hogman open --own-device --pen farm")
             );
-            let (n_emj, empty_mem_json_io) = approve_on(alice1_dir.path(), true, false, &[]).await.unwrap();
+            let (n_emj, empty_mem_json_io) = approve_on(alice1_dir.path(), true, &[]).await.unwrap();
             assert_eq!(n_emj, 0);
             assert!(empty_mem_json_io.outputs().is_empty());
 
@@ -4583,7 +4570,7 @@ mod tests {
             ));
             assert!(!a1_open_io.outputs().contains("hogman server enable"));
 
-            let (n_zd, a1_zero_drop_io) = approve_on(alice1_dir.path(), false, false, &[]).await.unwrap();
+            let (n_zd, a1_zero_drop_io) = approve_on(alice1_dir.path(), false, &[]).await.unwrap();
             assert_eq!(n_zd, 0);
             assert!(a1_zero_drop_io
                 .outputs()
@@ -4615,7 +4602,6 @@ mod tests {
                     Some("farm"),
                     None,
                     true,
-                    false,
                     Some(&fake_pw_file),
                     &mut a1_bare_y_io,
                 ))
@@ -4645,7 +4631,6 @@ mod tests {
                     Some("farm"),
                     None,
                     true,
-                    false,
                     Some(&fake_pw_file),
                     &mut a1_wrong_sas_io,
                 ))
@@ -4666,7 +4651,6 @@ mod tests {
                     Some("farm"),
                     None,
                     true,
-                    false,
                     Some(&fake_pw_file),
                     &mut a1_fwd_json_io,
                 ))

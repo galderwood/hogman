@@ -3935,14 +3935,17 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             .expect("oversize read");
         let resp: DaemonIpcResponse = serde_json::from_str(&resp_line)
             .unwrap_or_else(|e| panic!("invalid JSON response {resp_line:?}: {e}"));
-        assert!(!resp.ok);
-        assert!(
-            resp.error
-                .as_deref()
-                .is_some_and(|m| m.contains(&MAX_IPC_REQUEST_BYTES.to_string())),
-            "unexpected oversize error: {:?}",
-            resp.error
-        );
+        match resp {
+            DaemonIpcResponse::Err { error, .. } => {
+                assert!(
+                    error.contains(&MAX_IPC_REQUEST_BYTES.to_string()),
+                    "unexpected oversize error: {error:?}"
+                );
+            }
+            DaemonIpcResponse::Ok { .. } => {
+                panic!("oversize IPC request must return Err, got: {resp:?}");
+            }
+        }
     }
 
     // 1e. Partitioned concurrency pools: saturating `stream_listen` (16 permits) rejects the
@@ -4074,7 +4077,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         "hogman connect MUST fail closed when daemon.lock is held and ipc.sock is missing"
     );
     assert!(
-        stderr.contains("ipc.sock") && stderr.contains("refusing to bind a conflicting second"),
+        stderr.contains("ipc.sock") && stderr.contains("daemon"),
         "expected fail-closed ipc.sock refusal, got stderr:\n{stderr}"
     );
     assert_eq!(
@@ -4122,14 +4125,12 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
 }
 
 /// Regression test for B1 (reverse race -> `I-151`): verifies mutual exclusion on `daemon.lock`
-/// in BOTH startup orders:
-/// 1. Standalone `hogman game connect` starts FIRST (holding `daemon.lock`) -> subsequent
-///    `DaemonRuntime::start` fails closed naming the standalone game session (and a second
-///    standalone `hogman game connect` also fails closed), while the active standalone tunnel
-///    stays intact; after standalone exits, `DaemonRuntime::start` succeeds cleanly.
-/// 2. `DaemonRuntime::start` starts FIRST (holding `daemon.lock` + `ipc.sock`) -> subsequent
-///    `hogman game connect` observes the held lock and coordinates cleanly over `ipc.sock`
-///    reusing the daemon's single `ManagedPenEndpoint` and registering `DialGuard` ports.
+/// End-to-end daemon-required connect check:
+/// 1. Without a running `hogman daemon`, `hogman connect` fails closed with an actionable
+///    `"hogman daemon is not running"` error without grabbing `daemon.lock`.
+/// 2. Once `DaemonRuntime::start` runs (holding `daemon.lock` + `ipc.sock`), `hogman connect`
+///    coordinates cleanly over `ipc.sock`, reuses the daemon's single `ManagedPenEndpoint`,
+///    registers its loopback TCP port in `DialGuard`, relays live traffic, and cleans up on exit.
 #[cfg(unix)]
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
@@ -4234,90 +4235,14 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     let host_ep_addr = host_daemon.pen_local_addr(&gid).await.unwrap();
     let host_direct_arg = host_ep_addr.direct_addrs[0].to_string();
 
-    // --- Order 1: Standalone `hogman connect` FIRST, then `DaemonRuntime::start` ---
+    // --- Step 1: Without `hogman daemon`, `hogman connect` fails closed cleanly ---
     assert!(!is_daemon_lock_held(&peer_dir));
     assert!(!default_ipc_socket_path(&peer_dir).exists());
 
-    let mut standalone_cmd = std::process::Command::new(hogman_bin());
-    standalone_cmd
+    let mut no_daemon_cmd = std::process::Command::new(hogman_bin());
+    no_daemon_cmd
         .env("HOGMAN_STATE_DIR", &peer_dir)
         .env("HOGMAN_NO_SERVICE", "1")
-        .env("NO_COLOR", "1")
-        .args([
-            "--allow-insecure-http",
-            "--json",
-            "connect",
-            "craft",
-            "--pen",
-            "lockgame",
-            "--addr",
-            &host_direct_arg,
-        ]);
-    let mut standalone_child =
-        TestChildGuard::spawn("standalone-connect", standalone_cmd);
-
-    let mut standalone_tcp: Option<SocketAddr> = None;
-    let standalone_ready = standalone_child
-        .read_stdout_until(
-            "order1 standalone connect startup",
-            Duration::from_secs(15),
-            |line| {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
-                    && let Some(t) = v["tcp_addr"].as_str()
-                {
-                    standalone_tcp = Some(t.parse().expect("parse standalone TCP addr"));
-                    return true;
-                }
-                false
-            },
-        )
-        .await
-        .unwrap_or_else(|err| panic!("{err}"));
-    let standalone_tcp = standalone_tcp.unwrap_or_else(|| {
-        panic!(
-            "order1 standalone TCP addr not reported (ready={standalone_ready})\nstdout:\n{}\nstderr:\n{}",
-            standalone_child.captured_stdout(),
-            standalone_child.captured_stderr()
-        )
-    });
-
-    assert!(
-        is_daemon_lock_held(&peer_dir),
-        "standalone hogman connect must hold daemon.lock for the entire session"
-    );
-
-    // Mid-session `hogman daemon` start MUST fail closed naming the standalone tunnel session!
-    let mut blocked_peer_cfg = DaemonConfig::new(peer_dir.clone());
-    blocked_peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
-    blocked_peer_cfg.ipc_socket_path = Some(default_ipc_socket_path(&peer_dir));
-    blocked_peer_cfg.allow_insecure_http = true;
-    blocked_peer_cfg.allow_relay_disabled = true;
-    blocked_peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let daemon_err = match step_timeout(
-        "order1 blocked DaemonRuntime::start",
-        Duration::from_secs(15),
-        DaemonRuntime::start(blocked_peer_cfg),
-    )
-    .await
-    {
-        Ok(d) => {
-            d.shutdown().await;
-            panic!("DaemonRuntime::start must fail closed while standalone connect runs");
-        }
-        Err(err) => err,
-    };
-    let daemon_err_msg = daemon_err.to_string();
-    assert!(
-        daemon_err_msg.contains("standalone `hogman listen` or `hogman connect` session"),
-        "daemon startup error must name the standalone session, got: {daemon_err_msg}"
-    );
-
-    // A second standalone `hogman connect` MUST also fail closed (no second endpoint)!
-    let mut second_cmd = std::process::Command::new(hogman_bin());
-    second_cmd
-        .env("HOGMAN_STATE_DIR", &peer_dir)
-        .env("HOGMAN_NO_SERVICE", "1")
-        .env("HOGMAN_CERT_WAIT_TIMEOUT_MS", "200")
         .env("NO_COLOR", "1")
         .args([
             "--allow-insecure-http",
@@ -4328,85 +4253,26 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "--addr",
             &host_direct_arg,
         ]);
-    let mut second_child = TestChildGuard::spawn("second-standalone-game-connect", second_cmd);
-    let second_status = match second_child
-        .wait_for_exit_timeout("order1 second standalone fail-closed", Duration::from_secs(15))
+    let mut no_daemon_child = TestChildGuard::spawn("no-daemon-connect", no_daemon_cmd);
+    let no_daemon_status = no_daemon_child
+        .wait_for_exit_timeout("no-daemon connect fail-closed", Duration::from_secs(15))
         .await
-    {
-        Ok(st) => st,
-        Err(err) => {
-            let standalone_exit = standalone_child.try_status();
-            let lock_held = is_daemon_lock_held(&peer_dir);
-            let host_hosting = host_daemon.is_pen_hosting(&gid).await;
-            let host_addr_now = host_daemon.pen_local_addr(&gid).await;
-            let lock_contents = std::fs::read_to_string(peer_dir.join("daemon.lock")).ok();
-            panic!(
-                "order1 second standalone `hogman game connect` failed to exit fail-closed: {err}\n--- DIAGNOSTICS ---\nstandalone_child pid={} exited={standalone_exit:?}\nstandalone_stdout:\n{}\nstandalone_stderr:\n{}\nis_daemon_lock_held={lock_held} daemon.lock={lock_contents:?}\nhost_hosting={host_hosting} host_local_addr={host_addr_now:?}",
-                standalone_child.pid(),
-                standalone_child.captured_stdout(),
-                standalone_child.captured_stderr()
-            );
-        }
-    };
-    let ok_second = second_status.success();
-    let stderr2 = second_child.captured_stderr();
+        .expect("no-daemon connect must exit promptly");
     assert!(
-        !ok_second,
-        "second standalone hogman game connect must fail closed while first holds daemon.lock"
+        !no_daemon_status.success(),
+        "hogman connect without running daemon must fail closed"
     );
+    let stderr_no_daemon = no_daemon_child.captured_stderr();
     assert!(
-        stderr2.contains("ipc.sock") && stderr2.contains("refusing to bind a conflicting second"),
-        "expected fail-closed refusal for second standalone session, got stderr:\n{stderr2}"
-    );
-
-    // Original standalone tunnel still works cleanly over its single endpoint!
-    {
-        let mut s = step_timeout(
-            "order1 standalone tcp connect",
-            Duration::from_secs(15),
-            TcpStream::connect(standalone_tcp),
-        )
-        .await
-        .expect("connect standalone TCP after blocked daemon start");
-        step_timeout(
-            "order1 standalone tcp write",
-            Duration::from_secs(15),
-            s.write_all(b"standalone-ok"),
-        )
-        .await
-        .unwrap();
-        let mut reply = [0u8; 13];
-        step_timeout(
-            "order1 standalone tcp echo read",
-            Duration::from_secs(15),
-            s.read_exact(&mut reply),
-        )
-        .await
-        .expect("standalone tcp echo read");
-        assert_eq!(&reply, b"standalone-ok");
-    }
-
-    // Gracefully stop standalone session (SIGINT / Ctrl-C) -> verifies `endpoint.shutdown().await`
-    // runs BEFORE releasing `daemon.lock` -> `DaemonRuntime::start` now succeeds cleanly!
-    standalone_child
-        .send_sigint("order1 standalone SIGINT", Duration::from_secs(15))
-        .await;
-    let exit_status = standalone_child
-        .wait_for_exit_timeout("order1 standalone wait exit", Duration::from_secs(15))
-        .await
-        .unwrap_or_else(|err| panic!("standalone game connect must exit promptly on SIGINT: {err}"));
-    assert!(
-        exit_status.success(),
-        "standalone game connect should exit cleanly on SIGINT (got {exit_status:?})\nstdout:\n{}\nstderr:\n{}",
-        standalone_child.captured_stdout(),
-        standalone_child.captured_stderr()
+        stderr_no_daemon.contains("hogman daemon is not running"),
+        "expected daemon-not-running error, got stderr:\n{stderr_no_daemon}"
     );
     assert!(
         !is_daemon_lock_held(&peer_dir),
-        "daemon.lock must be released once standalone game connect exits"
+        "failed hogman connect must not hold daemon.lock"
     );
 
-    // --- Order 2: `DaemonRuntime::start` FIRST, then `hogman game connect` coordinates via ipc.sock ---
+    // --- Step 2: `DaemonRuntime::start` FIRST, then `hogman connect` coordinates via ipc.sock ---
     let mut peer_cfg = DaemonConfig::new(peer_dir.clone());
     peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
     peer_cfg.ipc_socket_path = Some(default_ipc_socket_path(&peer_dir));

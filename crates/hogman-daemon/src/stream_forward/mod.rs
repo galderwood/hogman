@@ -69,11 +69,9 @@ pub(crate) use http::{
     HTTP_503_SERVICE_UNAVAILABLE_RESPONSE,
 };
 pub use http::{
-    HTTP_MODE_BODY_READ_TIMEOUT, HTTP_MODE_HEAD_READ_TIMEOUT, Http1BodyFraming,
-    HttpHeadInspectOutcome, HttpHeadReject, HttpHostPolicy, MAX_HTTP_CHUNK_LINE_BYTES,
-    MAX_HTTP_CHUNK_TRAILER_BYTES, MAX_HTTP_MODE_HEAD_BYTES, MAX_HTTP_MODE_HEADERS,
-    ValidatedHttp1Request, forward_http1_request, forward_http1_request_with_timeout,
-    read_and_validate_http1_head, splice_quic_and_http1_stream, validate_http1_request_head,
+    HTTP_MODE_BODY_READ_TIMEOUT, HTTP_MODE_HEAD_READ_TIMEOUT, HttpHeadInspectOutcome,
+    HttpHostPolicy, MAX_HTTP_MODE_HEAD_BYTES, MAX_HTTP_MODE_HEADERS,
+    read_and_validate_http1_head, splice_quic_and_http1_stream,
 };
 pub use udp::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_MAX_UDP_TUNNEL_TCP_STREAMS, HostActivityChecker,
@@ -91,6 +89,7 @@ pub use udp_lock::{
 pub const MAX_LOCAL_STREAM_FORWARD_CONNS: usize = 128;
 
 /// Copy buffer size per direction during raw bidirectional stream splicing (`64 KiB`, `PERF-006`).
+#[cfg(unix)]
 pub(super) const SPLICE_BUF_BYTES: usize = 64 * 1024;
 
 /// Maximum time to inspect initial bytes in raw `--bind` TCP mode before forwarding (`5 s`).
@@ -193,6 +192,7 @@ pub fn is_unadvertised_or_denied_listener_error(msg: &str) -> bool {
         || lower.contains("the server refused to accept a new connection")
         || lower.contains("connection_refused")
         || lower.contains("remote peer denied stream connection")
+        || lower.contains("remote peer denied stream bind")
         || lower.contains("streambindack")
         || lower.contains("stream_denied")
 }
@@ -837,9 +837,121 @@ fn bind_hardened_stream_unix_listener_inner(
     Ok((listener, expected_uid, guard))
 }
 
-/// Active local TCP or Unix domain socket forwarder bridging accepted local clients onto
-/// fresh `ALPN_STREAM` bi-streams over one dedicated [`StreamClientConnection`].
-pub struct StreamLocalForwarder {
+/// Bound remote `ALPN_STREAM` bi-stream returned by a [`LocalStreamOpener`] to
+/// [`LocalBindForwarder`] after local peer-UID and HTTP/raw-TCP prefix checks pass (`RT-7`).
+pub struct OpenedLocalForwardStream {
+    pub send: SendStream,
+    pub recv: RecvStream,
+    /// Primary cancellation token for this stream (e.g. peer revocation or connect teardown).
+    pub cancel: CancellationToken,
+    /// Optional secondary cancellation token (e.g. direct-path loss on a `direct_only` conn).
+    pub direct_loss_cancel: Option<CancellationToken>,
+    /// RAII guard kept alive for the full duration of the splice (e.g. pool slot + peer cancel).
+    pub _guard: Box<dyn Send + Sync>,
+}
+
+impl fmt::Debug for OpenedLocalForwardStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedLocalForwardStream")
+            .field("cancelled", &self.cancel.is_cancelled())
+            .field(
+                "direct_loss_cancelled",
+                &self
+                    .direct_loss_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Boxed future returned by [`LocalStreamOpener::open_stream`].
+pub type LocalStreamOpenFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<OpenedLocalForwardStream>> + Send + 'a>,
+>;
+
+/// Strategy interface decoupling local TCP/UDS listener security enforcement
+/// ([`LocalBindForwarder`]) from how outbound `ALPN_STREAM` bi-streams are acquired
+/// (`PenStreamPool`, `ConnectSupervisor` policy + TOFU wrapper, or test fixtures).
+pub trait LocalStreamOpener: Send + Sync + 'static {
+    /// Returns whether this listener currently enforces `--http` / `http_identity` mode.
+    /// Evaluated per accepted client BEFORE touching the remote peer (`RT-7`).
+    fn is_http_mode(&self) -> bool;
+
+    /// Opens one bound remote `ALPN_STREAM` bi-stream after local UID and framing checks pass.
+    fn open_stream<'a>(&'a self, cancel: CancellationToken) -> LocalStreamOpenFuture<'a>;
+}
+
+enum BoundLocalListener {
+    Tcp {
+        listener: TcpListener,
+        bound_addr: SocketAddr,
+    },
+    #[cfg(unix)]
+    Unix {
+        listener: tokio::net::UnixListener,
+        expected_uid: u32,
+        _unlink_guard: HardenedUnixSocketGuard,
+    },
+}
+
+enum AcceptedLocalClient {
+    Tcp {
+        stream: tokio::net::TcpStream,
+        peer_addr: SocketAddr,
+        bound_addr: SocketAddr,
+    },
+    #[cfg(unix)]
+    Unix {
+        stream: tokio::net::UnixStream,
+        expected_uid: u32,
+    },
+}
+
+async fn accept_local_client(listener: &BoundLocalListener) -> io::Result<AcceptedLocalClient> {
+    match listener {
+        BoundLocalListener::Tcp {
+            listener,
+            bound_addr,
+        } => {
+            let (stream, peer_addr) = listener.accept().await?;
+            Ok(AcceptedLocalClient::Tcp {
+                stream,
+                peer_addr,
+                bound_addr: *bound_addr,
+            })
+        }
+        #[cfg(unix)]
+        BoundLocalListener::Unix {
+            listener,
+            expected_uid,
+            ..
+        } => {
+            let (stream, _addr) = listener.accept().await?;
+            Ok(AcceptedLocalClient::Unix {
+                stream,
+                expected_uid: *expected_uid,
+            })
+        }
+    }
+}
+
+async fn write_http_response_and_close<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &[u8],
+) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let _ = writer.write_all(response).await;
+        let _ = writer.flush().await;
+        let _ = writer.shutdown().await;
+    })
+    .await;
+}
+
+/// Unified hardened local TCP or Unix domain socket forwarder shared by `ConnectSupervisor`
+/// and `ipc.sock` `StreamDial`, bridging accepted local clients onto remote `ALPN_STREAM`
+/// bi-streams via a [`LocalStreamOpener`].
+pub struct LocalBindForwarder {
     local_tcp_addr: Option<SocketAddr>,
     #[cfg(unix)]
     local_unix_path: Option<PathBuf>,
@@ -847,41 +959,23 @@ pub struct StreamLocalForwarder {
     task: Option<JoinHandle<()>>,
 }
 
-impl fmt::Debug for StreamLocalForwarder {
+impl fmt::Debug for LocalBindForwarder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StreamLocalForwarder")
+        f.debug_struct("LocalBindForwarder")
             .field("local_tcp_addr", &self.local_tcp_addr)
             .finish_non_exhaustive()
     }
 }
 
-impl StreamLocalForwarder {
-    /// Starts a hardened loopback TCP forwarder (raw HTTP-prefix-guarded OR explicit `--http`
+impl LocalBindForwarder {
+    /// Starts a hardened loopback TCP forwarder (raw HTTP-prefix-guarded OR `--http`
     /// header-validated), invoking `on_bound(bound_addr)` synchronously BEFORE spawning the
     /// accept loop so callers register the port in `DialGuard.forbidden_self_ports` first.
     pub async fn start_tcp<F>(
         bind_addr: SocketAddr,
-        http_mode: bool,
-        stream_conn: Arc<StreamClientConnection>,
-        preamble: StreamBindPreamble,
-        on_bound: F,
-    ) -> anyhow::Result<Self>
-    where
-        F: FnOnce(SocketAddr),
-    {
-        Self::start_tcp_with_advisory(bind_addr, None, http_mode, stream_conn, preamble, on_bound)
-            .await
-    }
-
-    /// Like [`Self::start_tcp`], attempting `advisory_default_port` (`>= 1024`) when
-    /// `bind_addr.port() == 0` and falling back cleanly to an ephemeral port on `AddrInUse` or
-    /// `PermissionDenied`.
-    pub async fn start_tcp_with_advisory<F>(
-        bind_addr: SocketAddr,
         advisory_default_port: Option<u16>,
-        http_mode: bool,
-        stream_conn: Arc<StreamClientConnection>,
-        preamble: StreamBindPreamble,
+        opener: Arc<dyn LocalStreamOpener>,
+        external_cancel: Option<CancellationToken>,
         on_bound: F,
     ) -> anyhow::Result<Self>
     where
@@ -916,143 +1010,71 @@ impl StreamLocalForwarder {
         let bound_addr = listener.local_addr()?;
         on_bound(bound_addr);
 
-        let cancel = CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let sem = Arc::new(Semaphore::new(MAX_LOCAL_STREAM_FORWARD_CONNS));
-
-        let task = tokio::spawn(async move {
-            let mut active: JoinSet<()> = JoinSet::new();
-            let direct_loss = stream_conn.direct_loss_token();
-            let mut next_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
-
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = task_cancel.cancelled() => break,
-                    _ = direct_loss.cancelled() => break,
-                    _ = stream_conn.connection().closed() => break,
-                    Some(_) = active.join_next(), if !active.is_empty() => {}
-                    permit = Arc::clone(&sem).acquire_owned(), if next_permit.is_none() => {
-                        match permit {
-                            Ok(p) => next_permit = Some(p),
-                            Err(_) => break,
-                        }
-                    }
-                    accepted = listener.accept(), if next_permit.is_some() => {
-                        let (stream, peer_addr) = match accepted {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                debug!(%err, "local ALPN_STREAM TCP forwarder accept error");
-                                continue;
-                            }
-                        };
-                        let permit = next_permit.take().expect("guarded by is_some()");
-                        let conn_ref = Arc::clone(&stream_conn);
-                        let preamble_clone = preamble.clone();
-                        let conn_cancel = task_cancel.child_token();
-                        let conn_direct_loss = direct_loss.clone();
-                        active.spawn(async move {
-                            let _permit = permit;
-                            handle_local_tcp_client(
-                                stream,
-                                peer_addr,
-                                bound_addr,
-                                http_mode,
-                                conn_ref,
-                                preamble_clone,
-                                conn_cancel,
-                                conn_direct_loss,
-                            )
-                            .await;
-                        });
-                    }
-                }
-            }
-
-            drop(next_permit);
-            active.shutdown().await;
-        });
-
-        Ok(Self {
-            local_tcp_addr: Some(bound_addr),
+        Ok(Self::spawn_accept_loop(
+            BoundLocalListener::Tcp {
+                listener,
+                bound_addr,
+            },
+            Some(bound_addr),
             #[cfg(unix)]
-            local_unix_path: None,
-            cancel,
-            task: Some(task),
-        })
+            None,
+            opener,
+            external_cancel,
+        ))
     }
 
     /// Starts a hardened owner-only `0600` Unix domain socket forwarder inside an already-`0700`
     /// parent directory (never calling `chmod` on the parent and never clobbering a live socket).
+    /// When `pre_registered` is `true`, `bind_path` has already been reserved via
+    /// `dial_guard.try_register_forbidden_unix_path` (`RT-5`).
     #[cfg(unix)]
     pub fn start_unix(
         bind_path: &Path,
         dial_guard: &DialGuard,
-        http_mode: bool,
-        stream_conn: Arc<StreamClientConnection>,
-        preamble: StreamBindPreamble,
+        pre_registered: bool,
+        opener: Arc<dyn LocalStreamOpener>,
+        external_cancel: Option<CancellationToken>,
     ) -> anyhow::Result<Self> {
-        let (listener, expected_uid, unlink_guard) =
-            bind_hardened_stream_unix_listener(bind_path, dial_guard)?;
-        Ok(Self::from_bound_unix(
-            listener,
-            expected_uid,
-            unlink_guard,
-            http_mode,
-            stream_conn,
-            preamble,
-        ))
-    }
-
-    /// Like [`Self::start_unix`], when `bind_path` has already been exclusively reserved via
-    /// `dial_guard.try_register_forbidden_unix_path` before binding (`RT-5`).
-    #[cfg(unix)]
-    pub fn start_unix_pre_registered(
-        bind_path: &Path,
-        dial_guard: &DialGuard,
-        http_mode: bool,
-        stream_conn: Arc<StreamClientConnection>,
-        preamble: StreamBindPreamble,
-    ) -> anyhow::Result<Self> {
-        let (listener, expected_uid, unlink_guard) =
-            bind_hardened_stream_unix_listener_pre_registered(bind_path, dial_guard)?;
-        Ok(Self::from_bound_unix(
-            listener,
-            expected_uid,
-            unlink_guard,
-            http_mode,
-            stream_conn,
-            preamble,
-        ))
-    }
-
-    #[cfg(unix)]
-    fn from_bound_unix(
-        listener: tokio::net::UnixListener,
-        expected_uid: u32,
-        unlink_guard: HardenedUnixSocketGuard,
-        http_mode: bool,
-        stream_conn: Arc<StreamClientConnection>,
-        preamble: StreamBindPreamble,
-    ) -> Self {
+        let (listener, expected_uid, unlink_guard) = if pre_registered {
+            bind_hardened_stream_unix_listener_pre_registered(bind_path, dial_guard)?
+        } else {
+            bind_hardened_stream_unix_listener(bind_path, dial_guard)?
+        };
         let bound_path = unlink_guard.path.clone();
+        Ok(Self::spawn_accept_loop(
+            BoundLocalListener::Unix {
+                listener,
+                expected_uid,
+                _unlink_guard: unlink_guard,
+            },
+            None,
+            Some(bound_path),
+            opener,
+            external_cancel,
+        ))
+    }
 
-        let cancel = CancellationToken::new();
+    fn spawn_accept_loop(
+        bound: BoundLocalListener,
+        local_tcp_addr: Option<SocketAddr>,
+        #[cfg(unix)] local_unix_path: Option<PathBuf>,
+        opener: Arc<dyn LocalStreamOpener>,
+        external_cancel: Option<CancellationToken>,
+    ) -> Self {
+        let cancel = external_cancel
+            .map(|parent| parent.child_token())
+            .unwrap_or_default();
         let task_cancel = cancel.clone();
         let sem = Arc::new(Semaphore::new(MAX_LOCAL_STREAM_FORWARD_CONNS));
 
         let task = tokio::spawn(async move {
-            let _unlink_guard = unlink_guard;
             let mut active: JoinSet<()> = JoinSet::new();
-            let direct_loss = stream_conn.direct_loss_token();
             let mut next_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
             loop {
                 tokio::select! {
                     biased;
                     _ = task_cancel.cancelled() => break,
-                    _ = direct_loss.cancelled() => break,
-                    _ = stream_conn.connection().closed() => break,
                     Some(_) = active.join_next(), if !active.is_empty() => {}
                     permit = Arc::clone(&sem).acquire_owned(), if next_permit.is_none() => {
                         match permit {
@@ -1060,120 +1082,20 @@ impl StreamLocalForwarder {
                             Err(_) => break,
                         }
                     }
-                    accepted = listener.accept(), if next_permit.is_some() => {
-                        let (stream, _addr) = match accepted {
-                            Ok(pair) => pair,
+                    accepted = accept_local_client(&bound), if next_permit.is_some() => {
+                        let client = match accepted {
+                            Ok(c) => c,
                             Err(err) => {
-                                debug!(%err, "local ALPN_STREAM Unix forwarder accept error");
+                                debug!(%err, "local ALPN_STREAM forwarder accept error");
                                 continue;
                             }
                         };
-                        let peer_ok = stream
-                            .peer_cred()
-                            .is_ok_and(|cred| cred.uid() == expected_uid);
-                        if !peer_ok {
-                            debug!("rejected local ALPN_STREAM Unix peer with mismatched UID");
-                            drop(stream);
-                            continue;
-                        }
                         let permit = next_permit.take().expect("guarded by is_some()");
-                        let conn_ref = Arc::clone(&stream_conn);
-                        let preamble_clone = preamble.clone();
+                        let opener_ref = Arc::clone(&opener);
                         let conn_cancel = task_cancel.child_token();
-                        let conn_direct_loss = direct_loss.clone();
                         active.spawn(async move {
                             let _permit = permit;
-                            let (mut local_read, mut local_write) = stream.into_split();
-
-                            let validated_http = if http_mode {
-                                let outcome = tokio::select! {
-                                    biased;
-                                    _ = conn_cancel.cancelled() => return,
-                                    _ = conn_direct_loss.cancelled() => return,
-                                    res = read_and_validate_http1_head(
-                                        &mut local_read,
-                                        HttpHostPolicy::UnixSocket,
-                                        HTTP_MODE_HEAD_READ_TIMEOUT,
-                                    ) => res,
-                                };
-                                match outcome {
-                                    HttpHeadInspectOutcome::Allowed(v) => Some(v),
-                                    HttpHeadInspectOutcome::EmptyEof => return,
-                                    HttpHeadInspectOutcome::BadRequest(reason) => {
-                                        debug!(reason, "rejected malformed/ambiguous --http UDS request before remote dial");
-                                        let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                                            let _ = local_write.write_all(HTTP_400_BAD_REQUEST_RESPONSE).await;
-                                            let _ = local_write.flush().await;
-                                            let _ = local_write.shutdown().await;
-                                        })
-                                        .await;
-                                        return;
-                                    }
-                                    HttpHeadInspectOutcome::Forbidden(reason) => {
-                                        debug!(reason, "blocked local --http UDS request before remote dial");
-                                        let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                                            let _ = local_write.write_all(HTTP_403_FORBIDDEN_RESPONSE).await;
-                                            let _ = local_write.flush().await;
-                                            let _ = local_write.shutdown().await;
-                                        })
-                                        .await;
-                                        return;
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-
-                            let combined_cancel = conn_cancel.child_token();
-                            let watch_loss = combined_cancel.clone();
-                            let loss_bridge = tokio::spawn(async move {
-                                conn_direct_loss.cancelled().await;
-                                watch_loss.cancel();
-                            });
-                            let bound = tokio::select! {
-                                biased;
-                                _ = combined_cancel.cancelled() => {
-                                    loss_bridge.abort();
-                                    return;
-                                }
-                                res = conn_ref.open_bound_stream(&preamble_clone) => res,
-                            };
-                            let Ok((send, recv)) = bound else {
-                                if http_mode && !combined_cancel.is_cancelled() {
-                                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                                        let _ = local_write
-                                            .write_all(HTTP_503_SERVICE_UNAVAILABLE_RESPONSE)
-                                            .await;
-                                        let _ = local_write.flush().await;
-                                        let _ = local_write.shutdown().await;
-                                    })
-                                    .await;
-                                }
-                                loss_bridge.abort();
-                                return;
-                            };
-                            if let Some(validated) = validated_http {
-                                splice_quic_and_http1_stream(
-                                    send,
-                                    recv,
-                                    local_read,
-                                    local_write,
-                                    validated,
-                                    combined_cancel,
-                                )
-                                .await;
-                            } else {
-                                splice_quic_and_stream(
-                                    send,
-                                    recv,
-                                    local_read,
-                                    local_write,
-                                    Vec::new(),
-                                    combined_cancel,
-                                )
-                                .await;
-                            }
-                            loss_bridge.abort();
+                            serve_local_client(client, opener_ref, conn_cancel).await;
                         });
                     }
                 }
@@ -1181,11 +1103,13 @@ impl StreamLocalForwarder {
 
             drop(next_permit);
             active.shutdown().await;
+            drop(bound);
         });
 
         Self {
-            local_tcp_addr: None,
-            local_unix_path: Some(bound_path),
+            local_tcp_addr,
+            #[cfg(unix)]
+            local_unix_path,
             cancel,
             task: Some(task),
         }
@@ -1210,7 +1134,7 @@ impl StreamLocalForwarder {
     }
 }
 
-impl Drop for StreamLocalForwarder {
+impl Drop for LocalBindForwarder {
     fn drop(&mut self) {
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
@@ -1219,136 +1143,165 @@ impl Drop for StreamLocalForwarder {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_local_tcp_client(
-    stream: tokio::net::TcpStream,
-    peer_addr: SocketAddr,
-    bound_addr: SocketAddr,
-    http_mode: bool,
-    stream_conn: Arc<StreamClientConnection>,
-    preamble: StreamBindPreamble,
+/// Handles one accepted local TCP or Unix client enforcing `RT-7` unconditionally:
+/// 1. Same-UID peer verification FIRST (`verify_loopback_tcp_peer_uid` / `peer_cred`).
+/// 2. Pre-dial HTTP/1.1 anti-smuggling/CSRF check (`http_mode`) OR raw-TCP HTTP/h2c prefix check.
+/// 3. Acquire remote `ALPN_STREAM` bi-stream via [`LocalStreamOpener`] (`503` only in `http_mode`).
+/// 4. Splice with combined cancellation until EOF or revocation/direct-loss.
+async fn serve_local_client(
+    client: AcceptedLocalClient,
+    opener: Arc<dyn LocalStreamOpener>,
     conn_cancel: CancellationToken,
-    conn_direct_loss: CancellationToken,
 ) {
-    let _ = stream.set_nodelay(true);
+    let http_mode = opener.is_http_mode();
 
-    // 1. Strict same-UID loopback verification on EVERY accept().
-    let uid_res =
-        tokio::task::spawn_blocking(move || verify_loopback_tcp_peer_uid(peer_addr, bound_addr))
+    match client {
+        AcceptedLocalClient::Tcp {
+            stream,
+            peer_addr,
+            bound_addr,
+        } => {
+            let _ = stream.set_nodelay(true);
+            let uid_ok = tokio::task::spawn_blocking(move || {
+                verify_loopback_tcp_peer_uid(peer_addr, bound_addr)
+            })
+            .await
+            .is_ok_and(|res| res.is_ok());
+            if !uid_ok {
+                debug!(%peer_addr, %bound_addr, "rejected loopback ALPN_STREAM TCP peer");
+                return;
+            }
+            let (local_read, local_write) = stream.into_split();
+            inspect_and_splice_local_stream(
+                local_read,
+                local_write,
+                http_mode,
+                Some(bound_addr.port()),
+                opener,
+                conn_cancel,
+            )
             .await;
-    match uid_res {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            debug!(%peer_addr, %bound_addr, %err, "rejected loopback ALPN_STREAM TCP peer");
-            return;
         }
-        Err(err) => {
-            debug!(%err, "loopback peer UID verification task panicked");
-            return;
+        #[cfg(unix)]
+        AcceptedLocalClient::Unix {
+            stream,
+            expected_uid,
+        } => {
+            let peer_ok = stream
+                .peer_cred()
+                .is_ok_and(|cred| cred.uid() == expected_uid);
+            if !peer_ok {
+                debug!("rejected local ALPN_STREAM Unix peer with mismatched UID");
+                return;
+            }
+            let (local_read, local_write) = stream.into_split();
+            inspect_and_splice_local_stream(
+                local_read,
+                local_write,
+                http_mode,
+                None,
+                opener,
+                conn_cancel,
+            )
+            .await;
         }
     }
+}
 
-    let (mut local_read, mut local_write) = stream.into_split();
-
-    // 2. Inspect leading bytes BEFORE dialing the remote peer!
+async fn inspect_and_splice_local_stream<R, W>(
+    mut local_read: R,
+    mut local_write: W,
+    http_mode: bool,
+    tcp_bound_port: Option<u16>,
+    opener: Arc<dyn LocalStreamOpener>,
+    conn_cancel: CancellationToken,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     enum LocalClientStart {
         Raw(Vec<u8>),
-        Http1(ValidatedHttp1Request),
+        Http1(Vec<u8>),
     }
 
     let start = if http_mode {
+        let policy = match tcp_bound_port {
+            Some(port) => HttpHostPolicy::LoopbackPort(port),
+            None => HttpHostPolicy::UnixSocket,
+        };
         let outcome = tokio::select! {
             biased;
             _ = conn_cancel.cancelled() => return,
-            _ = conn_direct_loss.cancelled() => return,
             res = read_and_validate_http1_head(
                 &mut local_read,
-                HttpHostPolicy::LoopbackPort(bound_addr.port()),
+                policy,
                 HTTP_MODE_HEAD_READ_TIMEOUT,
             ) => res,
         };
         match outcome {
-            HttpHeadInspectOutcome::Allowed(validated) => LocalClientStart::Http1(validated),
+            HttpHeadInspectOutcome::Allowed(prefix) => LocalClientStart::Http1(prefix),
             HttpHeadInspectOutcome::EmptyEof => return,
             HttpHeadInspectOutcome::BadRequest(reason) => {
-                debug!(%peer_addr, %bound_addr, reason, "rejected malformed/ambiguous --http request before remote dial");
-                let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    let _ = local_write.write_all(HTTP_400_BAD_REQUEST_RESPONSE).await;
-                    let _ = local_write.flush().await;
-                    let _ = local_write.shutdown().await;
-                })
-                .await;
+                debug!(reason, "rejected malformed/ambiguous --http request before remote dial");
+                write_http_response_and_close(&mut local_write, HTTP_400_BAD_REQUEST_RESPONSE)
+                    .await;
                 return;
             }
             HttpHeadInspectOutcome::Forbidden(reason) => {
-                debug!(%peer_addr, %bound_addr, reason, "blocked local --http request before remote dial");
-                let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    let _ = local_write.write_all(HTTP_403_FORBIDDEN_RESPONSE).await;
-                    let _ = local_write.flush().await;
-                    let _ = local_write.shutdown().await;
-                })
-                .await;
+                debug!(reason, "blocked local --http request before remote dial");
+                write_http_response_and_close(&mut local_write, HTTP_403_FORBIDDEN_RESPONSE).await;
                 return;
             }
         }
-    } else {
+    } else if tcp_bound_port.is_some() {
         let outcome = tokio::select! {
             biased;
             _ = conn_cancel.cancelled() => return,
-            _ = conn_direct_loss.cancelled() => return,
             res = inspect_raw_tcp_initial_bytes(&mut local_read, RAW_TCP_PREFIX_INSPECT_TIMEOUT) => res,
         };
         match outcome {
             RawTcpInspectOutcome::Allowed(bytes) => LocalClientStart::Raw(bytes),
-            RawTcpInspectOutcome::EmptyEof => return,
-            RawTcpInspectOutcome::BlockedHttpPrefix => {
-                debug!(
-                    %peer_addr,
-                    %bound_addr,
-                    "blocked HTTP/h2c prefix on raw loopback TCP --bind before remote dial"
-                );
-                return;
-            }
-            RawTcpInspectOutcome::TimedOut | RawTcpInspectOutcome::IoError(_) => return,
+            RawTcpInspectOutcome::EmptyEof
+            | RawTcpInspectOutcome::BlockedHttpPrefix
+            | RawTcpInspectOutcome::TimedOut
+            | RawTcpInspectOutcome::IoError(_) => return,
         }
+    } else {
+        LocalClientStart::Raw(Vec::new())
     };
 
-    // 3. Open fresh ALPN_STREAM bi-stream and splice.
-    let combined_cancel = conn_cancel.child_token();
-    let watch_loss = combined_cancel.clone();
-    let loss_bridge = tokio::spawn(async move {
-        conn_direct_loss.cancelled().await;
-        watch_loss.cancel();
-    });
-
-    let bound = tokio::select! {
-        biased;
-        _ = combined_cancel.cancelled() => {
-            loss_bridge.abort();
-            return;
+    let Some(opened) = opener.open_stream(conn_cancel.clone()).await else {
+        if http_mode && !conn_cancel.is_cancelled() {
+            write_http_response_and_close(&mut local_write, HTTP_503_SERVICE_UNAVAILABLE_RESPONSE)
+                .await;
         }
-        res = stream_conn.open_bound_stream(&preamble) => res,
-    };
-    let Ok((send, recv)) = bound else {
-        if http_mode && !combined_cancel.is_cancelled() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                let _ = local_write
-                    .write_all(HTTP_503_SERVICE_UNAVAILABLE_RESPONSE)
-                    .await;
-                let _ = local_write.flush().await;
-                let _ = local_write.shutdown().await;
-            })
-            .await;
-        }
-        loss_bridge.abort();
         return;
     };
 
+    let combined_cancel = conn_cancel.child_token();
+    let watch_cancel = combined_cancel.clone();
+    let peer_cancel = opened.cancel;
+    let direct_loss = opened.direct_loss_cancel;
+    let bridge_task = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = watch_cancel.cancelled() => {}
+            _ = peer_cancel.cancelled() => watch_cancel.cancel(),
+            _ = async {
+                match direct_loss {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => watch_cancel.cancel(),
+        }
+    });
+
+    let _guard = opened._guard;
     match start {
         LocalClientStart::Raw(initial_bytes) => {
             splice_quic_and_stream(
-                send,
-                recv,
+                opened.send,
+                opened.recv,
                 local_read,
                 local_write,
                 initial_bytes,
@@ -1356,19 +1309,19 @@ async fn handle_local_tcp_client(
             )
             .await;
         }
-        LocalClientStart::Http1(validated) => {
+        LocalClientStart::Http1(prefix) => {
             splice_quic_and_http1_stream(
-                send,
-                recv,
+                opened.send,
+                opened.recv,
                 local_read,
                 local_write,
-                validated,
+                prefix,
                 combined_cancel,
             )
             .await;
         }
     }
-    loss_bridge.abort();
+    bridge_task.abort();
 }
 
 #[cfg(test)]
@@ -1630,14 +1583,47 @@ mod tests {
             }
         });
 
+        struct StaticConnOpener {
+            conn: Arc<StreamClientConnection>,
+            preamble: StreamBindPreamble,
+            http_mode: bool,
+        }
+        impl LocalStreamOpener for StaticConnOpener {
+            fn is_http_mode(&self) -> bool {
+                self.http_mode
+            }
+            fn open_stream<'a>(&'a self, cancel: CancellationToken) -> LocalStreamOpenFuture<'a> {
+                Box::pin(async move {
+                    let direct_loss = self.conn.direct_loss_token();
+                    let bound = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return None,
+                        _ = direct_loss.cancelled() => return None,
+                        res = self.conn.open_bound_stream(&self.preamble) => res.ok()?,
+                    };
+                    Some(OpenedLocalForwardStream {
+                        send: bound.0,
+                        recv: bound.1,
+                        cancel: CancellationToken::new(),
+                        direct_loss_cancel: Some(direct_loss),
+                        _guard: Box::new(()),
+                    })
+                })
+            }
+        }
+
         let conn_ok = StreamClientConnection::connect(&cli_ep, &srv_addr, false)
             .await
             .expect("connect ok");
-        let fwd_ok = StreamLocalForwarder::start_tcp(
+        let fwd_ok = LocalBindForwarder::start_tcp(
             "127.0.0.1:0".parse().unwrap(),
-            true,
-            Arc::new(conn_ok),
-            StreamBindPreamble::new("ok-svc").unwrap(),
+            None,
+            Arc::new(StaticConnOpener {
+                conn: Arc::new(conn_ok),
+                preamble: StreamBindPreamble::new("ok-svc").unwrap(),
+                http_mode: true,
+            }),
+            None,
             |_| {},
         )
         .await
@@ -1673,11 +1659,15 @@ mod tests {
         let conn_deny = StreamClientConnection::connect(&cli_ep, &srv_addr, false)
             .await
             .expect("connect deny");
-        let fwd_deny = StreamLocalForwarder::start_tcp(
+        let fwd_deny = LocalBindForwarder::start_tcp(
             "127.0.0.1:0".parse().unwrap(),
-            true,
-            Arc::new(conn_deny),
-            StreamBindPreamble::new("deny-svc").unwrap(),
+            None,
+            Arc::new(StaticConnOpener {
+                conn: Arc::new(conn_deny),
+                preamble: StreamBindPreamble::new("deny-svc").unwrap(),
+                http_mode: true,
+            }),
+            None,
             |_| {},
         )
         .await
@@ -1813,18 +1803,16 @@ mod tests {
             let (send, recv) = cli_conn.open_bound_stream(&preamble).await.unwrap();
             let (client_side, splice_side) = tokio::io::duplex(256 * 1024);
             let (splice_read, splice_write) = tokio::io::split(splice_side);
-            let validated = ValidatedHttp1Request {
-                head: b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
-                    .to_vec(),
-                framing: Http1BodyFraming::ContentLength(1_048_576),
-                buffered_body: vec![b'X'; 256],
-            };
+            let mut prefix =
+                b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            prefix.extend(std::iter::repeat_n(b'X', 256));
             let splice_task = tokio::spawn(splice_quic_and_http1_stream(
                 send,
                 recv,
                 splice_read,
                 splice_write,
-                validated,
+                prefix,
                 CancellationToken::new(),
             ));
 
@@ -1950,18 +1938,51 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let dg = DialGuard::new();
 
+        struct StaticUnixOpener {
+            conn: Arc<StreamClientConnection>,
+            preamble: StreamBindPreamble,
+            http_mode: bool,
+        }
+        impl LocalStreamOpener for StaticUnixOpener {
+            fn is_http_mode(&self) -> bool {
+                self.http_mode
+            }
+            fn open_stream<'a>(&'a self, cancel: CancellationToken) -> LocalStreamOpenFuture<'a> {
+                Box::pin(async move {
+                    let direct_loss = self.conn.direct_loss_token();
+                    let bound = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return None,
+                        _ = direct_loss.cancelled() => return None,
+                        res = self.conn.open_bound_stream(&self.preamble) => res.ok()?,
+                    };
+                    Some(OpenedLocalForwardStream {
+                        send: bound.0,
+                        recv: bound.1,
+                        cancel: CancellationToken::new(),
+                        direct_loss_cancel: Some(direct_loss),
+                        _guard: Box::new(()),
+                    })
+                })
+            }
+        }
+
         let conn_ok = Arc::new(
             StreamClientConnection::connect(&cli_ep, &srv_addr, false)
                 .await
                 .unwrap(),
         );
         let sock_ok = dir.join("ok.sock");
-        let fwd_ok = StreamLocalForwarder::start_unix(
+        let fwd_ok = LocalBindForwarder::start_unix(
             &sock_ok,
             &dg,
-            true,
-            Arc::clone(&conn_ok),
-            StreamBindPreamble::new("ok-uds").unwrap(),
+            false,
+            Arc::new(StaticUnixOpener {
+                conn: Arc::clone(&conn_ok),
+                preamble: StreamBindPreamble::new("ok-uds").unwrap(),
+                http_mode: true,
+            }),
+            None,
         )
         .unwrap();
 
@@ -1997,12 +2018,16 @@ mod tests {
         fwd_ok.shutdown().await;
 
         let sock_deny = dir.join("deny.sock");
-        let fwd_deny = StreamLocalForwarder::start_unix(
+        let fwd_deny = LocalBindForwarder::start_unix(
             &sock_deny,
             &dg,
-            true,
-            Arc::clone(&conn_ok),
-            StreamBindPreamble::new("deny-uds").unwrap(),
+            false,
+            Arc::new(StaticUnixOpener {
+                conn: Arc::clone(&conn_ok),
+                preamble: StreamBindPreamble::new("deny-uds").unwrap(),
+                http_mode: true,
+            }),
+            None,
         )
         .unwrap();
         {

@@ -1,16 +1,40 @@
-//! Explicit `--http` HTTP/1.1 request head validator, framing parser, and single-request
-//! QUIC stream splicer for client-side `ALPN_STREAM` forwarders (`#5644`, `Sec P1-4`).
+//! Explicit `--http` HTTP/1.1 pre-validation and single-request `hyper` HTTP/1.1 bridge
+//! for client-side `ALPN_STREAM` forwarders (`#5644`, `Sec P1-4`).
+//!
+//! All anti-smuggling, header-bound, loopback `Host`, `Origin`, and `Sec-Fetch-Site` checks
+//! run via [`hogman_net::stream_http`] strictly BEFORE dialing the remote peer or handing bytes
+//! to `hyper`. Once validated, `hyper::server::conn::http1` (`.keep_alive(false)`) paired with
+//! `hyper::client::conn::http1` forwards the single request over the bound QUIC bi-stream,
+//! unconditionally half-closing client->remote (`send.finish()`) after the request body ends
+//! while draining any early error response (including `413` + `STOP_SENDING`) to EOF.
 
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
+use hogman_net::stream_http::{
+    DEFAULT_MAX_HTTP1_HEADERS, Http1HeadError, Http1PrevalidateOutcome, Http1PrevalidatePolicy,
+    PrefixedIo, read_and_prevalidate_http1_head,
+};
+use http::header::{self, HeaderValue};
+use http::{Request, Response, StatusCode, Version};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh::endpoint::{RecvStream, SendStream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use super::{ResetSendOnAbort, SPLICE_BUF_BYTES, StopRecvOnAbort, is_write_stopped_io_err};
+use super::{ResetSendOnAbort, StopRecvOnAbort, is_write_stopped_io_err};
+
+pub use hogman_net::stream_http::HttpHostPolicy;
 
 /// Maximum HTTP/1.1 request head size (including `\r\n\r\n`) accepted in `--http` mode (`16 KiB`).
 pub const MAX_HTTP_MODE_HEAD_BYTES: usize = 16 * 1024;
@@ -19,16 +43,10 @@ pub const MAX_HTTP_MODE_HEAD_BYTES: usize = 16 * 1024;
 pub const HTTP_MODE_HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum number of HTTP/1.1 request headers accepted in `--http` mode (`100`).
-pub const MAX_HTTP_MODE_HEADERS: usize = 100;
+pub const MAX_HTTP_MODE_HEADERS: usize = DEFAULT_MAX_HTTP1_HEADERS;
 
 /// Bounded per-read idle timeout while forwarding an HTTP/1.1 request body in `--http` mode (`30 s`).
 pub const HTTP_MODE_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Maximum HTTP/1.1 chunk-size line length (including `\r\n`) accepted in `--http` mode (`4 KiB`).
-pub const MAX_HTTP_CHUNK_LINE_BYTES: usize = 4 * 1024;
-
-/// Maximum total HTTP/1.1 chunked trailer section size (including final `\r\n`) in `--http` mode (`16 KiB`).
-pub const MAX_HTTP_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
 
 pub(crate) const HTTP_400_BAD_REQUEST_RESPONSE: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
@@ -39,45 +57,14 @@ pub(crate) const HTTP_403_FORBIDDEN_RESPONSE: &[u8] =
 pub(crate) const HTTP_503_SERVICE_UNAVAILABLE_RESPONSE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
-/// Declared HTTP/1.1 request body framing parsed during `--http` head validation (`#5644`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Http1BodyFraming {
-    /// Neither `Content-Length` nor `Transfer-Encoding` present (0-byte request body).
-    Empty,
-    /// Unambiguous `Content-Length: N` body length.
-    ContentLength(u64),
-    /// Single `Transfer-Encoding: chunked` body (no `Content-Length`).
-    Chunked,
-}
+type ClientBridgeBody = BoxBody<Bytes, io::Error>;
 
-/// Validated HTTP/1.1 request head together with its declared body framing and any body bytes
-/// already read past `\r\n\r\n` from the local TCP socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedHttp1Request {
-    /// Hardened HTTP/1.1 request head ending with `Connection: close\r\n\r\n`.
-    pub head: Vec<u8>,
-    /// Declared body framing used to enforce unconditional single-request client→remote half-close.
-    pub framing: Http1BodyFraming,
-    /// Trailing bytes already read past `\r\n\r\n` belonging to this request's body (empty for
-    /// [`Http1BodyFraming::Empty`] / [`Http1BodyFraming::ContentLength(0)`], and clamped to at most
-    /// `N` bytes for [`Http1BodyFraming::ContentLength(N)`] so pipelined requests are discarded).
-    pub buffered_body: Vec<u8>,
-}
-
-/// Rejection category returned by `--http` request head validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpHeadReject {
-    /// Ambiguous or malformed HTTP/1.1 request framing (`400 Bad Request`).
-    BadRequest(&'static str),
-    /// Security policy violation (`Host`, `Origin`, `Sec-Fetch-Site`, method, header syntax; `403 Forbidden`).
-    Forbidden(&'static str),
-}
-
-/// Outcome of reading and validating an HTTP/1.1 request head in explicit `--http` mode.
+/// Outcome of reading and pre-validating an HTTP/1.1 request head in explicit `--http` mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpHeadInspectOutcome {
-    /// Request head passed strict `Host` / `Origin` / `Sec-Fetch-Site` and framing validation.
-    Allowed(ValidatedHttp1Request),
+    /// Request head passed strict `Host` / `Origin` / `Sec-Fetch-Site` and anti-smuggling checks;
+    /// carries the raw prefetched bytes (`head + \r\n\r\n + any body prefix`) to replay into `hyper`.
+    Allowed(Vec<u8>),
     /// Client closed cleanly before sending any bytes.
     EmptyEof,
     /// Request failed HTTP/1.1 framing validation (`400 Bad Request`) without dialing remote.
@@ -86,581 +73,206 @@ pub enum HttpHeadInspectOutcome {
     Forbidden(&'static str),
 }
 
-fn is_http_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// `Host` header authority policy enforced in explicit `--http` mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpHostPolicy {
-    /// Loopback TCP forwarder bound to a specific port (`127.0.0.1:<port>`, `[::1]:<port>`,
-    /// `localhost:<port>`).
-    LoopbackPort(u16),
-    /// Local Unix socket forwarder restricting `Host` strictly to loopback/localhost authority
-    /// (`localhost`, `127.0.0.1`, `[::1]`, with optional `:1..=65535`).
-    UnixSocket,
-}
-
-impl HttpHostPolicy {
-    /// Returns `true` iff `val` satisfies this `Host` authority policy.
-    pub fn is_allowed_host(self, val: &str) -> bool {
-        if !val.is_ascii() {
-            return false;
-        }
-        let lower = val.to_ascii_lowercase();
-        match self {
-            Self::LoopbackPort(bound_port) => {
-                let expected_v4 = format!("127.0.0.1:{bound_port}");
-                let expected_v6 = format!("[::1]:{bound_port}");
-                let expected_lh = format!("localhost:{bound_port}");
-                lower == expected_v4 || lower == expected_v6 || lower == expected_lh
-            }
-            Self::UnixSocket => is_allowed_unix_socket_host_header(&lower),
-        }
-    }
-}
-
-fn is_valid_strict_port(raw_port: &str) -> bool {
-    !raw_port.is_empty()
-        && raw_port.len() <= 5
-        && !raw_port.starts_with('0')
-        && raw_port.bytes().all(|b| b.is_ascii_digit())
-        && raw_port.parse::<u16>().is_ok_and(|p| p >= 1)
-}
-
-fn is_allowed_unix_socket_host_header(lower_ascii: &str) -> bool {
-    for base in ["localhost", "127.0.0.1", "[::1]"] {
-        if lower_ascii == base {
-            return true;
-        }
-        if let Some(rest) = lower_ascii.strip_prefix(base)
-            && let Some(port) = rest.strip_prefix(':')
-        {
-            return is_valid_strict_port(port);
-        }
-    }
-    false
-}
-
-/// Strictly validates a raw HTTP/1.1 request head (`head_without_terminator`, without trailing
-/// `\r\n\r\n`) against explicit `--http` browser CSRF, DNS-rebinding, and request-smuggling
-/// rules, returning `(hardened_head, body_framing)`.
-///
-/// Aligned with `stream_host_http.rs`: requires origin-form `target.starts_with('/')`, strictly
-/// ASCII bytes (`< 0x7F`), rejects `Upgrade` / `Connection: upgrade`, caps headers at `100`,
-/// rejects ambiguous `Transfer-Encoding` + `Content-Length` dual headers, duplicate conflicting
-/// `Content-Length` headers, and any `Transfer-Encoding` other than a single `chunked` coding
-/// fail-closed before dialing the remote peer (`#5644`, `Sec P1-4`).
-pub fn validate_http1_request_head(
-    head_without_terminator: &[u8],
-    host_policy: HttpHostPolicy,
-) -> Result<(Vec<u8>, Http1BodyFraming), HttpHeadReject> {
-    if head_without_terminator.is_empty() {
-        return Err(HttpHeadReject::Forbidden("empty HTTP request head"));
-    }
-    if head_without_terminator.contains(&0) {
-        return Err(HttpHeadReject::Forbidden("NUL byte in HTTP request head"));
-    }
-    if head_without_terminator.iter().any(|&b| b >= 0x7F) {
-        return Err(HttpHeadReject::Forbidden(
-            "non-ASCII or DEL byte in HTTP request head",
-        ));
-    }
-    let head_str = std::str::from_utf8(head_without_terminator)
-        .map_err(|_| HttpHeadReject::Forbidden("non-UTF-8 HTTP request head"))?;
-
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or(HttpHeadReject::Forbidden("missing HTTP request line"))?;
-    if request_line.contains('\r') || request_line.contains('\n') {
-        return Err(HttpHeadReject::Forbidden(
-            "bare CR/LF in HTTP request line",
-        ));
-    }
-
-    let mut req_parts = request_line.split(' ');
-    let method = req_parts
-        .next()
-        .ok_or(HttpHeadReject::Forbidden("missing HTTP method"))?;
-    let target = req_parts
-        .next()
-        .ok_or(HttpHeadReject::Forbidden("missing HTTP target"))?;
-    let version = req_parts
-        .next()
-        .ok_or(HttpHeadReject::Forbidden("missing HTTP version"))?;
-    if req_parts.next().is_some() {
-        return Err(HttpHeadReject::Forbidden("malformed HTTP request line"));
-    }
-    if method.is_empty()
-        || !method.bytes().all(is_http_tchar)
-        || method == "PRI"
-        || method == "CONNECT"
-    {
-        return Err(HttpHeadReject::Forbidden(
-            "forbidden or invalid HTTP method",
-        ));
-    }
-    // Require strict origin-form request target starting with '/' (blocks absolute-form
-    // `http://...`, authority-form, and asterisk-form `*` Host bypasses).
-    if !target.starts_with('/') || target.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
-        return Err(HttpHeadReject::Forbidden("invalid HTTP request target"));
-    }
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(HttpHeadReject::Forbidden("unsupported HTTP version"));
-    }
-
-    let mut header_count: usize = 0;
-    let mut host_count: usize = 0;
-    let mut sec_fetch_site_count: usize = 0;
-    let mut content_length: Option<u64> = None;
-    let mut transfer_encoding_count: usize = 0;
-    let mut kept_headers: Vec<&str> = Vec::new();
-
-    for line in lines {
-        header_count = header_count.saturating_add(1);
-        if header_count > MAX_HTTP_MODE_HEADERS {
-            return Err(HttpHeadReject::BadRequest("too many HTTP headers"));
-        }
-        if line.is_empty() {
-            return Err(HttpHeadReject::Forbidden("empty line inside HTTP headers"));
-        }
-        if line.contains('\r') || line.contains('\n') {
-            return Err(HttpHeadReject::Forbidden(
-                "bare CR/LF in HTTP header line",
-            ));
-        }
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return Err(HttpHeadReject::Forbidden(
-                "obs-fold header continuation is forbidden",
-            ));
-        }
-        let Some((name, raw_val)) = line.split_once(':') else {
-            return Err(HttpHeadReject::Forbidden("malformed HTTP header line"));
-        };
-        if name.is_empty() || !name.bytes().all(is_http_tchar) {
-            return Err(HttpHeadReject::Forbidden("invalid HTTP header name"));
-        }
-        let val = raw_val.trim_matches([' ', '\t']);
-        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b >= 0x7F) {
-            return Err(HttpHeadReject::Forbidden(
-                "control or non-ASCII character in HTTP header value",
-            ));
-        }
-
-        if name.eq_ignore_ascii_case("host") {
-            host_count = host_count.saturating_add(1);
-            if host_count > 1 {
-                return Err(HttpHeadReject::Forbidden("duplicate Host header"));
-            }
-            if !host_policy.is_allowed_host(val) {
-                return Err(HttpHeadReject::Forbidden(
-                    "Host header does not match allowed loopback authority",
-                ));
-            }
-        } else if name.eq_ignore_ascii_case("upgrade") {
-            return Err(HttpHeadReject::Forbidden("Upgrade header is forbidden"));
-        } else if name.eq_ignore_ascii_case("origin") {
-            return Err(HttpHeadReject::Forbidden("Origin header is forbidden"));
-        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
-            sec_fetch_site_count = sec_fetch_site_count.saturating_add(1);
-            if sec_fetch_site_count > 1 {
-                return Err(HttpHeadReject::Forbidden(
-                    "duplicate Sec-Fetch-Site header",
-                ));
-            }
-            if !val.eq_ignore_ascii_case("none") {
-                return Err(HttpHeadReject::Forbidden(
-                    "Sec-Fetch-Site must be absent or none",
-                ));
-            }
-        } else if name.eq_ignore_ascii_case("content-length") {
-            for part in val.split(',') {
-                let item = part.trim_matches([' ', '\t']);
-                if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(HttpHeadReject::BadRequest("invalid Content-Length header"));
-                }
-                let parsed = item
-                    .parse::<u64>()
-                    .map_err(|_| HttpHeadReject::BadRequest("Content-Length overflow"))?;
-                match content_length {
-                    None => content_length = Some(parsed),
-                    Some(prev) if prev == parsed => {}
-                    Some(_) => {
-                        return Err(HttpHeadReject::BadRequest(
-                            "conflicting duplicate Content-Length headers",
-                        ));
-                    }
-                }
-            }
-            // Re-emitted below as a single canonical `Content-Length` header.
-            continue;
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if version != "HTTP/1.1" {
-                return Err(HttpHeadReject::BadRequest(
-                    "Transfer-Encoding is only valid in HTTP/1.1",
-                ));
-            }
-            transfer_encoding_count = transfer_encoding_count.saturating_add(1);
-            if transfer_encoding_count > 1 {
-                return Err(HttpHeadReject::BadRequest(
-                    "duplicate Transfer-Encoding header is forbidden",
-                ));
-            }
-            if !val.eq_ignore_ascii_case("chunked") {
-                return Err(HttpHeadReject::BadRequest(
-                    "unsupported Transfer-Encoding (only single chunked is allowed)",
-                ));
-            }
-            // Re-emitted below as a single canonical `Transfer-Encoding: chunked` header.
-            continue;
-        } else if name.eq_ignore_ascii_case("connection") {
-            if val
-                .split(',')
-                .any(|tok| tok.trim_matches([' ', '\t']).eq_ignore_ascii_case("upgrade"))
-            {
-                return Err(HttpHeadReject::Forbidden(
-                    "Connection: upgrade is forbidden",
-                ));
-            }
-            // Replaced with unconditional `Connection: close` below to reinforce single-request
-            // framing alongside the unconditional client→remote QUIC FIN half-close.
-            continue;
-        } else if name.eq_ignore_ascii_case("keep-alive")
-            || name.eq_ignore_ascii_case("proxy-connection")
-        {
-            // Replaced with unconditional `Connection: close` below to reinforce single-request
-            // framing alongside the unconditional client→remote QUIC FIN half-close.
-            continue;
-        }
-
-        kept_headers.push(line);
-    }
-
-    if host_count != 1 {
-        return Err(HttpHeadReject::Forbidden("missing Host header"));
-    }
-    if transfer_encoding_count > 0 && content_length.is_some() {
-        return Err(HttpHeadReject::BadRequest(
-            "ambiguous Transfer-Encoding and Content-Length headers",
-        ));
-    }
-
-    let framing = if transfer_encoding_count == 1 {
-        Http1BodyFraming::Chunked
-    } else if let Some(n) = content_length {
-        Http1BodyFraming::ContentLength(n)
-    } else {
-        Http1BodyFraming::Empty
-    };
-
-    let mut out = Vec::with_capacity(head_without_terminator.len() + 64);
-    out.extend_from_slice(request_line.as_bytes());
-    out.extend_from_slice(b"\r\n");
-    for hdr in kept_headers {
-        out.extend_from_slice(hdr.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    match framing {
-        Http1BodyFraming::Chunked => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
-        Http1BodyFraming::ContentLength(n) => {
-            out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes());
-        }
-        Http1BodyFraming::Empty => {}
-    }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    Ok((out, framing))
-}
-
-fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// Reads up to [`MAX_HTTP_MODE_HEAD_BYTES`] (`16 KiB`) within `timeout` (`5 s`) and validates
-/// the HTTP/1.1 request head and declared body framing for explicit `--http` mode.
+/// Reads up to [`MAX_HTTP_MODE_HEAD_BYTES`] (`16 KiB`) within `timeout` (`5 s`) and runs
+/// [`hogman_net::stream_http::read_and_prevalidate_http1_head`] BEFORE dialing the remote peer.
 pub async fn read_and_validate_http1_head<R: AsyncRead + Unpin>(
     reader: &mut R,
     host_policy: HttpHostPolicy,
     timeout: Duration,
 ) -> HttpHeadInspectOutcome {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 4096];
-
-    loop {
-        if let Some(pos) = find_crlf_crlf(&buf) {
-            let head_end = pos + 4;
-            if head_end > MAX_HTTP_MODE_HEAD_BYTES {
-                return HttpHeadInspectOutcome::Forbidden("HTTP request head exceeds 16 KiB");
-            }
-            let head = &buf[..pos];
-            let trailing = &buf[head_end..];
-            return match validate_http1_request_head(head, host_policy) {
-                Ok((hardened, framing)) => {
-                    let buffered_body = match framing {
-                        Http1BodyFraming::Empty | Http1BodyFraming::ContentLength(0) => Vec::new(),
-                        Http1BodyFraming::ContentLength(n) => {
-                            let take = (trailing.len() as u64).min(n) as usize;
-                            trailing[..take].to_vec()
-                        }
-                        Http1BodyFraming::Chunked => trailing.to_vec(),
-                    };
-                    HttpHeadInspectOutcome::Allowed(ValidatedHttp1Request {
-                        head: hardened,
-                        framing,
-                        buffered_body,
-                    })
-                }
-                Err(HttpHeadReject::BadRequest(reason)) => {
-                    HttpHeadInspectOutcome::BadRequest(reason)
-                }
-                Err(HttpHeadReject::Forbidden(reason)) => HttpHeadInspectOutcome::Forbidden(reason),
-            };
+    let policy = Http1PrevalidatePolicy::client_forwarder(host_policy, MAX_HTTP_MODE_HEAD_BYTES);
+    let never = CancellationToken::new();
+    match read_and_prevalidate_http1_head(reader, &policy, timeout, &never).await {
+        Http1PrevalidateOutcome::Valid(raw_prefix) => HttpHeadInspectOutcome::Allowed(raw_prefix),
+        Http1PrevalidateOutcome::EmptyEof | Http1PrevalidateOutcome::Cancelled => {
+            HttpHeadInspectOutcome::EmptyEof
         }
-
-        if buf.len() >= MAX_HTTP_MODE_HEAD_BYTES {
-            return HttpHeadInspectOutcome::Forbidden("HTTP request head exceeds 16 KiB");
-        }
-
-        let max_read = (MAX_HTTP_MODE_HEAD_BYTES - buf.len()).min(tmp.len());
-        let read_res = tokio::time::timeout_at(deadline, reader.read(&mut tmp[..max_read])).await;
-        match read_res {
-            Ok(Ok(0)) => {
-                return if buf.is_empty() {
-                    HttpHeadInspectOutcome::EmptyEof
-                } else {
-                    HttpHeadInspectOutcome::Forbidden("truncated HTTP request head")
-                };
-            }
-            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
-            Ok(Err(_)) => return HttpHeadInspectOutcome::Forbidden("HTTP read error"),
-            Err(_) => return HttpHeadInspectOutcome::Forbidden("HTTP request head read timed out"),
-        }
+        Http1PrevalidateOutcome::Rejected(err) => match err {
+            Http1HeadError::BadFraming(reason) => HttpHeadInspectOutcome::BadRequest(reason),
+            Http1HeadError::TooManyHeaders => HttpHeadInspectOutcome::BadRequest(err.reason()),
+            Http1HeadError::HeadTooLarge
+            | Http1HeadError::HeadTimeout
+            | Http1HeadError::PayloadTooLarge
+            | Http1HeadError::PolicyRejected(_) => HttpHeadInspectOutcome::Forbidden(err.reason()),
+        },
     }
 }
 
-struct PrefixedReader<'a, R> {
-    buf: Vec<u8>,
-    pos: usize,
-    inner: &'a mut R,
-    read_timeout: Duration,
+/// Combines a split `(AsyncRead, AsyncWrite)` local socket half into a single `AsyncRead + AsyncWrite`.
+struct SplitIo<R, W> {
+    read: R,
+    write: W,
 }
 
-impl<'a, R: AsyncRead + Unpin> PrefixedReader<'a, R> {
-    fn new(buffered: Vec<u8>, inner: &'a mut R, read_timeout: Duration) -> Self {
+impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for SplitIo<R, W> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
+impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for SplitIo<R, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.write).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_shutdown(cx)
+    }
+}
+
+/// Adapter exposing an `iroh` QUIC `(SendStream, RecvStream)` bi-stream as `AsyncRead + AsyncWrite`
+/// for `hyper::client::conn::http1`:
+/// - On cancellation, marks `abort_flag` so dropping resets `send` and stops `recv`.
+/// - Calls `send.finish()` on flush as soon as the single request body finishes (`#5644`).
+/// - Absorbs remote `STOP_SENDING` cleanly on write so early responses (e.g. `413 Payload Too Large`)
+///   still drain completely to EOF without truncating the response or hanging.
+struct QuicBiStreamIo {
+    send_guard: ResetSendOnAbort,
+    recv_guard: StopRecvOnAbort,
+    abort_flag: Arc<AtomicBool>,
+    finish_send_on_flush: Arc<AtomicBool>,
+    send_stopped: Arc<AtomicBool>,
+    wrote_any: bool,
+    send_finished: bool,
+    cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl QuicBiStreamIo {
+    fn new(
+        send: SendStream,
+        recv: RecvStream,
+        abort_flag: Arc<AtomicBool>,
+        finish_send_on_flush: Arc<AtomicBool>,
+        send_stopped: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    ) -> Self {
         Self {
-            buf: buffered,
-            pos: 0,
-            inner,
-            read_timeout,
+            send_guard: ResetSendOnAbort {
+                send,
+                abort_flag: Arc::clone(&abort_flag),
+            },
+            recv_guard: StopRecvOnAbort {
+                recv,
+                abort_flag: Arc::clone(&abort_flag),
+            },
+            abort_flag,
+            finish_send_on_flush,
+            send_stopped,
+            wrote_any: false,
+            send_finished: false,
+            cancel_fut: Box::pin(cancel.cancelled_owned()),
         }
-    }
-
-    async fn read_inner_bounded(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        tokio::time::timeout(self.read_timeout, self.inner.read(dst))
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "HTTP/1.1 request body read timed out",
-                )
-            })?
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        } else if self.pos >= 4096 {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
-        }
-    }
-
-    /// Reads one CRLF-terminated line (returning the bytes before `\r\n` and the total wire
-    /// length including `\r\n`), rejecting lines longer than `max_wire_bytes`, premature EOF,
-    /// bare LF, bare CR, or NUL bytes.
-    async fn read_crlf_line(&mut self, max_wire_bytes: usize) -> io::Result<(Vec<u8>, usize)> {
-        if max_wire_bytes < 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTP/1.1 chunk framing exceeded maximum line/trailer size",
-            ));
-        }
-
-        let mut tmp = [0u8; 4096];
-        loop {
-            let unconsumed = self.buf.len() - self.pos;
-            let search_len = unconsumed.min(max_wire_bytes);
-            if let Some(rel_lf) = self.buf[self.pos..self.pos + search_len]
-                .iter()
-                .position(|&b| b == b'\n')
-            {
-                if rel_lf == 0 || self.buf[self.pos + rel_lf - 1] != b'\r' {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bare LF in HTTP/1.1 chunked framing",
-                    ));
-                }
-                let line = self.buf[self.pos..self.pos + rel_lf - 1].to_vec();
-                if line.contains(&b'\r') || line.contains(&0) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bare CR or NUL in HTTP/1.1 chunked framing",
-                    ));
-                }
-                let wire_len = rel_lf + 1;
-                self.pos += wire_len;
-                self.compact_if_needed();
-                return Ok((line, wire_len));
-            }
-
-            if unconsumed >= max_wire_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP/1.1 chunk framing exceeded maximum line/trailer size",
-                ));
-            }
-
-            let to_read = (max_wire_bytes - unconsumed).min(tmp.len());
-            let n = self.read_inner_bounded(&mut tmp[..to_read]).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF inside HTTP/1.1 chunked framing",
-                ));
-            }
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-    }
-
-    async fn read_exact_2(&mut self) -> io::Result<[u8; 2]> {
-        let mut out = [0u8; 2];
-        let mut filled = 0;
-        if self.pos < self.buf.len() {
-            let take = (2 - filled).min(self.buf.len() - self.pos);
-            out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
-            self.pos += take;
-            filled += take;
-            self.compact_if_needed();
-        }
-        while filled < 2 {
-            let n = self.read_inner_bounded(&mut out[filled..]).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading HTTP/1.1 chunk CRLF terminator",
-                ));
-            }
-            filled += n;
-        }
-        Ok(out)
-    }
-
-    async fn copy_exact<W: AsyncWrite + Unpin>(
-        &mut self,
-        mut remaining: u64,
-        writer: &mut W,
-    ) -> io::Result<()> {
-        if remaining > 0 && self.pos < self.buf.len() {
-            let avail = self.buf.len() - self.pos;
-            let take = remaining.min(avail as u64) as usize;
-            writer
-                .write_all(&self.buf[self.pos..self.pos + take])
-                .await?;
-            self.pos += take;
-            remaining -= take as u64;
-            self.compact_if_needed();
-        }
-        if remaining > 0 {
-            let mut scratch = vec![0u8; SPLICE_BUF_BYTES];
-            while remaining > 0 {
-                let to_read = remaining.min(scratch.len() as u64) as usize;
-                let n = self.read_inner_bounded(&mut scratch[..to_read]).await?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "unexpected EOF while reading declared HTTP/1.1 request body",
-                    ));
-                }
-                writer.write_all(&scratch[..n]).await?;
-                remaining -= n as u64;
-            }
-        }
-        Ok(())
     }
 }
 
-fn parse_chunk_size_line(line: &[u8]) -> io::Result<u64> {
-    let line_str = std::str::from_utf8(line)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 chunk size line"))?;
-    let size_part = match line_str.split_once(';') {
-        Some((before_ext, ext)) => {
-            if ext
-                .bytes()
-                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "control character in HTTP/1.1 chunk extension",
-                ));
-            }
-            before_ext.trim_end_matches([' ', '\t'])
+impl AsyncRead for QuicBiStreamIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.cancel_fut.as_mut().poll(cx).is_ready() {
+            self.abort_flag.store(true, Ordering::Release);
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "QUIC HTTP/1.1 bridge cancelled",
+            )));
         }
-        None => line_str,
-    };
-    if size_part.is_empty()
-        || size_part.len() > 32
-        || !size_part.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed HTTP/1.1 chunk size",
-        ));
+        Pin::new(&mut self.recv_guard.recv).poll_read(cx, buf)
     }
-    u64::from_str_radix(size_part, 16)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "HTTP/1.1 chunk size overflow"))
 }
 
-fn validate_chunk_trailer_line(line: &[u8]) -> io::Result<()> {
-    let line_str = std::str::from_utf8(line)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 chunk trailer line"))?;
-    if line_str.starts_with(' ') || line_str.starts_with('\t') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "obs-fold continuation in HTTP/1.1 chunk trailer is forbidden",
-        ));
+impl AsyncWrite for QuicBiStreamIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.cancel_fut.as_mut().poll(cx).is_ready() {
+            self.abort_flag.store(true, Ordering::Release);
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "QUIC HTTP/1.1 bridge cancelled",
+            )));
+        }
+        if self.send_stopped.load(Ordering::Acquire) || self.send_finished {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        match tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.send_guard.send), cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.wrote_any = true;
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) if is_write_stopped_io_err(&err) => {
+                // Remote sent STOP_SENDING (e.g. early 413/400/502). Signal the request body
+                // wrapper to end cleanly so `hyper::client` can drain the complete response!
+                self.send_stopped.store(true, Ordering::Release);
+                Poll::Ready(Ok(buf.len()))
+            }
+            Poll::Ready(Err(err)) => {
+                self.abort_flag.store(true, Ordering::Release);
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
-    let Some((name, raw_val)) = line_str.split_once(':') else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed HTTP/1.1 chunk trailer line",
-        ));
-    };
-    if name.is_empty() || !name.bytes().all(is_http_tchar) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid HTTP/1.1 chunk trailer header name",
-        ));
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.cancel_fut.as_mut().poll(cx).is_ready() {
+            self.abort_flag.store(true, Ordering::Release);
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "QUIC HTTP/1.1 bridge cancelled",
+            )));
+        }
+        if self.send_stopped.load(Ordering::Acquire) || self.send_finished {
+            return Poll::Ready(Ok(()));
+        }
+        match Pin::new(&mut self.send_guard.send).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                if self.wrote_any && self.finish_send_on_flush.load(Ordering::Acquire) {
+                    let _ = self.send_guard.send.finish();
+                    self.send_finished = true;
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) if is_write_stopped_io_err(&err) => {
+                self.send_stopped.store(true, Ordering::Release);
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => {
+                self.abort_flag.store(true, Ordering::Release);
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
-    if name.eq_ignore_ascii_case("host")
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.send_finished && !self.send_stopped.load(Ordering::Acquire) {
+            let _ = self.send_guard.send.finish();
+            self.send_finished = true;
+        }
+        Pin::new(&mut self.send_guard.send).poll_shutdown(cx)
+    }
+}
+
+fn is_forbidden_chunk_trailer_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
         || name.eq_ignore_ascii_case("transfer-encoding")
         || name.eq_ignore_ascii_case("content-length")
         || name.eq_ignore_ascii_case("connection")
@@ -668,214 +280,480 @@ fn validate_chunk_trailer_line(line: &[u8]) -> io::Result<()> {
         || name.eq_ignore_ascii_case("proxy-connection")
         || name.eq_ignore_ascii_case("origin")
         || name.eq_ignore_ascii_case("sec-fetch-site")
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "forbidden framing/security header in HTTP/1.1 chunk trailer",
-        ));
-    }
-    let val = raw_val.trim_matches([' ', '\t']);
-    if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "control character in HTTP/1.1 chunk trailer value",
-        ));
-    }
-    Ok(())
 }
 
-/// Forwards a single validated HTTP/1.1 request (head + exact declared body framing) to `writer`,
-/// stopping strictly at the end of the declared body so any pipelined trailing bytes are ignored,
-/// enforcing [`HTTP_MODE_BODY_READ_TIMEOUT`] per body read to prevent body slowloris (`Sec P1-4`).
-pub async fn forward_http1_request<R, W>(
-    writer: &mut W,
-    local_read: &mut R,
-    validated: ValidatedHttp1Request,
-) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    forward_http1_request_with_timeout(writer, local_read, validated, HTTP_MODE_BODY_READ_TIMEOUT)
-        .await
+/// Request body adapter enforcing:
+/// - Per-read idle timeout (`Sec P1-4` body slowloris defense)
+/// - Forbidden trailer rejection (`Host`, `Content-Length`, `Transfer-Encoding`, etc.) + trailer drop
+/// - Immediate half-close signaling (`finish_send_on_flush`) once the declared request body ends
+/// - Clean early termination when remote sends `STOP_SENDING`.
+struct BoundedTimeoutRequestBody {
+    inner: Incoming,
+    read_timeout: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    finish_send_on_flush: Arc<AtomicBool>,
+    send_stopped: Arc<AtomicBool>,
+    cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
-/// Like [`forward_http1_request`], with an explicit per-read body idle timeout (useful in tests).
-pub async fn forward_http1_request_with_timeout<R, W>(
-    writer: &mut W,
-    local_read: &mut R,
-    validated: ValidatedHttp1Request,
-    body_read_timeout: Duration,
-) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    writer.write_all(&validated.head).await?;
+impl Body for BoundedTimeoutRequestBody {
+    type Data = Bytes;
+    type Error = io::Error;
 
-    match validated.framing {
-        Http1BodyFraming::Empty | Http1BodyFraming::ContentLength(0) => Ok(()),
-        Http1BodyFraming::ContentLength(len) => {
-            let mut reader =
-                PrefixedReader::new(validated.buffered_body, local_read, body_read_timeout);
-            reader.copy_exact(len, writer).await
-        }
-        Http1BodyFraming::Chunked => {
-            let mut reader =
-                PrefixedReader::new(validated.buffered_body, local_read, body_read_timeout);
-            loop {
-                let (size_line, _) = reader.read_crlf_line(MAX_HTTP_CHUNK_LINE_BYTES).await?;
-                let chunk_size = parse_chunk_size_line(&size_line)?;
-                if chunk_size == 0 {
-                    writer.write_all(b"0\r\n").await?;
-                    let mut remaining_trailer_budget = MAX_HTTP_CHUNK_TRAILER_BYTES;
-                    loop {
-                        let (trailer_line, wire_len) =
-                            reader.read_crlf_line(remaining_trailer_budget).await?;
-                        remaining_trailer_budget =
-                            remaining_trailer_budget.saturating_sub(wire_len);
-                        if trailer_line.is_empty() {
-                            writer.write_all(b"\r\n").await?;
-                            return Ok(());
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        loop {
+            if self.cancel_fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "HTTP/1.1 request body cancelled",
+                ))));
+            }
+            if self.send_stopped.load(Ordering::Acquire) {
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Ready(None) => {
+                    self.sleep = None;
+                    self.finish_send_on_flush.store(true, Ordering::Release);
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    self.sleep = None;
+                    if let Some(trailers) = frame.trailers_ref() {
+                        for name in trailers.keys() {
+                            if is_forbidden_chunk_trailer_name(name.as_str()) {
+                                return Poll::Ready(Some(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "forbidden framing/security header in HTTP/1.1 chunk trailer",
+                                ))));
+                            }
                         }
-                        validate_chunk_trailer_line(&trailer_line)?;
-                        writer.write_all(&trailer_line).await?;
-                        writer.write_all(b"\r\n").await?;
+                        // Drop non-forbidden trailers rather than forwarding them upstream.
+                        continue;
                     }
+                    if self.inner.is_end_stream() {
+                        self.finish_send_on_flush.store(true, Ordering::Release);
+                    }
+                    return Poll::Ready(Some(Ok(frame)));
                 }
-
-                let header = format!("{chunk_size:x}\r\n");
-                writer.write_all(header.as_bytes()).await?;
-                reader.copy_exact(chunk_size, writer).await?;
-                let crlf = reader.read_exact_2().await?;
-                if &crlf != b"\r\n" {
-                    return Err(io::Error::new(
+                Poll::Ready(Some(Err(err))) => {
+                    self.sleep = None;
+                    return Poll::Ready(Some(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "missing CRLF after HTTP/1.1 chunk payload",
-                    ));
+                        err.to_string(),
+                    ))));
                 }
-                writer.write_all(b"\r\n").await?;
+                Poll::Pending => {
+                    let timeout = self.read_timeout;
+                    let sleep = self
+                        .sleep
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP/1.1 request body read timed out",
+                        ))));
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }
+
+    fn is_end_stream(&self) -> bool {
+        let ended = self.inner.is_end_stream() || self.send_stopped.load(Ordering::Acquire);
+        if ended {
+            self.finish_send_on_flush.store(true, Ordering::Release);
+        }
+        ended
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
-/// Splices a single validated `--http` HTTP/1.1 request over a bound `ALPN_STREAM` QUIC bi-stream,
-/// unconditionally half-closing client→remote (`send.finish()`) immediately after the declared
-/// request body ends while continuing to stream the complete remote→client response to EOF (`#5644`).
+/// Response body adapter that drops the upstream `hyper::client` connection task on drop
+/// and wakes promptly on cancellation.
+struct CancellableUpstreamResponseBody {
+    inner: Incoming,
+    cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
+    conn_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for CancellableUpstreamResponseBody {
+    fn drop(&mut self) {
+        self.conn_abort.abort();
+    }
+}
+
+impl Body for CancellableUpstreamResponseBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.cancel_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "HTTP/1.1 response body cancelled",
+            ))));
+        }
+        Pin::new(&mut self.inner)
+            .poll_frame(cx)
+            .map_err(|err| io::Error::other(err.to_string()))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+fn empty_error_response(status: StatusCode) -> Response<ClientBridgeBody> {
+    let body: ClientBridgeBody = Full::new(Bytes::new())
+        .map_err(|never| match never {})
+        .boxed();
+    Response::builder()
+        .status(status)
+        .header(header::CONNECTION, "close")
+        .header(header::CONTENT_LENGTH, "0")
+        .body(body)
+        .expect("static error response")
+}
+
+/// Drives a single pre-validated HTTP/1.1 request between `local_io` (via
+/// `hyper::server::conn::http1` with `.keep_alive(false)`) and `upstream_io` (via
+/// `hyper::client::conn::http1`), enforcing `body_read_timeout` per body read and stripping
+/// hop-by-hop / keep-alive headers.
+async fn bridge_http1_streams_with_timeout<L, U>(
+    local_io: L,
+    upstream_io: U,
+    body_read_timeout: Duration,
+    finish_send_on_flush: Arc<AtomicBool>,
+    send_stopped: Arc<AtomicBool>,
+    cancel: CancellationToken,
+) -> Result<(), io::Error>
+where
+    L: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let upstream_slot = Arc::new(tokio::sync::Mutex::new(Some(upstream_io)));
+    let body_err_flag = Arc::new(AtomicBool::new(false));
+    let body_err_for_svc = Arc::clone(&body_err_flag);
+    let cancel_for_svc = cancel.clone();
+
+    let svc = service_fn(move |client_req: Request<Incoming>| {
+        let upstream_slot = Arc::clone(&upstream_slot);
+        let finish_send_on_flush = Arc::clone(&finish_send_on_flush);
+        let send_stopped = Arc::clone(&send_stopped);
+        let body_err_flag = Arc::clone(&body_err_for_svc);
+        let cancel = cancel_for_svc.clone();
+        async move {
+            let Some(upstream_io) = upstream_slot.lock().await.take() else {
+                return Ok::<Response<ClientBridgeBody>, io::Error>(empty_error_response(
+                    StatusCode::BAD_REQUEST,
+                ));
+            };
+
+            let (mut sender, conn) =
+                match hyper::client::conn::http1::Builder::new()
+                    .title_case_headers(true)
+                    .handshake(TokioIo::new(upstream_io))
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        return Ok(empty_error_response(StatusCode::SERVICE_UNAVAILABLE));
+                    }
+                };
+
+            let conn_cancel = cancel.clone();
+            let conn_task = tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => {}
+                    _ = conn => {}
+                }
+            });
+            let conn_abort = conn_task.abort_handle();
+
+            let method = client_req.method().clone();
+            let path_and_query = client_req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_owned())
+                .unwrap_or_else(|| "/".to_owned());
+
+            let mut up_headers = client_req.headers().clone();
+            up_headers.remove(header::CONNECTION);
+            up_headers.remove("keep-alive");
+            up_headers.remove("proxy-connection");
+            up_headers.remove(header::UPGRADE);
+            if up_headers.remove(header::TRANSFER_ENCODING).is_some() {
+                up_headers.insert(
+                    header::TRANSFER_ENCODING,
+                    HeaderValue::from_static("chunked"),
+                );
+            }
+            up_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+
+            let req_body = BoundedTimeoutRequestBody {
+                inner: client_req.into_body(),
+                read_timeout: body_read_timeout,
+                sleep: None,
+                finish_send_on_flush,
+                send_stopped,
+                cancel_fut: Box::pin(cancel.clone().cancelled_owned()),
+            };
+
+            let mut up_req_builder = Request::builder()
+                .method(method)
+                .uri(&path_and_query)
+                .version(Version::HTTP_11);
+            if let Some(h) = up_req_builder.headers_mut() {
+                *h = up_headers;
+            }
+            let up_req = match up_req_builder.body(req_body) {
+                Ok(r) => r,
+                Err(_) => {
+                    conn_abort.abort();
+                    return Ok(empty_error_response(StatusCode::BAD_REQUEST));
+                }
+            };
+
+            let up_resp = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    conn_abort.abort();
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
+                }
+                res = sender.send_request(up_req) => match res {
+                    Ok(r) => r,
+                    Err(err) => {
+                        conn_abort.abort();
+                        body_err_flag.store(true, Ordering::Release);
+                        return Err(io::Error::other(err.to_string()));
+                    }
+                },
+            };
+
+            let status = up_resp.status();
+            if status == StatusCode::SWITCHING_PROTOCOLS {
+                conn_abort.abort();
+                return Ok(empty_error_response(StatusCode::BAD_GATEWAY));
+            }
+
+            let mut resp_headers = up_resp.headers().clone();
+            resp_headers.remove(header::CONNECTION);
+            resp_headers.remove("keep-alive");
+            resp_headers.remove("proxy-connection");
+            resp_headers.remove(header::UPGRADE);
+            resp_headers.remove(header::TRANSFER_ENCODING);
+            resp_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+
+            let resp_body = CancellableUpstreamResponseBody {
+                inner: up_resp.into_body(),
+                cancel_fut: Box::pin(cancel.clone().cancelled_owned()),
+                conn_abort,
+            }
+            .boxed();
+
+            let mut resp_builder = Response::builder().status(status);
+            if let Some(h) = resp_builder.headers_mut() {
+                *h = resp_headers;
+            }
+            let resp = resp_builder
+                .body(resp_body)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok(resp)
+        }
+    });
+
+    // Strict single-request HTTP/1.1 local server: `.keep_alive(false)` guarantees pipelined
+    // second requests are never parsed or forwarded, and `.half_close(true)` accepts clients
+    // that half-close right after sending their request.
+    let server_conn = server_http1::Builder::new()
+        .keep_alive(false)
+        .half_close(true)
+        .auto_date_header(false)
+        .title_case_headers(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_MODE_HEAD_READ_TIMEOUT)
+        .max_buf_size(MAX_HTTP_MODE_HEAD_BYTES.max(16 * 1024))
+        .max_headers(MAX_HTTP_MODE_HEADERS)
+        .serve_connection(TokioIo::new(local_io), svc);
+
+    let res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled")),
+        res = server_conn => res.map_err(|e| io::Error::other(e.to_string())),
+    };
+    if body_err_flag.load(Ordering::Acquire) && res.is_ok() {
+        return Err(io::Error::other("upstream HTTP/1.1 request failed"));
+    }
+    res
+}
+
+/// Bridges a single pre-validated `--http` HTTP/1.1 request over a bound `ALPN_STREAM` QUIC
+/// bi-stream using `hyper::server::conn::http1` (`.keep_alive(false)`) and
+/// `hyper::client::conn::http1` (`#5644`, `Sec P1-4`).
 pub async fn splice_quic_and_http1_stream<R, W>(
     send: SendStream,
     recv: RecvStream,
-    mut local_read: R,
-    mut local_write: W,
-    validated: ValidatedHttp1Request,
+    local_read: R,
+    local_write: W,
+    prevalidated_prefix: Vec<u8>,
     cancel: CancellationToken,
 ) where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let abort_flag = Arc::new(AtomicBool::new(false));
-    let io_err_cancel = CancellationToken::new();
+    let finish_send_on_flush = Arc::new(AtomicBool::new(false));
+    let send_stopped = Arc::new(AtomicBool::new(false));
 
-    let mut send_guard = ResetSendOnAbort {
+    let local_io = PrefixedIo::new(
+        prevalidated_prefix,
+        SplitIo {
+            read: local_read,
+            write: local_write,
+        },
+    );
+    let quic_io = QuicBiStreamIo::new(
         send,
-        abort_flag: Arc::clone(&abort_flag),
-    };
-    let mut recv_guard = StopRecvOnAbort {
         recv,
-        abort_flag: Arc::clone(&abort_flag),
-    };
+        Arc::clone(&abort_flag),
+        Arc::clone(&finish_send_on_flush),
+        Arc::clone(&send_stopped),
+        cancel.clone(),
+    );
 
-    let io_err_a = io_err_cancel.clone();
-    let quic_to_local = async move {
-        let mut buf = vec![0u8; SPLICE_BUF_BYTES];
-        loop {
-            let read_res = tokio::select! {
-                biased;
-                _ = io_err_a.cancelled() => return,
-                res = recv_guard.recv.read(&mut buf) => res,
-            };
-            match read_res {
-                Ok(None) => {
-                    let _ = local_write.flush().await;
-                    let _ = local_write.shutdown().await;
-                    return;
-                }
-                Ok(Some(n)) => {
-                    if local_write.write_all(&buf[..n]).await.is_err() {
-                        io_err_a.cancel();
-                        return;
-                    }
-                    let _ = local_write.flush().await;
-                }
-                Err(_) => {
-                    io_err_a.cancel();
-                    return;
-                }
-            }
-        }
-    };
-
-    let io_err_b = io_err_cancel.clone();
-    let local_to_quic = async move {
-        let stopped = send_guard.send.stopped();
-        tokio::pin!(stopped);
-        let fwd_res = tokio::select! {
-            biased;
-            _ = io_err_b.cancelled() => return,
-            stop_res = &mut stopped => {
-                match stop_res {
-                    Ok(_) => {
-                        // Peer sent STOP_SENDING (e.g. early HTTP 413/400/401/502): exit cleanly
-                        // without cancelling io_err_b so quic_to_local drains the error response!
-                        return;
-                    }
-                    Err(_) => {
-                        io_err_b.cancel();
-                        return;
-                    }
-                }
-            }
-            res = forward_http1_request(&mut send_guard.send, &mut local_read, validated) => res,
-        };
-        match fwd_res {
-            Ok(()) => {
-                // Unconditionally half-close client→remote immediately after the declared
-                // HTTP/1.1 request body so keep-alive / pipelined 2nd requests can never reach
-                // the upstream server even if it ignores `Connection: close`.
-                let _ = send_guard.send.finish();
-            }
-            Err(err) if is_write_stopped_io_err(&err) => {
-                // Peer sent STOP_SENDING while writing request body; exit cleanly without
-                // cancelling io_err_b so quic_to_local drains the early HTTP error response.
-            }
-            Err(_) => {
-                io_err_b.cancel();
-            }
-        }
-    };
-
+    if bridge_http1_streams_with_timeout(
+        local_io,
+        quic_io,
+        HTTP_MODE_BODY_READ_TIMEOUT,
+        finish_send_on_flush,
+        send_stopped,
+        cancel,
+    )
+    .await
+    .is_err()
     {
-        let copy_both = async move {
-            tokio::join!(quic_to_local, local_to_quic);
-        };
-        tokio::pin!(copy_both);
-
-        let completed_cleanly = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => false,
-            _ = &mut copy_both => !io_err_cancel.is_cancelled(),
-        };
-
-        if !completed_cleanly {
-            abort_flag.store(true, Ordering::Release);
-        }
+        abort_flag.store(true, Ordering::Release);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+
+    /// Helper that runs a full single-request local->upstream `hyper` HTTP/1.1 bridge over
+    /// `tokio::io::duplex`, returning the exact bytes seen by upstream (until upstream EOF or
+    /// response completion).
+    async fn run_hyper_bridge_capture(
+        raw_client_wire: &[u8],
+        host_policy: HttpHostPolicy,
+        body_timeout: Duration,
+    ) -> Result<(String, String), io::Error> {
+        let (mut client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let (mut server_read, server_write) = tokio::io::split(server_side);
+        client_side.write_all(raw_client_wire).await.unwrap();
+        // Intentionally hold `client_side` open (do NOT close write half) to prove single-request
+        // half-close & zero pipelined 2nd-request leakage!
+
+        let prefix = match read_and_validate_http1_head(
+            &mut server_read,
+            host_policy,
+            Duration::from_secs(1),
+        )
+        .await
+        {
+            HttpHeadInspectOutcome::Allowed(p) => p,
+            other => panic!("expected Allowed, got {other:?}"),
+        };
+
+        let (upstream_bridge_end, mut upstream_peer_end) = tokio::io::duplex(64 * 1024);
+        let upstream_task = tokio::spawn(async move {
+            let mut req_bytes = Vec::new();
+            let mut tmp = [0u8; 4096];
+            // Read until request is complete (headers + body), then respond 200 OK and close.
+            loop {
+                let n = tokio::time::timeout(Duration::from_millis(200), upstream_peer_end.read(&mut tmp))
+                    .await;
+                match n {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(k)) => {
+                        req_bytes.extend_from_slice(&tmp[..k]);
+                        // Detect complete single request in our synthetic upstream responder.
+                        if let Some(pos) = hogman_net::stream_http::find_crlf_crlf(&req_bytes) {
+                            let head_str = String::from_utf8_lossy(&req_bytes[..pos]).to_ascii_lowercase();
+                            let body = &req_bytes[pos + 4..];
+                            let complete = if head_str.contains("transfer-encoding: chunked") {
+                                body.windows(5).any(|w| w == b"0\r\n\r\n")
+                            } else if let Some(cl_line) = head_str
+                                .lines()
+                                .find(|l| l.starts_with("content-length:"))
+                            {
+                                let cl: usize = cl_line
+                                    .split_once(':')
+                                    .unwrap()
+                                    .1
+                                    .trim()
+                                    .parse()
+                                    .unwrap();
+                                body.len() >= cl
+                            } else {
+                                true
+                            };
+                            if complete {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+            let _ = upstream_peer_end
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = upstream_peer_end.shutdown().await;
+            String::from_utf8_lossy(&req_bytes).into_owned()
+        });
+
+        let local_io = PrefixedIo::new(
+            prefix,
+            SplitIo {
+                read: server_read,
+                write: server_write,
+            },
+        );
+        let bridge_res = bridge_http1_streams_with_timeout(
+            local_io,
+            upstream_bridge_end,
+            body_timeout,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let mut resp_bytes = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), client_side.read_to_end(&mut resp_bytes)).await;
+        let captured_req = upstream_task.await.unwrap();
+        bridge_res?;
+        Ok((captured_req, String::from_utf8_lossy(&resp_bytes).into_owned()))
+    }
 
     #[tokio::test]
     async fn http_mode_validator_enforces_host_origin_sec_fetch_site_and_bounds() {
@@ -889,34 +767,26 @@ mod tests {
                 "POST /api/generate HTTP/1.1\r\nHost: LOCALHOST:{port}\r\nSec-Fetch-Site: NONE\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nBODY"
             ),
         ] {
-            let mut slice = valid.as_bytes();
-            let outcome = read_and_validate_http1_head(
-                &mut slice,
+            let (forwarded_req, resp) = run_hyper_bridge_capture(
+                valid.as_bytes(),
                 HttpHostPolicy::LoopbackPort(port),
                 Duration::from_secs(1),
             )
-            .await;
-            match outcome {
-                HttpHeadInspectOutcome::Allowed(validated) => {
-                    let s = String::from_utf8_lossy(&validated.head);
-                    assert!(
-                        s.contains("Connection: close\r\n\r\n"),
-                        "hardened head must enforce Connection: close: {s:?}"
-                    );
-                    assert!(
-                        !s.to_ascii_lowercase().contains("keep-alive"),
-                        "keep-alive must be stripped: {s:?}"
-                    );
-                    if valid.ends_with("BODY") {
-                        assert_eq!(validated.framing, Http1BodyFraming::ContentLength(4));
-                        assert_eq!(validated.buffered_body, b"BODY");
-                    } else {
-                        assert_eq!(validated.framing, Http1BodyFraming::Empty);
-                        assert!(validated.buffered_body.is_empty());
-                    }
-                }
-                other => panic!("expected Allowed for {valid:?}, got {other:?}"),
+            .await
+            .unwrap_or_else(|e| panic!("expected bridge success for {valid:?}, got {e}"));
+            let lower = forwarded_req.to_ascii_lowercase();
+            assert!(
+                lower.contains("connection: close\r\n"),
+                "hardened hyper request must enforce Connection: close: {forwarded_req:?}"
+            );
+            assert!(
+                !lower.contains("keep-alive"),
+                "keep-alive must be stripped: {forwarded_req:?}"
+            );
+            if valid.ends_with("BODY") {
+                assert!(forwarded_req.ends_with("BODY"), "req={forwarded_req:?}");
             }
+            assert!(resp.contains("200 OK") && resp.ends_with("ok"), "resp={resp:?}");
         }
 
         // Reject evil Host, wrong port, missing Host, duplicate Host, Origin,
@@ -991,7 +861,10 @@ mod tests {
             format!(
                 "POST /smuggle HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
             ),
-            // Duplicate conflicting Content-Length headers
+            // Duplicate identical or conflicting Content-Length headers
+            format!(
+                "POST /dup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+            ),
             format!(
                 "POST /dup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
             ),
@@ -1043,175 +916,81 @@ mod tests {
 
         // 1. GET with pipelined 2nd request in the SAME TCP write (client never closes write half).
         {
-            let (mut client_tx, mut client_rx) = tokio::io::duplex(4096);
-            client_tx
-                .write_all(
-                    format!(
-                        "GET /first HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n\
-                         GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-
-            let validated = match read_and_validate_http1_head(
-                &mut client_rx,
+            let wire = format!(
+                "GET /first HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n\
+                 GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            );
+            let (got, resp) = run_hyper_bridge_capture(
+                wire.as_bytes(),
                 HttpHostPolicy::LoopbackPort(port),
                 Duration::from_secs(1),
             )
             .await
-            {
-                HttpHeadInspectOutcome::Allowed(v) => v,
-                other => panic!("expected Allowed, got {other:?}"),
-            };
-            assert_eq!(validated.framing, Http1BodyFraming::Empty);
-            assert!(validated.buffered_body.is_empty());
-
-            let (mut upstream_tx, mut upstream_rx) = tokio::io::duplex(4096);
-            forward_http1_request(&mut upstream_tx, &mut client_rx, validated)
-                .await
-                .unwrap();
-            upstream_tx.shutdown().await.unwrap();
-
-            let mut received = Vec::new();
-            upstream_rx.read_to_end(&mut received).await.unwrap();
-            let got = String::from_utf8(received).unwrap();
-            assert_eq!(
-                got,
-                format!("GET /first HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
-            );
-            assert!(!got.contains("/evil"));
-            drop(client_tx);
+            .unwrap();
+            assert!(got.starts_with("GET /first HTTP/1.1\r\n"), "got={got:?}");
+            assert!(got.to_ascii_lowercase().contains("connection: close\r\n"));
+            assert!(!got.contains("/evil"), "pipelined 2nd request leaked: {got:?}");
+            assert!(resp.contains("200 OK"));
         }
 
-        // 2. POST with Content-Length (split across two writes) + pipelined 2nd request.
+        // 2. POST with Content-Length + pipelined 2nd request.
         {
-            let (mut client_tx, mut client_rx) = tokio::io::duplex(4096);
-            client_tx
-                .write_all(
-                    format!(
-                        "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 10\r\n\r\n1234"
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-
-            let validated = match read_and_validate_http1_head(
-                &mut client_rx,
+            let wire = format!(
+                "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 10\r\n\r\n\
+                 1234567890GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            );
+            let (got, resp) = run_hyper_bridge_capture(
+                wire.as_bytes(),
                 HttpHostPolicy::LoopbackPort(port),
                 Duration::from_secs(1),
             )
             .await
-            {
-                HttpHeadInspectOutcome::Allowed(v) => v,
-                other => panic!("expected Allowed, got {other:?}"),
-            };
-            assert_eq!(validated.framing, Http1BodyFraming::ContentLength(10));
-            assert_eq!(validated.buffered_body, b"1234");
-
-            client_tx
-                .write_all(
-                    format!(
-                        "567890GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-
-            let (mut upstream_tx, mut upstream_rx) = tokio::io::duplex(4096);
-            forward_http1_request(&mut upstream_tx, &mut client_rx, validated)
-                .await
-                .unwrap();
-            upstream_tx.shutdown().await.unwrap();
-
-            let mut received = Vec::new();
-            upstream_rx.read_to_end(&mut received).await.unwrap();
-            let got = String::from_utf8(received).unwrap();
-            assert_eq!(
-                got,
-                format!(
-                    "POST /submit HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 10\r\nConnection: close\r\n\r\n1234567890"
-                )
-            );
-            assert!(!got.contains("/evil"));
-            drop(client_tx);
+            .unwrap();
+            assert!(got.starts_with("POST /submit HTTP/1.1\r\n"), "got={got:?}");
+            assert!(got.ends_with("\r\n\r\n1234567890"), "got={got:?}");
+            assert!(!got.contains("/evil"), "pipelined 2nd request leaked: {got:?}");
+            assert!(resp.contains("200 OK"));
         }
 
         // 3. POST with Transfer-Encoding: chunked (multi-chunk + extension + pipelined 2nd request).
         {
-            let (mut client_tx, mut client_rx) = tokio::io::duplex(4096);
-            client_tx
-                .write_all(
-                    format!(
-                        "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: CHUNKED\r\n\r\n\
-                         5;ext=1\r\nhello\r\n6\r\n world\r\n0;done=1\r\n\r\n\
-                         GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-
-            let validated = match read_and_validate_http1_head(
-                &mut client_rx,
+            let wire = format!(
+                "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: CHUNKED\r\n\r\n\
+                 5;ext=1\r\nhello\r\n6\r\n world\r\n0;done=1\r\n\r\n\
+                 GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            );
+            let (got, resp) = run_hyper_bridge_capture(
+                wire.as_bytes(),
                 HttpHostPolicy::LoopbackPort(port),
                 Duration::from_secs(1),
             )
             .await
-            {
-                HttpHeadInspectOutcome::Allowed(v) => v,
-                other => panic!("expected Allowed, got {other:?}"),
-            };
-            assert_eq!(validated.framing, Http1BodyFraming::Chunked);
-
-            let (mut upstream_tx, mut upstream_rx) = tokio::io::duplex(4096);
-            forward_http1_request(&mut upstream_tx, &mut client_rx, validated)
-                .await
-                .unwrap();
-            upstream_tx.shutdown().await.unwrap();
-
-            let mut received = Vec::new();
-            upstream_rx.read_to_end(&mut received).await.unwrap();
-            let got = String::from_utf8(received).unwrap();
-            assert_eq!(
-                got,
-                format!(
-                    "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
-                     5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
-                )
-            );
-            assert!(!got.contains("/evil"));
-            drop(client_tx);
+            .unwrap();
+            assert!(got.starts_with("POST /chunked HTTP/1.1\r\n"), "got={got:?}");
+            assert!(got.contains("hello") && got.contains(" world"), "got={got:?}");
+            assert!(!got.contains("/evil"), "pipelined 2nd request leaked: {got:?}");
+            assert!(resp.contains("200 OK"));
         }
 
-        // 4. Malformed chunked framing (bare LF, oversized chunk line, forbidden Host trailer) fails closed.
+        // 4. Malformed chunked framing (bare LF, missing CRLF, forbidden Host trailer) fails closed.
         for bad_chunked in [
             b"5\nhello\r\n0\r\n\r\n".to_vec(),
             b"5\r\nhelloXX0\r\n\r\n".to_vec(),
             b"0\r\nHost: evil.example\r\n\r\n".to_vec(),
-            {
-                let mut v = vec![b'a'; MAX_HTTP_CHUNK_LINE_BYTES + 16];
-                v.extend_from_slice(b"\r\n");
-                v
-            },
         ] {
-            let mut empty_tail: &[u8] = b"";
-            let validated = ValidatedHttp1Request {
-                head: format!(
-                    "POST /bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                )
-                .into_bytes(),
-                framing: Http1BodyFraming::Chunked,
-                buffered_body: bad_chunked,
-            };
-            let mut sink = Vec::new();
+            let mut wire = format!(
+                "POST /bad HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n"
+            )
+            .into_bytes();
+            wire.extend_from_slice(&bad_chunked);
             assert!(
-                forward_http1_request(&mut sink, &mut empty_tail, validated)
-                    .await
-                    .is_err(),
+                run_hyper_bridge_capture(
+                    &wire,
+                    HttpHostPolicy::LoopbackPort(port),
+                    Duration::from_millis(200),
+                )
+                .await
+                .is_err(),
                 "malformed chunked stream must fail closed"
             );
         }
@@ -1329,23 +1108,37 @@ mod tests {
             HttpHeadInspectOutcome::BadRequest(_)
         ));
 
-        // 3. Body slowloris timeout in `forward_http1_request_with_timeout`.
-        let (_client_tx_stalled, mut client_rx) = tokio::io::duplex(4096);
-        let validated = ValidatedHttp1Request {
-            head: b"POST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
-                .to_vec(),
-            framing: Http1BodyFraming::ContentLength(100),
-            buffered_body: Vec::new(),
-        };
-        let mut sink = Vec::new();
-        let err = forward_http1_request_with_timeout(
-            &mut sink,
-            &mut client_rx,
-            validated,
-            Duration::from_millis(80),
+        // 3. Body slowloris timeout in `bridge_http1_streams_with_timeout`.
+        let (_client_tx_stalled, server_side) = tokio::io::duplex(4096);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        let prefix =
+            b"POST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n".to_vec();
+        let (upstream_bridge, mut upstream_peer) = tokio::io::duplex(4096);
+        let drain_up = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = upstream_peer.read_to_end(&mut buf).await;
+        });
+        let local_io = PrefixedIo::new(
+            prefix,
+            SplitIo {
+                read: server_read,
+                write: server_write,
+            },
+        );
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            bridge_http1_streams_with_timeout(
+                local_io,
+                upstream_bridge,
+                Duration::from_millis(80),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                CancellationToken::new(),
+            ),
         )
         .await
-        .expect_err("stalled body read must time out");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        .expect("body slowloris timeout must fire promptly");
+        assert!(res.is_err(), "stalled body read must fail closed");
+        drain_up.abort();
     }
 }

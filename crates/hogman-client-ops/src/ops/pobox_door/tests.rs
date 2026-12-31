@@ -406,7 +406,6 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
             false,
             None,
             false,
-            false,
         )
         .await
         .is_err()
@@ -427,13 +426,11 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
         false,
         None,
         true,
-        false,
     )
     .await
     .unwrap();
     assert!(approved.is_host);
     assert!(approved.auto_cert_grant_id.is_some());
-    assert!(approved.auto_renew_enabled);
 }
 
 #[tokio::test]
@@ -1194,7 +1191,6 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
         false,
         None,
         false,
-        false,
     )
     .await
     .unwrap();
@@ -1261,7 +1257,6 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
             None,
             false,
             None,
-            false,
             false,
         )
         .await
@@ -1685,7 +1680,6 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
         false,
         None,
         true,
-        false,
     )
     .await
     .unwrap();
@@ -1836,7 +1830,6 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
         &fx.sk_owner,
         &stale_epoch_req,
         false,
-        false,
     )
     .await
     .expect_err("changed owner_epoch must fail closed");
@@ -1914,7 +1907,6 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
         &client,
         &fx.sk_owner,
         &listed,
-        false,
         false,
     )
     .await
@@ -2024,7 +2016,6 @@ async fn v0215_process_pobox_owner_request_respects_members_can_host_off_and_cli
         &client,
         &fx.sk_owner,
         &batch.requests[0],
-        false,
         false,
     )
     .await

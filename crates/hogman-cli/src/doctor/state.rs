@@ -242,7 +242,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                                                 .unwrap_or(false)
                                     });
                                 let safe_slug = crate::cli::sanitize_cli_display(&pen.pen_slug);
-                                for exp in crate::daemon::collect_expiring_cert_grants(
+                                for exp in crate::ops::collect_expiring_cert_grants(
                                     &state,
                                     pen,
                                     Some(state_dir),
@@ -262,7 +262,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                                     );
                                     if is_sealed_active_owner
                                         && exp.remaining_secs
-                                            < crate::daemon::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
+                                            < crate::ops::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
                                     {
                                         sealed_expiring_failures.push(item);
                                     } else {

@@ -224,12 +224,9 @@ impl OwnerSyncFixture {
 use crate::ops::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, load_verified_pen_gmk, sync_pen_once, unix_now_secs,
 };
-use crate::state::{AutoRenewGrantRecord, AutoRenewScope};
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ApproveCommitOptions {
-    no_auto_renew: bool,
-}
+struct ApproveCommitOptions {}
 
 struct LivePenFixture {
     _root: PathBuf,
@@ -392,7 +389,7 @@ impl LivePenFixture {
         device_name: &str,
         is_server: bool,
         _for_handle: Option<&str>,
-        opts: ApproveCommitOptions,
+        _opts: ApproveCommitOptions,
     ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ()) {
         use hogman_dag::{GrantId, IssueCertGrantOp, sign_acme_root_grant};
 
@@ -454,7 +451,6 @@ impl LivePenFixture {
             .await
             .unwrap();
 
-        let mut new_auto_grant = None;
         if is_server {
             let now_unix = unix_now_secs();
             let grant_id = GrantId::generate().unwrap();
@@ -493,16 +489,6 @@ impl LivePenFixture {
                 .append_entry(&self.owner_sk, &self.group_id, &grant, None, &[])
                 .await
                 .unwrap();
-            if !opts.no_auto_renew {
-                new_auto_grant = Some(AutoRenewGrantRecord {
-                    grant_id,
-                    host_pubkey: dev_pk,
-                    scope: AutoRenewScope::RootPen,
-                    ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix,
-                });
-            }
         }
 
         let mut dir = owner_rec.directory.clone().unwrap();
@@ -539,9 +525,6 @@ impl LivePenFixture {
                 r.record_verified_authority_head(&state);
                 r.directory = Some(dir);
                 r.directory_seq = dir_seq;
-                if let Some(g) = new_auto_grant.clone() {
-                    r.auto_renew_grants.push(g);
-                }
                 Ok(())
             })
             .unwrap();

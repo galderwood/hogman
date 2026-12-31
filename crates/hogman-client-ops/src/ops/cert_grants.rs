@@ -1,17 +1,19 @@
 //! Reusable Layer-0 ACME `CertGrant` operations shared between `hogman` CLI commands
 //! and `hogman vt100`.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use anyhow::bail;
 use serde::Serialize;
 
 use hogman_dag::{
-    DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp,
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp,
     PROTOCOL_VERSION, RevokeGrantOp, SigAlg, UnsignedLogEntry, sign_acme_root_grant,
 };
 
 use crate::state::{
-    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ClientStore, HotKeychainStore,
-    OwnerKeyVaultStore, PenLifecycleStatus,
+    ClientStore, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus,
 };
 
 use super::directory::load_or_hydrate_directory;
@@ -19,8 +21,88 @@ use super::resolve::{PenTarget, ResolveDeviceOpts, resolve_single_device};
 use super::sync::sync_owner_log_or_local;
 use super::{load_owner_secret_key, resolve_pen, unix_now_secs};
 
-/// Default TTL in days for automatically issued server `CertGrant` entries.
+/// Default TTL in days for server `CertGrant` entries (`90 days`).
 pub const AUTO_SERVER_CERT_GRANT_TTL_DAYS: i64 = 90;
+
+/// Renewal eligibility window for `hogman grant renew` (`<= 30 days`).
+pub const RENEW_GRANT_THRESHOLD_SECS: i64 = 30 * 86_400;
+
+/// Surface expiry warnings in `hogman vt100`, `hogman status`, and `hogman doctor` when
+/// `<= 14 days` remain.
+pub const EXPIRING_GRANT_WARN_THRESHOLD_SECS: i64 = 14 * 86_400;
+
+/// Escalate expiring `CertGrant`s on password-sealed active-owner pens to a failure in
+/// `hogman doctor` and `hogman status` when `< 7 days` remain (`#6063`).
+pub const EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS: i64 = 7 * 86_400;
+
+/// Summary of an active host `CertGrant` whose best covering grant for `(host, scope)` expires
+/// within [`EXPIRING_GRANT_WARN_THRESHOLD_SECS`] (`<= 14d`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiringCertGrantInfo {
+    pub grant_id: GrantId,
+    pub host_pubkey: Ed25519PublicKey,
+    pub scope_label: String,
+    pub expires_at_unix: i64,
+    pub remaining_secs: i64,
+}
+
+/// Inspects `state.effective_active_grants()` for active hosts (`state.is_host_active`) that
+/// currently host `>= 1` active HTTPS (`Web` or `Folder`) share
+/// ([`super::host_has_active_https_shares`]) and returns one warning per `(host_pubkey, scope)`
+/// whose latest non-revoked grant expires within `<= 14 days`.
+///
+/// Grouping by `(host_pubkey, scope)` prevents false warnings during normal overlapping renewal
+/// windows, and filtering to active HTTPS hosts prevents false expiry alerts on idle default-on
+/// desktop member hosts (`v0.2.15` §3.3 / `RT-6`).
+pub fn collect_expiring_cert_grants(
+    state: &AuthorityState,
+    rec: &PenClientRecord,
+    state_dir: Option<&Path>,
+    now_unix: i64,
+) -> Vec<ExpiringCertGrantInfo> {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
+        return Vec::new();
+    }
+
+    let mut best_by_host: BTreeMap<Ed25519PublicKey, (GrantId, i64)> = BTreeMap::new();
+    for (_, grant) in state.effective_active_grants() {
+        let key = grant.host_pubkey;
+        if !super::share_resolve::host_has_active_https_shares(rec, state_dir, &key) {
+            continue;
+        }
+        match best_by_host.get(&key) {
+            Some(&(_, prev_exp)) if prev_exp >= grant.expires_at_unix => {}
+            _ => {
+                best_by_host.insert(key, (grant.grant_id, grant.expires_at_unix));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (host_pubkey, (grant_id, expires_at_unix)) in best_by_host {
+        let remaining_secs = expires_at_unix.saturating_sub(now_unix);
+        if remaining_secs <= EXPIRING_GRANT_WARN_THRESHOLD_SECS {
+            out.push(ExpiringCertGrantInfo {
+                grant_id,
+                host_pubkey,
+                scope_label: "root".to_owned(),
+                expires_at_unix,
+                remaining_secs,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.expires_at_unix
+            .cmp(&b.expires_at_unix)
+            .then_with(|| a.host_pubkey.cmp(&b.host_pubkey))
+            .then_with(|| a.scope_label.cmp(&b.scope_label))
+    });
+    out
+}
 
 /// Result of issuing a Layer-0 ACME `CertGrant`.
 #[derive(Debug, Clone, Serialize)]
@@ -34,7 +116,6 @@ pub struct IssueCertGrantOutcome {
     pub expires_at_unix: i64,
     pub entry_seq: u64,
     pub registry_synced: bool,
-    pub auto_renew_enabled: bool,
 }
 
 /// Result of revoking a Layer-0 ACME `CertGrant` (`RevokeGrant`).
@@ -127,9 +208,7 @@ pub async fn prepare_issue_grant_target(
 
 /// Issues a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
 ///
-/// Resolves `server_query` (`<handle|machine|64-hex>`) strictly against Layer-0 active hosts
-/// and records a local-only `0600` [`AutoRenewGrantRecord`] ONLY when opt-in `auto_renew == true`
-/// (preserving exact `ttl_days` `1..=90` so renewals never widen short explicit grants).
+/// Resolves `server_query` (`<handle|machine|64-hex>`) strictly against Layer-0 active hosts.
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_cert_grant(
     store: &mut ClientStore,
@@ -138,7 +217,6 @@ pub async fn issue_cert_grant(
     pen_target: &PenTarget,
     server_query: &str,
     ttl_days: u64,
-    auto_renew: bool,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<IssueCertGrantOutcome> {
@@ -253,7 +331,6 @@ pub async fn issue_cert_grant(
         registry_synced = true;
     }
 
-    let auto_renew_enabled = auto_renew;
     store.mutate_pen_with_locked_post_commit(
         &rec.group_id,
         Some(&state),
@@ -267,16 +344,6 @@ pub async fn issue_cert_grant(
             {
                 updated_rec.directory = Some(hydrated.snapshot);
                 updated_rec.directory_seq = hydrated.dir_seq;
-            }
-            if auto_renew_enabled {
-                updated_rec.record_auto_renew_grant(AutoRenewGrantRecord {
-                    grant_id,
-                    host_pubkey: host_pk,
-                    scope: AutoRenewScope::RootPen,
-                    ttl_days,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix,
-                });
             }
             Ok(())
         },
@@ -293,12 +360,10 @@ pub async fn issue_cert_grant(
         expires_at_unix,
         entry_seq: entry.body.seq,
         registry_synced,
-        auto_renew_enabled,
     })
 }
 
-/// Revokes a Layer-0 ACME `CertGrant` (`RevokeGrantOp`) and removes any matching entry from
-/// the local `0600` `auto_renew_grants` list.
+/// Revokes a Layer-0 ACME `CertGrant` (`RevokeGrantOp`).
 pub async fn revoke_cert_grant(
     store: &mut ClientStore,
     owner: &dyn OwnerKeyVaultStore,
@@ -372,7 +437,6 @@ pub async fn revoke_cert_grant(
         |updated_rec| {
             updated_rec.record_verified_authority_head(&state);
             updated_rec.owner_epoch = state.owner_epoch();
-            updated_rec.remove_auto_renew_for_grant(&grant_id);
             Ok(())
         },
         |_, _| Ok(()),
@@ -399,7 +463,6 @@ pub struct RenewedCertGrantItem {
     pub ttl_days: u64,
     pub expires_at_unix: i64,
     pub entry_seq: u64,
-    pub from_auto_renew: bool,
 }
 
 /// Result of interactive owner `CertGrant` renewal (`hogman grant renew`).
@@ -408,27 +471,31 @@ pub struct RenewCertGrantsOutcome {
     pub group_id: GroupId,
     pub pen_slug: String,
     pub renewed: Vec<RenewedCertGrantItem>,
-    pub pruned: usize,
     pub skipped_not_due: usize,
     pub registry_synced: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earliest_remaining_secs: Option<i64>,
 }
 
-/// Interactively renews all due host `CertGrant`s in `pen_or_slug` (both tracked local
-/// `auto_renew_grants` entries within their `max(ttl / 3, 1h)` window and any active host whose
-/// best covering grant expires within `<= 30 days`), pruning ineligible tracked entries.
+/// Interactively inspects live [`AuthorityState::effective_active_grants`] for `pen_or_slug`
+/// and renews every active HTTPS host whose best covering grant expires within `<= 30 days`
+/// using `ttl_days` (`1..=90`, default `90`).
+///
+/// Strictly skips idle hosts with zero active HTTPS (`Web` or `Folder`) shares
+/// (`v0.2.15` §3.3 / `RT-6`).
+#[allow(clippy::too_many_arguments)]
 pub async fn renew_due_cert_grants(
     store: &mut ClientStore,
     owner: &dyn OwnerKeyVaultStore,
     pen_or_slug: &str,
+    ttl_days: u64,
     offline: bool,
     allow_insecure_http: bool,
     now_unix: i64,
 ) -> anyhow::Result<RenewCertGrantsOutcome> {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    const UNTRACKED_RENEW_THRESHOLD_SECS: i64 = 30 * 86_400;
+    if !(1..=90).contains(&ttl_days) {
+        bail!("--ttl-days must be between 1 and 90 (got {ttl_days})");
+    }
 
     let rec = resolve_pen(store, pen_or_slug)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
@@ -458,165 +525,14 @@ pub async fn renew_due_cert_grants(
         );
     }
 
-    let tracked_list = store
-        .get_pen(&rec.group_id)
-        .map(|r| r.auto_renew_grants.clone())
-        .unwrap_or_default();
-
-    let mut renewed = Vec::new();
-    let mut renewed_hosts = BTreeSet::new();
-    let mut pruned = 0usize;
-    let mut skipped_not_due = 0usize;
-    let mut any_registry_synced = false;
-
-    // Pass 1: evaluate tracked `auto_renew_grants` using the same fail-closed window, TTL,
-    // and active-HTTPS-only eligibility rules as `daemon/autorenew.rs` (`RT-6`).
     let rec_snapshot = store
-        .get_pen(&rec.group_id)
-        .cloned()
-        .unwrap_or_else(|| rec.clone());
-    for cand in tracked_list {
-        let live_grant = state.active_grants().get(&cand.grant_id).cloned();
-        let eligible = state.is_host_active(&cand.host_pubkey)
-            && !state.revoked_grants().contains(&cand.grant_id)
-            && live_grant
-                .as_ref()
-                .is_some_and(|g| state.is_grant_valid(g) && g.host_pubkey == cand.host_pubkey);
-        if !eligible {
-            let prune_gid = cand.grant_id;
-            store.mutate_pen_atomic(&rec.group_id, |latest| {
-                latest.remove_auto_renew_for_grant(&prune_gid);
-                Ok(())
-            })?;
-            pruned += 1;
-            continue;
-        }
-        let live_grant = live_grant.expect("checked eligible above");
-        if !super::share_resolve::host_has_active_https_shares(
-            &rec_snapshot,
-            Some(store.root_dir()),
-            &cand.host_pubkey,
-        ) {
-            if live_grant.expires_at_unix <= now_unix {
-                let prune_gid = cand.grant_id;
-                store.mutate_pen_atomic(&rec.group_id, |latest| {
-                    latest.remove_auto_renew_for_grant(&prune_gid);
-                    Ok(())
-                })?;
-                pruned += 1;
-            } else {
-                skipped_not_due += 1;
-            }
-            continue;
-        }
-        let ttl_days = cand.ttl_days.clamp(1, AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64);
-        let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
-        let renew_window_secs = (ttl_secs / 3).max(3_600);
-        let remaining = live_grant.expires_at_unix.saturating_sub(now_unix);
-        if remaining > renew_window_secs {
-            skipped_not_due += 1;
-            continue;
-        }
-
-        let new_grant_id = GrantId::generate()?;
-        let new_expires_at = now_unix
-            .checked_add(ttl_secs)
-            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
-        let ns1_grant_sig = sign_acme_root_grant(
-            &sk_owner,
-            &rec.group_id,
-            state.owner_epoch(),
-            &new_grant_id,
-            &cand.host_pubkey,
-            new_expires_at,
-        );
-        let entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: rec.group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::IssueCertGrant(IssueCertGrantOp {
-                grant_id: new_grant_id,
-                host_pubkey: cand.host_pubkey,
-                expires_at_unix: new_expires_at,
-                ns1_grant_sig,
-            }),
-        }
-        .sign(&sk_owner)?;
-
-        let mut next_state = state.clone();
-        next_state.apply_entry(entry.clone(), None)?;
-        store.persist_pending_op_if_pen_active(&entry)?;
-        if let Some(ref client) = client_opt {
-            client
-                .append_entry(&sk_owner, &rec.group_id, &entry, None, &[])
-                .await?;
-            store.clear_pending_op(&rec.group_id, entry.body.seq)?;
-            any_registry_synced = true;
-        }
-        state = next_state;
-
-        let audit_entry = AutoRenewAuditEntry {
-            timestamp_unix: now_unix,
-            old_grant_id: cand.grant_id,
-            new_grant_id,
-            host_pubkey: cand.host_pubkey,
-            scope_label: "root".to_owned(),
-            expires_at_unix: new_expires_at,
-        };
-        let old_grant_id = cand.grant_id;
-        let host_pubkey = cand.host_pubkey;
-        let scope = cand.scope.clone();
-        store.mutate_pen_with_locked_post_commit(
-            &rec.group_id,
-            Some(&state),
-            |updated_rec| {
-                updated_rec.record_verified_authority_head(&state);
-                updated_rec.owner_epoch = state.owner_epoch();
-                updated_rec.remove_auto_renew_for_grant(&old_grant_id);
-                updated_rec.record_auto_renew_grant(AutoRenewGrantRecord {
-                    grant_id: new_grant_id,
-                    host_pubkey,
-                    scope: scope.clone(),
-                    ttl_days,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix: new_expires_at,
-                });
-                updated_rec.push_auto_renew_audit(audit_entry.clone());
-                Ok(())
-            },
-            |_, _| Ok(()),
-        )?;
-
-        renewed_hosts.insert(host_pubkey);
-        renewed.push(RenewedCertGrantItem {
-            old_grant_id: Some(old_grant_id),
-            new_grant_id,
-            host_pubkey,
-            ttl_days,
-            expires_at_unix: new_expires_at,
-            entry_seq: entry.body.seq,
-            from_auto_renew: true,
-        });
-    }
-
-    // Pass 2: renew any remaining active HTTPS host whose best covering grant expires within
-    // <= 30d (for example, hosts whose grant was issued manually or recovered on a new machine).
-    // Strictly skips idle hosts with zero active HTTPS shares (`v0.2.15` §3.3 / `RT-6`).
-    let rec_for_pass2 = store
         .get_pen(&rec.group_id)
         .cloned()
         .unwrap_or_else(|| rec.clone());
     let mut best_by_host: BTreeMap<Ed25519PublicKey, (GrantId, i64)> = BTreeMap::new();
     for (_, grant) in state.effective_active_grants() {
         if !super::share_resolve::host_has_active_https_shares(
-            &rec_for_pass2,
+            &rec_snapshot,
             Some(store.root_dir()),
             &grant.host_pubkey,
         ) {
@@ -629,15 +545,17 @@ pub async fn renew_due_cert_grants(
             }
         }
     }
+
+    let mut renewed = Vec::new();
+    let mut skipped_not_due = 0usize;
+    let mut any_registry_synced = false;
+    let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
+
     for (host_pubkey, (best_gid, best_exp)) in best_by_host {
-        if renewed_hosts.contains(&host_pubkey) {
+        if best_exp.saturating_sub(now_unix) > RENEW_GRANT_THRESHOLD_SECS {
+            skipped_not_due += 1;
             continue;
         }
-        if best_exp.saturating_sub(now_unix) > UNTRACKED_RENEW_THRESHOLD_SECS {
-            continue;
-        }
-        let ttl_days = AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64;
-        let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
         let new_grant_id = GrantId::generate()?;
         let new_expires_at = now_unix
             .checked_add(ttl_secs)
@@ -693,7 +611,6 @@ pub async fn renew_due_cert_grants(
             |_, _| Ok(()),
         )?;
 
-        renewed_hosts.insert(host_pubkey);
         renewed.push(RenewedCertGrantItem {
             old_grant_id: Some(best_gid),
             new_grant_id,
@@ -701,7 +618,6 @@ pub async fn renew_due_cert_grants(
             ttl_days,
             expires_at_unix: new_expires_at,
             entry_seq: entry.body.seq,
-            from_auto_renew: false,
         });
     }
 
@@ -733,13 +649,13 @@ pub async fn renew_due_cert_grants(
         .map(|exp| exp.saturating_sub(now_unix))
         .min();
 
+    let registry_synced = any_registry_synced || (client_opt.is_some() && renewed.is_empty());
     Ok(RenewCertGrantsOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
         renewed,
-        pruned,
         skipped_not_due,
-        registry_synced: any_registry_synced || (client_opt.is_some() && renewed_hosts.is_empty()),
+        registry_synced,
         earliest_remaining_secs,
     })
 }

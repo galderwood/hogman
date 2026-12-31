@@ -22,7 +22,8 @@ use super::authority::{serialize_authority_log_entries, write_pen_authority_log_
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
+    ensure_private_dir, read_private_file_bounded_readonly,
+    tighten_existing_private_subdir_best_effort, wipe_and_remove_private_file,
 };
 use super::types::{
     HotKeySlot, HotKeychainStore, KeySyncPolicy, PenClientRecord, PenLifecycleStatus,
@@ -417,6 +418,8 @@ impl ClientStore {
         ensure_private_dir(&root_dir.join("pending"))?;
         ensure_private_dir(&root_dir.join("logs"))?;
         ensure_private_dir(&root_dir.join("invites"))?;
+        tighten_existing_private_subdir_best_effort(&root_dir.join("pobox"));
+        tighten_existing_private_subdir_best_effort(&root_dir.join("pens"));
 
         let _lock = acquire_state_lock_shared(&root_dir)?;
         let pens = read_persisted_pens(&root_dir)?;

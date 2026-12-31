@@ -35,10 +35,10 @@ pub use fs_security::{
     read_private_file_bounded_readonly, read_private_file_strict_with_dir_pin,
     read_regular_file_nofollow_bounded_optional, read_regular_file_nofollow_bounded_zeroizing,
     read_regular_file_owner_nofollow_bounded_optional, read_strict_owner_file_optional,
-    remove_verified_regular_file, verify_existing_owner_dir_nofollow,
-    verify_optional_regular_owner_file, verify_or_create_private_dir_strict,
-    verify_regular_target_owner_nofollow, wipe_and_remove_private_file,
-    write_private_file_exclusive,
+    remove_verified_regular_file, tighten_existing_private_subdir_best_effort,
+    verify_existing_owner_dir_nofollow, verify_optional_regular_owner_file,
+    verify_or_create_private_dir_strict, verify_regular_target_owner_nofollow,
+    wipe_and_remove_private_file, write_private_file_exclusive,
 };
 #[cfg(any(windows, test))]
 pub use hot_keychain::{

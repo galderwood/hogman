@@ -1951,6 +1951,7 @@ async fn gmk_rotation_auto_republishes_own_shares_and_streams_for_surviving_peer
             allowed_peers: LocalAllowedPeers::Explicit(vec![peer_d_pk.to_hex()]),
             http_identity: false,
             direct_only: true,
+            peer_identity_key: None,
         }]);
         streams_file
             .save_to_file(&default_streams_file_path(&host_b_dir, &fx.group_id))

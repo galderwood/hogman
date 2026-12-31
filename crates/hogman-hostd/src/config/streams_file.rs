@@ -236,6 +236,12 @@ pub struct LocalStreamSpec {
     /// `X-Hogman-*` identity headers (default `false`; TCP-only and forbidden with `"all"`).
     #[serde(default)]
     pub http_identity: bool,
+    /// Optional raw absolute path to a 32-byte `0600` HMAC-SHA256 key file for prepending a
+    /// signed `HGPI\x01` peer-identity preamble on every accepted Unix-socket stream before
+    /// splicing (`D-130` / `T-47`; TCP Unix-socket listeners only; forbidden alongside
+    /// `http_identity = true` or loopback TCP/UDP targets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_identity_key: Option<String>,
 }
 
 impl LocalStreamSpec {
@@ -253,6 +259,7 @@ impl LocalStreamSpec {
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
+            peer_identity_key: None,
         }
     }
 
@@ -270,6 +277,7 @@ impl LocalStreamSpec {
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
+            peer_identity_key: None,
         }
     }
 
@@ -287,6 +295,7 @@ impl LocalStreamSpec {
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
+            peer_identity_key: None,
         }
     }
 
@@ -304,6 +313,7 @@ impl LocalStreamSpec {
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
+            peer_identity_key: None,
         }
     }
 
@@ -322,6 +332,12 @@ impl LocalStreamSpec {
     /// Sets `http_identity` on this spec.
     pub const fn with_http_identity(mut self, http_identity: bool) -> Self {
         self.http_identity = http_identity;
+        self
+    }
+
+    /// Sets `peer_identity_key` on this spec.
+    pub fn with_peer_identity_key(mut self, path: impl Into<String>) -> Self {
+        self.peer_identity_key = Some(path.into());
         self
     }
 
@@ -398,6 +414,15 @@ impl LocalStreamSpec {
             .with_proto(self.proto);
         spec.direct_only = self.direct_only;
         spec.http_identity = self.http_identity;
+        if let Some(ref raw_key) = self.peer_identity_key {
+            if raw_key.starts_with("unix://") {
+                return Err(HostdError::Config(format!(
+                    "persistent listener {:?} peer_identity_key must be a raw absolute filesystem path, not a unix:// URL",
+                    self.service
+                )));
+            }
+            spec.peer_identity_key = Some(PathBuf::from(raw_key));
+        }
 
         let (validated_service, canonical_target) =
             validate_stream_service_spec(&spec, dial_guard)?;
@@ -688,6 +713,7 @@ fn upgrade_v1_streams_file(path: &Path, v1: LocalStreamsFileV1) -> Result<LocalS
             allowed_peers: LocalAllowedPeers::Explicit(spec.allowed_peers).normalized(),
             direct_only: !spec.allow_relay,
             http_identity: spec.http_identity,
+            peer_identity_key: None,
         });
     }
 
@@ -1384,6 +1410,77 @@ mod tests {
                 Err(HostdError::Config(_))
             ));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_file_v2_peer_identity_key_roundtrip_and_backwards_compat() {
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("hm-streams-pi-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 1. Existing v2 JSON without `peer_identity_key` still parses cleanly and omits the
+        //    field when serialized with `None`.
+        let peer = sample_peer_hex();
+        let v2_without_key = format!(
+            r#"{{"version":2,"streams":[{{"service":"api-svc","target_addr":"127.0.0.1:18080","proto":"tcp","allowed_peers":["{peer}"],"direct_only":true,"http_identity":false}}]}}"#
+        );
+        let parsed: LocalStreamsFile = serde_json::from_str(&v2_without_key).unwrap();
+        assert_eq!(parsed.streams[0].peer_identity_key, None);
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("peer_identity_key"));
+
+        // 2. Round-trip with `peer_identity_key: Some(...)` preserves exact v2 schema version.
+        let sock_path = dir.join("addon.sock");
+        let key_path = dir.join("peer_identity.key");
+        let mut file = LocalStreamsFile::empty();
+        file.upsert_stream(
+            LocalStreamSpec::unix(
+                "home-server",
+                sock_path.display().to_string(),
+                LocalAllowedPeers::All,
+            )
+            .with_peer_identity_key(key_path.display().to_string()),
+        );
+        let streams_path = dir.join("streams.json");
+        file.save_to_file(&streams_path).unwrap();
+        let loaded = LocalStreamsFile::load_from_file(&streams_path).unwrap();
+        assert_eq!(loaded.version, LOCAL_STREAMS_FILE_VERSION);
+        assert_eq!(
+            loaded.streams[0].peer_identity_key.as_deref(),
+            Some(key_path.to_str().unwrap())
+        );
+
+        #[cfg(unix)]
+        {
+            let runtime = loaded.to_stream_service_specs(&DialGuard::new()).unwrap();
+            assert_eq!(runtime.len(), 1);
+            assert_eq!(runtime[0].peer_identity_key.as_deref(), Some(key_path.as_path()));
+        }
+        #[cfg(not(unix))]
+        {
+            let err = loaded
+                .to_stream_service_specs(&DialGuard::new())
+                .unwrap_err();
+            assert!(err.to_string().contains("not supported on Windows"));
+        }
+
+        // 3. `unix://` prefix on `peer_identity_key` fails closed.
+        let bad_unix_url = LocalStreamSpec::unix(
+            "bad-url",
+            sock_path.display().to_string(),
+            LocalAllowedPeers::All,
+        )
+        .with_peer_identity_key("unix:///tmp/peer_identity.key");
+        assert!(bad_unix_url.to_stream_service_spec(&DialGuard::new()).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

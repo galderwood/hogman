@@ -25,8 +25,9 @@ pub use export::{ExportOptions, ExportReport, export_manifest, export_manifest_w
 pub use schema::{
     ABSOLUTE_PATH_ERROR_MSG, AllowManifestValue, ConnectManifestEntry, HogmanManifest,
     ListenerManifestEntry, MANIFEST_VERSION, MAX_MANIFEST_FILE_BYTES, PenManifest,
-    ServiceManifestEntry, ShareManifestEntry, UTF16_BOM_ERROR_MSG, expand_service_placeholders,
-    parse_manifest_bytes, resolve_system_home_dir, shorten_service_placeholders,
+    ServiceManifestEntry, ShareManifestEntry, UTF16_BOM_ERROR_MSG, expand_listener_placeholders,
+    expand_service_placeholders, parse_manifest_bytes, resolve_system_home_dir,
+    shorten_listener_home_placeholder, shorten_service_placeholders,
     sniff_and_decode_manifest_utf8, validate_manifest_absolute_path,
 };
 pub use validate::{

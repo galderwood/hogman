@@ -2703,3 +2703,489 @@ async fn pr1_embedded_hostd_loads_streams_file_reconciles_live_and_toggles_relay
     peer1_ep.shutdown().await;
     host_ep.shutdown().await;
 }
+
+#[test]
+fn d130_peer_identity_key_validation_matrix_and_regressions() {
+    let pen = TestPen::new();
+    let explicit = AllowedPeers::Explicit(HashSet::from([pen.peer1_pk]));
+    let dial_guard = DialGuard::new();
+
+    // Regressions (all platforms):
+    // 1. `http_identity = true` + `allow = "all"` MUST remain strictly forbidden.
+    let mut http_all = StreamServiceSpec::new(
+        "http-all",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 19100))),
+        AllowedPeers::AllPenMembers,
+    );
+    http_all.http_identity = true;
+    assert!(validate_stream_service_spec(&http_all, &dial_guard).is_err());
+
+    // 2. Normal high-port TCP and UDP listeners with `allow = "all"` MUST remain allowed.
+    let tcp_all = StreamServiceSpec::new(
+        "game-tcp",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 25565))),
+        AllowedPeers::AllPenMembers,
+    );
+    assert!(validate_stream_service_spec(&tcp_all, &dial_guard).is_ok());
+
+    let udp_all = StreamServiceSpec::new(
+        "game-udp",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 2456))),
+        AllowedPeers::AllPenMembers,
+    )
+    .with_proto(hogman_dag::StreamProto::Udp);
+    assert!(validate_stream_service_spec(&udp_all, &dial_guard).is_ok());
+
+    // 3. `peer_identity_key` on TCP loopback -> REJECTED on all platforms.
+    let tcp_with_key = StreamServiceSpec::new(
+        "tcp-key",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 19101))),
+        explicit.clone(),
+    )
+    .with_peer_identity_key("/tmp/nonexistent/peer_identity.key");
+    assert!(validate_stream_service_spec(&tcp_with_key, &dial_guard).is_err());
+
+    // 4. `peer_identity_key` on UDP and TcpUdp -> REJECTED on all platforms.
+    for proto in [hogman_dag::StreamProto::Udp, hogman_dag::StreamProto::TcpUdp] {
+        let udp_with_key = StreamServiceSpec::new(
+            "udp-key",
+            StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 19102))),
+            explicit.clone(),
+        )
+        .with_proto(proto)
+        .with_peer_identity_key("/tmp/nonexistent/peer_identity.key");
+        assert!(validate_stream_service_spec(&udp_with_key, &dial_guard).is_err());
+    }
+
+    // 5. On non-Unix (Windows), UDS + peer_identity_key is rejected fail-closed.
+    #[cfg(not(unix))]
+    {
+        let uds_win = StreamServiceSpec::new(
+            "win-ssh",
+            StreamTarget::UnixSocket(std::path::PathBuf::from(r"C:\Temp\ssh.sock")),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(r"C:\Temp\peer_identity.key");
+        let err = validate_stream_service_spec(&uds_win, &dial_guard).unwrap_err();
+        assert!(
+            err.to_string().contains("not supported on Windows"),
+            "unexpected Windows error: {err}"
+        );
+    }
+
+    // 6. Unix-specific validation matrix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let base = PathBuf::from("/tmp").join(format!("hm-d130-val-{}", hex::encode(rnd)));
+        let run_dir = base.join("run");
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let guarded = DialGuard::new().with_forbidden_unix_prefixes(vec![state_dir.clone()]);
+        let sock_path = run_dir.join("addon.sock");
+        let key_path = run_dir.join("peer_identity.key");
+
+        // 6a. UDS + 0700 parent + TCP + http_identity=false + allow="all" + MISSING key file -> OK (boot-order safe)!
+        let ok_spec = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(&key_path);
+        assert!(validate_stream_service_spec(&ok_spec, &guarded).is_ok());
+
+        // 6b. `peer_identity_key` + `http_identity = true` -> REJECTED!
+        let mut both = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            explicit.clone(),
+        )
+        .with_peer_identity_key(&key_path);
+        both.http_identity = true;
+        assert!(validate_stream_service_spec(&both, &guarded).is_err());
+
+        // 6c. `peer_identity_key` inside forbidden HOGMAN_STATE_DIR -> REJECTED!
+        let in_state = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(state_dir.join("peer_identity.key"));
+        assert!(validate_stream_service_spec(&in_state, &guarded).is_err());
+
+        // 6d. Non-0700 parent dir -> REJECTED!
+        let bad_dir = base.join("bad-dir");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let bad_parent = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(bad_dir.join("peer_identity.key"));
+        assert!(validate_stream_service_spec(&bad_parent, &guarded).is_err());
+
+        // 6e. Symlinked parent dir -> REJECTED!
+        let link_dir = base.join("link-run");
+        std::os::unix::fs::symlink(&run_dir, &link_dir).unwrap();
+        let via_link = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(link_dir.join("peer_identity.key"));
+        assert!(validate_stream_service_spec(&via_link, &guarded).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d130_uds_peer_identity_preamble_e2e_null_rotation_fail_closed_and_raw_uds_unchanged() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aws_lc_rs::hmac;
+    use hogman_hostd::acl::{PeerIdentityMap, PeerIdentityView};
+    use hogman_hostd::stream_host::PEER_IDENTITY_PREAMBLE_HEADER;
+    use tokio::net::UnixListener;
+
+    let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
+    let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let base = PathBuf::from("/tmp").join(format!("hm-d130-e2e-{}", hex::encode(rnd)));
+    let run_dir = base.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let preamble_sock_path = run_dir.join("ssh.sock");
+    let raw_sock_path = run_dir.join("raw.sock");
+    let key_path = run_dir.join("peer_identity.key");
+
+    // 1. Bind the UDS backend that records every accepted connection & its bytes.
+    let preamble_listener = UnixListener::bind(&preamble_sock_path).unwrap();
+    std::fs::set_permissions(&preamble_sock_path, std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let (captured_tx, mut captured_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let accept_counter = Arc::clone(&accepted_count);
+    let preamble_backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = preamble_listener.accept().await {
+            accept_counter.fetch_add(1, Ordering::SeqCst);
+            let tx = captured_tx.clone();
+            tokio::spawn(async move {
+                // Read header + payload + tag + client app bytes, echo app reply back.
+                let mut hdr = [0u8; 7];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut body_and_tag = vec![0u8; len + 32];
+                if sock.read_exact(&mut body_and_tag).await.is_err() {
+                    return;
+                }
+                let mut client_app = [0u8; 16];
+                if sock.read_exact(&mut client_app).await.is_err() {
+                    return;
+                }
+                let mut full = Vec::with_capacity(7 + body_and_tag.len() + client_app.len());
+                full.extend_from_slice(&hdr);
+                full.extend_from_slice(&body_and_tag);
+                full.extend_from_slice(&client_app);
+                let _ = tx.send(full);
+                let _ = sock.write_all(b"SSH-2.0-server\r\n").await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // 2. Bind a raw UDS backend (NO peer_identity_key) to assert 100% byte-identical raw splicing.
+    let raw_listener = UnixListener::bind(&raw_sock_path).unwrap();
+    std::fs::set_permissions(&raw_sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let raw_backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = raw_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = sock.read_to_end(&mut buf).await;
+                let _ = sock.write_all(&buf).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // 3. Register BOTH services BEFORE `key_path` exists on disk (boot-order safety)!
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+    let _reg_preamble = registry
+        .register(
+            StreamServiceSpec::new(
+                "home-server",
+                StreamTarget::UnixSocket(preamble_sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_peer_identity_key(&key_path),
+            &dial_guard,
+        )
+        .expect("registering peer_identity_key listener before key file exists MUST succeed");
+
+    let _reg_raw = registry
+        .register(
+            StreamServiceSpec::new(
+                "raw-uds",
+                StreamTarget::UnixSocket(raw_sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            ),
+            &dial_guard,
+        )
+        .unwrap();
+
+    // Start HostdServer with custom `pen_slug = "my-pen"`!
+    let mut cfg = pen.embedded_hostd_config();
+    cfg.pen_slug = "my-pen".to_owned();
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
+    opts.dial_guard = dial_guard;
+    opts.stream_registry = Some(Arc::clone(&registry));
+    let server = HostdServer::start_embedded(cfg, pen.state.clone(), ShareCertResolver::new(), opts)
+        .await
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+
+    let host_addr = server.local_addr().to_iroh_addr().unwrap();
+    let (conn, _direct_guard) =
+        connect_stream_direct(peer1_ep.endpoint(), host_addr, Duration::from_secs(3))
+            .await
+            .unwrap();
+
+    let dial_expect_denied = |conn: &iroh::endpoint::Connection, svc: &str| {
+        let conn = conn.clone();
+        let svc = svc.to_owned();
+        async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let ack = exchange_stream_bind(
+                &mut send,
+                &mut recv,
+                &StreamBindPreamble::new(&svc).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ack, StreamBindAck::denied());
+        }
+    };
+
+    // 4. Missing key file -> stream refused fail-closed, 0 UDS connections!
+    dial_expect_denied(&conn, "home-server").await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        0,
+        "missing peer_identity_key must refuse stream without connecting to UDS"
+    );
+
+    // 5. Write valid 32-byte 0600 key #1 + push Phase-B PeerIdentityMap with device_name.
+    let key1_bytes = [0xA1u8; 32];
+    std::fs::write(&key_path, key1_bytes).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut id_map: PeerIdentityMap = HashMap::new();
+    id_map.insert(
+        pen.peer1_pk,
+        PeerIdentityView {
+            handle: "alice".to_owned(),
+            device_name: "macbook-pro".to_owned(),
+            member_id: [0x55; 16],
+        },
+    );
+    server.acl().update_peer_identities(id_map).await;
+
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("home-server").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&reply, b"SSH-2.0-server\r\n");
+
+        let captured = captured_rx.recv().await.expect("captured UDS wire bytes");
+        assert_eq!(&captured[..5], PEER_IDENTITY_PREAMBLE_HEADER);
+        let payload_len = u16::from_be_bytes([captured[5], captured[6]]) as usize;
+        let prefix = &captured[..7 + payload_len];
+        let tag = &captured[7 + payload_len..7 + payload_len + 32];
+        let app_bytes = &captured[7 + payload_len + 32..];
+
+        let k1 = hmac::Key::new(hmac::HMAC_SHA256, &key1_bytes);
+        assert!(
+            hmac::verify(&k1, prefix, tag).is_ok(),
+            "HMAC-SHA256 tag must verify over HGPI\\x01 || len_be || payload"
+        );
+        assert_eq!(app_bytes, b"SSH-2.0-client\r\n");
+
+        let json: serde_json::Value = serde_json::from_slice(&captured[7..7 + payload_len]).unwrap();
+        assert_eq!(json["v"], 1);
+        assert_eq!(json["group_id"], pen.group_id.to_hex());
+        assert_eq!(json["pen"], "my-pen");
+        assert_eq!(json["service"], "home-server");
+        assert_eq!(json["peer_id"], pen.peer1_pk.to_hex());
+        assert_eq!(json["member_id"], hex::encode([0x55; 16]));
+        assert_eq!(json["handle"], "alice");
+        assert_eq!(json["device"], "macbook-pro");
+        assert!(json["ts"].as_i64().unwrap() > 0);
+        assert_eq!(json["nonce"].as_str().unwrap().len(), 32);
+    }
+
+    // 6. Phase-A / post-RotateOwner missing PeerIdentityView -> literal JSON `null`s, never omitted!
+    server.acl().update_peer_identities(HashMap::new()).await;
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("home-server").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&reply, b"SSH-2.0-server\r\n");
+
+        let captured = captured_rx.recv().await.unwrap();
+        let payload_len = u16::from_be_bytes([captured[5], captured[6]]) as usize;
+        let payload_str = std::str::from_utf8(&captured[7..7 + payload_len]).unwrap();
+        assert!(payload_str.contains("\"member_id\":null"), "payload={payload_str}");
+        assert!(payload_str.contains("\"handle\":null"), "payload={payload_str}");
+        assert!(payload_str.contains("\"device\":null"), "payload={payload_str}");
+        let k1 = hmac::Key::new(hmac::HMAC_SHA256, &key1_bytes);
+        assert!(
+            hmac::verify(
+                &k1,
+                &captured[..7 + payload_len],
+                &captured[7 + payload_len..7 + payload_len + 32],
+            )
+            .is_ok()
+        );
+    }
+
+    // 7. Live atomic key rotation (`rename` new 0600 32B key over path while HostdServer runs)
+    //    -> next dial IMMEDIATELY signs with NEW key with zero daemon restart!
+    let key2_bytes = [0xB2u8; 32];
+    let tmp_key = run_dir.join("peer_identity.key.tmp");
+    std::fs::write(&tmp_key, key2_bytes).unwrap();
+    std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp_key, &key_path).unwrap();
+
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("home-server").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+        send.finish().unwrap();
+        let _ = recv.read_to_end(64).await.unwrap();
+
+        let captured = captured_rx.recv().await.unwrap();
+        let payload_len = u16::from_be_bytes([captured[5], captured[6]]) as usize;
+        let prefix = &captured[..7 + payload_len];
+        let tag = &captured[7 + payload_len..7 + payload_len + 32];
+        let k1 = hmac::Key::new(hmac::HMAC_SHA256, &key1_bytes);
+        let k2 = hmac::Key::new(hmac::HMAC_SHA256, &key2_bytes);
+        assert!(hmac::verify(&k1, prefix, tag).is_err(), "old key must no longer verify");
+        assert!(hmac::verify(&k2, prefix, tag).is_ok(), "rotated key must verify immediately");
+    }
+
+    // 8. Per-dial fail-closed checks on live HostdServer (0 additional UDS connects!).
+    let count_before_bad = accepted_count.load(Ordering::SeqCst);
+
+    // 8a. Bad permissions: 0640, 0644, 0700.
+    for bad_mode in [0o640, 0o644, 0o700] {
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        dial_expect_denied(&conn, "home-server").await;
+    }
+
+    // 8b. Wrong lengths: 0, 31, 33, 64 hex ASCII bytes.
+    for bad_len_data in [
+        vec![],
+        vec![0x11u8; 31],
+        vec![0x11u8; 33],
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
+    ] {
+        std::fs::write(&key_path, &bad_len_data).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        dial_expect_denied(&conn, "home-server").await;
+    }
+
+    // 8c. Symlinked key file (even inside the same 0700 directory!).
+    let real_key = run_dir.join("real.key");
+    std::fs::write(&real_key, key2_bytes).unwrap();
+    std::fs::set_permissions(&real_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    std::os::unix::fs::symlink(&real_key, &key_path).unwrap();
+    dial_expect_denied(&conn, "home-server").await;
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        count_before_bad,
+        "invalid/symlinked/wrong-length/bad-mode peer_identity_key must NEVER dial UDS"
+    );
+
+    // 9. Raw UDS listener WITHOUT peer_identity_key remains 100% byte-identical raw splicing!
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("raw-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"RAW-PAYLOAD-123").await.unwrap();
+        send.finish().unwrap();
+        let got = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&got, b"RAW-PAYLOAD-123");
+    }
+
+    conn.close(0u32.into(), b"done");
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    preamble_backend.abort();
+    raw_backend.abort();
+    peer1_ep.shutdown().await;
+    host_ep.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}

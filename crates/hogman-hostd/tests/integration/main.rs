@@ -36,6 +36,7 @@ pub(crate) mod common {
     pub(crate) fn base_hostd_config(state: &AuthorityState, pen_apex: &str) -> HostdConfig {
         HostdConfig {
             group_id: state.group_id(),
+            pen_slug: "mypen".to_owned(),
             pen_apex: pen_apex.to_owned(),
             pinned_genesis_hash: Some(state.genesis_hash()),
             pinned_pk_owner: Some(state.genesis_pk_owner()),

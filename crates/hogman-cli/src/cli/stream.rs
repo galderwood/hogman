@@ -104,6 +104,59 @@ fn format_peer_handle_device_for_error(
     }
 }
 
+/// Validates that a remote listener service is eligible for `hogman connect --stdio`
+/// (TCP-only and NOT an `http_identity` listener, `D-130` / `T-47`).
+pub(crate) fn validate_connect_stdio_service(
+    service: &str,
+    proto: hogman_dag::StreamProto,
+    http_identity: bool,
+) -> anyhow::Result<()> {
+    if proto.allows_udp() {
+        bail!(
+            "--stdio is supported only for TCP listeners; service '{}' uses {}",
+            sanitize_cli_display(service),
+            proto.as_str(),
+        );
+    }
+    if http_identity {
+        bail!(
+            "--stdio cannot be used with http_identity listener '{}'; omit --stdio to bind a local loopback HTTP proxy instead",
+            sanitize_cli_display(service),
+        );
+    }
+    Ok(())
+}
+
+/// Formats the single sanitized `stderr` target banner emitted by `hogman connect --stdio`
+/// immediately before splicing stdin/stdout (`D-130` / `T-47`):
+/// `hogman: connected <service> -> @<handle>/<device> [<fp>] (pen: <pen_slug>)`
+/// (falling back cleanly to `<device_or_peer> [<fp>]` when handle/device is unavailable).
+pub(crate) fn format_connect_stdio_target_banner(
+    service: &str,
+    directory: Option<&DirectorySnapshot>,
+    host_pk: &Ed25519PublicKey,
+    pen_slug: &str,
+) -> String {
+    let fp = short_fingerprint(host_pk);
+    let safe_svc = sanitize_cli_display(service);
+    let safe_pen = sanitize_cli_display(pen_slug);
+    let target_desc = match directory.and_then(|d| d.members.get(host_pk)) {
+        Some(profile) if !profile.handle.trim().is_empty() => format!(
+            "@{}/{}",
+            sanitize_cli_display(&sanitize_device_name_for_render(&profile.handle)),
+            sanitize_cli_display(&format_device_name_for_render(&profile.device_name, host_pk)),
+        ),
+        Some(profile) if !profile.device_name.trim().is_empty() => {
+            sanitize_cli_display(&format_device_name_for_render(&profile.device_name, host_pk))
+        }
+        _ => {
+            let hex = host_pk.to_hex();
+            hex[..12].to_owned()
+        }
+    };
+    format!("hogman: connected {safe_svc} -> {target_desc} [{fp}] (pen: {safe_pen})")
+}
+
 pub(crate) fn format_connect_transport_error(
     peer_handle_device: &str,
     peer_prefix: &str,
@@ -1624,12 +1677,8 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
     let host_label = format_short_peer_label(rec.directory.as_ref(), &host_pk);
     let peer_handle_device = format_peer_handle_device_for_error(rec.directory.as_ref(), &host_pk);
 
-    if stdio && svc.proto.allows_udp() {
-        bail!(
-            "--stdio is supported only for TCP listeners; service '{}' uses {}",
-            sanitize_cli_display(&service),
-            svc.proto.as_str(),
-        );
+    if stdio {
+        validate_connect_stdio_service(&service, svc.proto, svc.http_identity)?;
     }
 
     let emit_relay_warning = |relayed: bool| {
@@ -1734,6 +1783,17 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
                 )
             })?;
         emit_relay_warning(session.relayed());
+        let target_banner = format_connect_stdio_target_banner(
+            &service,
+            rec.directory.as_ref(),
+            &host_pk,
+            &rec.pen_slug,
+        );
+        {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{target_banner}");
+            let _ = stderr.flush();
+        }
         let cancel = CancellationToken::new();
         let sig_cancel = cancel.clone();
         let sig_task = tokio::spawn(async move {
@@ -3198,5 +3258,72 @@ response_header_timeout_secs = 300
             peer_task.await.unwrap();
             assert_eq!(stdout, b"stdio-out-reply");
         }
+    }
+
+    #[test]
+    fn d130_connect_stdio_rejects_http_identity_and_formats_sanitized_target_banner() {
+        use hogman_dag::StreamProto;
+
+        // 1. Raw TCP listener is accepted for --stdio.
+        assert!(validate_connect_stdio_service("home-server", StreamProto::Tcp, false).is_ok());
+
+        // 2. `http_identity = true` listener is rejected fail-closed with exact guidance.
+        let err = validate_connect_stdio_service("web-api", StreamProto::Tcp, true)
+            .expect_err("--stdio MUST reject http_identity listener");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--stdio cannot be used with http_identity listener 'web-api'")
+                && msg.contains("omit --stdio to bind a local loopback HTTP proxy instead"),
+            "unexpected error: {msg}"
+        );
+
+        // 3. UDP / TcpUdp listeners remain rejected for --stdio.
+        assert!(validate_connect_stdio_service("valheim", StreamProto::Udp, false).is_err());
+        assert!(validate_connect_stdio_service("mc", StreamProto::TcpUdp, false).is_err());
+
+        // 4. Target banner with verified directory profile -> exact expected format.
+        let (_state, dir, keys) = build_test_pen_with_devices(&[("alice", "home-server", true)]);
+        let host_pk = keys[0];
+        let fp = short_fingerprint(&host_pk);
+        let banner =
+            format_connect_stdio_target_banner("home-server", Some(&dir), &host_pk, "my-pen");
+        assert_eq!(
+            banner,
+            format!("hogman: connected home-server -> @alice/home-server [{fp}] (pen: my-pen)")
+        );
+
+        // 5. Phase-A / missing directory fallback -> peer prefix + fingerprint + pen.
+        let fallback = format_connect_stdio_target_banner("home-server", None, &host_pk, "my-pen");
+        let prefix12 = &host_pk.to_hex()[..12];
+        assert_eq!(
+            fallback,
+            format!("hogman: connected home-server -> {prefix12} [{fp}] (pen: my-pen)")
+        );
+
+        // 6. Control characters and ANSI escapes in handle/device/service/pen MUST be stripped!
+        let mut hostile_dir = DirectorySnapshot::default();
+        hostile_dir.members.insert(
+            host_pk,
+            MemberProfile {
+                handle: "alice\x1b[31m\r\nevil".to_owned(),
+                device_name: "box\x1b]0;pwn\x07\nname".to_owned(),
+                member_id: None,
+            },
+        );
+        let sanitized = format_connect_stdio_target_banner(
+            "svc\x1b[31m\nfake",
+            Some(&hostile_dir),
+            &host_pk,
+            "pen\r\nspoof",
+        );
+        assert!(
+            !sanitized.contains('\x1b')
+                && !sanitized.contains('\r')
+                && !sanitized.contains('\n')
+                && !sanitized.contains('\x07'),
+            "sanitized banner must contain ZERO control/ANSI bytes: {sanitized:?}"
+        );
+        assert!(sanitized.starts_with("hogman: connected "));
+        assert!(sanitized.contains(&format!("[{fp}]")));
     }
 }

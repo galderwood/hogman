@@ -689,6 +689,7 @@ async fn mixed_host_and_ephemeral_alpn_stream_isolation_and_server_disable_conti
             allowed_peers: LocalAllowedPeers::Explicit(vec![f.bob.pk.to_hex()]),
             direct_only: true,
             http_identity: false,
+            peer_identity_key: None,
         }],
     };
     streams_file.save_to_file(&streams_path).unwrap();
@@ -1448,6 +1449,7 @@ async fn pen_inbound_router_routes_alpn_revocation_push_through_embedded_hostd()
     opts.external_inbound_router = true;
     let hostd_cfg = HostdConfig {
         group_id: f.group_id,
+        pen_slug: "ephlab".to_owned(),
         pen_apex: "p.example".to_owned(),
         pinned_genesis_hash: Some(f.state.genesis_hash()),
         pinned_pk_owner: Some(f.sk_owner.public_key()),

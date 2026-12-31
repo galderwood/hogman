@@ -43,8 +43,8 @@ use crate::state::PenClientRecord;
 
 use super::schema::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
-    ServiceManifestEntry, ShareManifestEntry, expand_service_placeholders,
-    validate_manifest_absolute_path,
+    ServiceManifestEntry, ShareManifestEntry, expand_listener_placeholders,
+    expand_service_placeholders, validate_manifest_absolute_path,
 };
 
 /// Validates platform-specific Phase 0 restrictions (`#[cfg(not(unix))]` / Windows).
@@ -68,8 +68,16 @@ pub(crate) fn validate_platform_constraints(
             continue;
         };
         for (service_slug, entry) in &pen.listeners {
+            if entry.peer_identity_key.is_some() {
+                bail!(
+                    "pen '{pen_slug}' listener '{service_slug}': Unix-socket peer_identity_key is not supported on Windows"
+                );
+            }
             let trimmed = entry.target.trim();
-            if trimmed.starts_with('/') || trimmed.starts_with("unix://") {
+            if trimmed.starts_with('/')
+                || trimmed.starts_with("unix://")
+                || trimmed.starts_with("{home}")
+            {
                 bail!(
                     "pen '{pen_slug}' listener '{service_slug}': Unix-socket target is not supported on Windows (use loopback TCP/UDP `target` instead)"
                 );
@@ -443,6 +451,7 @@ pub(crate) fn build_and_validate_services_plan(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_and_validate_pen_plan(
     state_dir: &Path,
+    home_dir: Option<&Path>,
     rec: &PenClientRecord,
     authority_state: &AuthorityState,
     pen_manifest: &PenManifest,
@@ -643,6 +652,7 @@ pub(crate) fn build_and_validate_pen_plan(
             &pen_slug,
             service_slug,
             entry,
+            home_dir,
             authority_state,
             rec.directory.as_ref(),
         )?;
@@ -815,12 +825,7 @@ pub(crate) fn build_and_validate_pen_plan(
                     op: PlanDiffOp::Add,
                     category: "listener",
                     name: service.clone(),
-                    detail: format!(
-                        "{} proto={} allow=[{peers_desc}] direct_only={}",
-                        format_stream_target(ns),
-                        ns.proto.as_str(),
-                        ns.direct_only
-                    ),
+                    detail: format_listener_detail_for_plan(ns, &peers_desc),
                     target_badge: if ns.target_addr.is_some() {
                         Some("[loopback]")
                     } else {
@@ -859,12 +864,7 @@ pub(crate) fn build_and_validate_pen_plan(
                     },
                     category: "listener",
                     name: service.clone(),
-                    detail: format!(
-                        "{} proto={} allow=[{peers_desc}] direct_only={}",
-                        format_stream_target(ns),
-                        ns.proto.as_str(),
-                        ns.direct_only
-                    ),
+                    detail: format_listener_detail_for_plan(ns, &peers_desc),
                     target_badge: if ns.target_addr.is_some() {
                         Some("[loopback]")
                     } else {
@@ -1082,6 +1082,7 @@ fn synthesize_listener_spec(
     pen_slug: &str,
     service_slug: &str,
     entry: &ListenerManifestEntry,
+    home_dir: Option<&Path>,
     authority_state: &AuthorityState,
     directory: Option<&hogman_dag::DirectorySnapshot>,
 ) -> anyhow::Result<(LocalStreamSpec, String)> {
@@ -1098,16 +1099,16 @@ fn synthesize_listener_spec(
         })?,
     };
 
-    let raw_target = entry.target.trim();
+    let target_field_label = format!("pens.{pen_slug}.listeners.{service_slug}.target");
+    let expanded_target =
+        expand_listener_placeholders(&target_field_label, &entry.target, home_dir)?;
+    let raw_target = expanded_target.trim();
     let (target_addr, target_unix) = if raw_target.starts_with("unix://") {
         bail!(
             "pen '{pen_slug}' listener '{service_slug}' target must be a raw absolute Unix socket path (e.g. /run/app.sock), not a unix:// URL"
         );
     } else if raw_target.starts_with('/') {
-        validate_manifest_absolute_path(
-            &format!("pens.{pen_slug}.listeners.{service_slug}.target"),
-            raw_target,
-        )?;
+        validate_manifest_absolute_path(&target_field_label, raw_target)?;
         (None, Some(raw_target.to_owned()))
     } else {
         let parsed: SocketAddr = raw_target.parse().map_err(|err| {
@@ -1122,6 +1123,18 @@ fn synthesize_listener_spec(
             );
         }
         (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
+    };
+
+    let peer_identity_key = match entry.peer_identity_key.as_deref() {
+        Some(raw_key) => {
+            let key_field_label =
+                format!("pens.{pen_slug}.listeners.{service_slug}.peer_identity_key");
+            let expanded_key =
+                expand_listener_placeholders(&key_field_label, raw_key, home_dir)?;
+            validate_manifest_absolute_path(&key_field_label, &expanded_key)?;
+            Some(expanded_key)
+        }
+        None => None,
     };
 
     if matches!(proto, StreamProto::Udp | StreamProto::TcpUdp) {
@@ -1141,6 +1154,24 @@ fn synthesize_listener_spec(
             bail!(
                 "pen '{pen_slug}' listener '{service_slug}': proto '{}' does not support http_identity",
                 proto.as_str()
+            );
+        }
+    }
+
+    if peer_identity_key.is_some() {
+        if target_unix.is_none() {
+            bail!(
+                "pen '{pen_slug}' listener '{service_slug}': peer_identity_key requires a Unix socket target (forbidden on TCP/UDP loopback targets)"
+            );
+        }
+        if proto != StreamProto::Tcp {
+            bail!(
+                "pen '{pen_slug}' listener '{service_slug}': peer_identity_key is supported only with proto = \"tcp\""
+            );
+        }
+        if entry.http_identity {
+            bail!(
+                "pen '{pen_slug}' listener '{service_slug}': peer_identity_key cannot be combined with http_identity = true"
             );
         }
     }
@@ -1199,6 +1230,7 @@ fn synthesize_listener_spec(
         allowed_peers,
         direct_only: entry.direct_only,
         http_identity: entry.http_identity,
+        peer_identity_key,
     };
     Ok((spec, peers_desc))
 }
@@ -1503,6 +1535,22 @@ fn format_stream_target(spec: &LocalStreamSpec) -> String {
         (_, Some(unix)) => sanitize_cli_display(unix),
         (None, None) => "<missing>".to_owned(),
     }
+}
+
+fn format_listener_detail_for_plan(spec: &LocalStreamSpec, peers_desc: &str) -> String {
+    let mut detail = format!(
+        "{} proto={} allow=[{peers_desc}] direct_only={}",
+        format_stream_target(spec),
+        spec.proto.as_str(),
+        spec.direct_only
+    );
+    if let Some(ref key_path) = spec.peer_identity_key {
+        detail.push_str(&format!(
+            " peer_identity_key={}",
+            sanitize_cli_display(key_path)
+        ));
+    }
+    detail
 }
 
 fn format_connect_bind(spec: &LocalConnectSpec) -> String {

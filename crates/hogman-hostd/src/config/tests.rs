@@ -169,6 +169,7 @@ fn base_test_config() -> HostdConfig {
     let owner_pk = hogman_dag::Ed25519SecretKey::from_bytes([0x55u8; 32]).public_key();
     HostdConfig {
         group_id: GroupId([0x11; 32]),
+        pen_slug: "mypen".to_owned(),
         pen_apex: "pens.example".to_owned(),
         pinned_genesis_hash: Some(EntryHash([0xAA; 32])),
         pinned_pk_owner: Some(owner_pk),

@@ -384,6 +384,7 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         proto: Some("tcp".to_owned()),
         direct_only: true,
         http_identity: true,
+        peer_identity_key: Some("{home}/.example-addon/run/peer_identity.key".to_owned()),
     };
     let connect = ConnectManifestEntry {
         service: "api".to_owned(),
@@ -442,6 +443,7 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         proto: _,
         direct_only: _,
         http_identity: _,
+        peer_identity_key: _,
     } = &listener;
     let ConnectManifestEntry {
         service: _,
@@ -499,7 +501,14 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         .expect("listener TOML table");
     assert_eq!(
         keys_of(listener_tbl),
-        set_of(&["target", "allow", "proto", "direct_only", "http_identity"])
+        set_of(&[
+            "target",
+            "allow",
+            "proto",
+            "direct_only",
+            "http_identity",
+            "peer_identity_key",
+        ])
     );
     let connect_tbl = pen_tbl["connects"]["conn"]
         .as_table()

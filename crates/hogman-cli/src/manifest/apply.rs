@@ -681,6 +681,7 @@ pub async fn apply_manifest_with_io_and_service_runtime(
 
         let plan = build_and_validate_pen_plan(
             state_dir,
+            service_env.home_dir.as_deref(),
             &rec,
             &state,
             pen_manifest,

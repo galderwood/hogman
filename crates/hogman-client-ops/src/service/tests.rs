@@ -524,14 +524,24 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         assert_eq!(mode, 0o644, "systemd unit must be 0644");
     }
 
-    // Daemon unit can be inspected and uninstalled cleanly.
+    // Daemon unit can be inspected and uninstalled cleanly (real systemd 255 D-Bus order:
+    // MainPID first, without `--value`).
     let status_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
-        MockRunner::ok("active\nenabled\n7777\n"),
+        MockRunner::ok("MainPID=7777\nActiveState=active\nUnitFileState=enabled\n"),
     ]);
     let st = service_status(&env_active, &status_runner, ServiceKind::Daemon).unwrap();
     assert!(st.installed && st.running && st.enabled);
     assert_eq!(st.pid, Some(7777));
+    assert!(
+        status_runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, args)| !args.iter().any(|a| a == "--value")),
+        "systemctl show must not pass --value (D-Bus order ignores --property order)"
+    );
 
     let un_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
@@ -1862,15 +1872,24 @@ fn d129_systemd_addon_unit_escaping_no_private_tmp_symlink_guards_and_lifecycle(
     assert!(uninstall_addon_service(&sym_env, &MockRunner::default(), "webhook").is_err());
     assert_eq!(std::fs::read(&decoy_unit).unwrap(), b"keep-me");
 
-    // Status + uninstall lifecycle.
+    // Status + uninstall lifecycle (real systemd 255 D-Bus order: MainPID first, no `--value`).
     let status_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
-        MockRunner::ok("active\nenabled\n9090\n"),
+        MockRunner::ok("MainPID=9090\nActiveState=active\nUnitFileState=enabled\n"),
     ]);
     let st = addon_service_status(&env, &status_runner, "webhook").unwrap();
     assert!(st.installed && st.running && st.enabled);
     assert_eq!(st.pid, Some(9090));
     assert!(st.log_path.is_none());
+    assert!(
+        status_runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, args)| !args.iter().any(|a| a == "--value")),
+        "systemctl show must not pass --value (D-Bus order ignores --property order)"
+    );
 
     let un_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
@@ -1882,6 +1901,43 @@ fn d129_systemd_addon_unit_escaping_no_private_tmp_symlink_guards_and_lifecycle(
     assert!(!unit_file.exists());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn systemd_show_parses_key_value_in_real_dbus_order_and_any_permutation() {
+    // Real systemd 255 output order (MainPID first, ActiveState second, UnitFileState third).
+    let (running, enabled, pid, detail) = systemd::parse_systemd_show_values(
+        "MainPID=471409\nActiveState=active\nUnitFileState=enabled\n",
+    );
+    assert!(running);
+    assert!(enabled);
+    assert_eq!(pid, Some(471409));
+    assert_eq!(detail, "active (pid 471409, enabled)");
+
+    // Arbitrary permutation + MainPID=0 + inactive state.
+    let (running, enabled, pid, detail) = systemd::parse_systemd_show_values(
+        "UnitFileState=disabled\nMainPID=0\nActiveState=inactive\n",
+    );
+    assert!(!running);
+    assert!(!enabled);
+    assert_eq!(pid, None);
+    assert_eq!(detail, "inactive (disabled)");
+
+    // Partial output with unknown property ignored.
+    let (running, enabled, pid, detail) =
+        systemd::parse_systemd_show_values("SubState=failed\nActiveState=failed\n");
+    assert!(!running);
+    assert!(!enabled);
+    assert_eq!(pid, None);
+    assert_eq!(detail, "failed");
+
+    // Bare positional lines without Key=Value are ignored rather than misparsing PID as ActiveState.
+    let (running, enabled, pid, detail) =
+        systemd::parse_systemd_show_values("471409\nactive\nenabled\n");
+    assert!(!running);
+    assert!(!enabled);
+    assert_eq!(pid, None);
+    assert_eq!(detail, "inactive");
 }
 
 #[test]

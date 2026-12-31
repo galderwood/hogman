@@ -310,12 +310,27 @@ fn unavailable_hint(kind: ServiceKind) -> String {
     )
 }
 
-/// Parses `systemctl --user show --property=ActiveState,UnitFileState,MainPID --value <unit>`.
+/// Parses `systemctl --user show --property=ActiveState,UnitFileState,MainPID <unit>`
+/// `Key=Value` output in any property order (real `systemd` emits D-Bus interface order such as
+/// `MainPID=...`, `ActiveState=...`, `UnitFileState=...`, ignoring `--property=` order).
 pub fn parse_systemd_show_values(stdout: &str) -> (bool, bool, Option<u32>, String) {
-    let mut lines = stdout.lines().map(str::trim);
-    let active_state = lines.next().unwrap_or("");
-    let unit_file_state = lines.next().unwrap_or("");
-    let main_pid_raw = lines.next().unwrap_or("");
+    let mut active_state = "";
+    let mut unit_file_state = "";
+    let mut main_pid_raw = "";
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        match key.trim() {
+            "ActiveState" => active_state = val,
+            "UnitFileState" => unit_file_state = val,
+            "MainPID" => main_pid_raw = val,
+            _ => {}
+        }
+    }
 
     let running = active_state.eq_ignore_ascii_case("active");
     let enabled = unit_file_state.eq_ignore_ascii_case("enabled");
@@ -446,7 +461,6 @@ pub(super) fn status(
             "--user",
             "show",
             "--property=ActiveState,UnitFileState,MainPID",
-            "--value",
             unit_name,
         ],
     )
@@ -888,7 +902,6 @@ pub(super) fn status_addon(
             "--user",
             "show",
             "--property=ActiveState,UnitFileState,MainPID",
-            "--value",
             &unit_name,
         ],
     )

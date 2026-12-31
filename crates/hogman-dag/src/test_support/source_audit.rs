@@ -8,14 +8,43 @@ use std::path::{Path, PathBuf};
 
 use super::lock_boundary::LockGraph;
 
-/// Returns `<workspace_root>` iff `<workspace_root>/Cargo.lock` is present (using
-/// [`LockGraph::from_manifest_dir`]), returning `None` cleanly for relocated test binaries
-/// executed outside a source checkout (e.g. standalone Windows `.exe`).
-pub fn workspace_root_if_available(manifest_dir: impl AsRef<Path>) -> Option<PathBuf> {
+fn source_audit_required_by_env() -> bool {
+    std::env::var_os("CI").is_some()
+        || std::env::var_os("HOGMAN_REQUIRE_SOURCE_AUDIT")
+            .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
+/// Inner testable helper for [`workspace_root_if_available`]: when `require_checkout` is `true`
+/// (e.g. `CI` or `HOGMAN_REQUIRE_SOURCE_AUDIT=1`), panics fail-closed if `<workspace_root>/Cargo.lock`
+/// or `<workspace_root>/crates/` cannot be located.
+pub fn workspace_root_if_available_with_policy(
+    manifest_dir: impl AsRef<Path>,
+    require_checkout: bool,
+) -> Option<PathBuf> {
     let manifest_dir = manifest_dir.as_ref();
-    let _lock = LockGraph::from_manifest_dir(manifest_dir)?;
-    let root = manifest_dir.parent().and_then(Path::parent)?;
-    root.join("crates").is_dir().then(|| root.to_path_buf())
+    let found = LockGraph::from_manifest_dir(manifest_dir)
+        .and_then(|_| manifest_dir.parent().and_then(Path::parent))
+        .filter(|root| root.join("crates").is_dir())
+        .map(Path::to_path_buf);
+
+    if found.is_none() && require_checkout {
+        panic!(
+            "source audit requires a workspace checkout when CI or HOGMAN_REQUIRE_SOURCE_AUDIT is set, \
+             but Cargo.lock / crates/ were not found starting from {}",
+            manifest_dir.display()
+        );
+    }
+    found
+}
+
+/// Returns `<workspace_root>` iff `<workspace_root>/Cargo.lock` and `<workspace_root>/crates/`
+/// are present (using [`LockGraph::from_manifest_dir`]).
+///
+/// - When `CI` or `HOGMAN_REQUIRE_SOURCE_AUDIT=1` is set in the environment, **fails closed
+///   (panics)** if the workspace checkout is missing so CI can never pass source audits vacuously.
+/// - On local non-CI relocated test binaries (e.g. standalone Windows `.exe`), returns `None`.
+pub fn workspace_root_if_available(manifest_dir: impl AsRef<Path>) -> Option<PathBuf> {
+    workspace_root_if_available_with_policy(manifest_dir, source_audit_required_by_env())
 }
 
 /// Advances `*i` past a Rust line comment, nested block comment, string / byte-string /
@@ -395,36 +424,152 @@ pub fn collect_prod_rs_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Reads a Rust source file and returns its production code with `#[cfg(test)]` /
-/// `#[cfg(all(..., test, ...))]` items and comments stripped.
+/// Asserts that comment-free, `#[cfg(test)]`-stripped production Rust source does NOT contain
+/// any un-gated `mod tests;` / `mod *_tests;` declaration or `#[path = "...tests.rs"]` attribute.
+///
+/// This guarantees that every `tests.rs` / `*_tests.rs` file skipped by [`collect_prod_rs_files`]
+/// is genuinely gated behind `#[cfg(test)]` / `#[cfg(all(..., test, ...))]` and cannot smuggle
+/// production code past the source audits.
+pub fn assert_no_ungated_test_module_decls(file_label: &str, code: &str) {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        if skip_rust_comment_or_literal(bytes, &mut i) {
+            continue;
+        }
+
+        // Check `#[path = "..."]` pointing to `tests.rs` or `*_tests.rs`.
+        if bytes[i..].starts_with(b"#[") {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            let attr_start = j;
+            while j < n && depth > 0 {
+                if skip_rust_comment_or_literal(bytes, &mut j) {
+                    continue;
+                }
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let attr_body = &code[attr_start..j - 1];
+                let trimmed = attr_body.trim_start();
+                if let Some(after_path) = trimmed.strip_prefix("path")
+                    && after_path.trim_start().starts_with('=')
+                    && let Some(eq) = after_path.find('=')
+                {
+                    let rhs = after_path[eq + 1..].trim();
+                    if let Some(rest) = rhs.strip_prefix('"')
+                        && let Some(end_q) = rest.find('"')
+                    {
+                        let target = &rest[..end_q];
+                        let basename = target.rsplit(['/', '\\']).next().unwrap_or(target);
+                        assert!(
+                            basename != "tests.rs" && !basename.ends_with("_tests.rs"),
+                            "production file '{file_label}' declares un-gated #[path = {target:?}] pointing at a skipped test filename"
+                        );
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        // Check un-gated `mod tests` or `mod <ident>_tests`.
+        if bytes[i..].starts_with(b"mod") {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'#');
+            let after_kw = i + 3;
+            let next_ok = after_kw < n && bytes[after_kw].is_ascii_whitespace();
+            if prev_ok && next_ok {
+                let mut j = after_kw;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let ident_start = j;
+                while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let ident = &code[ident_start..j];
+                if ident == "tests" || ident.ends_with("_tests") {
+                    let mut k = j;
+                    while k < n && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < n && (bytes[k] == b';' || bytes[k] == b'{') {
+                        panic!(
+                            "production file '{file_label}' declares un-gated `mod {ident}` (skipped `tests.rs` / `*_tests.rs` modules MUST be behind `#[cfg(test)]`)"
+                        );
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+}
+
+/// Reads a Rust source file, strips `#[cfg(test)]` / `#[cfg(all(..., test, ...))]` items and
+/// comments, and verifies no un-gated `mod tests` / `mod *_tests` declaration survived.
 pub fn prod_source_without_comments(path: &Path) -> String {
     let raw = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
     let prod = strip_cfg_test_items(&raw);
-    strip_rust_comments(&prod)
+    let clean = strip_rust_comments(&prod);
+    assert_no_ungated_test_module_decls(&path.display().to_string(), &clean);
+    clean
 }
 
-/// Extracts every `const ALPN_<IDENT>` declaration name (whether `pub`, `pub(crate)`, or private)
-/// from comment-free production Rust source.
-pub fn extract_alpn_const_names(code: &str) -> Vec<String> {
+/// Extracts every `const ALPN_<IDENT>`, `static ALPN_<IDENT>`, and `static mut ALPN_<IDENT>`
+/// declaration name (whether `pub`, `pub(crate)`, or private) from comment-free production Rust
+/// source.
+pub fn extract_alpn_symbol_names(code: &str) -> Vec<String> {
     let bytes = code.as_bytes();
     let n = bytes.len();
     let mut found = Vec::new();
     let mut i = 0usize;
 
     while i < n {
-        // Skip string/char literals so `"const ALPN_FAKE"` inside a string is never matched.
+        // Skip string/char literals so `"const ALPN_FAKE"` or `"static ALPN_FAKE"` inside a string
+        // is never matched.
         if skip_rust_comment_or_literal(bytes, &mut i) {
             continue;
         }
-        if bytes[i..].starts_with(b"const") {
+        let kw_len = if bytes[i..].starts_with(b"const") {
+            Some(5usize)
+        } else if bytes[i..].starts_with(b"static") {
+            Some(6usize)
+        } else {
+            None
+        };
+        if let Some(len) = kw_len {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let after_kw = i + 5;
+            let after_kw = i + len;
             let next_ok = after_kw < n && bytes[after_kw].is_ascii_whitespace();
             if prev_ok && next_ok {
                 let mut j = after_kw;
                 while j < n && bytes[j].is_ascii_whitespace() {
                     j += 1;
+                }
+                // Handle `static mut ALPN_*` as well as `static ALPN_*` and `const ALPN_*`.
+                if len == 6
+                    && bytes[j..].starts_with(b"mut")
+                    && j + 3 < n
+                    && bytes[j + 3].is_ascii_whitespace()
+                {
+                    j += 3;
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
                 }
                 if bytes[j..].starts_with(b"ALPN_") {
                     let ident_start = j;

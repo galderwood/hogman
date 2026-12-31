@@ -284,9 +284,9 @@ mod surface_area_lockfile {
     use std::path::Path;
 
     use crate::pobox::{AppEnvelope, MailBody};
-    use crate::test_support::lock_boundary::LockGraph;
     use crate::test_support::source_audit::{
-        collect_prod_rs_files, extract_alpn_const_names, prod_source_without_comments,
+        collect_prod_rs_files, extract_alpn_symbol_names, prod_source_without_comments,
+        workspace_root_if_available,
     };
     use crate::{ALPN_STREAM, ALPN_WEB, HostShareKind, StreamProto};
 
@@ -322,9 +322,10 @@ mod surface_area_lockfile {
         assert_eq!(ALPN_WEB, b"hogman-web/2");
         assert_eq!(ALPN_STREAM, b"hogman-stream/1");
 
-        // Relocated-binary guard (`#6634`): only audit checkout source when `Cargo.lock` exists.
+        // Relocated-binary guard (`#6634`): fail closed under CI / HOGMAN_REQUIRE_SOURCE_AUDIT;
+        // skip cleanly on local non-CI standalone `.exe` runs outside a checkout.
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        if LockGraph::from_manifest_dir(manifest_dir).is_some() {
+        if workspace_root_if_available(manifest_dir).is_some() {
             let src_dir = manifest_dir.join("src");
             let mut actual: BTreeSet<(String, String)> = BTreeSet::new();
             for path in collect_prod_rs_files(&src_dir) {
@@ -334,7 +335,7 @@ mod surface_area_lockfile {
                     .to_string_lossy()
                     .replace('\\', "/");
                 let code = prod_source_without_comments(&path);
-                for name in extract_alpn_const_names(&code) {
+                for name in extract_alpn_symbol_names(&code) {
                     actual.insert((rel.clone(), name));
                 }
             }

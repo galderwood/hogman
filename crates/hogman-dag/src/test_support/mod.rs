@@ -289,6 +289,8 @@ mod inline_tests {
 }
 
 pub const ALPN_AFTER: &[u8] = b"hogman-after/1";
+pub static ALPN_STATIC_PROBE: &[u8] = b"hogman-static/1";
+static mut ALPN_STATIC_MUT_PROBE: &[u8] = b"hogman-static-mut/1";
 "#;
         let prod = super::source_audit::strip_cfg_test_items(sample);
         let clean = super::source_audit::strip_rust_comments(&prod);
@@ -298,9 +300,37 @@ pub const ALPN_AFTER: &[u8] = b"hogman-after/1";
         assert!(!clean.contains("ALPN_INLINE_TEST"));
         assert!(!clean.contains("ALPN_COMMENTED"));
         assert!(!clean.contains("ALPN_BLOCK"));
+        super::source_audit::assert_no_ungated_test_module_decls("sample.rs", &clean);
         assert_eq!(
-            super::source_audit::extract_alpn_const_names(&clean),
-            vec!["ALPN_REAL".to_owned(), "ALPN_AFTER".to_owned()]
+            super::source_audit::extract_alpn_symbol_names(&clean),
+            vec![
+                "ALPN_REAL".to_owned(),
+                "ALPN_AFTER".to_owned(),
+                "ALPN_STATIC_PROBE".to_owned(),
+                "ALPN_STATIC_MUT_PROBE".to_owned(),
+            ]
+        );
+
+        // Verify un-gated `mod sneaky_tests;` fails closed.
+        let ungated = std::panic::catch_unwind(|| {
+            super::source_audit::assert_no_ungated_test_module_decls(
+                "sneaky.rs",
+                "pub mod sneaky_tests;",
+            );
+        });
+        assert!(ungated.is_err(), "un-gated `mod sneaky_tests;` must fail closed");
+
+        // Verify relocated binary policy: non-CI returns None, CI/required fails closed.
+        let missing = Path::new("/nonexistent-relocated-manifest-dir/crates/hogman-dag");
+        assert!(
+            super::source_audit::workspace_root_if_available_with_policy(missing, false).is_none()
+        );
+        let ci_missing = std::panic::catch_unwind(|| {
+            let _ = super::source_audit::workspace_root_if_available_with_policy(missing, true);
+        });
+        assert!(
+            ci_missing.is_err(),
+            "missing workspace checkout under CI/required policy must fail closed"
         );
     }
 }

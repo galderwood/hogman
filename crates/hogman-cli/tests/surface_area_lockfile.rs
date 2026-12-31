@@ -39,7 +39,7 @@ use hogman_cli::update::UPDATE_SERIAL_FILENAME;
 use hogman_client_core::share_query::default_shares_file_path;
 use hogman_dag::GroupId;
 use hogman_dag::test_support::source_audit::{
-    collect_prod_rs_files, extract_alpn_const_names, prod_source_without_comments,
+    collect_prod_rs_files, extract_alpn_symbol_names, prod_source_without_comments,
     skip_rust_comment_or_literal, workspace_root_if_available,
 };
 use hogman_hostd::config::default_streams_file_path;
@@ -249,6 +249,87 @@ fn extract_dot_join_file_literals(code: &str, exts: &[&str]) -> Vec<String> {
     out
 }
 
+/// Returns `true` iff `ident` appears as a standalone identifier token (bounded on both left and
+/// right by non-identifier characters) outside string/char literals.
+fn contains_ident(code: &str, ident: &str) -> bool {
+    let bytes = code.as_bytes();
+    let ident_bytes = ident.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if skip_rust_comment_or_literal(bytes, &mut i) {
+            continue;
+        }
+        if bytes[i..].starts_with(ident_bytes) {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let end = i + ident_bytes.len();
+            let next_ok =
+                end == n || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fails closed on any production `use` statement that imports `reqwest::Client` or
+/// `reqwest::ClientBuilder` (with or without `as` aliases or brace groups), glob-imports
+/// `reqwest::*`, or aliases the `reqwest` crate (`use reqwest as ...;`).
+///
+/// Legitimate non-client imports such as `use reqwest::Certificate;` or `use reqwest::StatusCode;`
+/// remain allowed.
+fn assert_no_forbidden_reqwest_imports(rel: &str, code: &str) {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        if skip_rust_comment_or_literal(bytes, &mut i) {
+            continue;
+        }
+        if bytes[i..].starts_with(b"use") {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_use = i + 3;
+            let next_ok = after_use < n && bytes[after_use].is_ascii_whitespace();
+            if prev_ok && next_ok {
+                let mut j = after_use;
+                while j < n {
+                    if skip_rust_comment_or_literal(bytes, &mut j) {
+                        continue;
+                    }
+                    if bytes[j] == b';' {
+                        break;
+                    }
+                    j += 1;
+                }
+                let stmt = &code[i..j.min(n)];
+                if contains_ident(stmt, "reqwest") {
+                    let has_glob = stmt.contains('*');
+                    let has_crate_alias = {
+                        let compact: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+                        compact.contains("reqwest as ")
+                    };
+                    let names_client =
+                        contains_ident(stmt, "Client") || contains_ident(stmt, "ClientBuilder");
+                    if has_glob || has_crate_alias || names_client {
+                        panic!(
+                            "production file '{rel}' must qualify `reqwest::Client` explicitly instead of `{}`",
+                            stmt.trim()
+                        );
+                    }
+                }
+                i = (j + 1).min(n);
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Finds all byte offsets in comment-free code where `needle` occurs outside string/char literals,
 /// enforcing a left identifier boundary whenever `needle` starts with an identifier character.
 fn find_code_occurrences(code: &str, needle: &str) -> Vec<usize> {
@@ -447,7 +528,7 @@ fn surface_area_lockfile_workspace_alpns_exact_set() {
 
     let mut actual: BTreeSet<(String, String)> = BTreeSet::new();
     for (rel, code) in workspace_prod_sources(&ws_root) {
-        for name in extract_alpn_const_names(code) {
+        for name in extract_alpn_symbol_names(code) {
             actual.insert((rel.clone(), name));
         }
     }
@@ -862,33 +943,28 @@ fn surface_area_lockfile_outbound_http_client_builders_and_discipline() {
     let mut builder_windows: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (rel, code) in workspace_prod_sources(&ws_root) {
-        // Forbid unconfigured default clients and direct convenience helpers anywhere in prod.
+        // Forbid unconfigured default clients, trait-qualified Default bypasses, and direct
+        // convenience helpers anywhere in production code.
         for forbidden in [
             "reqwest::Client::new(",
+            "reqwest::Client::default(",
             "reqwest::ClientBuilder::new(",
+            "reqwest::ClientBuilder::default(",
+            "Client::default(",
+            "ClientBuilder::default(",
+            "reqwest::Client as",
+            "reqwest::ClientBuilder as",
             "reqwest::get(",
             "reqwest::blocking",
-            "use reqwest::Client;",
-            "use reqwest::ClientBuilder;",
         ] {
             assert!(
                 find_code_occurrences(code, forbidden).is_empty(),
                 "production file '{rel}' uses forbidden outbound HTTP shortcut `{forbidden}`"
             );
         }
-        // Also guard against `use reqwest::{..., Client, ...}` bypassing `reqwest::Client::` qualification.
-        if code.contains("use reqwest::{") {
-            for line in code.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("use reqwest::{")
-                    && (trimmed.contains("Client") || trimmed.contains("ClientBuilder"))
-                {
-                    panic!(
-                        "production file '{rel}' must qualify `reqwest::Client` explicitly instead of `{trimmed}`"
-                    );
-                }
-            }
-        }
+        // Reject any `use reqwest::...` importing `Client`/`ClientBuilder` (including `as` aliases
+        // and multi-line brace groups), glob `reqwest::*`, or `use reqwest as ...;`.
+        assert_no_forbidden_reqwest_imports(rel, code);
 
         let hits = find_code_occurrences(code, "reqwest::Client::builder(");
         if !hits.is_empty() {

@@ -12,9 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hogman_dag::StreamProto;
-use hogman_dag::test_support::lock_boundary::LockGraph;
 use hogman_dag::test_support::source_audit::{
-    collect_prod_rs_files, prod_source_without_comments,
+    collect_prod_rs_files, prod_source_without_comments, workspace_root_if_available,
 };
 
 use crate::daemon::{DaemonIpcRequest, EventsConsumer};
@@ -196,9 +195,10 @@ fn count_call_token(haystack: &str, needle: &str) -> usize {
 
 #[test]
 fn surface_area_lockfile_daemon_inbound_listeners_exact_set() {
-    // Relocated-binary guard (`#6634`): skip source checkout audit when running standalone `.exe`.
+    // Relocated-binary guard (`#6634`): fail closed under CI / HOGMAN_REQUIRE_SOURCE_AUDIT;
+    // skip cleanly on local non-CI standalone `.exe` runs outside a checkout.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if LockGraph::from_manifest_dir(manifest_dir).is_none() {
+    if workspace_root_if_available(manifest_dir).is_none() {
         eprintln!(
             "skipping daemon inbound listener source audit: relocated test binary without checkout"
         );

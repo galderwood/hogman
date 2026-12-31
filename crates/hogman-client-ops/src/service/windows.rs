@@ -116,7 +116,10 @@ pub fn encode_utf16le_with_bom(xml: &str) -> Vec<u8> {
 /// - `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`, `<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>`
 /// - `<Enabled>true</Enabled>`
 /// - `<Exec>`: raw XML-escaped canonical `<Command>`, optional CommandLineToArgvW-quoted `<Arguments>`,
-///   optional raw XML-escaped `<WorkingDirectory>` (never invents unsupported `<Environment>` tags).
+///   optional raw XML-escaped `<WorkingDirectory>` — rejecting `%` in ALL THREE (`<Command>`,
+///   `<Arguments>`, `<WorkingDirectory>`) because Task Scheduler expands `%VAR%` references.
+/// - Task Scheduler XML 1.2 has no `<Environment>` block; addons on Windows fall back to the
+///   default state directory / `PATH`.
 pub fn render_windows_addon_task_xml(
     name: &str,
     user_sid: &str,
@@ -131,6 +134,11 @@ pub fn render_windows_addon_task_xml(
     }
 
     let raw_cmd = strip_windows_verbatim_prefix_str(&program_args[0]);
+    if raw_cmd.contains('%') {
+        bail!(
+            "refusing '%' character in Scheduled Task Command ({raw_cmd:?}): Windows Task Scheduler expands %VAR% references"
+        );
+    }
     let escaped_cmd = xml_escape_text("task XML Command", &raw_cmd)?;
     let escaped_sid = xml_escape_text("task XML UserId", user_sid)?;
     let escaped_name = xml_escape_text("task XML Description", name)?;
@@ -146,6 +154,11 @@ pub fn render_windows_addon_task_xml(
     let cwd_xml = match cwd {
         Some(raw_cwd) => {
             let clean_cwd = strip_windows_verbatim_prefix_str(raw_cwd);
+            if clean_cwd.contains('%') {
+                bail!(
+                    "refusing '%' character in Scheduled Task WorkingDirectory ({clean_cwd:?}): Windows Task Scheduler expands %VAR% references"
+                );
+            }
             let escaped_cwd = xml_escape_text("task XML WorkingDirectory", &clean_cwd)?;
             format!("      <WorkingDirectory>{escaped_cwd}</WorkingDirectory>\r\n")
         }

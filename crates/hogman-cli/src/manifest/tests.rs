@@ -2712,16 +2712,35 @@ env = { TOKEN = "secret" }
     );
 
     // 3. Exact `{home}` and `{state_dir}` expansion ONLY; never expands `$HOME`, `%USERPROFILE%`, `~/`, or unknown tokens.
-    let home = Path::new("/opt/example-home");
-    let state = Path::new("/opt/example-home/.hogman");
+    #[cfg(windows)]
+    let (home_base, state_base, sep) = (r"C:\opt\example-home", r"C:\opt\example-home\.hogman", "\\");
+    #[cfg(not(windows))]
+    let (home_base, state_base, sep) = ("/opt/example-home", "/opt/example-home/.hogman", "/");
+    let home = Path::new(home_base);
+    let state = Path::new(state_base);
     assert_eq!(
         expand_service_placeholders("test", "{home}/.local/bin/tool", Some(home), state).unwrap(),
-        "/opt/example-home/.local/bin/tool"
+        format!("{home_base}/.local/bin/tool")
     );
     assert_eq!(
         expand_service_placeholders("test", "{state_dir}/api/api.sock", Some(home), state).unwrap(),
-        "/opt/example-home/.hogman/api/api.sock"
+        format!("{state_base}/api/api.sock")
     );
+    // Verbatim Windows prefix (`\\?\`) on home/state_dir must be stripped identically.
+    #[cfg(windows)]
+    {
+        let vhome = Path::new(r"\\?\C:\opt\example-home\");
+        let vstate = Path::new(r"\\?\C:\opt\example-home\.hogman\");
+        assert_eq!(
+            expand_service_placeholders("test", "{home}/bin/app.exe", Some(vhome), vstate).unwrap(),
+            r"C:\opt\example-home/bin/app.exe"
+        );
+        assert_eq!(
+            expand_service_placeholders("test", "{state_dir}/api.sock", Some(vhome), vstate).unwrap(),
+            r"C:\opt\example-home\.hogman/api.sock"
+        );
+    }
+
     // Unknown `{...}` placeholders and ANY `$` env-var syntax MUST fail closed (`#6792`)!
     for bad_placeholder in [
         "{HOME}/bin/tool",
@@ -2759,29 +2778,46 @@ env = { TOKEN = "secret" }
 
     // 4. Shortening: `<state_dir>` prefix FIRST, then `$HOME`, strictly on path boundaries!
     assert_eq!(
-        shorten_service_placeholders("/opt/example-home/.hogman/api/api.sock", Some(home), state),
-        "{state_dir}/api/api.sock"
+        shorten_service_placeholders(
+            &format!("{state_base}{sep}api{sep}api.sock"),
+            Some(home),
+            state
+        ),
+        format!("{{state_dir}}{sep}api{sep}api.sock")
     );
     assert_eq!(
-        shorten_service_placeholders("/opt/example-home/.hogman", Some(home), state),
+        shorten_service_placeholders(state_base, Some(home), state),
         "{state_dir}"
     );
     assert_eq!(
-        shorten_service_placeholders("/opt/example-home/.local/bin/tool", Some(home), state),
-        "{home}/.local/bin/tool"
+        shorten_service_placeholders(
+            &format!("{home_base}{sep}.local{sep}bin{sep}tool"),
+            Some(home),
+            state
+        ),
+        format!("{{home}}{sep}.local{sep}bin{sep}tool")
     );
     assert_eq!(
-        shorten_service_placeholders("--config=/opt/example-home/.config/app.json", Some(home), state),
-        "--config={home}/.config/app.json"
+        shorten_service_placeholders(
+            &format!("--config={home_base}{sep}.config{sep}app.json"),
+            Some(home),
+            state
+        ),
+        format!("--config={{home}}{sep}.config{sep}app.json")
     );
     // Non-boundary sibling paths MUST NOT be shortened!
+    let sibling_home = format!("{home_base}2{sep}bin{sep}tool");
     assert_eq!(
-        shorten_service_placeholders("/opt/example-home2/bin/tool", Some(home), state),
-        "/opt/example-home2/bin/tool"
+        shorten_service_placeholders(&sibling_home, Some(home), state),
+        sibling_home
     );
     assert_eq!(
-        shorten_service_placeholders("/opt/example-home/.hogman-backup/x", Some(home), state),
-        "{home}/.hogman-backup/x"
+        shorten_service_placeholders(
+            &format!("{home_base}{sep}.hogman-backup{sep}x"),
+            Some(home),
+            state
+        ),
+        format!("{{home}}{sep}.hogman-backup{sep}x")
     );
 }
 

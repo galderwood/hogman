@@ -134,6 +134,23 @@ pub fn escape_systemd_arg(label: &str, arg: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
+/// Escapes a `systemd.exec(5)` `WorkingDirectory=` path: rejects empty strings, NUL, and ASCII
+/// control characters (`\r`, `\n`, `< 0x20`, `0x7f`) and escapes `%` specifiers as `%%` WITHOUT
+/// adding surrounding quotes or backslash-escaping spaces (`systemd` does not strip C-style
+/// quotes from `WorkingDirectory=`).
+pub fn escape_systemd_working_directory(label: &str, dir: &str) -> anyhow::Result<String> {
+    validate_no_control_chars(label, dir)?;
+    let mut out = String::with_capacity(dir.len());
+    for ch in dir.chars() {
+        if ch == '%' {
+            out.push_str("%%");
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
 /// Renders a hardened `systemd --user` unit for [`ServiceKind::Daemon`] (`UMask=0077`,
 /// `NoNewPrivileges=yes`, `PrivateTmp=yes`, `Restart=on-failure`, `RestartSec=5`).
 pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow::Result<String> {
@@ -169,7 +186,8 @@ pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow
 
 /// Renders a hardened `systemd --user` unit for a managed addon service (`D-129`):
 /// - Dynamic `After=<daemon_unit>` / `Wants=<daemon_unit>` (prod vs `dev-client`)
-/// - `escape_systemd_arg` (`%%`/`$$`) on every `ExecStart` arg, `WorkingDirectory`, and `Environment=`
+/// - `escape_systemd_arg` (`%%`/`$$`) on every `ExecStart` arg and `Environment=`
+/// - `escape_systemd_working_directory` (`%%`, unquoted) on `WorkingDirectory=`
 /// - Fixed non-secret env `HOGMAN_BIN` + `HOGMAN_STATE_DIR` (NEVER edits `PATH`)
 /// - `Restart=on-failure`, `RestartSec=5`, `UMask=0077`, `NoNewPrivileges=yes`
 /// - Deliberately OMITS `PrivateTmp=yes` so `/tmp` sockets remain reachable by addons.
@@ -201,7 +219,7 @@ pub fn render_systemd_addon_unit(
     let cwd_line = match cwd {
         Some(dir) => format!(
             "WorkingDirectory={}\n",
-            escape_systemd_arg("WorkingDirectory", dir)?
+            escape_systemd_working_directory("WorkingDirectory", dir)?
         ),
         None => String::new(),
     };

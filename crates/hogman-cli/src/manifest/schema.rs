@@ -353,10 +353,25 @@ fn normalize_placeholder_base(path: &Path) -> Option<String> {
     Some(s)
 }
 
+fn resolve_placeholder_base(
+    field_label: &str,
+    token: &str,
+    path: &Path,
+) -> anyhow::Result<String> {
+    let clean = resolve_clean_absolute_path(path)?;
+    normalize_placeholder_base(&clean).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{field_label}: cannot expand '{token}': resolved path is not valid UTF-8"
+        )
+    })
+}
+
 /// Deterministically expands ONLY exact built-in `{home}` and `{state_dir}` tokens in a
-/// `[services.<name>]` `exec` argument or `cwd` value (single-pass), and FAILS CLOSED on any
-/// other `{...}` placeholder (e.g. `{HOME}`, `{foo}`, `{}`) or any `$` environment-variable
-/// syntax (e.g. `$HOME`, `${USER}`) instead of silently passing them through (`#6792`).
+/// `[services.<name>]` `exec` argument or `cwd` value (single-pass, normalizing both bases
+/// uniformly via [`resolve_clean_absolute_path`] and stripping any Windows `\\?\` prefix), and
+/// FAILS CLOSED on any other `{...}` placeholder (e.g. `{HOME}`, `{foo}`, `{}`) or any `$`
+/// environment-variable syntax (e.g. `$HOME`, `${USER}`) instead of silently passing them
+/// through (`#6792`).
 pub fn expand_service_placeholders(
     field_label: &str,
     raw: &str,
@@ -370,34 +385,33 @@ pub fn expand_service_placeholders(
         return Ok(raw.to_owned());
     }
 
+    let mut cached_home_str: Option<String> = None;
     let mut cached_state_str: Option<String> = None;
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
     while i < raw.len() {
         let rest = &raw[i..];
         if rest.starts_with(HOME_TOKEN) {
-            let home_path = home_dir.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{field_label}: cannot expand '{HOME_TOKEN}': HOME / USERPROFILE is unset"
-                )
-            })?;
-            let home_str = normalize_placeholder_base(home_path).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{field_label}: cannot expand '{HOME_TOKEN}': home directory is not valid UTF-8"
-                )
-            })?;
-            out.push_str(&home_str);
+            let home_str = match cached_home_str {
+                Some(ref s) => s.as_str(),
+                None => {
+                    let home_path = home_dir.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{field_label}: cannot expand '{HOME_TOKEN}': HOME / USERPROFILE is unset"
+                        )
+                    })?;
+                    let normalized = resolve_placeholder_base(field_label, HOME_TOKEN, home_path)?;
+                    cached_home_str.insert(normalized).as_str()
+                }
+            };
+            out.push_str(home_str);
             i += HOME_TOKEN.len();
         } else if rest.starts_with(STATE_DIR_TOKEN) {
             let state_str = match cached_state_str {
                 Some(ref s) => s.as_str(),
                 None => {
-                    let state_clean = resolve_clean_absolute_path(state_dir)?;
-                    let normalized = normalize_placeholder_base(&state_clean).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "{field_label}: cannot expand '{STATE_DIR_TOKEN}': state_dir is not valid UTF-8"
-                        )
-                    })?;
+                    let normalized =
+                        resolve_placeholder_base(field_label, STATE_DIR_TOKEN, state_dir)?;
                     cached_state_str.insert(normalized).as_str()
                 }
             };

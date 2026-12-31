@@ -1,5 +1,5 @@
 //! Declarative OS-native addon services (`[services.<name>]` in `hogman.toml`, `D-129`)
-//! and slug-only local state ledger (`<state_dir>/services.json`).
+//! and local `0600` state ledger (`<state_dir>/services.json`).
 //!
 //! Trust model:
 //! - `[services.<name>]` runs arbitrary local code as your OS user at every login (Hogman does
@@ -7,12 +7,16 @@
 //!
 //! Hardening invariants:
 //! - Refuses root (`euid == 0` or non-empty `SUDO_UID` on Unix) for per-user addon service management.
-//! - Stores ONLY service slugs + `(exec, cwd)` in `<state_dir>/services.json` (`0600`, `O_NOFOLLOW`,
-//!   `<= 64 KiB`, `version = 1`, `deny_unknown_fields`) — NEVER unit file paths.
+//! - Local `0600` ledger `<state_dir>/services.json` (`O_NOFOLLOW`, `<= 64 KiB`, `version = 1`,
+//!   `deny_unknown_fields`) stores only `(exec, cwd)` per service slug and NEVER stores OS unit
+//!   file paths.
 //! - Every OS unit path is derived strictly in code from `(slug, IS_DEV_CLIENT)` inside the
 //!   reserved per-user OS service directory (refusing symlinks via `lstat`).
 //! - Canonicalizes `exec[0]` (verified via `#4401` `verify_executable_binary`) and optional `cwd`
 //!   (verified non-symlink real directory passing `verify_ancestor_dir_policy` / Windows ACLs).
+//! - macOS/Linux units inject fixed `HOGMAN_STATE_DIR` and `HOGMAN_BIN` (never editing `PATH`);
+//!   Windows Task Scheduler XML 1.2 has no `<Environment>` block so addons on Windows fall back to
+//!   the default state directory / `PATH`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -41,7 +45,8 @@ pub const MAX_ADDON_SERVICES: usize = 16;
 /// Maximum number of `exec` arguments per addon service (`1..=64`).
 pub const MAX_ADDON_EXEC_ARGS: usize = 64;
 
-/// Maximum size of macOS `<state_dir>/logs/addon-<name>.log` before bounded startup truncation (`10 MiB`).
+/// Size threshold (`10 MiB`) above which macOS `<state_dir>/logs/addon-<name>.log` is truncated
+/// during `hogman apply` and `hogman service start|restart` (logs are not rotated at runtime).
 pub const ADDON_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// One managed addon service entry persisted in `<state_dir>/services.json`.
@@ -413,12 +418,32 @@ pub fn verify_addon_service_spec(
     }
     for (idx, arg) in spec.exec.iter().enumerate() {
         validate_no_control_chars(&format!("service '{name}' exec[{idx}]"), arg)?;
+        #[cfg(windows)]
+        if arg.contains('%') {
+            bail!(
+                "service '{name}' exec[{idx}] must not contain '%' on Windows (Task Scheduler expands %VAR% references)"
+            );
+        }
+    }
+    #[cfg(windows)]
+    if let Some(ref raw_cwd) = spec.cwd
+        && raw_cwd.contains('%')
+    {
+        bail!(
+            "service '{name}' cwd must not contain '%' on Windows (Task Scheduler expands %VAR% references)"
+        );
     }
 
     let canon_bin = verify_executable_binary(Path::new(&spec.exec[0]))
         .with_context(|| format!("service '{name}' exec[0] failed binary security check"))?;
     let clean_bin = strip_windows_verbatim_prefix(&canon_bin);
     let bin_str = path_to_safe_utf8(&format!("service '{name}' exec[0]"), &clean_bin)?.to_owned();
+    #[cfg(windows)]
+    if bin_str.contains('%') {
+        bail!(
+            "service '{name}' canonical exec[0] must not contain '%' on Windows (Task Scheduler expands %VAR% references)"
+        );
+    }
 
     let mut verified_exec = Vec::with_capacity(spec.exec.len());
     verified_exec.push(bin_str);
@@ -430,7 +455,14 @@ pub fn verify_addon_service_spec(
             let canon_cwd = verify_addon_cwd(Path::new(raw_cwd))
                 .with_context(|| format!("service '{name}' cwd failed security check"))?;
             let clean_cwd = strip_windows_verbatim_prefix(&canon_cwd);
-            Some(path_to_safe_utf8(&format!("service '{name}' cwd"), &clean_cwd)?.to_owned())
+            let cwd_str = path_to_safe_utf8(&format!("service '{name}' cwd"), &clean_cwd)?.to_owned();
+            #[cfg(windows)]
+            if cwd_str.contains('%') {
+                bail!(
+                    "service '{name}' canonical cwd must not contain '%' on Windows (Task Scheduler expands %VAR% references)"
+                );
+            }
+            Some(cwd_str)
         }
         None => None,
     };

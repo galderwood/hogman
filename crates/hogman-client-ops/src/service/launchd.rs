@@ -74,8 +74,9 @@ pub fn addon_log_path(state_dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// Ensures `<state_dir>/logs/` (`0700`) and `<state_dir>/logs/addon-<name>.log` (`0600`,
-/// `O_NOFOLLOW`, rejecting symlinks) exist, truncating the log file on startup if it exceeds
-/// [`ADDON_LOG_MAX_BYTES`] (`10 MiB`).
+/// `O_NOFOLLOW`, rejecting symlinks) exist, truncating the log file above [`ADDON_LOG_MAX_BYTES`]
+/// (`10 MiB`) during `hogman apply` and `hogman service start|restart` (logs are not rotated at
+/// runtime).
 pub fn prepare_addon_log_file(state_dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     validate_addon_service_slug(name)?;
     let abs_state = resolve_clean_absolute_path(state_dir)?;

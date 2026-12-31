@@ -1796,9 +1796,36 @@ fn d129_systemd_addon_unit_escaping_no_private_tmp_symlink_guards_and_lifecycle(
         unit_text.contains("\"%%h/$$HOME/say \\\"hi\\\" \\\\end\""),
         "ExecStart escaping mismatch:\n{unit_text}"
     );
+    let canon_work = std::fs::canonicalize(&work_dir).unwrap();
+    let expected_cwd_line = format!(
+        "WorkingDirectory={}\n",
+        canon_work.display().to_string().replace('%', "%%")
+    );
     assert!(
-        unit_text.contains("WorkingDirectory=") && unit_text.contains("work %%h $$HOME dir"),
-        "WorkingDirectory escaping mismatch:\n{unit_text}"
+        unit_text.contains(&expected_cwd_line),
+        "WorkingDirectory must be unquoted with only '%' escaped as '%%' (expected {expected_cwd_line:?}):\n{unit_text}"
+    );
+    assert!(
+        !unit_text.contains("WorkingDirectory=\""),
+        "systemd WorkingDirectory= MUST NOT be C-quoted (systemd.exec(5) does not strip quotes):\n{unit_text}"
+    );
+    // Direct unit check on escape_systemd_working_directory + render_systemd_addon_unit:
+    assert_eq!(
+        systemd::escape_systemd_working_directory("WorkingDirectory", "/opt/my app/%h").unwrap(),
+        "/opt/my app/%%h"
+    );
+    assert!(systemd::escape_systemd_working_directory("WorkingDirectory", "/opt/bad\nline").is_err());
+    let rendered_cwd_check = systemd::render_systemd_addon_unit(
+        "webhook",
+        &["/usr/local/bin/webhook".to_owned()],
+        Some("/opt/my app/%h"),
+        "/opt/hogman-state",
+        "/usr/local/bin/hogman",
+    )
+    .unwrap();
+    assert!(
+        rendered_cwd_check.contains("WorkingDirectory=/opt/my app/%%h\n"),
+        "expected unquoted WorkingDirectory=/opt/my app/%%h:\n{rendered_cwd_check}"
     );
     assert!(unit_text.contains("Environment=\"HOGMAN_BIN="));
     assert!(unit_text.contains("Environment=\"HOGMAN_STATE_DIR="));
@@ -2060,7 +2087,27 @@ fn d129_windows_addon_task_xml_utf16le_bom_sid_escaping_and_temp_cleanup() {
     assert!(!minimal_xml.contains("<Arguments>"));
     assert!(!minimal_xml.contains("<WorkingDirectory>"));
 
-    // `%` in exec[1..] MUST fail closed on Windows!
+    // `%` in <Command>, <Arguments>, AND <WorkingDirectory> MUST ALL fail closed on Windows!
+    assert!(
+        windows::render_windows_addon_task_xml(
+            "bad-cmd-pct",
+            test_sid,
+            &[r"C:\tools\%PUBLIC%\x.exe".to_owned()],
+            None,
+        )
+        .is_err(),
+        "Windows Task Scheduler XML must reject '%' in <Command>"
+    );
+    assert!(
+        windows::render_windows_addon_task_xml(
+            "bad-cwd-pct",
+            test_sid,
+            &[r"C:\App\app.exe".to_owned()],
+            Some(r"C:\Users\%TEMP%\work"),
+        )
+        .is_err(),
+        "Windows Task Scheduler XML must reject '%' in <WorkingDirectory>"
+    );
     assert!(
         windows::render_windows_addon_task_xml(
             "bad-pct",
@@ -2069,8 +2116,38 @@ fn d129_windows_addon_task_xml_utf16le_bom_sid_escaping_and_temp_cleanup() {
             None,
         )
         .is_err(),
-        "Windows Task Scheduler XML must reject '%' in arguments"
+        "Windows Task Scheduler XML must reject '%' in <Arguments>"
     );
+    #[cfg(windows)]
+    {
+        // Also enforce '%' refusal directly inside verify_addon_service_spec on Windows even for real existing paths!
+        let pct_dir = tmp.join("dir%TEMP%");
+        std::fs::create_dir_all(&pct_dir).unwrap();
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&pct_dir).unwrap();
+        let pct_bin = create_test_binary(&pct_dir, "tool.exe", 0o755);
+        assert!(
+            verify_addon_service_spec(
+                "bad-win-cmd",
+                &ManagedAddonServiceSpec {
+                    exec: vec![pct_bin.display().to_string()],
+                    cwd: None,
+                },
+            )
+            .is_err(),
+            "verify_addon_service_spec must reject '%' in exec[0] on Windows"
+        );
+        assert!(
+            verify_addon_service_spec(
+                "bad-win-cwd",
+                &ManagedAddonServiceSpec {
+                    exec: vec![addon_bin.display().to_string()],
+                    cwd: Some(pct_dir.display().to_string()),
+                },
+            )
+            .is_err(),
+            "verify_addon_service_spec must reject '%' in cwd on Windows"
+        );
+    }
     assert!(
         windows::render_windows_addon_task_xml(
             "bad-sid",

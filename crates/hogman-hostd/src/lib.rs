@@ -25,6 +25,7 @@ pub mod acme_worker;
 pub mod config;
 pub mod folder;
 pub mod http_proxy;
+pub(crate) mod peer_identity_preamble;
 pub mod ssrf;
 pub mod stream_host;
 mod stream_host_http;
@@ -509,6 +510,7 @@ impl HostdServer {
             Arc::clone(&acl),
             Arc::clone(&stream_registry),
             opts.dial_guard.clone(),
+            config.pen_slug.clone(),
         );
 
         let target_policy = build_hostd_target_policy(&opts.endpoint, &config, &opts.dial_guard);
@@ -553,6 +555,11 @@ impl HostdServer {
             reload_lock: Mutex::new(()),
             share_commit_lock: std::sync::Mutex::new(()),
         }))
+    }
+
+    /// Returns the pen slug configured on this host server.
+    pub fn pen_slug(&self) -> &str {
+        &self.config.pen_slug
     }
 
     /// Returns the live [`DialGuard`] enforced by this server's HTTP and game upstreams.
@@ -1954,6 +1961,7 @@ mod nit2_tests {
         );
         let cfg = HostdConfig {
             group_id: gid,
+            pen_slug: "mypen".to_owned(),
             pen_apex: "p.hogman-test.jp.net".to_owned(),
             pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
             pinned_pk_owner: Some(owner_pk),
@@ -2170,6 +2178,7 @@ mod nit2_tests {
 
         let cfg = HostdConfig {
             group_id: gid,
+            pen_slug: "mypen".to_owned(),
             pen_apex: pen_apex.to_owned(),
             pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
             pinned_pk_owner: Some(owner_pk),

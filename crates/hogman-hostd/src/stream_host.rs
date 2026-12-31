@@ -68,6 +68,11 @@ use crate::acl::{
     HOSTD_CLOSE_CODE_REVOKED,
 };
 use crate::config::MAX_STREAM_ALLOWED_PEERS;
+pub use crate::peer_identity_preamble::{
+    MAX_PEER_IDENTITY_PREAMBLE_PAYLOAD_LEN, PEER_IDENTITY_KEY_LEN, PEER_IDENTITY_PREAMBLE_HEADER,
+    PEER_IDENTITY_PREAMBLE_VERSION, PEER_IDENTITY_PREAMBLE_WRITE_TIMEOUT, PEER_IDENTITY_TAG_LEN,
+};
+use crate::peer_identity_preamble::validate_peer_identity_key_path_config;
 use crate::ssrf::{DialGuard, unmap_ip};
 use crate::{HostdError, Result};
 
@@ -144,6 +149,11 @@ pub struct StreamServiceSpec {
     /// Unconditionally forbidden when `allowed_peers` is [`AllowedPeers::AllPenMembers`] or
     /// when `proto` allows UDP.
     pub http_identity: bool,
+    /// Optional raw absolute path to a 32-byte `0600` HMAC-SHA256 key file for prepending a
+    /// signed `HGPI\x01` peer-identity preamble on every accepted Unix-socket stream before
+    /// splicing (`D-130` / `T-47`; TCP Unix-socket listeners only; forbidden alongside
+    /// `http_identity = true` or loopback TCP/UDP targets).
+    pub peer_identity_key: Option<PathBuf>,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
     idle_timeout: Duration,
@@ -168,6 +178,7 @@ impl StreamServiceSpec {
             allowed_peers,
             direct_only: true,
             http_identity: false,
+            peer_identity_key: None,
             max_concurrent_streams: DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: DEFAULT_STREAM_MAX_PER_PEER,
             idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
@@ -179,6 +190,12 @@ impl StreamServiceSpec {
     /// Sets the transport protocol (`Tcp`, `Udp`, or `TcpUdp`) on this spec.
     pub const fn with_proto(mut self, proto: StreamProto) -> Self {
         self.proto = proto;
+        self
+    }
+
+    /// Sets `peer_identity_key` on this spec (Unix-socket TCP listeners with `http_identity = false` only).
+    pub fn with_peer_identity_key(mut self, path: impl Into<PathBuf>) -> Self {
+        self.peer_identity_key = Some(path.into());
         self
     }
 
@@ -253,6 +270,7 @@ pub struct StreamServiceInfo {
     pub allowed_peers: AllowedPeers,
     pub direct_only: bool,
     pub http_identity: bool,
+    pub peer_identity_key: Option<PathBuf>,
     pub active_streams: usize,
     pub persistent: bool,
 }
@@ -313,6 +331,26 @@ pub fn validate_stream_service_spec(
         return Err(HostdError::Config(format!(
             "listener '{service}': allow = \"all\" cannot be combined with http_identity = true; list explicit @handle/device peers in allow"
         )));
+    }
+
+    if let Some(ref key_path) = spec.peer_identity_key {
+        if spec.proto != StreamProto::Tcp {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': peer_identity_key is supported only on TCP Unix-socket listeners (got proto {})",
+                spec.proto.as_str()
+            )));
+        }
+        if spec.http_identity {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': peer_identity_key cannot be combined with http_identity = true"
+            )));
+        }
+        if !matches!(spec.target, StreamTarget::UnixSocket(_)) {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': peer_identity_key requires a Unix socket target (forbidden on TCP/UDP loopback targets)"
+            )));
+        }
+        let _ = validate_peer_identity_key_path_config(key_path, dial_guard)?;
     }
 
     if spec.max_concurrent_streams == 0
@@ -458,6 +496,7 @@ pub struct LiveStreamService {
     allowed_peers: AllowedPeers,
     direct_only: bool,
     http_identity: bool,
+    peer_identity_key: Option<PathBuf>,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
     idle_timeout: Duration,
@@ -482,6 +521,7 @@ impl fmt::Debug for LiveStreamService {
             )
             .field("direct_only", &self.direct_only)
             .field("http_identity", &self.http_identity)
+            .field("has_peer_identity_key", &self.peer_identity_key.is_some())
             .field("active_streams", &self.active_streams())
             .field("max_concurrent_streams", &self.max_concurrent_streams)
             .field("max_streams_per_peer", &self.max_streams_per_peer)
@@ -514,6 +554,7 @@ impl LiveStreamService {
             && self.proto == spec.proto
             && self.direct_only == spec.direct_only
             && self.http_identity == spec.http_identity
+            && self.peer_identity_key == spec.peer_identity_key
             && self.max_concurrent_streams == spec.max_concurrent_streams
             && self.max_streams_per_peer == spec.max_streams_per_peer
             && self.idle_timeout == spec.idle_timeout
@@ -526,6 +567,7 @@ impl LiveStreamService {
             && self.proto == other.proto
             && self.direct_only == other.direct_only
             && self.http_identity == other.http_identity
+            && self.peer_identity_key == other.peer_identity_key
             && self.max_concurrent_streams == other.max_concurrent_streams
             && self.max_streams_per_peer == other.max_streams_per_peer
             && self.idle_timeout == other.idle_timeout
@@ -574,6 +616,10 @@ impl LiveStreamService {
         self.http_identity
     }
 
+    pub fn peer_identity_key(&self) -> Option<&std::path::Path> {
+        self.peer_identity_key.as_deref()
+    }
+
     pub const fn max_body_bytes(&self) -> u64 {
         self.max_body_bytes
     }
@@ -594,6 +640,7 @@ impl LiveStreamService {
             allowed_peers: self.allowed_peers.clone(),
             direct_only: self.direct_only,
             http_identity: self.http_identity,
+            peer_identity_key: self.peer_identity_key.clone(),
             active_streams: self.active_streams(),
             persistent: self.is_persistent(),
         }
@@ -848,6 +895,7 @@ impl StreamHostRegistry {
             allowed_peers: spec.allowed_peers,
             direct_only: spec.direct_only,
             http_identity: spec.http_identity,
+            peer_identity_key: spec.peer_identity_key,
             max_concurrent_streams: spec.max_concurrent_streams,
             max_streams_per_peer: spec.max_streams_per_peer,
             idle_timeout: spec.idle_timeout,
@@ -980,6 +1028,7 @@ impl StreamHostRegistry {
                             allowed_peers: spec.allowed_peers,
                             direct_only: spec.direct_only,
                             http_identity: spec.http_identity,
+                            peer_identity_key: spec.peer_identity_key,
                             max_concurrent_streams: spec.max_concurrent_streams,
                             max_streams_per_peer: spec.max_streams_per_peer,
                             idle_timeout: spec.idle_timeout,
@@ -1004,6 +1053,7 @@ impl StreamHostRegistry {
                     allowed_peers: spec.allowed_peers,
                     direct_only: spec.direct_only,
                     http_identity: spec.http_identity,
+                    peer_identity_key: spec.peer_identity_key,
                     max_concurrent_streams: spec.max_concurrent_streams,
                     max_streams_per_peer: spec.max_streams_per_peer,
                     idle_timeout: spec.idle_timeout,
@@ -1209,6 +1259,7 @@ impl Drop for ConnectionPolicyState {
 /// Server handling inbound `ALPN_STREAM` connections dispatched by [`crate::HostdServer`].
 pub struct StreamHostServer {
     acl: Arc<AclController>,
+    pen_slug: String,
     registry: Arc<StreamHostRegistry>,
     dial_guard: DialGuard,
     direct_barrier_timeout: Duration,
@@ -1220,6 +1271,7 @@ pub struct StreamHostServer {
 impl fmt::Debug for StreamHostServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamHostServer")
+            .field("pen_slug", &self.pen_slug)
             .field("registry", &self.registry)
             .field("dial_guard", &self.dial_guard)
             .field("direct_barrier_timeout", &self.direct_barrier_timeout)
@@ -1239,11 +1291,13 @@ impl StreamHostServer {
         acl: Arc<AclController>,
         registry: Arc<StreamHostRegistry>,
         dial_guard: DialGuard,
+        pen_slug: impl Into<String>,
     ) -> Arc<Self> {
         Self::with_timeouts(
             acl,
             registry,
             dial_guard,
+            pen_slug,
             DEFAULT_STREAM_DIRECT_BARRIER_TIMEOUT,
             DEFAULT_PREAMBLE_READ_TIMEOUT,
             DEFAULT_STREAM_UPSTREAM_DIAL_TIMEOUT,
@@ -1255,12 +1309,14 @@ impl StreamHostServer {
         acl: Arc<AclController>,
         registry: Arc<StreamHostRegistry>,
         dial_guard: DialGuard,
+        pen_slug: impl Into<String>,
         direct_barrier_timeout: Duration,
         preamble_read_timeout: Duration,
         upstream_dial_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             acl,
+            pen_slug: pen_slug.into(),
             registry,
             dial_guard,
             direct_barrier_timeout,
@@ -1268,6 +1324,11 @@ impl StreamHostServer {
             upstream_dial_timeout,
             upstream_response_header_timeout: DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
         })
+    }
+
+    /// Returns the pen slug associated with this stream host server.
+    pub fn pen_slug(&self) -> &str {
+        &self.pen_slug
     }
 
     /// Returns the shared [`StreamHostRegistry`].
@@ -1787,6 +1848,57 @@ impl StreamHostServer {
                     };
                     let cred_policy = UnixPeerCredPolicy::exact_uid(uid);
 
+                    // Per-dial fail-closed `peer_identity_key` load (zero caching): validate and
+                    // read the 32-byte 0600 key BEFORE dialing the UDS so an absent, symlinked,
+                    // over-permissive, or wrong-length key never even opens the Unix socket or
+                    // forwards a single byte without a signed `HGPI\x01` preamble.
+                    let peer_identity_hmac_key = if let Some(key_path) = service.peer_identity_key()
+                    {
+                        let key_path_owned = key_path.to_path_buf();
+                        let dg_clone = self.dial_guard.clone();
+                        let key_res = tokio::select! {
+                            biased;
+                            _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
+                            _ = peer_session_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
+                            _ = acl_cancel.cancelled() => Err(HostdError::Forbidden("peer revoked".to_owned())),
+                            _ = direct_loss_cancel.cancelled() => Err(HostdError::Net(hogman_net::NetError::DirectPathRequired)),
+                            res = tokio::time::timeout(
+                                self.upstream_dial_timeout,
+                                tokio::task::spawn_blocking(move || {
+                                    crate::peer_identity_preamble::load_peer_identity_hmac_key_nofollow(
+                                        &key_path_owned,
+                                        &dg_clone,
+                                    )
+                                }),
+                            ) => {
+                                match res {
+                                    Ok(Ok(Ok(key))) => Ok(key),
+                                    Ok(Ok(Err(err))) => Err(err),
+                                    Ok(Err(err)) => Err(HostdError::Sidecar(format!(
+                                        "peer_identity_key loader task panicked: {err}"
+                                    ))),
+                                    Err(_) => Err(HostdError::Sidecar(
+                                        "peer_identity_key load timed out".to_owned(),
+                                    )),
+                                }
+                            }
+                        };
+                        match key_res {
+                            Ok(key) => Some(key),
+                            Err(err) => {
+                                warn!(
+                                    %err,
+                                    service = %service.service(),
+                                    "ALPN_STREAM Unix socket dial refused fail-closed: invalid or missing peer_identity_key"
+                                );
+                                send_denied_and_close(&mut send, &mut recv).await;
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     let dial_res = tokio::select! {
                         biased;
                         _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
@@ -1804,7 +1916,7 @@ impl StreamHostServer {
                             }
                         }
                     };
-                    let local_unix = match dial_res {
+                    let mut local_unix = match dial_res {
                         Ok(s) => s,
                         Err(err) => {
                             debug!(%err, service = %service.service(), "ALPN_STREAM Unix socket dial failed");
@@ -1820,6 +1932,60 @@ impl StreamHostServer {
                     {
                         send_denied_and_close(&mut send, &mut recv).await;
                         return;
+                    }
+
+                    // Write & flush signed `HGPI\x01` preamble to the UDS BEFORE acknowledging
+                    // the QUIC stream or splicing a single peer byte.
+                    if let Some(hmac_key) = peer_identity_hmac_key {
+                        let ts = match crate::peer_identity_preamble::current_unix_timestamp_secs()
+                        {
+                            Ok(ts) => ts,
+                            Err(err) => {
+                                warn!(%err, service = %service.service(), "failed obtaining Unix timestamp for HGPI preamble");
+                                send_denied_and_close(&mut send, &mut recv).await;
+                                return;
+                            }
+                        };
+                        let peer_ident = self.acl.peer_identity(&peer);
+                        let preamble = match crate::peer_identity_preamble::build_peer_identity_preamble(
+                            &hmac_key,
+                            &self.acl.group_id(),
+                            &self.pen_slug,
+                            service.service(),
+                            &peer,
+                            peer_ident.as_ref(),
+                            ts,
+                        ) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                warn!(%err, service = %service.service(), "failed building HGPI peer-identity preamble");
+                                send_denied_and_close(&mut send, &mut recv).await;
+                                return;
+                            }
+                        };
+                        let write_cancel = CancellationToken::new();
+                        let write_res = tokio::select! {
+                            biased;
+                            _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
+                            _ = peer_session_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
+                            _ = acl_cancel.cancelled() => Err(HostdError::Forbidden("peer revoked".to_owned())),
+                            _ = direct_loss_cancel.cancelled() => Err(HostdError::Net(hogman_net::NetError::DirectPathRequired)),
+                            res = crate::peer_identity_preamble::write_peer_identity_preamble(
+                                &mut local_unix,
+                                &preamble,
+                                PEER_IDENTITY_PREAMBLE_WRITE_TIMEOUT,
+                                &write_cancel,
+                            ) => res,
+                        };
+                        if let Err(err) = write_res {
+                            warn!(
+                                %err,
+                                service = %service.service(),
+                                "ALPN_STREAM Unix socket HGPI peer-identity preamble write failed; aborting stream"
+                            );
+                            send_denied_and_close(&mut send, &mut recv).await;
+                            return;
+                        }
                     }
 
                     if let Err(err) = StreamBindAck::ok().write_to(&mut send).await {

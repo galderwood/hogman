@@ -3588,3 +3588,375 @@ exec = [
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn d130_listener_home_placeholder_expansion_escaping_and_shortening() {
+    use super::schema::{expand_listener_placeholders, shorten_listener_home_placeholder};
+
+    let home = if cfg!(windows) {
+        Path::new(r"C:\opt\example-home")
+    } else {
+        Path::new("/opt/example-home")
+    };
+    let sep = std::path::MAIN_SEPARATOR;
+    let home_base = home.to_str().unwrap();
+
+    // 1. `{home}` expands cleanly; TCP/UDP loopback literals pass through unchanged.
+    assert_eq!(
+        expand_listener_placeholders(
+            "pens.p.listeners.ssh.target",
+            "{home}/.hogman-ssh/run/hogman-ssh.sock",
+            Some(home),
+        )
+        .unwrap(),
+        format!("{home_base}/.hogman-ssh/run/hogman-ssh.sock")
+    );
+    assert_eq!(
+        expand_listener_placeholders("pens.p.listeners.web.target", "127.0.0.1:8080", Some(home))
+            .unwrap(),
+        "127.0.0.1:8080"
+    );
+    assert_eq!(
+        expand_listener_placeholders("pens.p.listeners.web.target", "[::1]:8080", Some(home))
+            .unwrap(),
+        "[::1]:8080"
+    );
+
+    // 2. Single-pass `{{` / `}}` literal-brace escaping (zero re-scanning!).
+    assert_eq!(
+        expand_listener_placeholders("test", "{{home}}/run.sock", Some(home)).unwrap(),
+        "{home}/run.sock"
+    );
+    assert_eq!(
+        expand_listener_placeholders("test", "{home}/dir-{{1}}/app.sock", Some(home)).unwrap(),
+        format!("{home_base}/dir-{{1}}/app.sock")
+    );
+
+    // 3. Rejects `{state_dir}`, unknown `{...}`, unclosed `{`, stray `}`, `$`, and unset HOME.
+    for bad in [
+        "{state_dir}/api.sock",
+        "{HOME}/run/app.sock",
+        "{foo}/app.sock",
+        "{}/app.sock",
+        "{home/app.sock",
+        "dir}/app.sock",
+        "$HOME/run/app.sock",
+        "${HOME}/run/app.sock",
+        "127.0.0.1:$PORT",
+    ] {
+        assert!(
+            expand_listener_placeholders("pens.p.listeners.ssh.target", bad, Some(home)).is_err(),
+            "listener placeholder expander must reject {bad:?}"
+        );
+    }
+    assert!(
+        expand_listener_placeholders("test", "{home}/app.sock", None).is_err(),
+        "unset HOME must fail closed when expanding {{home}}"
+    );
+
+    // 4. Shortening escapes literal `{`/`}` FIRST, then shortens `$HOME` on strict path boundary.
+    let inside_home = format!("{home_base}{sep}.hogman-ssh{sep}run{sep}peer_identity.key");
+    let shortened = shorten_listener_home_placeholder(&inside_home, Some(home));
+    assert_eq!(shortened, format!("{{home}}{sep}.hogman-ssh{sep}run{sep}peer_identity.key"));
+    assert_eq!(
+        expand_listener_placeholders("test", &shortened, Some(home)).unwrap(),
+        inside_home
+    );
+
+    let sibling_dir = format!("{home_base}2{sep}app.sock");
+    assert_eq!(
+        shorten_listener_home_placeholder(&sibling_dir, Some(home)),
+        sibling_dir,
+        "sibling prefix without path separator must NOT be shortened"
+    );
+
+    let braced_path = format!("{home_base}{sep}{{tag}}{sep}app.sock");
+    let braced_short = shorten_listener_home_placeholder(&braced_path, Some(home));
+    assert_eq!(braced_short, format!("{{home}}{sep}{{{{tag}}}}{sep}app.sock"));
+    assert_eq!(
+        expand_listener_placeholders("test", &braced_short, Some(home)).unwrap(),
+        braced_path
+    );
+}
+
+#[test]
+fn d130_windows_platform_constraints_reject_peer_identity_key_and_home_unix_target() {
+    let manifest_key = parse_manifest_bytes(
+        br#"version = 1
+
+[pens.lab.listeners.home-server]
+target = "{home}/.hogman-ssh/run/hogman-ssh.sock"
+peer_identity_key = "{home}/.hogman-ssh/run/peer_identity.key"
+allow = "all"
+"#,
+    )
+    .expect("parse manifest with peer_identity_key");
+
+    let err = validate_platform_constraints(&manifest_key, &["lab".to_owned()], true)
+        .expect_err("Windows must reject peer_identity_key fail-closed");
+    assert!(
+        err.to_string()
+            .contains("Unix-socket peer_identity_key is not supported on Windows"),
+        "unexpected Windows error: {err}"
+    );
+
+    // Unix target using `{home}/...` (without peer_identity_key) is also rejected on Windows.
+    let manifest_home_uds = parse_manifest_bytes(
+        br#"version = 1
+
+[pens.lab.listeners.raw-uds]
+target = "{home}/.addon/run/app.sock"
+allow = "all"
+"#,
+    )
+    .unwrap();
+    let err2 = validate_platform_constraints(&manifest_home_uds, &["lab".to_owned()], true)
+        .expect_err("Windows must reject {home} Unix-socket target");
+    assert!(
+        err2.to_string().contains("Unix-socket target is not supported on Windows"),
+        "unexpected Windows error: {err2}"
+    );
+
+    // Both pass platform gate on Unix (`is_windows = false`).
+    assert!(validate_platform_constraints(&manifest_key, &["lab".to_owned()], false).is_ok());
+    assert!(validate_platform_constraints(&manifest_home_uds, &["lab".to_owned()], false).is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d130_manifest_peer_identity_key_apply_export_roundtrip_and_validation_matrix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::apply::apply_manifest_with_io_and_service_runtime;
+    use super::export::export_manifest_with_home;
+    use crate::service::{ServiceEnv, ServicePlatform};
+
+    let mut fx = ManifestFixture::start().await;
+    fx.add_pen("my-pen", true).await;
+    let gid = fx.pens["my-pen"].group_id;
+
+    let home_dir = fx.root.join("home");
+    let run_dir = home_dir.join(".hogman-ssh").join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        home_dir.join(".hogman-ssh"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let canon_home = std::fs::canonicalize(&home_dir).unwrap();
+
+    let svc_env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(home_dir.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: fx.state_dir.clone(),
+        service_dir_override: Some(fx.root.join("LaunchAgents")),
+        uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
+    };
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+    let runner = RecordingServiceRunner::ok();
+
+    // 1. Apply manifest with `{home}` Unix target + `{home}` `peer_identity_key` + `allow = "all"`
+    //    while key file does NOT exist yet -> succeeds with ZERO elevations (no interactive prompt)!
+    let manifest_path = fx.root.join("hogman.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"version = 1
+
+[pens.my-pen.listeners.home-server]
+target = "{home}/.hogman-ssh/run/hogman-ssh.sock"
+peer_identity_key = "{home}/.hogman-ssh/run/peer_identity.key"
+allow = "all"
+direct_only = false
+"#,
+    )
+    .unwrap();
+
+    let mut io = MockPromptIo::non_tty();
+    let report = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path),
+            yes: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+        &svc_env,
+        &runner,
+    )
+    .await
+    .expect("apply peer_identity_key manifest with absent key file must succeed");
+    assert!(!report.has_failure());
+    assert!(
+        report.plan.all_elevations().is_empty(),
+        "UDS peer_identity_key + allow=\"all\" must require ZERO elevations/prompts"
+    );
+    assert!(
+        report.plan_text.contains("peer_identity_key="),
+        "apply plan must display peer_identity_key, got:\n{}",
+        report.plan_text
+    );
+
+    let streams_path = default_streams_file_path(&fx.state_dir, &gid);
+    let saved = LocalStreamsFile::load_from_file(&streams_path).unwrap();
+    assert_eq!(saved.streams.len(), 1);
+    let expected_sock = format!("{}/.hogman-ssh/run/hogman-ssh.sock", canon_home.display());
+    let expected_key = format!("{}/.hogman-ssh/run/peer_identity.key", canon_home.display());
+    assert_eq!(saved.streams[0].target_unix.as_deref(), Some(expected_sock.as_str()));
+    assert_eq!(
+        saved.streams[0].peer_identity_key.as_deref(),
+        Some(expected_key.as_str())
+    );
+    assert_eq!(saved.streams[0].allowed_peers, LocalAllowedPeers::All);
+    assert!(!saved.streams[0].direct_only);
+
+    // 2. `hogman export` emits `{home}/...` for BOTH `target` and `peer_identity_key`!
+    let exported = export_manifest_with_home(
+        &fx.state_dir,
+        &ExportOptions {
+            pen: Some("my-pen".to_owned()),
+            out_file: None,
+        },
+        Some(&home_dir),
+    )
+    .expect("export listener with peer_identity_key");
+    let exp_listener = &exported.manifest.pens["my-pen"].listeners["home-server"];
+    assert_eq!(exp_listener.target, "{home}/.hogman-ssh/run/hogman-ssh.sock");
+    assert_eq!(
+        exp_listener.peer_identity_key.as_deref(),
+        Some("{home}/.hogman-ssh/run/peer_identity.key")
+    );
+    assert_eq!(exp_listener.allow, super::schema::AllowManifestValue::All);
+
+    // 3. Re-applying exported TOML produces ZERO changes (lossless round-trip)!
+    let exported_path = fx.root.join("exported.toml");
+    std::fs::write(&exported_path, &exported.toml).unwrap();
+    let mut io2 = MockPromptIo::non_tty();
+    let rep2 = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(exported_path),
+            yes: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io2,
+        &svc_env,
+        &runner,
+    )
+    .await
+    .expect("exported peer_identity_key manifest must round-trip losslessly");
+    assert!(!rep2.plan.has_any_change());
+
+    // 4. Negative manifest matrix: TCP target, UDP proto, http_identity=true, {state_dir},
+    //    and literal state_dir key path MUST ALL be rejected fail-closed!
+    let bad_dir = fx.root.join("bad-perms");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bad_manifests = [
+        (
+            "tcp loopback with peer_identity_key",
+            r#"version = 1
+[pens.my-pen.listeners.bad-tcp]
+target = "127.0.0.1:18022"
+peer_identity_key = "{home}/.hogman-ssh/run/peer_identity.key"
+allow = "all"
+"#
+            .to_owned(),
+        ),
+        (
+            "udp proto with peer_identity_key",
+            r#"version = 1
+[pens.my-pen.listeners.bad-udp]
+target = "{home}/.hogman-ssh/run/hogman-ssh.sock"
+proto = "udp"
+peer_identity_key = "{home}/.hogman-ssh/run/peer_identity.key"
+allow = "all"
+"#
+            .to_owned(),
+        ),
+        (
+            "http_identity=true with peer_identity_key",
+            format!(
+                r#"version = 1
+[pens.my-pen.listeners.bad-http]
+target = "{{home}}/.hogman-ssh/run/hogman-ssh.sock"
+http_identity = true
+peer_identity_key = "{{home}}/.hogman-ssh/run/peer_identity.key"
+allow = ["{}"]
+"#,
+                fx.pens["my-pen"].peer_alice_pk.to_hex()
+            ),
+        ),
+        (
+            "{state_dir} placeholder in listener",
+            r#"version = 1
+[pens.my-pen.listeners.bad-state-tok]
+target = "{home}/.hogman-ssh/run/hogman-ssh.sock"
+peer_identity_key = "{state_dir}/peer_identity.key"
+allow = "all"
+"#
+            .to_owned(),
+        ),
+        (
+            "literal state_dir key path",
+            format!(
+                r#"version = 1
+[pens.my-pen.listeners.bad-state-path]
+target = "{{home}}/.hogman-ssh/run/hogman-ssh.sock"
+peer_identity_key = "{}/peer_identity.key"
+allow = "all"
+"#,
+                fx.state_dir.display()
+            ),
+        ),
+        (
+            "non-0700 parent dir",
+            format!(
+                r#"version = 1
+[pens.my-pen.listeners.bad-parent]
+target = "{{home}}/.hogman-ssh/run/hogman-ssh.sock"
+peer_identity_key = "{}/peer_identity.key"
+allow = "all"
+"#,
+                bad_dir.display()
+            ),
+        ),
+    ];
+
+    for (idx, (label, toml_src)) in bad_manifests.iter().enumerate() {
+        let p = fx.root.join(format!("bad-{idx}.toml"));
+        std::fs::write(&p, toml_src).unwrap();
+        let mut io_bad = MockPromptIo::non_tty();
+        let res = apply_manifest_with_io_and_service_runtime(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(p),
+                dry_run: true,
+                offline: true,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io_bad,
+            &svc_env,
+            &runner,
+        )
+        .await;
+        assert!(res.is_err(), "manifest case {label:?} MUST be rejected fail-closed");
+    }
+
+    let _ = std::fs::remove_dir_all(&fx.root);
+}

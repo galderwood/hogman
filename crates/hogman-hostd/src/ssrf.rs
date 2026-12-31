@@ -1191,6 +1191,7 @@ mod tests {
 
         let valid_view = crate::acl::PeerIdentityView {
             handle: "alice_01".to_owned(),
+            device_name: "laptop".to_owned(),
             member_id: [0x42; 16],
         };
 
@@ -1230,11 +1231,18 @@ mod tests {
         for invalid_view in [
             crate::acl::PeerIdentityView {
                 handle: "Alice!".to_owned(),
+                device_name: "laptop".to_owned(),
                 member_id: [0x42; 16],
             },
             crate::acl::PeerIdentityView {
                 handle: "alice".to_owned(),
+                device_name: "laptop".to_owned(),
                 member_id: [0u8; 16],
+            },
+            crate::acl::PeerIdentityView {
+                handle: "alice".to_owned(),
+                device_name: String::new(),
+                member_id: [0x42; 16],
             },
         ] {
             let mut h = base.clone();

@@ -589,6 +589,7 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
         allowed_peers: LocalAllowedPeers::Explicit(vec![peer_d_pk.to_hex()]),
         http_identity: false,
         direct_only: true,
+        peer_identity_key: None,
     }]);
     streams_file
         .save_to_file(&default_streams_file_path(&host_b_dir, &fx.group_id))

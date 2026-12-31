@@ -4,7 +4,8 @@
 //! Security invariants:
 //! - `hogman-hostd` NEVER decrypts `DirectorySnapshot` or touches `GMK`.
 //! - Every `PeerIdentityView` is re-validated fail-closed inside `hogman-hostd`:
-//!   `handle` MUST match `^[a-z0-9][a-z0-9_-]{0,31}$` and `member_id` MUST be non-zero
+//!   `handle` MUST match `^[a-z0-9][a-z0-9_-]{0,31}$`, `device_name` MUST be non-empty and
+//!   pass `hogman_dag::validate_directory_display_str`, and `member_id` MUST be non-zero
 //!   (`!= [0u8; 16]`).
 //! - Entries are strictly filtered against live Layer-0 `AuthorityState::active_devices()`
 //!   (respecting `min_sig_alg` and `revoked_pubkeys`) and cleared to empty on freeze,
@@ -12,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use hogman_dag::{AuthorityState, Ed25519PublicKey};
+use hogman_dag::{AuthorityState, Ed25519PublicKey, validate_directory_display_str};
 
 /// Maximum byte length of a verified `X-Hogman-Handle` value (`^[a-z0-9][a-z0-9_-]{0,31}$`).
 pub const PEER_HANDLE_MAX_LEN: usize = 32;
@@ -32,6 +33,13 @@ pub fn is_valid_peer_handle(handle: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+/// Returns `true` iff `device_name` is non-empty (not whitespace-only) and passes
+/// [`hogman_dag::validate_directory_display_str`] (bounded length, no control/BiDi/zero-width chars).
+pub fn is_valid_peer_device_name(device_name: &str) -> bool {
+    !device_name.trim().is_empty()
+        && validate_directory_display_str("device_name", device_name).is_ok()
+}
+
 /// Read-only peer identity projection pushed by unified `hogman daemon`.
 ///
 /// Populated ONLY when the pen's verified `DirectorySnapshot` has Phase-B format active
@@ -41,14 +49,18 @@ pub fn is_valid_peer_handle(handle: &str) -> bool {
 pub struct PeerIdentityView {
     /// Canonical lowercase handle (`^[a-z0-9][a-z0-9_-]{0,31}$`).
     pub handle: String,
+    /// Validated device display name (from verified `DirectorySnapshot`, never untrusted network input).
+    pub device_name: String,
     /// Non-zero 128-bit stable pen-scoped person identifier (`!= [0u8; 16]`).
     pub member_id: [u8; 16],
 }
 
 impl PeerIdentityView {
-    /// Returns `true` iff both `handle` and `member_id` satisfy fail-closed validation rules.
+    /// Returns `true` iff `handle`, `device_name`, and `member_id` satisfy fail-closed validation rules.
     pub fn is_valid(&self) -> bool {
-        is_valid_peer_handle(&self.handle) && self.member_id != [0u8; 16]
+        is_valid_peer_handle(&self.handle)
+            && is_valid_peer_device_name(&self.device_name)
+            && self.member_id != [0u8; 16]
     }
 
     /// Formats `member_id` as a 32-character lowercase hex string.
@@ -105,9 +117,25 @@ mod tests {
     }
 
     #[test]
-    fn peer_identity_view_rejects_zero_member_id_and_bad_handle() {
+    fn validates_peer_device_name_strictly() {
+        assert!(is_valid_peer_device_name("workstation"));
+        assert!(is_valid_peer_device_name("MacBook Pro"));
+        assert!(is_valid_peer_device_name("gpu-box-01"));
+
+        assert!(!is_valid_peer_device_name(""));
+        assert!(!is_valid_peer_device_name("   "));
+        assert!(!is_valid_peer_device_name("box\nnewline"));
+        assert!(!is_valid_peer_device_name("box\x1b[31mred"));
+        assert!(!is_valid_peer_device_name("box\u{202E}bidi"));
+        assert!(!is_valid_peer_device_name("box\u{200B}zw"));
+        assert!(!is_valid_peer_device_name(&"a".repeat(200)));
+    }
+
+    #[test]
+    fn peer_identity_view_rejects_zero_member_id_bad_handle_and_bad_device_name() {
         let valid = PeerIdentityView {
             handle: "alice".to_owned(),
+            device_name: "workstation".to_owned(),
             member_id: [0x11; 16],
         };
         assert!(valid.is_valid());
@@ -115,14 +143,30 @@ mod tests {
 
         let zero_mid = PeerIdentityView {
             handle: "alice".to_owned(),
+            device_name: "workstation".to_owned(),
             member_id: [0u8; 16],
         };
         assert!(!zero_mid.is_valid());
 
         let bad_handle = PeerIdentityView {
             handle: "Alice!".to_owned(),
+            device_name: "workstation".to_owned(),
             member_id: [0x22; 16],
         };
         assert!(!bad_handle.is_valid());
+
+        let empty_device = PeerIdentityView {
+            handle: "alice".to_owned(),
+            device_name: String::new(),
+            member_id: [0x22; 16],
+        };
+        assert!(!empty_device.is_valid());
+
+        let bidi_device = PeerIdentityView {
+            handle: "alice".to_owned(),
+            device_name: "mac\u{202E}evil".to_owned(),
+            member_id: [0x22; 16],
+        };
+        assert!(!bidi_device.is_valid());
     }
 }

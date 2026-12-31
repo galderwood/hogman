@@ -195,6 +195,7 @@ fn make_hostd_config(
 ) -> HostdConfig {
     HostdConfig {
         group_id,
+        pen_slug: "mypen".to_owned(),
         pen_apex: TEST_APEX.to_owned(),
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(owner_sk.public_key()),

@@ -199,6 +199,7 @@ fn test_daemon_cfg(state_dir: &Path) -> DaemonConfig {
 fn test_hostd_cfg(gid: GroupId, rec: &PenClientRecord, shares: Vec<ShareConfig>) -> HostdConfig {
     HostdConfig {
         group_id: gid,
+        pen_slug: rec.pen_slug.clone(),
         pen_apex: TEST_APEX.to_owned(),
         pinned_genesis_hash: Some(rec.genesis_hash),
         pinned_pk_owner: Some(rec.genesis_pk_owner),

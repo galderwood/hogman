@@ -66,6 +66,24 @@ pub fn bind_exclusive_loopback_udp(port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(std_socket)
 }
 
+/// Best-effort write-half shutdown on a Unix fd when it refers to a socket (such as an OpenSSH
+/// `ProxyCommand` `socketpair(AF_UNIX, SOCK_STREAM)`).
+///
+/// Calls `shutdown(SHUT_WR)` without closing the fd (avoiding fd-reuse hazards) and without
+/// shutting down its read side (preserving upload-only half-close sinks). On non-socket fds
+/// (pipes, TTYs, regular files), `shutdown()` safely returns `ENOTSOCK` and is ignored.
+#[cfg(unix)]
+pub fn shutdown_write_if_socket<S: std::os::fd::AsFd>(stream: &S) {
+    let _ = socket2::SockRef::from(stream).shutdown(std::net::Shutdown::Write);
+}
+
+/// Best-effort write-half shutdown on process `stdout` (fd 1) when `stdout` is a socket.
+#[cfg(unix)]
+pub fn shutdown_stdout_write_if_socket() {
+    let stdout = std::io::stdout();
+    shutdown_write_if_socket(&stdout);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +301,32 @@ mod tests {
                 assert_eq!(&reply, b"ours");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_write_if_socket_sends_eof_preserving_read_half_and_ignores_non_sockets() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        // 1. On an OpenSSH ProxyCommand-style AF_UNIX socketpair, shutting down the write half
+        //    delivers immediate EOF to the peer without closing our fd or our read half.
+        let (mut proxy_end, mut ssh_end) = UnixStream::pair().expect("socketpair");
+        proxy_end.write_all(b"SSH-2.0-remote\r\n").unwrap();
+        shutdown_write_if_socket(&proxy_end);
+
+        let mut from_proxy = Vec::new();
+        ssh_end.read_to_end(&mut from_proxy).unwrap();
+        assert_eq!(from_proxy, b"SSH-2.0-remote\r\n");
+
+        // Peer can still upload bytes to our still-open read half (upload-only half-close sink!).
+        ssh_end.write_all(b"upload-still-open").unwrap();
+        let mut uploaded = [0u8; 17];
+        proxy_end.read_exact(&mut uploaded).unwrap();
+        assert_eq!(&uploaded, b"upload-still-open");
+
+        // 2. Non-socket fds (pipes, TTYs, regular files) harmlessly ignore ENOTSOCK.
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        shutdown_write_if_socket(&dev_null);
     }
 }

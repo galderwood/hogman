@@ -1801,7 +1801,7 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
             sig_cancel.cancel();
         });
         let res = session
-            .splice(tokio::io::stdin(), tokio::io::stdout(), cancel)
+            .splice(tokio::io::stdin(), StdioStdout::new(), cancel)
             .await;
         sig_task.abort();
         return res;
@@ -1891,6 +1891,64 @@ fn emit_stderr_json_line<T: Serialize>(value: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `AsyncWrite` wrapper around `tokio::io::Stdout` that propagates `poll_shutdown` as a
+/// safe `shutdown(SHUT_WR)` on Unix when fd 1 is a socket (e.g. OpenSSH `ProxyCommand`'s
+/// `socketpair`), delivering immediate EOF to the caller without closing fd 1 or `stdin`.
+struct StdioStdout {
+    inner: tokio::io::Stdout,
+    #[cfg(unix)]
+    shutdown_called: bool,
+}
+
+impl StdioStdout {
+    fn new() -> Self {
+        Self {
+            inner: tokio::io::stdout(),
+            #[cfg(unix)]
+            shutdown_called: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for StdioStdout {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match std::pin::Pin::new(&mut self.inner).poll_flush(cx) {
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Ready(Ok(())) => {}
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_shutdown(cx) {
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            std::task::Poll::Ready(Ok(())) => {}
+        }
+        #[cfg(unix)]
+        if !self.shutdown_called {
+            self.shutdown_called = true;
+            hogman_client_core::net_bind::shutdown_stdout_write_if_socket();
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// Splices pure binary bytes between `stdin`/`stdout` and a cross-platform
 /// [`hogman_client_core::ephemeral_stream::EphemeralStreamIo`] (raw kernel half-close on Unix;
 /// transparent `win_stdio_v1` framing via `FramedWinPipeIo` on Windows).
@@ -1932,6 +1990,7 @@ where
                     fatal_out.cancel();
                     return Err(err);
                 }
+                let _ = stdout.shutdown().await;
                 return Ok(());
             }
             if let Err(err) = stdout.write_all(&buf[..n]).await {
@@ -2098,7 +2157,7 @@ pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Re
             let res = splice_ephemeral_io_and_stdio(
                 stream_io,
                 tokio::io::stdin(),
-                tokio::io::stdout(),
+                StdioStdout::new(),
                 cancel,
             )
             .await;
@@ -2146,7 +2205,7 @@ pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Re
             let res = splice_ephemeral_io_and_stdio(
                 stream_io,
                 tokio::io::stdin(),
-                tokio::io::stdout(),
+                StdioStdout::new(),
                 cancel,
             )
             .await;

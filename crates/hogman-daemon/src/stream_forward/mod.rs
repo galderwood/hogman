@@ -517,6 +517,13 @@ where
     let cancel_for_stdout = cancel.clone();
 
     let sock_to_stdout = async move {
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _peer_closed_guard = CancelOnDrop(peer_fully_closed);
         let mut buf = vec![0u8; SPLICE_BUF_BYTES];
         loop {
             let n = tokio::select! {
@@ -526,6 +533,7 @@ where
             };
             if n == 0 {
                 let _ = stdout.flush().await;
+                let _ = stdout.shutdown().await;
                 break;
             }
             stdout.write_all(&buf[..n]).await?;
@@ -542,14 +550,16 @@ where
                 ready_res = read_half.as_ref().ready(tokio::io::Interest::WRITABLE) => {
                     match ready_res {
                         Ok(ready) if ready.is_write_closed() => {
-                            peer_fully_closed.cancel();
                             break;
                         }
                         Ok(_) => {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            tokio::select! {
+                                biased;
+                                _ = cancel_for_stdout.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
                         }
                         Err(_) => {
-                            peer_fully_closed.cancel();
                             break;
                         }
                     }
@@ -2141,5 +2151,322 @@ mod tests {
                 "unrelated error must not match unadvertised listener detector: {non_match}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run038_splice_unix_and_stdio_shuts_down_stdout_on_remote_eof_for_openssh_and_preserves_upload_sink()
+    {
+        use tokio::net::UnixStream;
+
+        // Part A: OpenSSH `ProxyCommand` `UnixStream::pair()` TCP `sshd` scenario (daemon ONLY
+        // half-closes `ipc.sock` via `shutdown(Write)`, NO `STOP_SENDING` yet). `splice_unix_and_stdio`
+        // must immediately call `stdout.shutdown()`, delivering EOF to the OpenSSH peer so it
+        // closes its write side and the whole splice tears down in < 500 ms.
+        {
+            let (ipc_daemon, ipc_cli) = UnixStream::pair().expect("ipc unix pair");
+            let (mut ipc_d_read, mut ipc_d_write) = ipc_daemon.into_split();
+            let (ipc_c_read, ipc_c_write) = ipc_cli.into_split();
+
+            let (ssh_peer, proxy_stdio) = UnixStream::pair().expect("openssh socketpair");
+            let (mut ssh_read, ssh_write) = ssh_peer.into_split();
+            let (proxy_stdin, proxy_stdout) = proxy_stdio.into_split();
+
+            let daemon_task = tokio::spawn(async move {
+                ipc_d_write.write_all(b"SSH-2.0-sshd\r\n").await.unwrap();
+                ipc_d_write.flush().await.unwrap();
+                // Half-close write half ONLY (exact TCP `sshd` FIN behavior — keep read half open).
+                ipc_d_write.shutdown().await.unwrap();
+                let mut client_tail = Vec::new();
+                ipc_d_read.read_to_end(&mut client_tail).await.unwrap();
+                assert!(client_tail.is_empty());
+                // Now drop both halves so `is_write_closed()` fires on the CLI side.
+                drop(ipc_d_write);
+                drop(ipc_d_read);
+            });
+
+            let splice_task = tokio::spawn(splice_unix_and_stdio(
+                ipc_c_read,
+                ipc_c_write,
+                Vec::new(),
+                proxy_stdin,
+                proxy_stdout,
+                CancellationToken::new(),
+            ));
+
+            // OpenSSH peer sees EOF immediately because `splice_unix_and_stdio` called `stdout.shutdown()`!
+            let mut banner = Vec::new();
+            tokio::time::timeout(Duration::from_millis(500), ssh_read.read_to_end(&mut banner))
+                .await
+                .expect("OpenSSH peer must see stdout EOF within 500 ms on remote half-close")
+                .unwrap();
+            assert_eq!(banner, b"SSH-2.0-sshd\r\n");
+
+            // OpenSSH reacts to remote EOF by closing its write side.
+            drop(ssh_write);
+            drop(ssh_read);
+
+            tokio::time::timeout(Duration::from_millis(500), daemon_task)
+                .await
+                .expect("daemon side must finish within 500 ms")
+                .unwrap();
+            tokio::time::timeout(Duration::from_millis(500), splice_task)
+                .await
+                .expect("splice_unix_and_stdio must unwind within 500 ms")
+                .unwrap()
+                .unwrap();
+        }
+
+        // Part B: Upload-only half-close sink preserved! Remote sends header + `shutdown(Write)`
+        // ONLY; client observes stdout EOF, waits past the 50 ms readiness poll, THEN uploads
+        // payload over stdin and closes stdin.
+        {
+            let (ipc_daemon, ipc_cli) = UnixStream::pair().expect("ipc unix pair");
+            let (mut ipc_d_read, mut ipc_d_write) = ipc_daemon.into_split();
+            let (ipc_c_read, ipc_c_write) = ipc_cli.into_split();
+
+            let (ssh_peer, proxy_stdio) = UnixStream::pair().expect("stdio socketpair");
+            let (mut peer_read, mut peer_write) = ssh_peer.into_split();
+            let (proxy_stdin, proxy_stdout) = proxy_stdio.into_split();
+
+            let daemon_task = tokio::spawn(async move {
+                ipc_d_write.write_all(b"SINK-READY\n").await.unwrap();
+                ipc_d_write.flush().await.unwrap();
+                ipc_d_write.shutdown().await.unwrap();
+                let mut uploaded = Vec::new();
+                ipc_d_read.read_to_end(&mut uploaded).await.unwrap();
+                drop(ipc_d_write);
+                drop(ipc_d_read);
+                uploaded
+            });
+
+            let splice_task = tokio::spawn(splice_unix_and_stdio(
+                ipc_c_read,
+                ipc_c_write,
+                Vec::new(),
+                proxy_stdin,
+                proxy_stdout,
+                CancellationToken::new(),
+            ));
+
+            let mut header = Vec::new();
+            tokio::time::timeout(Duration::from_millis(500), peer_read.read_to_end(&mut header))
+                .await
+                .expect("upload sink header + stdout EOF must arrive within 500 ms")
+                .unwrap();
+            assert_eq!(header, b"SINK-READY\n");
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            peer_write
+                .write_all(b"post-eof-upload-payload-12345")
+                .await
+                .unwrap();
+            peer_write.shutdown().await.unwrap();
+            drop(peer_write);
+            drop(peer_read);
+
+            let uploaded = tokio::time::timeout(Duration::from_secs(1), daemon_task)
+                .await
+                .expect("daemon must receive full upload")
+                .unwrap();
+            assert_eq!(uploaded, b"post-eof-upload-payload-12345");
+            tokio::time::timeout(Duration::from_secs(1), splice_task)
+                .await
+                .expect("upload sink splice must finish cleanly")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run038_e2e_hostd_uds_full_close_unwinds_daemon_and_stdio_with_idle_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use hogman_dag::test_support::DagFixture;
+        use hogman_dag::{ALPN_STREAM, Ed25519SecretKey};
+        use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers};
+        use hogman_hostd::config::HostdConfig;
+        use hogman_hostd::http_proxy::ShareCertResolver;
+        use hogman_hostd::ssrf::UpstreamPolicy;
+        use hogman_hostd::stream_host::{StreamHostRegistry, StreamServiceSpec, StreamTarget};
+        use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::stream::{StreamBindAck, StreamBindPreamble, exchange_stream_bind};
+        use tokio::net::{UnixListener, UnixStream};
+
+        hogman_net::ensure_crypto_provider();
+        let mut fx = DagFixture::new_pen_with_options("r038pen", true, false);
+        let peer1 = fx.add_device(false);
+
+        let mk_ep = |sk: &Ed25519SecretKey, alpns: Vec<Vec<u8>>| {
+            let group_id = *fx.group_id.as_bytes();
+            let sk_bytes = *sk.as_bytes();
+            async move {
+                let mut cfg = PenEndpointConfig::new(group_id, sk_bytes, Vec::new());
+                cfg.allow_relay_disabled = true;
+                cfg.https_probes = false;
+                cfg.ca_mode = CaRootMode::Embedded {
+                    extra_roots: Vec::new(),
+                };
+                cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+                cfg.alpns = alpns;
+                ManagedPenEndpoint::bind(cfg).await.unwrap()
+            }
+        };
+
+        let host_ep = mk_ep(
+            &fx.initial_device_sk,
+            vec![ALPN_STREAM.to_vec(), ALPN_REVOCATION_PUSH.to_vec()],
+        )
+        .await;
+        let cli_ep = mk_ep(&peer1.sk, Vec::new()).await;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let base = std::path::PathBuf::from("/tmp").join(format!("hm-r038-dmn-{}", hex::encode(rnd)));
+        let run_dir = base.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = run_dir.join("backend.sock");
+
+        let ln = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let close_gate = Arc::new(tokio::sync::Notify::new());
+        let close_gate_bg = Arc::clone(&close_gate);
+        let backend = tokio::spawn(async move {
+            let (mut sock, _) = ln.accept().await.unwrap();
+            close_gate_bg.notified().await;
+            let _ = sock.write_all(b"backend-denied\r\n").await;
+            let _ = sock.flush().await;
+            drop(sock);
+        });
+
+        let registry = StreamHostRegistry::new();
+        let dial_guard = DialGuard::new();
+        let _reg = registry
+            .register(
+                StreamServiceSpec::new(
+                    "ssh-uds",
+                    StreamTarget::UnixSocket(sock_path.clone()),
+                    AllowedPeers::AllPenMembers,
+                )
+                .with_concurrency_for_test(1, 1),
+                &dial_guard,
+            )
+            .unwrap();
+
+        let hostd_cfg = HostdConfig {
+            group_id: fx.group_id,
+            pen_slug: "r038pen".to_owned(),
+            pen_apex: "p.example".to_owned(),
+            pinned_genesis_hash: Some(fx.state.genesis_hash()),
+            pinned_pk_owner: Some(fx.owner_sk.public_key()),
+            min_owner_epoch: 1,
+            allowed_relay_urls: Vec::new(),
+            allow_relay_disabled: true,
+            allow_insecure_http: true,
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            acme_storage_dir: None,
+            acme: None,
+            pen_slug_binding: None,
+            admission_voucher: None,
+            upstream_policy: UpstreamPolicy::default(),
+            shares: Vec::new(),
+            shares_file: None,
+            cert_status_file: None,
+            max_streams_per_peer: 8,
+            max_requests_per_share: 8,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 5_000,
+        };
+        let mut opts = EmbeddedHostdOptions::new(
+            Arc::clone(&host_ep),
+            Ed25519SecretKey::from_bytes(*fx.initial_device_sk.as_bytes()),
+        );
+        opts.dial_guard = dial_guard;
+        opts.stream_registry = Some(Arc::clone(&registry));
+        let server =
+            HostdServer::start_embedded(hostd_cfg, fx.state.clone(), ShareCertResolver::new(), opts)
+                .await
+                .unwrap();
+
+        let host_cancel = CancellationToken::new();
+        let run_srv = Arc::clone(&server);
+        let run_cancel = host_cancel.clone();
+        let host_task = tokio::spawn(async move { run_srv.run(run_cancel).await });
+
+        let (cli_conn, _direct_guard) = hogman_net::stream::connect_stream_direct(
+            cli_ep.endpoint(),
+            server.local_addr().to_iroh_addr().unwrap(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("ssh-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        close_gate.notify_one();
+
+        // Wire real `splice_quic_and_stream` <-> Unix `ipc.sock` <-> `splice_unix_and_stdio`
+        // with an idle stdin that NEVER closes!
+        let (ipc_daemon, ipc_cli) = UnixStream::pair().unwrap();
+        let (ipc_d_read, ipc_d_write) = ipc_daemon.into_split();
+        let (ipc_c_read, ipc_c_write) = ipc_cli.into_split();
+        let (_idle_stdin_tx, idle_stdin_rx) = tokio::io::duplex(64);
+        let mut stdout_buf = Vec::new();
+
+        let daemon_splice = tokio::spawn(splice_quic_and_stream(
+            send,
+            recv,
+            ipc_d_read,
+            ipc_d_write,
+            Vec::new(),
+            CancellationToken::new(),
+        ));
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            splice_unix_and_stdio(
+                ipc_c_read,
+                ipc_c_write,
+                Vec::new(),
+                idle_stdin_rx,
+                &mut stdout_buf,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("splice_unix_and_stdio must exit within 1 s despite idle stdin")
+        .unwrap();
+
+        let daemon_clean = tokio::time::timeout(Duration::from_secs(1), daemon_splice)
+            .await
+            .expect("daemon splice_quic_and_stream must exit within 1 s")
+            .unwrap();
+        assert!(daemon_clean);
+        assert_eq!(stdout_buf, b"backend-denied\r\n");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while registry.get("ssh-uds").unwrap().active_streams() != 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        cli_conn.close(0u32.into(), b"done");
+        host_cancel.cancel();
+        host_task.await.unwrap().unwrap();
+        backend.await.unwrap();
+        cli_ep.shutdown().await;
+        host_ep.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

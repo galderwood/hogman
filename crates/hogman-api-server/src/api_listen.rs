@@ -44,7 +44,7 @@ use hogman_client_core::unix_sock::{UnixSocketError, bind_hardened_unix_listener
 use hogman_dag::Ed25519PublicKey;
 use hogman_dag::names::validate_pen_slug;
 #[cfg(unix)]
-use hogman_net::stream::splice_quic_and_stream;
+use hogman_net::stream::{graceful_ephemeral_drain_and_close, splice_quic_and_stream};
 
 use crate::api_dial::{API_DIAL_HANDSHAKE_TIMEOUT, ApiDialError, is_lower_hex_64};
 #[cfg(unix)]
@@ -593,7 +593,7 @@ async fn handle_api_listen_connection(
         }
     };
     let run_splice = async {
-        splice_quic_and_stream(
+        let completed_cleanly = splice_quic_and_stream(
             accepted.send,
             accepted.recv,
             reader.into_inner(),
@@ -602,6 +602,7 @@ async fn handle_api_listen_connection(
             splice_cancel.clone(),
         )
         .await;
+        graceful_ephemeral_drain_and_close(&accepted.conn, completed_cleanly, &splice_cancel).await;
         splice_done.cancel();
     };
     tokio::join!(run_splice, cancel_bridge);

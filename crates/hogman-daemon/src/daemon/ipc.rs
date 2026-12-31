@@ -79,7 +79,11 @@ use crate::native_host::{bind_hardened_unix_listener, verify_unix_socket_ownersh
 use crate::native_host::map_win_proc_pipe_bind_error;
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, validate_control_plane_url};
 #[cfg(unix)]
-use crate::stream_forward::{splice_quic_and_stream, splice_unix_and_stdio};
+use crate::stream_forward::{
+    graceful_ephemeral_drain_and_close, splice_quic_and_stream, splice_unix_and_stdio,
+};
+#[cfg(not(unix))]
+use crate::stream_forward::graceful_ephemeral_drain_and_close;
 use crate::stream_forward::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
     LiveHostActivityMonitor, LocalBindForwarder, LocalStreamOpenFuture, LocalStreamOpener,
@@ -3500,26 +3504,27 @@ async fn handle_ephemeral_stream_listen(
             let conn = accepted.conn;
 
             #[cfg(unix)]
-            splice_quic_and_stream(
+            let completed_cleanly = splice_quic_and_stream(
                 accepted.send,
                 accepted.recv,
                 raw_read,
                 write_half,
                 Vec::new(),
-                splice_cancel,
+                splice_cancel.clone(),
             )
             .await;
             #[cfg(windows)]
-            splice_quic_and_framed_pipe(
+            let completed_cleanly = splice_quic_and_framed_pipe(
                 accepted.send,
                 accepted.recv,
                 raw_read,
                 write_half,
-                splice_cancel,
+                splice_cancel.clone(),
             )
             .await;
+            graceful_ephemeral_drain_and_close(conn.inner(), completed_cleanly, &splice_cancel)
+                .await;
             monitor_task.abort();
-            conn.close(0, b"ephemeral stream ended");
         }
         EphemeralListenerReceiver::Multi(mut incoming_rx) => {
             let listener_id = reg.listener_id;
@@ -3711,26 +3716,26 @@ async fn handle_ephemeral_stream_accept(
     let conn = accepted.conn;
 
     #[cfg(unix)]
-    splice_quic_and_stream(
+    let completed_cleanly = splice_quic_and_stream(
         accepted.send,
         accepted.recv,
         raw_read,
         write_half,
         Vec::new(),
-        splice_cancel,
+        splice_cancel.clone(),
     )
     .await;
     #[cfg(windows)]
-    splice_quic_and_framed_pipe(
+    let completed_cleanly = splice_quic_and_framed_pipe(
         accepted.send,
         accepted.recv,
         raw_read,
         write_half,
-        splice_cancel,
+        splice_cancel.clone(),
     )
     .await;
+    graceful_ephemeral_drain_and_close(conn.inner(), completed_cleanly, &splice_cancel).await;
     monitor_task.abort();
-    conn.close(0, b"ephemeral stream ended");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3840,26 +3845,28 @@ async fn handle_ephemeral_stream_dial(
 
     let raw_read = reader.into_inner();
     let _conn_guard = opened._conn_guard;
+    let quic_conn = _conn_guard.connection().clone();
 
     #[cfg(unix)]
-    splice_quic_and_stream(
+    let completed_cleanly = splice_quic_and_stream(
         opened.send,
         opened.recv,
         raw_read,
         write_half,
         Vec::new(),
-        splice_cancel,
+        splice_cancel.clone(),
     )
     .await;
     #[cfg(windows)]
-    splice_quic_and_framed_pipe(
+    let completed_cleanly = splice_quic_and_framed_pipe(
         opened.send,
         opened.recv,
         raw_read,
         write_half,
-        splice_cancel,
+        splice_cancel.clone(),
     )
     .await;
+    graceful_ephemeral_drain_and_close(&quic_conn, completed_cleanly, &splice_cancel).await;
     monitor_task.abort();
 }
 

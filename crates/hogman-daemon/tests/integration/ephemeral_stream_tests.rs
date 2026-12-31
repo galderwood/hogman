@@ -1199,6 +1199,82 @@ async fn api_sockets_allow_ephemeral_streams_gate_dial_and_listen_sock() {
         dreader.read_to_end(&mut got_on_bob).await.unwrap();
         assert_eq!(got_on_bob, b"container-to-container-pong");
 
+        // 4. One-way 12 MiB slow-reader over `api/listen.sock` -> `api/dial.sock` (no truncation!).
+        {
+            const API_BULK_BYTES: usize = 12 * 1024 * 1024;
+            let bulk: Vec<u8> = (0..API_BULK_BYTES)
+                .map(|i| ((i.wrapping_mul(19)) ^ (i >> 8)) as u8)
+                .collect();
+            let expected_hash = blake3::hash(&bulk);
+
+            let ls = UnixStream::connect(&alice_listen_sock).await.unwrap();
+            let (lr, mut lw) = ls.into_split();
+            let mut lreader = BufReader::new(lr);
+            lw.write_all(&lwire).await.unwrap();
+            lw.flush().await.unwrap();
+            let mut l1 = String::new();
+            lreader.read_line(&mut l1).await.unwrap();
+            let tok = serde_json::from_str::<serde_json::Value>(l1.trim()).unwrap()["token_hex"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let ds = UnixStream::connect(&bob_dial_sock).await.unwrap();
+            let (dr, mut dw) = ds.into_split();
+            let mut dreader = BufReader::new(dr);
+            let mut dwire2 = serde_json::to_vec(&serde_json::json!({
+                "pen": "ephlab",
+                "peer_id": f.alice.pk.to_hex(),
+                "ephemeral_token": tok
+            }))
+            .unwrap();
+            dwire2.push(b'\n');
+            dw.write_all(&dwire2).await.unwrap();
+            dw.flush().await.unwrap();
+            let mut dline2 = String::new();
+            dreader.read_line(&mut dline2).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(dline2.trim()).unwrap()["ok"],
+                true
+            );
+
+            let mut l2 = String::new();
+            lreader.read_line(&mut l2).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(l2.trim()).unwrap()["event"],
+                "accepted"
+            );
+
+            let sender = tokio::spawn(async move {
+                lw.write_all(&bulk).await.unwrap();
+                lw.flush().await.unwrap();
+                lw.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                lreader.read_to_end(&mut eof).await.unwrap();
+                assert!(eof.is_empty());
+            });
+
+            dw.shutdown().await.unwrap();
+            let mut hasher = blake3::Hasher::new();
+            let mut got_len = 0usize;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = dreader.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                got_len += n;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            sender.await.unwrap();
+            assert_eq!(
+                got_len, API_BULK_BYTES,
+                "api/listen.sock -> slow api/dial.sock truncated: got {got_len} / {API_BULK_BYTES}"
+            );
+            assert_eq!(hasher.finalize(), expected_hash);
+        }
+
         alice_d.shutdown().await;
         bob_d.shutdown().await;
     }
@@ -1549,4 +1625,391 @@ async fn route_table_sender_drop_fails_closed_clears_alpns_and_closes_ephemeral(
     router.shutdown().await;
     peer_ep.shutdown().await;
     recv_ep.shutdown().await;
+}
+
+/// Regression test for `#6712` Watch Item #1 (Wave 4B-1 one-way bulk slow-reader teardown
+/// truncation race) covering BOTH directions (`listen` -> slow `dial` AND `dial` -> slow `listen`):
+/// - Fast sender writes 12 MiB and closes write side while slow receiver immediately closes its
+///   own write side (`stdin = DEVNULL`) and sleeps 2 ms per 64 KiB read.
+/// - Asserts 100% of all 12 MiB arrive with exact BLAKE3 match AND teardown finishes promptly
+///   (`< 500 ms` after the final byte, zero 15-second hang).
+#[tokio::test]
+async fn ephemeral_stream_one_way_bulk_slow_reader_does_not_truncate_either_direction() {
+    const PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
+    const READ_CHUNK_BYTES: usize = 64 * 1024;
+    const SLOW_READ_SLEEP: Duration = Duration::from_millis(2);
+
+    let payload: Vec<u8> = (0..PAYLOAD_BYTES)
+        .map(|i| ((i.wrapping_mul(31)) ^ (i >> 8) ^ (i >> 16)) as u8)
+        .collect();
+    let expected_hash = blake3::hash(&payload);
+    let payload = Arc::new(payload);
+
+    let f = PenMeshFixture::new("slow-rdr", false, Url::parse("http://127.0.0.1:1").unwrap());
+    let alice_d = f.start_daemon(&f.alice).await;
+    let bob_d = f.start_daemon(&f.bob).await;
+
+    let alice_addrs = alice_d.pen_local_addr(&f.group_id).await.unwrap().direct_addrs;
+    bob_d
+        .set_host_direct_addrs(f.group_id, f.alice.pk, alice_addrs)
+        .await;
+
+    // Direction A: `listen` (Alice) fast-sends 12 MiB -> slow `dial` (Bob) reader with stdin closed.
+    {
+        let listener = ephemeral_stream_listen_once(
+            &f.alice.ipc_path,
+            EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+        )
+        .await
+        .expect("dir A alice listen");
+        let token = listener.info().token.clone();
+
+        let send_payload = Arc::clone(&payload);
+        let sender_task = tokio::spawn(async move {
+            let (_peer, mut io) = listener.accept().await.expect("dir A accept");
+            io.write_all(&send_payload).await.expect("dir A write 12 MiB");
+            io.flush().await.expect("dir A flush");
+            io.shutdown().await.expect("dir A shutdown write");
+            let mut drain = Vec::new();
+            io.read_to_end(&mut drain).await.expect("dir A read eof");
+            assert!(drain.is_empty());
+            tokio::time::Instant::now()
+        });
+
+        let (_info, mut bob_io) = ephemeral_stream_dial(
+            &f.bob.ipc_path,
+            EphemeralDialParams {
+                group_id: f.group_id,
+                target_peer: f.alice.pk,
+                token,
+                allow_relay: false,
+                timeout_secs: Some(5),
+            },
+        )
+        .await
+        .expect("dir A bob dial");
+
+        // Close receiver's write side immediately (simulating `stdin = DEVNULL`).
+        bob_io.shutdown().await.expect("dir A bob shutdown write");
+
+        let mut hasher = blake3::Hasher::new();
+        let mut total_read = 0usize;
+        let mut since_sleep = 0usize;
+        let mut buf = vec![0u8; READ_CHUNK_BYTES];
+        let mut last_byte_at = tokio::time::Instant::now();
+        loop {
+            let n = bob_io.read(&mut buf).await.expect("dir A slow read");
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total_read += n;
+            since_sleep += n;
+            last_byte_at = tokio::time::Instant::now();
+            if since_sleep >= READ_CHUNK_BYTES {
+                since_sleep = 0;
+                tokio::time::sleep(SLOW_READ_SLEEP).await;
+            }
+        }
+        let receiver_done_at = tokio::time::Instant::now();
+        let sender_done_at = tokio::time::timeout(Duration::from_secs(5), sender_task)
+            .await
+            .expect("dir A sender must exit promptly")
+            .expect("dir A sender task");
+
+        assert_eq!(
+            total_read, PAYLOAD_BYTES,
+            "Direction A (listen -> slow dial) truncated payload: got {total_read} / {PAYLOAD_BYTES} bytes"
+        );
+        assert_eq!(
+            hasher.finalize(),
+            expected_hash,
+            "Direction A (listen -> slow dial) BLAKE3 mismatch"
+        );
+        assert!(
+            receiver_done_at.saturating_duration_since(last_byte_at) < Duration::from_millis(500),
+            "Direction A receiver teardown stalled: {:?}",
+            receiver_done_at.saturating_duration_since(last_byte_at)
+        );
+        assert!(
+            sender_done_at.saturating_duration_since(last_byte_at) < Duration::from_millis(500),
+            "Direction A sender teardown stalled: {:?}",
+            sender_done_at.saturating_duration_since(last_byte_at)
+        );
+    }
+
+    // Direction B: `dial` (Bob) fast-sends 12 MiB -> slow `listen` (Alice) reader with stdin closed.
+    {
+        let listener = ephemeral_stream_listen_once(
+            &f.alice.ipc_path,
+            EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+        )
+        .await
+        .expect("dir B alice listen");
+        let token = listener.info().token.clone();
+
+        let receiver_task = tokio::spawn(async move {
+            let (_peer, mut io) = listener.accept().await.expect("dir B accept");
+            // Close receiver's write side immediately (simulating `stdin = DEVNULL`).
+            io.shutdown().await.expect("dir B alice shutdown write");
+
+            let mut hasher = blake3::Hasher::new();
+            let mut total_read = 0usize;
+            let mut since_sleep = 0usize;
+            let mut buf = vec![0u8; READ_CHUNK_BYTES];
+            let mut last_byte_at = tokio::time::Instant::now();
+            loop {
+                let n = io.read(&mut buf).await.expect("dir B slow read");
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                total_read += n;
+                since_sleep += n;
+                last_byte_at = tokio::time::Instant::now();
+                if since_sleep >= READ_CHUNK_BYTES {
+                    since_sleep = 0;
+                    tokio::time::sleep(SLOW_READ_SLEEP).await;
+                }
+            }
+            (total_read, hasher.finalize(), last_byte_at, tokio::time::Instant::now())
+        });
+
+        let (_info, mut bob_io) = ephemeral_stream_dial(
+            &f.bob.ipc_path,
+            EphemeralDialParams {
+                group_id: f.group_id,
+                target_peer: f.alice.pk,
+                token,
+                allow_relay: false,
+                timeout_secs: Some(5),
+            },
+        )
+        .await
+        .expect("dir B bob dial");
+
+        bob_io.write_all(&payload).await.expect("dir B write 12 MiB");
+        bob_io.flush().await.expect("dir B flush");
+        bob_io.shutdown().await.expect("dir B shutdown write");
+        let mut drain = Vec::new();
+        bob_io.read_to_end(&mut drain).await.expect("dir B read eof");
+        assert!(drain.is_empty());
+        let sender_done_at = tokio::time::Instant::now();
+
+        let (total_read, got_hash, last_byte_at, receiver_done_at) =
+            tokio::time::timeout(Duration::from_secs(30), receiver_task)
+                .await
+                .expect("dir B receiver must finish promptly")
+                .expect("dir B receiver task");
+
+        assert_eq!(
+            total_read, PAYLOAD_BYTES,
+            "Direction B (dial -> slow listen) truncated payload: got {total_read} / {PAYLOAD_BYTES} bytes"
+        );
+        assert_eq!(
+            got_hash, expected_hash,
+            "Direction B (dial -> slow listen) BLAKE3 mismatch"
+        );
+        assert!(
+            receiver_done_at.saturating_duration_since(last_byte_at) < Duration::from_millis(500),
+            "Direction B receiver teardown stalled: {:?}",
+            receiver_done_at.saturating_duration_since(last_byte_at)
+        );
+        assert!(
+            sender_done_at.saturating_duration_since(last_byte_at) < Duration::from_millis(500),
+            "Direction B sender teardown stalled: {:?}",
+            sender_done_at.saturating_duration_since(last_byte_at)
+        );
+    }
+
+    alice_d.shutdown().await;
+    bob_d.shutdown().await;
+}
+
+/// Regression test C for `#6712` Watch Item #1:
+/// 1. Full-duplex bidirectional bulk exchange (2 MiB each way concurrently) completes cleanly
+///    with exact BLAKE3 match in both directions and exits in `< 500 ms` (zero 15 s stall).
+/// 2. Live `RevokeDevice` while the fast sender is waiting inside the 15 s graceful drain
+///    barrier (4 MiB buffered inside a paused receiver's 8 MiB QUIC `RecvStream` window) aborts
+///    immediately (`< 500 ms`, never waiting 15 s).
+#[tokio::test]
+async fn ephemeral_stream_bidirectional_fast_exit_and_revocation_abort_during_drain() {
+    let mut f = PenMeshFixture::new("bidir-rev", false, Url::parse("http://127.0.0.1:1").unwrap());
+    let alice_d = f.start_daemon(&f.alice).await;
+    let bob_d = f.start_daemon(&f.bob).await;
+
+    let alice_addrs = alice_d.pen_local_addr(&f.group_id).await.unwrap().direct_addrs;
+    bob_d
+        .set_host_direct_addrs(f.group_id, f.alice.pk, alice_addrs)
+        .await;
+
+    // Part 1: Full-duplex bidirectional 2 MiB concurrent transfer -> exact BLAKE3 + < 500 ms exit.
+    {
+        const BIDIR_BYTES: usize = 2 * 1024 * 1024;
+        let payload_a: Vec<u8> = (0..BIDIR_BYTES)
+            .map(|i| ((i.wrapping_mul(17)) ^ (i >> 7)) as u8)
+            .collect();
+        let payload_b: Vec<u8> = (0..BIDIR_BYTES)
+            .map(|i| ((i.wrapping_mul(29)) ^ (i >> 9) ^ 0xA5) as u8)
+            .collect();
+        let hash_a = blake3::hash(&payload_a);
+        let hash_b = blake3::hash(&payload_b);
+
+        let listener = ephemeral_stream_listen_once(
+            &f.alice.ipc_path,
+            EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+        )
+        .await
+        .expect("bidir alice listen");
+        let token = listener.info().token.clone();
+
+        let alice_task = tokio::spawn(async move {
+            let (_peer, io) = listener.accept().await.expect("bidir alice accept");
+            let (mut r, mut w) = tokio::io::split(io);
+            let write_fut = async move {
+                w.write_all(&payload_a).await.expect("alice write");
+                w.flush().await.expect("alice flush");
+                w.shutdown().await.expect("alice shutdown");
+            };
+            let read_fut = async move {
+                let mut got = Vec::with_capacity(BIDIR_BYTES);
+                r.read_to_end(&mut got).await.expect("alice read");
+                let finished_at = tokio::time::Instant::now();
+                (got, finished_at)
+            };
+            let ((), (got, read_done_at)) = tokio::join!(write_fut, read_fut);
+            assert_eq!(got.len(), BIDIR_BYTES);
+            assert_eq!(blake3::hash(&got), hash_b);
+            (read_done_at, tokio::time::Instant::now())
+        });
+
+        let (_info, bob_io) = ephemeral_stream_dial(
+            &f.bob.ipc_path,
+            EphemeralDialParams {
+                group_id: f.group_id,
+                target_peer: f.alice.pk,
+                token,
+                allow_relay: false,
+                timeout_secs: Some(5),
+            },
+        )
+        .await
+        .expect("bidir bob dial");
+
+        let (mut br, mut bw) = tokio::io::split(bob_io);
+        let bob_write = async move {
+            bw.write_all(&payload_b).await.expect("bob write");
+            bw.flush().await.expect("bob flush");
+            bw.shutdown().await.expect("bob shutdown");
+        };
+        let bob_read = async move {
+            let mut got = Vec::with_capacity(BIDIR_BYTES);
+            br.read_to_end(&mut got).await.expect("bob read");
+            let finished_at = tokio::time::Instant::now();
+            (got, finished_at)
+        };
+        let ((), (bob_got, bob_read_done_at)) = tokio::join!(bob_write, bob_read);
+        let bob_done_at = tokio::time::Instant::now();
+        assert_eq!(bob_got.len(), BIDIR_BYTES);
+        assert_eq!(blake3::hash(&bob_got), hash_a);
+
+        let (alice_read_done_at, alice_done_at) =
+            tokio::time::timeout(Duration::from_secs(5), alice_task)
+                .await
+                .expect("bidir alice task must exit promptly")
+                .expect("bidir alice join");
+        let last_io_at = bob_read_done_at.max(alice_read_done_at);
+        assert!(
+            bob_done_at.saturating_duration_since(last_io_at) < Duration::from_millis(500),
+            "bidirectional bob teardown stalled: {:?}",
+            bob_done_at.saturating_duration_since(last_io_at)
+        );
+        assert!(
+            alice_done_at.saturating_duration_since(last_io_at) < Duration::from_millis(500),
+            "bidirectional alice teardown stalled: {:?}",
+            alice_done_at.saturating_duration_since(last_io_at)
+        );
+    }
+
+    // Part 2: Revocation abort while fast sender is parked inside the 15 s graceful drain wait
+    // (4 MiB < 8 MiB Quinn RecvStream window so sender's splice returns while paused receiver has
+    // NOT drained its RecvStream yet; `RevokeDevice(bob)` must abort in < 500 ms!).
+    {
+        const BUFFERED_BYTES: usize = 4 * 1024 * 1024;
+        let payload = vec![0x5Au8; BUFFERED_BYTES];
+
+        let listener = ephemeral_stream_listen_once(
+            &f.alice.ipc_path,
+            EphemeralListenParams::single_peer(f.group_id, f.bob.pk),
+        )
+        .await
+        .expect("rev-drain alice listen");
+        let token = listener.info().token.clone();
+
+        let (sender_finished_tx, sender_finished_rx) = tokio::sync::oneshot::channel();
+        let alice_task = tokio::spawn(async move {
+            let (_peer, mut io) = listener.accept().await.expect("rev-drain accept");
+            io.write_all(&payload).await.expect("rev-drain write 4 MiB");
+            io.flush().await.expect("rev-drain flush");
+            io.shutdown().await.expect("rev-drain shutdown");
+            let mut drain = Vec::new();
+            io.read_to_end(&mut drain).await.expect("rev-drain read eof");
+            let _ = sender_finished_tx.send(());
+        });
+
+        let (_info, mut bob_io) = ephemeral_stream_dial(
+            &f.bob.ipc_path,
+            EphemeralDialParams {
+                group_id: f.group_id,
+                target_peer: f.alice.pk,
+                token,
+                allow_relay: false,
+                timeout_secs: Some(5),
+            },
+        )
+        .await
+        .expect("rev-drain bob dial");
+        // Close Bob's write side immediately, but DO NOT read yet so the 4 MiB stays buffered in
+        // Bob's 8 MiB QUIC RecvStream while Alice's daemon enters the 15 s graceful drain wait!
+        bob_io.shutdown().await.expect("rev-drain bob shutdown");
+
+        tokio::time::timeout(Duration::from_secs(5), sender_finished_rx)
+            .await
+            .expect("alice client write+eof must finish into Bob's 8 MiB QUIC window")
+            .unwrap();
+        // Give Alice's daemon a brief moment to finish `send.stopped()` and enter drain wait.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let revoke_started = tokio::time::Instant::now();
+        let kick_bob = f.sign_revoke_device(f.bob.pk);
+        alice_d
+            .ingest_verified_layer0_entries(&f.group_id, vec![(kick_bob, None)])
+            .await
+            .expect("alice ingests RevokeDevice(bob)");
+
+        // Bob's stream MUST tear down promptly (< 500 ms) rather than hanging for 15 s!
+        let mut drained_after_kick = Vec::new();
+        let read_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            bob_io.read_to_end(&mut drained_after_kick),
+        )
+        .await
+        .expect("revocation during graceful drain must tear down in < 500 ms (not 15 s)");
+        assert!(
+            revoke_started.elapsed() < Duration::from_millis(500),
+            "revocation abort exceeded 500 ms: {:?}",
+            revoke_started.elapsed()
+        );
+        // Either EOF with partial buffered bytes or transport error — never a stalled drain.
+        if read_res.is_ok() {
+            assert!(
+                drained_after_kick.len() < BUFFERED_BYTES,
+                "revoked paused reader should not receive full 4 MiB after immediate abort"
+            );
+        }
+        alice_task.await.unwrap();
+    }
+
+    alice_d.shutdown().await;
+    bob_d.shutdown().await;
 }

@@ -63,7 +63,7 @@ use hogman_net::transport::PeerEndpointAddr;
 
 use crate::peer_uid::verify_loopback_tcp_peer_uid;
 
-pub use hogman_net::stream::splice_quic_and_stream;
+pub use hogman_net::stream::{graceful_ephemeral_drain_and_close, splice_quic_and_stream};
 pub(crate) use http::{
     HTTP_400_BAD_REQUEST_RESPONSE, HTTP_403_FORBIDDEN_RESPONSE,
     HTTP_503_SERVICE_UNAVAILABLE_RESPONSE,
@@ -1793,10 +1793,11 @@ mod tests {
                 expected_413,
                 "early 413 response MUST NOT be truncated on STOP_SENDING"
             );
-            tokio::time::timeout(Duration::from_secs(3), splice_task)
+            let completed = tokio::time::timeout(Duration::from_secs(3), splice_task)
                 .await
                 .expect("splice_quic_and_stream must exit promptly after STOP_SENDING + response EOF (no permit leak)")
                 .expect("splice task ok");
+            assert!(completed, "STOP_SENDING + response EOF splice must complete cleanly");
         }
 
         {

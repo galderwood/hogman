@@ -32,7 +32,9 @@ pub mod preamble;
 mod splice;
 pub mod udp_framing;
 
-pub use splice::splice_quic_and_stream;
+pub use splice::{
+    EPHEMERAL_GRACEFUL_DRAIN_TIMEOUT, graceful_ephemeral_drain_and_close, splice_quic_and_stream,
+};
 pub use udp_framing::{
     REASSEMBLER_EXPIRY, REASSEMBLER_MAX_BYTES, REASSEMBLER_MAX_SLOTS, UdpFragmenter,
     UdpReassembler, fragment_chunk_cap, fragment_datagram,

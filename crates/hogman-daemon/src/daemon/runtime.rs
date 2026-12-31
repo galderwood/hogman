@@ -1745,6 +1745,12 @@ pub(super) struct DedicatedEphemeralConnGuard {
     _watch_abort: super::ephemeral_stream::EphemeralAbortOnDrop,
 }
 
+impl DedicatedEphemeralConnGuard {
+    pub(super) fn connection(&self) -> &iroh::endpoint::Connection {
+        self.conn.connection()
+    }
+}
+
 impl Drop for DedicatedEphemeralConnGuard {
     fn drop(&mut self) {
         self.conn.close(b"ephemeral_dial_done");

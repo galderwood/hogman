@@ -85,9 +85,11 @@ pub async fn write_data_frame<W: AsyncWrite + Unpin>(
         ));
     }
     let len_be = (payload.len() as u32).to_be_bytes();
-    let hdr = [FRAME_DATA, len_be[0], len_be[1], len_be[2], len_be[3]];
-    writer.write_all(&hdr).await?;
-    writer.write_all(payload).await?;
+    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    frame.push(FRAME_DATA);
+    frame.extend_from_slice(&len_be);
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await?;
     writer.flush().await
 }
 

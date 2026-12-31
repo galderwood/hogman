@@ -50,7 +50,7 @@ use hogman_client_core::unix_sock::{
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::Ed25519PublicKey;
 #[cfg(unix)]
-use hogman_net::stream::splice_quic_and_stream;
+use hogman_net::stream::{graceful_ephemeral_drain_and_close, splice_quic_and_stream};
 use hogman_net::stream::{EphemeralStreamToken, validate_stream_service_slug};
 
 #[cfg(unix)]
@@ -961,6 +961,7 @@ async fn handle_api_dial_connection(
     let splice_done = CancellationToken::new();
     let peer_cancel = opened.cancel;
     let direct_loss_cancel = opened.direct_loss_cancel;
+    let ephemeral_conn = opened.ephemeral_conn;
     let _stream_guard = opened._guard;
 
     let cancel_bridge = async {
@@ -973,7 +974,7 @@ async fn handle_api_dial_connection(
         }
     };
     let run_splice = async {
-        splice_quic_and_stream(
+        let completed_cleanly = splice_quic_and_stream(
             opened.send,
             opened.recv,
             reader.into_inner(),
@@ -982,6 +983,9 @@ async fn handle_api_dial_connection(
             splice_cancel.clone(),
         )
         .await;
+        if let Some(ref conn) = ephemeral_conn {
+            graceful_ephemeral_drain_and_close(conn, completed_cleanly, &splice_cancel).await;
+        }
         splice_done.cancel();
     };
     tokio::join!(run_splice, cancel_bridge);

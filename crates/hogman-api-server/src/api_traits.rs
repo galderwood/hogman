@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use iroh::endpoint::{RecvStream, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio_util::sync::CancellationToken;
 
 use hogman_client_core::pobox_query::{RecipientTarget, SendDirectOutcome, SendShoutOutcome};
@@ -84,6 +84,9 @@ pub struct OpenedApiStream {
     pub relayed: bool,
     pub send: SendStream,
     pub recv: RecvStream,
+    /// Dedicated QUIC connection for unpooled ephemeral streams (`service.is_none()`), enabling
+    /// symmetric graceful drain-ack before close (`#6712`). Always `None` for pooled services.
+    pub ephemeral_conn: Option<Connection>,
     /// Fired immediately on peer revocation, host demotion, or pen teardown.
     pub cancel: CancellationToken,
     /// Fired immediately if a direct-only QUIC connection loses its direct path.
@@ -129,6 +132,7 @@ pub struct AcceptedApiEphemeralStream {
     pub device_name: Option<String>,
     pub member_id: Option<[u8; 16]>,
     pub relayed: bool,
+    pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
     /// Fired immediately on peer revocation, `RotateOwner`, direct-path loss, or pen teardown.

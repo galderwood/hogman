@@ -1481,10 +1481,17 @@ impl ConnectSharedState {
                 }
                 self.set_state("connected", None);
 
+                struct AbortBridgeOnDrop(tokio::task::AbortHandle);
+                impl Drop for AbortBridgeOnDrop {
+                    fn drop(&mut self) {
+                        self.0.abort();
+                    }
+                }
+
                 let stream_cancel = streams_cancel.child_token();
                 let fwd_cancel = stream_cancel.clone();
                 let pool_peer_cancel = opened.cancel;
-                tokio::spawn(async move {
+                let cancel_bridge = tokio::spawn(async move {
                     tokio::select! {
                         biased;
                         _ = fwd_cancel.cancelled() => {}
@@ -1497,7 +1504,7 @@ impl ConnectSharedState {
                     recv: opened.recv,
                     cancel: stream_cancel,
                     direct_loss_cancel: Some(opened.direct_loss_cancel),
-                    _guard: opened._guard,
+                    _guard: Box::new((opened._guard, AbortBridgeOnDrop(cancel_bridge.abort_handle()))),
                 })
             }
             Err(PenStreamError::RemoteDenied) => {

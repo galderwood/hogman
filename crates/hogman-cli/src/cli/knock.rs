@@ -3330,27 +3330,55 @@ mod tests {
             open_on(fx.owner_dir.path(), false, Some("farm"), Some("10m"), Some(5), false)
                 .await
                 .unwrap();
-        assert!(open_io.outputs().contains(
-            "Pen 'farm' is now open to join requests (auto-closes in 10m, up to 5 pending)."
-        ));
-        assert!(open_io.outputs().contains("Send this door key to the person/device joining:\n\n  "));
+        assert!(
+            open_io.outputs().contains(
+                "Pen 'farm' is now open to join requests (auto-closes in 10m, up to 5 pending)."
+            ),
+            "open output:\n{}",
+            open_io.outputs()
+        );
+        assert!(
+            open_io
+                .outputs()
+                .contains("Send this door key to the person/device joining:\n\n  "),
+            "open output:\n{}",
+            open_io.outputs()
+        );
         assert!(open_io.outputs().contains(&*opened.door_key));
-        assert!(open_io.outputs().contains(
-            "They run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)"
-        ));
-        assert!(open_io.outputs().contains(
-            "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
-        ));
+        assert!(
+            open_io.outputs().contains(
+                "They run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)"
+            ),
+            "open output:\n{}",
+            open_io.outputs()
+        );
+        assert!(
+            open_io.outputs().contains(
+                "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
+            ),
+            "open output:\n{}",
+            open_io.outputs()
+        );
         assert!(open_io.outputs().contains("Close:    hogman close"));
 
         let mut show_io = io_non_int(&[]);
         run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut show_io)
             .await
             .unwrap();
-        assert!(show_io.outputs().contains("Pen 'farm' has an open door for join requests"));
-        assert!(show_io.outputs().contains(
-            "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
-        ));
+        assert!(
+            show_io
+                .outputs()
+                .contains("Pen 'farm' has an open door for join requests"),
+            "open --show output:\n{}",
+            show_io.outputs()
+        );
+        assert!(
+            show_io.outputs().contains(
+                "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
+            ),
+            "open --show output:\n{}",
+            show_io.outputs()
+        );
 
         let (member_dir, _) = fx
             .enroll_member_on_door("k-handoff", &opened.door_key, "alice", "alice-box")
@@ -3359,15 +3387,27 @@ mod tests {
         let (m_opened, m_open_io) =
             open_on(member_dir.path(), false, Some("farm"), Some("10m"), None, true).await.unwrap();
         assert_eq!(m_opened.door_kind, DoorKind::AddOwnDevice);
-        assert!(m_open_io.outputs().contains(
-            "Own-device door opened for pen 'farm' (single-use, auto-closes in 10m)."
-        ));
-        assert!(m_open_io.outputs().contains(
-            "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
-        ));
-        assert!(m_open_io.outputs().contains(
-            "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
-        ));
+        assert!(
+            m_open_io.outputs().contains(
+                "Own-device door opened for pen 'farm' (single-use, auto-closes in 10m)."
+            ),
+            "member open output:\n{}",
+            m_open_io.outputs()
+        );
+        assert!(
+            m_open_io.outputs().contains(
+                "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
+            ),
+            "member open output:\n{}",
+            m_open_io.outputs()
+        );
+        assert!(
+            m_open_io.outputs().contains(
+                "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
+            ),
+            "member open output:\n{}",
+            m_open_io.outputs()
+        );
         assert!(!m_open_io.outputs().contains("hogman device add"));
         assert!(!m_open_io.outputs().contains("hogman server enable"));
 
@@ -3375,10 +3415,20 @@ mod tests {
         run_pobox_open_show(member_dir.path(), true, false, Some("farm"), &mut m_show_io)
             .await
             .unwrap();
-        assert!(m_show_io.outputs().contains("Own-device door open for pen 'farm' (single-use,"));
-        assert!(m_show_io.outputs().contains(
-            "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
-        ));
+        assert!(
+            m_show_io
+                .outputs()
+                .contains("Own-device door open for pen 'farm' (single-use,"),
+            "member open --show output:\n{}",
+            m_show_io.outputs()
+        );
+        assert!(
+            m_show_io.outputs().contains(
+                "Back on this device:   hogman approve --pen farm  (verifies code & sends request to pen owner)"
+            ),
+            "member open --show output:\n{}",
+            m_show_io.outputs()
+        );
         assert!(!m_show_io.outputs().contains("hogman device add"));
         assert!(!m_show_io.outputs().contains("hogman server enable"));
     }
@@ -3637,23 +3687,51 @@ mod tests {
         let (opened, open_io) = fx.open_own().await;
         assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
         assert_eq!(opened.max_drops, 1);
-        assert!(open_io.outputs().contains(
-            "Own-device door opened for pen 'farm' (single-use, auto-closes in 1h)."
-        ));
-        assert!(open_io.outputs().contains("Door key: hgd1."));
-        assert!(open_io.outputs().contains(
-            "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
-        ));
-        assert!(open_io.outputs().contains("Back on this device:   hogman approve --pen farm"));
-        assert!(open_io.outputs().contains(
-            "To host on that box:   hogman server enable <handle> <device-name>  (after approval)"
-        ));
+        assert!(
+            open_io.outputs().contains(
+                "Own-device door opened for pen 'farm' (single-use, auto-closes in 1h)."
+            ),
+            "unexpected open --own-device header:\n{}",
+            open_io.outputs()
+        );
+        assert!(
+            open_io.outputs().contains("Door key: hgd1."),
+            "missing Door key line:\n{}",
+            open_io.outputs()
+        );
+        assert!(
+            open_io.outputs().contains(
+                "On your other device:  hogman knock --stdin  (paste key; no handle needed)"
+            ),
+            "missing knock handoff line:\n{}",
+            open_io.outputs()
+        );
+        assert!(
+            open_io
+                .outputs()
+                .contains("Back on this device:   hogman approve --pen farm"),
+            "missing approve handoff line:\n{}",
+            open_io.outputs()
+        );
+        assert!(
+            open_io.outputs().contains(
+                "To host on that box:   hogman server enable <handle> <device-name>  (after approval)"
+            ),
+            "missing server enable hint:\n{}",
+            open_io.outputs()
+        );
 
         let mut show_io = io_non_int(&[]);
         run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut show_io)
             .await
             .unwrap();
-        assert!(show_io.outputs().contains("Back on this device:   hogman approve --pen farm"));
+        assert!(
+            show_io
+                .outputs()
+                .contains("Back on this device:   hogman approve --pen farm"),
+            "show output:\n{}",
+            show_io.outputs()
+        );
         let mut show_json_io = io_non_int(&[]);
         run_pobox_open_show(fx.owner_dir.path(), true, true, Some("farm"), &mut show_json_io)
             .await
@@ -3729,7 +3807,8 @@ mod tests {
                 .unwrap()
                 .default_handle
                 .as_deref(),
-            Some("existing-user")
+            Some("existing-user"),
+            "own-device knock MUST NOT clobber config.json default_handle with 'own-device'"
         );
 
         // 3. Removed `hogman device add` subcommand is rejected cleanly by clap.
@@ -3737,7 +3816,8 @@ mod tests {
             <super::super::Cli as clap::Parser>::try_parse_from([
                 "hogman", "device", "add", "--pen", "farm"
             ])
-            .is_err()
+            .is_err(),
+            "`hogman device add` must be rejected cleanly by clap"
         );
 
         // 4. `hogman approve --pen farm`: single-step owner approval with SAS ONLY + password_file.
@@ -3774,13 +3854,18 @@ mod tests {
             approve_io.outputs().contains("desktop hosting enabled")
                 && approve_io
                     .outputs()
-                    .contains("To disable hosting on that device: hogman server disable owner owner-laptop")
+                    .contains("To disable hosting on that device: hogman server disable owner owner-laptop"),
+            "approve success output must print desktop hosting confirmation:\n{}",
+            approve_io.outputs()
         );
         assert!(
             client.pobox_get_door_payload(&opened.door_id).await.unwrap().is_none(),
             "single-use own-device door must be closed remotely"
         );
-        assert!(fx.mock.lock().unwrap().owner_envelopes.is_empty());
+        assert!(
+            fx.mock.lock().unwrap().owner_envelopes.is_empty(),
+            "owner own-device direct approve must NOT bounce through pobox/owner"
+        );
 
         // 5. Sync second device: active, inherits owner handle, ZERO sk_owner, Phase-A preserved.
         let mut s_store = ClientStore::open(second_dir.path().to_path_buf()).unwrap();
@@ -3904,7 +3989,10 @@ mod tests {
         )
         .await
         .expect_err("JoinPen knock with handle 'own-device' must fail closed");
-        assert!(err.to_string().contains("reserved"));
+        assert!(
+            err.to_string().contains("reserved"),
+            "unexpected JoinPen knock error: {err}"
+        );
 
         // Craft raw hostile KnockPayload carrying handle = "own-device".
         let (door_id, pin, door_secret) = hogman_dag::pobox::parse_door_key(&opened.door_key).unwrap();
@@ -3959,7 +4047,13 @@ mod tests {
 
         let (n_skip, skip_io) = fx.approve(false, &[]).await.unwrap();
         assert_eq!(n_skip, 0);
-        assert!(skip_io.prompts().contains("Skipping drop with invalid handle 'own-device'"));
+        assert!(
+            skip_io
+                .prompts()
+                .contains("Skipping drop with invalid handle 'own-device'"),
+            "expected invalid-handle skip message:\n{}",
+            skip_io.prompts()
+        );
 
         // 3. Non-owner `--own-device` still opens `AddOwnDevice` (1/1) cleanly.
         let (j2_dir, _) = fx
@@ -4039,7 +4133,8 @@ mod tests {
             .expect_err("JoinPen approve on exhausted Phase-B pen must fail closed");
             assert!(
                 join_err.to_string().contains("exhausted")
-                    && join_err.to_string().contains("--clear-retired-handles")
+                    && join_err.to_string().contains("--clear-retired-handles"),
+                "unexpected exhausted JoinPen error: {join_err}"
             );
             Box::pin(close_pobox_door(
                 &mut o_store,
@@ -4067,7 +4162,8 @@ mod tests {
                     .expect_err("member rename on exhausted Phase-B pen must fail closed");
             assert!(
                 rename_err.to_string().contains("exhausted")
-                    && rename_err.to_string().contains("--clear-retired-handles")
+                    && rename_err.to_string().contains("--clear-retired-handles"),
+                "unexpected exhausted rename error: {rename_err}"
             );
 
             // 3. --own-device approve against Phase-B MUST succeed, inherit mid_owner, preserve latch!
@@ -4494,7 +4590,12 @@ mod tests {
             run_pobox_open_show(alice_dir.path(), true, false, Some("farm"), &mut io_non_int(&[]))
                 .await
                 .expect_err("open --show with no open door must fail");
-        assert!(show_err.to_string().contains("hogman open --own-device --pen farm"));
+        assert!(
+            show_err
+                .to_string()
+                .contains("hogman open --own-device --pen farm"),
+            "unexpected non-owner open --show error: {show_err}"
+        );
     }
 
     #[tokio::test]
@@ -4551,8 +4652,14 @@ mod tests {
             let (n_em, empty_mem_io) = approve_on(alice1_dir.path(), false, &[]).await.unwrap();
             assert_eq!(n_em, 0);
             assert!(
-                empty_mem_io.outputs().contains("No pending own-device requests for pen 'farm'.")
-                    && empty_mem_io.outputs().contains("hogman open --own-device --pen farm")
+                empty_mem_io
+                    .outputs()
+                    .contains("No pending own-device requests for pen 'farm'.")
+                    && empty_mem_io
+                        .outputs()
+                        .contains("hogman open --own-device --pen farm"),
+                "unexpected empty non-owner approve output:\n{}",
+                empty_mem_io.outputs()
             );
             let (n_emj, empty_mem_json_io) = approve_on(alice1_dir.path(), true, &[]).await.unwrap();
             assert_eq!(n_emj, 0);
@@ -4572,9 +4679,13 @@ mod tests {
 
             let (n_zd, a1_zero_drop_io) = approve_on(alice1_dir.path(), false, &[]).await.unwrap();
             assert_eq!(n_zd, 0);
-            assert!(a1_zero_drop_io
-                .outputs()
-                .contains("Run 'hogman open --show' to view your active door key."));
+            assert!(
+                a1_zero_drop_io
+                    .outputs()
+                    .contains("Run 'hogman open --show' to view your active door key."),
+                "unexpected open-door 0-drop output:\n{}",
+                a1_zero_drop_io.outputs()
+            );
 
             let alice2_dir = TempStateDir::new("k-unia2");
             let (a2_sub, _) = run_knock_test(
@@ -4687,7 +4798,9 @@ mod tests {
                     .contains("Requested by: @alice/alice-laptop (from directory)")
                     && owner_decline_io
                         .prompts()
-                        .contains(&format!("New device:   alice-phone [{a2_fp}]"))
+                        .contains(&format!("New device:   alice-phone [{a2_fp}]")),
+                "owner approve prompt must show @handle/device and [fingerprint]:\n{}",
+                owner_decline_io.prompts()
             );
             assert_eq!(fx.mock.lock().unwrap().owner_envelopes.len(), 1);
 
@@ -4874,7 +4987,8 @@ mod tests {
                 .expect_err("expired pending restore must fail closed");
             assert!(
                 expired_err.to_string().contains("expired")
-                    && expired_err.to_string().contains("previously retired")
+                    && expired_err.to_string().contains("previously retired"),
+                "unexpected expired restore error: {expired_err}"
             );
             assert!(
                 !fx.store()

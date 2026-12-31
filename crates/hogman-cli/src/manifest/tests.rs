@@ -2085,10 +2085,12 @@ allow = "all"
     assert!(
         dry.plan_text
             .contains("replacing unmigrated legacy v1 shares.json")
+            && dry.plan_text.contains("mcsrv")
             && dry
                 .plan_text
-                .contains("replacing unmigrated legacy v1 streams.json"),
-        "expected legacy replacement notes in apply plan:\n{}",
+                .contains("replacing unmigrated legacy v1 streams.json")
+            && dry.plan_text.contains("max_concurrent_streams"),
+        "expected legacy replacement notes (including sanitized reasons) in apply plan:\n{}",
         dry.plan_text
     );
     assert!(
@@ -2592,4 +2594,705 @@ async fn export_share_and_apply_seamlessly_upgrade_lossless_v1_shares_and_stream
     assert!(shares_after_cmd.shares.iter().any(|s| s.slug == "app" && s.tls_pin.as_deref() == Some(pin.as_str())));
     assert!(shares_after_cmd.shares.iter().any(|s| s.slug == "docs"));
     assert!(shares_after_cmd.shares.iter().any(|s| s.slug == "extra"));
+}
+
+// ===========================================================================
+// D-129: Declarative OS-Native Addon Services (`[services.<name>]`) Tests
+// ===========================================================================
+
+#[cfg(unix)]
+fn make_test_addon_binary(dir: &Path, name: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[cfg(unix)]
+type ServiceCallHook = Box<dyn Fn(&str, &[String]) + Send + Sync>;
+
+#[cfg(unix)]
+struct RecordingServiceRunner {
+    calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    fail_on_bootstrap: bool,
+    on_call: Option<ServiceCallHook>,
+}
+
+#[cfg(unix)]
+impl RecordingServiceRunner {
+    fn ok() -> Self {
+        Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail_on_bootstrap: false,
+            on_call: None,
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[cfg(unix)]
+impl crate::service::CommandRunner for RecordingServiceRunner {
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<crate::service::CmdOutput> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((program.to_owned(), args.to_vec()));
+        if let Some(ref cb) = self.on_call {
+            cb(program, args);
+        }
+        let is_bootstrap = args.first().map(String::as_str) == Some("bootstrap")
+            || args.first().map(String::as_str) == Some("/Create");
+        if self.fail_on_bootstrap && is_bootstrap {
+            return Ok(crate::service::CmdOutput {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "mocked service bootstrap failure".to_owned(),
+            });
+        }
+        Ok(crate::service::CmdOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn d129_schema_services_placeholders_and_deny_unknown_env() {
+    use super::schema::{expand_service_placeholders, shorten_service_placeholders};
+
+    // 1. Omitted `[services]` parses as `None`; `[services]` / `services = {}` parses as `Some(empty)`.
+    let no_svc = parse_manifest_bytes(b"version = 1\n").expect("empty manifest");
+    assert!(no_svc.services.is_none());
+
+    let empty_svc_tbl = parse_manifest_bytes(b"version = 1\n[services]\n").expect("[services]");
+    assert_eq!(empty_svc_tbl.services, Some(BTreeMap::new()));
+
+    let empty_svc_inline =
+        parse_manifest_bytes(b"version = 1\nservices = {}\n").expect("services = {}");
+    assert_eq!(empty_svc_inline.services, Some(BTreeMap::new()));
+
+    // 2. Valid `[services.<name>]` parses exec + optional cwd; inline `env` MUST fail closed!
+    let valid_toml = br#"version = 1
+
+[services.auth-bridge]
+exec = ["{home}/.local/bin/auth-bridge", "--state", "{state_dir}/api/api.sock"]
+cwd = "{home}/work"
+"#;
+    let parsed = parse_manifest_bytes(valid_toml).expect("valid services section");
+    let svcs = parsed.services.as_ref().unwrap();
+    assert_eq!(svcs["auth-bridge"].exec.len(), 3);
+    assert_eq!(svcs["auth-bridge"].cwd.as_deref(), Some("{home}/work"));
+
+    let with_env = br#"version = 1
+
+[services.auth-bridge]
+exec = ["/usr/local/bin/auth-bridge"]
+env = { TOKEN = "secret" }
+"#;
+    let env_err = parse_manifest_bytes(with_env).expect_err("inline env MUST be rejected");
+    assert!(
+        env_err.to_string().contains("unknown field") || env_err.to_string().contains("env"),
+        "{env_err:#}"
+    );
+
+    // 3. Exact `{home}` and `{state_dir}` expansion ONLY; never expands `$HOME`, `%USERPROFILE%`, `~/`, or unknown tokens.
+    let home = Path::new("/opt/example-home");
+    let state = Path::new("/opt/example-home/.hogman");
+    assert_eq!(
+        expand_service_placeholders("test", "{home}/.local/bin/tool", Some(home), state).unwrap(),
+        "/opt/example-home/.local/bin/tool"
+    );
+    assert_eq!(
+        expand_service_placeholders("test", "{state_dir}/api/api.sock", Some(home), state).unwrap(),
+        "/opt/example-home/.hogman/api/api.sock"
+    );
+    // Unknown `{...}` placeholders and ANY `$` env-var syntax MUST fail closed (`#6792`)!
+    for bad_placeholder in [
+        "{HOME}/bin/tool",
+        "{foo}/bin/tool",
+        "{}/bin/tool",
+        "{unclosed/bin/tool",
+        "{home}/{unknown}/tool",
+        "$HOME/bin/tool",
+        "${USER}/bin/tool",
+        "/usr/local/bin/tool-$FOO",
+    ] {
+        let err = expand_service_placeholders("services.foo.exec[0]", bad_placeholder, Some(home), state)
+            .expect_err(&format!(
+                "placeholder/env syntax {bad_placeholder:?} MUST fail closed"
+            ));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("{home}") && msg.contains("{state_dir}"),
+            "expected actionable placeholder error for {bad_placeholder:?}, got: {msg}"
+        );
+    }
+
+    // `~/` and relative paths stay untouched by placeholder expansion so validate_manifest_absolute_path
+    // rejects them with ABSOLUTE_PATH_ERROR_MSG!
+    let tilde = expand_service_placeholders("test", "~/bin/tool", Some(home), state).unwrap();
+    assert_eq!(tilde, "~/bin/tool");
+    let tilde_err = validate_manifest_absolute_path("services.foo.exec[0]", &tilde).unwrap_err();
+    assert!(tilde_err.to_string().contains(ABSOLUTE_PATH_ERROR_MSG));
+
+    let rel_err = validate_manifest_absolute_path("services.foo.exec[0]", "./bin/tool").unwrap_err();
+    assert!(rel_err.to_string().contains(ABSOLUTE_PATH_ERROR_MSG));
+
+    // `{home}` fails closed when home is unset.
+    assert!(expand_service_placeholders("test", "{home}/bin/tool", None, state).is_err());
+
+    // 4. Shortening: `<state_dir>` prefix FIRST, then `$HOME`, strictly on path boundaries!
+    assert_eq!(
+        shorten_service_placeholders("/opt/example-home/.hogman/api/api.sock", Some(home), state),
+        "{state_dir}/api/api.sock"
+    );
+    assert_eq!(
+        shorten_service_placeholders("/opt/example-home/.hogman", Some(home), state),
+        "{state_dir}"
+    );
+    assert_eq!(
+        shorten_service_placeholders("/opt/example-home/.local/bin/tool", Some(home), state),
+        "{home}/.local/bin/tool"
+    );
+    assert_eq!(
+        shorten_service_placeholders("--config=/opt/example-home/.config/app.json", Some(home), state),
+        "--config={home}/.config/app.json"
+    );
+    // Non-boundary sibling paths MUST NOT be shortened!
+    assert_eq!(
+        shorten_service_placeholders("/opt/example-home2/bin/tool", Some(home), state),
+        "/opt/example-home2/bin/tool"
+    );
+    assert_eq!(
+        shorten_service_placeholders("/opt/example-home/.hogman-backup/x", Some(home), state),
+        "{home}/.hogman-backup/x"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d129_apply_services_only_reconciliation_idempotency_omit_untouched_and_dry_run() {
+    use super::apply::{ApplyServiceStatus, apply_manifest_with_io_and_service_runtime};
+    use crate::service::{
+        ServiceEnv, ServicePlatform, load_services_ledger_optional, services_ledger_path,
+    };
+
+    let root = unique_tmp_dir("hm-d129-svc-only");
+    let home_dir = root.join("home");
+    let state_dir = home_dir.join(".hogman");
+    let bin_dir = home_dir.join(".local/bin");
+    let work_dir = home_dir.join("work");
+    let units_dir = root.join("LaunchAgents");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let addon_bin = make_test_addon_binary(&bin_dir, "auth-bridge");
+    let hogman_bin = make_test_addon_binary(&bin_dir, "hogman");
+    let canon_addon = std::fs::canonicalize(&addon_bin).unwrap();
+    let canon_work = std::fs::canonicalize(&work_dir).unwrap();
+
+    let svc_env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(home_dir.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: state_dir.clone(),
+        service_dir_override: Some(units_dir.clone()),
+        uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: Some(hogman_bin),
+    };
+    let keychain = open_hot_keychain(&state_dir).unwrap();
+
+    let manifest_path = root.join("hogman.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"version = 1
+
+[services.auth-bridge]
+exec = ["{home}/.local/bin/auth-bridge", "--sock", "{state_dir}/api/api.sock"]
+cwd = "{home}/work"
+"#,
+    )
+    .unwrap();
+
+    // 1. `--dry-run`: validates everything, prints full resolved exec + cwd, writes NOTHING!
+    let dry_runner = RecordingServiceRunner::ok();
+    let mut io_dry = MockPromptIo::non_tty();
+    let dry_rep = apply_manifest_with_io_and_service_runtime(
+        &state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            dry_run: true,
+            ..Default::default()
+        },
+        &mut io_dry,
+        &svc_env,
+        &dry_runner,
+    )
+    .await
+    .expect("services-only dry-run must succeed");
+    assert!(dry_rep.dry_run);
+    assert!(dry_rep.plan_text.contains(&canon_addon.display().to_string()));
+    assert!(dry_rep.plan_text.contains(&canon_work.display().to_string()));
+    assert!(dry_rep.plan_text.contains("api/api.sock"));
+    assert!(dry_runner.calls().is_empty(), "dry-run must execute zero service calls");
+    assert!(
+        !services_ledger_path(&state_dir).exists(),
+        "dry-run must not create services.json"
+    );
+    let dry_json = serde_json::to_value(dry_rep.to_json_output()).unwrap();
+    assert_eq!(dry_json["status"], "dry_run");
+    assert_eq!(dry_json["services"][0]["action"], "create");
+    assert_eq!(dry_json["services"][0]["name"], "auth-bridge");
+    assert_eq!(dry_json["services"][0]["exec"][0], canon_addon.display().to_string());
+    assert_eq!(dry_json["services"][0]["cwd"], canon_work.display().to_string());
+
+    // 2. TTY decline (`n`): writes NOTHING!
+    let decline_runner = RecordingServiceRunner::ok();
+    let mut io_decline = MockPromptIo::tty(false);
+    let dec_rep = apply_manifest_with_io_and_service_runtime(
+        &state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            ..Default::default()
+        },
+        &mut io_decline,
+        &svc_env,
+        &decline_runner,
+    )
+    .await
+    .unwrap();
+    assert!(dec_rep.declined);
+    assert_eq!(io_decline.prompts, vec!["Apply these changes? [y/N] "]);
+    assert!(decline_runner.calls().is_empty());
+    assert!(!services_ledger_path(&state_dir).exists());
+
+    // 3. Non-TTY with `--yes` applies WITHOUT needing `--allow-unsafe` (D-129 slim UX)
+    //    AND STILL prints the full resolved services plan to stderr (`#6792`) + includes it in `--json`!
+    let apply_runner = RecordingServiceRunner::ok();
+    let mut io_yes = MockPromptIo::non_tty();
+    let rep1 = apply_manifest_with_io_and_service_runtime(
+        &state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            yes: true,
+            ..Default::default()
+        },
+        &mut io_yes,
+        &svc_env,
+        &apply_runner,
+    )
+    .await
+    .expect("apply services-only with --yes");
+    assert!(!rep1.has_failure());
+    assert_eq!(rep1.service_outcomes.len(), 1);
+    assert_eq!(rep1.service_outcomes[0].status, ApplyServiceStatus::Applied);
+    assert!(
+        !io_yes.plans_printed.is_empty()
+            && io_yes.plans_printed[0].contains(&canon_addon.display().to_string())
+            && io_yes.plans_printed[0].contains(&canon_work.display().to_string())
+            && io_yes.plans_printed[0].contains("api/api.sock"),
+        "`--yes` apply MUST still print full resolved services plan to stderr: {:?}",
+        io_yes.plans_printed
+    );
+    let rep1_json = serde_json::to_value(rep1.to_json_output()).unwrap();
+    assert_eq!(rep1_json["services"][0]["action"], "create");
+    assert_eq!(rep1_json["services"][0]["exec"][0], canon_addon.display().to_string());
+    assert_eq!(rep1_json["services"][0]["cwd"], canon_work.display().to_string());
+    assert!(!apply_runner.calls().is_empty());
+    let ledger = load_services_ledger_optional(&state_dir).unwrap();
+    assert!(ledger.services.contains_key("auth-bridge"));
+
+    // 3b. Unknown `{HOME}` / `$HOME` placeholders and root `euid == 0` MUST fail closed in Phase 0!
+    let bad_placeholder_path = root.join("bad_placeholder.toml");
+    std::fs::write(
+        &bad_placeholder_path,
+        "version = 1\n[services.bad]\nexec = [\"{HOME}/.local/bin/auth-bridge\"]\n",
+    )
+    .unwrap();
+    assert!(
+        apply_manifest_with_io_and_service_runtime(
+            &state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(bad_placeholder_path),
+                dry_run: true,
+                ..Default::default()
+            },
+            &mut MockPromptIo::non_tty(),
+            &svc_env,
+            &RecordingServiceRunner::ok(),
+        )
+        .await
+        .is_err(),
+        "unknown {{HOME}} placeholder must fail closed in Phase 0"
+    );
+    let bad_dollar_path = root.join("bad_dollar.toml");
+    std::fs::write(
+        &bad_dollar_path,
+        "version = 1\n[services.bad]\nexec = [\"$HOME/.local/bin/auth-bridge\"]\n",
+    )
+    .unwrap();
+    assert!(
+        apply_manifest_with_io_and_service_runtime(
+            &state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(bad_dollar_path),
+                dry_run: true,
+                ..Default::default()
+            },
+            &mut MockPromptIo::non_tty(),
+            &svc_env,
+            &RecordingServiceRunner::ok(),
+        )
+        .await
+        .is_err(),
+        "`$HOME` syntax must fail closed in Phase 0"
+    );
+    let root_svc_env = ServiceEnv {
+        uid: Some(0),
+        ..svc_env.clone()
+    };
+    assert!(
+        apply_manifest_with_io_and_service_runtime(
+            &state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(manifest_path.clone()),
+                dry_run: true,
+                ..Default::default()
+            },
+            &mut MockPromptIo::non_tty(),
+            &root_svc_env,
+            &RecordingServiceRunner::ok(),
+        )
+        .await
+        .is_err(),
+        "root euid == 0 must fail closed in apply Phase 0"
+    );
+
+    // 4. Re-applying identical manifest is silent no-op (0 runner calls)!
+    let noop_runner = RecordingServiceRunner::ok();
+    let mut io_noop = MockPromptIo::non_tty();
+    let rep2 = apply_manifest_with_io_and_service_runtime(
+        &state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            yes: true,
+            ..Default::default()
+        },
+        &mut io_noop,
+        &svc_env,
+        &noop_runner,
+    )
+    .await
+    .unwrap();
+    assert!(!rep2.plan.has_any_change());
+    assert!(noop_runner.calls().is_empty());
+
+    // 5. Applying `services = {}` removes all managed addon services and shows removed exec+cwd!
+    let clear_path = root.join("clear.toml");
+    std::fs::write(&clear_path, "version = 1\nservices = {}\n").unwrap();
+    let clear_runner = RecordingServiceRunner::ok();
+    let mut io_clear = MockPromptIo::non_tty();
+    let rep_clear = apply_manifest_with_io_and_service_runtime(
+        &state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(clear_path),
+            yes: true,
+            ..Default::default()
+        },
+        &mut io_clear,
+        &svc_env,
+        &clear_runner,
+    )
+    .await
+    .unwrap();
+    assert!(!rep_clear.has_failure());
+    assert!(rep_clear.plan_text.contains("- service auth-bridge: removed"));
+    assert!(rep_clear.plan_text.contains(&canon_addon.display().to_string()));
+    assert!(rep_clear.plan_text.contains(&canon_work.display().to_string()));
+    assert!(
+        !io_clear.plans_printed.is_empty()
+            && io_clear.plans_printed[0].contains("- service auth-bridge: removed")
+            && io_clear.plans_printed[0].contains(&canon_addon.display().to_string()),
+        "`--yes` removal MUST also print full resolved removed services plan to stderr: {:?}",
+        io_clear.plans_printed
+    );
+    assert!(load_services_ledger_optional(&state_dir).unwrap().services.is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d129_apply_reconciles_services_before_pens_omits_when_absent_and_exports_roundtrip() {
+    use std::sync::Arc;
+    use super::apply::{ApplyServiceStatus, apply_manifest_with_io_and_service_runtime};
+    use super::export::export_manifest_with_home;
+    use crate::service::{ServiceEnv, ServicePlatform, load_services_ledger_optional};
+
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    let home_dir = fx.root.join("home");
+    let bin_dir = home_dir.join(".local/bin");
+    let work_dir = home_dir.join("work");
+    let units_dir = fx.root.join("LaunchAgents");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let addon_bin = make_test_addon_binary(&bin_dir, "addon-bridge");
+    let hogman_bin = make_test_addon_binary(&bin_dir, "hogman");
+
+    let svc_env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(home_dir.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: fx.state_dir.clone(),
+        service_dir_override: Some(units_dir),
+        uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: Some(hogman_bin),
+    };
+
+    // 1. Verify `[services.*]` reconciles STRICTLY BEFORE `[pens.*]` writes/reloads!
+    let streams_path = default_streams_file_path(&fx.state_dir, &gid);
+    let streams_absent_during_bootstrap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let streams_absent_flag = Arc::clone(&streams_absent_during_bootstrap);
+    let streams_path_check = streams_path.clone();
+
+    let ordered_runner = RecordingServiceRunner {
+        calls: std::sync::Mutex::new(Vec::new()),
+        fail_on_bootstrap: false,
+        on_call: Some(Box::new(move |_prog, args| {
+            if args.first().map(String::as_str) == Some("bootstrap") {
+                assert!(
+                    !streams_path_check.exists(),
+                    "services MUST be installed BEFORE pen streams.json is written/reloaded!"
+                );
+                streams_absent_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })),
+    };
+
+    let combined = fx.write_manifest(
+        "combined.toml",
+        r#"version = 1
+
+[services.addon-bridge]
+exec = ["{home}/.local/bin/addon-bridge", "--state", "{state_dir}/api/api.sock"]
+cwd = "{home}/work"
+
+[pens.homelab.listeners.addon-bridge]
+target = "127.0.0.1:18222"
+allow = ["@alice/laptop"]
+"#,
+    );
+
+    let mut io = MockPromptIo::non_tty();
+    let rep = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(combined),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+        &svc_env,
+        &ordered_runner,
+    )
+    .await
+    .expect("combined apply must succeed");
+    assert!(!rep.has_failure());
+    assert!(
+        streams_absent_during_bootstrap.load(std::sync::atomic::Ordering::SeqCst),
+        "service bootstrap must have executed before pen commit/reload"
+    );
+    assert!(streams_path.exists(), "pen streams.json must exist after apply");
+    assert!(
+        load_services_ledger_optional(&fx.state_dir)
+            .unwrap()
+            .services
+            .contains_key("addon-bridge")
+    );
+
+    // 2. Applying a pen-only manifest (omitting `[services]`) MUST leave `addon-bridge` untouched!
+    let pen_only = fx.write_manifest(
+        "pen_only.toml",
+        r#"version = 1
+
+[pens.homelab.shares.site]
+target = "http://127.0.0.1:18080"
+"#,
+    );
+    let untouched_runner = RecordingServiceRunner::ok();
+    let rep_pen_only = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(pen_only),
+            yes: true,
+            prune: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+        &svc_env,
+        &untouched_runner,
+    )
+    .await
+    .expect("pen-only apply with --prune must leave managed services untouched");
+    assert!(!rep_pen_only.has_failure());
+    assert!(
+        untouched_runner.calls().is_empty(),
+        "omitted [services] must not invoke any service manager command even with --prune"
+    );
+    assert!(
+        load_services_ledger_optional(&fx.state_dir)
+            .unwrap()
+            .services
+            .contains_key("addon-bridge"),
+        "omitted [services] must preserve existing services.json entries"
+    );
+
+    // 3. Full-host `hogman export` includes `[services]` with `{state_dir}` and `{home}` shortened
+    //    and round-trips to an unchanged apply; single-pen `export --pen homelab` sets `services = None`!
+    let full_exp = export_manifest_with_home(
+        &fx.state_dir,
+        &ExportOptions::default(),
+        Some(&home_dir),
+    )
+    .expect("full-host export");
+    let exp_svcs = full_exp
+        .manifest
+        .services
+        .as_ref()
+        .expect("full-host export must include [services]");
+    assert_eq!(
+        exp_svcs["addon-bridge"].exec,
+        vec![
+            "{home}/.local/bin/addon-bridge".to_owned(),
+            "--state".to_owned(),
+            "{state_dir}/api/api.sock".to_owned(),
+        ]
+    );
+    assert_eq!(exp_svcs["addon-bridge"].cwd.as_deref(), Some("{home}/work"));
+
+    // Round-trip exported TOML back into `hogman apply` -> zero changes!
+    let rt_path = fx.write_manifest("roundtrip.toml", &full_exp.toml);
+    let rt_runner = RecordingServiceRunner::ok();
+    let rt_rep = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(rt_path),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+        &svc_env,
+        &rt_runner,
+    )
+    .await
+    .expect("exported manifest must round-trip cleanly");
+    assert!(!rt_rep.plan.has_any_change());
+    assert!(rt_runner.calls().is_empty());
+
+    // Single-pen export MUST set `services = None`!
+    let pen_exp = export_manifest_with_home(
+        &fx.state_dir,
+        &ExportOptions {
+            pen: Some("homelab".to_owned()),
+            out_file: None,
+        },
+        Some(&home_dir),
+    )
+    .expect("single-pen export");
+    assert!(
+        pen_exp.manifest.services.is_none(),
+        "single-pen export --pen MUST omit [services]"
+    );
+    assert!(!pen_exp.toml.contains("[services"));
+
+    // 4. If a service install fails, pens MUST be skipped rather than reloaded against a broken addon!
+    let fail_manifest = fx.write_manifest(
+        "fail_svc.toml",
+        r#"version = 1
+
+[services.addon-bridge]
+exec = ["{home}/.local/bin/addon-bridge", "--changed-flag"]
+
+[pens.homelab.shares.site2]
+target = "http://127.0.0.1:18081"
+"#,
+    );
+    let failing_runner = RecordingServiceRunner {
+        calls: std::sync::Mutex::new(Vec::new()),
+        fail_on_bootstrap: true,
+        on_call: None,
+    };
+    let rep_fail = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(fail_manifest),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+        &svc_env,
+        &failing_runner,
+    )
+    .await
+    .unwrap();
+    assert!(rep_fail.has_failure());
+    assert_eq!(rep_fail.service_outcomes[0].status, ApplyServiceStatus::Failed);
+    assert_eq!(rep_fail.outcomes[0].status, ApplyPenStatus::Skipped);
+    let shares_after = load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !shares_after.shares.iter().any(|s| s.slug == "site2"),
+        "failed service install must prevent pen changes from being written"
+    );
+    let _ = addon_bin;
 }

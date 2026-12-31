@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
+use super::addon::{
+    AddonServiceInstallOutcome, AddonServiceStatus, AddonServiceUninstallOutcome,
+    ManagedAddonServiceSpec, VerifiedAddonServiceSpec, refuse_root_for_addon_service,
+    resolve_addon_fixed_env, validate_addon_service_slug, verify_addon_service_spec,
+    verify_service_dir_not_symlink,
+};
 use super::{
     CmdOutput, CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest,
     ServiceKind, ServicePlatform, ServiceStatus, ServiceUninstallOutcome, atomic_write_verified_file,
@@ -38,6 +44,17 @@ pub const fn systemd_unit_name(kind: ServiceKind) -> &'static str {
     }
 }
 
+/// Linux systemd user unit filename for a managed addon service
+/// (`hogman-addon-<name>.service` in prod; `hogman-dev-addon-<name>.service` under `dev-client`).
+pub fn systemd_addon_unit_name(name: &str) -> anyhow::Result<String> {
+    validate_addon_service_slug(name)?;
+    if hogman_client_core::dev_guard::IS_DEV_CLIENT {
+        Ok(format!("hogman-dev-addon-{name}.service"))
+    } else {
+        Ok(format!("hogman-addon-{name}.service"))
+    }
+}
+
 /// Resolves the systemd user unit directory (`~/.config/systemd/user`).
 fn unit_dir(env: &ServiceEnv) -> anyhow::Result<PathBuf> {
     if let Some(ref override_dir) = env.service_dir_override {
@@ -54,9 +71,25 @@ fn unit_dir(env: &ServiceEnv) -> anyhow::Result<PathBuf> {
     }
 }
 
+fn verify_systemd_unit_dir_safe(env: &ServiceEnv) -> anyhow::Result<PathBuf> {
+    let dir = unit_dir(env)?;
+    if env.service_dir_override.is_none()
+        && let Some(parent) = dir.parent()
+    {
+        verify_service_dir_not_symlink(parent)?;
+    }
+    verify_service_dir_not_symlink(&dir)?;
+    Ok(dir)
+}
+
 /// Resolves the systemd user unit path (`~/.config/systemd/user/<unit>`).
 pub fn unit_path(env: &ServiceEnv, kind: ServiceKind) -> anyhow::Result<PathBuf> {
     Ok(unit_dir(env)?.join(systemd_unit_name(kind)))
+}
+
+/// Resolves the systemd user unit path for a managed addon service.
+pub fn addon_unit_path(env: &ServiceEnv, name: &str) -> anyhow::Result<PathBuf> {
+    Ok(unit_dir(env)?.join(systemd_addon_unit_name(name)?))
 }
 
 /// Resolves the exact systemd `default.target.wants` symlink path
@@ -65,6 +98,13 @@ pub fn wants_symlink_path(env: &ServiceEnv, kind: ServiceKind) -> anyhow::Result
     Ok(unit_dir(env)?
         .join("default.target.wants")
         .join(systemd_unit_name(kind)))
+}
+
+/// Resolves the exact systemd `default.target.wants` symlink path for a managed addon service.
+pub fn addon_wants_symlink_path(env: &ServiceEnv, name: &str) -> anyhow::Result<PathBuf> {
+    Ok(unit_dir(env)?
+        .join("default.target.wants")
+        .join(systemd_addon_unit_name(name)?))
 }
 
 /// Escapes one `ExecStart` argument according to `systemd.syntax(7)`, rejecting control chars
@@ -121,6 +161,67 @@ pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow
          UMask=0077\n\
          NoNewPrivileges=yes\n\
          PrivateTmp=yes\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    ))
+}
+
+/// Renders a hardened `systemd --user` unit for a managed addon service (`D-129`):
+/// - Dynamic `After=<daemon_unit>` / `Wants=<daemon_unit>` (prod vs `dev-client`)
+/// - `escape_systemd_arg` (`%%`/`$$`) on every `ExecStart` arg, `WorkingDirectory`, and `Environment=`
+/// - Fixed non-secret env `HOGMAN_BIN` + `HOGMAN_STATE_DIR` (NEVER edits `PATH`)
+/// - `Restart=on-failure`, `RestartSec=5`, `UMask=0077`, `NoNewPrivileges=yes`
+/// - Deliberately OMITS `PrivateTmp=yes` so `/tmp` sockets remain reachable by addons.
+pub fn render_systemd_addon_unit(
+    name: &str,
+    program_args: &[String],
+    cwd: Option<&str>,
+    hogman_state_dir: &str,
+    hogman_bin: &str,
+) -> anyhow::Result<String> {
+    validate_addon_service_slug(name)?;
+    if program_args.is_empty() {
+        bail!("systemd ExecStart arguments must not be empty");
+    }
+    let mut escaped_parts = Vec::with_capacity(program_args.len());
+    for (idx, arg) in program_args.iter().enumerate() {
+        escaped_parts.push(escape_systemd_arg(&format!("ExecStart[{idx}]"), arg)?);
+    }
+    let exec_start = escaped_parts.join(" ");
+    let daemon_unit = systemd_unit_name(ServiceKind::Daemon);
+    let escaped_hogman_bin = escape_systemd_arg(
+        "Environment[HOGMAN_BIN]",
+        &format!("HOGMAN_BIN={hogman_bin}"),
+    )?;
+    let escaped_state_dir = escape_systemd_arg(
+        "Environment[HOGMAN_STATE_DIR]",
+        &format!("HOGMAN_STATE_DIR={hogman_state_dir}"),
+    )?;
+    let cwd_line = match cwd {
+        Some(dir) => format!(
+            "WorkingDirectory={}\n",
+            escape_systemd_arg("WorkingDirectory", dir)?
+        ),
+        None => String::new(),
+    };
+
+    Ok(format!(
+        "[Unit]\n\
+         Description=Hogman addon service ({name})\n\
+         After={daemon_unit}\n\
+         Wants={daemon_unit}\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exec_start}\n\
+         {cwd_line}\
+         Environment={escaped_hogman_bin}\n\
+         Environment={escaped_state_dir}\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         UMask=0077\n\
+         NoNewPrivileges=yes\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n"
@@ -611,6 +712,399 @@ pub(super) fn uninstall(
         kind,
         platform: ServicePlatform::Systemd,
         label: unit_name.to_owned(),
+        unit_path: path.display().to_string(),
+        removed,
+        detail,
+        warnings,
+    })
+}
+
+pub(super) fn validate_addon_platform(
+    env: &ServiceEnv,
+    verified: &VerifiedAddonServiceSpec,
+) -> anyhow::Result<()> {
+    refuse_root_for_addon_service(env)?;
+    let _ = verify_systemd_unit_dir_safe(env)?;
+    let (state_dir_env, hogman_bin_env) = resolve_addon_fixed_env(env)?;
+    let _ = render_systemd_addon_unit(
+        &verified.name,
+        &verified.exec,
+        verified.cwd.as_deref(),
+        &state_dir_env,
+        &hogman_bin_env,
+    )?;
+    Ok(())
+}
+
+pub(super) fn install_addon(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+    spec: &ManagedAddonServiceSpec,
+) -> anyhow::Result<AddonServiceInstallOutcome> {
+    refuse_root_for_addon_service(env)?;
+    // Enforce #4401 binary, cwd, and service directory checks first, even on headless hosts.
+    let verified = verify_addon_service_spec(name, spec)?;
+    let (state_dir_env, hogman_bin_env) = resolve_addon_fixed_env(env)?;
+    let dir = verify_systemd_unit_dir_safe(env)?;
+    let unit_name = systemd_addon_unit_name(name)?;
+    let unit_contents = render_systemd_addon_unit(
+        name,
+        &verified.exec,
+        verified.cwd.as_deref(),
+        &state_dir_env,
+        &hogman_bin_env,
+    )?;
+
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) => {
+            return Ok(AddonServiceInstallOutcome::Skipped {
+                name: verified.name,
+                platform: ServicePlatform::Systemd,
+                reason,
+            });
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
+    }
+
+    let path = dir.join(&unit_name);
+    let wants_path = dir.join("default.target.wants").join(&unit_name);
+
+    atomic_write_verified_file(&path, unit_contents.as_bytes(), 0o644, 0o755)?;
+
+    let reload = run_systemctl(runner, &["--user", "daemon-reload"])
+        .context("failed executing `systemctl --user daemon-reload`")?;
+    if !reload.success {
+        bail!(
+            "systemctl --user daemon-reload failed: {}",
+            reload.stderr.trim()
+        );
+    }
+
+    let enable = run_systemctl(runner, &["--user", "enable", &unit_name])
+        .with_context(|| format!("failed executing `systemctl --user enable {unit_name}`"))?;
+    if !enable.success {
+        bail!(
+            "systemctl --user enable {unit_name} failed: {}",
+            enable.stderr.trim()
+        );
+    }
+
+    let restart = run_systemctl(runner, &["--user", "restart", &unit_name])
+        .with_context(|| format!("failed executing `systemctl --user restart {unit_name}`"))?;
+    if !restart.success {
+        bail!(
+            "systemctl --user restart {unit_name} failed: {}",
+            restart.stderr.trim()
+        );
+    }
+
+    Ok(AddonServiceInstallOutcome::Installed {
+        name: verified.name,
+        platform: ServicePlatform::Systemd,
+        label: unit_name,
+        unit_path: path.display().to_string(),
+        wants_symlink_path: Some(wants_path.display().to_string()),
+        log_path: None,
+        exec: verified.exec,
+        cwd: verified.cwd,
+        started: true,
+        note: None,
+    })
+}
+
+pub(super) fn status_addon(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<AddonServiceStatus> {
+    refuse_root_for_addon_service(env)?;
+    let dir = verify_systemd_unit_dir_safe(env)?;
+    let unit_name = systemd_addon_unit_name(name)?;
+    let path = dir.join(&unit_name);
+    let installed = std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) => {
+            return Ok(AddonServiceStatus {
+                name: name.to_owned(),
+                platform: ServicePlatform::Systemd,
+                label: unit_name,
+                unit_path: path.display().to_string(),
+                log_path: None,
+                installed,
+                running: false,
+                enabled: false,
+                pid: None,
+                detail: format!("systemd --user unavailable ({reason})"),
+            });
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user status check timed out: {msg}");
+        }
+    }
+
+    if !installed {
+        return Ok(AddonServiceStatus {
+            name: name.to_owned(),
+            platform: ServicePlatform::Systemd,
+            label: unit_name,
+            unit_path: path.display().to_string(),
+            log_path: None,
+            installed: false,
+            running: false,
+            enabled: false,
+            pid: None,
+            detail: "not installed".to_owned(),
+        });
+    }
+
+    let show = run_systemctl(
+        runner,
+        &[
+            "--user",
+            "show",
+            "--property=ActiveState,UnitFileState,MainPID",
+            "--value",
+            &unit_name,
+        ],
+    )
+    .with_context(|| format!("failed executing `systemctl --user show {unit_name}`"))?;
+
+    let (running, enabled, pid, detail) = if show.success {
+        parse_systemd_show_values(&show.stdout)
+    } else {
+        (
+            false,
+            false,
+            None,
+            "installed (status unavailable)".to_owned(),
+        )
+    };
+
+    Ok(AddonServiceStatus {
+        name: name.to_owned(),
+        platform: ServicePlatform::Systemd,
+        label: unit_name,
+        unit_path: path.display().to_string(),
+        log_path: None,
+        installed,
+        running,
+        enabled,
+        pid,
+        detail,
+    })
+}
+
+pub(super) fn start_addon(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<String> {
+    refuse_root_for_addon_service(env)?;
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) => {
+            bail!("systemd --user is not available ({reason})");
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
+    }
+    let dir = verify_systemd_unit_dir_safe(env)?;
+    let unit_name = systemd_addon_unit_name(name)?;
+    let path = dir.join(&unit_name);
+    if !std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        bail!(
+            "systemd unit {unit_name} is not installed ({}); configure [services.{name}] in hogman.toml and run `hogman apply`",
+            path.display(),
+        );
+    }
+    let out = run_systemctl(runner, &["--user", "start", &unit_name])?;
+    if !out.success {
+        bail!(
+            "systemctl --user start {unit_name} failed: {}",
+            out.stderr.trim()
+        );
+    }
+    Ok(format!("Started systemd user service {unit_name}."))
+}
+
+pub(super) fn stop_addon(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<String> {
+    refuse_root_for_addon_service(env)?;
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) => {
+            bail!("systemd --user is not available ({reason})");
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
+    }
+    let _ = verify_systemd_unit_dir_safe(env)?;
+    let unit_name = systemd_addon_unit_name(name)?;
+    let out = run_systemctl(runner, &["--user", "stop", &unit_name])?;
+    if !out.success {
+        bail!(
+            "systemctl --user stop {unit_name} failed: {}",
+            out.stderr.trim()
+        );
+    }
+    Ok(format!("Stopped systemd user service {unit_name}."))
+}
+
+pub(super) fn restart_addon(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<String> {
+    refuse_root_for_addon_service(env)?;
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) => {
+            bail!("systemd --user is not available ({reason})");
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!("systemd --user availability check timed out: {msg}");
+        }
+    }
+    let dir = verify_systemd_unit_dir_safe(env)?;
+    let unit_name = systemd_addon_unit_name(name)?;
+    let path = dir.join(&unit_name);
+    if !std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        bail!(
+            "systemd unit {unit_name} is not installed ({}); configure [services.{name}] in hogman.toml and run `hogman apply`",
+            path.display(),
+        );
+    }
+    let out = run_systemctl(runner, &["--user", "restart", &unit_name])?;
+    if !out.success {
+        bail!(
+            "systemctl --user restart {unit_name} failed: {}",
+            out.stderr.trim()
+        );
+    }
+    Ok(format!("Restarted systemd user service {unit_name}."))
+}
+
+pub(super) fn uninstall_addon(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<AddonServiceUninstallOutcome> {
+    refuse_root_for_addon_service(env)?;
+    let dir = verify_systemd_unit_dir_safe(env)?;
+    let unit_name = systemd_addon_unit_name(name)?;
+    let path = dir.join(&unit_name);
+    let wants_path = dir.join("default.target.wants").join(&unit_name);
+
+    let availability = check_systemd_user_available(env, runner);
+    let systemd_ok = matches!(availability, SystemdAvailability::Available);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut disable_succeeded = false;
+
+    if systemd_ok {
+        match run_systemctl(runner, &["--user", "disable", "--now", &unit_name]) {
+            Ok(out) if out.success => {
+                disable_succeeded = true;
+            }
+            Ok(out) => {
+                let msg = out.stderr.trim();
+                let detail = if msg.is_empty() {
+                    format!("exit code {:?}", out.exit_code)
+                } else {
+                    msg.to_owned()
+                };
+                warnings.push(format!(
+                    "systemctl --user disable --now {unit_name} failed ({detail}); removed unit/wants files directly"
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "failed executing systemctl --user disable --now {unit_name} ({err}); removed unit/wants files directly"
+                ));
+            }
+        }
+    }
+
+    let removed_wants = remove_verified_wants_symlink(&wants_path)?;
+    let removed_unit = remove_verified_regular_file(&path)?;
+    let removed = removed_unit || removed_wants;
+
+    match availability {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) if removed => {
+            warnings.push(format!(
+                "systemd --user bus unavailable ({reason}); removed unit/wants files directly without stopping any running process via systemctl"
+            ));
+        }
+        SystemdAvailability::TimedOut(msg) if removed => {
+            warnings.push(format!(
+                "systemd --user timed out ({msg}); removed unit/wants files directly without stopping any running process via systemctl"
+            ));
+        }
+        SystemdAvailability::Unavailable(_) | SystemdAvailability::TimedOut(_) => {}
+    }
+
+    if systemd_ok {
+        match run_systemctl(runner, &["--user", "daemon-reload"]) {
+            Ok(out) if out.success => {}
+            Ok(out) => {
+                let msg = out.stderr.trim();
+                warnings.push(format!(
+                    "systemctl --user daemon-reload failed: {}",
+                    if msg.is_empty() { "non-zero exit" } else { msg }
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "failed executing systemctl --user daemon-reload: {err}"
+                ));
+            }
+        }
+    }
+
+    let mut removed_paths = Vec::new();
+    if removed_unit {
+        removed_paths.push(path.display().to_string());
+    }
+    if removed_wants {
+        removed_paths.push(wants_path.display().to_string());
+    }
+    let detail = if removed {
+        let joined = removed_paths.join(" and ");
+        if disable_succeeded && warnings.is_empty() {
+            format!("disabled and removed {joined}")
+        } else {
+            format!("removed {joined} (warning: {})", warnings.join("; "))
+        }
+    } else if warnings.is_empty() {
+        format!("already absent ({})", path.display())
+    } else {
+        format!(
+            "already absent ({}; warning: {})",
+            path.display(),
+            warnings.join("; ")
+        )
+    };
+
+    Ok(AddonServiceUninstallOutcome {
+        name: name.to_owned(),
+        platform: ServicePlatform::Systemd,
+        label: unit_name,
         unit_path: path.display().to_string(),
         removed,
         detail,

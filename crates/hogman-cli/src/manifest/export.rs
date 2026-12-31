@@ -24,11 +24,13 @@ use crate::daemon::{LocalConnectSpec, LocalConnectsFile, default_connects_file_p
 use crate::ops::{
     default_shares_file_path, default_streams_file_path, load_local_shares_file_optional,
 };
+use crate::service::load_services_ledger_optional;
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, atomic_write_public_utf8};
 
 use super::schema::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
-    ShareManifestEntry,
+    ServiceManifestEntry, ShareManifestEntry, resolve_system_home_dir,
+    shorten_service_placeholders,
 };
 
 /// Options for [`export_manifest`].
@@ -50,9 +52,20 @@ pub struct ExportReport {
     pub warnings: Vec<String>,
 }
 
-/// Exports current local shares, persistent listeners, and persistent connects into canonical
-/// 11-field `version = 1` `hogman.toml` with zero network calls and zero secret-store access.
+/// Exports current managed addon services (full-host export only), local shares, persistent
+/// listeners, and persistent connects into canonical `version = 1` `hogman.toml` with zero
+/// network calls and zero secret-store access.
 pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result<ExportReport> {
+    let home_dir = resolve_system_home_dir();
+    export_manifest_with_home(state_dir, opts, home_dir.as_deref())
+}
+
+/// Same as [`export_manifest`] with an explicit injectable `home_dir` for deterministic tests.
+pub fn export_manifest_with_home(
+    state_dir: &Path,
+    opts: &ExportOptions,
+    home_dir: Option<&Path>,
+) -> anyhow::Result<ExportReport> {
     let mut store = ClientStore::open_readonly(state_dir.to_path_buf())?;
 
     let mut target_records: Vec<PenClientRecord> = if let Some(ref pen_slug) = opts.pen {
@@ -74,6 +87,28 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
 
     let mut manifest = HogmanManifest::empty();
     let mut warnings = Vec::new();
+
+    // Full-host export includes `[services]` when `services.json` is non-empty, shortening
+    // `<state_dir>` first and `$HOME` second; single-pen `--pen` exports always keep `services = None`.
+    if opts.pen.is_none() {
+        let ledger = load_services_ledger_optional(state_dir)?;
+        if !ledger.services.is_empty() {
+            let mut exported_services = BTreeMap::new();
+            for (slug, spec) in ledger.services {
+                let exec = spec
+                    .exec
+                    .iter()
+                    .map(|arg| shorten_service_placeholders(arg, home_dir, state_dir))
+                    .collect();
+                let cwd = spec
+                    .cwd
+                    .as_deref()
+                    .map(|dir| shorten_service_placeholders(dir, home_dir, state_dir));
+                exported_services.insert(slug, ServiceManifestEntry { exec, cwd });
+            }
+            manifest.services = Some(exported_services);
+        }
+    }
 
     for rec in &target_records {
         let authority_state = store.load_pen_authority_log(&rec.group_id)?;

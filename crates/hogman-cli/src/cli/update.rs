@@ -632,6 +632,9 @@ mod tests {
             state_dir: tmp.to_path_buf(),
             service_dir_override: Some(tmp.to_path_buf()),
             uid: Some(501),
+            sudo_uid: None,
+            windows_user_sid: None,
+            hogman_bin: None,
         }
     }
 

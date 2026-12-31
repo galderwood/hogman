@@ -398,8 +398,7 @@ where
 }
 
 /// Strictly validates a numeric Windows SID string matching `^S-1-[0-9]+(-[0-9]+)*$`.
-#[allow(dead_code)]
-pub(crate) fn validate_sid_string(sid: &str) -> Result<(), WinProcError> {
+pub fn validate_sid_string(sid: &str) -> Result<(), WinProcError> {
     const MAX_SID_STR_LEN: usize = 256;
     if sid.len() > MAX_SID_STR_LEN {
         return Err(WinProcError::InvalidSid("SID string too long".to_owned()));

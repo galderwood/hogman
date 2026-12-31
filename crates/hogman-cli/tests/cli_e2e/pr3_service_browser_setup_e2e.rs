@@ -357,6 +357,9 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
         state_dir: state_dir.clone(),
         service_dir_override: Some(agents_dir.clone()),
         uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
     let browser_env = BrowserSetupEnv {
         platform: BrowserPlatform::MacOs,

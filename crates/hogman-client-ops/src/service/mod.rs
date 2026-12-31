@@ -734,6 +734,21 @@ pub(crate) fn verify_executable_binary_for_uid(
     Ok(canon)
 }
 
+#[cfg(target_os = "macos")]
+fn shell_single_quote_posix(raw: &str) -> String {
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 #[cfg(unix)]
 fn macos_group_writable_dir_hint(subject: &str, dir: &Path, dmode: u32) -> String {
     #[cfg(target_os = "macos")]
@@ -744,9 +759,10 @@ fn macos_group_writable_dir_hint(subject: &str, dir: &Path, dmode: u32) -> Strin
             } else {
                 "point exec[0] at a binary/venv you own"
             };
+            let dir_display = dir.display().to_string();
+            let quoted_dir = shell_single_quote_posix(&dir_display);
             return format!(
-                " (on macOS Homebrew, tighten with 'chmod g-w {}' or {alternative})",
-                dir.display()
+                " (on macOS Homebrew, tighten with `chmod g-w {quoted_dir}` or {alternative})"
             );
         }
     }

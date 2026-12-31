@@ -255,14 +255,21 @@ pub fn wipe_pen_local_state(
                 );
             }
 
-            // #6610: Zero-wipe any leftover retired `pobox/<gid>/sealed_secrets/` BEFORE
-            // `wipe_dir_regular_files_and_remove`'s 4096-entry directory traversal budget so
-            // up to 1,001 retired sealed files never exhaust the wipe budget.
+            // #6610: Zero-wipe any leftover retired `pobox/<gid>/sealed_secrets/` and
+            // `pobox/<gid>/agent_results/` BEFORE `wipe_dir_regular_files_and_remove`'s 4096-entry
+            // directory traversal budget so retired files never exhaust the wipe budget.
             if let Err(err) = crate::state::cleanup_retired_sealed_secrets_dir(root_dir, &gid) {
                 warn!(
                     group_id = %gid_hex,
                     %err,
                     "refused or failed cleaning up retired sealed_secrets/ during local pen wipe"
+                );
+            }
+            if let Err(err) = crate::state::cleanup_retired_agent_results_dir(root_dir, &gid) {
+                warn!(
+                    group_id = %gid_hex,
+                    %err,
+                    "refused or failed cleaning up retired agent_results/ during local pen wipe"
                 );
             }
 

@@ -34,7 +34,7 @@ pub use hogman_client_core::pobox_query::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, EnvelopeLane, HotKeychainStore, PendingEnvelope, PoboxEnvelopeStore,
-    cleanup_retired_sealed_secrets_dir,
+    cleanup_retired_agent_results_dir, cleanup_retired_sealed_secrets_dir,
 };
 
 /// Hydrates and verifies the latest encrypted directory snapshot for PO Box commands.
@@ -397,8 +397,8 @@ pub async fn send_shout_envelope(
 /// 4. Require sender in live `state.active_devices()` and NOT in `state.revoked_pubkeys()`.
 /// 5. Commit verified batch atomically via [`PoboxEnvelopeStore::record_and_store_batch_atomic`]
 ///    (checks `replay.json`, writes `.bin` + bounded `envelopes/index.json` BEFORE `replay.json`).
-/// 6. Acknowledge `msg_id`s in chunks of `<= 256`, clean up any retired `sealed_secrets/` dir,
-///    sweep expired envelopes, and record monotonic `last_direct_poll_unix`.
+/// 6. Acknowledge `msg_id`s in chunks of `<= 256`, clean up any retired `sealed_secrets/` and
+///    `agent_results/` dirs, sweep expired envelopes, and record monotonic `last_direct_poll_unix`.
 pub async fn sync_direct_inbox(
     client: &RegistryClient,
     store: &ClientStore,
@@ -415,9 +415,23 @@ pub async fn sync_direct_inbox(
             "refused or failed cleaning up retired sealed_secrets/ during direct inbox sync"
         );
     }
+    if let Err(err) = cleanup_retired_agent_results_dir(store.root_dir(), &group_id) {
+        warn!(
+            group_id = %group_id.to_hex(),
+            %err,
+            "refused or failed cleaning up retired agent_results/ during direct inbox sync"
+        );
+    }
 
     let env_store = PoboxEnvelopeStore::for_store(store, group_id);
-    env_store.migrate_legacy_v1_files_if_present(now_unix)?;
+    let (_mig_outcome, mig_warnings) = env_store.migrate_legacy_v1_files_best_effort(now_unix);
+    for warning in mig_warnings {
+        warn!(
+            group_id = %group_id.to_hex(),
+            warning = %warning,
+            "legacy PO Box v1 migration warning during direct inbox sync; continuing with v2 store"
+        );
+    }
 
     let my_device_pk = sk_device.public_key();
     let raw_envelopes = client.pobox_list_direct(sk_device, &group_id).await?;
@@ -553,7 +567,14 @@ pub async fn sync_shouts_with_options(
     let group_id = state.group_id();
     let expected_epoch = state.gmk_epoch();
     let env_store = PoboxEnvelopeStore::for_store(store, group_id);
-    env_store.migrate_legacy_v1_files_if_present(now_unix)?;
+    let (_mig_outcome, mig_warnings) = env_store.migrate_legacy_v1_files_best_effort(now_unix);
+    for warning in mig_warnings {
+        warn!(
+            group_id = %group_id.to_hex(),
+            warning = %warning,
+            "legacy PO Box v1 migration warning during shout sync; continuing with v2 store"
+        );
+    }
     let start_cursor = env_store.shout_cursor()?;
     let rows = client
         .pobox_list_shouts(sk_device, &group_id, start_cursor)
@@ -2674,6 +2695,117 @@ mod tests {
         let sent = env_store.list_sent().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].body_text, "legacy sent echo");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_direct_inbox_and_shouts_survive_corrupt_legacy_inbox_and_clean_agent_results() {
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (reg_url, srv_handle) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let now = 1_750_000_000i64;
+        let pen = build_test_pen(reg_url.clone(), now);
+        let client = RegistryClient::new(reg_url, true).unwrap();
+        let gid = pen.state.group_id();
+
+        let bob_pobox_dir = pen.bob.store.root_dir().join("pobox").join(gid.to_hex());
+        let corrupt_inbox_path = bob_pobox_dir.join("inbox.json");
+        let valid_sent_path = bob_pobox_dir.join("sent_dms.json");
+        let agent_results_dir = bob_pobox_dir.join("agent_results");
+
+        // Seed corrupt legacy inbox.json, valid legacy sent_dms.json, and retired agent_results/.
+        crate::state::atomic_write_private(&corrupt_inbox_path, b"{corrupt-v1-inbox").unwrap();
+        crate::state::atomic_write_private(
+            &valid_sent_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{
+                    "msg_id_hex": hex::encode([0x51u8; POBOX_ID_LEN]),
+                    "recipient": "alice",
+                    "sent_at_unix": now - 15,
+                    "body_text": "valid sent echo while inbox is corrupt",
+                    "delivered_devices": 1
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(&agent_results_dir).unwrap();
+        let retired_blob = agent_results_dir.join("legacy_result.bin");
+        let canary = b"RETIRED-AGENT-RESULT-CANARY-BYTES";
+        fs::write(&retired_blob, canary).unwrap();
+        let observer = pen.bob.store.root_dir().join("agent-result-observer");
+        fs::hard_link(&retired_blob, &observer).unwrap();
+
+        // Alice sends a fresh v2 direct DM and a fresh v2 shout.
+        send_direct_envelope(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            Some(&pen.dir),
+            RecipientTarget::Handle("bob".to_owned()),
+            POBOX_APP_DM,
+            b"new v2 direct mail despite corrupt legacy inbox".to_vec(),
+            now,
+        )
+        .await
+        .unwrap();
+        send_shout_envelope(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.gmk,
+            POBOX_APP_SHOUT,
+            b"new v2 shout despite corrupt legacy inbox".to_vec(),
+            false,
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Both sync_direct_inbox and sync_shouts MUST succeed without blocking new mail.
+        let direct_out = sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct_out.accepted, 1);
+        assert_eq!(direct_out.acked, 1);
+
+        let shout_out = sync_shouts(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.gmk,
+            &pen.bob.sk,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shout_out.accepted, 1);
+
+        // Corrupt inbox.json stays untouched; valid sent_dms.json migrated & wiped;
+        // retired agent_results/ zero-wiped & removed; both new v2 envelopes stored!
+        assert_eq!(fs::read(&corrupt_inbox_path).unwrap(), b"{corrupt-v1-inbox");
+        assert!(!valid_sent_path.exists());
+        assert!(!agent_results_dir.exists());
+        let obs_bytes = fs::read(&observer).unwrap();
+        assert_eq!(obs_bytes.len(), canary.len());
+        assert!(
+            obs_bytes.iter().all(|&b| b == 0),
+            "retired agent_results blob must be zero-wiped before unlink"
+        );
+
+        let env_store = PoboxEnvelopeStore::for_store(&pen.bob.store, gid);
+        assert_eq!(env_store.list().unwrap().len(), 2);
+        let sent = env_store.list_sent().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body_text, "valid sent echo while inbox is corrupt");
 
         srv_handle.abort();
     }

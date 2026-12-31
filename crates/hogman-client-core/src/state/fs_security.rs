@@ -855,6 +855,8 @@ const WIPE_ZERO_CHUNK_BYTES: usize = 64 * 1024;
 const RETIRED_WAKES_FILENAME: &str = "wakes.json";
 /// Directory name of the retired pre-Wave-4C-2 sealed `SecretDrop` store inside `pobox/<gid>/`.
 const RETIRED_SEALED_SECRETS_DIRNAME: &str = "sealed_secrets";
+/// Directory name of the retired pre-Wave-4C-2 `agent_results/` store inside `pobox/<gid>/`.
+const RETIRED_AGENT_RESULTS_DIRNAME: &str = "agent_results";
 
 pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
     #[cfg(windows)]
@@ -979,15 +981,12 @@ pub fn cleanup_retired_wakes_file(state_dir: &Path, group_id: &GroupId) -> Resul
     cleanup_retired_wakes_file_in_pen_dir(&pens_dir.join(group_id.to_hex()))
 }
 
-/// One-time zero-wipe cleanup for a retired `<pobox_pen_dir>/sealed_secrets/` directory left on
-/// disk by pre-Wave-4C-2 versions (`#6610`, `D-127`).
-///
-/// Strictly refuses symlinks and Windows NTFS reparse points/junctions on `<pobox_pen_dir>`,
-/// `sealed_secrets/`, and every child inside `sealed_secrets/`; emits a single secret-free
-/// `tracing::warn!` (file count only) BEFORE zero-wiping when at least one regular file is
-/// present; zero-wipes every regular file via [`wipe_and_remove_private_file`]; and removes the
-/// empty `sealed_secrets/` directory.
-pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> Result<bool> {
+fn cleanup_retired_pobox_subdir_in_pobox_dir(
+    pobox_pen_dir: &Path,
+    dirname: &str,
+    uid_label: &str,
+    non_empty_warn_msg: &str,
+) -> Result<bool> {
     let pen_meta = match std::fs::symlink_metadata(pobox_pen_dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -995,32 +994,34 @@ pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> 
     };
     if is_symlink_or_reparse_point(&pen_meta) || !pen_meta.file_type().is_dir() {
         return Err(CliError::Config(format!(
-            "refusing to clean retired {RETIRED_SEALED_SECRETS_DIRNAME}/ inside symlink or non-directory {}",
+            "refusing to clean retired {dirname}/ inside symlink or non-directory {}",
             pobox_pen_dir.display()
         )));
     }
 
-    let sealed_dir = pobox_pen_dir.join(RETIRED_SEALED_SECRETS_DIRNAME);
-    let sealed_meta = match std::fs::symlink_metadata(&sealed_dir) {
+    let target_dir = pobox_pen_dir.join(dirname);
+    let target_meta = match std::fs::symlink_metadata(&target_dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(CliError::Io(err)),
     };
-    if is_symlink_or_reparse_point(&sealed_meta) || !sealed_meta.file_type().is_dir() {
+    if is_symlink_or_reparse_point(&target_meta) || !target_meta.file_type().is_dir() {
         return Err(CliError::Config(format!(
-            "refusing to wipe retired {RETIRED_SEALED_SECRETS_DIRNAME}/ {}: symlink or non-directory",
-            sealed_dir.display()
+            "refusing to wipe retired {dirname}/ {}: symlink or non-directory",
+            target_dir.display()
         )));
     }
     #[cfg(unix)]
-    verify_unix_uid(&sealed_dir, &sealed_meta, "retired sealed_secrets directory")?;
+    verify_unix_uid(&target_dir, &target_meta, uid_label)?;
+    #[cfg(not(unix))]
+    let _ = uid_label;
     #[cfg(windows)]
-    crate::windows_acl::verify_windows_private_owner(&sealed_dir)
+    crate::windows_acl::verify_windows_private_owner(&target_dir)
         .map_err(|err| CliError::Config(format!("{err:#}")))?;
 
     let mut first_refusal: Option<CliError> = None;
     let mut regular_files: Vec<PathBuf> = Vec::new();
-    let read_dir = match std::fs::read_dir(&sealed_dir) {
+    let read_dir = match std::fs::read_dir(&target_dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(CliError::Io(err)),
@@ -1036,7 +1037,7 @@ pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> 
         if is_symlink_or_reparse_point(&child_meta) || !child_meta.file_type().is_file() {
             if first_refusal.is_none() {
                 first_refusal = Some(CliError::Config(format!(
-                    "refusing to wipe retired {RETIRED_SEALED_SECRETS_DIRNAME} entry {}: symlink or non-regular file",
+                    "refusing to wipe retired {dirname} entry {}: symlink or non-regular file",
                     child_path.display()
                 )));
             }
@@ -1048,7 +1049,7 @@ pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> 
     if !regular_files.is_empty() {
         tracing::warn!(
             wiped_file_count = regular_files.len(),
-            "retired pre-Wave-4C-2 SecretDrop store (sealed_secrets/) is non-empty and is being zero-wiped and removed on upgrade per D-127; unread legacy secret drops are discarded; use `hogman send` for sensitive file transfers or app-layer encryption over `hogman msg --app`"
+            "{non_empty_warn_msg}"
         );
     }
 
@@ -1064,16 +1065,20 @@ pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> 
         return Err(err);
     }
 
-    match std::fs::remove_dir(&sealed_dir) {
+    match std::fs::remove_dir(&target_dir) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(err) => Err(CliError::Io(err)),
     }
 }
 
-/// One-time zero-wipe cleanup for a retired `<state_dir>/pobox/<group_id>/sealed_secrets/`
-/// directory (`#6610`).
-pub fn cleanup_retired_sealed_secrets_dir(state_dir: &Path, group_id: &GroupId) -> Result<bool> {
+fn cleanup_retired_pobox_subdir(
+    state_dir: &Path,
+    group_id: &GroupId,
+    dirname: &str,
+    uid_label: &str,
+    non_empty_warn_msg: &str,
+) -> Result<bool> {
     let pobox_dir = state_dir.join("pobox");
     let pobox_meta = match std::fs::symlink_metadata(&pobox_dir) {
         Ok(meta) => meta,
@@ -1082,11 +1087,77 @@ pub fn cleanup_retired_sealed_secrets_dir(state_dir: &Path, group_id: &GroupId) 
     };
     if is_symlink_or_reparse_point(&pobox_meta) || !pobox_meta.file_type().is_dir() {
         return Err(CliError::Config(format!(
-            "refusing to clean retired {RETIRED_SEALED_SECRETS_DIRNAME}/ under symlink or non-directory {}",
+            "refusing to clean retired {dirname}/ under symlink or non-directory {}",
             pobox_dir.display()
         )));
     }
-    cleanup_retired_sealed_secrets_dir_in_pobox_dir(&pobox_dir.join(group_id.to_hex()))
+    cleanup_retired_pobox_subdir_in_pobox_dir(
+        &pobox_dir.join(group_id.to_hex()),
+        dirname,
+        uid_label,
+        non_empty_warn_msg,
+    )
+}
+
+const RETIRED_SEALED_SECRETS_WARN_MSG: &str = "retired pre-Wave-4C-2 SecretDrop store (sealed_secrets/) is non-empty and is being zero-wiped and removed on upgrade per D-127; unread legacy secret drops are discarded; use `hogman send` for sensitive file transfers or app-layer encryption over `hogman msg --app`";
+const RETIRED_AGENT_RESULTS_WARN_MSG: &str = "retired v0.2.14 PO Box agent_results/ store is non-empty and is being zero-wiped and removed on upgrade; legacy app/agent result blobs are discarded; use `hogman msg --app` and unified `envelopes/` going forward";
+
+/// One-time zero-wipe cleanup for a retired `<pobox_pen_dir>/sealed_secrets/` directory left on
+/// disk by pre-Wave-4C-2 versions (`#6610`, `D-127`).
+///
+/// Strictly refuses symlinks and Windows NTFS reparse points/junctions on `<pobox_pen_dir>`,
+/// `sealed_secrets/`, and every child inside `sealed_secrets/`; emits a single secret-free
+/// `tracing::warn!` (file count only) BEFORE zero-wiping when at least one regular file is
+/// present; zero-wipes every regular file via [`wipe_and_remove_private_file`]; and removes the
+/// empty `sealed_secrets/` directory.
+pub fn cleanup_retired_sealed_secrets_dir_in_pobox_dir(pobox_pen_dir: &Path) -> Result<bool> {
+    cleanup_retired_pobox_subdir_in_pobox_dir(
+        pobox_pen_dir,
+        RETIRED_SEALED_SECRETS_DIRNAME,
+        "retired sealed_secrets directory",
+        RETIRED_SEALED_SECRETS_WARN_MSG,
+    )
+}
+
+/// One-time zero-wipe cleanup for a retired `<state_dir>/pobox/<group_id>/sealed_secrets/`
+/// directory (`#6610`).
+pub fn cleanup_retired_sealed_secrets_dir(state_dir: &Path, group_id: &GroupId) -> Result<bool> {
+    cleanup_retired_pobox_subdir(
+        state_dir,
+        group_id,
+        RETIRED_SEALED_SECRETS_DIRNAME,
+        "retired sealed_secrets directory",
+        RETIRED_SEALED_SECRETS_WARN_MSG,
+    )
+}
+
+/// One-time zero-wipe cleanup for a retired `<pobox_pen_dir>/agent_results/` directory left on
+/// disk by `v0.2.14` versions.
+///
+/// Mirrors [`cleanup_retired_sealed_secrets_dir_in_pobox_dir`]: strictly refuses symlinks and
+/// Windows NTFS reparse points/junctions on `<pobox_pen_dir>`, `agent_results/`, and every child
+/// inside `agent_results/`; emits a single secret-free `tracing::warn!` (file count only) BEFORE
+/// zero-wiping when at least one regular file is present; zero-wipes every regular file via
+/// [`wipe_and_remove_private_file`]; and removes the empty `agent_results/` directory.
+pub fn cleanup_retired_agent_results_dir_in_pobox_dir(pobox_pen_dir: &Path) -> Result<bool> {
+    cleanup_retired_pobox_subdir_in_pobox_dir(
+        pobox_pen_dir,
+        RETIRED_AGENT_RESULTS_DIRNAME,
+        "retired agent_results directory",
+        RETIRED_AGENT_RESULTS_WARN_MSG,
+    )
+}
+
+/// One-time zero-wipe cleanup for a retired `<state_dir>/pobox/<group_id>/agent_results/`
+/// directory left on disk by `v0.2.14` versions.
+pub fn cleanup_retired_agent_results_dir(state_dir: &Path, group_id: &GroupId) -> Result<bool> {
+    cleanup_retired_pobox_subdir(
+        state_dir,
+        group_id,
+        RETIRED_AGENT_RESULTS_DIRNAME,
+        "retired agent_results directory",
+        RETIRED_AGENT_RESULTS_WARN_MSG,
+    )
 }
 
 struct PrivateTempFileGuard {

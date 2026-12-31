@@ -2247,7 +2247,7 @@ fn macos_4401_group_writable_0775_dir_emits_homebrew_hint_while_failing_closed()
     assert!(parent_msg.contains("group- or world-writable"), "{parent_msg}");
     assert!(
         parent_msg.contains(&format!(
-            "(on macOS Homebrew, tighten with 'chmod g-w {}' or point exec[0] at a binary/venv you own)",
+            "(on macOS Homebrew, tighten with `chmod g-w '{}'` or point exec[0] at a binary/venv you own)",
             gw_parent.display()
         )),
         "expected actionable macOS Homebrew hint on 0775 parent, got: {parent_msg}"
@@ -2267,7 +2267,7 @@ fn macos_4401_group_writable_0775_dir_emits_homebrew_hint_while_failing_closed()
     let canon_anc = std::fs::canonicalize(&gw_anc).unwrap();
     assert!(
         anc_msg.contains(&format!(
-            "(on macOS Homebrew, tighten with 'chmod g-w {}' or point exec[0] at a binary/venv you own)",
+            "(on macOS Homebrew, tighten with `chmod g-w '{}'` or point exec[0] at a binary/venv you own)",
             canon_anc.display()
         )),
         "expected actionable macOS Homebrew hint on 0775 ancestor, got: {anc_msg}"
@@ -2288,7 +2288,7 @@ fn macos_4401_group_writable_0775_dir_emits_homebrew_hint_while_failing_closed()
     .expect_err("0775 parent must fail closed");
     assert!(
         direct_775.to_string().contains(
-            "(on macOS Homebrew, tighten with 'chmod g-w /opt/homebrew/bin' or point exec[0] at a binary/venv you own)"
+            "(on macOS Homebrew, tighten with `chmod g-w '/opt/homebrew/bin'` or point exec[0] at a binary/venv you own)"
         ),
         "unexpected 0775 policy error: {direct_775}"
     );
@@ -2311,5 +2311,54 @@ fn macos_4401_group_writable_0775_dir_emits_homebrew_hint_while_failing_closed()
 
     let _ = std::fs::set_permissions(&gw_parent, std::fs::Permissions::from_mode(0o700));
     let _ = std::fs::set_permissions(&gw_anc, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_4401_homebrew_hint_single_quotes_spaces_and_apostrophes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = make_temp_dir("macos-4401-quote");
+
+    // 1. Parent directory containing spaces -> single-quoted cleanly in `chmod g-w '...'`.
+    let spaced_parent = tmp.join("my brew bin");
+    std::fs::create_dir_all(&spaced_parent).unwrap();
+    std::fs::set_permissions(&spaced_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let bin = create_test_binary(&spaced_parent, "tool", 0o755);
+    let err = verify_executable_binary(&bin)
+        .expect_err("0775 parent with spaces MUST still fail closed on macOS")
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "(on macOS Homebrew, tighten with `chmod g-w '{}'` or point exec[0] at a binary/venv you own)",
+            spaced_parent.display()
+        )),
+        "expected single-quoted path with space in hint, got: {err}"
+    );
+
+    // 2. Directory containing both spaces and a single quote -> `'` escaped as `'\''`.
+    let my_uid = crate::peer_uid::current_uid().unwrap();
+    let apo_err = verify_ancestor_dir_policy_for(
+        "cwd",
+        Path::new("/opt/bob's brew dir"),
+        Path::new("/opt/bob's brew dir"),
+        true,
+        true,
+        false,
+        my_uid,
+        0o775,
+        my_uid,
+    )
+    .expect_err("0775 cwd with space and apostrophe must fail closed")
+    .to_string();
+    assert!(
+        apo_err.contains(
+            "(on macOS Homebrew, tighten with `chmod g-w '/opt/bob'\\''s brew dir'` or point cwd at a directory you own)"
+        ),
+        "expected POSIX single-quote escaping in hint, got: {apo_err}"
+    );
+
+    let _ = std::fs::set_permissions(&spaced_parent, std::fs::Permissions::from_mode(0o700));
     let _ = std::fs::remove_dir_all(&tmp);
 }

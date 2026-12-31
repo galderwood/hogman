@@ -3391,3 +3391,398 @@ fn cleanup_retired_sealed_secrets_dir_zero_wipes_regular_refuses_symlinks_and_ig
         assert!(sealed_dir.is_file());
     });
 }
+
+#[test]
+fn cleanup_retired_agent_results_dir_zero_wipes_regular_refuses_symlinks_and_ignores_missing() {
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: Vec<(String, String)>,
+        probe_existed_before_wipe: bool,
+        probe_bytes_unchanged: bool,
+    }
+
+    struct FieldRecorder(Vec<(String, String)>);
+
+    impl tracing::field::Visit for FieldRecorder {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.push((field.name().to_owned(), value.to_string()));
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.0.push((field.name().to_owned(), value.to_string()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_owned(), value.to_owned()));
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+
+    struct ProbeFile {
+        path: std::path::PathBuf,
+        expected: Vec<u8>,
+    }
+
+    struct WarnCaptureSubscriber {
+        events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+        probe: std::sync::Arc<std::sync::Mutex<Option<ProbeFile>>>,
+    }
+
+    impl tracing::Subscriber for WarnCaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut recorder = FieldRecorder(Vec::new());
+            event.record(&mut recorder);
+            let (probe_existed_before_wipe, probe_bytes_unchanged) =
+                if let Some(p) = self.probe.lock().unwrap().as_ref() {
+                    match std::fs::read(&p.path) {
+                        Ok(bytes) => (true, bytes == p.expected),
+                        Err(_) => (false, false),
+                    }
+                } else {
+                    (false, false)
+                };
+            self.events.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                fields: recorder.0,
+                probe_existed_before_wipe,
+                probe_bytes_unchanged,
+            });
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let subscriber = WarnCaptureSubscriber {
+        events: std::sync::Arc::clone(&events),
+        probe: std::sync::Arc::clone(&probe),
+    };
+
+    tracing::subscriber::with_default(subscriber, || {
+        let state_dir_guard = TempStateDir::new("ret-ar");
+        let state_dir = state_dir_guard.path().to_path_buf();
+        let gid = GroupId::generate().expect("gid");
+
+        // 1. Missing `pobox/`, `pobox/<gid>/`, and `agent_results/` -> clean Ok(false) no-op
+        //    with ZERO warning emitted.
+        assert!(
+            !cleanup_retired_agent_results_dir(&state_dir, &gid)
+                .expect("missing pobox dir must return Ok(false)")
+        );
+        let pobox_pen_dir = state_dir.join("pobox").join(gid.to_hex());
+        std::fs::create_dir_all(&pobox_pen_dir).expect("create pobox/<gid> dir");
+        assert!(
+            !cleanup_retired_agent_results_dir(&state_dir, &gid)
+                .expect("missing agent_results dir must return Ok(false)")
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "missing agent_results/ must never emit a warning"
+        );
+
+        // 1b. Empty `agent_results/` directory -> removed cleanly returning Ok(true) with ZERO
+        //     upgrade warning emitted.
+        let results_dir = pobox_pen_dir.join("agent_results");
+        std::fs::create_dir_all(&results_dir).expect("create empty agent_results dir");
+        assert!(
+            cleanup_retired_agent_results_dir(&state_dir, &gid)
+                .expect("empty agent_results/ must be removed cleanly")
+        );
+        assert!(
+            std::fs::symlink_metadata(&results_dir)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "empty agent_results/ directory must be removed"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "empty agent_results/ must never emit a warning"
+        );
+
+        // 2. Non-empty regular owner-owned `agent_results/` files -> emits ONE secret-free
+        //    tracing::warn! BEFORE zero-wiping (wiped_file_count only), then zero-overwrites
+        //    (proven via hard links), unlinks, and removes `agent_results/`, returning Ok(true).
+        std::fs::create_dir_all(&results_dir).expect("create agent_results dir");
+        let canary_blob = b"AGENT-RESULT-PAYLOAD-CANARY-BYTES-0123456789";
+        let canary_index = br#"{"version":1,"items":[{"sender_pubkey_hex":"cc","msg_id_hex":"dd","sent_at_unix":1,"received_at_unix":1,"byte_len":44}]}"#;
+        let sender_hex = "cc".repeat(32);
+        let msg_id_hex = "dd".repeat(16);
+        let blob_path = results_dir.join(format!("{sender_hex}_{msg_id_hex}.bin"));
+        let index_path = results_dir.join("index.json");
+        std::fs::write(&blob_path, canary_blob).expect("write agent result blob");
+        std::fs::write(&index_path, canary_index).expect("write agent result index");
+        let blob_observer = state_dir.join("agent-blob-hardlink-observer");
+        let index_observer = state_dir.join("agent-index-hardlink-observer");
+        std::fs::hard_link(&blob_path, &blob_observer).expect("hard link blob");
+        std::fs::hard_link(&index_path, &index_observer).expect("hard link index");
+
+        *probe.lock().unwrap() = Some(ProbeFile {
+            path: blob_path.clone(),
+            expected: canary_blob.to_vec(),
+        });
+        assert!(
+            cleanup_retired_agent_results_dir(&state_dir, &gid)
+                .expect("regular owner-owned agent_results/ must be zero-wiped and removed")
+        );
+        *probe.lock().unwrap() = None;
+
+        {
+            let captured = events.lock().unwrap();
+            assert_eq!(
+                captured.len(),
+                1,
+                "non-empty agent_results/ must emit exactly one upgrade warning, got: {captured:?}"
+            );
+            let ev = &captured[0];
+            assert_eq!(ev.level, tracing::Level::WARN);
+            assert!(
+                ev.probe_existed_before_wipe && ev.probe_bytes_unchanged,
+                "upgrade warning must fire BEFORE zero-wiping regular files"
+            );
+
+            let field_names: Vec<&str> = ev.fields.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(
+                field_names.len(),
+                2,
+                "warning must carry only message and wiped_file_count, got: {:?}",
+                ev.fields
+            );
+            assert!(
+                ev.fields
+                    .iter()
+                    .any(|(k, v)| k == "wiped_file_count" && v == "2"),
+                "expected wiped_file_count=2, got: {:?}",
+                ev.fields
+            );
+            let msg = ev
+                .fields
+                .iter()
+                .find(|(k, _)| k == "message")
+                .map(|(_, v)| v.as_str())
+                .expect("warning must include message");
+            assert!(
+                msg.contains("agent_results/") && msg.contains("hogman msg --app"),
+                "warning message missing expected guidance: {msg}"
+            );
+
+            let gid_hex = gid.to_hex();
+            let state_dir_str = state_dir.to_string_lossy();
+            for (k, v) in &ev.fields {
+                for forbidden in [
+                    gid_hex.as_str(),
+                    sender_hex.as_str(),
+                    msg_id_hex.as_str(),
+                    "index.json",
+                    ".bin",
+                    "CANARY",
+                    state_dir_str.as_ref(),
+                ] {
+                    assert!(
+                        !k.contains(forbidden) && !v.contains(forbidden),
+                        "warning leaked sensitive/identifying token {forbidden:?} in {k}={v:?}"
+                    );
+                }
+            }
+        }
+        events.lock().unwrap().clear();
+
+        assert!(
+            std::fs::symlink_metadata(&results_dir)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "agent_results/ directory must be removed after zero-wiping children"
+        );
+        let obs_blob = std::fs::read(&blob_observer).expect("read blob hardlink observer");
+        assert_eq!(obs_blob.len(), canary_blob.len());
+        assert!(
+            obs_blob.iter().all(|&b| b == 0),
+            "agent_results blob inode must be zero-overwritten before unlink"
+        );
+        let obs_index = std::fs::read(&index_observer).expect("read index hardlink observer");
+        assert_eq!(obs_index.len(), canary_index.len());
+        assert!(
+            obs_index.iter().all(|&b| b == 0),
+            "agent_results index.json inode must be zero-overwritten before unlink"
+        );
+        // Repeat call is idempotent Ok(false) and emits ZERO additional warnings.
+        assert!(
+            !cleanup_retired_agent_results_dir(&state_dir, &gid)
+                .expect("repeat cleanup after removal must return Ok(false)")
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "repeat cleanup after removal must not emit another warning"
+        );
+
+        // 3. Symlinks (and on Windows also real NTFS directory junctions via `mklink /J`) on
+        //    `pobox/<gid>`, `agent_results/`, or child entries -> refused without following and
+        //    leaving all outside targets untouched!
+        let outside_dir = state_dir.join("outside-agent-results-target");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let outside_file = outside_dir.join("precious.bin");
+        let outside_canary = b"OUTSIDE-AGENT-RESULTS-TARGET-MUST-REMAIN-UNTOUCHED";
+        std::fs::write(&outside_file, outside_canary).expect("write outside file");
+
+        #[cfg(unix)]
+        {
+            // (a) Symlink child inside `agent_results/`.
+            std::fs::create_dir_all(&results_dir).expect("recreate agent_results dir");
+            let sym_child = results_dir.join("evil-link.bin");
+            std::os::unix::fs::symlink(&outside_file, &sym_child).expect("symlink child");
+            let err = cleanup_retired_agent_results_dir(&state_dir, &gid)
+                .expect_err("symlink child inside agent_results/ must be refused");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("symlink"),
+                "expected symlink refusal error, got: {err}"
+            );
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "symlink-only agent_results/ must not emit an upgrade wipe warning"
+            );
+            assert!(
+                std::fs::symlink_metadata(&sym_child)
+                    .expect("symlink child must remain untouched")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+            std::fs::remove_file(&sym_child).unwrap();
+            std::fs::remove_dir(&results_dir).unwrap();
+
+            // (b) Symlinked `agent_results` directory itself.
+            std::os::unix::fs::symlink(&outside_dir, &results_dir)
+                .expect("symlink agent_results dir");
+            assert!(
+                cleanup_retired_agent_results_dir(&state_dir, &gid).is_err(),
+                "symlinked agent_results/ directory must be refused"
+            );
+            assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+            std::fs::remove_file(&results_dir).unwrap();
+
+            // (c) Symlinked `pobox/<gid>` directory pointing outside.
+            let gid_sym_pen = GroupId::generate().expect("gid_sym_pen");
+            let outside_pen = state_dir.join("outside-pobox-pen-ar");
+            std::fs::create_dir_all(outside_pen.join("agent_results")).unwrap();
+            let outside_pen_file = outside_pen.join("agent_results").join("keep.bin");
+            std::fs::write(&outside_pen_file, outside_canary).unwrap();
+            let linked_pen = state_dir.join("pobox").join(gid_sym_pen.to_hex());
+            std::os::unix::fs::symlink(&outside_pen, &linked_pen).expect("symlink pobox/<gid>");
+            assert!(
+                cleanup_retired_agent_results_dir(&state_dir, &gid_sym_pen).is_err(),
+                "symlinked pobox/<gid> directory must be refused"
+            );
+            assert_eq!(std::fs::read(&outside_pen_file).unwrap(), outside_canary);
+            std::fs::remove_file(&linked_pen).unwrap();
+        }
+
+        #[cfg(windows)]
+        {
+            // (a) Real NTFS junction at `agent_results` itself (no admin privileges required).
+            let mklink_results = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &results_dir.to_string_lossy(),
+                    &outside_dir.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J for agent_results");
+            assert!(
+                mklink_results.status.success(),
+                "mklink /J agent_results failed: {}",
+                String::from_utf8_lossy(&mklink_results.stderr)
+            );
+            assert!(
+                cleanup_retired_agent_results_dir(&state_dir, &gid).is_err(),
+                "NTFS junction at agent_results must be refused"
+            );
+            assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+            std::fs::remove_dir(&results_dir).unwrap();
+
+            // (b) Real NTFS junction child inside `agent_results/`.
+            std::fs::create_dir_all(&results_dir).unwrap();
+            let child_junc = results_dir.join("child-junction");
+            let mklink_child = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &child_junc.to_string_lossy(),
+                    &outside_dir.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J for agent_results child");
+            assert!(
+                mklink_child.status.success(),
+                "mklink /J child failed: {}",
+                String::from_utf8_lossy(&mklink_child.stderr)
+            );
+            assert!(
+                cleanup_retired_agent_results_dir(&state_dir, &gid).is_err(),
+                "NTFS junction child inside agent_results/ must be refused"
+            );
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "junction-only agent_results/ must not emit an upgrade wipe warning"
+            );
+            assert_eq!(std::fs::read(&outside_file).unwrap(), outside_canary);
+            std::fs::remove_dir(&child_junc).unwrap();
+            std::fs::remove_dir(&results_dir).unwrap();
+
+            // (c) Real NTFS junction at `pobox/<gid>`.
+            let gid_junc_pen = GroupId::generate().expect("gid_junc_pen");
+            let outside_pen = state_dir.join("outside-win-pobox-pen-ar");
+            std::fs::create_dir_all(outside_pen.join("agent_results")).unwrap();
+            let outside_pen_file = outside_pen.join("agent_results").join("keep.bin");
+            std::fs::write(&outside_pen_file, outside_canary).unwrap();
+            let linked_pen = state_dir.join("pobox").join(gid_junc_pen.to_hex());
+            let mklink_pen = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &linked_pen.to_string_lossy(),
+                    &outside_pen.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J for pobox/<gid>");
+            assert!(
+                mklink_pen.status.success(),
+                "mklink /J pobox/<gid> failed: {}",
+                String::from_utf8_lossy(&mklink_pen.stderr)
+            );
+            assert!(
+                cleanup_retired_agent_results_dir(&state_dir, &gid_junc_pen).is_err(),
+                "NTFS junction at pobox/<gid> must be refused"
+            );
+            assert_eq!(std::fs::read(&outside_pen_file).unwrap(), outside_canary);
+            std::fs::remove_dir(&linked_pen).unwrap();
+        }
+
+        // 4. Regular file named `agent_results` -> refused and left untouched.
+        std::fs::write(&results_dir, b"not-a-dir").unwrap();
+        assert!(
+            cleanup_retired_agent_results_dir(&state_dir, &gid).is_err(),
+            "non-directory file named agent_results must be refused"
+        );
+        assert!(results_dir.is_file());
+    });
+}

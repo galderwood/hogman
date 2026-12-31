@@ -850,6 +850,11 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
         ),
         (
             "crates/hogman-client-core/src/state/fs_security.rs",
+            "RETIRED_AGENT_RESULTS_DIRNAME",
+            "agent_results",
+        ),
+        (
+            "crates/hogman-client-core/src/state/fs_security.rs",
             "RETIRED_SEALED_SECRETS_DIRNAME",
             "sealed_secrets",
         ),

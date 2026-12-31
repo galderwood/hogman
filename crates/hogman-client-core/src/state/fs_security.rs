@@ -808,7 +808,7 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
         Err(err) => return Err(CliError::Io(err)),
     };
     if !existed {
-        std::fs::create_dir_all(dir)?;
+        create_dir_all_with_mode(dir, 0o700)?;
     }
 
     // Re-verify metadata after creation before touching permissions/ACLs.
@@ -845,6 +845,107 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Best-effort upgrade tightening for an existing private subdirectory (such as
+/// `<state_dir>/pobox` or `<state_dir>/pens`) that earlier versions may have created as an
+/// intermediate `0755` directory via `std::fs::create_dir_all`.
+///
+/// - Never creates missing directories (`NotFound` is a quiet no-op).
+/// - Never follows symlinks or Windows NTFS reparse points/junctions and never touches
+///   non-directories or foreign-owned directories (emits a `tracing::warn!` and returns
+///   without mutating permissions).
+/// - On Unix, atomically opens with `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, verifies owner
+///   UID on the open descriptor, and tightens `(mode & 0o7777) != 0o700` to `0o700` via
+///   `fchmod`.
+pub fn tighten_existing_private_subdir_best_effort(dir: &Path) {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "skipping private subdirectory permission tightening: failed inspecting metadata"
+            );
+            return;
+        }
+    };
+
+    if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
+        tracing::warn!(
+            "skipping private subdirectory permission tightening: path is a symlink, reparse point, or non-directory"
+        );
+    } else {
+        tighten_existing_private_subdir_platform(dir);
+    }
+}
+
+fn tighten_existing_private_subdir_platform(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir_file = match open_dir_nofollow_unix(dir) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "skipping private subdirectory permission tightening: refused O_NOFOLLOW open"
+                );
+                return;
+            }
+        };
+
+        let fd_meta = match dir_file.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "skipping private subdirectory permission tightening: failed inspecting open directory descriptor"
+                );
+                return;
+            }
+        };
+        if !fd_meta.file_type().is_dir() {
+            tracing::warn!(
+                "skipping private subdirectory permission tightening: opened descriptor is not a directory"
+            );
+            return;
+        }
+
+        let expected_uid = match crate::peer_uid::current_uid() {
+            Ok(uid) => uid,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "skipping private subdirectory permission tightening: failed determining current UID"
+                );
+                return;
+            }
+        };
+        if fd_meta.uid() != expected_uid {
+            tracing::warn!(
+                actual_uid = fd_meta.uid(),
+                expected_uid,
+                "skipping private subdirectory permission tightening: directory owned by different UID"
+            );
+            return;
+        }
+
+        let mode = fd_meta.permissions().mode() & 0o7777;
+        if mode != 0o700
+            && let Err(err) = dir_file.set_permissions(std::fs::Permissions::from_mode(0o700))
+        {
+            tracing::warn!(
+                error = %err,
+                "failed tightening existing private subdirectory permissions to 0700"
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Maximum bytes overwritten with zeroes before unlinking a private file (64 MiB).
@@ -1425,15 +1526,30 @@ pub fn create_dir_all_with_mode(dir: &Path, create_mode: u32) -> Result<()> {
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        match std::fs::create_dir(&cur) {
+                        #[cfg(unix)]
+                        let create_res = {
+                            use std::os::unix::fs::DirBuilderExt;
+                            std::fs::DirBuilder::new().mode(create_mode).create(&cur)
+                        };
+                        #[cfg(not(unix))]
+                        let create_res = std::fs::create_dir(&cur);
+                        match create_res {
                             Ok(()) => {
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::fs::PermissionsExt;
-                                    std::fs::set_permissions(
-                                        &cur,
-                                        std::fs::Permissions::from_mode(create_mode),
-                                    )?;
+                                    let dir_file = open_dir_nofollow_unix(&cur)?.ok_or_else(|| {
+                                        CliError::Config(format!(
+                                            "newly created directory '{}' disappeared during setup",
+                                            cur.display()
+                                        ))
+                                    })?;
+                                    let fd_meta = dir_file.metadata()?;
+                                    if (fd_meta.permissions().mode() & 0o7777) != create_mode {
+                                        dir_file.set_permissions(
+                                            std::fs::Permissions::from_mode(create_mode),
+                                        )?;
+                                    }
                                 }
                                 #[cfg(not(unix))]
                                 let _ = create_mode;

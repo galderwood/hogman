@@ -3786,3 +3786,251 @@ fn cleanup_retired_agent_results_dir_zero_wipes_regular_refuses_symlinks_and_ign
         assert!(results_dir.is_file());
     });
 }
+
+#[test]
+fn ensure_private_dir_creates_nested_intermediate_dirs_0700_without_touching_existing_ancestors() {
+    let outer_guard = TempStateDir::new("priv-nested");
+    let outer = outer_guard.path();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(outer, std::fs::Permissions::from_mode(0o755))
+            .expect("set outer ancestor mode 0755");
+    }
+
+    let state_dir = outer.join("state");
+    ensure_private_dir(&state_dir).expect("create state_dir");
+
+    let gid = GroupId::generate().expect("gid");
+    let nested_pobox = state_dir.join("pobox").join(gid.to_hex());
+    ensure_private_dir(&nested_pobox).expect("create nested pobox/<gid> dir");
+
+    assert!(state_dir.join("pobox").is_dir());
+    assert!(nested_pobox.is_dir());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer_mode = std::fs::symlink_metadata(outer)
+            .expect("stat outer")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            outer_mode, 0o755,
+            "pre-existing ancestor outside target must not have its permissions mutated"
+        );
+
+        for (label, path) in [
+            ("state_dir", state_dir.as_path()),
+            ("pobox intermediate", state_dir.join("pobox").as_path()),
+            ("pobox/<gid> leaf", nested_pobox.as_path()),
+        ] {
+            let mode = std::fs::symlink_metadata(path)
+                .expect("stat dir")
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(
+                mode, 0o700,
+                "{label} must be exact mode 0700 (got {mode:04o})"
+            );
+        }
+    }
+}
+
+#[test]
+fn tighten_existing_private_subdir_upgrades_0755_skips_missing_and_never_chmods_symlinks() {
+    let warn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    struct WarnCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    tracing::subscriber::with_default(WarnCounter(std::sync::Arc::clone(&warn_count)), || {
+        // 1. Non-existent dirs stay non-existent (no spurious empty dir creation or warnings).
+        let fresh_guard = TempStateDir::new("tighten-missing");
+        let fresh_state = fresh_guard.path().join("state");
+        tighten_existing_private_subdir_best_effort(&fresh_state.join("pobox"));
+        assert!(
+            !fresh_state.exists(),
+            "tighten_existing_private_subdir_best_effort must not create missing state_dir"
+        );
+        let _store = ClientStore::open(fresh_state.clone()).expect("open fresh store");
+        assert!(
+            !fresh_state.join("pobox").exists(),
+            "ClientStore::open must not create spurious empty pobox/ dir"
+        );
+        assert!(
+            !fresh_state.join("pens").exists(),
+            "ClientStore::open must not create spurious empty pens/ dir"
+        );
+        assert_eq!(
+            warn_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "missing dirs must not emit warnings"
+        );
+
+        // 2. Pre-existing owned real 0755 <state_dir>/pobox and <state_dir>/pens are tightened
+        //    to 0700 by ClientStore::open, and <state_dir>/pobox is also tightened by
+        //    PoboxEnvelopeStore::migrate_legacy_v1_files_best_effort (read-only store CLI path).
+        let upg_guard = TempStateDir::new("tighten-upgrade");
+        let upg_state = upg_guard.path().join("state");
+        ensure_private_dir(&upg_state).expect("create state_dir");
+        let pobox_dir = upg_state.join("pobox");
+        let pens_dir = upg_state.join("pens");
+        std::fs::create_dir(&pobox_dir).expect("create pobox");
+        std::fs::create_dir(&pens_dir).expect("create pens");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pobox_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("loosen pobox to 0755");
+            std::fs::set_permissions(&pens_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("loosen pens to 0755");
+        }
+
+        let _upg_store = ClientStore::open(upg_state.clone()).expect("open upgraded store");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&pobox_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o700,
+                "ClientStore::open must tighten pre-existing 0755 pobox/ to 0700"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&pens_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o700,
+                "ClientStore::open must tighten pre-existing 0755 pens/ to 0700"
+            );
+
+            // Also verify direct helper and PoboxEnvelopeStore migration path tighten 0755 -> 0700.
+            std::fs::set_permissions(&pobox_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("loosen pobox to 0755 again");
+            tighten_existing_private_subdir_best_effort(&pobox_dir);
+            assert_eq!(
+                std::fs::symlink_metadata(&pobox_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o700,
+                "tighten_existing_private_subdir_best_effort must tighten 0755 to 0700"
+            );
+
+            std::fs::set_permissions(&pobox_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("loosen pobox to 0755 for migration check");
+            let gid = GroupId::generate().expect("gid");
+            let env_store = PoboxEnvelopeStore::new(&upg_state, gid);
+            let (_out, warnings) = env_store.migrate_legacy_v1_files_best_effort(1_750_000_000);
+            assert!(warnings.is_empty());
+            assert_eq!(
+                std::fs::symlink_metadata(&pobox_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o700,
+                "PoboxEnvelopeStore migration path must tighten pre-existing 0755 pobox/ to 0700"
+            );
+        }
+
+        // 3. Symlink (Unix) / NTFS junction (Windows) safety: warns and NEVER chmods target!
+        let sym_guard = TempStateDir::new("tighten-symlink");
+        let sym_state = sym_guard.path().join("state");
+        ensure_private_dir(&sym_state).expect("create state_dir");
+        let external_target = sym_guard.path().join("external-0755-dir");
+        std::fs::create_dir(&external_target).expect("create external target");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&external_target, std::fs::Permissions::from_mode(0o755))
+                .expect("set external dir 0755");
+            let sym_pobox = sym_state.join("pobox");
+            std::os::unix::fs::symlink(&external_target, &sym_pobox).expect("symlink pobox");
+
+            let before_warns = warn_count.load(std::sync::atomic::Ordering::SeqCst);
+            tighten_existing_private_subdir_best_effort(&sym_pobox);
+            assert!(
+                warn_count.load(std::sync::atomic::Ordering::SeqCst) > before_warns,
+                "symlinked pobox/ must emit a tracing::warn!"
+            );
+            let ext_mode = std::fs::symlink_metadata(&external_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(
+                ext_mode, 0o755,
+                "tighten_existing_private_subdir_best_effort must NEVER chmod through a symlink"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let junc_pobox = sym_state.join("pobox");
+            let mklink = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_pobox.to_string_lossy(),
+                    &external_target.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J");
+            assert!(
+                mklink.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&mklink.stderr)
+            );
+            let before_warns = warn_count.load(std::sync::atomic::Ordering::SeqCst);
+            tighten_existing_private_subdir_best_effort(&junc_pobox);
+            assert!(
+                warn_count.load(std::sync::atomic::Ordering::SeqCst) > before_warns,
+                "NTFS junction at pobox/ must emit a tracing::warn!"
+            );
+            std::fs::remove_dir(&junc_pobox).expect("remove test junction");
+        }
+
+        // 4. Non-directory file at target path emits a warning and is left untouched.
+        let non_dir = sym_state.join("pens");
+        std::fs::write(&non_dir, b"keep-me").expect("write regular file named pens");
+        let before_warns = warn_count.load(std::sync::atomic::Ordering::SeqCst);
+        tighten_existing_private_subdir_best_effort(&non_dir);
+        assert!(
+            warn_count.load(std::sync::atomic::Ordering::SeqCst) > before_warns,
+            "regular file at pens/ must emit a tracing::warn!"
+        );
+        assert_eq!(std::fs::read(&non_dir).unwrap(), b"keep-me");
+    });
+}

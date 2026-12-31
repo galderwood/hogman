@@ -32,7 +32,8 @@ use crate::{CliError, Result};
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir, read_private_file_bounded_readonly, verify_existing_owner_dir_nofollow,
+    ensure_private_dir, read_private_file_bounded_readonly,
+    tighten_existing_private_subdir_best_effort, verify_existing_owner_dir_nofollow,
     wipe_and_remove_private_file,
 };
 use super::storage::{ClientStore, read_persisted_pens};
@@ -1810,6 +1811,8 @@ impl PoboxEnvelopeStore {
         &self,
         now_unix: i64,
     ) -> Result<(LegacyPoboxMigrationOutcome, Vec<CliError>)> {
+        tighten_existing_private_subdir_best_effort(&self.state_dir.join("pobox"));
+
         let pobox_dir = pen_pobox_dir(&self.state_dir, &self.group_id);
         let legacy_inbox_path = pobox_dir.join("inbox.json");
         let legacy_sent_path = pobox_dir.join("sent_dms.json");

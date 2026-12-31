@@ -7,7 +7,7 @@ All recipes below declare persistent listeners and connects in `hogman.toml` and
 them with `hogman apply hogman.toml` (run `hogman export -o hogman.toml` on an existing
 host to start from live state, and preview any manifest with `hogman apply hogman.toml --dry-run`).
 Every recipe keeps `direct_only = true` (direct P2P only, the default) so heavy compute traffic
-refuses relay fallback and stays off `hogman-relay`, and keeps application policy (route filtering, model allowlists,
+refuses relay fallback, and keeps application policy (route filtering, model allowlists,
 load balancing) outside Hogman's Rust core.
 
 ---

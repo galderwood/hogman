@@ -257,6 +257,10 @@ pub struct ConnectManifestEntry {
     /// Optional explicit remote host peer (`@handle/device` or 64-hex); TOFU-pinned automatically when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    /// Optional flag advertising this persistent IPv4 loopback TCP connect (`127.0.0.1:<1024..=65535>`)
+    /// as a Browser Exit in the Chrome/Firefox browser extension (`D-131`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub browser_exit: bool,
 }
 
 /// Sniffs leading BOM bytes before UTF-8 decoding (`@shepherd` `#6203`):

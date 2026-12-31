@@ -1,8 +1,9 @@
-import { STORAGE_KEYS } from "./constants.js";
+import { OPTIONAL_PRIVACY_PERMISSION, STORAGE_KEYS } from "./constants.js";
 import {
   computeEffectiveRoutes,
   isValidV2Zone,
   maybeAutoEnableSolePen,
+  normalizeActiveExitPref,
   normalizeHost,
   sanitizeNativeSnapshot,
   shouldWarnMultiPenPrePsl,
@@ -51,15 +52,17 @@ export async function loadPrefs(storageLocal, { includeOSProxy = false } = {}) {
     ? [
         STORAGE_KEYS.paused,
         STORAGE_KEYS.enabledZones,
+        STORAGE_KEYS.activeExit,
         STORAGE_KEYS.allowOSProxyOverride,
         STORAGE_KEYS.lastKnownOSProxyConflict,
         STORAGE_KEYS.lastKnownOSProxyKind,
       ]
-    : [STORAGE_KEYS.paused, STORAGE_KEYS.enabledZones];
+    : [STORAGE_KEYS.paused, STORAGE_KEYS.enabledZones, STORAGE_KEYS.activeExit];
   const stored = await storageLocal.get(keys);
   const prefs = {
     paused: Boolean(stored[STORAGE_KEYS.paused]),
     enabledZones: stored[STORAGE_KEYS.enabledZones],
+    activeExit: normalizeActiveExitPref(stored[STORAGE_KEYS.activeExit]),
   };
   if (includeOSProxy) {
     prefs.allowOSProxyOverride = Boolean(stored[STORAGE_KEYS.allowOSProxyOverride]);
@@ -70,6 +73,47 @@ export async function loadPrefs(storageLocal, { includeOSProxy = false } = {}) {
         : "";
   }
   return prefs;
+}
+
+// Synchronizes browser.privacy.network.webRTCIPHandlingPolicy when the optional
+// "privacy" permission is granted and this extension can control the setting.
+// Never throws or clobbers organization policy or another extension's setting.
+export async function syncWebRtcPrivacyPolicy(api, shouldProtect) {
+  const policyApi = api?.privacy?.network?.webRTCIPHandlingPolicy;
+  const permsApi = api?.permissions;
+  if (
+    !policyApi ||
+    typeof policyApi.get !== "function" ||
+    typeof policyApi.set !== "function" ||
+    typeof policyApi.clear !== "function" ||
+    !permsApi ||
+    typeof permsApi.contains !== "function"
+  ) {
+    return { webrtcProtected: false };
+  }
+  try {
+    const hasPrivacy = await permsApi.contains({
+      permissions: [OPTIONAL_PRIVACY_PERMISSION],
+    });
+    if (!hasPrivacy) {
+      return { webrtcProtected: false };
+    }
+    const cur = await policyApi.get({});
+    const loc = cur && cur.levelOfControl;
+    if (shouldProtect) {
+      if (loc === "controllable_by_this_extension" || loc === "controlled_by_this_extension") {
+        await policyApi.set({ value: "disable_non_proxied_udp" });
+        return { webrtcProtected: true };
+      }
+      return { webrtcProtected: false };
+    }
+    if (loc === "controlled_by_this_extension") {
+      await policyApi.clear({});
+    }
+    return { webrtcProtected: false };
+  } catch (_) {
+    return { webrtcProtected: false };
+  }
 }
 
 export function notifyPopup(runtime, state) {
@@ -165,6 +209,7 @@ export async function reconcileSnapshotRoutes(storageLocal, rawSnapshot, prefs, 
   return {
     snap,
     entries: computed.entries,
+    exits: snap.exits,
     routes: prefs.paused ? {} : computed.routes,
     pslListed,
     multiPenWarning: shouldWarnMultiPenPrePsl(computed.entries, { pslListed }),

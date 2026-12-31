@@ -12,12 +12,13 @@ use hogman_dag::names::ShareLabel;
 use hogman_dag::pobox::{POBOX_APP_DM, POBOX_APP_SHOUT};
 use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519PublicKey, GroupId, HostShareKind, LogOp,
-    StreamProto, normalize_member_handle,
+    StreamProto, normalize_member_handle, validate_directory_display_str,
 };
 
 use crate::native_host::{
-    MAX_DAEMON_IPC_BYTES, MAX_NATIVE_SHARES_PER_PEN, MAX_OUTGOING_NATIVE_FRAME_BYTES,
-    NativeHostSnapshot, NativePenEntry, NativeShareEntry,
+    MAX_DAEMON_IPC_BYTES, MAX_NATIVE_EXITS_TOTAL, MAX_NATIVE_SHARES_PER_PEN,
+    MAX_OUTGOING_NATIVE_FRAME_BYTES, NativeExitEntry, NativeHostSnapshot, NativePenEntry,
+    NativeShareEntry,
 };
 use crate::ops::{self, collect_expiring_cert_grants};
 use crate::ops::pobox::parse_msg_id_hex;
@@ -25,6 +26,8 @@ use crate::state::{
     ClientStore, EnvelopeLane, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus,
     PendingNotice, PoboxEnvelopeStore, ValidatedAuthorityCache, open_owner_vault_readonly,
 };
+
+use super::connects::LiveBrowserExitStatus;
 
 /// Read-only dashboard snapshot of live pen state and membership.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,13 +898,12 @@ struct NativePenShares {
     share_count: u32,
 }
 
-fn build_native_shares_for_pen(
-    store: &ClientStore,
+fn build_native_shares_for_pen_with_authority(
+    authority: Option<&AuthorityState>,
     rec: &PenClientRecord,
     now_unix: i64,
-    authority_cache: Option<&ValidatedAuthorityCache>,
 ) -> NativePenShares {
-    let Some(state) = load_verified_authority_readonly(store, rec, authority_cache) else {
+    let Some(state) = authority else {
         return NativePenShares {
             shares: Vec::new(),
             shares_omitted: false,
@@ -910,7 +912,7 @@ fn build_native_shares_for_pen(
     };
     let mut shares = Vec::new();
     let mut seen_urls = HashSet::new();
-    for route in ops::resolve_effective_pen_shares(&state, rec, now_unix) {
+    for route in ops::resolve_effective_pen_shares(state, rec, now_unix) {
         // Only emit shares whose verified SignedHostShares metadata explicitly confirms an
         // HTTP(S) kind (`Web` or `Folder`). Shares with missing/invalid host metadata or
         // `Game`/`Stream` kinds fail closed and are excluded from the browser extension snapshot.
@@ -957,6 +959,44 @@ fn build_native_shares_for_pen(
     }
 }
 
+/// Resolves a verified `"@<handle>/<device>"` display string strictly from the pen's
+/// verified Layer-0 `AuthorityState` membership and GMK-decrypted `DirectorySnapshot`.
+/// Never falls back to any self-asserted string; returns `None` when unresolved, offline,
+/// or failing strict `validate_directory_display_str`.
+fn resolve_verified_exit_provider(
+    authority: Option<&AuthorityState>,
+    rec: &PenClientRecord,
+    host_pk: &Ed25519PublicKey,
+) -> (bool, Option<String>) {
+    let Some(state) = authority else {
+        return (false, None);
+    };
+    if state.is_frozen() || state.is_pending_delete() {
+        return (false, None);
+    }
+    if !state.active_devices().contains_key(host_pk)
+        || state.revoked_pubkeys().contains(host_pk)
+        || !state.is_host_active(host_pk)
+    {
+        return (false, None);
+    }
+    let provider = rec
+        .directory
+        .as_ref()
+        .and_then(|dir| dir.members.get(host_pk))
+        .and_then(|profile| {
+            let handle = normalize_member_handle(&profile.handle).ok()?;
+            let device = profile.device_name.trim();
+            if device.is_empty() {
+                return None;
+            }
+            let candidate = format!("@{handle}/{device}");
+            validate_directory_display_str("exit.provider", &candidate).ok()?;
+            Some(candidate)
+        });
+    (true, provider)
+}
+
 /// Builds a strictly read-only V2 [`NativeHostSnapshot`] for Chrome/Firefox Native Messaging.
 ///
 /// Active running pens expose their ephemeral loopback `port` (`1024..=65535`) with `up: true`,
@@ -967,7 +1007,7 @@ pub fn build_native_host_snapshot(
     store: &ClientStore,
     active_ports: &HashMap<GroupId, u16>,
 ) -> NativeHostSnapshot {
-    build_native_host_snapshot_with_cache(store, active_ports, None)
+    build_native_host_snapshot_with_cache_and_exits(store, active_ports, &HashMap::new(), None)
 }
 
 /// Daemon variant of [`build_native_host_snapshot`] sharing an optional
@@ -977,6 +1017,22 @@ pub(crate) fn build_native_host_snapshot_with_cache(
     active_ports: &HashMap<GroupId, u16>,
     authority_cache: Option<&ValidatedAuthorityCache>,
 ) -> NativeHostSnapshot {
+    build_native_host_snapshot_with_cache_and_exits(
+        store,
+        active_ports,
+        &HashMap::new(),
+        authority_cache,
+    )
+}
+
+/// Daemon variant of [`build_native_host_snapshot`] sharing live `ConnectSupervisor` browser
+/// exit readiness and an optional [`ValidatedAuthorityCache`].
+pub(crate) fn build_native_host_snapshot_with_cache_and_exits(
+    store: &ClientStore,
+    active_ports: &HashMap<GroupId, u16>,
+    active_browser_exits: &HashMap<GroupId, Vec<LiveBrowserExitStatus>>,
+    authority_cache: Option<&ValidatedAuthorityCache>,
+) -> NativeHostSnapshot {
     let mut records: Vec<&PenClientRecord> = store.list_pens();
     records.sort_by(|a, b| {
         a.pen_slug
@@ -984,8 +1040,20 @@ pub(crate) fn build_native_host_snapshot_with_cache(
             .then_with(|| a.group_id.cmp(&b.group_id))
     });
 
+    // Fail closed on colliding active pen slugs so duplicate `(pen, name)` exit entries
+    // can never ambiguously alias across two pens or fail `NativeHostSnapshot::validate()`.
+    let mut active_slug_counts: HashMap<&str, usize> = HashMap::new();
+    for rec in &records {
+        if matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq > 0 {
+            *active_slug_counts.entry(rec.pen_slug.as_str()).or_insert(0) += 1;
+        }
+    }
+
     let now_unix = ops::unix_now_secs();
     let mut entries = Vec::with_capacity(records.len());
+    let mut exits = Vec::new();
+    let mut seen_exits: HashSet<(String, String)> = HashSet::new();
+
     for rec in records {
         let is_quarantined_or_frozen = matches!(
             rec.status,
@@ -1009,17 +1077,54 @@ pub(crate) fn build_native_host_snapshot_with_cache(
         {
             entry.quarantined = quarantined;
             if up && !quarantined {
+                let authority = load_verified_authority_readonly(store, rec, authority_cache);
                 let pen_shares =
-                    build_native_shares_for_pen(store, rec, now_unix, authority_cache);
+                    build_native_shares_for_pen_with_authority(authority.as_deref(), rec, now_unix);
                 entry.shares = pen_shares.shares;
                 entry.shares_omitted = pen_shares.shares_omitted;
                 entry.share_count = pen_shares.share_count;
+
+                let slug_unique = active_slug_counts
+                    .get(rec.pen_slug.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    == 1;
+                if slug_unique
+                    && let Some(pen_exits) = active_browser_exits.get(&rec.group_id)
+                {
+                    for live in pen_exits {
+                        if exits.len() >= MAX_NATIVE_EXITS_TOTAL {
+                            break;
+                        }
+                        let (host_verified, provider) = match live.resolved_host_pubkey {
+                            Some(ref host_pk) => {
+                                resolve_verified_exit_provider(authority.as_deref(), rec, host_pk)
+                            }
+                            None => (false, None),
+                        };
+                        let candidate = NativeExitEntry {
+                            pen: rec.pen_slug.clone(),
+                            name: live.name.clone(),
+                            service: live.service.clone(),
+                            provider,
+                            port: live.port,
+                            up: live.up && host_verified,
+                        };
+                        if candidate.validate().is_ok()
+                            && seen_exits.insert((candidate.pen.clone(), candidate.name.clone()))
+                        {
+                            exits.push(candidate);
+                        }
+                    }
+                }
             }
             entries.push(entry);
         }
     }
 
+    exits.sort_by(|a, b| a.pen.cmp(&b.pen).then_with(|| a.name.cmp(&b.name)));
     let mut snap = NativeHostSnapshot::v2(entries);
+    snap.exits = exits;
     snap.omit_shares_to_fit(MAX_DAEMON_IPC_BYTES.min(MAX_OUTGOING_NATIVE_FRAME_BYTES));
     snap
 }

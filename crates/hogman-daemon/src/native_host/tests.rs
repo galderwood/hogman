@@ -827,3 +827,138 @@ fn native_share_entry_validation_serialization_and_whole_pen_omission() {
         assert_eq!(entry.shares.len(), 4);
     }
 }
+
+#[test]
+fn d131_native_exit_entry_validation_serialization_and_omit_shares_preservation() {
+    use super::{MAX_NATIVE_EXITS_TOTAL, NativeExitEntry};
+
+    // 1. Valid exits serialize cleanly; empty exits omitted; legacy JSON without exits deserializes.
+    let pen = NativePenEntry::new("home-pen", "p.hogpen.network", 54321, true).unwrap();
+    let exit_with_provider = NativeExitEntry {
+        pen: "home-pen".to_owned(),
+        name: "home-exit".to_owned(),
+        service: "home-exit".to_owned(),
+        provider: Some("@alice/home-mini".to_owned()),
+        port: 1080,
+        up: true,
+    };
+    let exit_no_provider = NativeExitEntry {
+        pen: "home-pen".to_owned(),
+        name: "backup-exit".to_owned(),
+        service: "socks5".to_owned(),
+        provider: None,
+        port: 1081,
+        up: false,
+    };
+    let mut snap = NativeHostSnapshot::v2(vec![pen.clone()]);
+    assert!(!serde_json::to_string(&snap).unwrap().contains("\"exits\""));
+
+    snap.exits = vec![exit_with_provider.clone(), exit_no_provider.clone()];
+    snap.validate().expect("valid exits snapshot");
+    let json = serde_json::to_string(&snap).unwrap();
+    assert!(json.contains("\"exits\""));
+    assert!(json.contains("\"@alice/home-mini\""));
+    let decoded: NativeHostSnapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, snap);
+
+    let legacy = r#"{"ok":true,"version":"2","pens":[{"pen":"home-pen","apex":"p.hogpen.network","port":54321,"up":true}]}"#;
+    let legacy_decoded: NativeHostSnapshot = serde_json::from_str(legacy).unwrap();
+    assert!(legacy_decoded.exits.is_empty());
+
+    // 2. Reject invalid pen/name/service slugs, port < 1024, bad provider strings, duplicates, >64 exits.
+    let bad_exits = vec![
+        NativeExitEntry {
+            pen: "bad--pen".to_owned(),
+            ..exit_with_provider.clone()
+        },
+        NativeExitEntry {
+            name: "ab".to_owned(),
+            ..exit_with_provider.clone()
+        },
+        NativeExitEntry {
+            service: "BAD".to_owned(),
+            ..exit_with_provider.clone()
+        },
+        NativeExitEntry {
+            port: 1023,
+            ..exit_with_provider.clone()
+        },
+        NativeExitEntry {
+            port: 0,
+            ..exit_with_provider.clone()
+        },
+        NativeExitEntry {
+            provider: Some("   ".to_owned()),
+            ..exit_with_provider.clone()
+        },
+        NativeExitEntry {
+            provider: Some("@alice/\u{202E}spoof".to_owned()),
+            ..exit_with_provider.clone()
+        },
+        NativeExitEntry {
+            provider: Some("@".to_owned() + &"a".repeat(64)),
+            ..exit_with_provider.clone()
+        },
+    ];
+    for bad in bad_exits {
+        let mut s = NativeHostSnapshot::v2(vec![pen.clone()]);
+        s.exits = vec![bad.clone()];
+        assert!(
+            matches!(s.validate(), Err(NativeHostError::InvalidSnapshot(_))),
+            "expected validation failure for {bad:?}"
+        );
+    }
+
+    let mut dup_snap = NativeHostSnapshot::v2(vec![pen.clone()]);
+    dup_snap.exits = vec![exit_with_provider.clone(), exit_with_provider.clone()];
+    assert!(matches!(
+        dup_snap.validate(),
+        Err(NativeHostError::InvalidSnapshot(_))
+    ));
+
+    let mut overcap_snap = NativeHostSnapshot::v2(vec![pen]);
+    overcap_snap.exits = (0..=MAX_NATIVE_EXITS_TOTAL)
+        .map(|i| NativeExitEntry {
+            pen: "home-pen".to_owned(),
+            name: format!("exit-{i:02}"),
+            service: "home-exit".to_owned(),
+            provider: None,
+            port: 1080 + i as u16,
+            up: true,
+        })
+        .collect();
+    assert!(matches!(
+        overcap_snap.validate(),
+        Err(NativeHostError::InvalidSnapshot(_))
+    ));
+
+    // 3. omit_shares_to_fit MUST preserve all exits intact while omitting whole-pen shares!
+    let mut many_pens = Vec::new();
+    for p in 0..60usize {
+        let slug = format!("pen{p:03}");
+        let mut entry =
+            NativePenEntry::new(&slug, "p.hogpen.network", 50000 + p as u16, true).unwrap();
+        for s in 0..MAX_NATIVE_SHARES_PER_PEN {
+            entry.shares.push(
+                NativeShareEntry::new(
+                    format!("app{s:03}"),
+                    format!("Service {p:03}-{s:03} Dashboard"),
+                    &slug,
+                    "p.hogpen.network",
+                )
+                .unwrap(),
+            );
+        }
+        entry.share_count = MAX_NATIVE_SHARES_PER_PEN as u32;
+        many_pens.push(entry);
+    }
+    let mut big = NativeHostSnapshot::v2(many_pens);
+    big.exits = vec![exit_with_provider.clone(), exit_no_provider.clone()];
+    big.omit_shares_to_fit(MAX_DAEMON_IPC_BYTES);
+    big.validate().expect("fitted snapshot with exits is valid");
+    assert_eq!(
+        big.exits,
+        vec![exit_with_provider, exit_no_provider],
+        "omit_shares_to_fit must never drop or alter exits[]"
+    );
+}

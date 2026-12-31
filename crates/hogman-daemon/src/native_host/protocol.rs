@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use hogman_dag::names::{ShareLabel, validate_pen_apex, validate_pen_slug, validate_share_slug};
 use hogman_dag::validate_directory_display_str;
+use hogman_net::stream::validate_stream_service_slug;
 
 use super::{
     MAX_INCOMING_NATIVE_FRAME_BYTES, MAX_OUTGOING_NATIVE_FRAME_BYTES, NATIVE_HOST_PROTOCOL_VERSION,
@@ -29,6 +30,52 @@ const NATIVE_FRAME_CHANNEL_CAPACITY: usize = 16;
 /// [`NativeHostSnapshot`]. Keeps snapshots comfortably within both local daemon IPC
 /// (`256 KiB`) and Chrome Native Messaging (`1 MiB`) frame budgets.
 pub const MAX_NATIVE_SHARES_PER_PEN: usize = 64;
+
+/// Maximum total number of read-only Browser Exit entries included across all pens in a single
+/// [`NativeHostSnapshot`] (matches `MAX_PERSISTENT_CONNECTS_TOTAL`).
+pub const MAX_NATIVE_EXITS_TOTAL: usize = 64;
+
+/// One verified read-only Browser Exit entry exposed to the Chrome/Firefox browser extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeExitEntry {
+    pub pen: String,
+    pub name: String,
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub port: u16,
+    pub up: bool,
+}
+
+impl NativeExitEntry {
+    /// Validates this Browser Exit entry's slugs, loopback port (`>= 1024`), and optional
+    /// verified Layer-0 provider display string (`@<handle>/<device>`).
+    pub fn validate(&self) -> Result<(), NativeHostError> {
+        validate_pen_slug(&self.pen)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        validate_stream_service_slug(&self.name)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        validate_stream_service_slug(&self.service)
+            .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        if self.port < 1024 {
+            return Err(NativeHostError::InvalidSnapshot(format!(
+                "exit {}/{} port {} must be >= 1024",
+                self.pen, self.name, self.port
+            )));
+        }
+        if let Some(ref provider) = self.provider {
+            if provider.trim().is_empty() {
+                return Err(NativeHostError::InvalidSnapshot(format!(
+                    "exit {}/{} provider must not be empty",
+                    self.pen, self.name
+                )));
+            }
+            validate_directory_display_str("exit.provider", provider)
+                .map_err(|e| NativeHostError::InvalidSnapshot(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
 
 /// One verified read-only HTTP(S) share entry exposed to the Chrome/Firefox browser extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +214,8 @@ pub struct NativeHostSnapshot {
     pub ok: bool,
     pub version: String,
     pub pens: Vec<NativePenEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exits: Vec<NativeExitEntry>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub psl_listed: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -182,13 +231,14 @@ impl NativeHostSnapshot {
             ok: true,
             version: NATIVE_HOST_PROTOCOL_VERSION.to_string(),
             pens,
+            exits: Vec::new(),
             psl_listed: false,
             os_proxy_conflict: false,
             os_proxy_kind: String::new(),
         }
     }
 
-    /// Sanitizes and validates every pen entry and share entry in this snapshot.
+    /// Sanitizes and validates every pen entry, share entry, and browser exit entry in this snapshot.
     pub fn validate(&self) -> Result<(), NativeHostError> {
         for entry in &self.pens {
             validate_pen_slug(&entry.pen)
@@ -234,6 +284,23 @@ impl NativeHostSnapshot {
                         entry.pen, share.url
                     )));
                 }
+            }
+        }
+        if self.exits.len() > MAX_NATIVE_EXITS_TOTAL {
+            return Err(NativeHostError::InvalidSnapshot(format!(
+                "snapshot exposes {} browser exits, exceeding maximum {}",
+                self.exits.len(),
+                MAX_NATIVE_EXITS_TOTAL
+            )));
+        }
+        let mut seen_exits = HashSet::with_capacity(self.exits.len());
+        for exit in &self.exits {
+            exit.validate()?;
+            if !seen_exits.insert((exit.pen.as_str(), exit.name.as_str())) {
+                return Err(NativeHostError::InvalidSnapshot(format!(
+                    "snapshot contains duplicate browser exit {}/{}",
+                    exit.pen, exit.name
+                )));
             }
         }
         Ok(())

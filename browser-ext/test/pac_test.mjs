@@ -10,12 +10,17 @@ import {
   buildPACScript,
   computeEffectiveRoutes,
   isKnownPenHost,
+  isLoopbackHost,
+  isValidExitSlug,
+  isValidExitTarget,
   isValidV2EphemeralPort,
   isValidV2PenSlug,
   isValidV2ShareLabel,
   isValidV2Zone,
   matchV2FlattenedHost,
   maybeAutoEnableSolePen,
+  normalizeActiveExitPref,
+  resolveActiveExitState,
   resolveFirefoxProxy,
   sanitizeNativeShares,
   sanitizeNativeSnapshot,
@@ -673,4 +678,171 @@ test("maybeAutoEnableSolePen auto-enables a sole active pen on a fresh profile a
     assert.equal(p.port, 0);
     assert.equal(p.up, false);
   }
+});
+
+test("fail-closed sentinel uses 0.0.0.0:1 and Browser Exit validators, sanitizer, resolver, and PAC precedence work strictly fail-closed", () => {
+  assert.equal(FAIL_CLOSED_PROXY, "PROXY 0.0.0.0:1");
+  assert.deepEqual(FAIL_CLOSED_FIREFOX, { type: "http", host: "0.0.0.0", port: 1 });
+
+  // Exit slug and target validators.
+  assert.equal(isValidExitSlug("home-exit"), true);
+  assert.equal(isValidExitSlug("abc"), true);
+  assert.equal(isValidExitSlug("a".repeat(32)), true);
+  assert.equal(isValidExitSlug("ab"), false);
+  assert.equal(isValidExitSlug("a".repeat(33)), false);
+  assert.equal(isValidExitSlug("-bad"), false);
+  assert.equal(isValidExitSlug("bad-"), false);
+  assert.equal(isValidExitSlug("BAD"), false);
+
+  assert.equal(isLoopbackHost("localhost"), true);
+  assert.equal(isLoopbackHost("LOCALHOST."), true);
+  assert.equal(isLoopbackHost("app.localhost"), true);
+  assert.equal(isLoopbackHost("127.0.0.1"), true);
+  assert.equal(isLoopbackHost("::1"), true);
+  assert.equal(isLoopbackHost("[::1]"), true);
+  assert.equal(isLoopbackHost(".localhost"), false);
+  assert.equal(isLoopbackHost("localhost.evil.com"), false);
+  assert.equal(isLoopbackHost("127.0.0.1.evil.com"), false);
+  assert.equal(isLoopbackHost("example.com"), false);
+
+  assert.equal(isValidExitTarget("DIRECT"), true);
+  assert.equal(isValidExitTarget(FAIL_CLOSED_PROXY), true);
+  assert.equal(isValidExitTarget("SOCKS5 127.0.0.1:1080"), true);
+  assert.equal(isValidExitTarget("SOCKS5 127.0.0.1:65535"), true);
+  assert.equal(isValidExitTarget("SOCKS5 127.0.0.1:1023"), false);
+  assert.equal(isValidExitTarget("SOCKS5 127.0.0.1:1080; DIRECT"), false);
+  assert.equal(isValidExitTarget("PROXY 127.0.0.1:1080"), false);
+  assert.equal(isValidExitTarget("SOCKS5 192.0.2.1:1080"), false);
+
+  assert.deepEqual(normalizeActiveExitPref({ pen: "Home-Pen", name: "Home-Exit" }), {
+    pen: "home-pen",
+    name: "home-exit",
+  });
+  assert.equal(normalizeActiveExitPref({ pen: "bad--pen", name: "exit" }), null);
+  assert.equal(normalizeActiveExitPref({ pen: "home-pen", name: "x" }), null);
+  assert.equal(normalizeActiveExitPref(null), null);
+
+  // sanitizeNativeSnapshot exits[] validation, provider sanitization, dedupe, and quarantined override.
+  const snap = sanitizeNativeSnapshot({
+    ok: true,
+    version: "2",
+    pens: [
+      { pen: "home-pen", apex: "p.hogpen.network", port: 54321, up: true },
+      { pen: "quar-pen", apex: "p.hogpen.network", port: 54322, up: true, quarantined: true },
+    ],
+    exits: [
+      {
+        pen: "home-pen",
+        name: "home-exit",
+        service: "home-exit",
+        provider: " @alice/home-mini ",
+        port: 1080,
+        up: true,
+      },
+      // Duplicate (pen, name) dropped.
+      {
+        pen: "home-pen",
+        name: "home-exit",
+        service: "dup-svc",
+        port: 1081,
+        up: true,
+      },
+      // BiDi/control chars in provider dropped (entry kept with empty provider).
+      {
+        pen: "home-pen",
+        name: "alpha-exit",
+        service: "alpha-exit",
+        provider: "@bob/\u202Eevil",
+        port: 1082,
+        up: true,
+      },
+      // Over-long provider (>64 chars) dropped.
+      {
+        pen: "home-pen",
+        name: "long-prov",
+        service: "long-prov",
+        provider: "@" + "a".repeat(64),
+        port: 1083,
+        up: true,
+      },
+      // Quarantined pen forces up: false!
+      {
+        pen: "quar-pen",
+        name: "quar-exit",
+        service: "quar-exit",
+        provider: "@eve/box",
+        port: 1084,
+        up: true,
+      },
+      // Invalid port (<1024), invalid slug, non-object dropped.
+      { pen: "home-pen", name: "lowport", service: "lowport", port: 1023, up: true },
+      { pen: "bad--pen", name: "home-exit", service: "home-exit", port: 1085, up: true },
+      { pen: "home-pen", name: "x", service: "home-exit", port: 1086, up: true },
+    ],
+  });
+  assert.deepEqual(snap.exits, [
+    { pen: "home-pen", name: "alpha-exit", service: "alpha-exit", provider: "", port: 1082, up: true },
+    { pen: "home-pen", name: "home-exit", service: "home-exit", provider: "@alice/home-mini", port: 1080, up: true },
+    { pen: "home-pen", name: "long-prov", service: "long-prov", provider: "", port: 1083, up: true },
+    { pen: "quar-pen", name: "quar-exit", service: "quar-exit", provider: "@eve/box", port: 1084, up: false },
+  ]);
+
+  // resolveActiveExitState checks.
+  assert.deepEqual(resolveActiveExitState(snap.exits, null, true), {
+    active: false,
+    status: "off",
+    target: "DIRECT",
+    firefoxProxy: { type: "direct" },
+    entry: null,
+  });
+  const activeRes = resolveActiveExitState(snap.exits, { pen: "home-pen", name: "home-exit" }, true);
+  assert.equal(activeRes.status, "active");
+  assert.equal(activeRes.target, "SOCKS5 127.0.0.1:1080");
+  assert.deepEqual(activeRes.firefoxProxy, {
+    type: "socks",
+    host: "127.0.0.1",
+    port: 1080,
+    proxyDNS: true,
+  });
+  // Disconnected fails closed.
+  const discRes = resolveActiveExitState(snap.exits, { pen: "home-pen", name: "home-exit" }, false);
+  assert.equal(discRes.status, "offline");
+  assert.equal(discRes.target, FAIL_CLOSED_PROXY);
+  assert.deepEqual(discRes.firefoxProxy, FAIL_CLOSED_FIREFOX);
+  // Quarantined pen (up: false) fails closed.
+  const quarRes = resolveActiveExitState(snap.exits, { pen: "quar-pen", name: "quar-exit" }, true);
+  assert.equal(quarRes.status, "offline");
+  assert.equal(quarRes.target, FAIL_CLOSED_PROXY);
+  // Removed exit fails closed.
+  const goneRes = resolveActiveExitState(snap.exits, { pen: "home-pen", name: "missing" }, true);
+  assert.equal(goneRes.status, "offline");
+  assert.equal(goneRes.target, FAIL_CLOSED_PROXY);
+
+  // buildPACScript precedence: *.p.hogpen.network > loopback DIRECT > EXIT_TARGET.
+  const routes = { "home-pen.p.hogpen.network": "PROXY 127.0.0.1:54321" };
+  const exitPac = buildPACScript(routes, "SOCKS5 127.0.0.1:1080");
+  assert.ok(!exitPac.includes("; DIRECT"));
+  const findExit = evalPAC(exitPac);
+  assert.equal(
+    findExit("https://app--home-pen.p.hogpen.network/", "app--home-pen.p.hogpen.network"),
+    "PROXY 127.0.0.1:54321",
+  );
+  assert.equal(
+    findExit("https://unknown--other.p.hogpen.network/", "unknown--other.p.hogpen.network"),
+    FAIL_CLOSED_PROXY,
+  );
+  assert.equal(findExit("http://localhost:3000/", "localhost"), "DIRECT");
+  assert.equal(findExit("http://dev.localhost:3000/", "dev.localhost"), "DIRECT");
+  assert.equal(findExit("http://127.0.0.1:8080/", "127.0.0.1"), "DIRECT");
+  assert.equal(findExit("http://[::1]:8080/", "[::1]"), "DIRECT");
+  assert.equal(findExit("http://[::1]:8080/", "::1"), "DIRECT");
+  assert.equal(findExit("https://example.com/", "example.com"), "SOCKS5 127.0.0.1:1080");
+  assert.equal(findExit("https://localhost.evil.com/", "localhost.evil.com"), "SOCKS5 127.0.0.1:1080");
+
+  // Invalid exit target injected into buildPACScript MUST fail closed (never DIRECT).
+  const badExitPac = buildPACScript(routes, "SOCKS5 127.0.0.1:1080; DIRECT");
+  assert.ok(!badExitPac.includes("; DIRECT"));
+  const findBad = evalPAC(badExitPac);
+  assert.equal(findBad("https://example.com/", "example.com"), FAIL_CLOSED_PROXY);
+  assert.equal(findBad("http://localhost:3000/", "localhost"), "DIRECT");
 });

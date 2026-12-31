@@ -9,8 +9,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -106,6 +107,10 @@ impl Default for LocalConnectsFile {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A single persistent connect specification in [`LocalConnectsFile`].
 ///
 /// Transport protocol (`StreamProto` over unified `ALPN_STREAM`), HTTP-identity framing, and direct-only vs
@@ -130,6 +135,10 @@ pub struct LocalConnectSpec {
     /// Exactly one of `bind_tcp` or `bind_unix` must be `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_unix: Option<String>,
+    /// Optional flag advertising this persistent IPv4 loopback TCP connect (`127.0.0.1:<1024..=65535>`)
+    /// as a standard SOCKS5 Browser Exit in read-only `hogman native-host` snapshots (`D-131`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub browser_exit: bool,
 }
 
 /// Typed bind target extracted from a validated [`LocalConnectSpec`].
@@ -156,6 +165,7 @@ pub struct ValidatedConnectSpec {
     pub peer_id: Option<Ed25519PublicKey>,
     pub peer_id_hex: Option<String>,
     pub bind: ConnectBindTarget,
+    pub browser_exit: bool,
 }
 
 impl LocalConnectSpec {
@@ -172,6 +182,7 @@ impl LocalConnectSpec {
             peer_id: peer_id.map(|p| p.trim().to_ascii_lowercase()),
             bind_tcp: Some(bind_tcp),
             bind_unix: None,
+            browser_exit: false,
         }
     }
 
@@ -188,7 +199,14 @@ impl LocalConnectSpec {
             peer_id: peer_id.map(|p| p.trim().to_ascii_lowercase()),
             bind_tcp: None,
             bind_unix: Some(bind_unix.into()),
+            browser_exit: false,
         }
+    }
+
+    /// Sets the `browser_exit` flag on this connect specification.
+    pub fn with_browser_exit(mut self, browser_exit: bool) -> Self {
+        self.browser_exit = browser_exit;
+        self
     }
 
     /// Validates this connect specification against slug grammar, optional exact 64-hex non-self
@@ -296,12 +314,26 @@ impl LocalConnectSpec {
             }
         };
 
+        if self.browser_exit {
+            match (&self.bind_tcp, &self.bind_unix) {
+                (Some(SocketAddr::V4(v4)), None)
+                    if *v4.ip() == Ipv4Addr::LOCALHOST && v4.port() >= 1024 => {}
+                _ => {
+                    bail!(
+                        "connect {:?} with browser_exit = true requires an IPv4 loopback bind_tcp 127.0.0.1:<1024..=65535> (IPv6 [::1], Unix sockets, and ports < 1024 are rejected)",
+                        name
+                    );
+                }
+            }
+        }
+
         Ok(ValidatedConnectSpec {
             name,
             service,
             peer_id,
             peer_id_hex,
             bind,
+            browser_exit: self.browser_exit,
         })
     }
 }
@@ -647,6 +679,17 @@ struct ManagedConnectHandle {
     task: JoinHandle<()>,
 }
 
+/// Live read-only projection of one `browser_exit = true` persistent connect
+/// managed by [`ConnectSupervisor`] for [`crate::native_host::NativeHostSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveBrowserExitStatus {
+    pub name: String,
+    pub service: String,
+    pub port: u16,
+    pub up: bool,
+    pub resolved_host_pubkey: Option<Ed25519PublicKey>,
+}
+
 /// Per-pen lazy-connect persistent unified supervisor (unified `ALPN_STREAM` for TCP via
 /// [`PenStreamPool`] + [`LocalBindForwarder`], and dedicated Direct-Only UDP/TCP+UDP via
 /// [`StreamUdpTunnel`], `RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023` C5).
@@ -664,6 +707,7 @@ pub(super) struct ConnectSupervisor {
     allow_insecure_http: bool,
     timings: ConnectSupervisorTimings,
     entries: Arc<DashMap<String, ConnectListEntry>>,
+    browser_exits: Arc<DashMap<String, LiveBrowserExitStatus>>,
     managed: Mutex<HashMap<String, ManagedConnectHandle>>,
 }
 
@@ -696,6 +740,7 @@ impl ConnectSupervisor {
             allow_insecure_http,
             timings: ConnectSupervisorTimings::default(),
             entries: Arc::new(DashMap::new()),
+            browser_exits: Arc::new(DashMap::new()),
             managed: Mutex::new(HashMap::new()),
         })
     }
@@ -704,6 +749,17 @@ impl ConnectSupervisor {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn list_connects(&self) -> Vec<ConnectListEntry> {
         let mut out: Vec<ConnectListEntry> = self.entries.iter().map(|e| e.value().clone()).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Returns a deterministic snapshot of all `browser_exit = true` connects managed for this pen.
+    pub(super) fn live_browser_exits(&self) -> Vec<LiveBrowserExitStatus> {
+        let mut out: Vec<LiveBrowserExitStatus> = self
+            .browser_exits
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
@@ -781,9 +837,13 @@ impl ConnectSupervisor {
             .map(|(name, _)| name.clone())
             .collect();
 
+        let mut exit_topology_changed = false;
         let mut stopped_handles = Vec::with_capacity(to_stop_names.len());
         for name in to_stop_names {
             if let Some(handle) = managed.remove(&name) {
+                if handle.spec.browser_exit {
+                    exit_topology_changed = true;
+                }
                 *handle.stop_reason.lock().expect("stop_reason poisoned") = Some("removed");
                 handle.cancel.cancel();
                 stopped_handles.push((name, handle));
@@ -798,6 +858,7 @@ impl ConnectSupervisor {
                 let _ = handle.task.await;
             }
             self.entries.remove(&name);
+            self.browser_exits.remove(&name);
         }
 
         // 2. Spawn newly added or modified connects, awaiting each connect's initial bind/reserve
@@ -845,6 +906,23 @@ impl ConnectSupervisor {
                 direct_only: true,
             };
             self.entries.insert(spec.name.clone(), initial_entry);
+            if spec.browser_exit
+                && let ConnectBindTarget::Tcp(SocketAddr::V4(v4)) = spec.bind
+                && *v4.ip() == Ipv4Addr::LOCALHOST
+                && v4.port() >= 1024
+            {
+                exit_topology_changed = true;
+                self.browser_exits.insert(
+                    spec.name.clone(),
+                    LiveBrowserExitStatus {
+                        name: spec.name.clone(),
+                        service: spec.service.clone(),
+                        port: v4.port(),
+                        up: false,
+                        resolved_host_pubkey: spec.peer_id,
+                    },
+                );
+            }
 
             let task = tokio::spawn(run_managed_connect(ManagedConnectContext {
                 spec: spec.clone(),
@@ -861,6 +939,7 @@ impl ConnectSupervisor {
                 allow_insecure_http: self.allow_insecure_http,
                 timings: self.timings,
                 entries: Arc::clone(&self.entries),
+                browser_exits: Arc::clone(&self.browser_exits),
                 cancel: connect_cancel.clone(),
                 stop_reason: Arc::clone(&stop_reason),
                 _global_slot: global_slot,
@@ -878,6 +957,10 @@ impl ConnectSupervisor {
                     task,
                 },
             );
+        }
+
+        if exit_topology_changed {
+            inner.schedule_native_snapshot_publish();
         }
 
         if global_cap_hit {
@@ -909,7 +992,9 @@ impl ConnectSupervisor {
                 let _ = handle.task.await;
             }
             self.entries.remove(&name);
+            self.browser_exits.remove(&name);
         }
+        self.browser_exits.clear();
     }
 }
 
@@ -929,6 +1014,7 @@ struct ManagedConnectContext {
     allow_insecure_http: bool,
     timings: ConnectSupervisorTimings,
     entries: Arc<DashMap<String, ConnectListEntry>>,
+    browser_exits: Arc<DashMap<String, LiveBrowserExitStatus>>,
     cancel: CancellationToken,
     stop_reason: Arc<std::sync::Mutex<Option<&'static str>>>,
     _global_slot: OwnedSemaphorePermit,
@@ -972,6 +1058,8 @@ struct ConnectSharedState {
     allow_insecure_http: bool,
     timings: ConnectSupervisorTimings,
     entries: Arc<DashMap<String, ConnectListEntry>>,
+    browser_exits: Arc<DashMap<String, LiveBrowserExitStatus>>,
+    local_tcp_bound: AtomicBool,
     streams_cancel: std::sync::Mutex<CancellationToken>,
     last_policy: std::sync::Mutex<Option<(Ed25519PublicKey, bool)>>,
     damper: std::sync::Mutex<ConnectEventDamper>,
@@ -1070,6 +1158,20 @@ impl ConnectSharedState {
                 let policy =
                     self.policy_from_service(svc, relays, route_direct, gossip_cbor, false);
                 drop(tbl);
+                if self.spec.browser_exit {
+                    if policy.proto.allows_udp() {
+                        return ConnectResolution::Denied {
+                            reason: "browser_exit_udp_unsupported",
+                            peer_id_hex: Some(explicit_pk.to_hex()),
+                        };
+                    }
+                    if policy.http_identity {
+                        return ConnectResolution::Denied {
+                            reason: "browser_exit_http_identity_unsupported",
+                            peer_id_hex: Some(explicit_pk.to_hex()),
+                        };
+                    }
+                }
                 if policy.proto.allows_udp()
                     && matches!(self.spec.bind, ConnectBindTarget::Unix(_))
                 {
@@ -1133,6 +1235,20 @@ impl ConnectSharedState {
                 let policy =
                     self.policy_from_service(svc, relays, route_direct, gossip_cbor, false);
                 drop(tbl);
+                if self.spec.browser_exit {
+                    if policy.proto.allows_udp() {
+                        return ConnectResolution::Denied {
+                            reason: "browser_exit_udp_unsupported",
+                            peer_id_hex: Some(pinned_pk.to_hex()),
+                        };
+                    }
+                    if policy.http_identity {
+                        return ConnectResolution::Denied {
+                            reason: "browser_exit_http_identity_unsupported",
+                            peer_id_hex: Some(pinned_pk.to_hex()),
+                        };
+                    }
+                }
                 if policy.proto.allows_udp()
                     && matches!(self.spec.bind, ConnectBindTarget::Unix(_))
                 {
@@ -1187,6 +1303,20 @@ impl ConnectSharedState {
                 let policy =
                     self.policy_from_service(svc, relays, route_direct, gossip_cbor, true);
                 drop(tbl);
+                if self.spec.browser_exit {
+                    if policy.proto.allows_udp() {
+                        return ConnectResolution::Denied {
+                            reason: "browser_exit_udp_unsupported",
+                            peer_id_hex: Some(host_pk.to_hex()),
+                        };
+                    }
+                    if policy.http_identity {
+                        return ConnectResolution::Denied {
+                            reason: "browser_exit_http_identity_unsupported",
+                            peer_id_hex: Some(host_pk.to_hex()),
+                        };
+                    }
+                }
                 if policy.proto.allows_udp()
                     && matches!(self.spec.bind, ConnectBindTarget::Unix(_))
                 {
@@ -1286,11 +1416,53 @@ impl ConnectSharedState {
             .unwrap_or_else(|| "unpinned".to_owned())
     }
 
+    fn sync_browser_exit_status(&self) {
+        if !self.spec.browser_exit {
+            return;
+        }
+        let ConnectBindTarget::Tcp(SocketAddr::V4(v4)) = self.spec.bind else {
+            return;
+        };
+        if *v4.ip() != Ipv4Addr::LOCALHOST || v4.port() < 1024 {
+            return;
+        }
+        let is_bound = self.local_tcp_bound.load(Ordering::Acquire);
+        let entry_state_ok = self
+            .entries
+            .get(&self.spec.name)
+            .is_some_and(|e| !matches!(e.state.as_str(), "bind_error" | "denied" | "stopped"));
+        let (resolution_ok, resolved_host_pubkey) = match self.evaluate_connect_resolution() {
+            ConnectResolution::Ready(p) if !p.proto.allows_udp() && !p.http_identity => {
+                (true, Some(p.host_peer_id))
+            }
+            ConnectResolution::Denied { .. }
+            | ConnectResolution::Unavailable { .. }
+            | ConnectResolution::Ready(_) => (false, self.spec.peer_id),
+        };
+        let next = LiveBrowserExitStatus {
+            name: self.spec.name.clone(),
+            service: self.spec.service.clone(),
+            port: v4.port(),
+            up: is_bound && entry_state_ok && resolution_ok,
+            resolved_host_pubkey,
+        };
+        let changed = self
+            .browser_exits
+            .get(&self.spec.name)
+            .map(|cur| *cur != next)
+            .unwrap_or(true);
+        if changed {
+            self.browser_exits.insert(self.spec.name.clone(), next);
+            self.inner.schedule_native_snapshot_publish();
+        }
+    }
+
     fn set_state(&self, state: &str, reason: Option<&str>) {
         if let Some(mut entry) = self.entries.get_mut(&self.spec.name) {
             entry.state = state.to_owned();
             entry.last_error_reason = reason.map(ToOwned::to_owned);
         }
+        self.sync_browser_exit_status();
 
         let maybe_emit = {
             let mut damper = self.damper.lock().expect("damper poisoned");
@@ -1796,6 +1968,8 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
         allow_insecure_http: ctx.allow_insecure_http,
         timings: ctx.timings,
         entries: Arc::clone(&ctx.entries),
+        browser_exits: Arc::clone(&ctx.browser_exits),
+        local_tcp_bound: AtomicBool::new(false),
         streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
         last_policy: std::sync::Mutex::new(None),
         damper: std::sync::Mutex::new(ConnectEventDamper::new(ctx.timings.event_min_interval)),
@@ -1939,6 +2113,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
 
             match bind_res {
                 Ok(fwd) => {
+                    shared.local_tcp_bound.store(true, Ordering::Release);
                     match shared.evaluate_connect_resolution() {
                         ConnectResolution::Ready(p) => {
                             shared.sync_entry_metadata(&p);
@@ -1951,6 +2126,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
                             shared.set_state("idle", Some(reason));
                         }
                     }
+                    shared.sync_browser_exit_status();
                     if let Some(tx) = ctx.ready_tx.take() {
                         let _ = tx.send(());
                     }
@@ -2025,6 +2201,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
                             if is_denied {
                                 shared.set_state("idle", Some(reason));
                             }
+                            shared.sync_browser_exit_status();
                         }
                         ConnectResolution::Ready(policy) => {
                             shared.sync_entry_metadata(&policy);
@@ -2062,6 +2239,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
                             if was_denied {
                                 shared.set_state("idle", None);
                             }
+                            shared.sync_browser_exit_status();
                         }
                     }
                 }
@@ -2101,6 +2279,8 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
         }
 
         shared.cancel_active_streams();
+        shared.local_tcp_bound.store(false, Ordering::Release);
+        shared.sync_browser_exit_status();
         forwarder.shutdown().await;
 
         if switch_to_udp_mode && !ctx.cancel.is_cancelled() {
@@ -2509,6 +2689,7 @@ mod tests {
                 peer_id: Some(remote_pk),
                 peer_id_hex: Some(remote_pk.to_hex()),
                 bind: ConnectBindTarget::Tcp("127.0.0.1:19434".parse().unwrap()),
+                browser_exit: false,
             },
             pen_slug: "lab".to_owned(),
             group_id: gid,
@@ -2520,6 +2701,8 @@ mod tests {
             allow_insecure_http: true,
             timings: ConnectSupervisorTimings::default(),
             entries: Arc::clone(&entries),
+            browser_exits: Arc::new(DashMap::new()),
+            local_tcp_bound: AtomicBool::new(false),
             streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
             last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::new(Duration::from_millis(10))),
@@ -2655,6 +2838,7 @@ mod tests {
                 peer_id: Some(remote_pk),
                 peer_id_hex: Some(remote_pk.to_hex()),
                 bind: ConnectBindTarget::Tcp("127.0.0.1:19435".parse().unwrap()),
+                browser_exit: false,
             },
             pen_slug: "lab".to_owned(),
             group_id: gid,
@@ -2666,6 +2850,8 @@ mod tests {
             allow_insecure_http: true,
             timings,
             entries: Arc::clone(&entries),
+            browser_exits: Arc::new(DashMap::new()),
+            local_tcp_bound: AtomicBool::new(false),
             streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
             last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::new(Duration::from_millis(10))),
@@ -2752,6 +2938,7 @@ mod tests {
                 peer_id: None,
                 peer_id_hex: None,
                 bind: ConnectBindTarget::Unix(PathBuf::from("/tmp/valh.sock")),
+                browser_exit: false,
             },
             pen_slug: "lab".to_owned(),
             group_id: gid,
@@ -2763,6 +2950,8 @@ mod tests {
             allow_insecure_http: true,
             timings: ConnectSupervisorTimings::default(),
             entries: Arc::new(DashMap::new()),
+            browser_exits: Arc::new(DashMap::new()),
+            local_tcp_bound: AtomicBool::new(false),
             streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
             last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::default()),
@@ -2784,6 +2973,7 @@ mod tests {
                 peer_id: None,
                 peer_id_hex: None,
                 bind: ConnectBindTarget::Tcp("127.0.0.1:2456".parse().unwrap()),
+                browser_exit: false,
             },
             pen_slug: "lab".to_owned(),
             group_id: gid,
@@ -2795,6 +2985,8 @@ mod tests {
             allow_insecure_http: true,
             timings: ConnectSupervisorTimings::default(),
             entries: Arc::new(DashMap::new()),
+            browser_exits: Arc::new(DashMap::new()),
+            local_tcp_bound: AtomicBool::new(false),
             streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
             last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::default()),
@@ -2822,6 +3014,222 @@ mod tests {
                 ..
             }
         ));
+
+        stream_pool.shutdown_all();
+        endpoint.shutdown().await;
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn d131_browser_exit_connect_validation_resolution_and_live_status_fail_closed() {
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+
+        let own_pk = sample_pk();
+        let remote_pk = sample_pk();
+        let dg = DialGuard::new();
+
+        // 1. Valid browser_exit on 127.0.0.1:<1024..=65535> serializes cleanly and omits false.
+        let valid_exit = LocalConnectSpec::tcp(
+            "home-exit",
+            "home-exit",
+            Some(remote_pk.to_hex()),
+            "127.0.0.1:1080".parse().unwrap(),
+        )
+        .with_browser_exit(true);
+        let validated = valid_exit.validate(&own_pk, &dg).unwrap();
+        assert!(validated.browser_exit);
+        let json_true = serde_json::to_string(&valid_exit).unwrap();
+        assert!(json_true.contains("\"browser_exit\":true"));
+        let decoded: LocalConnectSpec = serde_json::from_str(&json_true).unwrap();
+        assert_eq!(decoded, valid_exit);
+
+        let plain_tcp = LocalConnectSpec::tcp(
+            "plain-svc",
+            "api",
+            None,
+            "127.0.0.1:19090".parse().unwrap(),
+        );
+        let json_false = serde_json::to_string(&plain_tcp).unwrap();
+        assert!(!json_false.contains("browser_exit"));
+        // Backwards compatibility: legacy connects.json without `browser_exit` defaults to false.
+        let legacy_decoded: LocalConnectSpec = serde_json::from_str(&json_false).unwrap();
+        assert!(!legacy_decoded.browser_exit);
+
+        // 2. Reject IPv6 [::1], IPv4-mapped IPv6 [::ffff:127.0.0.1], ports < 1024, and Unix sockets!
+        for bad_addr in [
+            "[::1]:1080",
+            "[::ffff:127.0.0.1]:1080",
+            "127.0.0.1:0",
+            "127.0.0.1:80",
+            "127.0.0.1:1023",
+            "127.0.0.2:1080",
+            "192.0.2.1:1080",
+        ] {
+            let bad = LocalConnectSpec::tcp(
+                "bad-exit",
+                "home-exit",
+                Some(remote_pk.to_hex()),
+                bad_addr.parse().unwrap(),
+            )
+            .with_browser_exit(true);
+            assert!(
+                bad.validate(&own_pk, &dg).is_err(),
+                "browser_exit on {bad_addr} must fail closed"
+            );
+        }
+        let bad_unix = LocalConnectSpec::unix(
+            "unix-exit",
+            "home-exit",
+            Some(remote_pk.to_hex()),
+            "/tmp/exit.sock",
+        )
+        .with_browser_exit(true);
+        assert!(bad_unix.validate(&own_pk, &dg).is_err());
+
+        // 3. Runtime resolution & LiveBrowserExitStatus fail closed on UDP, http_identity,
+        //    unbind, and peer revocation.
+        hogman_net::ensure_crypto_provider();
+        let gid = GroupId::generate().unwrap();
+        let local_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = Ed25519SecretKey::generate().unwrap().public_key();
+
+        let mut ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *local_sk.as_bytes(), Vec::new());
+        ep_cfg.allow_relay_disabled = true;
+        ep_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-conn-exit-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let inner = DaemonInner::new_for_test(state_dir.clone());
+
+        let mut table = LivePenRouteTable::default();
+        table.active_members.insert(host_pk);
+        table.active_hosts.insert(host_pk);
+        table.resolved_connect_services.push(ResolvedConnectService {
+            slug: "home-exit".to_owned(),
+            host_peer_id: host_pk,
+            host_handle: Some("alice".to_owned()),
+            host_device_name: Some("home-mini".to_owned()),
+            proto: StreamProto::Tcp,
+            default_port: None,
+            http_identity: false,
+            direct_only: false,
+            local_owned: false,
+        });
+        let routes = Arc::new(RwLock::new(table));
+        let (routes_version, _rx) = watch::channel(0u64);
+        let pen_cancel = CancellationToken::new();
+        let stream_pool = PenStreamPool::new(
+            gid,
+            "home-pen".to_owned(),
+            local_sk.public_key(),
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version,
+            pen_cancel,
+            true,
+        );
+
+        let entries = Arc::new(DashMap::new());
+        entries.insert(
+            "home-exit".to_owned(),
+            ConnectListEntry {
+                pen_slug: "home-pen".to_owned(),
+                group_id: gid.to_hex(),
+                name: "home-exit".to_owned(),
+                service: "home-exit".to_owned(),
+                peer_id: host_pk.to_hex(),
+                proto: "tcp".to_owned(),
+                bind: "127.0.0.1:1080".to_owned(),
+                state: "idle".to_owned(),
+                last_error_reason: None,
+                persistent: true,
+                http_mode: false,
+                direct_only: false,
+            },
+        );
+        let browser_exits = Arc::new(DashMap::new());
+        let shared = ConnectSharedState {
+            spec: ValidatedConnectSpec {
+                name: "home-exit".to_owned(),
+                service: "home-exit".to_owned(),
+                peer_id: Some(host_pk),
+                peer_id_hex: Some(host_pk.to_hex()),
+                bind: ConnectBindTarget::Tcp("127.0.0.1:1080".parse().unwrap()),
+                browser_exit: true,
+            },
+            pen_slug: "home-pen".to_owned(),
+            group_id: gid,
+            own_device_pubkey: local_sk.public_key(),
+            routes: Arc::clone(&routes),
+            stream_pool: Arc::clone(&stream_pool),
+            inner,
+            event_bus: DaemonEventBus::new(),
+            allow_insecure_http: true,
+            timings: ConnectSupervisorTimings::default(),
+            entries: Arc::clone(&entries),
+            browser_exits: Arc::clone(&browser_exits),
+            local_tcp_bound: AtomicBool::new(false),
+            streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
+            last_policy: std::sync::Mutex::new(None),
+            damper: std::sync::Mutex::new(ConnectEventDamper::default()),
+            state_notify: tokio::sync::Notify::new(),
+        };
+
+        // Unbound -> up == false.
+        shared.sync_browser_exit_status();
+        assert!(!browser_exits.get("home-exit").unwrap().up);
+
+        // Bound + valid raw TCP -> up == true with resolved_host_pubkey.
+        shared.local_tcp_bound.store(true, Ordering::Release);
+        shared.sync_browser_exit_status();
+        let st = browser_exits.get("home-exit").unwrap().clone();
+        assert!(st.up);
+        assert_eq!(st.port, 1080);
+        assert_eq!(st.resolved_host_pubkey, Some(host_pk));
+
+        // Remote switches to http_identity -> Denied & up == false.
+        routes.write().unwrap().resolved_connect_services[0].http_identity = true;
+        assert!(matches!(
+            shared.evaluate_connect_resolution(),
+            ConnectResolution::Denied {
+                reason: "browser_exit_http_identity_unsupported",
+                ..
+            }
+        ));
+        shared.sync_browser_exit_status();
+        assert!(!browser_exits.get("home-exit").unwrap().up);
+
+        // Remote switches to UDP -> Denied & up == false.
+        {
+            let mut tbl = routes.write().unwrap();
+            tbl.resolved_connect_services[0].http_identity = false;
+            tbl.resolved_connect_services[0].proto = StreamProto::Udp;
+        }
+        assert!(matches!(
+            shared.evaluate_connect_resolution(),
+            ConnectResolution::Denied {
+                reason: "browser_exit_udp_unsupported",
+                ..
+            }
+        ));
+        shared.sync_browser_exit_status();
+        assert!(!browser_exits.get("home-exit").unwrap().up);
+
+        // Restore raw TCP -> recovers up == true, then peer revoked -> up == false.
+        routes.write().unwrap().resolved_connect_services[0].proto = StreamProto::Tcp;
+        shared.sync_browser_exit_status();
+        assert!(browser_exits.get("home-exit").unwrap().up);
+
+        routes.write().unwrap().active_members.remove(&host_pk);
+        shared.sync_browser_exit_status();
+        assert!(!browser_exits.get("home-exit").unwrap().up);
 
         stream_pool.shutdown_all();
         endpoint.shutdown().await;

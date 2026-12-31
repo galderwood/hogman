@@ -10,6 +10,7 @@ import {
   createSerializedRunner,
   describePenDetail,
   formatErrorMessage,
+  formatExitTrustDisclosure,
   formatSharesOmittedNotice,
   getRenderablePenShareState,
   getRenderablePenShares,
@@ -382,4 +383,47 @@ test("linksAllowed and link helpers fail closed for every inactive routing state
   assert.equal(buildPenHomeHref("../evil"), "home.html");
   assert.equal(buildPenHomeHref("bad--slug"), "home.html");
   assert.equal(buildPenHomeHref(""), "home.html");
+});
+
+test("Browser Exit initial state, badge precedence (EXIT / amber !), and trust disclosure copy", () => {
+  const st = createInitialState("chrome");
+  assert.deepEqual(st.exits, []);
+  assert.equal(st.activeExit, null);
+  assert.equal(st.activeExitStatus, "off");
+  assert.equal(st.activeExitEntry, null);
+  assert.equal(st.webrtcProtected, false);
+  assert.equal(st.missingExitHostPermission, false);
+  assert.equal(STORAGE_KEYS.activeExit, "activeExit");
+
+  assert.deepEqual(
+    computeBadge({ ...st, activeExitStatus: "active" }),
+    { text: "EXIT", color: BADGE_COLORS.exit },
+  );
+  // Active exit remains visible even when pen domains are paused.
+  assert.deepEqual(
+    computeBadge({ ...st, paused: true, activeExitStatus: "active" }),
+    { text: "EXIT", color: BADGE_COLORS.exit },
+  );
+  // Offline exit kill-switch takes highest priority with amber !.
+  assert.deepEqual(
+    computeBadge({ ...st, paused: true, activeExitStatus: "offline" }),
+    { text: "!", color: BADGE_COLORS.exitOffline },
+  );
+  assert.deepEqual(
+    computeBadge({ ...st, missingExitHostPermission: true }),
+    { text: "!", color: BADGE_COLORS.error },
+  );
+
+  assert.equal(
+    formatExitTrustDisclosure({ pen: "home-pen", name: "home-exit", service: "home-exit", provider: "@alice/home-mini" }),
+    "@alice/home-mini can see which sites you visit (not HTTPS page contents).",
+  );
+  assert.equal(
+    formatExitTrustDisclosure({ pen: "home-pen", name: "home-exit", service: "home-exit", provider: "" }),
+    "The device running home-pen/home-exit can see which sites you visit (not HTTPS page contents).",
+  );
+  assert.equal(
+    formatExitTrustDisclosure(null, { pen: "home-pen", name: "home-exit" }),
+    "The device running home-pen/home-exit can see which sites you visit (not HTTPS page contents).",
+  );
 });

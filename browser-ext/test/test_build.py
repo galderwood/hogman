@@ -99,15 +99,22 @@ class TestBuildExtension(unittest.TestCase):
                     constants = zf.read("constants.js").decode("utf-8")
                     self.assertEqual(manifest["name"], "Hogman")
                     self.assertNotIn("staging", json.dumps(manifest).lower())
-                    self.assertNotIn("<all_urls>", json.dumps(manifest))
                     self.assertIn('export const ZONE_SUFFIX = "p.hogpen.network";', constants)
                     self.assertNotIn("staging", constants.lower())
+                    self.assertEqual(manifest.get("optional_permissions"), ["privacy"])
                     if target == "chrome":
                         self.assertNotIn("host_permissions", manifest)
+                        self.assertNotIn("optional_host_permissions", manifest)
+                        self.assertNotIn("<all_urls>", json.dumps(manifest))
                     else:
                         self.assertEqual(
                             manifest["host_permissions"],
                             ["*://*.p.hogpen.network/*", "*://p.hogpen.network/*"],
+                        )
+                        self.assertNotIn("<all_urls>", manifest["host_permissions"])
+                        self.assertEqual(
+                            manifest.get("optional_host_permissions"),
+                            ["<all_urls>"],
                         )
                         self.assertEqual(
                             manifest["browser_specific_settings"]["gecko"]["id"],
@@ -200,11 +207,11 @@ const scriptSrc = pac.buildPACScript(routes);
 const ctx = {{}};
 vm.runInNewContext(scriptSrc, ctx);
 assert.equal(ctx.FindProxyForURL("https://app--smoke1.{suffix}/", "app--smoke1.{suffix}"), "PROXY 127.0.0.1:54321");
-assert.equal(ctx.FindProxyForURL("https://app--dev--smoke1.{suffix}/", "app--dev--smoke1.{suffix}"), "PROXY 127.0.0.1:1");
-assert.equal(ctx.FindProxyForURL("https://home.smoke1.{suffix}/", "home.smoke1.{suffix}"), "PROXY 127.0.0.1:1");
-assert.equal(ctx.FindProxyForURL("https://a.b--smoke1.{suffix}/", "a.b--smoke1.{suffix}"), "PROXY 127.0.0.1:1");
-assert.equal(ctx.FindProxyForURL("https://other.{suffix}/", "other.{suffix}"), "PROXY 127.0.0.1:1");
-assert.equal(ctx.FindProxyForURL("https://{suffix}/", "{suffix}"), "PROXY 127.0.0.1:1");
+assert.equal(ctx.FindProxyForURL("https://app--dev--smoke1.{suffix}/", "app--dev--smoke1.{suffix}"), "PROXY 0.0.0.0:1");
+assert.equal(ctx.FindProxyForURL("https://home.smoke1.{suffix}/", "home.smoke1.{suffix}"), "PROXY 0.0.0.0:1");
+assert.equal(ctx.FindProxyForURL("https://a.b--smoke1.{suffix}/", "a.b--smoke1.{suffix}"), "PROXY 0.0.0.0:1");
+assert.equal(ctx.FindProxyForURL("https://other.{suffix}/", "other.{suffix}"), "PROXY 0.0.0.0:1");
+assert.equal(ctx.FindProxyForURL("https://{suffix}/", "{suffix}"), "PROXY 0.0.0.0:1");
 assert.equal(ctx.FindProxyForURL("https://app--prod.p.hogpen.network/", "app--prod.p.hogpen.network"), "DIRECT");
 assert.equal(ctx.FindProxyForURL("https://example.com/", "example.com"), "DIRECT");
 

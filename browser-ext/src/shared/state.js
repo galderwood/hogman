@@ -18,6 +18,7 @@ export function createInitialState(browser) {
     connected: false,
     nativeError: "",
     proxyError: "",
+    exitError: "",
     paused: false,
     conflict: "", // "", "other_extension", "policy", "os_proxy"
     conflictDetail: "",
@@ -27,8 +28,14 @@ export function createInitialState(browser) {
     pslListed: false,
     multiPenWarning: false,
     entries: [],
+    exits: [],
+    activeExit: null, // null | { pen, name }
+    activeExitStatus: "off", // "off" | "active" | "offline"
+    activeExitEntry: null,
+    webrtcProtected: false,
     incognitoAllowed: browser === "chrome",
     missingHostPermission: false,
+    missingExitHostPermission: false,
   };
 }
 
@@ -41,11 +48,20 @@ export function formatErrorMessage(err, fallback = "unknown error") {
 }
 
 export function computeBadge(state) {
-  if (state.paused) {
+  if (state.activeExitStatus === "offline") {
+    return { text: "!", color: BADGE_COLORS.exitOffline };
+  }
+  if (state.missingExitHostPermission) {
+    return { text: "!", color: BADGE_COLORS.error };
+  }
+  if (state.paused && state.activeExitStatus !== "active") {
     return { text: "OFF", color: BADGE_COLORS.paused };
   }
   if (state.conflict || state.nativeError || state.proxyError || state.missingHostPermission) {
     return { text: "!", color: BADGE_COLORS.error };
+  }
+  if (state.activeExitStatus === "active") {
+    return { text: "EXIT", color: BADGE_COLORS.exit };
   }
   const entries = Array.isArray(state.entries) ? state.entries : [];
   const activeCount = entries.filter((e) => e.routeStatus === "active").length;
@@ -53,6 +69,21 @@ export function computeBadge(state) {
     text: activeCount > 0 ? String(activeCount) : "",
     color: BADGE_COLORS.active,
   };
+}
+
+export function formatExitTrustDisclosure(exitEntry, fallbackPref = null) {
+  if (exitEntry && typeof exitEntry.provider === "string" && exitEntry.provider.trim()) {
+    return `${exitEntry.provider.trim()} can see which sites you visit (not HTTPS page contents).`;
+  }
+  const pen = (exitEntry && exitEntry.pen) || (fallbackPref && fallbackPref.pen) || "";
+  const svc =
+    (exitEntry && (exitEntry.service || exitEntry.name)) ||
+    (fallbackPref && fallbackPref.name) ||
+    "";
+  if (pen && svc) {
+    return `The device running ${pen}/${svc} can see which sites you visit (not HTTPS page contents).`;
+  }
+  return "The device running this Browser Exit can see which sites you visit (not HTTPS page contents).";
 }
 
 export function applyBadge(actionApi, state) {

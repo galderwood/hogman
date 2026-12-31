@@ -34,9 +34,9 @@ pub use origin::{
 };
 
 pub use protocol::{
-    DaemonSnapshotSource, MAX_NATIVE_SHARES_PER_PEN, NativeErrorResponse, NativeHostSnapshot,
-    NativePenEntry, NativeShareEntry, SnapshotFuture, read_native_frame, run_native_host_loop,
-    write_native_frame,
+    DaemonSnapshotSource, MAX_NATIVE_EXITS_TOTAL, MAX_NATIVE_SHARES_PER_PEN, NativeErrorResponse,
+    NativeExitEntry, NativeHostSnapshot, NativePenEntry, NativeShareEntry, SnapshotFuture,
+    read_native_frame, run_native_host_loop, write_native_frame,
 };
 #[cfg(windows)]
 pub(crate) use transport::map_win_proc_pipe_bind_error;

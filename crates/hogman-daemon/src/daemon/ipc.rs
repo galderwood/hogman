@@ -1928,6 +1928,7 @@ async fn handle_reload_connects(
     }
     match inner.reconcile_connects_for_pen(&gid).await {
         Ok(()) => {
+            inner.publish_snapshots().await;
             let _ = write_json_line(
                 &mut write_half,
                 &DaemonIpcResponse::ack(),

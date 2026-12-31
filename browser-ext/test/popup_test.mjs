@@ -66,6 +66,18 @@ function makeFakePopupDOM() {
   const byId = {};
   for (const id of [
     "banner",
+    "exit-offline-row",
+    "exit-offline-text",
+    "exit-turn-off-btn",
+    "exit-perm-row",
+    "exit-perm-btn",
+    "exit-perm-off-btn",
+    "exit-error-row",
+    "exit-section",
+    "exit-status-pill",
+    "exit-list",
+    "exit-trust-note",
+    "exit-scope-note",
     "perm-row",
     "perm-btn",
     "paused-row",
@@ -87,6 +99,10 @@ function makeFakePopupDOM() {
   }
   byId["multi-pen-warning"].hidden = true;
   byId["all-shares-link"].hidden = true;
+  byId["exit-section"].hidden = true;
+  byId["exit-offline-row"].hidden = true;
+  byId["exit-perm-row"].hidden = true;
+  byId["exit-error-row"].hidden = true;
 
   const doc = {
     getElementById(id) {
@@ -102,12 +118,18 @@ function makeFakePopupDOM() {
       if (selector.includes("#pen-list input[type=checkbox]")) {
         collectMatching(byId["pen-list"], (e) => e.tag === "input" && e.type === "checkbox", out);
       }
+      if (selector.includes("#exit-list button")) {
+        collectMatching(byId["exit-list"], (e) => e.tag === "button", out);
+      }
       for (const id of [
         "refresh",
         "pause",
         "override-btn",
         "restore-os-proxy-btn",
         "perm-btn",
+        "exit-turn-off-btn",
+        "exit-perm-btn",
+        "exit-perm-off-btn",
       ]) {
         if (selector.includes(`#${id}`)) out.push(byId[id]);
       }
@@ -1079,4 +1101,164 @@ test("unchecking an auto-enabled sole pen persists {} so refreshes never re-enab
   assert.deepEqual(storage[STORAGE_KEYS.enabledZones], {});
   boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
   assert.equal(boxes[0].checked, false);
+});
+
+test("popup hides Browser Exit section when unused, renders safe trust disclosure, kill-switch banner, WebRTC scope note, and Chrome/Firefox permission flows", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  let state = {
+    browser: "chrome",
+    paused: false,
+    nativeError: "",
+    proxyError: "",
+    exitError: "",
+    conflict: "",
+    conflictDetail: "",
+    incognitoAllowed: true,
+    missingHostPermission: false,
+    missingExitHostPermission: false,
+    entries: [],
+    exits: [],
+    activeExit: null,
+    activeExitStatus: "off",
+    activeExitEntry: null,
+    webrtcProtected: false,
+  };
+  const sentMessages = [];
+  const permRequests = [];
+  let permHandler = async () => true;
+
+  const api = {
+    runtime: {
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg.type === "setActiveExit") {
+          state = {
+            ...state,
+            activeExit: msg.exit,
+            activeExitStatus: msg.exit ? "active" : "off",
+            activeExitEntry: msg.exit
+              ? state.exits.find((e) => e.pen === msg.exit.pen && e.name === msg.exit.name) || null
+              : null,
+          };
+        }
+        return { state };
+      },
+    },
+    permissions: {
+      async request(req) {
+        permRequests.push(req);
+        return permHandler(req);
+      },
+      async contains() {
+        return false;
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+
+  // 1. Hidden completely when exits is empty and activeExit is null.
+  await ctrl.load();
+  assert.equal(byId["exit-section"].hidden, true);
+  assert.equal(byId["exit-offline-row"].hidden, true);
+
+  // 2. Exits present -> shows Off (Direct) + exit options + trust disclosure + scope note (safe textContent only).
+  state = {
+    ...state,
+    exits: [
+      {
+        pen: "home-pen",
+        name: "home-exit",
+        service: "home-exit",
+        provider: "@alice/home-mini",
+        port: 1080,
+        up: true,
+      },
+      {
+        pen: "lab-pen",
+        name: "lab-exit",
+        service: "socks-svc",
+        provider: "",
+        port: 1081,
+        up: false,
+      },
+    ],
+  };
+  await ctrl.load();
+  assert.equal(byId["exit-section"].hidden, false);
+  const exitBtns = collectMatching(byId["exit-list"], (e) => e.tag === "button");
+  assert.equal(exitBtns.length, 3);
+  assert.equal(
+    byId["exit-trust-note"].textContent,
+    "@alice/home-mini can see which sites you visit (not HTTPS page contents).",
+  );
+  assert.equal(
+    byId["exit-scope-note"].textContent,
+    "Routes browser HTTP/HTTPS + DNS only (not terminal/OS apps).",
+  );
+
+  // 3. Chrome click requests best-effort privacy permission; declining privacy STILL enables exit and shows WebRTC warning.
+  permHandler = async () => false;
+  await exitBtns[1].onclick();
+  assert.deepEqual(permRequests.at(-1), { permissions: ["privacy"] });
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setActiveExit",
+    exit: { pen: "home-pen", name: "home-exit" },
+  });
+  assert.equal(
+    byId["exit-scope-note"].textContent,
+    "Routes browser HTTP/HTTPS + DNS only (not terminal/OS apps). WebRTC may reveal your real IP.",
+  );
+
+  // 4. Fallback trust disclosure when provider is empty + kill-switch banner when offline.
+  state = {
+    ...state,
+    activeExit: { pen: "lab-pen", name: "lab-exit" },
+    activeExitStatus: "offline",
+    activeExitEntry: state.exits[1],
+    webrtcProtected: true,
+  };
+  await ctrl.load();
+  assert.equal(byId["exit-offline-row"].hidden, false);
+  assert.equal(
+    byId["exit-trust-note"].textContent,
+    "The device running lab-pen/socks-svc can see which sites you visit (not HTTPS page contents).",
+  );
+  assert.equal(
+    byId["exit-scope-note"].textContent,
+    "Routes browser HTTP/HTTPS + DNS only (not terminal/OS apps).",
+  );
+
+  // Clicking Turn Off button on offline banner sends setActiveExit(null).
+  await byId["exit-turn-off-btn"].onclick();
+  assert.deepEqual(sentMessages.at(-1), { type: "setActiveExit", exit: null });
+
+  // 5. Firefox permission flow: requests {<all_urls>, privacy}, falls back to {<all_urls>} alone if privacy declined.
+  state = { ...state, browser: "firefox", activeExit: null, activeExitStatus: "off" };
+  await ctrl.load();
+  permRequests.length = 0;
+  sentMessages.length = 0;
+  permHandler = async (req) => !req.permissions; // decline combined with privacy, accept <all_urls> alone!
+  const ffBtns = collectMatching(byId["exit-list"], (e) => e.tag === "button");
+  await ffBtns[1].onclick();
+  assert.deepEqual(permRequests, [
+    { origins: ["<all_urls>"], permissions: ["privacy"] },
+    { origins: ["<all_urls>"] },
+  ]);
+  assert.deepEqual(sentMessages.at(-1), {
+    type: "setActiveExit",
+    exit: { pen: "home-pen", name: "home-exit" },
+  });
+
+  // 6. Firefox declining <all_urls> itself MUST NOT send setActiveExit and shows inline error.
+  state = { ...state, browser: "firefox", activeExit: null, activeExitStatus: "off" };
+  await ctrl.load();
+  sentMessages.length = 0;
+  permHandler = async () => false;
+  const ffBtns2 = collectMatching(byId["exit-list"], (e) => e.tag === "button");
+  await ffBtns2[1].onclick();
+  assert.equal(sentMessages.length, 0);
+  assert.equal(byId["exit-error-row"].hidden, false);
+  assert.match(byId["exit-error-row"].textContent, /all-sites permission/i);
 });

@@ -662,6 +662,9 @@ pub(super) async fn run_inbox(
         }
     };
 
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    env_store.migrate_legacy_v1_files_if_present(now_unix)?;
+
     let envelopes = query_local_envelopes(
         &ctx.state_dir,
         &rec.group_id,
@@ -964,6 +967,9 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
         )
     })?;
 
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    env_store.migrate_legacy_v1_files_if_present(unix_now_secs())?;
+
     let mut seen = emit_initial_watch_backlog(
         &ctx.state_dir,
         &rec.group_id,
@@ -1031,6 +1037,9 @@ pub(super) async fn run_inbox_shouts(
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    env_store.migrate_legacy_v1_files_if_present(unix_now_secs())?;
 
     let shouts = query_local_envelopes(
         &ctx.state_dir,
@@ -1189,8 +1198,9 @@ pub(super) async fn run_inbox_read(
     let sender_lower = sender_pk.to_hex();
 
     let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
-    let now_unix = unix_now_secs().max(0) as u64;
-    let _ = env_store.sweep_expired(now_unix)?;
+    let now_unix_i64 = unix_now_secs();
+    env_store.migrate_legacy_v1_files_if_present(now_unix_i64)?;
+    let _ = env_store.sweep_expired(now_unix_i64.max(0) as u64)?;
 
     let Some(meta) = env_store
         .list()?
@@ -1261,6 +1271,7 @@ pub(super) async fn run_inbox_delete(
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
 
     let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    env_store.migrate_legacy_v1_files_if_present(unix_now_secs())?;
     let deleted = env_store.delete(&sender_pk, &msg_id)?;
     if !deleted {
         bail!(
@@ -1934,6 +1945,128 @@ mod tests {
             .await
             .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn inbox_offline_reads_migrate_legacy_v1_inbox_immediately() {
+        use crate::config::HogmanConfig;
+        use crate::state::{PenClientRecord, atomic_write_private};
+        use hogman_dag::{EntryHash, GroupId};
+        use url::Url;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir =
+            std::env::temp_dir().join(format!("hm-inbox-legacy-cli-{}", hex::encode(rnd)));
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        store
+            .upsert_pen(PenClientRecord::new_active(
+                gid,
+                EntryHash::from_bytes([0x66; 32]),
+                "legacy-pen".to_owned(),
+                "p.hogpen.network".to_owned(),
+                sender_pk,
+                sender_pk,
+                sender_pk,
+                1,
+                1,
+                1,
+                1,
+                EntryHash::from_bytes([0x66; 32]),
+                Url::parse("https://registry.example").unwrap(),
+                vec![],
+                None,
+            ))
+            .unwrap();
+        drop(store);
+
+        let now = unix_now_secs();
+        let dm_id = [0x77u8; 16];
+        let shout_id = [0x88u8; 16];
+        let legacy_inbox_path = state_dir
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("inbox.json");
+        atomic_write_private(
+            &legacy_inbox_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "shout_cursor": 3,
+                "entries": [
+                    {
+                        "kind": "direct_text",
+                        "sender_pubkey_hex": sender_pk.to_hex(),
+                        "msg_id_hex": hex::encode(dm_id),
+                        "sent_at_unix": now - 60,
+                        "received_at_unix": now - 55,
+                        "body_text": "offline migrated dm"
+                    },
+                    {
+                        "kind": "pinned_shout",
+                        "sender_pubkey_hex": sender_pk.to_hex(),
+                        "msg_id_hex": hex::encode(shout_id),
+                        "sent_at_unix": now - 40,
+                        "received_at_unix": now - 35,
+                        "shout_seq": 3,
+                        "body_text": "offline migrated shout"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ctx = CliContext {
+            state_dir: state_dir.clone(),
+            using_default_state_dir: false,
+            json: true,
+            verbose: false,
+            allow_insecure_http: false,
+            password_file: None,
+            config: HogmanConfig::default(),
+        };
+
+        // Offline `hogman inbox read` immediately migrates legacy inbox.json and reads the DM.
+        let out_file = state_dir.join("migrated_dm.txt");
+        run_inbox_read(
+            &ctx,
+            Some("legacy-pen".to_owned()),
+            sender_pk.to_hex(),
+            hex::encode(dm_id),
+            Some(out_file.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out_file).unwrap(), b"offline migrated dm");
+        assert!(
+            !legacy_inbox_path.exists(),
+            "legacy inbox.json must be zero-wiped after offline migration"
+        );
+
+        // Offline `hogman inbox --shouts` also sees the migrated pinned shout.
+        run_inbox_shouts(&ctx, Some("legacy-pen".to_owned()), None, None)
+            .await
+            .unwrap();
+        let shouts = query_local_envelopes(
+            &state_dir,
+            &gid,
+            "legacy-pen",
+            None,
+            Some(EnvelopeLane::Shout),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(shouts.len(), 1);
+        assert!(shouts[0].pinned);
+        assert_eq!(shouts[0].text.as_deref(), Some("offline migrated shout"));
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

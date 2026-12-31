@@ -617,8 +617,9 @@ pub(crate) fn verify_executable_binary_for_uid(
     {
         let pmode = pmeta.permissions().mode() & 0o7777;
         if (pmode & 0o022) != 0 {
+            let hint = macos_group_writable_dir_hint("binary", raw_parent, pmode);
             bail!(
-                "refusing binary '{}': parent directory '{}' is group- or world-writable (mode {:04o})",
+                "refusing binary '{}': parent directory '{}' is group- or world-writable (mode {:04o}){hint}",
                 raw_path.display(),
                 raw_parent.display(),
                 pmode
@@ -734,6 +735,27 @@ pub(crate) fn verify_executable_binary_for_uid(
 }
 
 #[cfg(unix)]
+fn macos_group_writable_dir_hint(subject: &str, dir: &Path, dmode: u32) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if (dmode & 0o020) != 0 && (dmode & 0o002) == 0 {
+            let alternative = if subject == "cwd" {
+                "point cwd at a directory you own"
+            } else {
+                "point exec[0] at a binary/venv you own"
+            };
+            return format!(
+                " (on macOS Homebrew, tighten with 'chmod g-w {}' or {alternative})",
+                dir.display()
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (subject, dir, dmode);
+    String::new()
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_ancestor_dir_policy_for(
     subject: &str,
@@ -771,16 +793,18 @@ pub(crate) fn verify_ancestor_dir_policy_for(
     }
     if is_immediate_parent {
         if (dmode & 0o022) != 0 {
+            let hint = macos_group_writable_dir_hint(subject, dir, dmode);
             bail!(
-                "refusing {subject} '{}': {label} directory '{}' is group- or world-writable (mode {:04o})",
+                "refusing {subject} '{}': {label} directory '{}' is group- or world-writable (mode {:04o}){hint}",
                 canon.display(),
                 dir.display(),
                 dmode
             );
         }
     } else if (dmode & 0o022) != 0 && !(duid == 0 && (dmode & 0o1000) != 0) {
+        let hint = macos_group_writable_dir_hint(subject, dir, dmode);
         bail!(
-            "refusing {subject} '{}': ancestor directory '{}' is group- or world-writable without root-owned sticky bit (mode {:04o}, uid {duid})",
+            "refusing {subject} '{}': ancestor directory '{}' is group- or world-writable without root-owned sticky bit (mode {:04o}, uid {duid}){hint}",
             canon.display(),
             dir.display(),
             dmode

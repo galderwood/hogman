@@ -613,6 +613,29 @@ pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Pat
     }
 }
 
+/// Best-effort idempotent startup sweep migrating any legacy `v0.2.14`
+/// `<state_dir>/pobox/<gid>/{inbox.json,sent_dms.json}` files for active pens into the unified
+/// `envelopes/` + `sent_envelopes.json` stores and zero-wiping the legacy files after atomic
+/// commit. Logs a warning if a legacy file is corrupt or refused without aborting daemon boot.
+pub(super) fn migrate_legacy_pobox_files_on_startup(state_dir: &std::path::Path, now_unix: i64) {
+    let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) else {
+        return;
+    };
+    for pen in store.list_pens() {
+        if !matches!(pen.status, PenLifecycleStatus::Active) {
+            continue;
+        }
+        let env_store = crate::state::PoboxEnvelopeStore::new(state_dir, pen.group_id);
+        if let Err(err) = env_store.migrate_legacy_v1_files_if_present(now_unix) {
+            warn!(
+                group_id = %pen.group_id.to_hex(),
+                %err,
+                "daemon startup legacy PO Box v1 migration failed; leaving legacy file untouched"
+            );
+        }
+    }
+}
+
 /// Coalescing signal handle triggering a pen's background PO Box sync worker (`DX-07`/`RT-04`).
 #[derive(Debug, Clone)]
 pub(super) struct PoboxWakeSignal {
@@ -2060,5 +2083,90 @@ mod pobox_tests {
         );
         st.clear_pending_and_backoff();
         assert!(st.next_deadline().is_none());
+    }
+
+    #[test]
+    fn startup_legacy_pobox_migration_migrates_active_pens_and_survives_corrupt_pen() {
+        use crate::state::{
+            PenClientRecord, PoboxEnvelopeStore, atomic_write_private,
+        };
+        use hogman_dag::{Ed25519SecretKey, EntryHash};
+
+        let mut rnd = [0u8; 6];
+        SystemRandom::new().fill(&mut rnd).unwrap();
+        let state_dir =
+            std::env::temp_dir().join(format!("hm-daemon-legacy-mig-{}", hex::encode(rnd)));
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let now = 1_750_000_000i64;
+
+        let gid_good = GroupId::generate().unwrap();
+        let gid_bad = GroupId::generate().unwrap();
+        let pk = Ed25519SecretKey::generate().unwrap().public_key();
+        for (gid, slug) in [(gid_good, "good-pen"), (gid_bad, "bad-pen")] {
+            store
+                .upsert_pen(PenClientRecord::new_active(
+                    gid,
+                    EntryHash::from_bytes([0x21; 32]),
+                    slug.to_owned(),
+                    "p.hogpen.network".to_owned(),
+                    pk,
+                    pk,
+                    pk,
+                    1,
+                    1,
+                    1,
+                    1,
+                    EntryHash::from_bytes([0x21; 32]),
+                    Url::parse("https://registry.example").unwrap(),
+                    vec![],
+                    None,
+                ))
+                .unwrap();
+        }
+        drop(store);
+
+        let good_inbox = state_dir
+            .join("pobox")
+            .join(gid_good.to_hex())
+            .join("inbox.json");
+        let bad_inbox = state_dir
+            .join("pobox")
+            .join(gid_bad.to_hex())
+            .join("inbox.json");
+        let msg_id_hex = hex::encode([0x44u8; 16]);
+        atomic_write_private(
+            &good_inbox,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "shout_cursor": 4,
+                "entries": [{
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": pk.to_hex(),
+                    "msg_id_hex": msg_id_hex,
+                    "sent_at_unix": now - 10,
+                    "received_at_unix": now - 5,
+                    "body_text": "startup migrated"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        atomic_write_private(&bad_inbox, b"{corrupt legacy json").unwrap();
+
+        // Must migrate good_pen cleanly and warn without panicking/aborting on bad_pen.
+        migrate_legacy_pobox_files_on_startup(&state_dir, now);
+
+        assert!(!good_inbox.exists(), "good legacy inbox.json must be wiped");
+        assert!(
+            bad_inbox.exists(),
+            "corrupt legacy inbox.json must remain untouched"
+        );
+        let good_store = PoboxEnvelopeStore::new(&state_dir, gid_good);
+        let items = good_store.list().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].msg_id_hex, msg_id_hex);
+        assert_eq!(good_store.shout_cursor().unwrap(), 4);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

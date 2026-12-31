@@ -51,8 +51,8 @@ pub use hot_keychain::{
 };
 pub use pobox::{
     BoundedJsonStore, ENVELOPE_TTL_SECS, EnvelopeBatchCommitOutcome, EnvelopeLane, EnvelopeMeta,
-    EnvelopeStoreCursors, MAX_ENVELOPE_ENTRIES, MAX_ENVELOPE_INDEX_BYTES,
-    MAX_ENVELOPE_TOTAL_BYTES, MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER,
+    EnvelopeStoreCursors, LegacyPoboxMigrationOutcome, MAX_ENVELOPE_ENTRIES,
+    MAX_ENVELOPE_INDEX_BYTES, MAX_ENVELOPE_TOTAL_BYTES, MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER,
     MAX_SENT_ENVELOPE_ENTRIES, POBOX_REPLAY_RETENTION_SECS, ParsedEnvelopeCursor, PendingEnvelope,
     PoboxDoorIndexEntry, PoboxEnvelopeStore, PoboxReplayCache, SentEnvelopeMeta, StoredDoorSecret,
     delete_door_secret, list_door_index, load_door_secret, parse_envelope_cursor,

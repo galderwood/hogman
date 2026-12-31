@@ -416,6 +416,9 @@ pub async fn sync_direct_inbox(
         );
     }
 
+    let env_store = PoboxEnvelopeStore::for_store(store, group_id);
+    env_store.migrate_legacy_v1_files_if_present(now_unix)?;
+
     let my_device_pk = sk_device.public_key();
     let raw_envelopes = client.pobox_list_direct(sk_device, &group_id).await?;
 
@@ -489,7 +492,6 @@ pub async fn sync_direct_inbox(
         }
     }
 
-    let env_store = PoboxEnvelopeStore::for_store(store, group_id);
     if !pending.is_empty() {
         let batch = env_store.record_and_store_batch_atomic(&pending, now_unix, None)?;
         outcome.accepted = batch.accepted_count;
@@ -551,6 +553,7 @@ pub async fn sync_shouts_with_options(
     let group_id = state.group_id();
     let expected_epoch = state.gmk_epoch();
     let env_store = PoboxEnvelopeStore::for_store(store, group_id);
+    env_store.migrate_legacy_v1_files_if_present(now_unix)?;
     let start_cursor = env_store.shout_cursor()?;
     let rows = client
         .pobox_list_shouts(sk_device, &group_id, start_cursor)
@@ -2543,5 +2546,135 @@ mod tests {
         assert!(out3.accepted_devices.is_empty());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_shouts_and_direct_inbox_migrate_legacy_v1_files_before_polling() {
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (reg_url, srv_handle) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let now = 1_750_000_000i64;
+        let pen = build_test_pen(reg_url.clone(), now);
+        let client = RegistryClient::new(reg_url, true).unwrap();
+        let gid = pen.state.group_id();
+
+        // Seed two shouts on the mock registry (seq 1 and seq 2).
+        send_shout_envelope(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.gmk,
+            POBOX_APP_SHOUT,
+            b"seq 1 already seen in v0.2.14".to_vec(),
+            false,
+            now - 20,
+        )
+        .await
+        .unwrap();
+        send_shout_envelope(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.gmk,
+            POBOX_APP_SHOUT,
+            b"seq 2 new after upgrade".to_vec(),
+            false,
+            now - 10,
+        )
+        .await
+        .unwrap();
+
+        // Seed Bob's disk with a legacy v0.2.14 inbox.json holding shout_cursor = 1 and a DM.
+        let legacy_dm_id = [0x31u8; POBOX_ID_LEN];
+        let legacy_inbox_path = pen
+            .bob
+            .store
+            .root_dir()
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("inbox.json");
+        crate::state::atomic_write_private(
+            &legacy_inbox_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "shout_cursor": 1,
+                "entries": [{
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": pen.alice.sk.public_key().to_hex(),
+                    "msg_id_hex": hex::encode(legacy_dm_id),
+                    "sent_at_unix": now - 30,
+                    "received_at_unix": now - 25,
+                    "body_text": "legacy dm before sync"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // `sync_shouts` must migrate legacy inbox.json FIRST (preserving shout_cursor = 1),
+        // so it only fetches seq 2 (not seq 1) and wipes inbox.json!
+        let shout_out = sync_shouts(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.gmk,
+            &pen.bob.sk,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shout_out.fetched, 1);
+        assert_eq!(shout_out.accepted, 1);
+        assert_eq!(shout_out.shout_cursor, 2);
+        assert!(!legacy_inbox_path.exists());
+
+        let env_store = PoboxEnvelopeStore::for_store(&pen.bob.store, gid);
+        assert_eq!(
+            env_store
+                .load_payload(&pen.alice.sk.public_key().to_hex(), &legacy_dm_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"legacy dm before sync"
+        );
+
+        // Also seed a legacy sent_dms.json and verify `sync_direct_inbox` migrates & wipes it.
+        let legacy_sent_path = pen
+            .bob
+            .store
+            .root_dir()
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("sent_dms.json");
+        crate::state::atomic_write_private(
+            &legacy_sent_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{
+                    "msg_id_hex": hex::encode([0x41u8; POBOX_ID_LEN]),
+                    "recipient": "alice",
+                    "sent_at_unix": now - 15,
+                    "body_text": "legacy sent echo",
+                    "delivered_devices": 1
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(!legacy_sent_path.exists());
+        let sent = env_store.list_sent().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body_text, "legacy sent echo");
+
+        srv_handle.abort();
     }
 }

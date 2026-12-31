@@ -57,6 +57,7 @@ hogman-win-proc.workspace = true
 [dev-dependencies]
 axum.workspace = true
 futures-util.workspace = true
+hogman-dag = { workspace = true, features = ["test-support"] }
 hogman-test-support.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true

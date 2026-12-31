@@ -5,6 +5,7 @@
 
 pub mod dag;
 pub mod lock_boundary;
+pub mod source_audit;
 pub mod temp_dir;
 
 pub use dag::{AddedDevice, DagFixture};
@@ -253,5 +254,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             assert!(real.contains_package("hogman-dag"));
             real.assert_workspace_allowlist("hogman-dag", &["hogman-dag"]);
         }
+    }
+
+    #[test]
+    fn source_audit_strips_cfg_test_and_comments_while_preserving_urls_and_prod_code() {
+        let sample = r#"
+#[cfg(test)]
+mod tests;
+
+pub const ALPN_REAL: &[u8] = b"hogman-real/1";
+// const ALPN_COMMENTED: &[u8] = b"fake";
+/* nested /* const ALPN_BLOCK: &[u8] = b"fake"; */ */
+pub const URL_LIT: &str = "https://example.invalid/const ALPN_STR";
+pub const ELLIPSIS_CHAR: char = '…';
+
+#[cfg(any(test, debug_assertions))]
+pub fn debug_and_test_fn() {
+    let keep = "kept";
+    let _ = keep;
+}
+
+#[cfg(all(test, unix))]
+mod unix_only_tests {
+    const ALPN_UNIX_TEST: &[u8] = b"fake";
+}
+
+#[cfg(test)]
+mod inline_tests {
+    const ALPN_INLINE_TEST: &[u8] = b"fake";
+    fn decoy() {
+        let brace = "}";
+        let _ = brace;
+    }
+}
+
+pub const ALPN_AFTER: &[u8] = b"hogman-after/1";
+"#;
+        let prod = super::source_audit::strip_cfg_test_items(sample);
+        let clean = super::source_audit::strip_rust_comments(&prod);
+        assert!(clean.contains("https://example.invalid/const ALPN_STR"));
+        assert!(clean.contains("debug_and_test_fn"));
+        assert!(!clean.contains("ALPN_UNIX_TEST"));
+        assert!(!clean.contains("ALPN_INLINE_TEST"));
+        assert!(!clean.contains("ALPN_COMMENTED"));
+        assert!(!clean.contains("ALPN_BLOCK"));
+        assert_eq!(
+            super::source_audit::extract_alpn_const_names(&clean),
+            vec!["ALPN_REAL".to_owned(), "ALPN_AFTER".to_owned()]
+        );
     }
 }

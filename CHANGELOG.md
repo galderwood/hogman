@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.16] - 2026-12-31
+
+### Added
+- `hogman-cli` / `hogman-client-ops`: added declarative OS-native per-user addon services under `[services.<name>]` in `hogman.toml` (`D-129`). Managed entries run arbitrary local code as your OS user at every login via macOS `launchd`, Linux `systemd --user`, or Windows Task Scheduler XML 1.2, tracked in a local `0600` `<state_dir>/services.json` ledger that never stores unit file paths (derived strictly from service slug + prod/dev). Supports strict `{home}` and `{state_dir}` placeholders (failing closed on other `{...}` or `$`), automatic `[services]` export shortening, `hogman service status|start|stop|restart|uninstall [name] [--all]` targeting, fixed `HOGMAN_STATE_DIR`/`HOGMAN_BIN` env injection on macOS/Linux (Windows Task Scheduler XML has no environment block so addons on Windows fall back to default state dir / `PATH`), and macOS `<state_dir>/logs/addon-<name>.log` truncation above 10 MiB when `hogman apply` installs or updates a service or on `hogman service start|restart`.
+
+### Fixed
+- `hogman-client-ops`: fixed Linux `hogman service status` for both `hogman-daemon` and `[services.<name>]` addons by parsing `Key=Value` output from `systemctl --user show` (dropping `--value`) instead of assuming positional property ordering, which real `systemd` ignores in favor of D-Bus interface order (`RUN-036`).
+- `hostd`/`cli`: upgrade compatible v1 (`v0.2.14`) `shares.json` and `streams.json` files losslessly in memory on read, fail closed with typed `HostdError::LegacySchemaVersion` for retired or tightened v1 options, preserve a `0600` (`O_NOFOLLOW`, rejecting symlinks) `<path>.v1.bak` backup before overwriting any on-disk v1 file with `version: 2`, and allow `hogman apply` to cleanly replace unmigrated legacy v1 files while still failing closed on corrupt, tampered, symlinked, or future-version files (`I-181`).
+- `acme`: raise `SHORT_LOCK_TIMEOUT` from `2 s` to `10 s` so concurrent `retry.json` and cert metadata lock acquisitions serialize cleanly under heavy load (`I-180`).
+
 ## [0.2.15] - 2026-12-31
 
 ### Added

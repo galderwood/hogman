@@ -1,1 +1,0 @@
-- `hogman-client-ops`: fixed Linux `hogman service status` for both `hogman-daemon` and `[services.<name>]` addons by parsing `Key=Value` output from `systemctl --user show` (dropping `--value`) instead of assuming positional property ordering, which real `systemd` ignores in favor of D-Bus interface order (`RUN-036`).

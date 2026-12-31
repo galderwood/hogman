@@ -1988,3 +1988,608 @@ fn compute_recipes_doc_toml_snippets_parse_cleanly_under_locked_schema() {
         "expected >= 10 TOML snippets in docs/compute-recipes.md, checked {checked}"
     );
 }
+
+#[tokio::test]
+async fn apply_replaces_unmigratable_legacy_v1_shares_and_streams_and_still_fails_closed_on_tampering()
+{
+    use hogman_hostd::config::{
+        LOCAL_SHARES_FILE_VERSION, LOCAL_STREAMS_FILE_VERSION, LocalSharesFile,
+        MAX_LOCAL_SHARES_FILE_BYTES, MAX_LOCAL_STREAMS_FILE_BYTES, write_strict_owner_file,
+    };
+
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let peer_bob_hex = pen.peer_bob_pk.to_hex();
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    let shares_path = default_shares_file_path(&fx.state_dir, &gid);
+    let streams_path = default_streams_file_path(&fx.state_dir, &gid);
+
+    // 1. Seed authentic 0600 un-migratable legacy v1 shares.json (game share) AND
+    //    un-migratable legacy v1 streams.json (tightened max_concurrent_streams).
+    let legacy_shares_v1 = r#"{
+        "version": 1,
+        "pen_slug": "homelab",
+        "shares": [
+            {
+                "slug": "mcsrv",
+                "kind": "game",
+                "game_proto": "tcp",
+                "backend_addr": "127.0.0.1:25565"
+            }
+        ]
+    }"#;
+    let legacy_streams_v1 = format!(
+        r#"{{
+            "version": 1,
+            "streams": [
+                {{
+                    "service": "api",
+                    "target_tcp": "127.0.0.1:18080",
+                    "allowed_peers": ["{peer_bob_hex}"],
+                    "max_concurrent_streams": 4
+                }}
+            ]
+        }}"#
+    );
+    write_strict_owner_file(
+        &shares_path,
+        legacy_shares_v1.as_bytes(),
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+    write_strict_owner_file(
+        &streams_path,
+        legacy_streams_v1.as_bytes(),
+        MAX_LOCAL_STREAMS_FILE_BYTES,
+    )
+    .unwrap();
+
+    // Manifest declares a web share + loopback http_identity listener (triggers E2 elevation!)
+    // + the moved game server as a listener.
+    let manifest_path = fx.write_manifest(
+        "migrate.toml",
+        r#"version = 1
+
+[pens.homelab.shares.web-app]
+target = "http://127.0.0.1:8080"
+
+[pens.homelab.listeners.api]
+target = "127.0.0.1:18080"
+allow = ["@bob/workstation"]
+http_identity = true
+
+[pens.homelab.listeners.mcsrv]
+target = "127.0.0.1:25565"
+allow = "all"
+"#,
+    );
+
+    let mut io = MockPromptIo::non_tty();
+
+    // 2. Dry-run succeeds, prints explicit replacement notes, and triggers full E2 elevation!
+    let dry = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            dry_run: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("hogman apply --dry-run must break v1 catch-22 cleanly");
+    assert!(
+        dry.plan_text
+            .contains("replacing unmigrated legacy v1 shares.json")
+            && dry
+                .plan_text
+                .contains("replacing unmigrated legacy v1 streams.json"),
+        "expected legacy replacement notes in apply plan:\n{}",
+        dry.plan_text
+    );
+    assert!(
+        dry.plan
+            .all_elevations()
+            .iter()
+            .any(|e| e.flag == ElevationFlag::LoopbackHttpIdentity && e.resource == "listener:api"),
+        "replacing legacy v1 streams.json must run full E2 elevation checks"
+    );
+    let dry_json = serde_json::to_value(dry.to_json_output()).unwrap();
+    let notices = dry_json["pens"][0]["notices"].as_array().unwrap();
+    assert!(
+        notices.iter().any(|n| n
+            .as_str()
+            .unwrap()
+            .contains("replacing unmigrated legacy v1 shares.json"))
+            && notices.iter().any(|n| n
+                .as_str()
+                .unwrap()
+                .contains("replacing unmigrated legacy v1 streams.json")),
+        "JSON notices must include legacy replacement notes: {notices:?}"
+    );
+
+    // 3. Non-interactive apply WITHOUT --allow-unsafe is blocked by the elevation gate.
+    let elev_err = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path.clone()),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect_err("elevation gate must still block non-interactive apply without --allow-unsafe");
+    assert!(elev_err.to_string().contains("--allow-unsafe"));
+
+    // 4. Apply with --yes --allow-unsafe atomically replaces both legacy v1 files with v2
+    //    AND preserves 0600 `<path>.v1.bak` backups with the exact original v1 bytes (`I-181`).
+    let shares_bak = hogman_hostd::config::legacy_v1_backup_path(&shares_path).unwrap();
+    let streams_bak = hogman_hostd::config::legacy_v1_backup_path(&streams_path).unwrap();
+    assert!(!shares_bak.exists());
+    assert!(!streams_bak.exists());
+
+    let applied = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(manifest_path),
+            yes: true,
+            allow_unsafe: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("apply with --yes --allow-unsafe must replace legacy v1 files with v2");
+    assert!(!applied.has_failure());
+    assert_eq!(applied.outcomes[0].status, ApplyPenStatus::Applied);
+
+    assert_eq!(
+        std::fs::read_to_string(&shares_bak).unwrap(),
+        legacy_shares_v1,
+        "hogman apply must preserve exact v1 bytes in shares.json.v1.bak"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&streams_bak).unwrap(),
+        legacy_streams_v1,
+        "hogman apply must preserve exact v1 bytes in streams.json.v1.bak"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for bak in [&shares_bak, &streams_bak] {
+            let mode = std::fs::symlink_metadata(bak)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o600, "v1 backup {} must have mode 0600", bak.display());
+        }
+    }
+
+    let (shares_v2, shares_ver) =
+        LocalSharesFile::load_from_file_optional_with_source_version(&shares_path)
+            .unwrap()
+            .expect("shares.json must exist as v2");
+    assert_eq!(shares_ver, LOCAL_SHARES_FILE_VERSION);
+    assert_eq!(shares_v2.version, LOCAL_SHARES_FILE_VERSION);
+    assert_eq!(shares_v2.shares.len(), 1);
+    assert_eq!(shares_v2.shares[0].slug, "web-app");
+
+    let (streams_v2, streams_ver) =
+        LocalStreamsFile::load_from_file_optional_with_source_version(&streams_path)
+            .unwrap()
+            .expect("streams.json must exist as v2");
+    assert_eq!(streams_ver, LOCAL_STREAMS_FILE_VERSION);
+    assert_eq!(streams_v2.version, LOCAL_STREAMS_FILE_VERSION);
+    assert_eq!(streams_v2.streams.len(), 2);
+
+    // Pre-existing symlink at `<path>.v1.bak` MUST fail closed in `hogman apply` (`I-181`).
+    #[cfg(unix)]
+    {
+        let victim = fx.root.join("bak-victim.txt");
+        std::fs::write(&victim, "UNTOUCHED").unwrap();
+        std::fs::remove_file(&shares_bak).unwrap();
+        write_strict_owner_file(
+            &shares_path,
+            legacy_shares_v1.as_bytes(),
+            MAX_LOCAL_SHARES_FILE_BYTES,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&victim, &shares_bak).unwrap();
+        let bak_symlink_err = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(fx.write_manifest(
+                    "bak_symlink_check.toml",
+                    "version = 1\n[pens.homelab.shares.web-app]\ntarget = \"http://127.0.0.1:8080\"\n",
+                )),
+                yes: true,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io,
+        )
+        .await
+        .expect_err("symlink at shares.json.v1.bak must fail closed in hogman apply");
+        assert!(
+            bak_symlink_err.to_string().contains("symlink"),
+            "expected symlink error, got: {bak_symlink_err}"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
+        std::fs::remove_file(&shares_bak).unwrap();
+    }
+
+    // 5. Moving a sole legacy game share to [pens.homelab.listeners] with ZERO shares in
+    //    hogman.toml MUST still overwrite legacy v1 shares.json with an empty v2 file.
+    write_strict_owner_file(
+        &shares_path,
+        legacy_shares_v1.as_bytes(),
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+    let listeners_only_manifest = fx.write_manifest(
+        "listeners_only.toml",
+        r#"version = 1
+
+[pens.homelab.listeners.mcsrv]
+target = "127.0.0.1:25565"
+allow = "all"
+"#,
+    );
+    let rep_listeners_only = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(listeners_only_manifest.clone()),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("listeners-only apply must overwrite legacy v1 game shares.json with empty v2");
+    assert!(!rep_listeners_only.has_failure());
+    let (empty_shares_v2, empty_shares_ver) =
+        LocalSharesFile::load_from_file_optional_with_source_version(&shares_path)
+            .unwrap()
+            .expect("shares.json must be rewritten as clean empty v2");
+    assert_eq!(empty_shares_ver, LOCAL_SHARES_FILE_VERSION);
+    assert!(empty_shares_v2.shares.is_empty());
+
+    // 6. Security fail-closed invariants: corrupt JSON, version 99, 0644, and symlink MUST
+    //    all STILL fail closed in hogman apply for BOTH shares.json and streams.json!
+    let valid_shares_v2 = std::fs::read(&shares_path).unwrap();
+    let valid_streams_v2 = std::fs::read(&streams_path).unwrap();
+
+    for (label, target_path, bad_bytes) in [
+        ("corrupt shares.json", &shares_path, b"{not valid json".as_slice()),
+        (
+            "future version 99 shares.json",
+            &shares_path,
+            br#"{"version":99,"shares":[]}"#.as_slice(),
+        ),
+        ("corrupt streams.json", &streams_path, b"{not valid json".as_slice()),
+        (
+            "future version 99 streams.json",
+            &streams_path,
+            br#"{"version":99,"streams":[]}"#.as_slice(),
+        ),
+    ] {
+        write_strict_owner_file(&shares_path, &valid_shares_v2, MAX_LOCAL_SHARES_FILE_BYTES)
+            .unwrap();
+        write_strict_owner_file(
+            &streams_path,
+            &valid_streams_v2,
+            MAX_LOCAL_STREAMS_FILE_BYTES,
+        )
+        .unwrap();
+        write_strict_owner_file(target_path, bad_bytes, MAX_LOCAL_SHARES_FILE_BYTES).unwrap();
+        let err = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(listeners_only_manifest.clone()),
+                dry_run: true,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io,
+        )
+        .await
+        .expect_err("corrupt or future-version state file must fail closed in hogman apply");
+        assert!(
+            !err.to_string().is_empty(),
+            "{label}: expected non-empty fail-closed error"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (label, target_path) in [
+            ("shares.json", &shares_path),
+            ("streams.json", &streams_path),
+        ] {
+            write_strict_owner_file(
+                &shares_path,
+                &valid_shares_v2,
+                MAX_LOCAL_SHARES_FILE_BYTES,
+            )
+            .unwrap();
+            write_strict_owner_file(
+                &streams_path,
+                &valid_streams_v2,
+                MAX_LOCAL_STREAMS_FILE_BYTES,
+            )
+            .unwrap();
+
+            // 0644 on an authentic legacy v1 file MUST still fail closed!
+            if *target_path == shares_path {
+                write_strict_owner_file(
+                    target_path,
+                    legacy_shares_v1.as_bytes(),
+                    MAX_LOCAL_SHARES_FILE_BYTES,
+                )
+                .unwrap();
+            } else {
+                write_strict_owner_file(
+                    target_path,
+                    legacy_streams_v1.as_bytes(),
+                    MAX_LOCAL_STREAMS_FILE_BYTES,
+                )
+                .unwrap();
+            }
+            std::fs::set_permissions(target_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                apply_manifest_with_io(
+                    &fx.state_dir,
+                    &keychain,
+                    &ApplyOptions {
+                        file: Some(listeners_only_manifest.clone()),
+                        dry_run: true,
+                        allow_insecure_http: true,
+                        ..Default::default()
+                    },
+                    &mut io,
+                )
+                .await
+                .is_err(),
+                "{label}: 0644 legacy v1 file must fail closed in hogman apply"
+            );
+            std::fs::set_permissions(target_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            // Symlink at shares.json / streams.json MUST fail closed!
+            let decoy = fx.root.join(format!("decoy-{label}"));
+            write_strict_owner_file(
+                &decoy,
+                if *target_path == shares_path {
+                    legacy_shares_v1.as_bytes()
+                } else {
+                    legacy_streams_v1.as_bytes()
+                },
+                MAX_LOCAL_SHARES_FILE_BYTES,
+            )
+            .unwrap();
+            std::fs::remove_file(target_path).unwrap();
+            std::os::unix::fs::symlink(&decoy, target_path).unwrap();
+            assert!(
+                apply_manifest_with_io(
+                    &fx.state_dir,
+                    &keychain,
+                    &ApplyOptions {
+                        file: Some(listeners_only_manifest.clone()),
+                        dry_run: true,
+                        allow_insecure_http: true,
+                        ..Default::default()
+                    },
+                    &mut io,
+                )
+                .await
+                .is_err(),
+                "{label}: symlinked legacy v1 file must fail closed in hogman apply"
+            );
+            std::fs::remove_file(target_path).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn export_share_and_apply_seamlessly_upgrade_lossless_v1_shares_and_streams() {
+    use hogman_hostd::config::{
+        LOCAL_SHARES_FILE_VERSION, LOCAL_STREAMS_FILE_VERSION, LocalSharesFile,
+        MAX_LOCAL_SHARES_FILE_BYTES, MAX_LOCAL_STREAMS_FILE_BYTES, write_strict_owner_file,
+    };
+
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let peer_bob_hex = pen.peer_bob_pk.to_hex();
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    let shares_path = default_shares_file_path(&fx.state_dir, &gid);
+    let streams_path = default_streams_file_path(&fx.state_dir, &gid);
+    let folder_dir = fx.root.join("shared-docs");
+    std::fs::create_dir_all(&folder_dir).unwrap();
+    let folder_json = serde_json::to_string(&folder_dir).unwrap();
+    let pin = format!("sha256:{}", "cd".repeat(32));
+
+    let lossless_shares_v1 = format!(
+        r#"{{
+            "version": 1,
+            "pen_slug": "homelab",
+            "shares": [
+                {{
+                    "slug": "app",
+                    "kind": "web",
+                    "upstream_url": "https://127.0.0.1:8443",
+                    "upstream_cert_sha256": "{pin}",
+                    "allow_directory_listing": false,
+                    "download_only": false,
+                    "identity_headers": {{"enabled": false}},
+                    "set_cookie_guard": "strip",
+                    "direct_only": true
+                }},
+                {{
+                    "slug": "docs",
+                    "kind": "folder",
+                    "root_dir": {folder_json},
+                    "allow_directory_listing": true,
+                    "download_only": false,
+                    "identity_headers": {{"enabled": false}},
+                    "set_cookie_guard": "strip"
+                }}
+            ]
+        }}"#
+    );
+    let lossless_streams_v1 = format!(
+        r#"{{
+            "version": 1,
+            "streams": [
+                {{
+                    "service": "ollama",
+                    "target_tcp": "127.0.0.1:11434",
+                    "allowed_peers": ["{peer_bob_hex}"],
+                    "allow_relay": true
+                }}
+            ]
+        }}"#
+    );
+    write_strict_owner_file(
+        &shares_path,
+        lossless_shares_v1.as_bytes(),
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+    write_strict_owner_file(
+        &streams_path,
+        lossless_streams_v1.as_bytes(),
+        MAX_LOCAL_STREAMS_FILE_BYTES,
+    )
+    .unwrap();
+
+    // 1. `hogman export` seamlessly reads lossless v1 shares.json & streams.json.
+    let exported = export_manifest(&fx.state_dir, &ExportOptions::default())
+        .expect("hogman export must seamlessly upgrade lossless v1 files");
+    assert!(exported.toml.contains(&pin), "tls_pin must survive v1 export:\n{}", exported.toml);
+    assert!(
+        exported.toml.contains("direct_only = false"),
+        "allow_relay = true must export as direct_only = false:\n{}",
+        exported.toml
+    );
+    assert!(exported.toml.contains("[pens.homelab.shares.app]"));
+    assert!(exported.toml.contains("[pens.homelab.shares.docs]"));
+    assert!(exported.toml.contains("[pens.homelab.listeners.ollama]"));
+
+    // 2. `hogman apply` using the exported manifest persists v2 on disk for both files!
+    let exported_file = fx.write_manifest("exported_from_v1.toml", &exported.toml);
+    let mut io = MockPromptIo::non_tty();
+    let dry = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(exported_file.clone()),
+            dry_run: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dry.plan.has_any_change()
+            && dry.plan_text.contains("upgrading legacy v1 shares.json")
+            && dry.plan_text.contains("upgrading legacy v1 streams.json"),
+        "dry-run against lossless v1 files should plan v2 upgrade:\n{}",
+        dry.plan_text
+    );
+
+    let applied = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(exported_file),
+            yes: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .unwrap();
+    assert!(!applied.has_failure());
+    let shares_bak = hogman_hostd::config::legacy_v1_backup_path(&shares_path).unwrap();
+    let streams_bak = hogman_hostd::config::legacy_v1_backup_path(&streams_path).unwrap();
+    assert_eq!(std::fs::read_to_string(&shares_bak).unwrap(), lossless_shares_v1);
+    assert_eq!(std::fs::read_to_string(&streams_bak).unwrap(), lossless_streams_v1);
+    let (_, shares_ver_after_apply) =
+        LocalSharesFile::load_from_file_optional_with_source_version(&shares_path)
+            .unwrap()
+            .unwrap();
+    let (_, streams_ver_after_apply) =
+        LocalStreamsFile::load_from_file_optional_with_source_version(&streams_path)
+            .unwrap()
+            .unwrap();
+    assert_eq!(shares_ver_after_apply, LOCAL_SHARES_FILE_VERSION);
+    assert_eq!(streams_ver_after_apply, LOCAL_STREAMS_FILE_VERSION);
+
+    // 3. `hogman share` (`publish_host_share`) seamlessly upgrades a lossless v1 shares.json to v2
+    //    while preserving existing v1 shares AND creating a 0600 `shares.json.v1.bak` backup.
+    std::fs::remove_file(&shares_bak).unwrap();
+    write_strict_owner_file(
+        &shares_path,
+        lossless_shares_v1.as_bytes(),
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+    let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+    let out = crate::ops::publish_host_share(
+        &mut store,
+        &keychain,
+        crate::ops::PublishHostShareRequest {
+            pen_target: crate::ops::parse_pen_target("homelab").unwrap(),
+            slug: "extra".to_owned(),
+            target: crate::ops::PublishShareTarget::Web {
+                url: "http://127.0.0.1:9000".to_owned(),
+                tls_pin: None,
+            },
+            direct_only: false,
+            shares_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("hogman share must seamlessly upgrade lossless v1 shares.json to v2");
+    assert_eq!(out.slug, "extra");
+    assert_eq!(
+        std::fs::read_to_string(&shares_bak).unwrap(),
+        lossless_shares_v1,
+        "hogman share must preserve exact v1 bytes in shares.json.v1.bak"
+    );
+
+    let (shares_after_cmd, ver_after_cmd) =
+        LocalSharesFile::load_from_file_optional_with_source_version(&shares_path)
+            .unwrap()
+            .unwrap();
+    assert_eq!(ver_after_cmd, LOCAL_SHARES_FILE_VERSION);
+    assert_eq!(shares_after_cmd.version, LOCAL_SHARES_FILE_VERSION);
+    assert_eq!(shares_after_cmd.shares.len(), 3);
+    assert!(shares_after_cmd.shares.iter().any(|s| s.slug == "app" && s.tls_pin.as_deref() == Some(pin.as_str())));
+    assert!(shares_after_cmd.shares.iter().any(|s| s.slug == "docs"));
+    assert!(shares_after_cmd.shares.iter().any(|s| s.slug == "extra"));
+}

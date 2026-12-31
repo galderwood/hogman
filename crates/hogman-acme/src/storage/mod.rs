@@ -59,8 +59,10 @@ pub use types::{
 };
 
 /// Bounded lock acquisition timeout for short-lived critical sections (`retry.json`
-/// updates and direct `save_cert` / `save_cert_metadata` writes).
-const SHORT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// updates and direct `save_cert` / `save_cert_metadata` writes). Set to `10 s` (`I-180`)
+/// so contended bursts under busy CI or loaded hosts serialize cleanly without spurious
+/// `WouldBlock` drops.
+const SHORT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Result of reading `retry.json` via [`AcmeStorage::load_retry_state_checked`].
 pub(crate) enum RetryStateLoad {

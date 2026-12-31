@@ -13,11 +13,12 @@ use hogman_dag::{
     AuthorityState, CanonicalCbor, Ed25519PublicKey, GroupId, HOST_SHARES_MAX_BYTES,
     HOST_SHARES_MAX_ENTRIES, HostShareEntry, HostSharesPayload, StreamProto,
 };
+use hogman_hostd::HostdError;
 use hogman_hostd::config::{
     LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
     LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES, MAX_LOCAL_STREAMS_FILE_BYTES,
     MAX_PERSISTENT_STREAMS_PER_PEN, TargetValidationPolicy, parse_spki_sha256_pin,
-    validate_folder_target, validate_web_target,
+    validate_folder_target, validate_legacy_v1_backup_slot, validate_web_target,
 };
 use hogman_hostd::ssrf::{DialGuard, unmap_ip};
 use hogman_net::stream::validate_stream_service_slug;
@@ -30,7 +31,7 @@ use crate::daemon::{
 };
 use crate::ops::{
     build_merged_host_share_entries, default_cert_status_path, default_shares_file_path,
-    default_streams_file_path, load_local_shares_file_optional,
+    default_streams_file_path,
 };
 use crate::state::PenClientRecord;
 
@@ -155,6 +156,7 @@ pub struct PenPlan {
     pub diff_items: Vec<PlanDiffItem>,
     pub elevations: Vec<ElevationItem>,
     pub info_highlights: Vec<String>,
+    pub migration_notes: Vec<String>,
 }
 
 impl PenPlan {
@@ -183,6 +185,13 @@ impl PlannedManifest {
         self.pens
             .iter()
             .flat_map(|p| p.info_highlights.iter().map(String::as_str))
+            .collect()
+    }
+
+    pub fn all_migration_notes(&self) -> Vec<&str> {
+        self.pens
+            .iter()
+            .flat_map(|p| p.migration_notes.iter().map(String::as_str))
             .collect()
     }
 
@@ -248,10 +257,47 @@ pub(crate) fn build_and_validate_pen_plan(
     let connects_path = default_connects_file_path(state_dir, &group_id);
     let cert_status_path = default_cert_status_path(&shares_path);
 
-    let existing_shares_file = load_local_shares_file_optional(&shares_path)?
-        .unwrap_or_else(|| LocalSharesFile::empty(Some(pen_slug.clone())));
-    let existing_streams_file =
-        LocalStreamsFile::load_from_file_optional(&streams_path)?.unwrap_or_default();
+    let mut migration_notes = Vec::new();
+    let (existing_shares_file, force_shares_write) =
+        match LocalSharesFile::load_from_file_optional_with_source_version(&shares_path) {
+            Ok(Some((file, 1))) => {
+                let _ = validate_legacy_v1_backup_slot(&shares_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': upgrading legacy v1 shares.json to v2 format (preserving shares.json.v1.bak)"
+                ));
+                (file, true)
+            }
+            Ok(Some((file, _))) => (file, false),
+            Ok(None) => (LocalSharesFile::empty(Some(pen_slug.clone())), false),
+            Err(HostdError::LegacySchemaVersion(_)) => {
+                let _ = validate_legacy_v1_backup_slot(&shares_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': replacing unmigrated legacy v1 shares.json with v2 format (preserving shares.json.v1.bak)"
+                ));
+                (LocalSharesFile::empty(Some(pen_slug.clone())), true)
+            }
+            Err(err) => return Err(err.into()),
+        };
+    let (existing_streams_file, force_streams_write) =
+        match LocalStreamsFile::load_from_file_optional_with_source_version(&streams_path) {
+            Ok(Some((file, 1))) => {
+                let _ = validate_legacy_v1_backup_slot(&streams_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': upgrading legacy v1 streams.json to v2 format (preserving streams.json.v1.bak)"
+                ));
+                (file, true)
+            }
+            Ok(Some((file, _))) => (file, false),
+            Ok(None) => (LocalStreamsFile::default(), false),
+            Err(HostdError::LegacySchemaVersion(_)) => {
+                let _ = validate_legacy_v1_backup_slot(&streams_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': replacing unmigrated legacy v1 streams.json with v2 format (preserving streams.json.v1.bak)"
+                ));
+                (LocalStreamsFile::default(), true)
+            }
+            Err(err) => return Err(err.into()),
+        };
     let existing_connects_file =
         LocalConnectsFile::load_from_file_optional(&connects_path)?.unwrap_or_default();
 
@@ -484,7 +530,7 @@ pub(crate) fn build_and_validate_pen_plan(
         .chain(next_shares_map.keys())
         .cloned()
         .collect();
-    let mut shares_changed = false;
+    let mut shares_changed = force_shares_write;
     for slug in all_share_slugs {
         let prev = existing_shares_map.get(&slug);
         let next = next_shares_map.get(&slug);
@@ -548,7 +594,7 @@ pub(crate) fn build_and_validate_pen_plan(
         .chain(next_streams_map.keys())
         .cloned()
         .collect();
-    let mut streams_changed = false;
+    let mut streams_changed = force_streams_write;
     for service in all_stream_slugs {
         let prev = existing_streams_map.get(&service);
         let next = next_streams_map.get(&service);
@@ -753,6 +799,7 @@ pub(crate) fn build_and_validate_pen_plan(
         diff_items,
         elevations,
         info_highlights,
+        migration_notes,
     })
 }
 
@@ -1335,6 +1382,14 @@ pub fn format_apply_plan(plan: &PlannedManifest) -> String {
                 sanitize_cli_display(&item.name),
                 item.detail
             ));
+        }
+    }
+
+    let migration_notes = plan.all_migration_notes();
+    if !migration_notes.is_empty() {
+        out.push_str("\nMigration notes:\n");
+        for note in migration_notes {
+            out.push_str(&format!("  * {note}\n"));
         }
     }
 

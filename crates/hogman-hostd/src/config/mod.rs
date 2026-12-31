@@ -46,7 +46,8 @@ pub use share::{
 };
 pub use shares_file::{
     LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    MAX_LOCAL_SHARES_FILE_BYTES, read_strict_owner_file, read_strict_owner_file_optional,
+    MAX_LOCAL_SHARES_FILE_BYTES, legacy_v1_backup_path, preserve_v1_backup_before_v2_overwrite,
+    read_strict_owner_file, read_strict_owner_file_optional, validate_legacy_v1_backup_slot,
     write_strict_owner_file,
 };
 pub use streams_file::{

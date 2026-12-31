@@ -256,7 +256,12 @@ impl ApplyReport {
                     }
                 }
                 elevations = p.elevations.iter().map(map_elevation).collect();
-                notices = p.info_highlights.clone();
+                notices = p
+                    .migration_notes
+                    .iter()
+                    .chain(p.info_highlights.iter())
+                    .cloned()
+                    .collect();
             }
             (shares, listeners, connects, send, elevations, notices)
         };
@@ -926,26 +931,46 @@ async fn apply_single_pen(
                 atomic_write_private(&connects_path, &connects_bytes)?;
                 wrote_connects = true;
             }
-            if write_shares
-                && let Err(err) = atomic_write_private(&shares_path, &shares_bytes)
-            {
-                if wrote_connects {
-                    let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+            if write_shares {
+                if let Err(err) = hogman_hostd::config::preserve_v1_backup_before_v2_overwrite(
+                    &shares_path,
+                    hogman_hostd::config::MAX_LOCAL_SHARES_FILE_BYTES,
+                ) {
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(crate::CliError::Config(err.to_string()));
                 }
-                return Err(err);
-            } else if write_shares {
+                if let Err(err) = atomic_write_private(&shares_path, &shares_bytes) {
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(err);
+                }
                 wrote_shares = true;
             }
-            if write_streams
-                && let Err(err) = atomic_write_private(&streams_path, &streams_bytes)
-            {
-                if wrote_shares {
-                    let _ = restore_file_bytes(&shares_path, rb.prev_shares_bytes.as_deref());
+            if write_streams {
+                if let Err(err) = hogman_hostd::config::preserve_v1_backup_before_v2_overwrite(
+                    &streams_path,
+                    hogman_hostd::config::MAX_LOCAL_STREAMS_FILE_BYTES,
+                ) {
+                    if wrote_shares {
+                        let _ = restore_file_bytes(&shares_path, rb.prev_shares_bytes.as_deref());
+                    }
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(crate::CliError::Config(err.to_string()));
                 }
-                if wrote_connects {
-                    let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                if let Err(err) = atomic_write_private(&streams_path, &streams_bytes) {
+                    if wrote_shares {
+                        let _ = restore_file_bytes(&shares_path, rb.prev_shares_bytes.as_deref());
+                    }
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
 
             // Persist local host shares sequence & pins when metadata changed (online OR offline).

@@ -427,6 +427,9 @@ async fn doctor_reports_background_service_and_browser_native_messaging_status()
         state_dir: state_dir.clone(),
         service_dir_override: Some(agents_dir),
         uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
     let browser_env = BrowserSetupEnv {
         platform: BrowserPlatform::MacOs,

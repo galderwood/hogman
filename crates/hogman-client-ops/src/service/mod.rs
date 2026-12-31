@@ -10,10 +10,20 @@
 //! - Windows: per-user Scheduled Task (`\HogmanDaemon`, `ONLOGON`, zero UAC,
 //!   direct `schtasks.exe` argv arrays — never `cmd /c`)
 
+pub mod addon;
 pub mod launchd;
 pub mod systemd;
 pub mod windows;
 
+pub use addon::{
+    ADDON_LOG_MAX_BYTES, AddonServiceInstallOutcome, AddonServiceStatus,
+    AddonServiceUninstallOutcome, MAX_ADDON_EXEC_ARGS, MAX_ADDON_SERVICES,
+    MAX_SERVICES_LEDGER_BYTES, ManagedAddonServiceSpec, ManagedServicesLedger,
+    SERVICES_LEDGER_FILENAME, SERVICES_LEDGER_VERSION, VerifiedAddonServiceSpec,
+    load_services_ledger_optional, refuse_root_for_addon_service, save_services_ledger,
+    services_ledger_path, validate_addon_service_slug, verify_addon_cwd,
+    verify_addon_service_spec,
+};
 pub use hogman_client_core::windows_acl;
 
 #[cfg(test)]
@@ -353,14 +363,28 @@ pub struct ServiceEnv {
     pub service_dir_override: Option<PathBuf>,
     /// Current effective Unix UID (`None` on Windows).
     pub uid: Option<u32>,
+    /// Captured `SUDO_UID` environment variable on Unix (`None` when unset or on Windows).
+    pub sudo_uid: Option<String>,
+    /// Optional Windows current user SID (`S-1-...`, resolved automatically on Windows; injectable for cross-platform tests).
+    pub windows_user_sid: Option<String>,
+    /// Optional explicit `hogman` executable path used to populate `HOGMAN_BIN` in addon units
+    /// (defaults to `std::env::current_exe()` when `None`).
+    pub hogman_bin: Option<PathBuf>,
 }
 
 impl ServiceEnv {
     /// Builds a [`ServiceEnv`] from the current OS environment.
     pub fn from_system(state_dir: PathBuf) -> Self {
+        #[cfg(windows)]
+        let home_dir = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
         let home_dir = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+
         let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -371,6 +395,14 @@ impl ServiceEnv {
         let uid = crate::peer_uid::current_uid().ok();
         #[cfg(not(unix))]
         let uid = None;
+        #[cfg(unix)]
+        let sudo_uid = std::env::var("SUDO_UID").ok().filter(|v| !v.is_empty());
+        #[cfg(not(unix))]
+        let sudo_uid = None;
+        #[cfg(windows)]
+        let windows_user_sid = windows_acl::current_windows_user_sid().ok();
+        #[cfg(not(windows))]
+        let windows_user_sid = None;
 
         Self {
             platform: ServicePlatform::current(),
@@ -380,6 +412,9 @@ impl ServiceEnv {
             state_dir,
             service_dir_override: None,
             uid,
+            sudo_uid,
+            windows_user_sid,
+            hogman_bin: None,
         }
     }
 
@@ -467,6 +502,23 @@ pub fn validate_no_control_chars(label: &str, value: &str) -> anyhow::Result<()>
         bail!("{label} must not contain NUL or ASCII control characters");
     }
     Ok(())
+}
+
+/// XML-escapes an interpolated text string after rejecting NUL and ASCII control characters.
+pub fn xml_escape_text(label: &str, value: &str) -> anyhow::Result<String> {
+    validate_no_control_chars(label, value)?;
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    Ok(out)
 }
 
 /// Rejects NUL or ASCII control characters in a UTF-8 path and returns its string form.
@@ -683,7 +735,8 @@ pub(crate) fn verify_executable_binary_for_uid(
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_ancestor_dir_policy(
+pub(crate) fn verify_ancestor_dir_policy_for(
+    subject: &str,
     canon: &Path,
     dir: &Path,
     is_immediate_parent: bool,
@@ -694,20 +747,24 @@ pub(crate) fn verify_ancestor_dir_policy(
     expected_uid: u32,
 ) -> anyhow::Result<()> {
     let label = if is_immediate_parent {
-        "parent"
+        if subject == "cwd" && canon == dir {
+            "working"
+        } else {
+            "parent"
+        }
     } else {
         "ancestor"
     };
     if is_symlink || !is_dir {
         bail!(
-            "refusing binary '{}': {label} directory '{}' must be a real directory (not a symlink)",
+            "refusing {subject} '{}': {label} directory '{}' must be a real directory (not a symlink)",
             canon.display(),
             dir.display()
         );
     }
     if duid != expected_uid && duid != 0 {
         bail!(
-            "refusing binary '{}': {label} directory '{}' is owned by UID {duid} (expected {expected_uid} or root)",
+            "refusing {subject} '{}': {label} directory '{}' is owned by UID {duid} (expected {expected_uid} or root)",
             canon.display(),
             dir.display()
         );
@@ -715,7 +772,7 @@ pub(crate) fn verify_ancestor_dir_policy(
     if is_immediate_parent {
         if (dmode & 0o022) != 0 {
             bail!(
-                "refusing binary '{}': parent directory '{}' is group- or world-writable (mode {:04o})",
+                "refusing {subject} '{}': {label} directory '{}' is group- or world-writable (mode {:04o})",
                 canon.display(),
                 dir.display(),
                 dmode
@@ -723,13 +780,38 @@ pub(crate) fn verify_ancestor_dir_policy(
         }
     } else if (dmode & 0o022) != 0 && !(duid == 0 && (dmode & 0o1000) != 0) {
         bail!(
-            "refusing binary '{}': ancestor directory '{}' is group- or world-writable without root-owned sticky bit (mode {:04o}, uid {duid})",
+            "refusing {subject} '{}': ancestor directory '{}' is group- or world-writable without root-owned sticky bit (mode {:04o}, uid {duid})",
             canon.display(),
             dir.display(),
             dmode
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ancestor_dir_policy(
+    canon: &Path,
+    dir: &Path,
+    is_immediate_parent: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    duid: u32,
+    dmode: u32,
+    expected_uid: u32,
+) -> anyhow::Result<()> {
+    verify_ancestor_dir_policy_for(
+        "binary",
+        canon,
+        dir,
+        is_immediate_parent,
+        is_dir,
+        is_symlink,
+        duid,
+        dmode,
+        expected_uid,
+    )
 }
 
 #[cfg(not(unix))]
@@ -890,5 +972,110 @@ pub fn uninstall_service(
         ServicePlatform::Launchd => launchd::uninstall(env, runner, kind),
         ServicePlatform::Systemd => systemd::uninstall(env, runner, kind),
         ServicePlatform::Windows => windows::uninstall(env, runner, kind),
+    }
+}
+
+/// Validates platform-specific constraints for an already-verified addon service specification
+/// (used in `hogman apply` Phase 0 / `--dry-run` with zero side effects).
+pub fn validate_addon_service_for_platform(
+    env: &ServiceEnv,
+    verified: &VerifiedAddonServiceSpec,
+) -> anyhow::Result<()> {
+    refuse_root_for_addon_service(env)?;
+    match env.platform {
+        ServicePlatform::Launchd => launchd::validate_addon_platform(env, verified),
+        ServicePlatform::Systemd => systemd::validate_addon_platform(env, verified),
+        ServicePlatform::Windows => windows::validate_addon_platform(env, verified),
+    }
+}
+
+/// Installs (or updates) and starts a declarative per-user OS-native addon service (`D-129`).
+pub fn install_addon_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+    spec: &ManagedAddonServiceSpec,
+) -> anyhow::Result<AddonServiceInstallOutcome> {
+    crate::dev_guard::ensure_not_prod_state_dir(&env.state_dir)?;
+    refuse_root_for_addon_service(env)?;
+    match env.platform {
+        ServicePlatform::Launchd => launchd::install_addon(env, runner, name, spec),
+        ServicePlatform::Systemd => systemd::install_addon(env, runner, name, spec),
+        ServicePlatform::Windows => windows::install_addon(env, runner, name, spec),
+    }
+}
+
+/// Queries status for a managed per-user addon service (`D-129`).
+pub fn addon_service_status(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<AddonServiceStatus> {
+    refuse_root_for_addon_service(env)?;
+    validate_addon_service_slug(name)?;
+    match env.platform {
+        ServicePlatform::Launchd => launchd::status_addon(env, runner, name),
+        ServicePlatform::Systemd => systemd::status_addon(env, runner, name),
+        ServicePlatform::Windows => windows::status_addon(env, runner, name),
+    }
+}
+
+/// Starts an already-installed per-user addon service (`D-129`).
+pub fn start_addon_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<String> {
+    refuse_root_for_addon_service(env)?;
+    validate_addon_service_slug(name)?;
+    match env.platform {
+        ServicePlatform::Launchd => launchd::start_addon(env, runner, name),
+        ServicePlatform::Systemd => systemd::start_addon(env, runner, name),
+        ServicePlatform::Windows => windows::start_addon(env, runner, name),
+    }
+}
+
+/// Stops a running per-user addon service (`D-129`).
+pub fn stop_addon_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<String> {
+    refuse_root_for_addon_service(env)?;
+    validate_addon_service_slug(name)?;
+    match env.platform {
+        ServicePlatform::Launchd => launchd::stop_addon(env, runner, name),
+        ServicePlatform::Systemd => systemd::stop_addon(env, runner, name),
+        ServicePlatform::Windows => windows::stop_addon(env, runner, name),
+    }
+}
+
+/// Restarts a per-user addon service (`D-129`).
+pub fn restart_addon_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<String> {
+    refuse_root_for_addon_service(env)?;
+    validate_addon_service_slug(name)?;
+    match env.platform {
+        ServicePlatform::Launchd => launchd::restart_addon(env, runner, name),
+        ServicePlatform::Systemd => systemd::restart_addon(env, runner, name),
+        ServicePlatform::Windows => windows::restart_addon(env, runner, name),
+    }
+}
+
+/// Stops, disables/unloads, and removes a managed per-user addon service unit (`D-129`).
+pub fn uninstall_addon_service(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    name: &str,
+) -> anyhow::Result<AddonServiceUninstallOutcome> {
+    refuse_root_for_addon_service(env)?;
+    validate_addon_service_slug(name)?;
+    match env.platform {
+        ServicePlatform::Launchd => launchd::uninstall_addon(env, runner, name),
+        ServicePlatform::Systemd => systemd::uninstall_addon(env, runner, name),
+        ServicePlatform::Windows => windows::uninstall_addon(env, runner, name),
     }
 }

@@ -931,6 +931,7 @@ pub fn preserve_v1_backup_before_v2_overwrite(
         return Ok(None);
     }
 
+    #[cfg(unix)]
     let parent = backup_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

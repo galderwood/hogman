@@ -13,6 +13,19 @@ pub use hogman_win_proc::sddl::{
     strip_windows_verbatim_prefix_str, windows_owner_only_icacls_hint,
 };
 
+/// Strictly validates a numeric Windows SID string (`^S-1-[0-9]+(-[0-9]+)*$`).
+pub fn validate_windows_sid(sid: &str) -> anyhow::Result<()> {
+    hogman_win_proc::validate_sid_string(sid).map_err(anyhow::Error::from)
+}
+
+/// On Windows, returns the current process's cached numeric user SID string (`S-1-...`).
+#[cfg(windows)]
+pub fn current_windows_user_sid() -> anyhow::Result<String> {
+    hogman_win_proc::current_user_sid_string()
+        .map(ToOwned::to_owned)
+        .map_err(anyhow::Error::from)
+}
+
 /// Verifies a Windows Security Descriptor Definition Language (SDDL) string against `#4401`
 /// executable/directory ownership and non-writable DACL security invariants.
 pub fn verify_windows_sddl_security(

@@ -4,8 +4,10 @@
 //! and cleanly guarded for relocated test binaries without a source checkout (`#6634`).
 //!
 //! Locks:
-//! 1. Top-level `hogman.toml` schema fields (`HogmanManifest`, `PenManifest`,
-//!    `ShareManifestEntry`, `ListenerManifestEntry`, `ConnectManifestEntry`, `AllowManifestValue`).
+//! 1. Top-level `hogman.toml` schema fields (`HogmanManifest`, `ServiceManifestEntry`,
+//!    `PenManifest`, `ShareManifestEntry`, `ListenerManifestEntry`, `ConnectManifestEntry`,
+//!    `AllowManifestValue`). Note: `[services.<name>]` runs arbitrary local code as your OS user
+//!    at every login (no shell-denylist security claim).
 //! 2. Workspace-wide `ALPN_*` constant declarations across all crates (`ALPN_WEB`, `ALPN_STREAM`,
 //!    `ALPN_REVOCATION_PUSH`).
 //! 3. Persistent state filenames under `<state_dir>`, `pens/<gid>/`, `pobox/<gid>/`, `acme/`,
@@ -32,8 +34,9 @@ use hogman_cli::daemon::{
 };
 use hogman_cli::manifest::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry,
-    MANIFEST_VERSION, PenManifest, ShareManifestEntry,
+    MANIFEST_VERSION, PenManifest, ServiceManifestEntry, ShareManifestEntry,
 };
+use hogman_cli::service::{SERVICES_LEDGER_FILENAME, services_ledger_path};
 use hogman_cli::state::{HotKeySlot, OwnerCustodyKind, OwnerKeySlot, OwnerKeyVault};
 use hogman_cli::update::UPDATE_SERIAL_FILENAME;
 use hogman_client_core::share_query::default_shares_file_path;
@@ -387,7 +390,13 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         bind: "127.0.0.1:9001".to_owned(),
         peer: Some("@alice/laptop".to_owned()),
     };
+    let service = ServiceManifestEntry {
+        exec: vec!["/usr/local/bin/example-addon".to_owned(), "--serve".to_owned()],
+        cwd: Some("/srv/example-addon".to_owned()),
+    };
 
+    let mut services = BTreeMap::new();
+    services.insert("example-addon".to_owned(), service.clone());
     let mut shares = BTreeMap::new();
     shares.insert("web".to_owned(), share.clone());
     let mut listeners = BTreeMap::new();
@@ -404,6 +413,7 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
     pens.insert("demo".to_owned(), pen.clone());
     let manifest = HogmanManifest {
         version: MANIFEST_VERSION,
+        services: Some(services),
         pens,
     };
 
@@ -411,8 +421,10 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
     // adding OR removing any field on any manifest schema struct fails to compile.
     let HogmanManifest {
         version: _,
+        services: _,
         pens: _,
     } = &manifest;
+    let ServiceManifestEntry { exec: _, cwd: _ } = &service;
     let PenManifest {
         shares: _,
         listeners: _,
@@ -463,7 +475,11 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         items.iter().map(|&s| s.to_owned()).collect()
     };
 
-    assert_eq!(keys_of(root_tbl), set_of(&["version", "pens"]));
+    assert_eq!(keys_of(root_tbl), set_of(&["version", "services", "pens"]));
+    let service_tbl = root_tbl["services"]["example-addon"]
+        .as_table()
+        .expect("service TOML table");
+    assert_eq!(keys_of(service_tbl), set_of(&["exec", "cwd"]));
     let pen_tbl = root_tbl["pens"]["demo"]
         .as_table()
         .expect("pen TOML table");
@@ -499,6 +515,7 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
             extract_pub_type_names(&code, "struct"),
             set_of(&[
                 "HogmanManifest",
+                "ServiceManifestEntry",
                 "PenManifest",
                 "ShareManifestEntry",
                 "ListenerManifestEntry",
@@ -697,6 +714,11 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
     assert_eq!(SEND_STAGING_LOCK_FILENAME, "send_staging.lock");
     assert_eq!(SEND_ACTIVE_DIR_NAME, "send_active");
     assert_eq!(STAGING_META_FILENAME, ".meta.json");
+    assert_eq!(SERVICES_LEDGER_FILENAME, "services.json");
+    assert_eq!(
+        services_ledger_path(dummy_state),
+        dummy_state.join("services.json")
+    );
 
     let shares_path = default_shares_file_path(dummy_state, &gid);
     assert_eq!(
@@ -840,6 +862,11 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
             "crates/hogman-client-core/src/state/pobox.rs",
             "POBOX_DOORS_INDEX_FILE",
             "pobox_doors.json",
+        ),
+        (
+            "crates/hogman-client-ops/src/service/addon.rs",
+            "SERVICES_LEDGER_FILENAME",
+            "services.json",
         ),
         (
             "crates/hogman-daemon/src/daemon/ipc.rs",

@@ -6504,6 +6504,9 @@ fn t6_04_probe_service_health_probes_unified_daemon_only() {
         state_dir: tmp.join("state"),
         service_dir_override: Some(agents_dir),
         uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
 
     let clean_runner = RecordingRunner {

@@ -178,7 +178,8 @@ impl CertManager {
 
         // Enforce persisted exponential retry backoff across restarts, failing closed on
         // symlink/permission/I/O errors and logging loudly if `retry.json` JSON is corrupt (`SE-09`).
-        let retry_state = match self.storage.load_retry_state_checked()? {
+        // Offloaded via `spawn_blocking` so bounded `SHORT_LOCK_TIMEOUT` waits never block a Tokio worker.
+        let retry_state = match self.load_retry_state_async().await? {
             crate::storage::RetryStateLoad::Loaded(state) => state,
             crate::storage::RetryStateLoad::CorruptJson(msg) => {
                 warn!(
@@ -209,7 +210,7 @@ impl CertManager {
                     },
                     &fqdn_lock,
                 )?;
-                self.storage.clear_retry(canonical)?;
+                self.clear_retry_async(canonical).await?;
                 Ok(issued)
             }
             Err(err) => {
@@ -217,12 +218,15 @@ impl CertManager {
                     Some((ts, sc)) => (Some(ts.saturating_sub(now).max(1) as u64), Some(sc)),
                     None => (None, None),
                 };
-                if let Err(persist_err) = self.storage.record_failure_with_scope(
-                    canonical,
-                    &err.to_string(),
-                    retry_after_secs,
-                    scope,
-                ) {
+                if let Err(persist_err) = self
+                    .record_failure_async(
+                        canonical,
+                        err.to_string(),
+                        retry_after_secs,
+                        scope.map(str::to_owned),
+                    )
+                    .await
+                {
                     warn!(
                         fqdn = %canonical,
                         error = %persist_err,
@@ -255,7 +259,7 @@ impl CertManager {
                     },
                     &fqdn_lock,
                 )?;
-                self.storage.clear_retry(canonical)?;
+                self.clear_retry_async(canonical).await?;
                 Ok(issued)
             }
             Err(err) => {
@@ -264,12 +268,15 @@ impl CertManager {
                     Some((ts, sc)) => (Some(ts.saturating_sub(now).max(1) as u64), Some(sc)),
                     None => (None, None),
                 };
-                if let Err(persist_err) = self.storage.record_failure_with_scope(
-                    canonical,
-                    &err.to_string(),
-                    retry_after_secs,
-                    scope,
-                ) {
+                if let Err(persist_err) = self
+                    .record_failure_async(
+                        canonical,
+                        err.to_string(),
+                        retry_after_secs,
+                        scope.map(str::to_owned),
+                    )
+                    .await
+                {
                     warn!(
                         fqdn = %canonical,
                         error = %persist_err,
@@ -312,6 +319,43 @@ impl CertManager {
             return Ok(None);
         }
         Ok(Some(existing))
+    }
+
+    async fn load_retry_state_async(&self) -> Result<crate::storage::RetryStateLoad> {
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || storage.load_retry_state_checked())
+            .await
+            .map_err(|err| AcmeError::Storage(format!("ACME retry-state load task failed: {err}")))?
+    }
+
+    async fn clear_retry_async(&self, canonical: &str) -> Result<()> {
+        let storage = self.storage.clone();
+        let fqdn = canonical.to_owned();
+        tokio::task::spawn_blocking(move || storage.clear_retry(&fqdn))
+            .await
+            .map_err(|err| AcmeError::Storage(format!("ACME retry-state clear task failed: {err}")))?
+    }
+
+    async fn record_failure_async(
+        &self,
+        canonical: &str,
+        reason: String,
+        retry_after_secs: Option<u64>,
+        rate_limit_scope: Option<String>,
+    ) -> Result<()> {
+        let storage = self.storage.clone();
+        let fqdn = canonical.to_owned();
+        tokio::task::spawn_blocking(move || {
+            storage.record_failure_with_scope(
+                &fqdn,
+                &reason,
+                retry_after_secs,
+                rate_limit_scope.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| AcmeError::Storage(format!("ACME retry-state record task failed: {err}")))?
+        .map(|_| ())
     }
 
     /// Loads a cached certificate for `fqdn` and builds a `rustls::sign::CertifiedKey`

@@ -133,7 +133,7 @@ impl OwnerSyncFixture {
                 enc_dk_recovery: rec_bundle.enc_dk_recovery,
                 initial_device_pubkey: dev_pk,
                 initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: dev_ek,
+                initial_device_ek: dev_ek.clone(),
                 initial_device_pop: dev_pop,
                 initial_device_is_host: false,
                 initial_device_wrap: dev_wrap,
@@ -253,7 +253,7 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
     let (outcome, state_opt) = apply_pen_sync_result(
         &mut fx.store,
         &fx.hot,
-        &fx.owner,
+        Some(&fx.owner),
         &prepared,
         fetched,
         false,
@@ -349,7 +349,7 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
     let (outcome2, _) = apply_pen_sync_result(
         &mut fx.store,
         &fx.hot,
-        &fx.owner,
+        Some(&fx.owner),
         &prepared2,
         fetched2,
         false,
@@ -533,8 +533,9 @@ mod perf002_tests {
 
     use super::unique_tmp_dir;
     use crate::ops::sync::{
-        FetchedPenSync, apply_pen_sync_result, fetch_pen_sync_network_with_owner_fallback,
-        prepare_pen_sync, sync_authority_state_from_registry, sync_pen_once,
+        FetchedPenSync, apply_pen_sync_result, fetch_pen_sync_network,
+        fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync,
+        sync_authority_state_from_registry, sync_pen_once,
     };
     use crate::ops::{
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
@@ -562,6 +563,8 @@ mod perf002_tests {
         checkpoints: BTreeMap<String, Vec<u8>>,
         /// Optional signed directory CBOR.
         directory_cbor: Option<Vec<u8>>,
+        /// Optional wrapped GMK CBOR keyed by `(owner_epoch, gmk_epoch, device_pk_hex)`.
+        wraps: BTreeMap<(u64, u64, String), Vec<u8>>,
         /// Reported metadata (defaults to matching latest state).
         head_seq: u64,
         head_hash: EntryHash,
@@ -573,6 +576,8 @@ mod perf002_tests {
         incremental_override: Option<serde_json::Value>,
         /// Every `since_seq` query value received by `GET /v2/pens/{gid}/entries`.
         recorded_since_seqs: Vec<u64>,
+        /// Every `(owner_epoch, gmk_epoch)` requested via `GET /v2/pens/{gid}/wraps/...`.
+        recorded_wrap_requests: Vec<(u64, u64)>,
     }
 
     impl ScriptedEntriesState {
@@ -585,6 +590,7 @@ mod perf002_tests {
                     active_entries,
                     checkpoints: BTreeMap::new(),
                     directory_cbor: None,
+                    wraps: BTreeMap::new(),
                     head_seq: state.head_seq(),
                     head_hash: state.head_hash(),
                     owner_epoch: state.owner_epoch(),
@@ -593,6 +599,7 @@ mod perf002_tests {
                     frozen: state.is_frozen(),
                     incremental_override: None,
                     recorded_since_seqs: Vec::new(),
+                    recorded_wrap_requests: Vec::new(),
                 })),
             }
         }
@@ -626,12 +633,24 @@ mod perf002_tests {
             self.inner.lock().unwrap().directory_cbor = Some(cbor);
         }
 
+        fn insert_wrap(&self, owner_epoch: u64, gmk_epoch: u64, device_pk_hex: String, cbor: Vec<u8>) {
+            self.inner
+                .lock()
+                .unwrap()
+                .wraps
+                .insert((owner_epoch, gmk_epoch, device_pk_hex), cbor);
+        }
+
         fn set_incremental_override(&self, json: serde_json::Value) {
             self.inner.lock().unwrap().incremental_override = Some(json);
         }
 
         fn take_recorded_since_seqs(&self) -> Vec<u64> {
             std::mem::take(&mut self.inner.lock().unwrap().recorded_since_seqs)
+        }
+
+        fn take_recorded_wrap_requests(&self) -> Vec<(u64, u64)> {
+            std::mem::take(&mut self.inner.lock().unwrap().recorded_wrap_requests)
         }
     }
 
@@ -698,9 +717,17 @@ mod perf002_tests {
         }
     }
 
-    async fn handle_get_wrap() -> impl IntoResponse {
+    async fn handle_get_wrap(
+        State(st): State<ScriptedEntriesState>,
+        AxumPath((_gid, owner_epoch, gmk_epoch, device_pk)): AxumPath<(String, u64, u64, String)>,
+    ) -> impl IntoResponse {
+        let mut g = st.inner.lock().unwrap();
+        g.recorded_wrap_requests.push((owner_epoch, gmk_epoch));
         // Returning 404 lets sync fall back to the verified inline wrap in Genesis/AddDevice.
-        StatusCode::NOT_FOUND
+        match g.wraps.get(&(owner_epoch, gmk_epoch, device_pk)) {
+            Some(cbor) => (StatusCode::OK, cbor.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
     }
 
     async fn handle_get_directory(State(st): State<ScriptedEntriesState>) -> impl IntoResponse {
@@ -727,6 +754,7 @@ mod perf002_tests {
         sk_owner: Ed25519SecretKey,
         rec_bundle: GeneratedRecoveryBundle,
         sk_dev: Ed25519SecretKey,
+        dev_ek: hogman_dag::HybridKemPublicKey,
         state: AuthorityState,
         gmk: Gmk,
         dir: DirectorySnapshot,
@@ -811,7 +839,7 @@ mod perf002_tests {
                     enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
                     initial_device_pubkey: dev_pk,
                     initial_device_key_alg: SigAlg::Ed25519,
-                    initial_device_ek: dev_ek,
+                    initial_device_ek: dev_ek.clone(),
                     initial_device_pop: dev_pop,
                     initial_device_is_host: false,
                     initial_device_wrap: dev_wrap,
@@ -895,6 +923,7 @@ mod perf002_tests {
                 sk_owner,
                 rec_bundle,
                 sk_dev,
+                dev_ek,
                 state,
                 gmk,
                 dir,
@@ -1049,9 +1078,16 @@ mod perf002_tests {
             }
             other => panic!("expected Active sync, got {other:?}"),
         }
-        let (outcome, _) =
-            apply_pen_sync_result(&mut h.store, &h.hot, &h.owner, &prepared, fetched, false, false)
-                .unwrap();
+        let (outcome, _) = apply_pen_sync_result(
+            &mut h.store,
+            &h.hot,
+            Some(&h.owner),
+            &prepared,
+            fetched,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(outcome.head_seq, 1);
         assert_eq!(h.server_state.take_recorded_since_seqs(), vec![1]);
         #[cfg(unix)]
@@ -1345,6 +1381,368 @@ mod perf002_tests {
         assert_eq!(updated_rec.owner_epoch, 2);
         assert_eq!(updated_rec.min_owner_epoch, 2);
         assert_eq!(updated_rec.pk_owner, new_owner_sk.public_key());
+
+        h.shutdown();
+    }
+
+    #[tokio::test]
+    async fn run035_noop_background_sync_skips_client_state_and_gmk_rewrite_and_real_change_writes()
+    {
+        use std::time::{Duration, SystemTime};
+
+        use crate::state::{HotKeySlot, HotKeychainStore, open_hot_keychain};
+
+        let mut h = ScriptedRegistryHarness::setup().await;
+        // Mirror keys into a real on-disk HotKeychain in `h.store.root_dir()` so we verify
+        // zero disk rewrites on BOTH `client_state.json` AND `keys/pen-gmk-<gid>.key`!
+        let real_hot = open_hot_keychain(h.store.root_dir()).unwrap();
+        let seed_bytes = h
+            .hot
+            .load_hot_secret(&HotKeySlot::DeviceTransportMasterSeed)
+            .unwrap()
+            .unwrap();
+        real_hot
+            .store_hot_secret(
+                &HotKeySlot::DeviceTransportMasterSeed,
+                crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                &seed_bytes,
+            )
+            .unwrap();
+        let kem_bytes = h
+            .hot
+            .load_hot_secret(&HotKeySlot::DeviceHybridKem(h.group_id))
+            .unwrap()
+            .unwrap();
+        real_hot
+            .store_hot_secret(
+                &HotKeySlot::DeviceHybridKem(h.group_id),
+                crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                &kem_bytes,
+            )
+            .unwrap();
+        store_pen_gmk(&real_hot, h.group_id, &h.gmk).unwrap();
+
+        let state_path = h.store.root_dir().join("client_state.json");
+        let gmk_path = h
+            .store
+            .root_dir()
+            .join("keys")
+            .join(format!("{}.key", HotKeySlot::PenGmk(h.group_id).slot_id()));
+        assert!(state_path.exists());
+        assert!(gmk_path.exists());
+
+        // 1. First background sync seeds `notified_member_devices_seeded = true`.
+        let prep1 =
+            prepare_pen_sync(&h.store, &real_hot, &h.group_id.to_hex(), None, true).unwrap();
+        let fetched1 = fetch_pen_sync_network(&prep1).await.unwrap();
+        apply_pen_sync_result(&mut h.store, &real_hot, None, &prep1, fetched1, false, false)
+            .unwrap();
+
+        // Backdate `client_state.json` and `keys/pen-gmk-<gid>.key` deterministically so any
+        // rewrite jumps mtime forward across macOS, Linux, and Windows without wall-clock sleep.
+        let backdate = |p: &std::path::Path| -> SystemTime {
+            let past = SystemTime::now() - Duration::from_secs(120);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+            std::fs::symlink_metadata(p).unwrap().modified().unwrap()
+        };
+
+        let state_mtime_before = backdate(&state_path);
+        let gmk_mtime_before = backdate(&gmk_path);
+        #[cfg(unix)]
+        let state_unix_before = file_ino_and_mtime(&state_path);
+        #[cfg(unix)]
+        let gmk_unix_before = file_ino_and_mtime(&gmk_path);
+
+        // 2. Second back-to-back no-op background sync (`save_registry = false`, `owner = None`)
+        //    MUST leave `client_state.json` and `keys/pen-gmk-<gid>.key` untouched on disk!
+        let prep2 =
+            prepare_pen_sync(&h.store, &real_hot, &h.group_id.to_hex(), None, true).unwrap();
+        let fetched2 = fetch_pen_sync_network(&prep2).await.unwrap();
+        let (out2, _) =
+            apply_pen_sync_result(&mut h.store, &real_hot, None, &prep2, fetched2, false, false)
+                .unwrap();
+        assert_eq!(out2.head_seq, 1);
+        assert_eq!(out2.directory_seq, 1);
+        assert!(out2.gmk_unwrap_ok);
+        assert_eq!(
+            std::fs::symlink_metadata(&state_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            state_mtime_before,
+            "no-op background sync must NOT rewrite client_state.json"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&gmk_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            gmk_mtime_before,
+            "no-op background sync with cached GMK must NOT rewrite keys/pen-gmk-<gid>.key"
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(file_ino_and_mtime(&state_path), state_unix_before);
+            assert_eq!(file_ino_and_mtime(&gmk_path), gmk_unix_before);
+        }
+
+        // 3. Real directory change (`dir_seq = 2`): background sync MUST rewrite `client_state.json` immediately!
+        let mut dir2 = h.dir.clone();
+        dir2.pen_name = "Updated Pen Name".to_owned();
+        let signed_dir2 =
+            SignedDirectorySnapshot::sign(&h.sk_owner, h.group_id, 1, 1, 2, &h.gmk, &dir2)
+                .unwrap();
+        h.server_state
+            .set_directory_cbor(signed_dir2.to_canonical_cbor().unwrap());
+
+        let prep3 =
+            prepare_pen_sync(&h.store, &real_hot, &h.group_id.to_hex(), None, true).unwrap();
+        let fetched3 = fetch_pen_sync_network(&prep3).await.unwrap();
+        let (out3, _) =
+            apply_pen_sync_result(&mut h.store, &real_hot, None, &prep3, fetched3, false, false)
+                .unwrap();
+        assert_eq!(out3.directory_seq, 2);
+        assert_ne!(
+            std::fs::symlink_metadata(&state_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            state_mtime_before,
+            "directory_seq advance must rewrite client_state.json immediately"
+        );
+        assert_eq!(
+            ClientStore::open_readonly(h.store.root_dir().to_path_buf())
+                .unwrap()
+                .get_pen(&h.group_id)
+                .unwrap()
+                .directory_seq,
+            2
+        );
+
+        // 4. Real Layer-0 change (`head_seq = 2`): background sync MUST rewrite `client_state.json` immediately!
+        let state_mtime_before_seq2 = backdate(&state_path);
+        let _dev2 = h.append_add_device();
+        let prep4 =
+            prepare_pen_sync(&h.store, &real_hot, &h.group_id.to_hex(), None, true).unwrap();
+        let fetched4 = fetch_pen_sync_network(&prep4).await.unwrap();
+        let (out4, _) =
+            apply_pen_sync_result(&mut h.store, &real_hot, None, &prep4, fetched4, false, false)
+                .unwrap();
+        assert_eq!(out4.head_seq, 2);
+        assert_ne!(
+            std::fs::symlink_metadata(&state_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            state_mtime_before_seq2,
+            "head_seq advance must rewrite client_state.json immediately"
+        );
+
+        // 5. Interactive `save_registry = true` always writes `client_state.json` atomically even on no-op.
+        let state_mtime_before_save_reg = backdate(&state_path);
+        let prep5 =
+            prepare_pen_sync(&h.store, &real_hot, &h.group_id.to_hex(), None, true).unwrap();
+        let fetched5 = fetch_pen_sync_network(&prep5).await.unwrap();
+        apply_pen_sync_result(&mut h.store, &real_hot, None, &prep5, fetched5, true, false)
+            .unwrap();
+        assert_ne!(
+            std::fs::symlink_metadata(&state_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            state_mtime_before_save_reg,
+            "save_registry=true must always write client_state.json atomically"
+        );
+
+        h.shutdown();
+    }
+
+    #[tokio::test]
+    async fn run035_unchanged_gmk_epoch_reuses_cached_gmk_and_skips_wrap_fetch() {
+        use hogman_dag::RevokeDeviceOp;
+
+        use crate::ops::load_verified_pen_gmk;
+        use crate::state::{HotKeySlot, HotKeychainStore};
+
+        let mut h = ScriptedRegistryHarness::setup().await;
+        let _ = h.server_state.take_recorded_wrap_requests();
+
+        // 1. Steady-state sync with cached PenGmk at `gmk_epoch == 1`:
+        //    MUST reuse cached GMK and emit ZERO `GET /wraps/...` requests!
+        let prep1 = prepare_pen_sync(&h.store, &h.hot, &h.group_id.to_hex(), None, true).unwrap();
+        assert!(prep1.cached_gmk.is_some());
+        let fetched1 = fetch_pen_sync_network(&prep1).await.unwrap();
+        match &fetched1 {
+            FetchedPenSync::Active(active) => {
+                assert!(active.gmk_from_cache, "expected cached GMK reuse");
+                assert_eq!(active.wrapped_gmk_bytes, 0);
+            }
+            other => panic!("expected Active sync, got {other:?}"),
+        }
+        assert!(
+            h.server_state.take_recorded_wrap_requests().is_empty(),
+            "steady-state sync with matching cached PenGmk MUST skip GET /wraps"
+        );
+        let (out1, _) =
+            apply_pen_sync_result(&mut h.store, &h.hot, None, &prep1, fetched1, false, false)
+                .unwrap();
+        assert!(out1.gmk_unwrap_ok);
+        assert_eq!(out1.gmk_epoch, 1);
+
+        // 2. When PenGmk is absent from local keychain (`cached_gmk == None`), even at
+        //    unchanged `gmk_epoch == 1`, sync MUST fetch/unwrap GMK and re-persist it.
+        h.hot
+            .delete_hot_secret(&HotKeySlot::PenGmk(h.group_id))
+            .unwrap();
+        let prep_missing =
+            prepare_pen_sync(&h.store, &h.hot, &h.group_id.to_hex(), None, true).unwrap();
+        assert!(prep_missing.cached_gmk.is_none());
+        let fetched_missing = fetch_pen_sync_network(&prep_missing).await.unwrap();
+        match &fetched_missing {
+            FetchedPenSync::Active(active) => {
+                assert!(!active.gmk_from_cache);
+                assert!(active.wrapped_gmk_bytes > 0);
+            }
+            other => panic!("expected Active sync, got {other:?}"),
+        }
+        assert_eq!(
+            h.server_state.take_recorded_wrap_requests(),
+            vec![(1, 1)],
+            "missing PenGmk must fall back to GET /wraps/1/1/..."
+        );
+        apply_pen_sync_result(
+            &mut h.store,
+            &h.hot,
+            None,
+            &prep_missing,
+            fetched_missing,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            load_verified_pen_gmk(&h.hot, &h.state).unwrap().as_bytes(),
+            h.gmk.as_bytes()
+        );
+
+        // 3. Advance `gmk_epoch` 1 -> 2 (enroll & revoke a second device):
+        //    MUST fetch `GET /wraps/1/2/...`, unwrap `gmk2`, and persist `gmk2`!
+        let dev2 = h.append_add_device();
+        let gmk2 = Gmk::generate().unwrap();
+        let revoke_seq = h.state.head_seq() + 1;
+        let revoke_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: h.group_id,
+            seq: revoke_seq,
+            prev_hash: h.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: h.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: dev2.public_key(),
+                additional_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&h.group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &h.rec_bundle.ek_recovery,
+                    &h.group_id,
+                    1,
+                    2,
+                    &h.rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &h.group_id,
+                    1,
+                    2,
+                    revoke_seq,
+                    &h.sk_owner.public_key(),
+                    &h.dir,
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&h.sk_owner)
+        .unwrap();
+        h.state.apply_entry(revoke_entry.clone(), None).unwrap();
+        h.server_state.push_entry(revoke_entry, None, &h.state);
+
+        let dev_wrap2 = wrap_gmk(
+            &gmk2,
+            &h.dev_ek,
+            &h.group_id,
+            1,
+            2,
+            &h.sk_dev.public_key(),
+        )
+        .unwrap();
+        h.server_state.insert_wrap(
+            1,
+            2,
+            h.sk_dev.public_key().to_hex(),
+            dev_wrap2.to_canonical_cbor().unwrap(),
+        );
+        let signed_dir2 =
+            SignedDirectorySnapshot::sign(&h.sk_owner, h.group_id, 1, 2, 1, &gmk2, &h.dir)
+                .unwrap();
+        h.server_state
+            .set_directory_cbor(signed_dir2.to_canonical_cbor().unwrap());
+
+        let prep_rot = prepare_pen_sync(&h.store, &h.hot, &h.group_id.to_hex(), None, true).unwrap();
+        let fetched_rot = fetch_pen_sync_network(&prep_rot).await.unwrap();
+        match &fetched_rot {
+            FetchedPenSync::Active(active) => {
+                assert!(!active.gmk_from_cache, "rotated gmk_epoch must unwrap fresh GMK");
+                assert!(active.wrapped_gmk_bytes > 0);
+            }
+            other => panic!("expected Active sync on rotation, got {other:?}"),
+        }
+        assert_eq!(
+            h.server_state.take_recorded_wrap_requests(),
+            vec![(1, 2)],
+            "gmk_epoch advance 1 -> 2 MUST fetch GET /wraps/1/2/..."
+        );
+        let (out_rot, _) = apply_pen_sync_result(
+            &mut h.store,
+            &h.hot,
+            None,
+            &prep_rot,
+            fetched_rot,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_rot.gmk_epoch, 2);
+        assert_eq!(
+            load_verified_pen_gmk(&h.hot, &h.state).unwrap().as_bytes(),
+            gmk2.as_bytes()
+        );
+
+        // 4. Subsequent sync at `gmk_epoch == 2` again skips `GET /wraps` completely!
+        let prep_after =
+            prepare_pen_sync(&h.store, &h.hot, &h.group_id.to_hex(), None, true).unwrap();
+        let fetched_after = fetch_pen_sync_network(&prep_after).await.unwrap();
+        match &fetched_after {
+            FetchedPenSync::Active(active) => {
+                assert!(active.gmk_from_cache);
+                assert_eq!(active.wrapped_gmk_bytes, 0);
+            }
+            other => panic!("expected Active sync, got {other:?}"),
+        }
+        assert!(
+            h.server_state.take_recorded_wrap_requests().is_empty(),
+            "post-rotation steady-state sync at gmk_epoch=2 MUST skip GET /wraps"
+        );
 
         h.shutdown();
     }

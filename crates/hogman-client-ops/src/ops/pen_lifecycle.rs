@@ -604,7 +604,15 @@ pub async fn execute_pen_cancel_delete(
             .await
             {
                 Ok(fetched) => {
-                    match apply_pen_sync_result(store, hot, owner, &prepared, fetched, false, false) {
+                    match apply_pen_sync_result(
+                        store,
+                        hot,
+                        Some(owner),
+                        &prepared,
+                        fetched,
+                        false,
+                        false,
+                    ) {
                         Ok((sync_out, _)) => {
                             gmk_restored = sync_out.gmk_unwrap_ok;
                         }

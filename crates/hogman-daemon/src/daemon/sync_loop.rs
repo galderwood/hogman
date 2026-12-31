@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -984,29 +984,70 @@ fn spawn_pobox_wake_worker(
     })
 }
 
+/// RAII health-state tracker updating a pen's `sse_healthy` flag and waking the per-pen
+/// reconcile loop strictly when the stream transitions between healthy and unhealthy (`RUN-035`).
+struct SseHealthTracker(Option<(Arc<AtomicBool>, Arc<Notify>)>);
+
+impl SseHealthTracker {
+    fn set(&self, healthy: bool) {
+        if let Some((ref flag, ref notify)) = self.0 {
+            let prev = flag.swap(healthy, Ordering::AcqRel);
+            if prev != healthy {
+                notify.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for SseHealthTracker {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// Spawns a signed SSE `/v2/pens/{group_id}/watch?since_seq={head_seq}` background listener
 /// that wakes `sync_notify` whenever `log_entry`, `directory_updated`, `host_shares`, or `resync` arrives.
 pub fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
-    spawn_pen_sse_watcher_inner(params, None, None)
+    spawn_pen_sse_watcher_inner(params, None, None, None)
 }
 
 /// Variant of [`spawn_pen_sse_watcher`] that sweeps expired door keys on startup, drains PO Box
-/// on every SSE `/watch` (re)connect (`DX-07`/`RT-04`), and dispatches coalesced `pobox_direct`,
-/// `pobox_shout`, and `pobox_resync` wakeups through `pobox_signal`.
+/// on every SSE `/watch` (re)connect (`DX-07`/`RT-04`), dispatches coalesced `pobox_direct`,
+/// `pobox_shout`, and `pobox_resync` wakeups through `pobox_signal`, and tracks live SSE
+/// stream health via `(sse_healthy, sse_state_notify)` for idle fallback backoff (`RUN-035`).
 pub(super) fn spawn_pen_sse_watcher_with_pobox(
     params: PenSseWatchParams,
     state_dir: PathBuf,
     pobox_signal: PoboxWakeSignal,
+    sse_healthy: Arc<AtomicBool>,
+    sse_state_notify: Arc<Notify>,
 ) -> JoinHandle<()> {
-    spawn_pen_sse_watcher_inner(params, Some(state_dir), Some(pobox_signal))
+    spawn_pen_sse_watcher_inner(
+        params,
+        Some(state_dir),
+        Some(pobox_signal),
+        Some((sse_healthy, sse_state_notify)),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn spawn_pen_sse_watcher_with_health(
+    params: PenSseWatchParams,
+    sse_healthy: Arc<AtomicBool>,
+    sse_state_notify: Arc<Notify>,
+) -> JoinHandle<()> {
+    spawn_pen_sse_watcher_inner(params, None, None, Some((sse_healthy, sse_state_notify)))
 }
 
 fn spawn_pen_sse_watcher_inner(
     params: PenSseWatchParams,
     pobox_state_dir: Option<PathBuf>,
     external_pobox_signal: Option<PoboxWakeSignal>,
+    sse_health: Option<(Arc<AtomicBool>, Arc<Notify>)>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let health = SseHealthTracker(sse_health);
+        health.set(false);
         if let Some(ref state_dir) = pobox_state_dir {
             let sd = state_dir.clone();
             let now_unix = ops::unix_now_secs();
@@ -1140,6 +1181,7 @@ fn spawn_pen_sse_watcher_inner(
                         return;
                     }
                     backoff = min_backoff;
+                    health.set(true);
                     // Trigger #2 (`DX-07`/`RT-04`): drain queued PO Box direct + shout mail on
                     // every SSE `/watch` (re)connect so mail queued while offline is delivered!
                     if let Some(ref sig) = pobox_signal {
@@ -1188,8 +1230,10 @@ fn spawn_pen_sse_watcher_inner(
                             }
                         }
                     }
+                    health.set(false);
                 }
                 Ok(Ok(r)) => {
+                    health.set(false);
                     let status = r.status();
                     debug!(%status, group_id = %group_hex, "daemon SSE watch returned non-2xx; backing off");
                     if status == http::StatusCode::FORBIDDEN {
@@ -1197,9 +1241,11 @@ fn spawn_pen_sse_watcher_inner(
                     }
                 }
                 Ok(Err(err)) => {
+                    health.set(false);
                     debug!(%err, group_id = %group_hex, "daemon SSE watch unreachable; continuing offline");
                 }
                 Err(_) => {
+                    health.set(false);
                     debug!(
                         group_id = %group_hex,
                         timeout_secs = SSE_HEADER_TIMEOUT.as_secs(),

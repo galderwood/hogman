@@ -100,8 +100,9 @@ pub(crate) fn build_peer_identity_map(
     map
 }
 
-/// Default polling interval for the debounced `pens/*/shares.json` watcher (`200 ms`).
-pub const DEFAULT_SHARES_WATCH_INTERVAL: Duration = Duration::from_millis(200);
+/// Default polling interval for the debounced `pens/*/shares.json` watcher (`5 s`, `RUN-035`).
+/// CLI mutations (`share`, `listen`, `apply`, `connect`) push instant reloads over `ipc.sock`.
+pub const DEFAULT_SHARES_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Live per-pen slot atomically pairing the active embedded [`HostdServer`] and its
 /// lifecycle [`CancellationToken`] for in-process self-dial (`P1-2`).

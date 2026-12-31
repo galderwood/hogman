@@ -1444,7 +1444,7 @@ async fn d100_inflight_sync_after_wipe_fails_closed_without_resurrecting_state()
     let err = hogman_cli::ops::apply_pen_sync_result(
         &mut store_sync,
         &hot,
-        &vault,
+        Some(&vault),
         &prepared,
         fetched,
         false,
@@ -1561,7 +1561,7 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
     let err = hogman_cli::ops::apply_pen_sync_result(
         &mut store_sync,
         &server_hot,
-        &server_vault,
+        Some(&server_vault),
         &prepared,
         fetched,
         false,

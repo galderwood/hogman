@@ -46,11 +46,15 @@ fn cleanup_retired_wakes_best_effort(root_dir: &std::path::Path, group_id: &Grou
 
 /// Stage 3 of lock-free sync (`C5`): re-verifies monotonic pins (`R8-82-1` + `directory_seq`)
 /// against the latest on-disk [`PenClientRecord`] and persists atomically under brief `store_lock`,
-/// using strictly disjoint [`HotKeychainStore`] and [`OwnerKeyVaultStore`] handles.
+/// using strictly disjoint [`HotKeychainStore`] and optional [`OwnerKeyVaultStore`] handles.
+///
+/// Background daemon callers pass `owner = None` so `hogman-daemon` never opens or reads any
+/// cold owner vault (`I-137`); interactive CLI `hogman sync` / `hogman recover` pass
+/// `Some(&owner)` to reconcile staged `RotateOwner` pending keys and surface owner notices.
 pub fn apply_pen_sync_result(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
-    owner: &dyn OwnerKeyVaultStore,
+    owner: Option<&dyn OwnerKeyVaultStore>,
     prepared: &PreparedPenSync,
     fetched: FetchedPenSync,
     save_registry: bool,
@@ -94,8 +98,13 @@ pub fn apply_pen_sync_result(
                 |q_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
                     cleanup_retired_wakes_best_effort(root_dir, &group_id);
-                    let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
-                        .map_err(|e| crate::CliError::Config(e.to_string()));
+                    let pending_res = match owner {
+                        Some(owner_vault) => {
+                            reconcile_staged_pending_owner_keys(owner_vault, group_id, &state)
+                                .map_err(|e| crate::CliError::Config(e.to_string()))
+                        }
+                        None => Ok(()),
+                    };
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &q_rec.pen_slug,
@@ -146,8 +155,13 @@ pub fn apply_pen_sync_result(
                 |_, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
                     cleanup_retired_wakes_best_effort(root_dir, &group_id);
-                    let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
-                        .map_err(|e| crate::CliError::Config(e.to_string()));
+                    let pending_res = match owner {
+                        Some(owner_vault) => {
+                            reconcile_staged_pending_owner_keys(owner_vault, group_id, &state)
+                                .map_err(|e| crate::CliError::Config(e.to_string()))
+                        }
+                        None => Ok(()),
+                    };
                     delete_res?;
                     pending_res?;
                     Ok(())
@@ -218,8 +232,13 @@ pub fn apply_pen_sync_result(
                 |pd_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
                     cleanup_retired_wakes_best_effort(root_dir, &group_id);
-                    let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
-                        .map_err(|e| crate::CliError::Config(e.to_string()));
+                    let pending_res = match owner {
+                        Some(owner_vault) => {
+                            reconcile_staged_pending_owner_keys(owner_vault, group_id, &state)
+                                .map_err(|e| crate::CliError::Config(e.to_string()))
+                        }
+                        None => Ok(()),
+                    };
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &pd_rec.pen_slug,
@@ -261,6 +280,7 @@ pub fn apply_pen_sync_result(
                 authority_log_changed,
                 gmk,
                 wrapped_gmk_bytes,
+                gmk_from_cache,
                 resolved_dir,
                 new_dir_seq,
                 from_signed_directory,
@@ -283,224 +303,249 @@ pub fn apply_pen_sync_result(
             let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
             let mut hosting_enabled_notice = false;
             let prev_is_host_in_lock = std::cell::Cell::new(false);
-            let (persisted, ()) =
+            let prev_active_same_gmk_epoch = std::cell::Cell::new(false);
+            let mutate_fn = |updated_rec: &mut PenClientRecord| {
+                updated_rec.verify_authority_state(&state)?;
+                let prev_owner_epoch = updated_rec.owner_epoch;
+                let prev_gmk_epoch = updated_rec.gmk_epoch;
+                prev_is_host_in_lock.set(updated_rec.is_host);
+                prev_active_same_gmk_epoch.set(
+                    matches!(updated_rec.status, PenLifecycleStatus::Active)
+                        && prev_owner_epoch == state.owner_epoch()
+                        && prev_gmk_epoch == state.gmk_epoch(),
+                );
+                let prev_dir_in_lock = updated_rec.directory.clone();
+                if save_registry {
+                    updated_rec.registry_url = target_registry;
+                }
+                let same_owner_epoch = prev_owner_epoch == state.owner_epoch();
+                let same_gmk_or_first_sync =
+                    prev_gmk_epoch == 0 || prev_gmk_epoch == state.gmk_epoch();
+                let prev_pinned_dir_seq = if same_owner_epoch && same_gmk_or_first_sync {
+                    updated_rec.directory_seq
+                } else {
+                    0
+                };
+
+                let (effective_dir, effective_dir_seq, effective_from_signed_dir) =
+                    if same_owner_epoch
+                        && same_gmk_or_first_sync
+                        && new_dir_seq < prev_pinned_dir_seq
+                    {
+                        (updated_rec.directory.clone(), prev_pinned_dir_seq, false)
+                    } else {
+                        (resolved_dir, new_dir_seq, from_signed_directory)
+                    };
+                // #4487: When `owner_epoch` advances (`state.owner_epoch() > prev_owner_epoch`),
+                // treat the first verified `SignedDirectorySnapshot` signed by the new epoch's active
+                // `pk_owner` as authoritative (clearing retired-epoch `owner_signed_relay_urls` if it
+                // publishes `[]`, or replacing them if non-empty), while still refusing to clear on a
+                // missing/unsigned directory (404). Within the same epoch, only a signed directory
+                // strictly advancing `dir_seq` may explicitly clear relays.
+                let owner_epoch_advanced = state.owner_epoch() > prev_owner_epoch;
+                let can_clear_owner_relays = effective_from_signed_dir
+                    && effective_dir.is_some()
+                    && effective_dir_seq > 0
+                    && (owner_epoch_advanced
+                        || (same_owner_epoch
+                            && same_gmk_or_first_sync
+                            && effective_dir_seq > prev_pinned_dir_seq));
+
+                updated_rec.record_verified_authority_head(&state);
+                updated_rec.owner_epoch = state.owner_epoch();
+                updated_rec.min_owner_epoch =
+                    updated_rec.min_owner_epoch.max(state.owner_epoch());
+                updated_rec.recovery_epoch = state.recovery_epoch();
+                updated_rec.gmk_epoch = state.gmk_epoch();
+                updated_rec.pk_owner = state.pk_owner();
+                updated_rec.pk_recovery = state.pk_recovery();
+                updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
+                updated_rec.directory_seq = effective_dir_seq;
+                updated_rec.pending_invite_expires_at_unix = None;
+                updated_rec.status = PenLifecycleStatus::Active;
+
+                if state.owner_epoch() > prev_owner_epoch {
+                    updated_rec.pen_slug_binding = None;
+                }
+
+                // L4: Owner-signed DirectorySnapshot.allowed_relay_urls (or owner-authenticated
+                // InviteBundle / init --relay pins) take strict precedence; unsigned registry
+                // `meta.allowed_relay_urls` MUST NEVER overwrite owner-signed relay URLs.
+                let dir_signed_relays = effective_dir
+                    .as_ref()
+                    .filter(|d| !d.allowed_relay_urls.is_empty())
+                    .map(|d| {
+                        parse_and_validate_relays(
+                            &d.allowed_relay_urls,
+                            prepared.allow_insecure_http,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|err| crate::CliError::Config(err.to_string()))?;
+
+                if let Some(mut dir_relays) = dir_signed_relays {
+                    if !meta.allowed_relay_urls.is_empty() {
+                        let owner_set: std::collections::BTreeSet<String> = dir_relays
+                            .iter()
+                            .map(|u| {
+                                canonical_relay_url_str(u).trim_end_matches('/').to_owned()
+                            })
+                            .collect();
+                        if meta
+                            .allowed_relay_urls
+                            .iter()
+                            .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
+                        {
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                "ignoring unsigned registry allowed_relay_urls in favor of owner-signed DirectorySnapshot.allowed_relay_urls"
+                            );
+                        }
+                    }
+                    updated_rec.owner_signed_relay_urls = dir_relays.clone();
+                    apply_pinned_relay_hint(&mut dir_relays, &meta.pinned_relay_url);
+                    updated_rec.allowed_relay_urls = dir_relays;
+                } else if can_clear_owner_relays {
+                    // Owner explicitly published a newer SignedDirectorySnapshot (or the first
+                    // verified SignedDirectorySnapshot of a new owner_epoch) with an empty
+                    // `allowed_relay_urls` list (e.g. `hogman pen set-relays --clear`).
+                    updated_rec.owner_signed_relay_urls.clear();
+                    if !allowed_relays.is_empty() {
+                        let mut fallback = allowed_relays;
+                        apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
+                        updated_rec.allowed_relay_urls = fallback;
+                    } else if owner_epoch_advanced {
+                        updated_rec.allowed_relay_urls.clear();
+                    }
+                } else if !updated_rec.owner_signed_relay_urls.is_empty() {
+                    if !meta.allowed_relay_urls.is_empty() {
+                        let owner_set: std::collections::BTreeSet<String> = updated_rec
+                            .owner_signed_relay_urls
+                            .iter()
+                            .map(|u| {
+                                canonical_relay_url_str(u).trim_end_matches('/').to_owned()
+                            })
+                            .collect();
+                        if meta
+                            .allowed_relay_urls
+                            .iter()
+                            .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
+                        {
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                "ignoring unsigned registry allowed_relay_urls; keeping owner-authenticated relay URL pin"
+                            );
+                        }
+                    }
+                    let mut pinned = updated_rec.owner_signed_relay_urls.clone();
+                    apply_pinned_relay_hint(&mut pinned, &meta.pinned_relay_url);
+                    updated_rec.allowed_relay_urls = pinned;
+                } else if !allowed_relays.is_empty() {
+                    let mut fallback = allowed_relays;
+                    apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
+                    updated_rec.allowed_relay_urls = fallback;
+                }
+
+                if let Some(ref dir) = effective_dir {
+                    let placeholder_slug = format!("pen-{}", &group_id.to_hex()[..12]);
+                    if updated_rec.pen_slug == placeholder_slug
+                        && validate_pen_slug(&dir.pen_slug).is_ok()
+                    {
+                        updated_rec.pen_slug = dir.pen_slug.clone();
+                    }
+                    // R3-ops-2: Verify and adopt owner-signed PenSlugBinding from DirectorySnapshot.
+                    if let Some(ref binding) = dir.pen_slug_binding {
+                        match state.verify_pen_slug_binding(binding) {
+                            Ok(()) if binding.pen_slug == updated_rec.pen_slug => {
+                                updated_rec.pen_slug_binding = Some(binding.clone());
+                            }
+                            Ok(()) => {
+                                warn!(
+                                    group_id = %group_id.to_hex(),
+                                    "ignoring PenSlugBinding whose pen_slug does not match local pen_slug"
+                                );
+                            }
+                            Err(err) => {
+                                warn!(
+                                    group_id = %group_id.to_hex(),
+                                    "ignoring invalid/stale PenSlugBinding from DirectorySnapshot: {err}"
+                                );
+                            }
+                        }
+                    }
+                    updated_rec.directory = Some(dir.clone());
+                } else if !same_owner_epoch || !same_gmk_or_first_sync {
+                    updated_rec.directory = None;
+                }
+                apply_fetched_host_shares_and_pins(
+                    &state,
+                    prev_owner_epoch,
+                    prev_gmk_epoch,
+                    updated_rec,
+                    &gmk,
+                    fetched_host_shares,
+                    now_unix,
+                )
+                .map_err(|err| crate::CliError::Config(err.to_string()))?;
+                // B2 + N4 (`#4665` §2 [MUST]): Detect and persist deduplicated pending notices
+                // atomically using persisted `notified_member_devices` so daemon syncs, lag
+                // between directory and authority log, and post-Frozen recoveries never drop them.
+                let now_is_host = state.is_host_active(&updated_rec.device_pubkey);
+                hosting_enabled_notice = !prev_is_host_in_lock.get() && now_is_host;
+                new_member_devices = detect_new_member_devices(
+                    &state,
+                    updated_rec,
+                    prev_dir_in_lock.as_ref(),
+                    effective_dir.as_ref(),
+                );
+                if hosting_enabled_notice {
+                    updated_rec.enqueue_pending_notice(PendingNotice::HostingEnabled);
+                }
+
+                outcome_dir = effective_dir;
+                outcome_dir_seq = effective_dir_seq;
+                Ok(())
+            };
+            let post_commit_fn = |_validated_rec: &mut PenClientRecord, root_dir: &std::path::Path| {
+                // #6610: One-time zero-wipe of retired pre-Wave-4C-1 `pens/<gid>/wakes.json`
+                // on active pen sync (best-effort so a refused symlink never bricks sync).
+                cleanup_retired_wakes_best_effort(root_dir, &group_id);
+
+                // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key`
+                // against verified Layer-0 state ONLY after pen presence + monotonic pins
+                // pass under exclusive `.state.lock` (so a concurrent wipe cannot have
+                // owner keys or GMK re-created). Skipped for background daemon (`owner = None`).
+                if let Some(owner_vault) = owner {
+                    reconcile_staged_pending_owner_keys(owner_vault, group_id, &state)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                }
+                // RUN-035: Skip rewriting `keys/pen-gmk-<gid>.key` when `gmk` was already
+                // verified from `HotKeychain` cache and the pen remained `Active` at the
+                // identical `(owner_epoch, gmk_epoch)` (zero redundant DPAPI/disk writes).
+                if !(gmk_from_cache && prev_active_same_gmk_epoch.get()) {
+                    store_pen_gmk(hot, group_id, &gmk)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                }
+
+                Ok(())
+            };
+            let (persisted, ()) = if save_registry {
                 store.mutate_pen_with_locked_post_commit(
                     &group_id,
                     authority_log_to_write,
-                    |updated_rec| {
-                        updated_rec.verify_authority_state(&state)?;
-                        let prev_owner_epoch = updated_rec.owner_epoch;
-                        let prev_gmk_epoch = updated_rec.gmk_epoch;
-                        prev_is_host_in_lock.set(updated_rec.is_host);
-                        let prev_dir_in_lock = updated_rec.directory.clone();
-                        if save_registry {
-                            updated_rec.registry_url = target_registry;
-                        }
-                        let same_owner_epoch = prev_owner_epoch == state.owner_epoch();
-                        let same_gmk_or_first_sync =
-                            prev_gmk_epoch == 0 || prev_gmk_epoch == state.gmk_epoch();
-                        let prev_pinned_dir_seq = if same_owner_epoch && same_gmk_or_first_sync {
-                            updated_rec.directory_seq
-                        } else {
-                            0
-                        };
-
-                        let (effective_dir, effective_dir_seq, effective_from_signed_dir) =
-                            if same_owner_epoch
-                                && same_gmk_or_first_sync
-                                && new_dir_seq < prev_pinned_dir_seq
-                            {
-                                (updated_rec.directory.clone(), prev_pinned_dir_seq, false)
-                            } else {
-                                (resolved_dir, new_dir_seq, from_signed_directory)
-                            };
-                        // #4487: When `owner_epoch` advances (`state.owner_epoch() > prev_owner_epoch`),
-                        // treat the first verified `SignedDirectorySnapshot` signed by the new epoch's active
-                        // `pk_owner` as authoritative (clearing retired-epoch `owner_signed_relay_urls` if it
-                        // publishes `[]`, or replacing them if non-empty), while still refusing to clear on a
-                        // missing/unsigned directory (404). Within the same epoch, only a signed directory
-                        // strictly advancing `dir_seq` may explicitly clear relays.
-                        let owner_epoch_advanced = state.owner_epoch() > prev_owner_epoch;
-                        let can_clear_owner_relays = effective_from_signed_dir
-                            && effective_dir.is_some()
-                            && effective_dir_seq > 0
-                            && (owner_epoch_advanced
-                                || (same_owner_epoch
-                                    && same_gmk_or_first_sync
-                                    && effective_dir_seq > prev_pinned_dir_seq));
-
-                        updated_rec.record_verified_authority_head(&state);
-                        updated_rec.owner_epoch = state.owner_epoch();
-                        updated_rec.min_owner_epoch =
-                            updated_rec.min_owner_epoch.max(state.owner_epoch());
-                        updated_rec.recovery_epoch = state.recovery_epoch();
-                        updated_rec.gmk_epoch = state.gmk_epoch();
-                        updated_rec.pk_owner = state.pk_owner();
-                        updated_rec.pk_recovery = state.pk_recovery();
-                        updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
-                        updated_rec.directory_seq = effective_dir_seq;
-                        updated_rec.pending_invite_expires_at_unix = None;
-                        updated_rec.status = PenLifecycleStatus::Active;
-
-                        if state.owner_epoch() > prev_owner_epoch {
-                            updated_rec.pen_slug_binding = None;
-                        }
-
-                        // L4: Owner-signed DirectorySnapshot.allowed_relay_urls (or owner-authenticated
-                        // InviteBundle / init --relay pins) take strict precedence; unsigned registry
-                        // `meta.allowed_relay_urls` MUST NEVER overwrite owner-signed relay URLs.
-                        let dir_signed_relays = effective_dir
-                            .as_ref()
-                            .filter(|d| !d.allowed_relay_urls.is_empty())
-                            .map(|d| {
-                                parse_and_validate_relays(
-                                    &d.allowed_relay_urls,
-                                    prepared.allow_insecure_http,
-                                )
-                            })
-                            .transpose()
-                            .map_err(|err| crate::CliError::Config(err.to_string()))?;
-
-                        if let Some(mut dir_relays) = dir_signed_relays {
-                            if !meta.allowed_relay_urls.is_empty() {
-                                let owner_set: std::collections::BTreeSet<String> = dir_relays
-                                    .iter()
-                                    .map(|u| {
-                                        canonical_relay_url_str(u).trim_end_matches('/').to_owned()
-                                    })
-                                    .collect();
-                                if meta
-                                    .allowed_relay_urls
-                                    .iter()
-                                    .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
-                                {
-                                    warn!(
-                                        group_id = %group_id.to_hex(),
-                                        "ignoring unsigned registry allowed_relay_urls in favor of owner-signed DirectorySnapshot.allowed_relay_urls"
-                                    );
-                                }
-                            }
-                            updated_rec.owner_signed_relay_urls = dir_relays.clone();
-                            apply_pinned_relay_hint(&mut dir_relays, &meta.pinned_relay_url);
-                            updated_rec.allowed_relay_urls = dir_relays;
-                        } else if can_clear_owner_relays {
-                            // Owner explicitly published a newer SignedDirectorySnapshot (or the first
-                            // verified SignedDirectorySnapshot of a new owner_epoch) with an empty
-                            // `allowed_relay_urls` list (e.g. `hogman pen set-relays --clear`).
-                            updated_rec.owner_signed_relay_urls.clear();
-                            if !allowed_relays.is_empty() {
-                                let mut fallback = allowed_relays;
-                                apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
-                                updated_rec.allowed_relay_urls = fallback;
-                            } else if owner_epoch_advanced {
-                                updated_rec.allowed_relay_urls.clear();
-                            }
-                        } else if !updated_rec.owner_signed_relay_urls.is_empty() {
-                            if !meta.allowed_relay_urls.is_empty() {
-                                let owner_set: std::collections::BTreeSet<String> = updated_rec
-                                    .owner_signed_relay_urls
-                                    .iter()
-                                    .map(|u| {
-                                        canonical_relay_url_str(u).trim_end_matches('/').to_owned()
-                                    })
-                                    .collect();
-                                if meta
-                                    .allowed_relay_urls
-                                    .iter()
-                                    .any(|u| !owner_set.contains(u.trim().trim_end_matches('/')))
-                                {
-                                    warn!(
-                                        group_id = %group_id.to_hex(),
-                                        "ignoring unsigned registry allowed_relay_urls; keeping owner-authenticated relay URL pin"
-                                    );
-                                }
-                            }
-                            let mut pinned = updated_rec.owner_signed_relay_urls.clone();
-                            apply_pinned_relay_hint(&mut pinned, &meta.pinned_relay_url);
-                            updated_rec.allowed_relay_urls = pinned;
-                        } else if !allowed_relays.is_empty() {
-                            let mut fallback = allowed_relays;
-                            apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
-                            updated_rec.allowed_relay_urls = fallback;
-                        }
-
-                        if let Some(ref dir) = effective_dir {
-                            let placeholder_slug = format!("pen-{}", &group_id.to_hex()[..12]);
-                            if updated_rec.pen_slug == placeholder_slug
-                                && validate_pen_slug(&dir.pen_slug).is_ok()
-                            {
-                                updated_rec.pen_slug = dir.pen_slug.clone();
-                            }
-                            // R3-ops-2: Verify and adopt owner-signed PenSlugBinding from DirectorySnapshot.
-                            if let Some(ref binding) = dir.pen_slug_binding {
-                                match state.verify_pen_slug_binding(binding) {
-                                    Ok(()) if binding.pen_slug == updated_rec.pen_slug => {
-                                        updated_rec.pen_slug_binding = Some(binding.clone());
-                                    }
-                                    Ok(()) => {
-                                        warn!(
-                                            group_id = %group_id.to_hex(),
-                                            "ignoring PenSlugBinding whose pen_slug does not match local pen_slug"
-                                        );
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            group_id = %group_id.to_hex(),
-                                            "ignoring invalid/stale PenSlugBinding from DirectorySnapshot: {err}"
-                                        );
-                                    }
-                                }
-                            }
-                            updated_rec.directory = Some(dir.clone());
-                        } else if !same_owner_epoch || !same_gmk_or_first_sync {
-                            updated_rec.directory = None;
-                        }
-                        apply_fetched_host_shares_and_pins(
-                            &state,
-                            prev_owner_epoch,
-                            prev_gmk_epoch,
-                            updated_rec,
-                            &gmk,
-                            fetched_host_shares,
-                            now_unix,
-                        )
-                        .map_err(|err| crate::CliError::Config(err.to_string()))?;
-                        // B2 + N4 (`#4665` §2 [MUST]): Detect and persist deduplicated pending notices
-                        // atomically using persisted `notified_member_devices` so daemon syncs, lag
-                        // between directory and authority log, and post-Frozen recoveries never drop them.
-                        let now_is_host = state.is_host_active(&updated_rec.device_pubkey);
-                        hosting_enabled_notice = !prev_is_host_in_lock.get() && now_is_host;
-                        new_member_devices = detect_new_member_devices(
-                            &state,
-                            updated_rec,
-                            prev_dir_in_lock.as_ref(),
-                            effective_dir.as_ref(),
-                        );
-                        if hosting_enabled_notice {
-                            updated_rec.enqueue_pending_notice(PendingNotice::HostingEnabled);
-                        }
-
-                        outcome_dir = effective_dir;
-                        outcome_dir_seq = effective_dir_seq;
-                        Ok(())
-                    },
-                    |_validated_rec, root_dir| {
-                        // #6610: One-time zero-wipe of retired pre-Wave-4C-1 `pens/<gid>/wakes.json`
-                        // on active pen sync (best-effort so a refused symlink never bricks sync).
-                        cleanup_retired_wakes_best_effort(root_dir, &group_id);
-
-                        // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key`
-                        // against verified Layer-0 state ONLY after pen presence + monotonic pins
-                        // pass under exclusive `.state.lock` (so a concurrent wipe cannot have
-                        // owner keys or GMK re-created).
-                        reconcile_staged_pending_owner_keys(owner, group_id, &state)
-                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                        store_pen_gmk(hot, group_id, &gmk)
-                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
-
-                        Ok(())
-                    },
-                )?;
+                    mutate_fn,
+                    post_commit_fn,
+                )?
+            } else {
+                // RUN-035: Skip rewriting `client_state.json` on background no-op syncs where
+                // every durable persisted field is unchanged and no authority log changed.
+                store.mutate_pen_with_locked_post_commit_if_changed(
+                    &group_id,
+                    authority_log_to_write,
+                    mutate_fn,
+                    post_commit_fn,
+                )?
+            };
             let final_slug = persisted.pen_slug;
             let persisted_pending_notices = persisted.pending_notices;
             let effective_relay_strings: Vec<String> = persisted
@@ -510,8 +555,10 @@ pub fn apply_pen_sync_result(
                 .collect();
 
             let raw_self_revokes = count_self_revokes_since_last_gmk_rotation(&state);
-            let is_active_owner = if raw_self_revokes > 0 {
-                match owner.inspect_owner_state(group_id) {
+            let is_active_owner = if raw_self_revokes > 0
+                && let Some(owner_vault) = owner
+            {
+                match owner_vault.inspect_owner_state(group_id) {
                     Ok(info) => match info.matches_active_owner(&state.pk_owner()) {
                         Ok(matched) => matched,
                         Err(err) => {

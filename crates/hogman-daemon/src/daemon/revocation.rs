@@ -16,8 +16,8 @@ use hogman_net::transport::{BoxFuture, PenId};
 
 use crate::ops::{self, SyncPenOutcome};
 use crate::state::{
-    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
-    PenLifecycleStatus, open_hot_keychain, open_owner_vault, open_owner_vault_readonly,
+    ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, PenLifecycleStatus,
+    open_hot_keychain,
 };
 
 use super::runtime::DaemonInner;
@@ -171,24 +171,9 @@ impl Layer0RevocationVerifier {
             }
         };
 
-        // Stage 2 (NO lock): async HTTP fetch & cryptographic verification against hogman-registry.
-        let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-            let owner_vault = open_owner_vault_readonly(&self.state_dir);
-            match owner_vault.try_load_unattended(self.group_id) {
-                Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
-                Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
-                Err(err) => {
-                    warn!(
-                        group_id = %self.group_id.to_hex(),
-                        %err,
-                        "Layer0RevocationVerifier failed loading owner signing key for sync fallback"
-                    );
-                    None
-                }
-            }
-        })
-        .await
-        {
+        // Stage 2 (NO lock, ZERO sk_owner access — `I-137`): async HTTP fetch & cryptographic
+        // verification against hogman-registry.
+        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
             Ok(f) => f,
             Err(err) => {
                 debug!(
@@ -200,7 +185,7 @@ impl Layer0RevocationVerifier {
             }
         };
 
-        // Stage 3 (brief lock, atomic persist + monotonic verification).
+        // Stage 3 (brief lock, strictly hot keychain — ZERO owner vault): atomic persist + monotonic verification.
         let (confirmed, confirmed_self_revoked) = {
             let _guard = self.store_lock.lock().await;
             let state_dir = self.state_dir.clone();
@@ -228,20 +213,9 @@ impl Layer0RevocationVerifier {
                         return (false, false);
                     }
                 };
-                let owner = match open_owner_vault(&state_dir) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            %err,
-                            "Layer0RevocationVerifier failed opening owner vault in stage 3"
-                        );
-                        return (false, false);
-                    }
-                };
                 let device_pubkey = prepared.rec.device_pubkey;
                 match ops::apply_pen_sync_result(
-                    &mut store, &hot, &owner, &prepared, fetched, false, false,
+                    &mut store, &hot, None, &prepared, fetched, false, false,
                 ) {
                     Ok((outcome, _)) => {
                         ops::log_sync_pending_notices_warn(&outcome);

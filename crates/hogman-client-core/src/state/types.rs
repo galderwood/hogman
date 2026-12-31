@@ -710,6 +710,110 @@ impl PenClientRecord {
         }
     }
 
+    /// Returns `true` iff every persisted field of `self` equals `other`
+    /// (ignoring transient in-memory `#[serde(skip)] gmk`).
+    ///
+    /// Exhaustive destructuring ensures any new persisted field added to
+    /// [`PenClientRecord`] must be compared here at compile time.
+    pub fn persisted_eq(&self, other: &Self) -> bool {
+        let Self {
+            group_id,
+            genesis_hash,
+            genesis_pk_owner,
+            pen_slug,
+            pen_apex,
+            device_pubkey,
+            is_host,
+            pk_owner,
+            pk_recovery,
+            owner_epoch,
+            min_owner_epoch,
+            recovery_epoch,
+            gmk_epoch,
+            head_seq,
+            head_hash,
+            head_is_checkpoint,
+            prefix_chain_hash,
+            max_attestation_owner_epoch,
+            max_attestation_recovery_epoch,
+            min_sig_alg,
+            min_wrap_alg,
+            revoked_pubkeys,
+            revoked_grants,
+            registry_url,
+            allowed_relay_urls,
+            owner_signed_relay_urls,
+            pen_slug_binding,
+            admission_voucher,
+            freshness_attestation,
+            status,
+            directory,
+            directory_seq,
+            pending_invite_expires_at_unix,
+            host_shares_pins,
+            cached_host_shares,
+            local_host_shares_seq,
+            pinned_share_hosts,
+            orphaned_share_slugs,
+            pinned_stream_hosts,
+            orphaned_stream_slugs,
+            pending_notices,
+            notified_member_devices,
+            notified_member_devices_seeded,
+            owner_vault_sealed,
+            ct_log_notice_shown,
+            pending_restored_member_ids,
+            gmk: _,
+        } = self;
+
+        *group_id == other.group_id
+            && *genesis_hash == other.genesis_hash
+            && *genesis_pk_owner == other.genesis_pk_owner
+            && *pen_slug == other.pen_slug
+            && *pen_apex == other.pen_apex
+            && *device_pubkey == other.device_pubkey
+            && *is_host == other.is_host
+            && *pk_owner == other.pk_owner
+            && *pk_recovery == other.pk_recovery
+            && *owner_epoch == other.owner_epoch
+            && *min_owner_epoch == other.min_owner_epoch
+            && *recovery_epoch == other.recovery_epoch
+            && *gmk_epoch == other.gmk_epoch
+            && *head_seq == other.head_seq
+            && *head_hash == other.head_hash
+            && *head_is_checkpoint == other.head_is_checkpoint
+            && *prefix_chain_hash == other.prefix_chain_hash
+            && *max_attestation_owner_epoch == other.max_attestation_owner_epoch
+            && *max_attestation_recovery_epoch == other.max_attestation_recovery_epoch
+            && *min_sig_alg == other.min_sig_alg
+            && *min_wrap_alg == other.min_wrap_alg
+            && *revoked_pubkeys == other.revoked_pubkeys
+            && *revoked_grants == other.revoked_grants
+            && *registry_url == other.registry_url
+            && *allowed_relay_urls == other.allowed_relay_urls
+            && *owner_signed_relay_urls == other.owner_signed_relay_urls
+            && *pen_slug_binding == other.pen_slug_binding
+            && *admission_voucher == other.admission_voucher
+            && *freshness_attestation == other.freshness_attestation
+            && *status == other.status
+            && *directory == other.directory
+            && *directory_seq == other.directory_seq
+            && *pending_invite_expires_at_unix == other.pending_invite_expires_at_unix
+            && *host_shares_pins == other.host_shares_pins
+            && *cached_host_shares == other.cached_host_shares
+            && *local_host_shares_seq == other.local_host_shares_seq
+            && *pinned_share_hosts == other.pinned_share_hosts
+            && *orphaned_share_slugs == other.orphaned_share_slugs
+            && *pinned_stream_hosts == other.pinned_stream_hosts
+            && *orphaned_stream_slugs == other.orphaned_stream_slugs
+            && *pending_notices == other.pending_notices
+            && *notified_member_devices == other.notified_member_devices
+            && *notified_member_devices_seeded == other.notified_member_devices_seeded
+            && *owner_vault_sealed == other.owner_vault_sealed
+            && *ct_log_notice_shown == other.ct_log_notice_shown
+            && *pending_restored_member_ids == other.pending_restored_member_ids
+    }
+
     /// Sets the live in-memory `GMK` (rejected while quarantined or pending deletion).
     pub fn set_gmk(&mut self, gmk: Gmk) -> Result<()> {
         if matches!(self.status, PenLifecycleStatus::Quarantined { .. }) {

@@ -4,7 +4,7 @@ use anyhow::bail;
 use tracing::{debug, warn};
 use url::Url;
 
-use hogman_dag::{CanonicalCbor, Ed25519SecretKey, SignedDirectorySnapshot};
+use hogman_dag::{CanonicalCbor, Ed25519SecretKey, SignedDirectorySnapshot, compute_key_commit};
 
 use crate::ops::sync_reconstruct::{
     decrypt_latest_directory, fetch_and_apply_incremental_or_full, fetch_and_unwrap_device_gmk,
@@ -15,6 +15,13 @@ use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, PenLifecycleStatus};
 
 use super::{FetchedActivePenSync, FetchedPenSync, PreparedPenSync, SyncPenOutcome};
+
+/// Stage 2 of lock-free sync (`C5`) strictly using hot device transport keys (`sk_transport`)
+/// with ZERO `sk_owner` fallback (used by `hogman-daemon` so background tasks never touch owner
+/// key material, `I-137`).
+pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Result<FetchedPenSync> {
+    fetch_pen_sync_network_with_owner_fallback(prepared, || None).await
+}
 
 /// Stage 2 of lock-free sync (`C5`): runs all `hogman-registry` HTTP fetches and cryptographic
 /// verifications without holding `store_lock` or mutating disk state.
@@ -122,20 +129,47 @@ where
         });
     }
 
-    let kem_kp = prepared.kem_kp.as_ref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "device hybrid PQ KEM keypair not found in local keychain for pen {}",
-            rec.group_id.to_hex()
+    // RUN-035: Reuse locally cached `PenGmk` whenever `(owner_epoch, gmk_epoch)` is unchanged
+    // (`rec.gmk_epoch > 0`), the device is verified active above, AND the cached GMK matches
+    // `state.key_commit()` in constant time — avoiding redundant `GET /wraps/...` + ML-KEM-768
+    // decapsulation on every steady-state background sync.
+    let cached_verified_gmk = if state.owner_epoch() == rec.owner_epoch
+        && state.gmk_epoch() == rec.gmk_epoch
+        && rec.gmk_epoch > 0
+        && let Some(cached) = prepared.cached_gmk.as_ref()
+        && compute_key_commit(
+            &rec.group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            cached,
         )
-    })?;
-    let (gmk, wrapped_gmk_bytes) = fetch_and_unwrap_device_gmk(
-        &client,
-        &prepared.sk_transport,
-        kem_kp,
-        &state,
-        &rec.device_pubkey,
-    )
-    .await?;
+        .ct_eq(&state.key_commit())
+    {
+        Some(cached.clone())
+    } else {
+        None
+    };
+
+    let (gmk, wrapped_gmk_bytes, gmk_from_cache) = match cached_verified_gmk {
+        Some(gmk) => (gmk, 0, true),
+        None => {
+            let kem_kp = prepared.kem_kp.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device hybrid PQ KEM keypair not found in local keychain for pen {}",
+                    rec.group_id.to_hex()
+                )
+            })?;
+            let (gmk, wrapped_bytes) = fetch_and_unwrap_device_gmk(
+                &client,
+                &prepared.sk_transport,
+                kem_kp,
+                &state,
+                &rec.device_pubkey,
+            )
+            .await?;
+            (gmk, wrapped_bytes, false)
+        }
+    };
 
     let same_owner_epoch = state.owner_epoch() == rec.owner_epoch;
     let same_gmk_or_first_sync = rec.gmk_epoch == 0 || state.gmk_epoch() == rec.gmk_epoch;
@@ -222,6 +256,7 @@ where
         authority_log_changed,
         gmk,
         wrapped_gmk_bytes,
+        gmk_from_cache,
         resolved_dir,
         new_dir_seq,
         from_signed_directory,

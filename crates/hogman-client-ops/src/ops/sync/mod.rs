@@ -32,7 +32,7 @@ pub use super::sync_reconstruct::{
 };
 use super::{load_device_hybrid_kem_opt, load_master_seed_readonly, load_pen_gmk, resolve_pen};
 pub use apply::apply_pen_sync_result;
-pub use fetch::fetch_pen_sync_network_with_owner_fallback;
+pub use fetch::{fetch_pen_sync_network, fetch_pen_sync_network_with_owner_fallback};
 
 /// Newly enrolled active device discovered under this device's own member handle during sync
 /// (`#4665` §2 stolen-device visibility notice).
@@ -114,6 +114,10 @@ pub struct PreparedPenSync {
     pub sk_transport: Ed25519SecretKey,
     pub kem_kp: Option<HybridKemKeyPair>,
     pub has_local_gmk: bool,
+    /// Locally cached `PenGmk` (`ZeroizeOnDrop`) loaded from [`HotKeychainStore`] during Stage 1.
+    /// Verified against `state.key_commit()` in Stage 2 to skip redundant `GET /wraps/...` and
+    /// ML-KEM-768 decapsulation when `(owner_epoch, gmk_epoch)` is unchanged (`RUN-035`).
+    pub cached_gmk: Option<Gmk>,
     pub local_authority_state: Option<AuthorityState>,
 }
 
@@ -140,6 +144,9 @@ pub struct FetchedActivePenSync {
     pub authority_log_changed: bool,
     pub gmk: Gmk,
     pub wrapped_gmk_bytes: usize,
+    /// `true` iff `gmk` was reused from [`PreparedPenSync::cached_gmk`] after constant-time
+    /// verification against `state.key_commit()` (zero `GET /wraps/...` network fetch).
+    pub gmk_from_cache: bool,
     pub resolved_dir: Option<DirectorySnapshot>,
     pub new_dir_seq: u64,
     pub from_signed_directory: bool,
@@ -153,6 +160,7 @@ impl fmt::Debug for FetchedActivePenSync {
             .field("head_seq", &self.state.head_seq())
             .field("authority_log_changed", &self.authority_log_changed)
             .field("wrapped_gmk_bytes", &self.wrapped_gmk_bytes)
+            .field("gmk_from_cache", &self.gmk_from_cache)
             .field("new_dir_seq", &self.new_dir_seq)
             .field("allowed_relays", &self.allowed_relays)
             .finish_non_exhaustive()
@@ -271,7 +279,8 @@ fn prepare_pen_sync_inner(
         );
     }
     let kem_kp = load_device_hybrid_kem_opt(keychain, rec.group_id)?;
-    let has_local_gmk = load_pen_gmk(keychain, rec.group_id)?.is_some();
+    let cached_gmk = load_pen_gmk(keychain, rec.group_id)?;
+    let has_local_gmk = cached_gmk.is_some();
     let proxy_url = crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?;
     let local_authority_state = if matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq > 0
     {
@@ -298,6 +307,7 @@ fn prepare_pen_sync_inner(
         sk_transport,
         kem_kp,
         has_local_gmk,
+        cached_gmk,
         local_authority_state,
     })
 }
@@ -340,8 +350,15 @@ pub async fn sync_pen_once(
         },
     ))
     .await?;
-    let (outcome, state_opt) =
-        apply_pen_sync_result(store, hot, owner, &prepared, fetched, save_registry, false)?;
+    let (outcome, state_opt) = apply_pen_sync_result(
+        store,
+        hot,
+        Some(owner),
+        &prepared,
+        fetched,
+        save_registry,
+        false,
+    )?;
     if let Some(state) = state_opt
         && !outcome.revoked
         && !outcome.frozen

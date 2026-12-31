@@ -548,3 +548,61 @@ test("Firefox registers proxy.onRequest synchronously with <all_urls>, short-cir
     { type: "direct" },
   );
 });
+
+test("Firefox handleProxyRequest outer catch fails closed to 0.0.0.0:1 on unexpected throw while activeExit is ON", async (t) => {
+  const { createFirefoxBackgroundController } = await loadBackgroundModule(t, "firefox");
+  let throwNow = false;
+  const fake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+    },
+    sendNativeMessage: async () =>
+      v2Snapshot([], {
+        exits: [
+          {
+            pen: "home-pen",
+            name: "home-exit",
+            service: "home-exit",
+            provider: "@alice/home-mini",
+            port: 1080,
+            up: true,
+          },
+        ],
+      }),
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, {
+    nativeTimeoutMs: 200,
+    now: () => {
+      if (throwNow) throw new Error("unexpected clock failure inside handleProxyRequest");
+      return 10000;
+    },
+  });
+
+  // Hydrate activeExit cleanly first so cachedSnapshot & prefsLoaded are warm.
+  await ctrl.refreshSnapshot(true);
+  assert.equal(ctrl.state.activeExitStatus, "active");
+
+  // Force an exception directly inside handleProxyRequest's try block (when evaluating
+  // `nowFn() - lastFetchAt >= refreshTtlMs` on the non-pen exit path) so execution enters
+  // the outer `catch (_)` and MUST return FAIL_CLOSED_FIREFOX (0.0.0.0:1), NEVER direct!
+  throwNow = true;
+  const res = await ctrl.handleProxyRequest({ url: "https://example.com/" });
+  assert.deepEqual(res, FAIL_CLOSED_FIREFOX);
+  assert.notDeepEqual(res, { type: "direct" });
+
+  // Also verify throwing storage on cold wakeup with activeExit persisted fails closed.
+  const coldFake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+    },
+    sendNativeMessage: async () => v2Snapshot([]),
+  });
+  coldFake.browserApi.storage.local.get = async () => {
+    throw new Error("cold-start storage failure");
+  };
+  const coldCtrl = createFirefoxBackgroundController(coldFake.browserApi);
+  assert.deepEqual(
+    await coldCtrl.handleProxyRequest({ url: "https://example.com/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+});

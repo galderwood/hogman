@@ -41,7 +41,7 @@ export function createPopupController(doc, api) {
 
   function setControlsDisabled(disabled) {
     for (const el of doc.querySelectorAll(
-      "#pen-list input[type=checkbox], #exit-list button, #refresh, #pause, #override-btn, #restore-os-proxy-btn, #perm-btn, #exit-turn-off-btn, #exit-perm-btn, #exit-perm-off-btn",
+      "#pen-list input[type=checkbox], #exit-list button, #refresh, #pause, #override-btn, #restore-os-proxy-btn, #perm-btn, #exit-turn-off-btn, #exit-unenforceable-off-btn, #exit-perm-btn, #exit-perm-off-btn",
     )) {
       if (disabled) {
         el.dataset.prevDisabled = el.disabled ? "1" : "0";
@@ -119,6 +119,8 @@ export function createPopupController(doc, api) {
     const exitTrustNote = getOptionalById("exit-trust-note");
     const exitScopeNote = getOptionalById("exit-scope-note");
     const exitOfflineRow = getOptionalById("exit-offline-row");
+    const exitUnenforceableRow = getOptionalById("exit-unenforceable-row");
+    const exitUnenforceableText = getOptionalById("exit-unenforceable-text");
     const exitPermRow = getOptionalById("exit-perm-row");
     const exitErrorRow = getOptionalById("exit-error-row");
 
@@ -128,6 +130,19 @@ export function createPopupController(doc, api) {
 
     if (exitOfflineRow) {
       exitOfflineRow.hidden = activeStatus !== "offline";
+    }
+    if (exitUnenforceableRow) {
+      if (activeStatus === "unenforceable") {
+        exitUnenforceableRow.hidden = false;
+        if (exitUnenforceableText) {
+          exitUnenforceableText.textContent =
+            st.conflict === "policy"
+              ? "Browser Exit is not active — an organization policy locks browser proxy settings. Your traffic is not going through the exit and is not blocked."
+              : "Browser Exit is not active — another extension controls browser proxy settings. Your traffic is not going through the exit and is not blocked.";
+        }
+      } else {
+        exitUnenforceableRow.hidden = true;
+      }
     }
     if (exitPermRow) {
       exitPermRow.hidden = !(st.browser === "firefox" && st.missingExitHostPermission);
@@ -150,6 +165,9 @@ export function createPopupController(doc, api) {
       if (activeStatus === "active") {
         exitStatusPill.className = "pill exit-active";
         exitStatusPill.textContent = "exit on";
+      } else if (activeStatus === "unenforceable") {
+        exitStatusPill.className = "pill exit-unenforceable";
+        exitStatusPill.textContent = "not protected";
       } else if (activeStatus === "offline") {
         exitStatusPill.className = "pill exit-offline";
         exitStatusPill.textContent = "blocked";
@@ -531,6 +549,11 @@ export function createPopupController(doc, api) {
   const exitTurnOffBtn = getOptionalById("exit-turn-off-btn");
   if (exitTurnOffBtn) {
     exitTurnOffBtn.onclick = () => withDisabledControls(disableActiveExit);
+  }
+
+  const exitUnenforceableOffBtn = getOptionalById("exit-unenforceable-off-btn");
+  if (exitUnenforceableOffBtn) {
+    exitUnenforceableOffBtn.onclick = () => withDisabledControls(disableActiveExit);
   }
 
   const exitPermOffBtn = getOptionalById("exit-perm-off-btn");

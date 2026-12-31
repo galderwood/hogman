@@ -154,7 +154,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       state.entries = nextEntries;
       state.exits = nextExits;
       state.activeExit = activeExit;
-      state.activeExitStatus = activeExit ? "offline" : "off";
+      state.activeExitStatus = activeExit ? "unenforceable" : "off";
       state.activeExitEntry = exitResolution.entry;
       state.webrtcProtected = webrtcProtected;
       state.proxyError = "";
@@ -169,7 +169,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       state.entries = nextEntries;
       state.exits = nextExits;
       state.activeExit = activeExit;
-      state.activeExitStatus = activeExit ? "offline" : "off";
+      state.activeExitStatus = activeExit ? "unenforceable" : "off";
       state.activeExitEntry = exitResolution.entry;
       state.webrtcProtected = webrtcProtected;
       state.proxyError = "";
@@ -385,6 +385,25 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     }
     const norm = normalizeActiveExitPref(rawExit);
     if (!norm) {
+      return;
+    }
+    const current = await chromeApi.proxy.settings.get({});
+    if (current.levelOfControl === "controlled_by_other_extensions") {
+      state.conflict = "other_extension";
+      state.conflictDetail = "Another browser extension controls proxy settings in this profile.";
+      state.exitError =
+        "Cannot enable Browser Exit while another extension controls browser proxy settings.";
+      updateBadge();
+      pushState();
+      return;
+    }
+    if (current.levelOfControl === "not_controllable") {
+      state.conflict = "policy";
+      state.conflictDetail = "Browser proxy settings are locked by an organization policy.";
+      state.exitError =
+        "Cannot enable Browser Exit while an organization policy locks browser proxy settings.";
+      updateBadge();
+      pushState();
       return;
     }
     const prefs = await loadPrefs(chromeApi.storage.local, { includeOSProxy: true });

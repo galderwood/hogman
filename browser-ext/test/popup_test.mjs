@@ -69,6 +69,9 @@ function makeFakePopupDOM() {
     "exit-offline-row",
     "exit-offline-text",
     "exit-turn-off-btn",
+    "exit-unenforceable-row",
+    "exit-unenforceable-text",
+    "exit-unenforceable-off-btn",
     "exit-perm-row",
     "exit-perm-btn",
     "exit-perm-off-btn",
@@ -101,6 +104,7 @@ function makeFakePopupDOM() {
   byId["all-shares-link"].hidden = true;
   byId["exit-section"].hidden = true;
   byId["exit-offline-row"].hidden = true;
+  byId["exit-unenforceable-row"].hidden = true;
   byId["exit-perm-row"].hidden = true;
   byId["exit-error-row"].hidden = true;
 
@@ -128,6 +132,7 @@ function makeFakePopupDOM() {
         "restore-os-proxy-btn",
         "perm-btn",
         "exit-turn-off-btn",
+        "exit-unenforceable-off-btn",
         "exit-perm-btn",
         "exit-perm-off-btn",
       ]) {
@@ -1261,4 +1266,43 @@ test("popup hides Browser Exit section when unused, renders safe trust disclosur
   assert.equal(sentMessages.length, 0);
   assert.equal(byId["exit-error-row"].hidden, false);
   assert.match(byId["exit-error-row"].textContent, /all-sites permission/i);
+
+  // 7. Unenforceable state (other_extension and policy): renders "not protected" red pill,
+  //    exact honest copy, hides offline "traffic blocked" banner, and Turn Off clears activeExit.
+  for (const [conflictKind, expectedBanner] of [
+    [
+      "other_extension",
+      "Browser Exit is not active — another extension controls browser proxy settings. Your traffic is not going through the exit and is not blocked.",
+    ],
+    [
+      "policy",
+      "Browser Exit is not active — an organization policy locks browser proxy settings. Your traffic is not going through the exit and is not blocked.",
+    ],
+  ]) {
+    state = {
+      ...state,
+      browser: "chrome",
+      conflict: conflictKind,
+      conflictDetail:
+        conflictKind === "policy"
+          ? "Browser proxy settings are locked by an organization policy."
+          : "Another browser extension controls proxy settings in this profile.",
+      activeExit: { pen: "home-pen", name: "home-exit" },
+      activeExitStatus: "unenforceable",
+      activeExitEntry: state.exits[0],
+      exitError: "",
+      webrtcProtected: false,
+    };
+    await ctrl.load();
+    assert.equal(byId["exit-status-pill"].className, "pill exit-unenforceable", conflictKind);
+    assert.equal(byId["exit-status-pill"].textContent, "not protected", conflictKind);
+    assert.equal(byId["exit-offline-row"].hidden, true, "must NEVER show traffic-blocked banner when unenforceable");
+    assert.equal(byId["exit-unenforceable-row"].hidden, false, conflictKind);
+    assert.equal(byId["exit-unenforceable-text"].textContent, expectedBanner, conflictKind);
+    assert.equal(byId["exit-unenforceable-text"].textContent.includes("traffic blocked"), false);
+
+    sentMessages.length = 0;
+    await byId["exit-unenforceable-off-btn"].onclick();
+    assert.deepEqual(sentMessages.at(-1), { type: "setActiveExit", exit: null });
+  }
 });

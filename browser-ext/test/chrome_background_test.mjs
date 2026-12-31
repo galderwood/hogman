@@ -634,3 +634,95 @@ test("Chrome Browser Exit routes via SOCKS5, fails closed on cold-start/disconne
   assert.equal(fake.storage[STORAGE_KEYS.activeExit], undefined);
   assert.match(refusedResp.state.exitError, /system proxy/i);
 });
+
+test("Chrome reports distinct unenforceable state (red !, clears WebRTC, zero proxy writes) and refuses setActiveExit under controlled_by_other_extensions and not_controllable", async (t) => {
+  const { createChromeBackgroundController } = await loadBackgroundModule(t, "chrome");
+
+  const healthySnap = v2Snapshot(
+    [{ pen: "home-pen", apex: "p.hogpen.network", port: 54321, up: true }],
+    {
+      exits: [
+        {
+          pen: "home-pen",
+          name: "home-exit",
+          service: "home-exit",
+          provider: "@alice/home-mini",
+          port: 1080,
+          up: true,
+        },
+      ],
+    },
+  );
+
+  for (const [levelOfControl, expectedConflict, expectedRefusal] of [
+    [
+      "controlled_by_other_extensions",
+      "other_extension",
+      "Cannot enable Browser Exit while another extension controls browser proxy settings.",
+    ],
+    [
+      "not_controllable",
+      "policy",
+      "Cannot enable Browser Exit while an organization policy locks browser proxy settings.",
+    ],
+  ]) {
+    // 1. Active exit already persisted when control is lost -> activeExitStatus === "unenforceable" (NEVER "offline"),
+    //    zero writes to proxy.settings.set/clear, clears WebRTC policy, red ! badge, and Turn Off clears activeExit.
+    const fake = makeFakeChrome({
+      initialStorage: {
+        [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+      },
+      levelOfControl: "controllable_by_this_extension",
+      privacyGranted: true,
+    });
+    const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 50 });
+    t.after(() => ctrl.destroy());
+    ctrl.start();
+    fake.ports[0].emitMessage(healthySnap);
+    await ctrl.applyProxyConfig();
+    assert.equal(ctrl.state.activeExitStatus, "active");
+    assert.equal(ctrl.state.webrtcProtected, true);
+
+    const pacCallsBefore = fake.pacCalls.length;
+    const clearCallsBefore = fake.getClearCalls();
+    const webrtcClearBefore = fake.getWebRtcClearCalls();
+
+    fake.setLevelOfControl(levelOfControl);
+    await ctrl.applyProxyConfig();
+
+    assert.equal(ctrl.state.activeExitStatus, "unenforceable", levelOfControl);
+    assert.equal(ctrl.state.conflict, expectedConflict, levelOfControl);
+    assert.deepEqual(ctrl.state.activeExit, { pen: "home-pen", name: "home-exit" });
+    assert.equal(ctrl.state.webrtcProtected, false);
+    assert.equal(fake.getWebRtcClearCalls(), webrtcClearBefore + 1);
+    assert.equal(fake.pacCalls.length, pacCallsBefore, "must not call proxy.settings.set when unenforceable");
+    assert.equal(fake.getClearCalls(), clearCallsBefore, "must not call proxy.settings.clear when unenforceable");
+    assert.equal(fake.badge.text, "!");
+    assert.equal(fake.badge.color, BADGE_COLORS.error);
+
+    const sendMsg = (msg) =>
+      new Promise((resolve) => {
+        assert.equal(ctrl.handleMessage(msg, {}, resolve), true);
+      });
+
+    // Turning off clears activeExit cleanly without touching proxy.settings.
+    const offResp = await sendMsg({ type: "setActiveExit", exit: null });
+    assert.equal(fake.storage[STORAGE_KEYS.activeExit], undefined);
+    assert.equal(offResp.state.activeExit, null);
+    assert.equal(offResp.state.activeExitStatus, "off");
+    assert.equal(fake.pacCalls.length, pacCallsBefore);
+    assert.equal(fake.getClearCalls(), clearCallsBefore);
+
+    // 2. Attempting to enable Browser Exit while unenforceable refuses cleanly without writing storage.
+    const refused = await sendMsg({
+      type: "setActiveExit",
+      exit: { pen: "home-pen", name: "home-exit" },
+    });
+    assert.equal(fake.storage[STORAGE_KEYS.activeExit], undefined, levelOfControl);
+    assert.equal(refused.state.activeExit, null, levelOfControl);
+    assert.equal(refused.state.conflict, expectedConflict, levelOfControl);
+    assert.equal(refused.state.exitError, expectedRefusal, levelOfControl);
+    assert.equal(fake.pacCalls.length, pacCallsBefore);
+    assert.equal(fake.getClearCalls(), clearCallsBefore);
+  }
+});

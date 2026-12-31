@@ -262,6 +262,7 @@ input[type="checkbox"]:disabled {
 .pill.active { background: #dcfce7; color: #166534; }
 .pill.exit-active { background: #ccfbf1; color: #115e59; }
 .pill.exit-offline { background: #fef3c7; color: #92400e; }
+.pill.exit-unenforceable { background: #fee2e2; color: #991b1b; }
 .pill.off { background: #e4e4e7; color: #52525b; }
 .pill.offline, .pill.down { background: #f4f4f5; color: #52525b; }
 .pill.disabled { background: #e4e4e7; color: #52525b; }
@@ -289,6 +290,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   .exit-note { background: #27272a; border-color: #3f3f46; color: #d4d4d8; }
   .pill.exit-active { background: #115e59; color: #ccfbf1; }
   .pill.exit-offline { background: #78350f; color: #fde68a; }
+  .pill.exit-unenforceable { background: #7f1d1d; color: #fecaca; }
   .pill.off { background: #27272a; color: #a1a1aa; }
   .banner { background: #450a0a; color: #fecaca; border-color: #991b1b; }
   .banner.warn { background: #451a03; color: #fde68a; border-color: #b45309; }

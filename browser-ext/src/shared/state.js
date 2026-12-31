@@ -30,7 +30,7 @@ export function createInitialState(browser) {
     entries: [],
     exits: [],
     activeExit: null, // null | { pen, name }
-    activeExitStatus: "off", // "off" | "active" | "offline"
+    activeExitStatus: "off", // "off" | "active" | "offline" | "unenforceable"
     activeExitEntry: null,
     webrtcProtected: false,
     incognitoAllowed: browser === "chrome",
@@ -48,6 +48,9 @@ export function formatErrorMessage(err, fallback = "unknown error") {
 }
 
 export function computeBadge(state) {
+  if (state.activeExitStatus === "unenforceable") {
+    return { text: "!", color: BADGE_COLORS.error };
+  }
   if (state.activeExitStatus === "offline") {
     return { text: "!", color: BADGE_COLORS.exitOffline };
   }

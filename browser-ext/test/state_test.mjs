@@ -409,6 +409,11 @@ test("Browser Exit initial state, badge precedence (EXIT / amber !), and trust d
     computeBadge({ ...st, paused: true, activeExitStatus: "offline" }),
     { text: "!", color: BADGE_COLORS.exitOffline },
   );
+  // Unenforceable exit (other extension / policy) renders red error ! even if paused.
+  assert.deepEqual(
+    computeBadge({ ...st, paused: true, activeExitStatus: "unenforceable" }),
+    { text: "!", color: BADGE_COLORS.error },
+  );
   assert.deepEqual(
     computeBadge({ ...st, missingExitHostPermission: true }),
     { text: "!", color: BADGE_COLORS.error },

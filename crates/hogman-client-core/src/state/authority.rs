@@ -344,7 +344,6 @@ fn apply_verified_state_progress_to_record(
         rec.directory_seq = 0;
         rec.pen_slug_binding = None;
         rec.reset_host_shares_for_new_epoch();
-        rec.auto_renew_grants.clear();
         dirty = true;
     } else if observed_epoch == rec.min_owner_epoch {
         if observed_epoch > rec.owner_epoch {
@@ -354,7 +353,6 @@ fn apply_verified_state_progress_to_record(
             rec.directory_seq = 0;
             rec.pen_slug_binding = None;
             rec.reset_host_shares_for_new_epoch();
-            rec.auto_renew_grants.clear();
             dirty = true;
         }
         if observed_seq > rec.head_seq

@@ -29,8 +29,7 @@ use crate::state::{
     validate_control_plane_url,
 };
 
-use super::api_dial_adapter::ApiDialPool;
-use super::autorenew::run_autorenew_pass_for_pen;
+use super::stream_pool::PenStreamPool;
 use super::connects::ConnectSupervisor;
 use super::events::{PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
 use super::hosting::{
@@ -130,7 +129,7 @@ impl Drop for UncommittedPenStartupGuard {
     fn drop(&mut self) {
         if let Some(mut running) = self.running.take() {
             running.cancel.cancel();
-            running.api_dial_pool.shutdown_all();
+            running.stream_pool.shutdown_all();
             if let Some(sse) = running.sse_task.take() {
                 sse.abort();
             }
@@ -850,6 +849,16 @@ impl DaemonInner {
             DEFAULT_PEN_MAX_INBOUND_CONNECTIONS,
             Arc::clone(&self.global_ephemeral_budget),
         );
+        let stream_pool = PenStreamPool::new(
+            rec.group_id,
+            rec.pen_slug.clone(),
+            rec.device_pubkey,
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version.clone(),
+            pen_cancel.clone(),
+            self.config.allow_insecure_http,
+        );
         let connect_supervisor = ConnectSupervisor::new(
             rec.pen_slug.clone(),
             rec.group_id,
@@ -858,18 +867,9 @@ impl DaemonInner {
             Arc::clone(&routes),
             routes_version.clone(),
             pen_cancel.clone(),
+            Arc::clone(&stream_pool),
             self.dial_guard.clone(),
             self.event_bus.clone(),
-            self.config.allow_insecure_http,
-        );
-        let api_dial_pool = ApiDialPool::new(
-            rec.group_id,
-            rec.pen_slug.clone(),
-            rec.device_pubkey,
-            Arc::clone(&endpoint),
-            Arc::clone(&routes),
-            routes_version.clone(),
-            pen_cancel.clone(),
             self.config.allow_insecure_http,
         );
         let registered_endpoint_ports = std::mem::take(&mut startup_guard.endpoint_ports);
@@ -888,7 +888,7 @@ impl DaemonInner {
             inbound_router,
             stream_registry: StreamHostRegistry::new(),
             connect_supervisor,
-            api_dial_pool,
+            stream_pool,
             ephemeral_connects: Arc::new(DashMap::new()),
             next_ephemeral_connect_id: AtomicU64::new(1),
             embedded_host: None,
@@ -1051,29 +1051,6 @@ impl DaemonInner {
                             inner
                                 .evaluate_host_shares_auto_republish(group_id, &mut auto_republish)
                                 .await;
-                            match run_autorenew_pass_for_pen(
-                                &inner.config.state_dir,
-                                group_id,
-                                &inner.store_lock,
-                                inner.config.allow_insecure_http,
-                                ops::unix_now_secs(),
-                            )
-                            .await
-                            {
-                                Ok(ar) if !ar.renewed.is_empty() || ar.pruned > 0 => {
-                                    // Never call `refresh_from_store` inline from an abortable
-                                    // per-pen task; wake the daemon-owned store watcher instead.
-                                    inner.reconcile_notify.notify_one();
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    debug!(
-                                        group_id = %group_id.to_hex(),
-                                        %err,
-                                        "auto-renew pass deferred"
-                                    );
-                                }
-                            }
                         }
                     }
                     Err(err) => {
@@ -1734,7 +1711,7 @@ impl DaemonInner {
         from_sync_task: bool,
     ) -> (Arc<ManagedPenEndpoint>, Vec<u16>) {
         running.cancel.cancel();
-        running.api_dial_pool.shutdown_all();
+        running.stream_pool.shutdown_all();
         // Shut down persistent dials BEFORE clearing `running.routes` so every dial emits
         // terminal `DialStateChanged { state: "stopped", reason: Some("pen_revoked") }`
         // cleanly and releases DialGuard UDS paths & TCP ports (`RT-1`, `RT-5`).

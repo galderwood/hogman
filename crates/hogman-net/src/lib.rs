@@ -15,6 +15,7 @@ pub mod direct;
 pub mod endpoint;
 pub mod preamble;
 pub mod stream;
+pub mod stream_http;
 pub mod target_validation;
 pub mod transport;
 

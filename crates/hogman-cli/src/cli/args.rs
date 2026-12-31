@@ -147,10 +147,6 @@ pub enum Commands {
         /// Approve as a client-only device (`is_host=false`, no initial 90-day `CertGrant`).
         #[arg(long)]
         client_only: bool,
-
-        /// Do not record local `0600` automatic 90-day `CertGrant` renewal when hosting is enabled.
-        #[arg(long, hide = true)]
-        no_auto_renew: bool,
     },
 
     /// Send an end-to-end encrypted direct message or `--app` envelope (`<= 44 KiB`).
@@ -222,10 +218,6 @@ pub enum Commands {
         /// Grant validity duration in days (`1..=90`, default 90).
         #[arg(long, default_value_t = 90, hide = true)]
         ttl_days: u64,
-
-        /// Opt in to local `0600` automatic `CertGrant` renewal for this grant (preserving `--ttl-days`).
-        #[arg(long, hide = true)]
-        auto_renew: bool,
 
         /// Append grant locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
@@ -918,10 +910,6 @@ pub struct InboxArgs {
     #[arg(long, conflicts_with = "from_start")]
     pub since: Option<String>,
 
-    /// Explicitly run `--watch` in standalone mode (acquires `daemon.lock` and syncs directly without `hogman daemon`).
-    #[arg(long, hide = true, requires = "watch")]
-    pub standalone: bool,
-
     /// Hidden recovery flag: lower only the replay cache's `max_now_seen_unix` clock watermark
     /// to current time after fixing a backward clock jump (preserving all replay entries/floors).
     #[arg(long, hide = true)]
@@ -980,10 +968,6 @@ pub enum ServerCommand {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
-
-        /// Do not record local `0600` automatic 90-day `CertGrant` renewal for this host.
-        #[arg(long, hide = true)]
-        no_auto_renew: bool,
     },
 
     /// Disable hosting on a member's device (sets `is_host=false` and revokes all active ACME grants).
@@ -1003,12 +987,15 @@ pub enum ServerCommand {
 /// Subcommands for `hogman grant`.
 #[derive(Debug, Subcommand)]
 pub enum GrantCommand {
-    /// Renew expiring host ACME `CertGrant`s (Owner operation; renews tracked auto-renew grants
-    /// within 14 days of expiry and untracked active hosts expiring within 30 days).
+    /// Renew active HTTPS host ACME `CertGrant`s expiring within 30 days (Owner operation).
     Renew {
         /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
         #[arg(long)]
         pen: Option<String>,
+
+        /// Validity duration in days for renewed grants (`1..=90`, default 90).
+        #[arg(long, default_value_t = 90)]
+        ttl_days: u64,
 
         /// Append renewed grants locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]

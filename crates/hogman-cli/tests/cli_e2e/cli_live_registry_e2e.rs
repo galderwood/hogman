@@ -350,14 +350,6 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(kick_bob["gmk_rotated"], true);
     assert_eq!(kick_bob["entry_seq"], 6);
     assert_eq!(kick_bob["registry_synced"], true);
-    {
-        let owner_store_after_kick = ClientStore::open(owner_dir.clone()).unwrap();
-        let owner_rec = owner_store_after_kick.get_pen(&gid).unwrap();
-        assert!(
-            owner_rec.auto_renew_grants.is_empty(),
-            "kick_device MUST clear local auto_renew_grants for the revoked host"
-        );
-    }
 
     // Immediately after kick, Bob's ACME grants MUST be denied by Layer-0 AuthorityState!
     let post_kick_state = registry

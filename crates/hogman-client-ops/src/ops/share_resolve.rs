@@ -92,7 +92,7 @@ pub fn host_has_active_https_shares(
 }
 
 /// Verifies, decrypts, rollback-pins, and merges fetched [`SignedHostShares`] into
-/// `updated_rec`, prunes revoked/inactive entries & `auto_renew_grants`, and updates
+/// `updated_rec`, prunes revoked/inactive entries, and updates
 /// `pinned_share_hosts` without ever transferring an existing pin on host drop (`#4395`).
 pub fn apply_fetched_host_shares_and_pins(
     state: &AuthorityState,
@@ -106,10 +106,7 @@ pub fn apply_fetched_host_shares_and_pins(
     let cur_owner_epoch = state.owner_epoch();
     let cur_gmk_epoch = state.gmk_epoch();
 
-    if cur_owner_epoch > prev_owner_epoch {
-        updated_rec.auto_renew_grants.clear();
-        updated_rec.reset_host_shares_for_new_epoch();
-    } else if cur_gmk_epoch > prev_gmk_epoch {
+    if cur_owner_epoch > prev_owner_epoch || cur_gmk_epoch > prev_gmk_epoch {
         updated_rec.reset_host_shares_for_new_epoch();
     }
 
@@ -168,9 +165,6 @@ pub fn apply_fetched_host_shares_and_pins(
             .cached_host_shares
             .insert(signed.host_pubkey, payload.shares);
     }
-
-    // Prune local auto-renew records if grant was revoked, host demoted, or pen frozen.
-    updated_rec.prune_auto_renew_against_state(state);
 
     // Update anti-hijack share & stream/listener pins (#4395, I-155, #6354):
     // Step A: Move pins pointing to revoked/inactive hosts into `orphaned_*_slugs` (keeping

@@ -1,0 +1,6 @@
+- Unified `ALPN_STREAM` TCP dial pooling into a single per-pen `PenStreamPool` (with `(peer, service, allow_relay)` keying, LRU-idle eviction, TOCTOU-free revocation, single-flight backoff, and sleep/wake invalidation) and a single `LocalBindForwarder`, while keeping UDP and TCP+UDP tunnels on their dedicated direct-only `StreamUdpTunnel` path.
+- Replaced dual hand-rolled HTTP/1.1 forwarding parsers with `hyper` HTTP/1.1 behind a shared `hogman_net::stream_http` anti-smuggling pre-validator.
+- Replaced the option-heavy `DaemonIpcResponse` struct and repeated IPC client wrappers with a tagged `DaemonIpcResponse` / `DaemonIpcOk` enum and generic `ipc_call`.
+- Replaced background daemon certificate-grant auto-renewal (`autorenew.rs`, `auto_renew_grants`, `auto_renew_audit`, `--no-auto-renew`) with direct live-authority inspection in `hogman grant renew [--ttl-days]` while preserving `hogman doctor` expiry warnings.
+- Required `hogman daemon` for all live `hogman listen --temp`, `hogman connect`, and `hogman inbox --watch` networking, dropping standalone in-process networking fallbacks while keeping offline `listen list` / `connect list` inspection.
+- Refreshed `docs/compute-recipes.md` to the current `hogman.toml` schema and clarified `ALPN_WEB` vs. `ALPN_STREAM` identity-header rules in `docs/developer-api.md`.

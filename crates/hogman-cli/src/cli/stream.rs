@@ -17,8 +17,6 @@ use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::bail;
 use serde::Serialize;
@@ -27,7 +25,6 @@ use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519PublicKey, format_device_name_for_render,
     normalize_member_handle, sanitize_device_name_for_render,
 };
-use hogman_hostd::acl::AllowedPeers;
 use hogman_hostd::config::LocalAllowedPeers;
 use hogman_hostd::ssrf::unmap_ip;
 use hogman_net::target_validation::is_denied_game_port;
@@ -552,29 +549,7 @@ struct ConnectTrustJson {
     previous_peer_id: Option<String>,
 }
 
-fn build_standalone_dial_guard(
-    state_dir: &Path,
-    endpoint: &hogman_net::endpoint::ManagedPenEndpoint,
-) -> hogman_hostd::ssrf::DialGuard {
-
-    let mut prefixes = vec![state_dir.to_path_buf()];
-    if let Ok(canon) = std::fs::canonicalize(state_dir)
-        && !prefixes.contains(&canon)
-    {
-        prefixes.push(canon);
-    }
-    let guard = hogman_hostd::ssrf::DialGuard::new().with_forbidden_unix_prefixes(prefixes);
-    for addr in endpoint
-        .bound_sockets()
-        .into_iter()
-        .chain(endpoint.local_addr().direct_addrs)
-    {
-        guard.add_forbidden_port(addr.port());
-    }
-    guard
-}
-
-fn verify_pen_active_and_load_state(
+pub(super) fn verify_pen_active_and_load_state(
     store: &mut crate::state::ClientStore,
     pen_slug: &str,
 ) -> anyhow::Result<(crate::state::PenClientRecord, AuthorityState)> {
@@ -657,7 +632,7 @@ fn format_connect_ipc_error(
             format_connect_transport_error(peer_handle_device, peer_prefix, service, &reason)
         }
         crate::daemon::DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
-            "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {local_err}",
+            "hogman daemon is not running; start it with 'hogman daemon' (IPC '{}' unavailable: {local_err})",
             sanitize_cli_display(&ipc_sock.display().to_string())
         ),
     }
@@ -674,7 +649,7 @@ fn format_stream_listen_ipc_error(
             sanitize_cli_display(service)
         ),
         crate::daemon::DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
-            "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {local_err}",
+            "hogman daemon is not running; start it with 'hogman daemon' (IPC '{}' unavailable: {local_err})",
             sanitize_cli_display(&ipc_sock.display().to_string())
         ),
     }
@@ -726,10 +701,28 @@ fn format_listen_not_host_error(
     }
 }
 
+fn require_running_daemon_ipc(state_dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    use crate::daemon::{
+        default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
+    };
+
+    let ipc_sock = default_ipc_socket_path(state_dir);
+    if !is_ipc_endpoint_present(&ipc_sock) {
+        let shown = sanitize_cli_display(&ipc_sock.display().to_string());
+        if is_daemon_lock_held(state_dir) {
+            bail!(
+                "hogman daemon holds daemon.lock but its local IPC endpoint '{shown}' is unavailable; restart 'hogman daemon' cleanly"
+            );
+        }
+        bail!("hogman daemon is not running; start it with 'hogman daemon' (missing '{shown}')");
+    }
+    Ok(ipc_sock)
+}
+
 async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     use crate::daemon::{
-        DaemonIpcError, StreamServiceListEntry, default_ipc_socket_path, is_daemon_lock_held,
-        is_ipc_endpoint_present, list_stream_services_via_daemon_ipc,
+        DaemonIpcError, StreamServiceListEntry, default_ipc_socket_path, is_ipc_endpoint_present,
+        list_stream_services_via_daemon_ipc,
     };
     use crate::ops::{LocalStreamsFile, default_streams_file_path, parse_pen_target, resolve_pen};
     use crate::state::{ClientStore, PenLifecycleStatus};
@@ -747,12 +740,6 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
     let sock_missing = !is_ipc_endpoint_present(&ipc_sock);
 
     let (daemon_running, services) = if sock_missing {
-        if is_daemon_lock_held(&ctx.state_dir) {
-            bail!(
-                "another standalone tunnel session holds daemon.lock without '{}'; cannot query registered listeners",
-                sanitize_cli_display(&ipc_sock.display().to_string())
-            );
-        }
         // Daemon is stopped: read persisted `streams.json` v2 entries across matching active pens.
         let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
         let mut offline_services = Vec::new();
@@ -934,32 +921,19 @@ async fn run_listen_remove(
 }
 
 pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use hogman_dag::{Ed25519SecretKey, StreamProto, derive_pen_transport_key};
+    use hogman_dag::StreamProto;
     use hogman_dag::names::validate_share_slug;
-    use hogman_hostd::config::{
-        DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig, LocalStreamSpec,
-    };
-    use hogman_hostd::http_proxy::ShareCertResolver;
-    use hogman_hostd::ssrf::UpstreamPolicy;
-    use hogman_hostd::stream_host::{StreamHostRegistry, StreamServiceSpec, StreamTarget};
-    use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
-    use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-    use tokio::sync::Notify;
-    use tokio_util::sync::CancellationToken;
+    use hogman_hostd::config::LocalStreamSpec;
 
     use crate::daemon::{
-        DaemonIpcRequest, DaemonLockGuard, PenSseWatchParams,
-        connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
-        reload_streams_via_daemon_ipc, spawn_pen_sse_watcher,
+        DaemonIpcRequest, connect_stream_listen_via_daemon_ipc, default_ipc_socket_path,
+        is_ipc_endpoint_present, reload_streams_via_daemon_ipc,
     };
     use crate::ops::{
         PublishHostStreamRequest, parse_pen_target, publish_host_stream_service,
-        restore_host_streams_file, sync_authority_state_from_registry,
+        restore_host_streams_file,
     };
-    use crate::registry_client::RegistryClient;
-    use crate::state::{ClientStore, open_hot_keychain, validate_control_plane_url};
+    use crate::state::{ClientStore, open_hot_keychain};
 
     let ListenArgs {
         action,
@@ -1031,16 +1005,11 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         );
     }
 
-    let (allow_all, allowed_peer_ids_hex, allowed_pks): (
-        bool,
-        Vec<String>,
-        HashSet<Ed25519PublicKey>,
-    ) = match &parsed_allow {
-        ParsedListenAllow::All => (true, Vec::new(), HashSet::new()),
+    let (allow_all, allowed_peer_ids_hex): (bool, Vec<String>) = match &parsed_allow {
+        ParsedListenAllow::All => (true, Vec::new()),
         ParsedListenAllow::Explicit(peers) => {
             let hexes = peers.iter().map(|p| p.peer_id.to_hex()).collect();
-            let pks = peers.iter().map(|p| p.peer_id).collect();
-            (false, hexes, pks)
+            (false, hexes)
         }
     };
 
@@ -1137,8 +1106,9 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         return Ok(());
     }
 
-    // `--temp` foreground ephemeral mode: tethered to this CLI process (no streams.json write,
-    // no SignedHostShares publication).
+    // `--temp` foreground ephemeral mode: requires running `hogman daemon` over `ipc.sock`.
+    let ipc_sock = require_running_daemon_ipc(&ctx.state_dir)?;
+
     match &parsed_allow {
         ParsedListenAllow::All => {
             eprintln!(
@@ -1161,325 +1131,61 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         }
     }
 
-    // Acquire `daemon.lock` when entering standalone mode; if already held, coordinate over `ipc.sock`.
-    let Some(standalone_lock) = DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
-    else {
-        let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-        let req = DaemonIpcRequest::StreamListen {
-            group_id_hex: rec.group_id.to_hex(),
-            service: service.clone(),
-            target_addr: Some(target_addr),
-            target_unix: None,
-            proto: dag_proto,
-            allow_all,
-            allowed_peer_ids_hex,
-            direct_only: true,
-            http_identity: false,
-        };
-        let mut session = connect_stream_listen_via_daemon_ipc(&ipc_sock, &req)
-            .await
-            .map_err(|err| format_stream_listen_ipc_error(&ipc_sock, &service, err))?;
-        eprintln!(
-            "Listening (temporary) for '{}' -> {} [proto={}, direct_only=true] (via hogman daemon). Press Ctrl-C to stop.",
-            sanitize_cli_display(&service),
-            target_addr,
-            dag_proto.as_str(),
-        );
-        let shutdown = super::runtime::wait_for_shutdown_signal();
-        tokio::pin!(shutdown);
-        loop {
-            tokio::select! {
-                _ = &mut shutdown => break,
-                notice = session.next_notice() => {
-                    match notice {
-                        Some(n) if n.event == "closed" => {
-                            eprintln!(
-                                "Temporary listener '{}' closed ({}).",
-                                sanitize_cli_display(&service),
-                                sanitize_cli_display(&n.reason)
-                            );
-                            break;
-                        }
-                        Some(_) => {}
-                        None => {
-                            eprintln!(
-                                "Temporary listener '{}' closed (daemon disconnected).",
-                                sanitize_cli_display(&service)
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        drop(session);
-        return Ok(());
+    let req = DaemonIpcRequest::StreamListen {
+        group_id_hex: rec.group_id.to_hex(),
+        service: service.clone(),
+        target_addr: Some(target_addr),
+        target_unix: None,
+        proto: dag_proto,
+        allow_all,
+        allowed_peer_ids_hex,
+        direct_only: true,
+        http_identity: false,
     };
-
-    // Standalone `--temp` mode: daemon is NOT running and we hold `daemon.lock`.
-    for relay in &rec.allowed_relay_urls {
-        validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
-    }
-    validate_control_plane_url("registry", &rec.registry_url, ctx.allow_insecure_http)?;
-
-    let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let master_seed = super::load_or_init_master_seed(&keychain)?;
-    let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-    if sk_transport.public_key() != rec.device_pubkey {
-        drop(standalone_lock);
-        bail!("derived device transport key does not match stored device_pubkey");
-    }
-
-    let mut ep_cfg = PenEndpointConfig::new(
-        *rec.group_id.as_bytes(),
-        *sk_transport.as_bytes(),
-        rec.allowed_relay_urls.clone(),
-    );
-    ep_cfg.alpns = Vec::new();
-    ep_cfg.allow_insecure_http = ctx.allow_insecure_http;
-    if ep_cfg.allowed_relay_urls.is_empty() {
-        ep_cfg.allow_relay_disabled = true;
-    }
-    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
-    let dial_guard = build_standalone_dial_guard(&ctx.state_dir, &endpoint);
-
-    let allowed_peers = if allow_all {
-        AllowedPeers::AllPenMembers
-    } else {
-        AllowedPeers::Explicit(allowed_pks)
-    };
-
-    let stream_registry = StreamHostRegistry::new();
-    let mut spec = StreamServiceSpec::new(
-        service.clone(),
-        StreamTarget::LoopbackAddr(target_addr),
-        allowed_peers,
-    );
-    spec.proto = dag_proto;
-    let stream_reg_guard = match stream_registry.register(spec, &dial_guard) {
-        Ok(reg) => reg,
-        Err(err) => {
-            endpoint.shutdown().await;
-            drop(standalone_lock);
-            return Err(err.into());
-        }
-    };
-    let reg_cancel = stream_reg_guard.cancel_token();
-
-    let hostd_cfg = HostdConfig {
-        group_id: rec.group_id,
-        pen_apex: rec.pen_apex.clone(),
-        pinned_genesis_hash: Some(rec.genesis_hash),
-        pinned_pk_owner: Some(rec.genesis_pk_owner),
-        min_owner_epoch: rec.min_owner_epoch.max(rec.owner_epoch).max(1),
-        allowed_relay_urls: rec.allowed_relay_urls.clone(),
-        allow_relay_disabled: rec.allowed_relay_urls.is_empty(),
-        allow_insecure_http: ctx.allow_insecure_http,
-        bind_addrs: Vec::new(),
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: rec.pen_slug_binding.clone(),
-        admission_voucher: rec.admission_voucher.clone(),
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        shares_file: None,
-        cert_status_file: None,
-        max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
-        max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-    };
-
-    let initial_head_seq = state.head_seq();
-    let sk_for_sse = Ed25519SecretKey::from_bytes(*sk_transport.as_bytes());
-    let sk_for_sync = Ed25519SecretKey::from_bytes(*sk_transport.as_bytes());
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint), sk_transport);
-    opts.dial_guard = dial_guard;
-    opts.stream_registry = Some(Arc::clone(&stream_registry));
-
-    let server =
-        match HostdServer::start_embedded(hostd_cfg, state, ShareCertResolver::new(), opts).await {
-            Ok(srv) => srv,
-            Err(err) => {
-                drop(stream_reg_guard);
-                endpoint.shutdown().await;
-                drop(standalone_lock);
-                return Err(err.into());
-            }
-        };
-
-    let host_cancel = CancellationToken::new();
-    let proxy = match crate::config::load_configured_proxy(&ctx.state_dir, ctx.allow_insecure_http)
-    {
-        Ok(p) => p,
-        Err(err) => {
-            drop(stream_reg_guard);
-            endpoint.shutdown().await;
-            drop(standalone_lock);
-            return Err(err.into());
-        }
-    };
-    let reg_client = match RegistryClient::new_with_proxy(
-        rec.registry_url.clone(),
-        ctx.allow_insecure_http,
-        proxy.as_ref(),
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            drop(stream_reg_guard);
-            endpoint.shutdown().await;
-            drop(standalone_lock);
-            return Err(err.into());
-        }
-    };
-
-    let head_seq = Arc::new(AtomicU64::new(initial_head_seq));
-    let sync_notify = Arc::new(Notify::new());
-    let sse_handle = spawn_pen_sse_watcher(PenSseWatchParams {
-        group_id: rec.group_id,
-        registry_url: rec.registry_url.clone(),
-        proxy,
-        sk_transport: sk_for_sse,
-        head_seq: Arc::clone(&head_seq),
-        sync_notify: Arc::clone(&sync_notify),
-        allow_insecure_http: ctx.allow_insecure_http,
-        initial_backoff: Duration::from_secs(1),
-        max_backoff: Duration::from_secs(30),
-        cancel: host_cancel.clone(),
-    });
-    let sync_handle = {
-        let state_dir = ctx.state_dir.clone();
-        let group_id = rec.group_id;
-        let own_pk = rec.device_pubkey;
-        let acl = Arc::clone(server.acl());
-        let head_seq = Arc::clone(&head_seq);
-        let sync_notify = Arc::clone(&sync_notify);
-        let sync_cancel = host_cancel.clone();
-        let reg_cancel_for_sync = reg_cancel.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = sync_cancel.cancelled() => break,
-                    _ = sync_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                }
-                if sync_cancel.is_cancelled() {
-                    break;
-                }
-                let Ok(mut watch_store) = ClientStore::open(state_dir.clone()) else {
-                    continue;
-                };
-                match sync_authority_state_from_registry(
-                    &mut watch_store,
-                    &reg_client,
-                    &sk_for_sync,
-                    &group_id,
-                )
-                .await
-                {
-                    Ok((latest_state, _)) => {
-                        let incoming_owner_epoch = latest_state.owner_epoch();
-                        let incoming_head_seq = latest_state.head_seq();
-                        head_seq.store(incoming_head_seq, Ordering::SeqCst);
-                        let should_stop = latest_state.is_frozen()
-                            || latest_state.is_pending_delete()
-                            || !latest_state.is_host_active(&own_pk);
-                        if let Err(err) = acl
-                            .replace_verified_authority_state(
-                                latest_state,
-                                std::collections::BTreeMap::new(),
-                            )
-                            .await
-                        {
-                            let error_kind = match err {
-                                hogman_hostd::HostdError::Config(_) => "config",
-                                hogman_hostd::HostdError::Ssrf(_) => "ssrf",
-                                hogman_hostd::HostdError::Forbidden(_) => "forbidden",
-                                hogman_hostd::HostdError::Tls(_) => "tls",
-                                hogman_hostd::HostdError::Protocol(_) => "protocol",
-                                hogman_hostd::HostdError::Upstream(_) => "upstream",
-                                hogman_hostd::HostdError::Sidecar(_) => "sidecar",
-                                hogman_hostd::HostdError::Acme(_) => "acme",
-                                hogman_hostd::HostdError::Net(_) => "net",
-                                hogman_hostd::HostdError::Dag(_) => "dag",
-                                hogman_hostd::HostdError::Io(_) => "io",
-                            };
-                            tracing::warn!(
-                                group_id = %group_id.to_hex(),
-                                incoming_owner_epoch,
-                                incoming_head_seq,
-                                error_kind,
-                                "rejected incoming authority state update"
-                            );
-                        }
-                        if should_stop {
-                            reg_cancel_for_sync.cancel();
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            group_id = %group_id.to_hex(),
-                            %err,
-                            "standalone listener registry sync tick failed; retrying"
-                        );
-                    }
-                }
-            }
-        })
-    };
-
-    let run_srv = Arc::clone(&server);
-    let run_cancel = host_cancel.clone();
-    let mut server_task = tokio::spawn(async move { run_srv.run(run_cancel).await });
-
+    let mut session = connect_stream_listen_via_daemon_ipc(&ipc_sock, &req)
+        .await
+        .map_err(|err| format_stream_listen_ipc_error(&ipc_sock, &service, err))?;
     eprintln!(
-        "Listening (temporary) for '{}' -> {} [proto={}, direct_only=true] (standalone mode). Press Ctrl-C to stop.",
+        "Listening (temporary) for '{}' -> {} [proto={}, direct_only=true] (via hogman daemon). Press Ctrl-C to stop.",
         sanitize_cli_display(&service),
         target_addr,
         dag_proto.as_str(),
     );
-
     let shutdown = super::runtime::wait_for_shutdown_signal();
     tokio::pin!(shutdown);
-    tokio::select! {
-        _ = &mut shutdown => {}
-        _ = reg_cancel.cancelled() => {
-            eprintln!(
-                "Temporary listener '{}' stopped (host demoted or revoked).",
-                sanitize_cli_display(&service)
-            );
-        }
-        res = &mut server_task => {
-            if let Ok(Err(err)) = res {
-                eprintln!(
-                    "Standalone listener host exited with error: {}",
-                    sanitize_cli_display(&err.to_string())
-                );
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            notice = session.next_notice() => {
+                match notice {
+                    Some(n) if n.event == "closed" => {
+                        eprintln!(
+                            "Temporary listener '{}' closed ({}).",
+                            sanitize_cli_display(&service),
+                            sanitize_cli_display(&n.reason)
+                        );
+                        break;
+                    }
+                    Some(_) => {}
+                    None => {
+                        eprintln!(
+                            "Temporary listener '{}' closed (daemon disconnected).",
+                            sanitize_cli_display(&service)
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
-
-    host_cancel.cancel();
-    drop(stream_reg_guard);
-    sse_handle.abort();
-    sync_handle.abort();
-    if tokio::time::timeout(Duration::from_secs(3), &mut server_task)
-        .await
-        .is_err()
-    {
-        server_task.abort();
-    }
-    endpoint.shutdown().await;
-    drop(standalone_lock);
+    drop(session);
     Ok(())
 }
 
 async fn run_connect_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     use crate::daemon::{
         ConnectListEntry, DaemonIpcError, LocalConnectsFile, default_connects_file_path,
-        default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
-        list_connects_via_daemon_ipc,
+        default_ipc_socket_path, is_ipc_endpoint_present, list_connects_via_daemon_ipc,
     };
     use crate::ops::{parse_pen_target, resolve_pen};
     use crate::state::{ClientStore, PenLifecycleStatus};
@@ -1497,12 +1203,6 @@ async fn run_connect_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resu
     let sock_missing = !is_ipc_endpoint_present(&ipc_sock);
 
     let (daemon_running, connects) = if sock_missing {
-        if is_daemon_lock_held(&ctx.state_dir) {
-            bail!(
-                "another standalone tunnel session holds daemon.lock without '{}'; cannot query active connects",
-                sanitize_cli_display(&ipc_sock.display().to_string())
-            );
-        }
         let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
         let mut offline_connects = Vec::new();
         for rec in store.list_pens() {
@@ -1826,25 +1526,17 @@ async fn run_connect_trust(
 }
 
 pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::Result<()> {
-    use hogman_dag::{StreamProto, derive_pen_transport_key};
-    use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+    use hogman_dag::StreamProto;
     use hogman_net::stream::validate_stream_service_slug;
-    use hogman_net::transport::PeerEndpointAddr;
     use tokio_util::sync::CancellationToken;
 
     use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
-        DaemonIpcRequest, DaemonLockGuard, MAX_DAEMON_GOSSIP_ENTRIES,
-        connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
-        default_ipc_socket_path, extract_recent_gossip_cbor,
+        DaemonIpcRequest, connect_stream_dial_bind_via_daemon_ipc,
+        connect_stream_dial_stdio_via_daemon_ipc,
     };
     use crate::ops::{parse_pen_target, resolve_connect_target_with_tofu};
-    use crate::state::{ClientStore, open_hot_keychain, validate_control_plane_url};
-    use crate::stream_forward::{
-        DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
-        LiveHostActivityMonitor, StreamClientConnection, StreamLocalForwarder, StreamUdpTunnel,
-        StreamUdpTunnelConfig, build_stream_bind_preamble, splice_quic_and_stream,
-    };
+    use crate::state::ClientStore;
 
     let ConnectArgs {
         action,
@@ -1853,7 +1545,7 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
         port,
         stdio,
         peer,
-        direct_addrs,
+        direct_addrs: _direct_addrs,
     } = args;
 
     match action {
@@ -2014,63 +1706,23 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
         Ok(())
     };
 
-    // Acquire `daemon.lock` when entering standalone mode; if already held, coordinate over `ipc.sock`.
-    let Some(standalone_lock) = DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
-    else {
-        let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-        if stdio {
-            let req = DaemonIpcRequest::StreamDial {
-                group_id_hex: rec.group_id.to_hex(),
-                service: service.clone(),
-                target_peer_hex: peer_hex.clone(),
-                proto: StreamProto::Tcp,
-                bind_tcp: None,
-                bind_unix: None,
-                advisory_default_port: None,
-                http_mode: false,
-                allow_relay,
-                auto_reconnect: false,
-            };
-            let session = connect_stream_dial_stdio_via_daemon_ipc(&ipc_sock, &req)
-                .await
-                .map_err(|err| {
-                    format_connect_ipc_error(
-                        &ipc_sock,
-                        &peer_handle_device,
-                        peer_prefix,
-                        &service,
-                        err,
-                    )
-                })?;
-            emit_relay_warning(session.relayed());
-            let cancel = CancellationToken::new();
-            let sig_cancel = cancel.clone();
-            let sig_task = tokio::spawn(async move {
-                super::runtime::wait_for_shutdown_signal().await;
-                sig_cancel.cancel();
-            });
-            let res = session
-                .splice(tokio::io::stdin(), tokio::io::stdout(), cancel)
-                .await;
-            sig_task.abort();
-            return res;
-        }
+    // All live connects run through `hogman daemon` over `ipc.sock`.
+    let ipc_sock = require_running_daemon_ipc(&ctx.state_dir)?;
 
-        // Unified TCP / UDP / TCP+UDP loopback bind over `ipc.sock` (`ALPN_STREAM`).
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port.unwrap_or(0));
+    if stdio {
         let req = DaemonIpcRequest::StreamDial {
             group_id_hex: rec.group_id.to_hex(),
             service: service.clone(),
             target_peer_hex: peer_hex.clone(),
-            proto: svc.proto,
-            bind_tcp: Some(bind_addr),
+            proto: StreamProto::Tcp,
+            bind_tcp: None,
             bind_unix: None,
-            advisory_default_port,
-            http_mode,
+            advisory_default_port: None,
+            http_mode: false,
             allow_relay,
-            auto_reconnect,
+            auto_reconnect: false,
         };
-        let mut session = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &req)
+        let session = connect_stream_dial_stdio_via_daemon_ipc(&ipc_sock, &req)
             .await
             .map_err(|err| {
                 format_connect_ipc_error(
@@ -2081,256 +1733,70 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
                     err,
                 )
             })?;
-
         emit_relay_warning(session.relayed());
-        if session.local_tcp_addr().is_none() && session.local_udp_addr().is_none() {
-            bail!("daemon IPC response omitted bound loopback address");
-        }
-        print_bound(
-            session.local_tcp_addr(),
-            session.local_udp_addr(),
-            session.relayed(),
-        )?;
+        let cancel = CancellationToken::new();
+        let sig_cancel = cancel.clone();
+        let sig_task = tokio::spawn(async move {
+            super::runtime::wait_for_shutdown_signal().await;
+            sig_cancel.cancel();
+        });
+        let res = session
+            .splice(tokio::io::stdin(), tokio::io::stdout(), cancel)
+            .await;
+        sig_task.abort();
+        return res;
+    }
 
-        tokio::select! {
-            _ = super::runtime::wait_for_shutdown_signal() => {}
-            closed_reason = session.wait_closed() => {
-                match closed_reason {
-                    Some(reason) => eprintln!(
-                        "Connect forwarder closed ({}).",
-                        sanitize_cli_display(&reason)
-                    ),
-                    None => eprintln!("Connect forwarder closed."),
-                }
-            }
-        }
-        drop(session);
-        return Ok(());
+    // Unified TCP / UDP / TCP+UDP loopback bind over `ipc.sock` (`ALPN_STREAM`).
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port.unwrap_or(0));
+    let req = DaemonIpcRequest::StreamDial {
+        group_id_hex: rec.group_id.to_hex(),
+        service: service.clone(),
+        target_peer_hex: peer_hex.clone(),
+        proto: svc.proto,
+        bind_tcp: Some(bind_addr),
+        bind_unix: None,
+        advisory_default_port,
+        http_mode,
+        allow_relay,
+        auto_reconnect,
     };
-
-    // Standalone unified ALPN_STREAM mode: daemon is NOT running and we hold `daemon.lock`.
-    for relay in &rec.allowed_relay_urls {
-        validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
-    }
-
-    let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let master_seed = super::load_or_init_master_seed(&keychain)?;
-    let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-    if sk_transport.public_key() != rec.device_pubkey {
-        drop(standalone_lock);
-        bail!("derived device transport key does not match stored device_pubkey");
-    }
-
-    let mut ep_cfg = PenEndpointConfig::new(
-        *rec.group_id.as_bytes(),
-        *sk_transport.as_bytes(),
-        rec.allowed_relay_urls.clone(),
-    );
-    ep_cfg.alpns = Vec::new();
-    ep_cfg.allow_insecure_http = ctx.allow_insecure_http;
-    if ep_cfg.allowed_relay_urls.is_empty() {
-        ep_cfg.allow_relay_disabled = true;
-    }
-    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
-    let dial_guard = build_standalone_dial_guard(&ctx.state_dir, &endpoint);
-
-    let mut peer_addr = PeerEndpointAddr::new(*host_pk.as_bytes());
-    for addr in &direct_addrs {
-        peer_addr = peer_addr.with_direct_addr(*addr);
-    }
-    for relay in &rec.allowed_relay_urls {
-        peer_addr = peer_addr.with_relay_url(relay.clone());
-    }
-    let gossip = extract_recent_gossip_cbor(&state, MAX_DAEMON_GOSSIP_ENTRIES);
-
-    if svc.proto.allows_udp() {
-        let local_tcp_port = if svc.proto.allows_tcp() {
-            port.unwrap_or(0)
-        } else {
-            0
-        };
-        let local_udp_port = port.unwrap_or(0);
-        let mon_dir = ctx.state_dir.clone();
-        let mon_pen = pen_target.pen_slug.clone();
-        let host_monitor = LiveHostActivityMonitor {
-            check_host_active: Arc::new(move || {
-                let mut live_store =
-                    ClientStore::open(mon_dir.clone()).map_err(|e| e.to_string())?;
-                Ok(super::runtime::verify_pen_stream_host(&mut live_store, &mon_pen, &host_pk)
-                    .is_ok())
-            }),
-            check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
-        };
-
-        let tunnel_cfg = StreamUdpTunnelConfig {
-            service: service.clone(),
-            gossip_entries_cbor: gossip,
-            host_addr: peer_addr,
-            proto: svc.proto,
-            local_tcp_port,
-            local_udp_port,
-            advisory_default_port,
-            auto_reconnect: true,
-            client_addr: None,
-            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
-        };
-
-        let tunnel = match StreamUdpTunnel::start_verified(
-            Arc::clone(&endpoint),
-            tunnel_cfg,
-            &state,
-            Some(host_monitor),
-        )
+    let mut session = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &req)
         .await
-        {
-            Ok(t) => t,
-            Err(err) => {
-                endpoint.shutdown().await;
-                drop(standalone_lock);
-                return Err(format_connect_transport_error(
-                    &peer_handle_device,
-                    peer_prefix,
-                    &service,
-                    &err.to_string(),
-                ));
-            }
-        };
-
-        print_bound(tunnel.local_tcp_addr(), tunnel.local_udp_addr(), false)?;
-        tokio::select! {
-            _ = super::runtime::wait_for_shutdown_signal() => {}
-            _ = tunnel.closed() => {
-                eprintln!("Connect forwarder closed.");
-            }
-        }
-        tunnel.shutdown().await;
-        endpoint.shutdown().await;
-        drop(standalone_lock);
-        return Ok(());
-    }
-
-    let preamble = build_stream_bind_preamble(&service, &gossip)?;
-
-    let stream_conn =
-        match StreamClientConnection::connect(&endpoint, &peer_addr, allow_relay).await {
-            Ok(c) => Arc::new(c),
-            Err(err) => {
-                endpoint.shutdown().await;
-                drop(standalone_lock);
-                return Err(format_connect_transport_error(
-                    &peer_handle_device,
-                    peer_prefix,
-                    &service,
-                    &err.to_string(),
-                ));
-            }
-        };
-    let relayed = stream_conn.is_relayed();
-    let direct_loss = stream_conn.direct_loss_token();
-
-    // Periodic local Layer-0 authority re-check so offline/synced host demotion tears down standalone connect.
-    let session_cancel = CancellationToken::new();
-    let mon_cancel = session_cancel.clone();
-    let mon_dir = ctx.state_dir.clone();
-    let mon_pen = pen_target.pen_slug.clone();
-    let mon_direct = direct_loss.clone();
-    let monitor_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = mon_cancel.cancelled() => break,
-                _ = mon_direct.cancelled() => {
-                    mon_cancel.cancel();
-                    break;
-                }
-                _ = ticker.tick() => {
-                    let dir_c = mon_dir.clone();
-                    let pen_c = mon_pen.clone();
-                    let still_active = tokio::task::spawn_blocking(move || {
-                        let Ok(mut st) = ClientStore::open(dir_c) else {
-                            return false;
-                        };
-                        verify_pen_active_and_load_state(&mut st, &pen_c)
-                            .is_ok_and(|(_, auth)| auth.is_host_active(&host_pk))
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !still_active {
-                        mon_cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let outcome: anyhow::Result<()> = if stdio {
-        match stream_conn.open_bound_stream(&preamble).await {
-            Ok((send, recv)) => {
-                emit_relay_warning(relayed);
-                let sig_cancel = session_cancel.clone();
-                let sig_task = tokio::spawn(async move {
-                    super::runtime::wait_for_shutdown_signal().await;
-                    sig_cancel.cancel();
-                });
-                splice_quic_and_stream(
-                    send,
-                    recv,
-                    tokio::io::stdin(),
-                    tokio::io::stdout(),
-                    Vec::new(),
-                    session_cancel.clone(),
-                )
-                .await;
-                sig_task.abort();
-                Ok(())
-            }
-            Err(err) => Err(format_connect_transport_error(
+        .map_err(|err| {
+            format_connect_ipc_error(
+                &ipc_sock,
                 &peer_handle_device,
                 peer_prefix,
                 &service,
-                &err.to_string(),
-            )),
-        }
-    } else {
-        let initial_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port.unwrap_or(0));
-        match StreamLocalForwarder::start_tcp_with_advisory(
-            initial_addr,
-            advisory_default_port,
-            http_mode,
-            Arc::clone(&stream_conn),
-            preamble,
-            |bound| {
-                dial_guard.add_forbidden_port(bound.port());
-            },
-        )
-        .await
-        {
-            Ok(forwarder) => {
-                emit_relay_warning(relayed);
-                let bound = forwarder.local_tcp_addr().expect("TCP bound addr");
-                print_bound(Some(bound), None, relayed)?;
-                tokio::select! {
-                    _ = super::runtime::wait_for_shutdown_signal() => {}
-                    _ = session_cancel.cancelled() => {}
-                    _ = stream_conn.connection().closed() => {}
-                }
-                forwarder.shutdown().await;
-                dial_guard.remove_forbidden_port(bound.port());
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    };
+                err,
+            )
+        })?;
 
-    session_cancel.cancel();
-    monitor_task.abort();
-    stream_conn.close(b"standalone connect ended");
-    endpoint.shutdown().await;
-    drop(standalone_lock);
-    outcome
+    emit_relay_warning(session.relayed());
+    if session.local_tcp_addr().is_none() && session.local_udp_addr().is_none() {
+        bail!("daemon IPC response omitted bound loopback address");
+    }
+    print_bound(
+        session.local_tcp_addr(),
+        session.local_udp_addr(),
+        session.relayed(),
+    )?;
+
+    tokio::select! {
+        _ = super::runtime::wait_for_shutdown_signal() => {}
+        closed_reason = session.wait_closed() => {
+            match closed_reason {
+                Some(reason) => eprintln!(
+                    "Connect forwarder closed ({}).",
+                    sanitize_cli_display(&reason)
+                ),
+                None => eprintln!("Connect forwarder closed."),
+            }
+        }
+    }
+    drop(session);
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -3142,8 +2608,11 @@ mod tests {
             DaemonIpcError::LocalIpc("Connection refused".to_owned()),
         )
         .to_string();
-        assert!(local_err.contains("holds the state lock"), "err={local_err}");
-        assert!(local_err.contains("local daemon IPC"), "err={local_err}");
+        assert!(
+            local_err.contains("hogman daemon is not running"),
+            "err={local_err}"
+        );
+        assert!(local_err.contains("IPC"), "err={local_err}");
     }
 
     #[test]

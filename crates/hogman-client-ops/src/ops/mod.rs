@@ -46,8 +46,10 @@ pub use admin_workflows::{
     unlock_owner_vault_into_cache,
 };
 pub use cert_grants::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, IssueCertGrantOutcome, IssueGrantTargetPreview,
-    RenewCertGrantsOutcome, RenewedCertGrantItem, RevokeCertGrantOutcome, issue_cert_grant,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS,
+    EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, IssueCertGrantOutcome,
+    IssueGrantTargetPreview, RENEW_GRANT_THRESHOLD_SECS, RenewCertGrantsOutcome,
+    RenewedCertGrantItem, RevokeCertGrantOutcome, collect_expiring_cert_grants, issue_cert_grant,
     prepare_issue_grant_target, renew_due_cert_grants, revoke_cert_grant,
 };
 pub use cert_status::{

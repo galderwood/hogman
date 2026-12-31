@@ -196,7 +196,6 @@ fn sample_populated_state() -> TuiState {
                         active_cert_grant_expires_at_unix: Some(
                             crate::ops::unix_now_secs() + 80 * 86_400,
                         ),
-                        auto_renew_enabled: true,
                         share_count: 1,
                         stream_service_count: 0,
                     },
@@ -209,7 +208,6 @@ fn sample_populated_state() -> TuiState {
                         is_this_device: false,
                         is_owner_handle: true,
                         active_cert_grant_expires_at_unix: None,
-                        auto_renew_enabled: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -224,7 +222,6 @@ fn sample_populated_state() -> TuiState {
                         active_cert_grant_expires_at_unix: Some(
                             crate::ops::unix_now_secs() + 70 * 86_400,
                         ),
-                        auto_renew_enabled: true,
                         share_count: 2,
                         stream_service_count: 0,
                     },
@@ -237,7 +234,6 @@ fn sample_populated_state() -> TuiState {
                         is_this_device: false,
                         is_owner_handle: false,
                         active_cert_grant_expires_at_unix: None,
-                        auto_renew_enabled: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -291,7 +287,6 @@ fn sample_populated_state() -> TuiState {
                 ],
                 pobox_envelopes: Vec::new(),
                 expiring_cert_grants: Vec::new(),
-                auto_renew_audit: Vec::new(),
             }],
             applied_mutations: Vec::new(),
             warnings: Vec::new(),
@@ -336,14 +331,12 @@ fn sample_multi_pen_state() -> TuiState {
             is_this_device: true,
             is_owner_handle: is_owner,
             active_cert_grant_expires_at_unix: None,
-            auto_renew_enabled: false,
             share_count: 0,
             stream_service_count: 0,
         }],
         shares: Vec::new(),
         pobox_envelopes: Vec::new(),
         expiring_cert_grants: Vec::new(),
-        auto_renew_audit: Vec::new(),
     };
     let snapshot = TuiSnapshot {
         dashboard: AdminDashboardSnapshot {
@@ -2642,7 +2635,6 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
             client_only: false,
             confirm_owner_handle: false,
             confirm_restore_handle: None,
-            no_auto_renew: false,
         },
         None,
     )
@@ -2671,7 +2663,6 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
             client_only: false,
             confirm_owner_handle: false,
             confirm_restore_handle: None,
-            no_auto_renew: false,
         },
         None,
     )
@@ -2693,7 +2684,6 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
             client_only: false,
             confirm_owner_handle: true,
             confirm_restore_handle: None,
-            no_auto_renew: false,
         },
         None,
     )
@@ -2804,7 +2794,6 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
             door_id_hex: opened.window_id_hex.clone(),
             knock_id: phone_knock_id,
             client_only: false,
-            no_auto_renew: false,
         },
         None,
     )
@@ -2844,7 +2833,6 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
             pen_slug: "farm".to_owned(),
             msg_id_hex,
             client_only: false,
-            no_auto_renew: false,
         },
         None,
     )
@@ -4597,7 +4585,6 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
             client_only: false,
             confirm_owner_handle: false,
             confirm_restore_handle: None,
-            no_auto_renew: false,
         },
         None,
     )
@@ -7832,7 +7819,6 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
             door_id_hex,
             knock_id,
             client_only: false,
-            no_auto_renew: false,
         },
         None,
     )
@@ -8194,7 +8180,6 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         is_this_device: false,
         is_owner_handle: false,
         active_cert_grant_expires_at_unix: None,
-        auto_renew_enabled: false,
         share_count: 0,
         stream_service_count: 0,
     });
@@ -8207,7 +8192,6 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         is_this_device: false,
         is_owner_handle: false,
         active_cert_grant_expires_at_unix: None,
-        auto_renew_enabled: false,
         share_count: 0,
         stream_service_count: 0,
     });
@@ -8394,7 +8378,6 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
             door_id_hex: opened.window_id_hex,
             knock_id: phone_knock_id,
             client_only: false,
-            no_auto_renew: false,
         },
         None,
     )
@@ -8412,7 +8395,6 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
             pen_slug: "farm".to_owned(),
             msg_id_hex,
             client_only: false,
-            no_auto_renew: false,
         },
         None,
     )
@@ -8534,7 +8516,6 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
             client_only: false,
             confirm_owner_handle: false,
             confirm_restore_handle: None,
-            no_auto_renew: false,
         },
         None,
     )
@@ -8829,7 +8810,6 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
             client_only: false,
             confirm_owner_handle: false,
             confirm_restore_handle: Some("carol".to_owned()),
-            no_auto_renew: false,
         },
         None,
     )
@@ -8870,7 +8850,6 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
             client_only: false,
             confirm_owner_handle: false,
             confirm_restore_handle: Some("carol".to_owned()),
-            no_auto_renew: false,
         },
         None,
     )

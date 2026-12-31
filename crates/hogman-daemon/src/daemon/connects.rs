@@ -1,9 +1,10 @@
 //! Per-pen persistent unified connect specification (`<state_dir>/pens/<gid_hex>/connects.json`),
-//! lazy on-demand [`ConnectSupervisor`] supporting unified `ALPN_STREAM` (TCP/HTTP-identity and
-//! Direct-Only UDP/TCP+UDP via [`StreamUdpTunnel`], 1 dedicated QUIC connection per connect) with
-//! dynamic framing/transport auto-detection from verified TOFU-pinned `SignedHostShares`,
-//! per-connect flap-damped host-only [`DaemonEvent::DialStateChanged`] emitter, and live ephemeral
-//! connect tracking (`RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023`).
+//! lazy on-demand [`ConnectSupervisor`] backed by the shared [`super::stream_pool::PenStreamPool`]
+//! and [`crate::stream_forward::LocalBindForwarder`] (for TCP/HTTP-identity) plus dedicated
+//! 1-connection-per-service Direct-Only UDP/TCP+UDP via [`StreamUdpTunnel`], with dynamic
+//! framing/transport auto-detection from verified TOFU-pinned `SignedHostShares`, per-connect
+//! flap-damped host-only [`DaemonEvent::DialStateChanged`] emitter, and live ephemeral connect
+//! tracking (`RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023`).
 
 #![forbid(unsafe_code)]
 
@@ -11,15 +12,13 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -28,36 +27,29 @@ use hogman_hostd::config::{
     read_strict_owner_file, read_strict_owner_file_optional, write_strict_owner_file,
 };
 #[cfg(unix)]
-use hogman_hostd::unix_sock::validate_unix_socket_path;
-#[cfg(unix)]
 use hogman_hostd::ssrf::ForbiddenUnixPathGuard;
 use hogman_hostd::ssrf::{DialGuard, unmap_ip};
+#[cfg(unix)]
+use hogman_hostd::unix_sock::validate_unix_socket_path;
 use hogman_net::endpoint::ManagedPenEndpoint;
-use hogman_net::stream::validate_stream_service_slug;
+use hogman_net::stream::{
+    STREAM_DIRECT_BARRIER_TIMEOUT, STREAM_RELAYED_CONNECT_TIMEOUT, validate_stream_service_slug,
+};
 use hogman_net::transport::PeerEndpointAddr;
 
 use crate::ops::{ResolvedConnectService, format_short_device_fingerprint};
-use crate::peer_uid::verify_loopback_tcp_peer_uid;
 use crate::state::{ClientStore, validate_control_plane_url};
 use crate::stream_forward::{
-    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
-    HTTP_400_BAD_REQUEST_RESPONSE, HTTP_403_FORBIDDEN_RESPONSE,
-    HTTP_503_SERVICE_UNAVAILABLE_RESPONSE, HTTP_MODE_HEAD_READ_TIMEOUT, HttpHeadInspectOutcome,
-    HttpHostPolicy, LiveHostActivityMonitor, MAX_LOCAL_STREAM_FORWARD_CONNS,
-    RAW_TCP_PREFIX_INSPECT_TIMEOUT, RawTcpInspectOutcome, StreamClientConnection, StreamOpenError,
-    StreamUdpTunnel, StreamUdpTunnelConfig, ValidatedHttp1Request, build_stream_bind_preamble,
-    inspect_raw_tcp_initial_bytes, read_and_validate_http1_head, splice_quic_and_http1_stream,
-    splice_quic_and_stream,
-};
-#[cfg(unix)]
-use crate::stream_forward::{
-    HardenedUnixSocketGuard, bind_hardened_stream_unix_listener_pre_registered,
+    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, LiveHostActivityMonitor,
+    LocalBindForwarder, LocalStreamOpenFuture, LocalStreamOpener, OpenedLocalForwardStream,
+    StreamUdpTunnel, StreamUdpTunnelConfig,
 };
 
 use super::events::{DaemonEvent, DaemonEventBus};
 use super::ipc::verify_pen_active_host_by_group_id;
 use super::resolver::LivePenRouteTable;
 use super::runtime::DaemonInner;
+use super::stream_pool::{PenStreamError, PenStreamPool};
 
 /// Current schema version for [`LocalConnectsFile`].
 pub const LOCAL_CONNECTS_FILE_VERSION: u32 = 1;
@@ -80,10 +72,7 @@ pub const CONNECT_BIND_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Idle duration after which a cached QUIC connection with zero active streams is closed (`5 m`, `RT-6`).
 pub const CONNECT_IDLE_CONN_CLOSE_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// Wall-clock vs monotonic-clock jump threshold triggering `endpoint.network_change()` (`15 s`, `RT-6`).
-pub const CONNECT_SLEEP_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
-
-/// Initial exponential reconnect backoff after repeated QUIC transport failures (`250 ms`, `PERF-005`).
+/// Initial exponential reconnect backoff after repeated UDP tunnel failures (`250 ms`, `PERF-005`).
 pub const CONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
 
 /// Maximum exponential reconnect backoff after repeated QUIC transport failures (`30 s`).
@@ -627,49 +616,10 @@ impl ConnectEventDamper {
     }
 }
 
-/// Detects host sleep/wake jumps by comparing wall-clock [`SystemTime`] against monotonic
-/// [`Instant`] elapsed intervals (`> 15 s` divergence -> call `endpoint.network_change()`, `RT-6`).
-#[derive(Debug, Clone)]
-pub struct SleepWakeDetector {
-    last_mono: Instant,
-    last_wall: SystemTime,
-    threshold: Duration,
-}
-
-impl Default for SleepWakeDetector {
-    fn default() -> Self {
-        Self::new(CONNECT_SLEEP_WAKE_JUMP_THRESHOLD)
-    }
-}
-
-impl SleepWakeDetector {
-    pub fn new(threshold: Duration) -> Self {
-        Self {
-            last_mono: Instant::now(),
-            last_wall: SystemTime::now(),
-            threshold,
-        }
-    }
-
-    /// Checks whether a sleep/wake clock jump exceeding `threshold` occurred since the previous
-    /// observation and advances the stored baseline.
-    pub fn check_jumped(&mut self, now_mono: Instant, now_wall: SystemTime) -> bool {
-        let mono_elapsed = now_mono.saturating_duration_since(self.last_mono);
-        let jumped = match now_wall.duration_since(self.last_wall) {
-            Ok(wall_elapsed) => wall_elapsed.abs_diff(mono_elapsed) > self.threshold,
-            Err(backwards) => backwards.duration() > self.threshold,
-        };
-        self.last_mono = now_mono;
-        self.last_wall = now_wall;
-        jumped
-    }
-}
-
 /// Configurable timings for [`ConnectSupervisor`] (production defaults with test overrides).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ConnectSupervisorTimings {
     pub bind_error_retry_interval: Duration,
-    pub idle_conn_close_after: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
     pub housekeeping_tick: Duration,
@@ -681,7 +631,6 @@ impl Default for ConnectSupervisorTimings {
     fn default() -> Self {
         Self {
             bind_error_retry_interval: CONNECT_BIND_ERROR_RETRY_INTERVAL,
-            idle_conn_close_after: CONNECT_IDLE_CONN_CLOSE_AFTER,
             backoff_initial: CONNECT_BACKOFF_INITIAL,
             backoff_max: CONNECT_BACKOFF_MAX,
             housekeeping_tick: CONNECT_HOUSEKEEPING_TICK,
@@ -698,8 +647,9 @@ struct ManagedConnectHandle {
     task: JoinHandle<()>,
 }
 
-/// Per-pen lazy-connect persistent unified supervisor (unified `ALPN_STREAM` for TCP, UDP, and
-/// TCP+UDP, `RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023` C5).
+/// Per-pen lazy-connect persistent unified supervisor (unified `ALPN_STREAM` for TCP via
+/// [`PenStreamPool`] + [`LocalBindForwarder`], and dedicated Direct-Only UDP/TCP+UDP via
+/// [`StreamUdpTunnel`], `RT-1`, `RT-2`, `RT-5`, `RT-6`, `RT-7`, `RT-8`, `RUN-023` C5).
 pub(super) struct ConnectSupervisor {
     pen_slug: String,
     group_id: GroupId,
@@ -708,6 +658,7 @@ pub(super) struct ConnectSupervisor {
     routes: Arc<RwLock<LivePenRouteTable>>,
     routes_version: watch::Sender<u64>,
     pen_cancel: CancellationToken,
+    stream_pool: Arc<PenStreamPool>,
     dial_guard: DialGuard,
     event_bus: DaemonEventBus,
     allow_insecure_http: bool,
@@ -726,6 +677,7 @@ impl ConnectSupervisor {
         routes: Arc<RwLock<LivePenRouteTable>>,
         routes_version: watch::Sender<u64>,
         pen_cancel: CancellationToken,
+        stream_pool: Arc<PenStreamPool>,
         dial_guard: DialGuard,
         event_bus: DaemonEventBus,
         allow_insecure_http: bool,
@@ -738,6 +690,7 @@ impl ConnectSupervisor {
             routes,
             routes_version,
             pen_cancel,
+            stream_pool,
             dial_guard,
             event_bus,
             allow_insecure_http,
@@ -900,9 +853,8 @@ impl ConnectSupervisor {
                 own_device_pubkey: self.own_device_pubkey,
                 endpoint: Arc::clone(&self.endpoint),
                 routes: Arc::clone(&self.routes),
-                routes_version: self.routes_version.clone(),
                 routes_rx: self.routes_version.subscribe(),
-                pen_cancel: self.pen_cancel.clone(),
+                stream_pool: Arc::clone(&self.stream_pool),
                 inner: Arc::clone(inner),
                 dial_guard: self.dial_guard.clone(),
                 event_bus: self.event_bus.clone(),
@@ -968,9 +920,8 @@ struct ManagedConnectContext {
     own_device_pubkey: Ed25519PublicKey,
     endpoint: Arc<ManagedPenEndpoint>,
     routes: Arc<RwLock<LivePenRouteTable>>,
-    routes_version: watch::Sender<u64>,
     routes_rx: watch::Receiver<u64>,
-    pen_cancel: CancellationToken,
+    stream_pool: Arc<PenStreamPool>,
     inner: Arc<DaemonInner>,
     #[cfg_attr(not(unix), allow(dead_code))]
     dial_guard: DialGuard,
@@ -1008,53 +959,22 @@ enum ConnectResolution {
     },
 }
 
-struct ConnectConnPool {
-    conn: Option<Arc<StreamClientConnection>>,
-    conn_peer_id: Option<Ed25519PublicKey>,
-    conn_direct_only: bool,
-    conn_gen: u64,
-    active_streams: usize,
-    last_idle_since: Option<Instant>,
-    consecutive_failures: u32,
-    next_retry_after: Option<Instant>,
-    streams_cancel: CancellationToken,
-}
-
-impl ConnectConnPool {
-    fn new() -> Self {
-        Self {
-            conn: None,
-            conn_peer_id: None,
-            conn_direct_only: true,
-            conn_gen: 0,
-            active_streams: 0,
-            last_idle_since: None,
-            consecutive_failures: 0,
-            next_retry_after: None,
-            streams_cancel: CancellationToken::new(),
-        }
-    }
-}
-
-/// Shared runtime state between the connect accept loop and per-client handler tasks.
+/// Shared runtime state between the connect supervisor loop and [`LocalBindForwarder`] tasks.
 struct ConnectSharedState {
     spec: ValidatedConnectSpec,
     pen_slug: String,
     group_id: GroupId,
     own_device_pubkey: Ed25519PublicKey,
-    endpoint: Arc<ManagedPenEndpoint>,
     routes: Arc<RwLock<LivePenRouteTable>>,
-    routes_version: watch::Sender<u64>,
-    pen_cancel: CancellationToken,
+    stream_pool: Arc<PenStreamPool>,
     inner: Arc<DaemonInner>,
     event_bus: DaemonEventBus,
     allow_insecure_http: bool,
     timings: ConnectSupervisorTimings,
     entries: Arc<DashMap<String, ConnectListEntry>>,
-    pool: Mutex<ConnectConnPool>,
-    connect_lock: Mutex<()>,
+    streams_cancel: std::sync::Mutex<CancellationToken>,
+    last_policy: std::sync::Mutex<Option<(Ed25519PublicKey, bool)>>,
     damper: std::sync::Mutex<ConnectEventDamper>,
-    sleep_detector: std::sync::Mutex<SleepWakeDetector>,
     state_notify: tokio::sync::Notify,
 }
 
@@ -1412,45 +1332,34 @@ impl ConnectSharedState {
         });
     }
 
-    async fn check_sleep_wake_and_notify_network(&self) {
-        let jumped = self
-            .sleep_detector
-            .lock()
-            .expect("sleep_detector poisoned")
-            .check_jumped(Instant::now(), SystemTime::now());
-        if jumped {
-            info!(
-                pen = %self.pen_slug,
-                connect = %self.spec.name,
-                "detected wall-clock jump > 15s (sleep/wake); notifying endpoint network_change"
-            );
-            self.endpoint.endpoint().network_change().await;
-            let mut pool = self.pool.lock().await;
-            if pool.active_streams == 0
-                && let Some(stale) = pool.conn.take()
-            {
-                pool.conn_peer_id = None;
-                stale.close(b"network change after sleep/wake");
-            }
-        }
+    fn cancel_active_streams(&self) {
+        let prev = std::mem::replace(
+            &mut *self.streams_cancel.lock().unwrap_or_else(|e| e.into_inner()),
+            CancellationToken::new(),
+        );
+        prev.cancel();
     }
 
-    /// Immediately cancels all active streams for this connect, drops any cached QUIC connection,
-    /// and transitions to `"denied"` (`peer_revoked` | `peer_not_host` | `host_changed` |
-    /// `host_orphaned` | `ambiguous_host` | `udp_unix_unsupported`).
-    async fn enforce_layer0_denied(&self, reason: &'static str) {
-        let old_conn = {
-            let mut pool = self.pool.lock().await;
-            let prev_cancel = std::mem::replace(&mut pool.streams_cancel, CancellationToken::new());
-            prev_cancel.cancel();
-            pool.consecutive_failures = 0;
-            pool.next_retry_after = None;
-            pool.last_idle_since = None;
-            pool.conn_peer_id = None;
-            pool.conn.take()
-        };
-        if let Some(c) = old_conn {
-            c.close(reason.as_bytes());
+    fn current_streams_cancel(&self) -> CancellationToken {
+        self.streams_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Immediately cancels all active streams for this connect, evicts any pooled connection for
+    /// this `(host, service)`, and transitions to `"denied"` (`peer_revoked` | `peer_not_host` |
+    /// `host_changed` | `host_orphaned` | `ambiguous_host` | `udp_unix_unsupported`).
+    fn enforce_layer0_denied(&self, reason: &'static str) {
+        self.cancel_active_streams();
+        if let Some((host_pk, _)) = self
+            .last_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            self.stream_pool
+                .evict_peer_service(host_pk, &self.spec.service, reason.as_bytes());
         }
         self.set_state("denied", Some(reason));
     }
@@ -1464,31 +1373,8 @@ impl ConnectSharedState {
             .min(self.timings.backoff_max)
     }
 
-    /// Resolves as soon as the target peer/pin becomes revoked, demoted, or hijacked in the live
-    /// Layer-0 route table, used to abort in-flight `connect()` / `open_bi()` calls immediately
-    /// (`Sec P0-3`).
-    async fn wait_for_peer_authority_revoked(
-        &self,
-        routes_rx: &mut watch::Receiver<u64>,
-        expected_host: Ed25519PublicKey,
-    ) -> &'static str {
-        loop {
-            match self.evaluate_connect_resolution() {
-                ConnectResolution::Denied { reason, .. } => return reason,
-                ConnectResolution::Unavailable { reason } => return reason,
-                ConnectResolution::Ready(policy) if policy.host_peer_id != expected_host => {
-                    return "host_changed";
-                }
-                ConnectResolution::Ready(_) => {}
-            }
-            if routes_rx.changed().await.is_err() {
-                return "peer_revoked";
-            }
-        }
-    }
-
     /// Resolves the current verified TCP `http_identity` mode for this connect (used BEFORE
-    /// touching the network in `handle_persistent_connect_client`, preserving `RT-7`).
+    /// touching the network in [`LocalBindForwarder`], preserving `RT-7`).
     fn resolved_http_mode(&self) -> bool {
         match self.evaluate_connect_resolution() {
             ConnectResolution::Ready(p) => {
@@ -1502,26 +1388,14 @@ impl ConnectSharedState {
         }
     }
 
-    /// Acquires or lazily connects the cached `StreamClientConnection` (1 dedicated QUIC conn
-    /// per connect, `RUN-023` C5) and opens one bound `ALPN_STREAM` bi-stream, implementing
-    /// `RT-2` (uniform `Denied` does NOT kill cached conn or wedge connect), `RT-6` (1 transparent
-    /// reconnect on transport error + exponential backoff on repeated failures), and `Sec P0-3`
-    /// (in-flight `connect()` revocation TOCTOU protection).
+    /// Acquires or lazily connects via the shared [`PenStreamPool`] and opens one bound
+    /// `ALPN_STREAM` bi-stream, implementing `RT-2` (uniform `Denied` does NOT kill cached conn
+    /// or wedge connect), `RT-6` (transparent reconnect + sleep/wake invalidation), and `Sec P0-3`
+    /// (TOCTOU-free revocation).
     async fn open_lazy_stream(
-        self: &Arc<Self>,
+        &self,
         connect_cancel: &CancellationToken,
-    ) -> Result<
-        (
-            iroh::endpoint::SendStream,
-            iroh::endpoint::RecvStream,
-            ActiveConnectStreamGuard,
-            CancellationToken,
-            CancellationToken,
-        ),
-        (),
-    > {
-        let mut routes_rx = self.routes_version.subscribe();
-
+    ) -> Result<OpenedLocalForwardStream, ()> {
         // 1. Always verify Layer-0 authority + TOFU pin BEFORE touching the network (`RT-2`).
         let policy = match self.evaluate_connect_resolution() {
             ConnectResolution::Ready(p) => {
@@ -1529,14 +1403,14 @@ impl ConnectSharedState {
                     return Err(());
                 }
                 if p.needs_tofu_pin && !self.persist_tofu_pin_if_needed(p.host_peer_id).await {
-                    self.enforce_layer0_denied("host_changed").await;
+                    self.enforce_layer0_denied("host_changed");
                     return Err(());
                 }
                 self.sync_entry_metadata(&p);
                 *p
             }
             ConnectResolution::Denied { reason, .. } => {
-                self.enforce_layer0_denied(reason).await;
+                self.enforce_layer0_denied(reason);
                 return Err(());
             }
             ConnectResolution::Unavailable { reason } => {
@@ -1545,373 +1419,128 @@ impl ConnectSharedState {
             }
         };
 
-        let expected_host = policy.host_peer_id;
-        let _allow_relay = !policy.direct_only;
-
-        self.check_sleep_wake_and_notify_network().await;
-
-        let Ok(preamble) = build_stream_bind_preamble(&self.spec.service, &policy.gossip_cbor)
-        else {
-            return Err(());
-        };
-
-        // 2. Fast path: try an already-cached healthy QUIC connection first.
-        //    Evict if host changed, direct_only tightened while relayed, or conn closed.
-        let mut had_cached_conn = false;
-        let cached = {
-            let mut pool = self.pool.lock().await;
-            let usable = pool.conn.as_ref().is_some_and(|c| {
-                pool.conn_peer_id == Some(expected_host)
-                    && (!policy.direct_only || !c.is_relayed())
-                    && !c.direct_loss_token().is_cancelled()
-                    && c.connection().close_reason().is_none()
-            });
-            if usable {
-                let c = pool.conn.as_ref().expect("checked usable");
-                Some((Arc::clone(c), pool.conn_gen, pool.streams_cancel.clone()))
-            } else if let Some(stale) = pool.conn.take() {
-                stale.close(b"cached connect policy changed or closed");
-                pool.conn_peer_id = None;
-                pool.conn_gen = pool.conn_gen.wrapping_add(1);
-                pool.last_idle_since = None;
-                had_cached_conn = true;
-                None
-            } else {
-                None
-            }
-        };
-
-        if let Some((conn, conn_gen, streams_cancel)) = cached {
-            had_cached_conn = true;
-            let open_res = tokio::select! {
-                biased;
-                _ = connect_cancel.cancelled() => return Err(()),
-                _ = self.pen_cancel.cancelled() => return Err(()),
-                _ = streams_cancel.cancelled() => return Err(()),
-                reason = self.wait_for_peer_authority_revoked(&mut routes_rx, expected_host) => {
-                    self.enforce_layer0_denied(reason).await;
-                    return Err(());
-                }
-                res = conn.open_bound_stream_typed(&preamble) => res,
-            };
-            match open_res {
-                Ok((mut send, mut recv)) => {
-                    let Some(guard) = self
-                        .enter_active_stream_if_authorized(
-                            connect_cancel,
-                            &streams_cancel,
-                            expected_host,
-                        )
-                        .await
-                    else {
-                        let _ = send.reset(iroh::endpoint::VarInt::from_u32(1));
-                        let _ = recv.stop(iroh::endpoint::VarInt::from_u32(1));
-                        return Err(());
-                    };
-                    self.set_state("connected", None);
-                    return Ok((send, recv, guard, conn.direct_loss_token(), streams_cancel));
-                }
-                Err(StreamOpenError::Denied(_)) => {
-                    // `RT-2`: uniform Denied does NOT drop cached QUIC conn or wedge the connect!
-                    self.set_state("connected", Some("stream_denied"));
-                    return Err(());
-                }
-                Err(StreamOpenError::DirectLoss(_)) => {
-                    self.drop_cached_conn_if_gen(conn_gen, b"direct path lost")
-                        .await;
-                    self.set_state("reconnecting", Some("direct_loss"));
-                }
-                Err(StreamOpenError::Transport(_)) => {
-                    self.drop_cached_conn_if_gen(conn_gen, b"transport error")
-                        .await;
-                    self.set_state("reconnecting", Some("remote_closed"));
-                }
-            }
-        }
-
-        // 3. Connect path (serialized via `connect_lock` to prevent reconnect stampedes).
-        let _connect_guard = self.connect_lock.lock().await;
-
-        let policy = match self.evaluate_connect_resolution() {
-            ConnectResolution::Ready(p) => {
-                if p.proto.allows_udp() {
-                    return Err(());
-                }
-                if p.needs_tofu_pin && !self.persist_tofu_pin_if_needed(p.host_peer_id).await {
-                    self.enforce_layer0_denied("host_changed").await;
-                    return Err(());
-                }
-                self.sync_entry_metadata(&p);
-                *p
-            }
-            ConnectResolution::Denied { reason, .. } => {
-                self.enforce_layer0_denied(reason).await;
-                return Err(());
-            }
-            ConnectResolution::Unavailable { reason } => {
-                self.set_state("idle", Some(reason));
-                return Err(());
-            }
-        };
         let expected_host = policy.host_peer_id;
         let allow_relay = !policy.direct_only;
-        let Ok(preamble) = build_stream_bind_preamble(&self.spec.service, &policy.gossip_cbor)
-        else {
-            return Err(());
-        };
+        *self.last_policy.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((expected_host, allow_relay));
 
-        let existing_or_backoff = {
-            let pool = self.pool.lock().await;
-            if let Some(ref c) = pool.conn
-                && pool.conn_peer_id == Some(expected_host)
-                && (!policy.direct_only || !c.is_relayed())
-                && !c.direct_loss_token().is_cancelled()
-                && c.connection().close_reason().is_none()
-            {
-                Ok(Some((
-                    Arc::clone(c),
-                    pool.conn_gen,
-                    pool.streams_cancel.clone(),
-                )))
-            } else if !had_cached_conn
-                && let Some(next_at) = pool.next_retry_after
-                && Instant::now() < next_at
-            {
-                Err(())
-            } else {
-                Ok(None)
+        let extra_direct_hints = self
+            .inner
+            .direct_hints
+            .read()
+            .expect("direct_hints lock poisoned")
+            .get(&self.group_id)
+            .and_then(|m| m.get(&expected_host))
+            .cloned()
+            .unwrap_or_default();
+
+        let timeout = self.timings.connect_timeout.unwrap_or(if allow_relay {
+            STREAM_RELAYED_CONNECT_TIMEOUT
+        } else {
+            STREAM_DIRECT_BARRIER_TIMEOUT
+        });
+
+        let streams_cancel = self.current_streams_cancel();
+        let caller_cancel = connect_cancel.child_token();
+        let cancel_bridge = caller_cancel.clone();
+        let watch_streams = streams_cancel.clone();
+        let bridge_task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_bridge.cancelled() => {}
+                _ = watch_streams.cancelled() => cancel_bridge.cancel(),
             }
-        };
+        });
 
-        let (conn, conn_gen, streams_cancel) = match existing_or_backoff {
-            Err(()) => return Err(()),
-            Ok(Some(fresh)) => fresh,
-            Ok(None) => {
-                let connect_fut = async {
-                    match self.timings.connect_timeout {
-                        Some(timeout) => {
-                            StreamClientConnection::connect_typed_with_timeout(
-                                &self.endpoint,
-                                &policy.peer_addr,
-                                allow_relay,
-                                timeout,
-                            )
-                            .await
-                        }
-                        None => {
-                            StreamClientConnection::connect_typed(
-                                &self.endpoint,
-                                &policy.peer_addr,
-                                allow_relay,
-                            )
-                            .await
-                        }
-                    }
-                };
-                let connect_res = tokio::select! {
-                    biased;
-                    _ = connect_cancel.cancelled() => return Err(()),
-                    _ = self.pen_cancel.cancelled() => return Err(()),
-                    reason = self.wait_for_peer_authority_revoked(&mut routes_rx, expected_host) => {
-                        self.enforce_layer0_denied(reason).await;
+        let res = self
+            .stream_pool
+            .open_stream_typed(
+                expected_host,
+                self.spec.service.clone(),
+                allow_relay,
+                timeout,
+                extra_direct_hints,
+                caller_cancel,
+            )
+            .await;
+        bridge_task.abort();
+
+        match res {
+            Ok(opened) => {
+                // Re-check TOFU/connect policy in case host pin changed mid-connect.
+                match self.evaluate_connect_resolution() {
+                    ConnectResolution::Ready(p) if p.host_peer_id == expected_host => {}
+                    ConnectResolution::Denied { reason, .. } => {
+                        self.enforce_layer0_denied(reason);
                         return Err(());
                     }
-                    res = connect_fut => res,
-                };
-                match connect_res {
-                    Ok(new_conn) => {
-                        let new_conn = Arc::new(new_conn);
-                        let mut pool = self.pool.lock().await;
-                        // Sec P0-3: re-verify pen cancel and Layer-0 peer authority strictly under
-                        // `pool.lock().await` BEFORE caching `new_conn` or returning it!
-                        if connect_cancel.is_cancelled() || self.pen_cancel.is_cancelled() {
-                            drop(pool);
-                            new_conn.close(b"connect_cancelled");
-                            return Err(());
-                        }
-                        match self.evaluate_connect_resolution() {
-                            ConnectResolution::Ready(p) if p.host_peer_id == expected_host => {}
-                            ConnectResolution::Denied { reason, .. } => {
-                                drop(pool);
-                                new_conn.close(reason.as_bytes());
-                                self.enforce_layer0_denied(reason).await;
-                                return Err(());
-                            }
-                            _ => {
-                                drop(pool);
-                                new_conn.close(b"host_changed");
-                                self.enforce_layer0_denied("host_changed").await;
-                                return Err(());
-                            }
-                        }
-                        pool.conn_gen = pool.conn_gen.wrapping_add(1);
-                        let conn_gen = pool.conn_gen;
-                        pool.conn = Some(Arc::clone(&new_conn));
-                        pool.conn_peer_id = Some(expected_host);
-                        pool.conn_direct_only = policy.direct_only;
-                        pool.consecutive_failures = 0;
-                        pool.next_retry_after = None;
-                        pool.last_idle_since = Some(Instant::now());
-                        (new_conn, conn_gen, pool.streams_cancel.clone())
-                    }
-                    Err(err) => {
-                        let reason = err.dial_error_reason();
-                        let mut pool = self.pool.lock().await;
-                        pool.consecutive_failures = pool.consecutive_failures.saturating_add(1);
-                        let backoff = self.compute_backoff(pool.consecutive_failures);
-                        pool.next_retry_after = Some(Instant::now() + backoff);
-                        drop(pool);
-                        debug!(
-                            pen = %self.pen_slug,
-                            connect = %self.spec.name,
-                            reason,
-                            ?backoff,
-                            %err,
-                            "lazy ALPN_STREAM connect failed; entering exponential backoff"
-                        );
-                        self.set_state("reconnecting", Some(reason));
+                    _ => {
+                        self.enforce_layer0_denied("host_changed");
                         return Err(());
                     }
                 }
-            }
-        };
-
-        // Open bound stream on the newly connected QUIC connection.
-        let open_res = tokio::select! {
-            biased;
-            _ = connect_cancel.cancelled() => return Err(()),
-            _ = self.pen_cancel.cancelled() => return Err(()),
-            _ = streams_cancel.cancelled() => return Err(()),
-            reason = self.wait_for_peer_authority_revoked(&mut routes_rx, expected_host) => {
-                self.enforce_layer0_denied(reason).await;
-                return Err(());
-            }
-            res = conn.open_bound_stream_typed(&preamble) => res,
-        };
-        match open_res {
-            Ok((mut send, mut recv)) => {
-                let Some(guard) = self
-                    .enter_active_stream_if_authorized(
-                        connect_cancel,
-                        &streams_cancel,
-                        expected_host,
-                    )
-                    .await
-                else {
-                    let _ = send.reset(iroh::endpoint::VarInt::from_u32(1));
-                    let _ = recv.stop(iroh::endpoint::VarInt::from_u32(1));
-                    return Err(());
-                };
                 self.set_state("connected", None);
-                Ok((send, recv, guard, conn.direct_loss_token(), streams_cancel))
+
+                let stream_cancel = streams_cancel.child_token();
+                let fwd_cancel = stream_cancel.clone();
+                let pool_peer_cancel = opened.cancel;
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = fwd_cancel.cancelled() => {}
+                        _ = pool_peer_cancel.cancelled() => fwd_cancel.cancel(),
+                    }
+                });
+
+                Ok(OpenedLocalForwardStream {
+                    send: opened.send,
+                    recv: opened.recv,
+                    cancel: stream_cancel,
+                    direct_loss_cancel: Some(opened.direct_loss_cancel),
+                    _guard: opened._guard,
+                })
             }
-            Err(StreamOpenError::Denied(_)) => {
-                // `RT-2`: keep the fresh QUIC conn cached; do NOT drop it or wedge the connect!
+            Err(PenStreamError::RemoteDenied) => {
+                // `RT-2`: uniform Denied does NOT drop cached QUIC conn or wedge the connect!
                 self.set_state("connected", Some("stream_denied"));
                 Err(())
             }
-            Err(StreamOpenError::DirectLoss(_)) => {
-                self.drop_cached_conn_if_gen(conn_gen, b"direct path lost")
-                    .await;
-                self.record_transport_failure("direct_loss").await;
+            Err(PenStreamError::LocalDenied(_) | PenStreamError::Forbidden(_)) => {
+                let reason = match self.evaluate_connect_resolution() {
+                    ConnectResolution::Denied { reason, .. } => reason,
+                    _ => "peer_revoked",
+                };
+                self.enforce_layer0_denied(reason);
                 Err(())
             }
-            Err(StreamOpenError::Transport(_)) => {
-                self.drop_cached_conn_if_gen(conn_gen, b"stream open transport error")
-                    .await;
-                self.record_transport_failure("remote_closed").await;
+            Err(PenStreamError::DirectRequired { .. }) => {
+                self.set_state("reconnecting", Some("direct_loss"));
+                Err(())
+            }
+            Err(PenStreamError::Timeout(_)) => {
+                self.set_state("reconnecting", Some("relay_handshake_timeout"));
+                Err(())
+            }
+            Err(
+                PenStreamError::Unavailable { .. }
+                | PenStreamError::RateLimited { .. }
+                | PenStreamError::BadRequest(_),
+            ) => {
+                self.set_state("reconnecting", Some("remote_closed"));
                 Err(())
             }
         }
     }
-
-    async fn drop_cached_conn_if_gen(&self, expected_gen: u64, close_reason: &[u8]) {
-        let dropped = {
-            let mut pool = self.pool.lock().await;
-            if pool.conn_gen == expected_gen {
-                pool.conn_peer_id = None;
-                pool.conn.take()
-            } else {
-                None
-            }
-        };
-        if let Some(c) = dropped {
-            c.close(close_reason);
-        }
-    }
-
-    async fn record_transport_failure(&self, reason: &'static str) {
-        let mut pool = self.pool.lock().await;
-        pool.consecutive_failures = pool.consecutive_failures.saturating_add(1);
-        let backoff = self.compute_backoff(pool.consecutive_failures);
-        pool.next_retry_after = Some(Instant::now() + backoff);
-        drop(pool);
-        self.set_state("reconnecting", Some(reason));
-    }
-
-    /// Verifies Layer-0 authority and cancellation tokens under `pool.lock().await` before
-    /// incrementing `active_streams` and returning an [`ActiveConnectStreamGuard`] (`Sec P0-3`).
-    async fn enter_active_stream_if_authorized(
-        self: &Arc<Self>,
-        connect_cancel: &CancellationToken,
-        streams_cancel: &CancellationToken,
-        expected_host: Ed25519PublicKey,
-    ) -> Option<ActiveConnectStreamGuard> {
-        let denied_reason = {
-            let mut pool = self.pool.lock().await;
-            if connect_cancel.is_cancelled()
-                || self.pen_cancel.is_cancelled()
-                || streams_cancel.is_cancelled()
-            {
-                return None;
-            }
-            match self.evaluate_connect_resolution() {
-                ConnectResolution::Ready(p) if p.host_peer_id == expected_host => {
-                    pool.active_streams = pool.active_streams.saturating_add(1);
-                    pool.last_idle_since = None;
-                    return Some(ActiveConnectStreamGuard {
-                        shared: Arc::clone(self),
-                    });
-                }
-                ConnectResolution::Denied { reason, .. } => reason,
-                _ => "host_changed",
-            }
-        };
-        self.enforce_layer0_denied(denied_reason).await;
-        None
-    }
 }
 
-struct ActiveConnectStreamGuard {
-    shared: Arc<ConnectSharedState>,
-}
-
-impl Drop for ActiveConnectStreamGuard {
-    fn drop(&mut self) {
-        let shared = Arc::clone(&self.shared);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut pool = shared.pool.lock().await;
-                pool.active_streams = pool.active_streams.saturating_sub(1);
-                if pool.active_streams == 0 {
-                    pool.last_idle_since = Some(Instant::now());
-                }
-            });
-        }
+impl LocalStreamOpener for ConnectSharedState {
+    fn is_http_mode(&self) -> bool {
+        self.resolved_http_mode()
     }
-}
 
-enum BoundConnectListener {
-    Tcp {
-        listener: TcpListener,
-        bound_addr: SocketAddr,
-    },
-    #[cfg(unix)]
-    Unix {
-        listener: tokio::net::UnixListener,
-        expected_uid: u32,
-        _unlink_guard: HardenedUnixSocketGuard,
-    },
+    fn open_stream<'a>(&'a self, cancel: CancellationToken) -> LocalStreamOpenFuture<'a> {
+        Box::pin(async move { self.open_lazy_stream(&cancel).await.ok() })
+    }
 }
 
 /// Runs a persistent Direct-Only UDP or TCP+UDP tunnel over unified `ALPN_STREAM` on
@@ -2153,19 +1782,16 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
         pen_slug: ctx.pen_slug.clone(),
         group_id: ctx.group_id,
         own_device_pubkey: ctx.own_device_pubkey,
-        endpoint: Arc::clone(&ctx.endpoint),
         routes: Arc::clone(&ctx.routes),
-        routes_version: ctx.routes_version.clone(),
-        pen_cancel: ctx.pen_cancel.clone(),
+        stream_pool: Arc::clone(&ctx.stream_pool),
         inner: Arc::clone(&ctx.inner),
         event_bus: ctx.event_bus.clone(),
         allow_insecure_http: ctx.allow_insecure_http,
         timings: ctx.timings,
         entries: Arc::clone(&ctx.entries),
-        pool: Mutex::new(ConnectConnPool::new()),
-        connect_lock: Mutex::new(()),
+        streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
+        last_policy: std::sync::Mutex::new(None),
         damper: std::sync::Mutex::new(ConnectEventDamper::new(ctx.timings.event_min_interval)),
-        sleep_detector: std::sync::Mutex::new(SleepWakeDetector::default()),
         state_notify: tokio::sync::Notify::new(),
     });
 
@@ -2264,50 +1890,39 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
             continue 'mode_loop;
         }
 
-        // Phase 1: Permanent local TCP/UDS bind for `ALPN_STREAM` (with isolated `bind_error` + 30s retry, `RT-7`).
-        let bound_listener = loop {
+        // Phase 1: Permanent local TCP/UDS bind via shared `LocalBindForwarder` (with isolated
+        // `bind_error` + 30s retry, `RT-7`).
+        let forwarder = loop {
             if ctx.cancel.is_cancelled() {
                 break 'mode_loop;
             }
 
-            let bind_res: anyhow::Result<BoundConnectListener> = match &ctx.spec.bind {
-                ConnectBindTarget::Tcp(addr) => match TcpListener::bind(*addr).await {
-                    Ok(listener) => {
-                        let bound_addr = listener.local_addr().unwrap_or(*addr);
-                        Ok(BoundConnectListener::Tcp {
-                            listener,
-                            bound_addr,
-                        })
-                    }
-                    Err(err) => Err(err.into()),
-                },
+            let opener: Arc<dyn LocalStreamOpener> = shared.clone();
+            let bind_res: anyhow::Result<LocalBindForwarder> = match &ctx.spec.bind {
+                ConnectBindTarget::Tcp(addr) => {
+                    LocalBindForwarder::start_tcp(
+                        *addr,
+                        None,
+                        opener,
+                        Some(ctx.cancel.clone()),
+                        |_| {},
+                    )
+                    .await
+                }
                 ConnectBindTarget::Unix(path) => {
                     #[cfg(unix)]
                     {
-                        let path_clone = path.clone();
-                        let dg_clone = ctx.dial_guard.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            bind_hardened_stream_unix_listener_pre_registered(
-                                &path_clone,
-                                &dg_clone,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok((listener, expected_uid, unlink_guard))) => {
-                                Ok(BoundConnectListener::Unix {
-                                    listener,
-                                    expected_uid,
-                                    _unlink_guard: unlink_guard,
-                                })
-                            }
-                            Ok(Err(err)) => Err(err),
-                            Err(err) => Err(anyhow::anyhow!("unix bind task panicked: {err}")),
-                        }
+                        LocalBindForwarder::start_unix(
+                            path,
+                            &ctx.dial_guard,
+                            true,
+                            opener,
+                            Some(ctx.cancel.clone()),
+                        )
                     }
                     #[cfg(not(unix))]
                     {
-                        let _ = path;
+                        let _ = (path, opener);
                         Err(anyhow::anyhow!(
                             "Unix domain socket connect binds are not supported on this platform"
                         ))
@@ -2316,7 +1931,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
             };
 
             match bind_res {
-                Ok(listener) => {
+                Ok(fwd) => {
                     match shared.evaluate_connect_resolution() {
                         ConnectResolution::Ready(p) => {
                             shared.sync_entry_metadata(&p);
@@ -2339,7 +1954,7 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
                         bind = %ctx.spec.bind.display_string(),
                         "bound persistent ALPN_STREAM connect listener (lazy connect)"
                     );
-                    break listener;
+                    break fwd;
                 }
                 Err(err) => {
                     warn!(
@@ -2375,10 +1990,8 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
             }
         };
 
-        // Phase 2: Permanent local accept loop + Layer-0 routes watcher + idle conn reaper + damper flusher.
-        let conn_sem = Arc::new(Semaphore::new(MAX_LOCAL_STREAM_FORWARD_CONNS));
-        let mut next_permit: Option<OwnedSemaphorePermit> = None;
-        let mut active_conns: JoinSet<()> = JoinSet::new();
+        // Phase 2: Watch Layer-0 routes, damper flush deadlines, and housekeeping while
+        // `LocalBindForwarder` serves accepted local clients on `PenStreamPool`.
         let mut housekeeping = tokio::time::interval(ctx.timings.housekeeping_tick);
         housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         housekeeping.tick().await;
@@ -2389,14 +2002,13 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => break,
-                Some(_) = active_conns.join_next(), if !active_conns.is_empty() => {}
                 routes_changed = ctx.routes_rx.changed() => {
                     if routes_changed.is_err() {
                         break;
                     }
                     match shared.evaluate_connect_resolution() {
                         ConnectResolution::Denied { reason, .. } => {
-                            shared.enforce_layer0_denied(reason).await;
+                            shared.enforce_layer0_denied(reason);
                         }
                         ConnectResolution::Unavailable { reason } => {
                             let is_denied = shared
@@ -2417,28 +2029,25 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
                                 switch_to_udp_mode = true;
                                 break;
                             }
-                            {
-                                let mut pool = shared.pool.lock().await;
-                                // If direct_only tightened (`false -> true`) on a relayed conn, or
-                                // host_peer_id changed, immediately drop the stale cached conn.
-                                let must_drop = pool.conn.as_ref().is_some_and(|c| {
-                                    pool.conn_peer_id != Some(policy.host_peer_id)
-                                        || (policy.direct_only && c.is_relayed())
-                                });
-                                if must_drop {
-                                    let prev_cancel = std::mem::replace(
-                                        &mut pool.streams_cancel,
-                                        CancellationToken::new(),
+                            let next_allow_relay = !policy.direct_only;
+                            let prev_policy = *shared
+                                .last_policy
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Some((prev_host, prev_allow_relay)) = prev_policy {
+                                let host_changed = prev_host != policy.host_peer_id;
+                                let direct_tightened = prev_allow_relay && !next_allow_relay;
+                                if host_changed || direct_tightened {
+                                    shared.cancel_active_streams();
+                                    shared.stream_pool.evict_key(
+                                        &(prev_host, shared.spec.service.clone(), prev_allow_relay),
+                                        b"connect policy changed",
                                     );
-                                    prev_cancel.cancel();
-                                    if let Some(old) = pool.conn.take() {
-                                        old.close(b"connect policy changed");
-                                    }
-                                    pool.conn_peer_id = None;
                                 }
-                                pool.consecutive_failures = 0;
-                                pool.next_retry_after = None;
                             }
+                            shared
+                                .stream_pool
+                                .clear_negative_backoff(policy.host_peer_id);
                             let was_denied = shared
                                 .entries
                                 .get(&shared.spec.name)
@@ -2462,83 +2071,30 @@ async fn run_managed_connect(mut ctx: ManagedConnectContext) {
                 }
                 _ = housekeeping.tick() => {
                     shared.flush_damper_if_due();
-                    shared.check_sleep_wake_and_notify_network().await;
-
-                    let idle_action = {
-                        let mut pool = shared.pool.lock().await;
-                        if let Some(ref c) = pool.conn {
-                            if c.direct_loss_token().is_cancelled()
-                                || c.connection().close_reason().is_some()
-                            {
-                                let dead = pool.conn.take();
-                                pool.conn_peer_id = None;
-                                Some((dead, false))
-                            } else if pool.active_streams == 0
-                                && pool
-                                    .last_idle_since
-                                    .is_some_and(|since| since.elapsed() >= shared.timings.idle_conn_close_after)
-                            {
-                                let idle = pool.conn.take();
-                                pool.conn_peer_id = None;
-                                pool.last_idle_since = None;
-                                Some((idle, true))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((Some(conn), was_idle_close)) = idle_action {
-                        if was_idle_close {
-                            conn.close(b"connect idle timeout");
-                        }
-                        let is_denied = shared
-                            .entries
-                            .get(&shared.spec.name)
-                            .is_some_and(|e| e.state == "denied");
-                        if !is_denied {
-                            shared.set_state("idle", None);
-                        }
-                    }
-                }
-                permit = Arc::clone(&conn_sem).acquire_owned(), if next_permit.is_none() => {
-                    match permit {
-                        Ok(p) => next_permit = Some(p),
-                        Err(_) => break,
-                    }
-                }
-                accepted = accept_local_connect_client(&bound_listener), if next_permit.is_some() => {
-                    match accepted {
-                        Ok(client) => {
-                            let permit = next_permit.take().expect("guarded by is_some()");
-                            let shared_c = Arc::clone(&shared);
-                            let connect_cancel = ctx.cancel.clone();
-                            active_conns.spawn(async move {
-                                let _permit = permit;
-                                handle_persistent_connect_client(client, shared_c, connect_cancel).await;
-                            });
-                        }
-                        Err(err) => {
-                            debug!(connect = %shared.spec.name, %err, "persistent connect local accept error");
-                        }
+                    shared.stream_pool.check_sleep_wake_and_invalidate().await;
+                    let is_connected = shared
+                        .entries
+                        .get(&shared.spec.name)
+                        .is_some_and(|e| e.state == "connected");
+                    if is_connected
+                        && let Some((host_pk, allow_relay)) = *shared
+                            .last_policy
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                        && !shared.stream_pool.has_healthy_cached_conn(&(
+                            host_pk,
+                            shared.spec.service.clone(),
+                            allow_relay,
+                        ))
+                    {
+                        shared.set_state("idle", None);
                     }
                 }
             }
         }
 
-        drop(next_permit);
-        {
-            let mut pool = shared.pool.lock().await;
-            let prev = std::mem::replace(&mut pool.streams_cancel, CancellationToken::new());
-            prev.cancel();
-            if let Some(conn) = pool.conn.take() {
-                conn.close(b"persistent connect stopped");
-            }
-            pool.conn_peer_id = None;
-        }
-        active_conns.shutdown().await;
-        drop(bound_listener);
+        shared.cancel_active_streams();
+        forwarder.shutdown().await;
 
         if switch_to_udp_mode && !ctx.cancel.is_cancelled() {
             continue 'mode_loop;
@@ -2561,307 +2117,6 @@ async fn finalize_stopped_connect(
 ) {
     let reason = *stop_reason.lock().unwrap_or_else(|e| e.into_inner());
     shared.set_state("stopped", reason);
-}
-
-enum AcceptedLocalClient {
-    Tcp {
-        stream: tokio::net::TcpStream,
-        peer_addr: SocketAddr,
-        bound_addr: SocketAddr,
-    },
-    #[cfg(unix)]
-    Unix {
-        stream: tokio::net::UnixStream,
-        expected_uid: u32,
-    },
-}
-
-async fn accept_local_connect_client(
-    listener: &BoundConnectListener,
-) -> std::io::Result<AcceptedLocalClient> {
-    match listener {
-        BoundConnectListener::Tcp {
-            listener,
-            bound_addr,
-        } => {
-            let (stream, peer_addr) = listener.accept().await?;
-            Ok(AcceptedLocalClient::Tcp {
-                stream,
-                peer_addr,
-                bound_addr: *bound_addr,
-            })
-        }
-        #[cfg(unix)]
-        BoundConnectListener::Unix {
-            listener,
-            expected_uid,
-            ..
-        } => {
-            let (stream, _addr) = listener.accept().await?;
-            Ok(AcceptedLocalClient::Unix {
-                stream,
-                expected_uid: *expected_uid,
-            })
-        }
-    }
-}
-
-async fn write_http_response_and_close<W: tokio::io::AsyncWrite + Unpin>(
-    writer: &mut W,
-    response: &[u8],
-) {
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-        let _ = writer.write_all(response).await;
-        let _ = writer.flush().await;
-        let _ = writer.shutdown().await;
-    })
-    .await;
-}
-
-/// Handles one locally accepted TCP or Unix socket connection on a persistent `ALPN_STREAM` connect.
-///
-/// Security invariant (`RT-7`): ALWAYS executes local peer-UID verification AND HTTP/1.1
-/// CSRF/framing validation (when host advertises `http_identity`) OR raw-TCP HTTP/h2c prefix
-/// checking (in raw TCP mode) **BEFORE** checking remote Layer-0/QUIC state or returning
-/// `503 Service Unavailable`.
-async fn handle_persistent_connect_client(
-    client: AcceptedLocalClient,
-    shared: Arc<ConnectSharedState>,
-    connect_cancel: CancellationToken,
-) {
-    let http_mode = shared.resolved_http_mode();
-
-    match client {
-        AcceptedLocalClient::Tcp {
-            stream,
-            peer_addr,
-            bound_addr,
-        } => {
-            let _ = stream.set_nodelay(true);
-
-            // 1. Mandatory same-UID loopback verification FIRST (`RT-7`).
-            let uid_ok = tokio::task::spawn_blocking(move || {
-                verify_loopback_tcp_peer_uid(peer_addr, bound_addr)
-            })
-            .await
-            .is_ok_and(|res| res.is_ok());
-            if !uid_ok {
-                debug!(%peer_addr, %bound_addr, "rejected loopback persistent connect TCP peer");
-                return;
-            }
-
-            let (mut local_read, mut local_write) = stream.into_split();
-
-            // 2. Mandatory HTTP CSRF / raw-TCP HTTP-prefix validation BEFORE touching remote or 503 (`RT-7`).
-            enum TcpLocalStart {
-                Raw(Vec<u8>),
-                Http1(ValidatedHttp1Request),
-            }
-
-            let start = if http_mode {
-                let outcome = tokio::select! {
-                    biased;
-                    _ = connect_cancel.cancelled() => return,
-                    res = read_and_validate_http1_head(
-                        &mut local_read,
-                        HttpHostPolicy::LoopbackPort(bound_addr.port()),
-                        HTTP_MODE_HEAD_READ_TIMEOUT,
-                    ) => res,
-                };
-                match outcome {
-                    HttpHeadInspectOutcome::Allowed(validated) => TcpLocalStart::Http1(validated),
-                    HttpHeadInspectOutcome::EmptyEof => return,
-                    HttpHeadInspectOutcome::BadRequest(reason) => {
-                        debug!(%peer_addr, %bound_addr, reason, "blocked malformed HTTP request before remote connect");
-                        write_http_response_and_close(
-                            &mut local_write,
-                            HTTP_400_BAD_REQUEST_RESPONSE,
-                        )
-                        .await;
-                        return;
-                    }
-                    HttpHeadInspectOutcome::Forbidden(reason) => {
-                        debug!(%peer_addr, %bound_addr, reason, "blocked CSRF/Host HTTP request before remote connect");
-                        write_http_response_and_close(
-                            &mut local_write,
-                            HTTP_403_FORBIDDEN_RESPONSE,
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            } else {
-                let outcome = tokio::select! {
-                    biased;
-                    _ = connect_cancel.cancelled() => return,
-                    res = inspect_raw_tcp_initial_bytes(
-                        &mut local_read,
-                        RAW_TCP_PREFIX_INSPECT_TIMEOUT,
-                    ) => res,
-                };
-                match outcome {
-                    RawTcpInspectOutcome::Allowed(bytes) => TcpLocalStart::Raw(bytes),
-                    RawTcpInspectOutcome::EmptyEof
-                    | RawTcpInspectOutcome::BlockedHttpPrefix
-                    | RawTcpInspectOutcome::TimedOut
-                    | RawTcpInspectOutcome::IoError(_) => return,
-                }
-            };
-
-            // 3. Lazy-connect / open bound remote stream (returns 503 ONLY in http_mode after
-            //    local UID + CSRF checks passed!).
-            let Ok((send, recv, _active_guard, direct_loss, streams_cancel)) =
-                shared.open_lazy_stream(&connect_cancel).await
-            else {
-                if http_mode {
-                    write_http_response_and_close(
-                        &mut local_write,
-                        HTTP_503_SERVICE_UNAVAILABLE_RESPONSE,
-                    )
-                    .await;
-                }
-                return;
-            };
-
-            let combined_cancel = connect_cancel.child_token();
-            let cancel_bridge = combined_cancel.clone();
-            let bridge_task = tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    _ = direct_loss.cancelled() => cancel_bridge.cancel(),
-                    _ = streams_cancel.cancelled() => cancel_bridge.cancel(),
-                }
-            });
-
-            match start {
-                TcpLocalStart::Raw(initial_bytes) => {
-                    splice_quic_and_stream(
-                        send,
-                        recv,
-                        local_read,
-                        local_write,
-                        initial_bytes,
-                        combined_cancel,
-                    )
-                    .await;
-                }
-                TcpLocalStart::Http1(validated) => {
-                    splice_quic_and_http1_stream(
-                        send,
-                        recv,
-                        local_read,
-                        local_write,
-                        validated,
-                        combined_cancel,
-                    )
-                    .await;
-                }
-            }
-            bridge_task.abort();
-        }
-
-        #[cfg(unix)]
-        AcceptedLocalClient::Unix {
-            stream,
-            expected_uid,
-        } => {
-            // 1. Mandatory same-UID Unix socket peer verification FIRST (`RT-7`).
-            let peer_ok = stream
-                .peer_cred()
-                .is_ok_and(|cred| cred.uid() == expected_uid);
-            if !peer_ok {
-                debug!("rejected persistent connect Unix socket peer with mismatched UID");
-                return;
-            }
-
-            let (mut local_read, mut local_write) = stream.into_split();
-
-            // 2. When host advertises `http_identity` on a Unix socket connect (`Sec P1-4`),
-            //    enforce strict HTTP/1.1 head & loopback-only Host validation BEFORE remote or 503.
-            let validated_http = if http_mode {
-                let outcome = tokio::select! {
-                    biased;
-                    _ = connect_cancel.cancelled() => return,
-                    res = read_and_validate_http1_head(
-                        &mut local_read,
-                        HttpHostPolicy::UnixSocket,
-                        HTTP_MODE_HEAD_READ_TIMEOUT,
-                    ) => res,
-                };
-                match outcome {
-                    HttpHeadInspectOutcome::Allowed(v) => Some(v),
-                    HttpHeadInspectOutcome::EmptyEof => return,
-                    HttpHeadInspectOutcome::BadRequest(reason) => {
-                        debug!(reason, "blocked malformed HTTP UDS request before remote connect");
-                        write_http_response_and_close(
-                            &mut local_write,
-                            HTTP_400_BAD_REQUEST_RESPONSE,
-                        )
-                        .await;
-                        return;
-                    }
-                    HttpHeadInspectOutcome::Forbidden(reason) => {
-                        debug!(reason, "blocked CSRF/Host HTTP UDS request before remote connect");
-                        write_http_response_and_close(
-                            &mut local_write,
-                            HTTP_403_FORBIDDEN_RESPONSE,
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-
-            // 3. Lazy-connect / open bound remote stream.
-            let Ok((send, recv, _active_guard, direct_loss, streams_cancel)) =
-                shared.open_lazy_stream(&connect_cancel).await
-            else {
-                if http_mode {
-                    write_http_response_and_close(
-                        &mut local_write,
-                        HTTP_503_SERVICE_UNAVAILABLE_RESPONSE,
-                    )
-                    .await;
-                }
-                return;
-            };
-
-            let combined_cancel = connect_cancel.child_token();
-            let cancel_bridge = combined_cancel.clone();
-            let bridge_task = tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    _ = direct_loss.cancelled() => cancel_bridge.cancel(),
-                    _ = streams_cancel.cancelled() => cancel_bridge.cancel(),
-                }
-            });
-
-            if let Some(validated) = validated_http {
-                splice_quic_and_http1_stream(
-                    send,
-                    recv,
-                    local_read,
-                    local_write,
-                    validated,
-                    combined_cancel,
-                )
-                .await;
-            } else {
-                splice_quic_and_stream(
-                    send,
-                    recv,
-                    local_read,
-                    local_write,
-                    Vec::new(),
-                    combined_cancel,
-                )
-                .await;
-            }
-            bridge_task.abort();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3165,31 +2420,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sleep_wake_detector_flags_wall_clock_jumps_over_threshold() {
-        let mut det = SleepWakeDetector::new(Duration::from_secs(15));
-        let t0_mono = det.last_mono;
-        let t0_wall = det.last_wall;
-
-        // Normal 5s tick -> no jump.
-        assert!(!det.check_jumped(
-            t0_mono + Duration::from_secs(5),
-            t0_wall + Duration::from_secs(5),
-        ));
-
-        // Sleep/wake: monotonic moved 1s, wall-clock jumped 60s -> detected!
-        assert!(det.check_jumped(
-            t0_mono + Duration::from_secs(6),
-            t0_wall + Duration::from_secs(65),
-        ));
-
-        // Subsequent normal tick -> no jump.
-        assert!(!det.check_jumped(
-            t0_mono + Duration::from_secs(11),
-            t0_wall + Duration::from_secs(70),
-        ));
-    }
-
     #[tokio::test]
     async fn sec_p0_3_open_lazy_stream_aborts_immediately_on_mid_connect_revocation() {
         use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
@@ -3254,6 +2484,17 @@ mod tests {
             },
         );
 
+        let stream_pool = PenStreamPool::new(
+            gid,
+            "lab".to_owned(),
+            local_sk.public_key(),
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version.clone(),
+            pen_cancel.clone(),
+            true,
+        );
+
         let shared = Arc::new(ConnectSharedState {
             spec: ValidatedConnectSpec {
                 name: "ollama".to_owned(),
@@ -3265,19 +2506,16 @@ mod tests {
             pen_slug: "lab".to_owned(),
             group_id: gid,
             own_device_pubkey: local_sk.public_key(),
-            endpoint: Arc::clone(&endpoint),
             routes: Arc::clone(&routes),
-            routes_version: routes_version.clone(),
-            pen_cancel: pen_cancel.clone(),
+            stream_pool: Arc::clone(&stream_pool),
             inner,
             event_bus: DaemonEventBus::new(),
             allow_insecure_http: true,
             timings: ConnectSupervisorTimings::default(),
             entries: Arc::clone(&entries),
-            pool: Mutex::new(ConnectConnPool::new()),
-            connect_lock: Mutex::new(()),
+            streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
+            last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::new(Duration::from_millis(10))),
-            sleep_detector: std::sync::Mutex::new(SleepWakeDetector::default()),
             state_notify: tokio::sync::Notify::new(),
         });
 
@@ -3311,11 +2549,13 @@ mod tests {
         let entry = entries.get("ollama").unwrap();
         assert_eq!(entry.state, "denied");
         assert_eq!(entry.last_error_reason.as_deref(), Some("peer_revoked"));
-        assert!(
-            shared.pool.lock().await.conn.is_none(),
+        assert_eq!(
+            stream_pool.cached_len(),
+            0,
             "revoked peer connection must never be cached in pool"
         );
 
+        stream_pool.shutdown_all();
         endpoint.shutdown().await;
         let _ = std::fs::remove_dir_all(&state_dir);
     }
@@ -3390,6 +2630,17 @@ mod tests {
             ..Default::default()
         };
 
+        let stream_pool = PenStreamPool::new(
+            gid,
+            "lab".to_owned(),
+            local_sk.public_key(),
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version,
+            pen_cancel.clone(),
+            true,
+        );
+
         let shared = Arc::new(ConnectSharedState {
             spec: ValidatedConnectSpec {
                 name: "ollama".to_owned(),
@@ -3401,19 +2652,16 @@ mod tests {
             pen_slug: "lab".to_owned(),
             group_id: gid,
             own_device_pubkey: local_sk.public_key(),
-            endpoint: Arc::clone(&endpoint),
             routes: Arc::clone(&routes),
-            routes_version,
-            pen_cancel: pen_cancel.clone(),
+            stream_pool: Arc::clone(&stream_pool),
             inner,
             event_bus: DaemonEventBus::new(),
             allow_insecure_http: true,
             timings,
             entries: Arc::clone(&entries),
-            pool: Mutex::new(ConnectConnPool::new()),
-            connect_lock: Mutex::new(()),
+            streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
+            last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::new(Duration::from_millis(10))),
-            sleep_detector: std::sync::Mutex::new(SleepWakeDetector::default()),
             state_notify: tokio::sync::Notify::new(),
         });
 
@@ -3429,6 +2677,7 @@ mod tests {
             "handshake timeout must record relay_handshake_timeout (not direct_loss)"
         );
 
+        stream_pool.shutdown_all();
         endpoint.shutdown().await;
         let _ = std::fs::remove_dir_all(&state_dir);
     }
@@ -3477,6 +2726,16 @@ mod tests {
         let routes = Arc::new(RwLock::new(table));
         let (routes_version, _rx) = watch::channel(0u64);
         let pen_cancel = CancellationToken::new();
+        let stream_pool = PenStreamPool::new(
+            gid,
+            "lab".to_owned(),
+            local_sk.public_key(),
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version,
+            pen_cancel,
+            true,
+        );
 
         // 1. UDP listener paired with Unix socket bind -> fail closed `udp_unix_unsupported`.
         let shared_unix = ConnectSharedState {
@@ -3490,19 +2749,16 @@ mod tests {
             pen_slug: "lab".to_owned(),
             group_id: gid,
             own_device_pubkey: local_sk.public_key(),
-            endpoint: Arc::clone(&endpoint),
             routes: Arc::clone(&routes),
-            routes_version: routes_version.clone(),
-            pen_cancel: pen_cancel.clone(),
+            stream_pool: Arc::clone(&stream_pool),
             inner: Arc::clone(&inner),
             event_bus: DaemonEventBus::new(),
             allow_insecure_http: true,
             timings: ConnectSupervisorTimings::default(),
             entries: Arc::new(DashMap::new()),
-            pool: Mutex::new(ConnectConnPool::new()),
-            connect_lock: Mutex::new(()),
+            streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
+            last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::default()),
-            sleep_detector: std::sync::Mutex::new(SleepWakeDetector::default()),
             state_notify: tokio::sync::Notify::new(),
         };
         assert!(matches!(
@@ -3525,19 +2781,16 @@ mod tests {
             pen_slug: "lab".to_owned(),
             group_id: gid,
             own_device_pubkey: local_sk.public_key(),
-            endpoint: Arc::clone(&endpoint),
             routes: Arc::clone(&routes),
-            routes_version,
-            pen_cancel,
+            stream_pool: Arc::clone(&stream_pool),
             inner,
             event_bus: DaemonEventBus::new(),
             allow_insecure_http: true,
             timings: ConnectSupervisorTimings::default(),
             entries: Arc::new(DashMap::new()),
-            pool: Mutex::new(ConnectConnPool::new()),
-            connect_lock: Mutex::new(()),
+            streams_cancel: std::sync::Mutex::new(CancellationToken::new()),
+            last_policy: std::sync::Mutex::new(None),
             damper: std::sync::Mutex::new(ConnectEventDamper::default()),
-            sleep_detector: std::sync::Mutex::new(SleepWakeDetector::default()),
             state_notify: tokio::sync::Notify::new(),
         };
         match shared_tcp.evaluate_connect_resolution() {
@@ -3563,6 +2816,7 @@ mod tests {
             }
         ));
 
+        stream_pool.shutdown_all();
         endpoint.shutdown().await;
         let _ = std::fs::remove_dir_all(&state_dir);
     }

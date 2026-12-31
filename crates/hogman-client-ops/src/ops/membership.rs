@@ -301,7 +301,6 @@ pub async fn kick_devices_checked(
         .await?;
     store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
 
-    let revoked_for_clear = unique_pks.clone();
     let self_revoked = unique_pks.contains(&rec.device_pubkey);
     let pen_slug_for_clear = rec.pen_slug.clone();
     store.mutate_pen_with_locked_post_commit(
@@ -314,9 +313,6 @@ pub async fn kick_devices_checked(
             updated_rec.directory = Some(dir_snap);
             updated_rec.reset_host_shares_for_new_epoch();
             updated_rec.reconcile_share_pins_with_state(&state);
-            for pk in &revoked_for_clear {
-                updated_rec.remove_auto_renew_for_host(pk);
-            }
             Ok(())
         },
         |_updated_rec, root_dir| {

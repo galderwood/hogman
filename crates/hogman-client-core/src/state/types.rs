@@ -223,9 +223,6 @@ pub enum PenLifecycleStatus {
     },
 }
 
-/// Maximum number of local `auto_renew_audit` entries retained per pen (`#4416`).
-pub const MAX_AUTO_RENEW_AUDIT_ENTRIES: usize = 64;
-
 /// Maximum number of persisted [`PendingNotice`] entries retained per pen (`N4`).
 /// Additional `NewMemberDevice` notices beyond this cap fold into
 /// [`PendingNotice::NewMemberDeviceOverflow`] so no notice is ever silently dropped.
@@ -234,57 +231,6 @@ pub const MAX_PENDING_NOTICES: usize = 256;
 /// Builds the canonical anti-hijack share scope key (`"<slug>"`).
 pub fn canonical_share_scope_key(share_slug: &str) -> String {
     share_slug.to_owned()
-}
-
-/// Narrow Layer-0 `CertGrant` scope eligible for local `0600` automatic 90-day renewal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum AutoRenewScope {
-    RootPen,
-}
-
-impl AutoRenewScope {
-    /// Human-readable scope label for audit logs and dashboard snapshots.
-    pub fn label(&self) -> String {
-        match self {
-            Self::RootPen => "root".to_owned(),
-        }
-    }
-}
-
-/// Default renewal TTL (in days) for legacy `AutoRenewGrantRecord` entries missing `ttl_days`.
-pub const DEFAULT_AUTO_RENEW_TTL_DAYS: u64 = 90;
-
-const fn default_auto_renew_ttl_days() -> u64 {
-    DEFAULT_AUTO_RENEW_TTL_DAYS
-}
-
-/// Strictly local `0600` owner auto-renew grant entry.
-///
-/// NEVER populated from `hogman-registry` — written strictly by local
-/// owner CLI flows (`approve --server` unless `--no-auto-renew` is passed,
-/// or explicit `issue-grant --auto-renew` opt-in). Preserves
-/// the original grant's `ttl_days` (`1..=90`) so renewals never widen short-TTL grants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutoRenewGrantRecord {
-    pub grant_id: GrantId,
-    pub host_pubkey: Ed25519PublicKey,
-    pub scope: AutoRenewScope,
-    #[serde(default = "default_auto_renew_ttl_days")]
-    pub ttl_days: u64,
-    pub last_renewed_at_unix: i64,
-    pub expires_at_unix: i64,
-}
-
-/// Structured audit record emitted on every automatic 90-day `CertGrant` renewal (`#4416`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutoRenewAuditEntry {
-    pub timestamp_unix: i64,
-    pub old_grant_id: GrantId,
-    pub new_grant_id: GrantId,
-    pub host_pubkey: Ed25519PublicKey,
-    pub scope_label: String,
-    pub expires_at_unix: i64,
 }
 
 /// Persistent local notification queued during background or foreground sync so daemon
@@ -422,13 +368,6 @@ pub struct PenClientRecord {
     /// `hogman connect trust <name> --peer <64-hex>`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub orphaned_stream_slugs: BTreeSet<String>,
-    /// Local-only `0600` auto-renew grant list (`#4402`, `#4416`, `#4433`). Never populated
-    /// from registry or Admin UI.
-    #[serde(default)]
-    pub auto_renew_grants: Vec<AutoRenewGrantRecord>,
-    /// Bounded audit trail of local automatic 90-day `CertGrant` renewals (last 64 entries).
-    #[serde(default)]
-    pub auto_renew_audit: Vec<AutoRenewAuditEntry>,
     /// Persistent queue of unread security/lifecycle notices recorded during sync (`#4665` §2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_notices: Vec<PendingNotice>,
@@ -571,7 +510,6 @@ impl fmt::Debug for PenClientRecord {
                 "orphaned_stream_slugs_count",
                 &self.orphaned_stream_slugs.len(),
             )
-            .field("auto_renew_grants_count", &self.auto_renew_grants.len())
             .field("pending_notices_count", &self.pending_notices.len())
             .field(
                 "notified_member_devices_count",
@@ -655,8 +593,6 @@ impl PenClientRecord {
             orphaned_share_slugs: BTreeSet::new(),
             pinned_stream_hosts: BTreeMap::new(),
             orphaned_stream_slugs: BTreeSet::new(),
-            auto_renew_grants: Vec::new(),
-            auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
@@ -719,8 +655,6 @@ impl PenClientRecord {
             orphaned_share_slugs: BTreeSet::new(),
             pinned_stream_hosts: BTreeMap::new(),
             orphaned_stream_slugs: BTreeSet::new(),
-            auto_renew_grants: Vec::new(),
-            auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
@@ -807,7 +741,7 @@ impl PenClientRecord {
         matches!(self.status, PenLifecycleStatus::PendingDelete { .. })
     }
 
-    /// Zeroes and drops any in-memory `GMK`, cached directory/host shares, and local auto-renew grants.
+    /// Zeroes and drops any in-memory `GMK` and cached directory/host shares.
     /// Intentionally preserves `notified_member_devices` and `notified_member_devices_seeded` so
     /// devices added while `Frozen`/`Quarantined` are still detected and announced on recovery (`N4`).
     pub fn zeroize_gmk_and_caches(&mut self) {
@@ -816,7 +750,6 @@ impl PenClientRecord {
         self.directory = None;
         self.host_shares_pins.clear();
         self.cached_host_shares.clear();
-        self.auto_renew_grants.clear();
     }
 
     /// Clears epoch-scoped host share pins, cached shares, and local publication seq on GMK/owner rotation.
@@ -894,36 +827,6 @@ impl PenClientRecord {
         for slug in newly_orphaned {
             self.orphaned_stream_slugs.insert(slug);
         }
-    }
-
-    /// Upserts a local `0600` auto-renew grant record, replacing any prior grant for the same
-    /// `(host_pubkey, scope)` or `grant_id`.
-    pub fn record_auto_renew_grant(&mut self, record: AutoRenewGrantRecord) {
-        self.auto_renew_grants.retain(|existing| {
-            existing.grant_id != record.grant_id
-                && !(existing.host_pubkey == record.host_pubkey && existing.scope == record.scope)
-        });
-        self.auto_renew_grants.push(record);
-    }
-
-    /// Appends an auto-renew audit entry, capping history to [`MAX_AUTO_RENEW_AUDIT_ENTRIES`].
-    pub fn push_auto_renew_audit(&mut self, entry: AutoRenewAuditEntry) {
-        self.auto_renew_audit.push(entry);
-        if self.auto_renew_audit.len() > MAX_AUTO_RENEW_AUDIT_ENTRIES {
-            let excess = self.auto_renew_audit.len() - MAX_AUTO_RENEW_AUDIT_ENTRIES;
-            self.auto_renew_audit.drain(..excess);
-        }
-    }
-
-    /// Removes all local auto-renew entries targeting `host_pubkey`.
-    pub fn remove_auto_renew_for_host(&mut self, host_pubkey: &Ed25519PublicKey) {
-        self.auto_renew_grants
-            .retain(|g| g.host_pubkey != *host_pubkey);
-    }
-
-    /// Removes any local auto-renew entry matching `grant_id`.
-    pub fn remove_auto_renew_for_grant(&mut self, grant_id: &GrantId) {
-        self.auto_renew_grants.retain(|g| g.grant_id != *grant_id);
     }
 
     /// Enqueues a [`PendingNotice`] deduplicated by identity (`device_pubkey_hex` for
@@ -1041,32 +944,6 @@ impl PenClientRecord {
                 true
             }
         }
-    }
-
-    /// Prunes local `auto_renew_grants` against a verified Layer-0 [`AuthorityState`]:
-    /// clears ALL grants if the pen is frozen or `owner_epoch` rotated, and removes any grant
-    /// that was revoked or whose host is no longer active.
-    pub fn prune_auto_renew_against_state(&mut self, state: &AuthorityState) {
-        if state.is_frozen() || state.is_pending_delete() || state.owner_epoch() != self.owner_epoch
-        {
-            self.auto_renew_grants.clear();
-            return;
-        }
-        self.auto_renew_grants.retain(|g| {
-            if !state.is_host_active(&g.host_pubkey) {
-                return false;
-            }
-            if state.revoked_grants().contains(&g.grant_id) {
-                return false;
-            }
-            let Some(live) = state.active_grants().get(&g.grant_id) else {
-                return false;
-            };
-            if !state.is_grant_valid(live) || live.host_pubkey != g.host_pubkey {
-                return false;
-            }
-            true
-        });
     }
 
     /// Prunes expired or malformed entries from `pending_restored_member_ids` at `now_unix`.

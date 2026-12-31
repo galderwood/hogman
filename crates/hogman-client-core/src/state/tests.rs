@@ -81,8 +81,6 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         orphaned_share_slugs: std::collections::BTreeSet::new(),
         pinned_stream_hosts: std::collections::BTreeMap::new(),
         orphaned_stream_slugs: std::collections::BTreeSet::new(),
-        auto_renew_grants: Vec::new(),
-        auto_renew_audit: Vec::new(),
         pending_notices: Vec::new(),
         notified_member_devices: std::collections::BTreeSet::new(),
         notified_member_devices_seeded: false,
@@ -1534,7 +1532,7 @@ fn host_shares_pins_and_local_seq_enforce_monotonicity_and_reset_on_gmk_rotation
 
 #[test]
 fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reject_rollback() {
-    use hogman_dag::{GrantId, HostShareEntry, HostShareKind};
+    use hogman_dag::{HostShareEntry, HostShareKind};
 
     let dir = temp_dir("cross-process-mutate-atomic");
     let gid = GroupId::generate().unwrap();
@@ -1543,7 +1541,6 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
     let host_b = Ed25519SecretKey::generate().unwrap().public_key();
     let host_c = Ed25519SecretKey::generate().unwrap().public_key();
     let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
-    let grant_b = GrantId::generate().unwrap();
 
     let init_rec = PenClientRecord::new_active(
         gid,
@@ -1571,7 +1568,7 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
     let mut store_a = ClientStore::open(dir.clone()).expect("open store A");
     let mut store_b = ClientStore::open(dir.clone()).expect("open store B");
 
-    // Process B adds HostB pins, cached shares, anti-hijack pin, auto_renew_grants,
+    // Process B adds HostB pins, cached shares, anti-hijack pin,
     // and increments local_host_shares_seq.
     let app_entry = HostShareEntry {
         slug: "app".to_owned(),
@@ -1588,14 +1585,6 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
             rec.cached_host_shares
                 .insert(host_b, vec![app_entry.clone()]);
             rec.pinned_share_hosts.insert("app".to_owned(), host_b);
-            rec.record_auto_renew_grant(AutoRenewGrantRecord {
-                grant_id: grant_b,
-                host_pubkey: host_b,
-                scope: AutoRenewScope::RootPen,
-                ttl_days: 90,
-                last_renewed_at_unix: 1_750_000_000,
-                expires_at_unix: 1_757_776_000,
-            });
             rec.local_host_shares_seq = 3;
             Ok(())
         })
@@ -1603,7 +1592,7 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
 
     // Process A (still holding stale pre-B in-memory snapshot!) runs an unrelated mutation
     // via mutate_pen_atomic -> MUST NOT lose ANY of Process B's pins, anti-hijack pins,
-    // auto_renew_grants, or local_host_shares_seq, and MUST NOT falsely reject!
+    // or local_host_shares_seq, and MUST NOT falsely reject!
     let after_a = store_a
         .mutate_pen_atomic(&gid, |rec| {
             rec.directory_seq = 2;
@@ -1617,8 +1606,6 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
         Some(&vec![app_entry.clone()])
     );
     assert_eq!(after_a.pinned_share_hosts.get("app"), Some(&host_b));
-    assert_eq!(after_a.auto_renew_grants.len(), 1);
-    assert_eq!(after_a.auto_renew_grants[0].grant_id, grant_b);
     assert_eq!(after_a.local_host_shares_seq, 3);
 
     // Also verify upsert_pen at equal head_seq preserves absent existing host_shares_pins,
@@ -1679,17 +1666,6 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
     let final_rec = final_disk.get_pen(&gid).unwrap();
     assert_eq!(final_rec.host_shares_pins.get(&host_b), Some(&(1, 5)));
     assert_eq!(final_rec.local_host_shares_seq, 3);
-
-    // Verify AutoRenewGrantRecord deserializes legacy JSON without `ttl_days` using default 90.
-    let legacy_ar_json = serde_json::json!({
-        "grant_id": grant_b,
-        "host_pubkey": host_b,
-        "scope": { "kind": "root_pen" },
-        "last_renewed_at_unix": 1_750_000_000i64,
-        "expires_at_unix": 1_757_776_000i64,
-    });
-    let parsed_ar: AutoRenewGrantRecord = serde_json::from_value(legacy_ar_json).unwrap();
-    assert_eq!(parsed_ar.ttl_days, 90);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

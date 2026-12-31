@@ -771,7 +771,6 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
         &sk_host.public_key().to_hex(),
         30,
         false,
-        false,
         true,
     )
     .await
@@ -2606,9 +2605,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         format_short_device_fingerprint, save_local_shares_file, unix_now_secs,
     };
     use crate::state::{
-        AutoRenewGrantRecord, AutoRenewScope, ClientStore, EnvelopeLane, KeySyncPolicy,
-        OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, PendingEnvelope, PendingNotice,
-        PoboxEnvelopeStore, open_owner_vault,
+        ClientStore, EnvelopeLane, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore,
+        PenClientRecord, PendingEnvelope, PendingNotice, PoboxEnvelopeStore, open_owner_vault,
     };
 
     let mut rnd = [0u8; 8];
@@ -2962,23 +2960,6 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
             },
         ],
     );
-    rec.record_auto_renew_grant(AutoRenewGrantRecord {
-        grant_id: bob_grant_id,
-        host_pubkey: sk_bob_nas.public_key(),
-        scope: AutoRenewScope::RootPen,
-        ttl_days: 90,
-        last_renewed_at_unix: now - 3600,
-        expires_at_unix: bob_grant_exp,
-    });
-    // Stale auto-renew grant for demoted host must report `auto_renew_enabled == false`.
-    rec.record_auto_renew_grant(AutoRenewGrantRecord {
-        grant_id: GrantId::from_bytes([0x99; 16]),
-        host_pubkey: sk_demoted_srv.public_key(),
-        scope: AutoRenewScope::RootPen,
-        ttl_days: 90,
-        last_renewed_at_unix: now - 3600,
-        expires_at_unix: now + 86_400,
-    });
     rec.pending_notices = vec![
         PendingNotice::NewMemberDevice {
             handle: "alice".to_owned(),
@@ -3154,7 +3135,6 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         m_laptop.active_cert_grant_expires_at_unix,
         Some(laptop_grant_exp)
     );
-    assert!(!m_laptop.auto_renew_enabled);
     assert_eq!(m_laptop.share_count, 2);
     assert_eq!(m_laptop.stream_service_count, 1);
 
@@ -3173,13 +3153,11 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     assert!(!m_bob.is_owner_handle);
     assert!(m_bob.is_host);
     assert_eq!(m_bob.active_cert_grant_expires_at_unix, Some(bob_grant_exp));
-    assert!(m_bob.auto_renew_enabled);
     assert_eq!(m_bob.share_count, 1);
 
     let m_demoted = find_member(&sk_demoted_srv.public_key());
     assert!(!m_demoted.is_host, "demoted server must have is_host=false");
     assert_eq!(m_demoted.active_cert_grant_expires_at_unix, None);
-    assert!(!m_demoted.auto_renew_enabled);
     assert_eq!(m_demoted.share_count, 0);
 
     // Share-level fields.
@@ -3343,7 +3321,7 @@ fn admin_dashboard_snapshot_surfaces_pending_delete_timestamp_and_clears_active_
     assert!(
         pen.members
             .iter()
-            .all(|m| m.active_cert_grant_expires_at_unix.is_none() && !m.auto_renew_enabled)
+            .all(|m| m.active_cert_grant_expires_at_unix.is_none())
     );
 
     let _ = std::fs::remove_dir_all(&work_dir);

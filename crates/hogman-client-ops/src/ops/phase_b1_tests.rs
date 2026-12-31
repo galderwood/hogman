@@ -27,19 +27,16 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, OwnerKeySlot,
-    OwnerKeyVaultStore, PenClientRecord, open_hot_keychain, open_owner_vault,
+    ClientStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
+    open_hot_keychain, open_owner_vault,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ApproveCommitOptions {
-    no_auto_renew: bool,
-}
+struct ApproveCommitOptions {}
 
 #[derive(Debug, Clone)]
 struct ApproveInviteOutcome {
     auto_cert_grant_id: Option<GrantId>,
-    auto_renew_enabled: bool,
 }
 
 fn unique_tmp_dir(prefix: &str) -> PathBuf {
@@ -221,7 +218,7 @@ impl LivePenFixture {
         device_name: &str,
         is_server: bool,
         _for_handle: Option<&str>,
-        opts: ApproveCommitOptions,
+        _opts: ApproveCommitOptions,
     ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ApproveInviteOutcome) {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
@@ -282,8 +279,6 @@ impl LivePenFixture {
             .unwrap();
 
         let mut auto_cert_grant_id = None;
-        let mut auto_renew_enabled = false;
-        let mut new_auto_grant = None;
         if is_server {
             let now_unix = unix_now_secs();
             let grant_id = GrantId::generate().unwrap();
@@ -323,17 +318,6 @@ impl LivePenFixture {
                 .await
                 .unwrap();
             auto_cert_grant_id = Some(grant_id);
-            if !opts.no_auto_renew {
-                auto_renew_enabled = true;
-                new_auto_grant = Some(AutoRenewGrantRecord {
-                    grant_id,
-                    host_pubkey: dev_pk,
-                    scope: AutoRenewScope::RootPen,
-                    ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix,
-                });
-            }
         }
 
         let mut dir = owner_rec.directory.clone().unwrap();
@@ -370,9 +354,6 @@ impl LivePenFixture {
                 r.record_verified_authority_head(&state);
                 r.directory = Some(dir);
                 r.directory_seq = dir_seq;
-                if let Some(g) = new_auto_grant.clone() {
-                    r.auto_renew_grants.push(g);
-                }
                 Ok(())
             })
             .unwrap();
@@ -404,10 +385,7 @@ impl LivePenFixture {
         (
             dev_dir,
             dev_pk,
-            ApproveInviteOutcome {
-                auto_cert_grant_id,
-                auto_renew_enabled,
-            },
+            ApproveInviteOutcome { auto_cert_grant_id },
         )
     }
 
@@ -811,7 +789,6 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         )
         .await;
     assert!(approve_srv.auto_cert_grant_id.is_some());
-    assert!(approve_srv.auto_renew_enabled);
 
     // 1. Personal device (owner_dir has is_host=false) MUST be rejected from publish_host_share!
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
@@ -1396,14 +1373,13 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
 
     // Retry `server_enable`: MUST skip SetDeviceHost(true) and issue ONLY the missing 90-day grant!
     let retry_out =
-        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, false, true)
+        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, true)
             .await
             .expect(
                 "S7: retrying server_enable after half-failure must issue missing Root-Pen grant",
             );
     assert_eq!(retry_out.set_host_seq, seq_after_half_fail);
     assert_eq!(retry_out.cert_grant_seq, seq_after_half_fail + 1);
-    assert!(retry_out.auto_renew_enabled);
 
     let st_after = fx.registry.authority_state(fx.group_id).unwrap();
     assert_eq!(
@@ -1416,18 +1392,10 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
             .effective_active_grants()
             .any(|(id, _)| *id == retry_out.cert_grant_id)
     );
-    assert!(
-        store
-            .get_pen(&fx.group_id)
-            .unwrap()
-            .auto_renew_grants
-            .iter()
-            .any(|g| g.grant_id == retry_out.cert_grant_id)
-    );
 
     // Calling `server_enable` again when BOTH `is_host` AND valid Root-Pen grant exist must report already enabled!
     let already_err =
-        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, false, true)
+        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, true)
         .await
         .expect_err(
             "server_enable with active host + valid Root-Pen grant must report already enabled",
@@ -3608,13 +3576,11 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         false,
-        false,
     )
     .await
     .unwrap();
     assert!(alice_appr.is_host);
     assert!(alice_appr.auto_cert_grant_id.is_some());
-    assert!(alice_appr.auto_renew_enabled);
 
     // Approve bob with owner `--client-only` -> is_host=false + zero CertGrant!
     let bob_drop = batch
@@ -3634,7 +3600,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         None,
         false,
         None,
-        false,
         false,
     )
     .await
@@ -3660,7 +3625,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         None,
         false,
         None,
-        false,
         false,
     )
     .await
@@ -3730,7 +3694,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         true,
-        false,
     )
     .await
     .unwrap();
@@ -3786,7 +3749,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         &o2_batch.drops[0],
         true,
         false,
-        false,
     )
     .await
     .unwrap();
@@ -3803,7 +3765,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         &o_owner,
         "myfarm",
         bob_sub.device_pubkey,
-        false,
         true,
     )
     .await
@@ -4025,7 +3986,6 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         false,
         None,
         false,
-        false,
     )
     .await
     .unwrap();
@@ -4054,7 +4014,6 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         None,
         false,
         None,
-        false,
         false,
     )
     .await
@@ -4197,7 +4156,6 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         false,
         None,
         false,
-        false,
     )
     .await
     .expect_err("restoring without explicit handle confirmation must fail closed");
@@ -4220,7 +4178,6 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         false,
         Some("carol"),
         true,
-        false,
     )
     .await
     .unwrap();

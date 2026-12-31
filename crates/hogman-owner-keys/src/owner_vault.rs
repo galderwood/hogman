@@ -232,8 +232,7 @@ impl fmt::Debug for UnlockedOwnerKeys {
 pub enum OwnerKeyAccess {
     /// No local active owner key exists for this pen.
     Absent,
-    /// An active owner vault exists but requires interactive unlock (daemon MUST NOT prompt
-    /// and MUST NOT prune tracked `auto_renew_grants`).
+    /// An active owner vault exists but requires interactive unlock (daemon MUST NOT prompt).
     Locked(Box<OwnerVaultInspection>),
     /// Active owner key material is available without interactive prompting.
     Unlocked(Box<UnlockedOwnerKeys>),
@@ -460,8 +459,8 @@ pub trait OwnerKeyVaultStore: fmt::Debug + Send + Sync {
         Ok(false)
     }
 
-    /// Non-prompting load for unattended background daemon paths (`autorenew`, HTTP 403 sync
-    /// fallback, `hostd init-config`). Returns [`OwnerKeyAccess::Locked`] instead of prompting
+    /// Non-prompting load for unattended background daemon paths (HTTP 403 sync fallback,
+    /// `hostd init-config`). Returns [`OwnerKeyAccess::Locked`] instead of prompting
     /// whenever the active owner vault is sealed.
     fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
         match load_plaintext_active_from_slots(

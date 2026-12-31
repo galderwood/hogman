@@ -287,17 +287,16 @@ mod tests {
             );
         }
 
-        // 2. `daemon/api_dial_adapter.rs` (narrow Weak<DaemonInner> adapter: zero ClientStore,
-        //    store_lock, keychain, Owner ops)
-        let prod_dial_adapter_code =
-            strip_tests_and_comments(include_str!("api_dial_adapter.rs"));
+        // 2. `daemon/stream_pool.rs` (unified PenStreamPool + narrow Weak<DaemonInner> adapter:
+        //    zero ClientStore, store_lock, keychain, Owner ops)
+        let prod_dial_adapter_code = strip_tests_and_comments(include_str!("stream_pool.rs"));
         for forbidden in strict_forbidden
             .into_iter()
             .chain(["ClientStore", "store_lock"])
         {
             assert!(
                 !prod_dial_adapter_code.contains(forbidden),
-                "api_dial_adapter.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+                "stream_pool.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
     }

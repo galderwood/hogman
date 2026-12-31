@@ -444,7 +444,6 @@ fn dispatch_cli_command(
             pen,
             door_id,
             client_only,
-            no_auto_renew,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
             knock::run_pobox_approve_with_password_file(
@@ -454,7 +453,6 @@ fn dispatch_cli_command(
                 pen.as_deref(),
                 door_id.as_deref(),
                 client_only,
-                no_auto_renew,
                 ctx.password_file.as_deref(),
                 &mut io,
             )
@@ -493,7 +491,6 @@ fn dispatch_cli_command(
                             shouts_only: args.shouts,
                             from_start: args.from_start,
                             since: args.since,
-                            standalone: args.standalone,
                         },
                     )
                     .await
@@ -528,10 +525,9 @@ fn dispatch_cli_command(
             pen,
             server,
             ttl_days,
-            auto_renew,
             offline,
         } => Box::pin(async move {
-            grant::run_issue_grant(&ctx, pen, server, ttl_days, auto_renew, offline).await
+            grant::run_issue_grant(&ctx, pen, server, ttl_days, offline).await
         }),
         Commands::Kick {
             pen,

@@ -757,7 +757,7 @@ async fn run_tcp_udp_companion_forwarder(
                     let (mut local_read, local_write) = local_tcp.into_split();
 
                     // Raw HTTP/h2c prefix guard before touching the remote peer (consistent with
-                    // raw TCP `StreamLocalForwarder`).
+                    // raw TCP `LocalBindForwarder`).
                     let initial_bytes = match tokio::select! {
                         biased;
                         _ = task_cancel.cancelled() => return,

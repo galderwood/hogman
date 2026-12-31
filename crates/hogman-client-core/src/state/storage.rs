@@ -501,8 +501,8 @@ impl ClientStore {
     /// atomically, and refreshes `self.pens`.
     ///
     /// Prevents concurrent cross-process writers from clobbering unrelated fields
-    /// (`host_shares_pins`, `cached_host_shares`, `pinned_share_hosts`, `auto_renew_grants`,
-    /// `auto_renew_audit`, `local_host_shares_seq`) while still failing closed on any
+    /// (`host_shares_pins`, `cached_host_shares`, `pinned_share_hosts`,
+    /// `local_host_shares_seq`) while still failing closed on any
     /// monotonic pin regression performed by `f`.
     pub fn mutate_pen_atomic<F>(&mut self, group_id: &GroupId, f: F) -> Result<PenClientRecord>
     where
@@ -652,7 +652,6 @@ impl ClientStore {
         rec.directory = Some(new_directory);
         rec.directory_seq = 0;
         rec.reset_host_shares_for_new_epoch();
-        rec.auto_renew_grants.clear();
         rec.set_gmk(new_gmk)?;
         write_persisted_pens(&self.root_dir, &merged)?;
 

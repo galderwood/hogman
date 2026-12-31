@@ -188,7 +188,6 @@ pub(super) fn spawn_foreground_action(
                             client_only,
                             confirm_owner_handle,
                             confirm_restore_handle,
-                            no_auto_renew: false,
                         },
                         None,
                     )
@@ -223,7 +222,6 @@ pub(super) fn spawn_foreground_action(
                             door_id_hex,
                             knock_id,
                             client_only,
-                            no_auto_renew: false,
                         },
                         None,
                     )
@@ -240,7 +238,6 @@ pub(super) fn spawn_foreground_action(
                             pen_slug,
                             msg_id_hex,
                             client_only,
-                            no_auto_renew: false,
                         },
                         None,
                     )

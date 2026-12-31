@@ -61,10 +61,9 @@ pub use pobox::{
 };
 pub use storage::{ClientStore, InMemoryHotKeychain};
 pub use types::{
-    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, DEFAULT_AUTO_RENEW_TTL_DAYS,
     ENCODED_HYBRID_KEM_KEYPAIR_LEN, HotKeySlot, HotKeychainStore, KeySyncPolicy,
-    MAX_AUTO_RENEW_AUDIT_ENTRIES, MAX_PENDING_NOTICES, PENDING_MEMBER_RESTORE_TTL_SECS,
-    PenClientRecord, PenLifecycleStatus, PendingMemberRestore, PendingNotice, PendingSignedOp,
-    assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
-    encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
+    MAX_PENDING_NOTICES, PENDING_MEMBER_RESTORE_TTL_SECS, PenClientRecord, PenLifecycleStatus,
+    PendingMemberRestore, PendingNotice, PendingSignedOp, assert_owner_transport_key_separation,
+    canonical_share_scope_key, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
+    is_loopback_control_plane_host, validate_control_plane_url,
 };

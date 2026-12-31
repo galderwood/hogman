@@ -48,10 +48,9 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, OwnerCustodyKind,
-    OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, assert_owner_transport_key_separation,
-    is_loopback_control_plane_host, open_hot_keychain, open_owner_vault, seal_active_hgo1_bundle,
-    validate_control_plane_url,
+    ClientStore, KeySyncPolicy, OwnerCustodyKind, OwnerKeySlot, OwnerKeyVaultStore,
+    PenClientRecord, assert_owner_transport_key_separation, is_loopback_control_plane_host,
+    open_hot_keychain, open_owner_vault, seal_active_hgo1_bundle, validate_control_plane_url,
 };
 
 use super::recovery::{emit_recovery_phrase_callout, run_with_recovery_phrase_guard};
@@ -1040,20 +1039,11 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                     .append_entry(&sk_owner, &group_id, &grant_entry, None, &[])
                     .await?;
                 store.clear_pending_op(&group_id, grant_entry.body.seq)?;
-                let auto_grant = AutoRenewGrantRecord {
-                    grant_id,
-                    host_pubkey: sk_transport.public_key(),
-                    scope: AutoRenewScope::RootPen,
-                    ttl_days: crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix,
-                };
                 store.mutate_pen_with_locked_post_commit(
                     &group_id,
                     Some(&state_check),
                     |updated_rec| {
                         updated_rec.record_verified_authority_head(&state_check);
-                        updated_rec.auto_renew_grants.push(auto_grant);
                         Ok(())
                     },
                     |_, _| Ok(()),

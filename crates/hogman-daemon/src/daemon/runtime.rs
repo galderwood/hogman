@@ -35,9 +35,9 @@ use super::api_dial::{
     unlink_owned_socket,
 };
 use super::api_dial::{ApiDialError, default_api_dial_socket_path, resolve_api_dial_socket_path};
-use super::api_dial_adapter::ApiDialPool;
+use super::stream_pool::PenStreamPool;
 #[cfg(unix)]
-use super::api_dial_adapter::{DaemonApiEphemeralStreamHost, DaemonApiStreamDialer};
+use super::stream_pool::{DaemonApiEphemeralStreamHost, DaemonApiStreamDialer};
 #[cfg(unix)]
 use super::api_listen::{
     ApiListenServerLimits, ApiListenServerState, BoundApiListenSocket, UnixApiListenServer,
@@ -82,7 +82,7 @@ pub(super) struct RunningPen {
     pub(super) inbound_router: Arc<PenInboundRouter>,
     pub(super) stream_registry: Arc<StreamHostRegistry>,
     pub(super) connect_supervisor: Arc<ConnectSupervisor>,
-    pub(super) api_dial_pool: Arc<ApiDialPool>,
+    pub(super) stream_pool: Arc<PenStreamPool>,
     pub(super) ephemeral_connects: Arc<DashMap<u64, EphemeralConnectEntry>>,
     pub(super) next_ephemeral_connect_id: AtomicU64,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
@@ -97,7 +97,7 @@ pub(super) struct RunningPen {
 impl Drop for RunningPen {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.api_dial_pool.shutdown_all();
+        self.stream_pool.shutdown_all();
         if let Some(sse_task) = self.sse_task.take() {
             sse_task.abort();
         }
@@ -707,6 +707,7 @@ impl DaemonRuntime {
                 .write()
                 .expect("route table lock poisoned")
                 .set_direct_addrs(host_pubkey, addrs);
+            running.stream_pool.clear_negative_backoff(host_pubkey);
         }
     }
 
@@ -964,7 +965,7 @@ impl DaemonInner {
         raw_pen: &str,
         peer_id: Ed25519PublicKey,
         cfg: &DeveloperApiConfig,
-    ) -> Result<(Arc<ApiDialPool>, Vec<SocketAddr>), ApiDialError> {
+    ) -> Result<(Arc<PenStreamPool>, Vec<SocketAddr>), ApiDialError> {
         if !cfg.is_dial_enabled() {
             return Err(ApiDialError::forbidden(
                 "dial.sock is disabled in developer_api.json",
@@ -1016,7 +1017,7 @@ impl DaemonInner {
                             )));
                         }
                         PenAllowMatch::Explicit | PenAllowMatch::SlugOnly => {
-                            (gid, Arc::clone(&running.api_dial_pool))
+                            (gid, Arc::clone(&running.stream_pool))
                         }
                     },
                     None => {
@@ -1055,7 +1056,7 @@ impl DaemonInner {
                             "pen is not permitted by developer_api.json allowed_pens",
                         ));
                     }
-                    (gid, Arc::clone(&running.api_dial_pool))
+                    (gid, Arc::clone(&running.stream_pool))
                 } else {
                     let dummy_gid = GroupId([0u8; 32]);
                     if !cfg.is_pen_allowed(&dummy_gid, raw_pen) {
@@ -1623,7 +1624,7 @@ impl DaemonInner {
         let mut endpoint_ports_to_remove = Vec::new();
         for mut running in drained {
             running.cancel.cancel();
-            running.api_dial_pool.shutdown_all();
+            running.stream_pool.shutdown_all();
             running.connect_supervisor.shutdown(None).await;
             running.ephemeral_connects.clear();
             running

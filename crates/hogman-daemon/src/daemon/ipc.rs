@@ -65,7 +65,10 @@ use hogman_hostd::acl::AllowedPeers;
 use hogman_hostd::config::{LocalShareSpec, LocalStreamSpec};
 use hogman_hostd::ssrf::unmap_ip;
 use hogman_hostd::stream_host::{StreamServiceSpec, StreamTarget};
-use hogman_net::stream::{EphemeralStreamToken, validate_stream_service_slug};
+use hogman_net::stream::{
+    EphemeralStreamToken, STREAM_DIRECT_BARRIER_TIMEOUT, STREAM_RELAYED_CONNECT_TIMEOUT,
+    validate_stream_service_slug,
+};
 use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::PeerEndpointAddr;
 
@@ -79,8 +82,8 @@ use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, validate_co
 use crate::stream_forward::{splice_quic_and_stream, splice_unix_and_stdio};
 use crate::stream_forward::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
-    LiveHostActivityMonitor, StreamClientConnection, StreamLocalForwarder, StreamUdpTunnel,
-    StreamUdpTunnelConfig, build_stream_bind_preamble, verify_stream_host_active,
+    LiveHostActivityMonitor, LocalBindForwarder, LocalStreamOpenFuture, LocalStreamOpener,
+    OpenedLocalForwardStream, StreamUdpTunnel, StreamUdpTunnelConfig, verify_stream_host_active,
 };
 
 use super::api_pobox::DaemonApiPoboxSender;
@@ -95,6 +98,7 @@ use super::events::DaemonEvent;
 use super::ipc_win_frame::{splice_framed_pipe_and_stdio, splice_quic_and_framed_pipe};
 use super::resolver::{LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES, extract_recent_gossip_cbor};
 use super::runtime::DaemonInner;
+use super::stream_pool::PenStreamPool;
 
 /// Default filename for the dedicated host-only CLI ↔ daemon IPC socket (`<state_dir>/ipc.sock`).
 pub const IPC_SOCKET_FILE_NAME: &str = "ipc.sock";
@@ -376,108 +380,80 @@ pub enum DaemonIpcRequest {
     },
 }
 
-/// Single newline-delimited JSON response sent by `hogman daemon` over `ipc.sock`.
+/// Tagged payload for a successful `hogman daemon` control IPC response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DaemonIpcResponse {
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_tcp_addr: Option<SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_udp_addr: Option<SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_unix_path: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relayed: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub services: Option<Vec<StreamServiceListEntry>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connects: Option<Vec<ConnectListEntry>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DaemonIpcOk {
+    /// Empty acknowledgment (`stream_listen`, `reload_*`, `validate_pen_config`, `events`).
+    Ack,
+    /// Active `ALPN_STREAM` listeners returned by `stream_list`.
+    StreamList {
+        services: Vec<StreamServiceListEntry>,
+    },
+    /// Persistent and ephemeral connects returned by `list_connects`.
+    ConnectsList {
+        connects: Vec<ConnectListEntry>,
+    },
+    /// Bound `stream_dial` session metadata (stdio, TCP, UDP, TCP+UDP, or UDS).
+    StreamDial {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_tcp_addr: Option<SocketAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_udp_addr: Option<SocketAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_unix_path: Option<PathBuf>,
+        relayed: bool,
+    },
+}
+
+/// Single newline-delimited tagged JSON response sent by `hogman daemon` over `ipc.sock`.
+///
+/// Tagged by `status` (`"ok"` | `"err"`) while carrying `"ok": true|false` so both typed
+/// `hogman-daemon` IPC helpers and leaf `hogman-client-core` clients (`events`,
+/// `ephemeral_stream_*`, `app_msg_send`) share one uniform envelope without an Option-soup struct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DaemonIpcResponse {
+    Ok {
+        #[serde(default = "default_true")]
+        ok: bool,
+        payload: DaemonIpcOk,
+    },
+    Err {
+        #[serde(default)]
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        error: String,
+    },
 }
 
 impl DaemonIpcResponse {
-    fn ok_empty() -> Self {
-        Self {
-            ok: true,
-            code: None,
-            local_tcp_addr: None,
-            local_udp_addr: None,
-            local_unix_path: None,
-            relayed: None,
-            services: None,
-            connects: None,
-            error: None,
-        }
+    /// Constructs a successful tagged response carrying `payload`.
+    pub fn ok(payload: DaemonIpcOk) -> Self {
+        Self::Ok { ok: true, payload }
     }
 
-    /// Constructs a successful `stream_listen` response.
-    pub fn ok_listen() -> Self {
-        Self::ok_empty()
-    }
-
-    /// Constructs a successful `stream_list` response.
-    pub fn ok_stream_list(services: Vec<StreamServiceListEntry>) -> Self {
-        Self {
-            services: Some(services),
-            ..Self::ok_empty()
-        }
-    }
-
-    /// Constructs a successful `list_connects` response.
-    pub fn ok_connects_list(connects: Vec<ConnectListEntry>) -> Self {
-        Self {
-            connects: Some(connects),
-            ..Self::ok_empty()
-        }
-    }
-
-    /// Constructs a successful `reload_streams` / `reload_connects` response.
-    pub fn ok_reload() -> Self {
-        Self::ok_empty()
-    }
-
-    /// Constructs a successful `events` subscription ack (`{"ok":true}`).
-    pub fn ok_events() -> Self {
-        Self::ok_empty()
-    }
-
-    /// Constructs a successful `stream_dial` response (stdio, TCP, UDP, TCP+UDP, or UDS bind).
-    pub fn ok_stream_dial(
-        local_tcp_addr: Option<SocketAddr>,
-        local_udp_addr: Option<SocketAddr>,
-        local_unix_path: Option<PathBuf>,
-        relayed: bool,
-    ) -> Self {
-        Self {
-            local_tcp_addr,
-            local_udp_addr,
-            local_unix_path,
-            relayed: Some(relayed),
-            ..Self::ok_empty()
-        }
+    /// Constructs a successful empty-ack response.
+    pub fn ack() -> Self {
+        Self::ok(DaemonIpcOk::Ack)
     }
 
     /// Constructs a fail-closed error response.
     pub fn err(message: impl Into<String>) -> Self {
-        Self {
+        Self::Err {
             ok: false,
             code: None,
-            error: Some(message.into()),
-            ..Self::ok_empty()
+            error: message.into(),
         }
     }
 
     /// Constructs a fail-closed error response carrying a canonical machine-readable `code`.
     pub fn err_with_code(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
+        Self::Err {
             ok: false,
             code: Some(code.into()),
-            error: Some(message.into()),
-            ..Self::ok_empty()
+            error: message.into(),
         }
     }
 }
@@ -1809,7 +1785,7 @@ async fn handle_stream_list(
 
     let _ = write_json_line(
         &mut write_half,
-        &DaemonIpcResponse::ok_stream_list(entries),
+        &DaemonIpcResponse::ok(DaemonIpcOk::StreamList { services: entries }),
         IPC_CONNECT_TIMEOUT,
     )
     .await;
@@ -1877,7 +1853,7 @@ async fn handle_list_connects(
 
     let _ = write_json_line(
         &mut write_half,
-        &DaemonIpcResponse::ok_connects_list(entries),
+        &DaemonIpcResponse::ok(DaemonIpcOk::ConnectsList { connects: entries }),
         IPC_CONNECT_TIMEOUT,
     )
     .await;
@@ -1906,7 +1882,7 @@ async fn handle_reload_streams(
         Ok(()) => {
             let _ = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_reload(),
+                &DaemonIpcResponse::ack(),
                 IPC_CONNECT_TIMEOUT,
             )
             .await;
@@ -1950,7 +1926,7 @@ async fn handle_reload_connects(
         Ok(()) => {
             let _ = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_reload(),
+                &DaemonIpcResponse::ack(),
                 IPC_CONNECT_TIMEOUT,
             )
             .await;
@@ -1990,7 +1966,7 @@ async fn handle_validate_pen_config(
         Ok(()) => {
             let _ = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_reload(),
+                &DaemonIpcResponse::ack(),
                 IPC_CONNECT_TIMEOUT,
             )
             .await;
@@ -2024,7 +2000,7 @@ async fn handle_reload_pen_config(
         Ok(()) => {
             let _ = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_reload(),
+                &DaemonIpcResponse::ack(),
                 IPC_CONNECT_TIMEOUT,
             )
             .await;
@@ -2171,7 +2147,7 @@ async fn handle_stream_listen(
 
     if let Err(err) = write_json_line(
         &mut write_half,
-        &DaemonIpcResponse::ok_listen(),
+        &DaemonIpcResponse::ack(),
         IPC_CONNECT_TIMEOUT,
     )
     .await
@@ -2240,6 +2216,7 @@ async fn handle_stream_dial(
         pen_cancel,
         routes,
         mut routes_rx,
+        stream_pool,
         running_relays,
         route_direct_addrs,
         route_relays,
@@ -2295,6 +2272,7 @@ async fn handle_stream_dial(
             running.cancel.clone(),
             Arc::clone(&running.routes),
             running.routes_version.subscribe(),
+            Arc::clone(&running.stream_pool),
             running.allowed_relays.clone(),
             route_direct_addrs,
             route_relays,
@@ -2352,42 +2330,42 @@ async fn handle_stream_dial(
         return;
     }
 
-    // Build peer PeerEndpointAddr strictly from daemon-verified route tables & relays.
-    let mut peer_addr = PeerEndpointAddr::new(*validated.target_peer.as_bytes());
-    let mut seen_addrs: Vec<SocketAddr> = Vec::new();
-    for addr in route_direct_addrs.into_iter().chain(hint_direct_addrs) {
-        if !seen_addrs.contains(&addr) {
-            seen_addrs.push(addr);
-            peer_addr = peer_addr.with_direct_addr(addr);
-        }
-    }
-
-    let mut seen_relays = Vec::new();
-    for relay in route_relays
-        .into_iter()
-        .chain(running_relays)
-        .chain(rec.allowed_relay_urls)
-    {
-        if let Err(err) =
-            validate_control_plane_url("relay", &relay, inner.config.allow_insecure_http)
-        {
-            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-            return;
-        }
-        if !seen_relays.contains(&relay) {
-            seen_relays.push(relay.clone());
-            peer_addr = peer_addr.with_relay_url(relay);
-        }
-    }
-
-    let gossip = if route_gossip.is_empty() {
-        extract_recent_gossip_cbor(&state, MAX_DAEMON_GOSSIP_ENTRIES)
-    } else {
-        route_gossip
-    };
-
     // 2b. Unified Direct-Only UDP / TCP+UDP path over `ALPN_STREAM` (`StreamUdpTunnel`).
+    //     Preserved on its dedicated 1-connection-per-service path (never multiplexed onto
+    //     bulk TCP `PenStreamPool`, Wave 4A).
     if validated.proto.allows_udp() {
+        // Build peer PeerEndpointAddr strictly from daemon-verified route tables & relays.
+        let mut peer_addr = PeerEndpointAddr::new(*validated.target_peer.as_bytes());
+        let mut seen_addrs: Vec<SocketAddr> = Vec::new();
+        for addr in route_direct_addrs.into_iter().chain(hint_direct_addrs) {
+            if !seen_addrs.contains(&addr) {
+                seen_addrs.push(addr);
+                peer_addr = peer_addr.with_direct_addr(addr);
+            }
+        }
+        let mut seen_relays = Vec::new();
+        for relay in route_relays
+            .into_iter()
+            .chain(running_relays)
+            .chain(rec.allowed_relay_urls)
+        {
+            if let Err(err) =
+                validate_control_plane_url("relay", &relay, inner.config.allow_insecure_http)
+            {
+                send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                return;
+            }
+            if !seen_relays.contains(&relay) {
+                seen_relays.push(relay.clone());
+                peer_addr = peer_addr.with_relay_url(relay);
+            }
+        }
+        let gossip = if route_gossip.is_empty() {
+            extract_recent_gossip_cbor(&state, MAX_DAEMON_GOSSIP_ENTRIES)
+        } else {
+            route_gossip
+        };
+
         let Some(bind_addr) = validated.bind_tcp else {
             send_error_and_drain(
                 &mut write_half,
@@ -2526,7 +2504,12 @@ async fn handle_stream_dial(
 
         if let Err(err) = write_json_line(
             &mut write_half,
-            &DaemonIpcResponse::ok_stream_dial(local_tcp_addr, local_udp_addr, None, false),
+            &DaemonIpcResponse::ok(DaemonIpcOk::StreamDial {
+                local_tcp_addr,
+                local_udp_addr,
+                local_unix_path: None,
+                relayed: false,
+            }),
             IPC_CONNECT_TIMEOUT,
         )
         .await
@@ -2569,96 +2552,109 @@ async fn handle_stream_dial(
         return;
     }
 
-    let preamble = match build_stream_bind_preamble(&validated.service, &gossip) {
-        Ok(p) => p,
-        Err(err) => {
-            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-            return;
-        }
+    // 3. TCP `ALPN_STREAM` dial path backed by the pen's shared `PenStreamPool` +
+    //    `LocalBindForwarder`.
+    let dial_timeout = if validated.allow_relay {
+        STREAM_RELAYED_CONNECT_TIMEOUT
+    } else {
+        STREAM_DIRECT_BARRIER_TIMEOUT
     };
 
-    // 3. Open 1 dedicated ALPN_STREAM QUIC connection for this dial session.
-    let stream_conn = tokio::select! {
-        biased;
-        _ = daemon_cancel.cancelled() => {
-            send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
-            return;
-        }
-        _ = server_cancel.cancelled() => {
-            send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
-            return;
-        }
-        _ = pen_cancel.cancelled() => {
-            send_error_and_drain(&mut write_half, &mut reader, "pen stopped or revoked").await;
-            return;
-        }
-        _ = wait_for_client_disconnect(&mut reader) => {
-            return;
-        }
-        res = StreamClientConnection::connect(&endpoint, &peer_addr, validated.allow_relay) => {
-            match res {
-                Ok(c) => Arc::new(c),
-                Err(err) => {
-                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-                    return;
-                }
-            }
-        }
-    };
+    struct PoolBindOpener {
+        pool: Arc<PenStreamPool>,
+        peer_id: Ed25519PublicKey,
+        service: String,
+        allow_relay: bool,
+        http_mode: bool,
+        direct_hints: Vec<SocketAddr>,
+        timeout: Duration,
+    }
 
-    let relayed = stream_conn.is_relayed();
-    let direct_loss = stream_conn.direct_loss_token();
+    impl LocalStreamOpener for PoolBindOpener {
+        fn is_http_mode(&self) -> bool {
+            self.http_mode
+        }
 
-    match (validated.bind_tcp, validated.bind_unix) {
+        fn open_stream<'a>(&'a self, cancel: CancellationToken) -> LocalStreamOpenFuture<'a> {
+            Box::pin(async move {
+                let opened = self
+                    .pool
+                    .open_stream_typed(
+                        self.peer_id,
+                        self.service.clone(),
+                        self.allow_relay,
+                        self.timeout,
+                        self.direct_hints.clone(),
+                        cancel,
+                    )
+                    .await
+                    .ok()?;
+                Some(OpenedLocalForwardStream {
+                    send: opened.send,
+                    recv: opened.recv,
+                    cancel: opened.cancel,
+                    direct_loss_cancel: Some(opened.direct_loss_cancel),
+                    _guard: opened._guard,
+                })
+            })
+        }
+    }
+
+    match (validated.bind_tcp, validated.bind_unix.clone()) {
         // Mode A: Stdio raw-byte splice directly over `ipc.sock` (ZERO post-ack JSON frames!).
         (None, None) => {
-            let (send, recv) = tokio::select! {
+            let open_cancel = CancellationToken::new();
+            let opened = tokio::select! {
                 biased;
                 _ = daemon_cancel.cancelled() => {
-                    stream_conn.close(b"daemon shutting down");
+                    open_cancel.cancel();
                     send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
                     return;
                 }
                 _ = server_cancel.cancelled() => {
-                    stream_conn.close(b"daemon shutting down");
+                    open_cancel.cancel();
                     send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
                     return;
                 }
                 _ = pen_cancel.cancelled() => {
-                    stream_conn.close(b"pen stopped");
+                    open_cancel.cancel();
                     send_error_and_drain(&mut write_half, &mut reader, "pen stopped or revoked").await;
                     return;
                 }
-                _ = direct_loss.cancelled() => {
-                    stream_conn.close(b"direct path lost");
-                    send_error_and_drain(&mut write_half, &mut reader, "direct P2P path lost").await;
-                    return;
-                }
                 _ = wait_for_client_disconnect(&mut reader) => {
-                    stream_conn.close(b"client disconnected");
+                    open_cancel.cancel();
                     return;
                 }
-                res = stream_conn.open_bound_stream(&preamble) => {
-                    match res {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            stream_conn.close(b"stream bind failed");
-                            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-                            return;
-                        }
+                res = stream_pool.open_stream_typed(
+                    validated.target_peer,
+                    validated.service.clone(),
+                    validated.allow_relay,
+                    dial_timeout,
+                    hint_direct_addrs,
+                    open_cancel.clone(),
+                ) => match res {
+                    Ok(o) => o,
+                    Err(err) => {
+                        send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                        return;
                     }
                 }
             };
 
+            let relayed = opened.relayed;
             if let Err(err) = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_stream_dial(None, None, None, relayed),
+                &DaemonIpcResponse::ok(DaemonIpcOk::StreamDial {
+                    local_tcp_addr: None,
+                    local_udp_addr: None,
+                    local_unix_path: None,
+                    relayed,
+                }),
                 IPC_CONNECT_TIMEOUT,
             )
             .await
             {
                 debug!(%err, "failed writing stream_dial stdio ok response");
-                stream_conn.close(b"ipc write failed");
                 return;
             }
 
@@ -2688,9 +2684,8 @@ async fn handle_stream_dial(
             let monitor_daemon = daemon_cancel.clone();
             let monitor_server = server_cancel.clone();
             let monitor_pen = pen_cancel.clone();
-            let monitor_direct = direct_loss.clone();
-            let monitor_routes = Arc::clone(&routes);
-            let monitor_target = validated.target_peer;
+            let monitor_peer = opened.cancel.clone();
+            let monitor_direct = opened.direct_loss_cancel.clone();
             let monitor_task = tokio::spawn(async move {
                 tokio::select! {
                     biased;
@@ -2698,10 +2693,8 @@ async fn handle_stream_dial(
                     _ = monitor_daemon.cancelled() => monitor_cancel.cancel(),
                     _ = monitor_server.cancelled() => monitor_cancel.cancel(),
                     _ = monitor_pen.cancelled() => monitor_cancel.cancel(),
+                    _ = monitor_peer.cancelled() => monitor_cancel.cancel(),
                     _ = monitor_direct.cancelled() => monitor_cancel.cancel(),
-                    _ = wait_for_host_inactive_in_routes(&mut routes_rx, &monitor_routes, monitor_target) => {
-                        monitor_cancel.cancel();
-                    }
                 }
             });
 
@@ -2709,16 +2702,31 @@ async fn handle_stream_dial(
             // - Unix: raw byte splice over UnixStream (kernel half-close).
             // - Windows: strict 5-byte DATA/WRITE_EOF framing over Named Pipe (emulates half-close).
             let raw_read = reader.into_inner();
+            let _pool_guard = opened._guard;
             #[cfg(unix)]
-            splice_quic_and_stream(send, recv, raw_read, write_half, Vec::new(), splice_cancel)
-                .await;
+            splice_quic_and_stream(
+                opened.send,
+                opened.recv,
+                raw_read,
+                write_half,
+                Vec::new(),
+                splice_cancel,
+            )
+            .await;
             #[cfg(windows)]
-            splice_quic_and_framed_pipe(send, recv, raw_read, write_half, splice_cancel).await;
+            splice_quic_and_framed_pipe(
+                opened.send,
+                opened.recv,
+                raw_read,
+                write_half,
+                splice_cancel,
+            )
+            .await;
             monitor_task.abort();
-            stream_conn.close(b"stdio stream ended");
         }
 
-        // Mode B/C: Hardened loopback TCP forwarder (raw HTTP-prefix guard OR explicit HTTP mode).
+        // Mode B/C & Mode D: Hardened loopback TCP or Unix socket forwarder backed by
+        // `PenStreamPool` + `LocalBindForwarder`.
         (Some(bind_addr), None) => {
             if bind_addr.port() != 0 {
                 let canonical = SocketAddr::new(unmap_ip(bind_addr.ip()), bind_addr.port());
@@ -2728,7 +2736,6 @@ async fn handle_stream_dial(
                     .expect("claimed_connect_tcp_binds lock poisoned")
                     .contains(&canonical);
                 if collides {
-                    stream_conn.close(b"tcp bind target already claimed");
                     send_error_and_drain(
                         &mut write_half,
                         &mut reader,
@@ -2740,6 +2747,22 @@ async fn handle_stream_dial(
                     return;
                 }
             }
+            let Some(relayed) = ensure_pooled_connect_or_reply_err(
+                &stream_pool,
+                &validated,
+                dial_timeout,
+                &hint_direct_addrs,
+                &daemon_cancel,
+                &server_cancel,
+                &pen_cancel,
+                &mut reader,
+                &mut write_half,
+            )
+            .await
+            else {
+                return;
+            };
+
             let advisory_port = validated.advisory_default_port.filter(|&p| {
                 let candidate = SocketAddr::new(unmap_ip(bind_addr.ip()), p);
                 !inner
@@ -2748,13 +2771,21 @@ async fn handle_stream_dial(
                     .expect("claimed_connect_tcp_binds lock poisoned")
                     .contains(&candidate)
             });
+            let opener: Arc<dyn LocalStreamOpener> = Arc::new(PoolBindOpener {
+                pool: Arc::clone(&stream_pool),
+                peer_id: validated.target_peer,
+                service: validated.service.clone(),
+                allow_relay: validated.allow_relay,
+                http_mode: validated.http_mode,
+                direct_hints: hint_direct_addrs,
+                timeout: dial_timeout,
+            });
             let mut ports_guard = ForbiddenPortsGuard::new(Arc::clone(&inner));
-            let forwarder = match StreamLocalForwarder::start_tcp_with_advisory(
+            let forwarder = match LocalBindForwarder::start_tcp(
                 bind_addr,
                 advisory_port,
-                validated.http_mode,
-                Arc::clone(&stream_conn),
-                preamble,
+                opener,
+                Some(pen_cancel.clone()),
                 |bound| {
                     ports_guard.register(bound.port());
                 },
@@ -2763,7 +2794,6 @@ async fn handle_stream_dial(
             {
                 Ok(f) => f,
                 Err(err) => {
-                    stream_conn.close(b"local TCP bind failed");
                     send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
                     return;
                 }
@@ -2785,14 +2815,18 @@ async fn handle_stream_dial(
 
             if let Err(err) = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_stream_dial(Some(local_tcp_addr), None, None, relayed),
+                &DaemonIpcResponse::ok(DaemonIpcOk::StreamDial {
+                    local_tcp_addr: Some(local_tcp_addr),
+                    local_udp_addr: None,
+                    local_unix_path: None,
+                    relayed,
+                }),
                 IPC_CONNECT_TIMEOUT,
             )
             .await
             {
                 debug!(%err, "failed writing stream_dial TCP ok response");
                 forwarder.shutdown().await;
-                stream_conn.close(b"ipc write failed");
                 drop(ports_guard);
                 return;
             }
@@ -2806,27 +2840,18 @@ async fn handle_stream_dial(
                 "started daemon-coordinated ALPN_STREAM loopback TCP forwarder"
             );
 
-            let close_reason: Option<&'static str> = tokio::select! {
-                biased;
-                _ = daemon_cancel.cancelled() => Some("daemon shutting down"),
-                _ = server_cancel.cancelled() => Some("daemon shutting down"),
-                _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
-                _ = direct_loss.cancelled() => Some("direct P2P path lost"),
-                _ = stream_conn.connection().closed() => Some("stream connection closed"),
-                _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.target_peer) => {
-                    Some("remote stream host is no longer an active server")
-                }
-                _ = wait_for_client_disconnect(&mut reader) => None,
-            };
-
-            if let Some(reason) = close_reason {
-                let notice = DaemonIpcNotice::closed(reason);
-                let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
-                let _ = write_half.shutdown().await;
-            }
-
-            forwarder.shutdown().await;
-            stream_conn.close(b"tcp forwarder ended");
+            wait_and_close_bind_tether(
+                forwarder,
+                &daemon_cancel,
+                &server_cancel,
+                &pen_cancel,
+                &mut routes_rx,
+                &routes,
+                validated.target_peer,
+                &mut reader,
+                &mut write_half,
+            )
+            .await;
             drop(ports_guard);
         }
 
@@ -2834,7 +2859,6 @@ async fn handle_stream_dial(
         #[cfg(unix)]
         (None, Some(bind_path)) => {
             if let Err(err) = inner.dial_guard.check_unix_socket_path_static(&bind_path) {
-                stream_conn.close(b"local Unix bind rejected by DialGuard");
                 send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
                 return;
             }
@@ -2844,21 +2868,44 @@ async fn handle_stream_dial(
             {
                 Ok(g) => g,
                 Err(err) => {
-                    stream_conn.close(b"local Unix bind target already claimed");
                     send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
                     return;
                 }
             };
-            let forwarder = match StreamLocalForwarder::start_unix_pre_registered(
+            let Some(relayed) = ensure_pooled_connect_or_reply_err(
+                &stream_pool,
+                &validated,
+                dial_timeout,
+                &hint_direct_addrs,
+                &daemon_cancel,
+                &server_cancel,
+                &pen_cancel,
+                &mut reader,
+                &mut write_half,
+            )
+            .await
+            else {
+                return;
+            };
+
+            let opener: Arc<dyn LocalStreamOpener> = Arc::new(PoolBindOpener {
+                pool: Arc::clone(&stream_pool),
+                peer_id: validated.target_peer,
+                service: validated.service.clone(),
+                allow_relay: validated.allow_relay,
+                http_mode: validated.http_mode,
+                direct_hints: hint_direct_addrs,
+                timeout: dial_timeout,
+            });
+            let forwarder = match LocalBindForwarder::start_unix(
                 &bind_path,
                 &inner.dial_guard,
-                validated.http_mode,
-                Arc::clone(&stream_conn),
-                preamble,
+                true,
+                opener,
+                Some(pen_cancel.clone()),
             ) {
                 Ok(f) => f,
                 Err(err) => {
-                    stream_conn.close(b"local Unix bind failed");
                     send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
                     return;
                 }
@@ -2883,19 +2930,18 @@ async fn handle_stream_dial(
 
             if let Err(err) = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_stream_dial(
-                    None,
-                    None,
-                    Some(local_unix_path.clone()),
+                &DaemonIpcResponse::ok(DaemonIpcOk::StreamDial {
+                    local_tcp_addr: None,
+                    local_udp_addr: None,
+                    local_unix_path: Some(local_unix_path.clone()),
                     relayed,
-                ),
+                }),
                 IPC_CONNECT_TIMEOUT,
             )
             .await
             {
                 debug!(%err, "failed writing stream_dial Unix ok response");
                 forwarder.shutdown().await;
-                stream_conn.close(b"ipc write failed");
                 return;
             }
 
@@ -2908,31 +2954,21 @@ async fn handle_stream_dial(
                 "started daemon-coordinated ALPN_STREAM Unix socket forwarder"
             );
 
-            let close_reason: Option<&'static str> = tokio::select! {
-                biased;
-                _ = daemon_cancel.cancelled() => Some("daemon shutting down"),
-                _ = server_cancel.cancelled() => Some("daemon shutting down"),
-                _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
-                _ = direct_loss.cancelled() => Some("direct P2P path lost"),
-                _ = stream_conn.connection().closed() => Some("stream connection closed"),
-                _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.target_peer) => {
-                    Some("remote stream host is no longer an active server")
-                }
-                _ = wait_for_client_disconnect(&mut reader) => None,
-            };
-
-            if let Some(reason) = close_reason {
-                let notice = DaemonIpcNotice::closed(reason);
-                let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
-                let _ = write_half.shutdown().await;
-            }
-
-            forwarder.shutdown().await;
-            stream_conn.close(b"unix forwarder ended");
+            wait_and_close_bind_tether(
+                forwarder,
+                &daemon_cancel,
+                &server_cancel,
+                &pen_cancel,
+                &mut routes_rx,
+                &routes,
+                validated.target_peer,
+                &mut reader,
+                &mut write_half,
+            )
+            .await;
         }
         #[cfg(not(unix))]
         (None, Some(_)) => {
-            stream_conn.close(b"local Unix bind unsupported");
             send_error_and_drain(
                 &mut write_half,
                 &mut reader,
@@ -2942,7 +2978,6 @@ async fn handle_stream_dial(
         }
 
         (Some(_), Some(_)) => {
-            stream_conn.close(b"invalid bind");
             send_error_and_drain(
                 &mut write_half,
                 &mut reader,
@@ -2951,6 +2986,89 @@ async fn handle_stream_dial(
             .await;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_pooled_connect_or_reply_err(
+    stream_pool: &Arc<PenStreamPool>,
+    validated: &ValidatedStreamDialRequest,
+    dial_timeout: Duration,
+    hint_direct_addrs: &[SocketAddr],
+    daemon_cancel: &CancellationToken,
+    server_cancel: &CancellationToken,
+    pen_cancel: &CancellationToken,
+    reader: &mut BufReader<IpcReadHalf>,
+    write_half: &mut IpcWriteHalf,
+) -> Option<bool> {
+    let connect_cancel = CancellationToken::new();
+    tokio::select! {
+        biased;
+        _ = daemon_cancel.cancelled() => {
+            connect_cancel.cancel();
+            send_error_and_drain(write_half, reader, "hogman daemon is shutting down").await;
+            None
+        }
+        _ = server_cancel.cancelled() => {
+            connect_cancel.cancel();
+            send_error_and_drain(write_half, reader, "hogman daemon is shutting down").await;
+            None
+        }
+        _ = pen_cancel.cancelled() => {
+            connect_cancel.cancel();
+            send_error_and_drain(write_half, reader, "pen stopped or revoked").await;
+            None
+        }
+        _ = wait_for_client_disconnect(reader) => {
+            connect_cancel.cancel();
+            None
+        }
+        res = stream_pool.ensure_connected(
+            validated.target_peer,
+            validated.service.clone(),
+            validated.allow_relay,
+            dial_timeout,
+            hint_direct_addrs.to_vec(),
+            connect_cancel.clone(),
+        ) => match res {
+            Ok(relayed) => Some(relayed),
+            Err(err) => {
+                send_error_and_drain(write_half, reader, &err.to_string()).await;
+                None
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_and_close_bind_tether(
+    forwarder: LocalBindForwarder,
+    daemon_cancel: &CancellationToken,
+    server_cancel: &CancellationToken,
+    pen_cancel: &CancellationToken,
+    routes_rx: &mut watch::Receiver<u64>,
+    routes: &Arc<RwLock<LivePenRouteTable>>,
+    target_peer: Ed25519PublicKey,
+    reader: &mut BufReader<IpcReadHalf>,
+    write_half: &mut IpcWriteHalf,
+) {
+    let close_reason: Option<&'static str> = tokio::select! {
+        biased;
+        _ = daemon_cancel.cancelled() => Some("daemon shutting down"),
+        _ = server_cancel.cancelled() => Some("daemon shutting down"),
+        _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
+        _ = wait_for_host_inactive_in_routes(routes_rx, routes, target_peer) => {
+            Some("remote stream host is no longer an active server")
+        }
+        _ = wait_for_client_disconnect(reader) => None,
+    };
+
+    if let Some(reason) = close_reason {
+        let notice = DaemonIpcNotice::closed(reason);
+        let _ = write_json_line(write_half, &notice, Duration::from_secs(1)).await;
+        let _ = write_half.shutdown().await;
+    }
+
+    forwarder.shutdown().await;
 }
 
 async fn handle_events(
@@ -3053,7 +3171,7 @@ async fn handle_events(
 
     if let Err(err) = write_json_line(
         &mut write_half,
-        &DaemonIpcResponse::ok_events(),
+        &DaemonIpcResponse::ack(),
         IPC_CONNECT_TIMEOUT,
     )
     .await
@@ -3907,10 +4025,19 @@ async fn read_ipc_close_notice(
     }
 }
 
-async fn send_ipc_request_and_read_response(
+/// Generic local daemon IPC call helper: authenticates and connects to `socket_path`
+/// (`ipc.sock` on Unix, `hogman-win-proc` authenticated named pipe on Windows), sends one
+/// bounded [`DaemonIpcRequest`], parses the tagged [`DaemonIpcResponse`], and passes
+/// `(DaemonIpcOk, reader, write_half)` to `decode` on success.
+async fn ipc_call<T>(
     socket_path: &Path,
     request: &DaemonIpcRequest,
-) -> Result<(DaemonIpcResponse, BufReader<IpcReadHalf>, IpcWriteHalf), DaemonIpcError> {
+    decode: impl FnOnce(
+        DaemonIpcOk,
+        BufReader<IpcReadHalf>,
+        IpcWriteHalf,
+    ) -> Result<T, DaemonIpcError>,
+) -> Result<T, DaemonIpcError> {
     #[cfg(unix)]
     let stream = {
         let expected_uid = verify_unix_socket_ownership(socket_path)
@@ -3980,14 +4107,27 @@ async fn send_ipc_request_and_read_response(
     let resp: DaemonIpcResponse = serde_json::from_slice(&resp_bytes)
         .map_err(|err| DaemonIpcError::LocalIpc(format!("invalid daemon IPC response JSON: {err}")))?;
 
-    if !resp.ok {
-        return Err(DaemonIpcError::DaemonRejected(
-            resp.error
-                .unwrap_or_else(|| "daemon rejected IPC request".to_owned()),
-        ));
+    match resp {
+        DaemonIpcResponse::Ok { payload, .. } => decode(payload, reader, write_half),
+        DaemonIpcResponse::Err { error, .. } => Err(DaemonIpcError::DaemonRejected(error)),
     }
+}
 
-    Ok((resp, reader, write_half))
+fn unexpected_ipc_payload(expected: &str, got: &DaemonIpcOk) -> DaemonIpcError {
+    DaemonIpcError::LocalIpc(format!(
+        "unexpected daemon IPC response payload for {expected}: {got:?}"
+    ))
+}
+
+async fn ipc_call_ack(
+    socket_path: &Path,
+    request: &DaemonIpcRequest,
+) -> Result<(), DaemonIpcError> {
+    ipc_call(socket_path, request, |ok, _, _| match ok {
+        DaemonIpcOk::Ack => Ok(()),
+        other => Err(unexpected_ipc_payload("ack", &other)),
+    })
+    .await
 }
 
 /// Live client-side tether returned by [`connect_stream_listen_via_daemon_ipc`].
@@ -4027,12 +4167,14 @@ pub async fn connect_stream_listen_via_daemon_ipc(
             "expected DaemonIpcRequest::StreamListen".to_owned(),
         ));
     }
-    let (_resp, reader, write_half) =
-        send_ipc_request_and_read_response(socket_path, request).await?;
-    Ok(DaemonStreamListenSession {
-        reader,
-        _write_half: write_half,
+    ipc_call(socket_path, request, |ok, reader, write_half| match ok {
+        DaemonIpcOk::Ack => Ok(DaemonStreamListenSession {
+            reader,
+            _write_half: write_half,
+        }),
+        other => Err(unexpected_ipc_payload("stream_listen", &other)),
     })
+    .await
 }
 
 /// Queries active registered `ALPN_STREAM` services from `hogman daemon` over `ipc.sock`.
@@ -4040,10 +4182,15 @@ pub async fn list_stream_services_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
 ) -> Result<Vec<StreamServiceListEntry>, DaemonIpcError> {
-    let req = DaemonIpcRequest::StreamList { group_id_hex };
-    let (resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(resp.services.unwrap_or_default())
+    ipc_call(
+        socket_path,
+        &DaemonIpcRequest::StreamList { group_id_hex },
+        |ok, _, _| match ok {
+            DaemonIpcOk::StreamList { services } => Ok(services),
+            other => Err(unexpected_ipc_payload("stream_list", &other)),
+        },
+    )
+    .await
 }
 
 /// Queries persistent and live daemon-proxied ephemeral connects over `ipc.sock`.
@@ -4051,10 +4198,15 @@ pub async fn list_connects_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
 ) -> Result<Vec<ConnectListEntry>, DaemonIpcError> {
-    let req = DaemonIpcRequest::ListConnects { group_id_hex };
-    let (resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(resp.connects.unwrap_or_default())
+    ipc_call(
+        socket_path,
+        &DaemonIpcRequest::ListConnects { group_id_hex },
+        |ok, _, _| match ok {
+            DaemonIpcOk::ConnectsList { connects } => Ok(connects),
+            other => Err(unexpected_ipc_payload("list_connects", &other)),
+        },
+    )
+    .await
 }
 
 /// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/streams.json`.
@@ -4062,10 +4214,7 @@ pub async fn reload_streams_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
 ) -> Result<(), DaemonIpcError> {
-    let req = DaemonIpcRequest::ReloadStreams { group_id_hex };
-    let (_resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(())
+    ipc_call_ack(socket_path, &DaemonIpcRequest::ReloadStreams { group_id_hex }).await
 }
 
 /// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/connects.json`.
@@ -4073,10 +4222,7 @@ pub async fn reload_connects_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
 ) -> Result<(), DaemonIpcError> {
-    let req = DaemonIpcRequest::ReloadConnects { group_id_hex };
-    let (_resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(())
+    ipc_call_ack(socket_path, &DaemonIpcRequest::ReloadConnects { group_id_hex }).await
 }
 
 /// Validates a candidate pen configuration (`shares`, `streams`, `connects`) read-only against the
@@ -4089,15 +4235,16 @@ pub async fn validate_pen_config_via_daemon_ipc(
     streams: Vec<LocalStreamSpec>,
     connects: Vec<LocalConnectSpec>,
 ) -> Result<(), DaemonIpcError> {
-    let req = DaemonIpcRequest::ValidatePenConfig {
-        group_id_hex,
-        shares,
-        streams,
-        connects,
-    };
-    let (_resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(())
+    ipc_call_ack(
+        socket_path,
+        &DaemonIpcRequest::ValidatePenConfig {
+            group_id_hex,
+            shares,
+            streams,
+            connects,
+        },
+    )
+    .await
 }
 
 /// Requests `hogman daemon` to validate and atomically reconcile `<state_dir>/pens/<gid>/`
@@ -4106,16 +4253,13 @@ pub async fn reload_pen_config_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
 ) -> Result<(), DaemonIpcError> {
-    let req = DaemonIpcRequest::ReloadPenConfig { group_id_hex };
-    let (_resp, _reader, _write_half) =
-        send_ipc_request_and_read_response(socket_path, &req).await?;
-    Ok(())
+    ipc_call_ack(socket_path, &DaemonIpcRequest::ReloadPenConfig { group_id_hex }).await
 }
 
 /// Live raw stdio `ALPN_STREAM` session over `ipc.sock` returned by
 /// [`connect_stream_dial_stdio_via_daemon_ipc`].
 ///
-/// Captures any remote bytes already buffered inside `BufReader` behind `{"ok":true,...}\n`
+/// Captures any remote bytes already buffered inside `BufReader` behind the JSON ack line
 /// so immediate remote banners (such as `SSH-2.0-...`) are NEVER lost!
 pub struct DaemonStreamStdioSession {
     relayed: bool,
@@ -4204,18 +4348,22 @@ pub async fn connect_stream_dial_stdio_via_daemon_ipc(
                 .to_owned(),
         ));
     }
-    let (resp, reader, write_half) =
-        send_ipc_request_and_read_response(socket_path, request).await?;
-    // CRITICAL: Capture any bytes already read into BufReader behind `{"ok":true,...}\n`
-    // BEFORE calling `reader.into_inner()` so immediate server banners are NEVER lost!
-    let buffered_prefix = reader.buffer().to_vec();
-    let read_half = reader.into_inner();
-    Ok(DaemonStreamStdioSession {
-        relayed: resp.relayed.unwrap_or(false),
-        buffered_prefix,
-        read_half,
-        write_half,
+    ipc_call(socket_path, request, |ok, reader, write_half| match ok {
+        DaemonIpcOk::StreamDial { relayed, .. } => {
+            // CRITICAL: Capture any bytes already read into BufReader behind the ack line
+            // BEFORE calling `reader.into_inner()` so immediate server banners are NEVER lost!
+            let buffered_prefix = reader.buffer().to_vec();
+            let read_half = reader.into_inner();
+            Ok(DaemonStreamStdioSession {
+                relayed,
+                buffered_prefix,
+                read_half,
+                write_half,
+            })
+        }
+        other => Err(unexpected_ipc_payload("stream_dial stdio", &other)),
     })
+    .await
 }
 
 /// Live `--bind` (loopback TCP, UDP, TCP+UDP, or Unix socket) `ALPN_STREAM` session tether over `ipc.sock`.
@@ -4282,49 +4430,59 @@ pub async fn connect_stream_dial_bind_via_daemon_ipc(
             "connect_stream_dial_bind_via_daemon_ipc requires bind_tcp or bind_unix".to_owned(),
         ));
     }
-    let (resp, reader, write_half) =
-        send_ipc_request_and_read_response(socket_path, request).await?;
-
-    if let Some(tcp) = resp.local_tcp_addr
-        && !tcp.ip().is_loopback()
-    {
-        return Err(DaemonIpcError::LocalIpc(format!(
-            "daemon returned non-loopback TCP stream bind address {tcp}"
-        )));
-    }
-    if let Some(udp) = resp.local_udp_addr
-        && !udp.ip().is_loopback()
-    {
-        return Err(DaemonIpcError::LocalIpc(format!(
-            "daemon returned non-loopback UDP stream bind address {udp}"
-        )));
-    }
-    if bind_tcp.is_some() {
-        if proto.allows_tcp() && resp.local_tcp_addr.is_none() {
-            return Err(DaemonIpcError::LocalIpc(
-                "daemon IPC response missing local_tcp_addr for TCP stream forwarder".to_owned(),
-            ));
+    ipc_call(socket_path, request, |ok, reader, write_half| match ok {
+        DaemonIpcOk::StreamDial {
+            local_tcp_addr,
+            local_udp_addr,
+            local_unix_path,
+            relayed,
+        } => {
+            if let Some(tcp) = local_tcp_addr
+                && !tcp.ip().is_loopback()
+            {
+                return Err(DaemonIpcError::LocalIpc(format!(
+                    "daemon returned non-loopback TCP stream bind address {tcp}"
+                )));
+            }
+            if let Some(udp) = local_udp_addr
+                && !udp.ip().is_loopback()
+            {
+                return Err(DaemonIpcError::LocalIpc(format!(
+                    "daemon returned non-loopback UDP stream bind address {udp}"
+                )));
+            }
+            if bind_tcp.is_some() {
+                if proto.allows_tcp() && local_tcp_addr.is_none() {
+                    return Err(DaemonIpcError::LocalIpc(
+                        "daemon IPC response missing local_tcp_addr for TCP stream forwarder"
+                            .to_owned(),
+                    ));
+                }
+                if proto.allows_udp() && local_udp_addr.is_none() {
+                    return Err(DaemonIpcError::LocalIpc(
+                        "daemon IPC response missing local_udp_addr for UDP stream forwarder"
+                            .to_owned(),
+                    ));
+                }
+            }
+            if bind_unix.is_some() && local_unix_path.is_none() {
+                return Err(DaemonIpcError::LocalIpc(
+                    "daemon IPC response missing local_unix_path for Unix stream forwarder"
+                        .to_owned(),
+                ));
+            }
+            Ok(DaemonStreamBindSession {
+                local_tcp_addr,
+                local_udp_addr,
+                local_unix_path,
+                relayed,
+                reader,
+                _write_half: write_half,
+            })
         }
-        if proto.allows_udp() && resp.local_udp_addr.is_none() {
-            return Err(DaemonIpcError::LocalIpc(
-                "daemon IPC response missing local_udp_addr for UDP stream forwarder".to_owned(),
-            ));
-        }
-    }
-    if bind_unix.is_some() && resp.local_unix_path.is_none() {
-        return Err(DaemonIpcError::LocalIpc(
-            "daemon IPC response missing local_unix_path for Unix stream forwarder".to_owned(),
-        ));
-    }
-
-    Ok(DaemonStreamBindSession {
-        local_tcp_addr: resp.local_tcp_addr,
-        local_udp_addr: resp.local_udp_addr,
-        local_unix_path: resp.local_unix_path,
-        relayed: resp.relayed.unwrap_or(false),
-        reader,
-        _write_half: write_half,
+        other => Err(unexpected_ipc_payload("stream_dial bind", &other)),
     })
+    .await
 }
 
 /// Live client-side NDJSON stream subscribed to `hogman daemon`'s in-memory event bus over
@@ -4402,12 +4560,14 @@ pub async fn subscribe_events_via_daemon_ipc(
         pen_slug: None,
         consumer,
     };
-    let (_resp, reader, write_half) =
-        send_ipc_request_and_read_response(ipc_socket_path, &req).await?;
-    Ok(DaemonEventsIpcStream {
-        reader,
-        _write_half: write_half,
+    ipc_call(ipc_socket_path, &req, |ok, reader, write_half| match ok {
+        DaemonIpcOk::Ack => Ok(DaemonEventsIpcStream {
+            reader,
+            _write_half: write_half,
+        }),
+        other => Err(unexpected_ipc_payload("events", &other)),
     })
+    .await
 }
 
 #[cfg(test)]
@@ -4480,6 +4640,37 @@ mod tests {
             )
             .is_err(),
             "unknown consumer must fail closed"
+        );
+
+        // Tagged DaemonIpcResponse roundtrip + fail-closed unknown fields + `ok` compatibility.
+        for resp in [
+            DaemonIpcResponse::ack(),
+            DaemonIpcResponse::ok(DaemonIpcOk::StreamDial {
+                local_tcp_addr: Some("127.0.0.1:9000".parse().unwrap()),
+                local_udp_addr: None,
+                local_unix_path: None,
+                relayed: false,
+            }),
+            DaemonIpcResponse::err("denied"),
+            DaemonIpcResponse::err_with_code("unavailable", "busy"),
+        ] {
+            let encoded = serde_json::to_string(&resp).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DaemonIpcResponse>(&encoded).unwrap(),
+                resp
+            );
+            let val: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(
+                val["ok"].as_bool(),
+                Some(matches!(resp, DaemonIpcResponse::Ok { .. }))
+            );
+        }
+        assert!(
+            serde_json::from_str::<DaemonIpcResponse>(
+                r#"{"status":"ok","ok":true,"payload":{"kind":"ack"},"extra":1}"#
+            )
+            .is_err(),
+            "unknown field in DaemonIpcResponse must fail closed"
         );
     }
 

@@ -9,9 +9,7 @@
 
 use hogman_api_server::{api_dial, api_listen, api_server, developer_api_config, events};
 
-mod api_dial_adapter;
 mod api_pobox;
-mod autorenew;
 mod connects;
 mod ephemeral_stream;
 mod hosting;
@@ -24,6 +22,7 @@ mod resolver;
 mod revocation;
 mod runtime;
 mod snapshots;
+mod stream_pool;
 mod sync_loop;
 
 #[cfg(test)]
@@ -63,22 +62,17 @@ pub use ephemeral_stream::{
     MAX_CONCURRENT_EPHEMERAL_CONNS_PER_PEER, MAX_EPHEMERAL_LISTENERS_GLOBAL,
     MAX_EPHEMERAL_LISTENERS_PER_PEN,
 };
-pub use api_dial_adapter::{
+pub use stream_pool::{
     API_DIAL_IDLE_CONN_CLOSE_AFTER, API_DIAL_NEGATIVE_BACKOFF_INITIAL_MS,
     API_DIAL_NEGATIVE_BACKOFF_MAX_MS, API_DIAL_PEER_CONNECT_BURST,
-    API_DIAL_PEER_CONNECT_REFILL_PER_SEC, MAX_API_DIAL_CACHED_CONNS_PER_PEN,
-    MAX_API_DIAL_CONNECT_WAITERS_PER_PEER,
+    API_DIAL_PEER_CONNECT_REFILL_PER_SEC, CONNECT_SLEEP_WAKE_JUMP_THRESHOLD,
+    MAX_API_DIAL_CACHED_CONNS_PER_PEN, MAX_API_DIAL_CONNECT_WAITERS_PER_PEER, SleepWakeDetector,
 };
 pub use api_server::{
     API_HEADER_READ_TIMEOUT, API_POST_RATE_LIMIT_PER_MIN, API_READ_RATE_LIMIT_PER_MIN,
     API_SOCKET_DIR_NAME, API_SOCKET_FILE_NAME, ApiServerLimits, MAX_API_CONCURRENT_CONNS,
     MAX_API_EVENT_STREAMS, MAX_API_POST_MESSAGE_BODY_BYTES, MAX_API_POST_SHOUT_BODY_BYTES,
     default_api_socket_dir, default_api_socket_path, verify_api_peer_uid,
-};
-pub use autorenew::{
-    AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,
-    EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS, EXPIRING_GRANT_WARN_THRESHOLD_SECS,
-    ExpiringCertGrantInfo, collect_expiring_cert_grants, run_autorenew_pass_for_pen,
 };
 pub use developer_api_config::{
     DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_DIAL_SERVICES, MAX_ALLOWED_PENS,
@@ -87,26 +81,26 @@ pub use developer_api_config::{
 };
 pub use connects::{
     CONNECT_BACKOFF_INITIAL, CONNECT_BACKOFF_MAX, CONNECT_BIND_ERROR_RETRY_INTERVAL,
-    CONNECT_IDLE_CONN_CLOSE_AFTER, CONNECT_SLEEP_WAKE_JUMP_THRESHOLD,
-    CONNECT_STATE_MIN_EMIT_INTERVAL, ConnectBindTarget, ConnectEventDamper, ConnectListEntry,
-    EphemeralConnectEntry, LOCAL_CONNECTS_FILE_VERSION, LocalConnectSpec, LocalConnectsFile,
-    MAX_LOCAL_CONNECTS_FILE_BYTES, MAX_PERSISTENT_CONNECTS_PER_PEN, MAX_PERSISTENT_CONNECTS_TOTAL,
-    SleepWakeDetector, ValidatedConnectSpec, default_connects_file_path,
+    CONNECT_IDLE_CONN_CLOSE_AFTER, CONNECT_STATE_MIN_EMIT_INTERVAL, ConnectBindTarget,
+    ConnectEventDamper, ConnectListEntry, EphemeralConnectEntry, LOCAL_CONNECTS_FILE_VERSION,
+    LocalConnectSpec, LocalConnectsFile, MAX_LOCAL_CONNECTS_FILE_BYTES,
+    MAX_PERSISTENT_CONNECTS_PER_PEN, MAX_PERSISTENT_CONNECTS_TOTAL, ValidatedConnectSpec,
+    default_connects_file_path,
 };
 pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_directory_etag};
 pub use ipc::{
-    DaemonEventsIpcStream, DaemonIpcError, DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse,
-    DaemonStreamBindSession, DaemonStreamListenSession, DaemonStreamStdioSession, EventsConsumer,
-    IPC_SOCKET_FILE_NAME, MAX_CONCURRENT_DAEMON_STREAM_DIALS,
-    MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
-    MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_CONCURRENT_TUI_EVENT_STREAMS, MAX_IPC_REQUEST_BYTES,
-    MAX_STREAM_LISTEN_ALLOWED_PEERS, StreamServiceListEntry,
-    connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
-    connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
-    list_connects_via_daemon_ipc, list_stream_services_via_daemon_ipc,
-    reload_connects_via_daemon_ipc, reload_pen_config_via_daemon_ipc,
-    reload_streams_via_daemon_ipc, subscribe_events_via_daemon_ipc,
-    validate_pen_config_via_daemon_ipc,
+    DaemonEventsIpcStream, DaemonIpcError, DaemonIpcNotice, DaemonIpcOk, DaemonIpcRequest,
+    DaemonIpcResponse, DaemonStreamBindSession, DaemonStreamListenSession,
+    DaemonStreamStdioSession, EventsConsumer, IPC_SOCKET_FILE_NAME,
+    MAX_CONCURRENT_DAEMON_STREAM_DIALS, MAX_CONCURRENT_DAEMON_STREAM_LISTENERS,
+    MAX_CONCURRENT_EVENTS_CLI_STREAMS, MAX_CONCURRENT_INBOX_WATCH_STREAMS,
+    MAX_CONCURRENT_TUI_EVENT_STREAMS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
+    StreamServiceListEntry, connect_stream_dial_bind_via_daemon_ipc,
+    connect_stream_dial_stdio_via_daemon_ipc, connect_stream_listen_via_daemon_ipc,
+    default_ipc_socket_path, is_ipc_endpoint_present, list_connects_via_daemon_ipc,
+    list_stream_services_via_daemon_ipc, reload_connects_via_daemon_ipc,
+    reload_pen_config_via_daemon_ipc, reload_streams_via_daemon_ipc,
+    subscribe_events_via_daemon_ipc, validate_pen_config_via_daemon_ipc,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use inbound_router::{
@@ -124,16 +118,15 @@ pub use resolver::{
 pub use revocation::{DEFAULT_DENY_RECHECK_COOLDOWN, Layer0RevocationVerifier};
 pub use runtime::DaemonRuntime;
 pub use snapshots::{
-    AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminEnvelopeView, AdminExpiringGrantView,
-    AdminMemberView, AdminPenView, AdminPendingNoticeView, AdminShareView,
-    build_admin_dashboard_snapshot, build_native_host_snapshot,
+    AdminDashboardSnapshot, AdminEnvelopeView, AdminExpiringGrantView, AdminMemberView,
+    AdminPenView, AdminPendingNoticeView, AdminShareView, build_admin_dashboard_snapshot,
+    build_native_host_snapshot,
 };
 pub use sync_loop::{
     AUTO_REPUBLISH_BACKOFF_INITIAL, AUTO_REPUBLISH_BACKOFF_MAX, AUTO_REPUBLISH_JITTER_MAX,
     AUTO_REPUBLISH_JITTER_MIN, AutoRepublishTiming, MAX_SSE_FRAME_BYTES, PenSseWatchParams,
     PoboxWake, SseEvent, SseLineParser, handle_pobox_wake_with_bus, spawn_pen_sse_watcher,
 };
-pub use sync_loop::{StandalonePoboxSyncHandle, start_standalone_pobox_sync};
 
 /// Default background reconciliation interval for each active pen (30 seconds).
 pub const DEFAULT_DAEMON_SYNC_INTERVAL: Duration = Duration::from_secs(30);

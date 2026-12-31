@@ -59,7 +59,6 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
             handle,
             device,
             pen,
-            no_auto_renew,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let hot = open_hot_keychain(&ctx.state_dir)?;
@@ -108,7 +107,6 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                 &owner,
                 &resolved.pen,
                 chosen.device_pubkey,
-                no_auto_renew,
                 ctx.allow_insecure_http,
             )
             .await?;
@@ -117,7 +115,7 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                 io.write_output(&format!("{}\n", serde_json::to_string_pretty(&out)?))?;
             } else if ctx.verbose {
                 io.write_output(&format!(
-                    "Enabled hosting on '{}' ({}, {}) in pen '{}' (seq={}, cert_grant={}, *.{}, 90d, auto_renew={}).\n",
+                    "Enabled hosting on '{}' ({}, {}) in pen '{}' (seq={}, cert_grant={}, *.{}, 90d).\n",
                     sanitize_cli_display(&out.handle),
                     sanitize_cli_display(&out.device_name),
                     out.short_fingerprint,
@@ -125,17 +123,11 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                     out.set_host_seq,
                     out.cert_grant_id.to_hex(),
                     sanitize_cli_display(&out.pen_apex),
-                    out.auto_renew_enabled,
                 ))?;
             } else {
                 let grant_short = style::short_hex_fingerprint(&out.cert_grant_id.to_hex());
-                let renew_note = if out.auto_renew_enabled {
-                    "auto-renew on"
-                } else {
-                    "auto-renew off"
-                };
                 io.write_output(&format!(
-                    "Enabled hosting on '{}' ({}, [{}]) in pen '{}'.\n  Cert grant [{grant_short}] for *.{} (90d, {renew_note}, seq {}).\n",
+                    "Enabled hosting on '{}' ({}, [{}]) in pen '{}'.\n  Cert grant [{grant_short}] for *.{} (90d, seq {}).\n",
                     sanitize_cli_display(&out.handle),
                     sanitize_cli_display(&out.device_name),
                     out.short_fingerprint,

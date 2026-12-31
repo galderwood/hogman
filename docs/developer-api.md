@@ -64,6 +64,7 @@ Layer-1 Phase-B fail-closed rules:
 - Pre-upgrade pens and GMK-free standalone/sealed `hogman-hostd` sidecars omit both `X-Hogman-Handle` and `X-Hogman-Member-Id` fail-closed while preserving the three Layer-0 headers.
 - Key application accounts on `X-Hogman-Member-Id` rather than `X-Hogman-Handle` when you want accounts to survive member handle renames (`X-Hogman-Member-Id` stays constant across device adds/replaces and renames, and retired handles cannot be reused without explicit `hogman member restore`).
 - **Local-process spoofing boundary on loopback TCP:** any local process on the same host can connect directly to `127.0.0.1` / `[::1]` and send forged `X-Hogman-*` headers bypassing `hogman-hostd`. Backends that trust `X-Hogman-*` headers must listen **only** on loopback or a `0600` Unix domain socket (never `0.0.0.0`), and should prefer a `0600` owner-only Unix socket inside a `0700` directory on multi-user machines (the same trust-boundary principle as `E2` for `ALPN_STREAM` listeners).
+- **`ALPN_WEB` vs. `ALPN_STREAM` identity headers:** HTTPS Web shares (`ALPN_WEB`) inject identity headers **automatically** on loopback and Unix-socket upstreams (up to 5 headers: `X-Hogman-Peer-Id`, `X-Hogman-Scope`, `X-Hogman-Share`, plus Phase-B `X-Hogman-Handle` and `X-Hogman-Member-Id`) and never on LAN IPs. Raw `ALPN_STREAM` listeners (`hogman listen` / `[pens.<pen>.listeners.*]`) do **not** parse HTTP or inject headers unless `http_identity = true` is explicitly opted in inside `hogman.toml`, in which case they inject 4 GMK-free Layer-0 headers (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`, `X-Hogman-Service`, `X-Hogman-Scope` — no `X-Hogman-Handle`, `X-Hogman-Member-Id`, or `X-Hogman-Share`).
 
 ---
 
@@ -147,7 +148,7 @@ JSON output includes `daemon_running` and `services[]` entries with `pen_slug`, 
 
 ### Verified HTTP/1.1 identity bridge (`http_identity = true` in `hogman.toml`)
 
-When `http_identity = true` is set on a TCP `[pens.<pen>.listeners.<name>]` entry (with explicit `allow = [...]`; forbidden with `allow = "all"`), `hogman-hostd` terminates HTTP/1.1 on each QUIC bi-stream, strips all hop-by-hop and untrusted ingress headers (`X-Hogman-*`, `X_Hogman_*`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`, `X-WEBAUTH-*`, etc.), and injects exactly **four** GMK-free verified headers:
+When `http_identity = true` is set on a TCP `[pens.<pen>.listeners.<name>]` entry (with explicit `allow = [...]`; forbidden with `allow = "all"`), `hogman-hostd` terminates HTTP/1.1 on each QUIC bi-stream, strips all hop-by-hop and untrusted ingress headers (`X-Hogman-*`, `X_Hogman_*`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`, `X-WEBAUTH-*`, etc.), and injects exactly **four** GMK-free Layer-0 headers (unlike `ALPN_WEB` HTTPS Web shares, which auto-inject up to 5 headers including `X-Hogman-Handle`, `X-Hogman-Member-Id`, and `X-Hogman-Share` on loopback/UDS upstreams without an opt-in flag):
 
 | Header | Value |
 | --- | --- |

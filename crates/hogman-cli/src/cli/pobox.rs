@@ -20,10 +20,9 @@ use hogman_dag::pobox::{
 use hogman_dag::{DirectorySnapshot, Ed25519PublicKey, GroupId, derive_pen_transport_key};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{load_configured_proxy, resolve_effective_pen_arg};
+use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{
-    DEFAULT_DAEMON_SYNC_INTERVAL, DaemonEvent, DaemonEventBus, DaemonLockGuard, EventsConsumer,
-    default_ipc_socket_path, start_standalone_pobox_sync, subscribe_events_via_daemon_ipc,
+    DaemonEvent, EventsConsumer, default_ipc_socket_path, subscribe_events_via_daemon_ipc,
 };
 use crate::ops::pobox::{
     EnvelopeView, RecipientTarget, SendDirectOutcome, SendShoutOutcome, load_or_hydrate_directory,
@@ -705,7 +704,6 @@ pub(crate) struct InboxWatchArgs {
     pub shouts_only: bool,
     pub from_start: bool,
     pub since: Option<String>,
-    pub standalone: bool,
 }
 
 fn write_watch_item<W: std::io::Write>(
@@ -926,12 +924,9 @@ fn handle_live_daemon_event<W: std::io::Write>(
     }
 }
 
-/// Core testable runner for `hogman inbox --watch [--shouts] [--json] [--app <ns>] [--from-start | --since <cursor>] [--standalone]`.
+/// Core testable runner for `hogman inbox --watch [--shouts] [--json] [--app <ns>] [--from-start | --since <cursor>]`.
 ///
-/// - **Default (`!args.standalone`):** Strictly daemon-only via `<state_dir>/ipc.sock` `events`
-///   op — NEVER acquires `daemon.lock`!
-/// - **Explicit `args.standalone`:** Acquires `daemon.lock` fail-closed and runs its own
-///   signed SSE + startup/reconnect/periodic PO Box sync loop into the single-lock local store.
+/// Strictly daemon-only via `<state_dir>/ipc.sock` `events` op — NEVER acquires `daemon.lock`!
 pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
     ctx: &CliContext,
     args: InboxWatchArgs,
@@ -953,69 +948,21 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
         );
     }
 
-    if !args.standalone {
-        let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-        // Subscribe FIRST before scanning local store so arrivals during initial catch-up
-        // are buffered on the local IPC channel and deduplicated cleanly via `seen`.
-        let mut stream = subscribe_events_via_daemon_ipc(
-            &ipc_sock,
-            Some(rec.group_id.to_hex()),
-            EventsConsumer::InboxWatch,
+    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    // Subscribe FIRST before scanning local store so arrivals during initial catch-up
+    // are buffered on the local IPC channel and deduplicated cleanly via `seen`.
+    let mut stream = subscribe_events_via_daemon_ipc(
+        &ipc_sock,
+        Some(rec.group_id.to_hex()),
+        EventsConsumer::InboxWatch,
+    )
+    .await
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "hogman daemon is not running; start it with 'hogman daemon' (IPC '{}' unavailable: {err})",
+            sanitize_cli_display(&ipc_sock.display().to_string())
         )
-        .await
-        .map_err(|err| {
-            anyhow::anyhow!(
-                "hogman daemon is not running or local daemon IPC '{}' is unavailable ({err}); start `hogman daemon` or pass `--standalone` for headless mode without a daemon",
-                sanitize_cli_display(&ipc_sock.display().to_string())
-            )
-        })?;
-
-        let mut seen = emit_initial_watch_backlog(
-            &ctx.state_dir,
-            &rec.group_id,
-            &rec.pen_slug,
-            rec.directory.as_ref(),
-            args.app.as_deref(),
-            args.shouts_only,
-            args.from_start,
-            args.since.as_deref(),
-            ctx.json,
-            writer,
-        )?;
-
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                ev = stream.next_event() => ev?,
-            };
-            let Some(ev) = next else {
-                return Ok(());
-            };
-            if !handle_live_daemon_event(
-                &ctx.state_dir,
-                &rec.group_id,
-                &rec.pen_slug,
-                args.app.as_deref(),
-                args.shouts_only,
-                ctx.json,
-                ev,
-                &mut seen,
-                writer,
-            )? {
-                return Ok(());
-            }
-        }
-    }
-
-    // Explicit `--standalone` mode: acquire exclusive `daemon.lock` fail-closed.
-    let Some(_standalone_lock) =
-        DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
-    else {
-        bail!(
-            "daemon.lock is already held by hogman daemon or another standalone process; omit `--standalone` to watch through the running daemon"
-        );
-    };
+    })?;
 
     let mut seen = emit_initial_watch_backlog(
         &ctx.state_dir,
@@ -1030,53 +977,27 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
         writer,
     )?;
 
-    let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let master_seed = load_master_seed_readonly(&keychain)?;
-    let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let proxy = load_configured_proxy(&ctx.state_dir, ctx.allow_insecure_http)?;
-
-    let bus = DaemonEventBus::new();
-    let mut rx = bus.subscribe();
-    let _sync_handle = start_standalone_pobox_sync(
-        ctx.state_dir.clone(),
-        rec.group_id,
-        rec.registry_url.clone(),
-        proxy,
-        sk_transport,
-        rec.head_seq,
-        ctx.allow_insecure_http,
-        DEFAULT_DAEMON_SYNC_INTERVAL,
-        bus,
-        cancel.clone(),
-    );
-
     loop {
-        tokio::select! {
+        let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            recv = rx.recv() => {
-                match recv {
-                    Ok(ev) => {
-                        if !handle_live_daemon_event(
-                            &ctx.state_dir,
-                            &rec.group_id,
-                            &rec.pen_slug,
-                            args.app.as_deref(),
-                            args.shouts_only,
-                            ctx.json,
-                            ev,
-                            &mut seen,
-                            writer,
-                        )? {
-                            return Ok(());
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-                    | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Ok(());
-                    }
-                }
-            }
+            ev = stream.next_event() => ev?,
+        };
+        let Some(ev) = next else {
+            return Ok(());
+        };
+        if !handle_live_daemon_event(
+            &ctx.state_dir,
+            &rec.group_id,
+            &rec.pen_slug,
+            args.app.as_deref(),
+            args.shouts_only,
+            ctx.json,
+            ev,
+            &mut seen,
+            writer,
+        )? {
+            return Ok(());
         }
     }
 }
@@ -1612,7 +1533,6 @@ mod tests {
             Commands::Inbox(a) => {
                 assert!(a.watch);
                 assert!(!a.shouts);
-                assert!(!a.standalone);
                 assert!(a.from_start);
                 assert_eq!(a.app.as_deref(), Some("echo-bot/v1"));
                 assert_eq!(a.pen.as_deref(), Some("dev-lab"));
@@ -1837,7 +1757,6 @@ mod tests {
                 shouts_only: false,
                 from_start: false,
                 since: None,
-                standalone: false,
             },
             &mut out,
             CancellationToken::new(),
@@ -1845,7 +1764,7 @@ mod tests {
         .await
         .expect_err("watch without running daemon must exit non-zero");
         assert!(
-            err.to_string().contains("daemon") || err.to_string().contains("ipc.sock"),
+            err.to_string().contains("hogman daemon is not running"),
             "unexpected error: {err}"
         );
         assert!(
@@ -2017,676 +1936,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&state_dir);
-    }
-
-    #[tokio::test]
-    async fn inbox_watch_standalone_hydrates_pen_directory_for_newly_joined_member_dm_and_shout() {
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-
-        use axum::Router;
-        use axum::body::{Body, Bytes};
-        use axum::extract::{Path as AxumPath, Query};
-        use axum::http::{HeaderValue, StatusCode, header};
-        use axum::response::IntoResponse;
-        use axum::routing::{get, post};
-        use ciborium::Value;
-        use hogman_dag::cbor::{CborMapBuilder, cbor_u64, encode_canonical_value_int_keys};
-        use hogman_dag::pobox::{
-            AppEnvelope, MailBody, MailScope, POBOX_VERSION, SignedMailPayload, seal_direct_mail,
-            seal_shout_mail,
-        };
-        use hogman_dag::{
-            AddDeviceOp, AuthorityState, CanonicalCbor, Ed25519Signature, EntryHash,
-            GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION,
-            SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit,
-            encrypt_directory, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
-        };
-        use serde::Deserialize;
-        use tokio::net::TcpListener;
-        use tokio::sync::{Notify, mpsc};
-        use url::Url;
-
-        use crate::config::HogmanConfig;
-        use crate::ops;
-        use crate::state::{PenClientRecord, open_hot_keychain};
-
-        hogman_net::ensure_crypto_provider();
-        let mut rnd = [0u8; 6];
-        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
-            .unwrap();
-        let bob_dir =
-            std::env::temp_dir().join(format!("hm-watch-standalone-dir-{}", hex::encode(rnd)));
-        std::fs::create_dir_all(&bob_dir).unwrap();
-
-        let owner_sk = Ed25519SecretKey::generate().unwrap();
-        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-            &owner_sk.public_key(),
-            WrapAlg::X25519MlKem768,
-        )
-        .unwrap();
-        let owner_dev_sk = Ed25519SecretKey::generate().unwrap();
-        let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
-        let owner_dev_ek = owner_dev_kem.public_key().unwrap();
-
-        // Bob's local keys persisted ONLY in Bob's HotKeychain (zero OwnerKeyVault).
-        let bob_kc = open_hot_keychain(&bob_dir).unwrap();
-        let bob_seed = ops::load_or_init_master_seed(&bob_kc).unwrap();
-        let bob_sk = derive_pen_transport_key(&bob_seed, &group_id);
-        let bob_pk = bob_sk.public_key();
-        let bob_kem = HybridKemKeyPair::generate().unwrap();
-        ops::store_device_hybrid_kem(&bob_kc, group_id, &bob_kem).unwrap();
-        let bob_ek = bob_kem.public_key().unwrap();
-
-        // Charlie will join mid-watch and immediately send a DM + Shout.
-        let charlie_sk = Ed25519SecretKey::generate().unwrap();
-        let charlie_pk = charlie_sk.public_key();
-        let charlie_kem = HybridKemKeyPair::generate().unwrap();
-        let charlie_ek = charlie_kem.public_key().unwrap();
-
-        let gmk1 = Gmk::generate().unwrap();
-        let mut dir_v1 = DirectorySnapshot {
-            pen_name: "Watch Pen".to_owned(),
-            pen_slug: "watchpen".to_owned(),
-            ..Default::default()
-        };
-        dir_v1.members.insert(
-            owner_dev_sk.public_key(),
-            MemberProfile {
-                handle: "alice".to_owned(),
-                device_name: "alice-box".to_owned(),
-                member_id: None,
-            },
-        );
-        dir_v1.members.insert(
-            bob_pk,
-            MemberProfile {
-                handle: "bob".to_owned(),
-                device_name: "bob-laptop".to_owned(),
-                member_id: None,
-            },
-        );
-
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_sk.public_key(),
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery.clone(),
-                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-                initial_device_pubkey: owner_dev_sk.public_key(),
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: owner_dev_ek.clone(),
-                initial_device_pop: sign_device_pop(&owner_dev_sk, &group_id, &owner_dev_ek)
-                    .unwrap(),
-                initial_device_is_host: true,
-                initial_device_wrap: wrap_gmk(
-                    &gmk1,
-                    &owner_dev_ek,
-                    &group_id,
-                    1,
-                    1,
-                    &owner_dev_sk.public_key(),
-                )
-                .unwrap(),
-                recovery_wrap: wrap_gmk(
-                    &gmk1,
-                    &rec_bundle.ek_recovery,
-                    &group_id,
-                    1,
-                    1,
-                    &rec_bundle.pk_recovery,
-                )
-                .unwrap(),
-                key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
-                directory: encrypt_directory(
-                    &gmk1,
-                    &group_id,
-                    1,
-                    1,
-                    1,
-                    &owner_sk.public_key(),
-                    &dir_v1,
-                )
-                .unwrap(),
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    ops::unix_now_secs() - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: None,
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-
-        let mut st = AuthorityState::from_genesis(genesis.clone()).unwrap();
-        let add_bob = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 2,
-            prev_hash: st.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: bob_pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: bob_ek.clone(),
-                device_pop: sign_device_pop(&bob_sk, &group_id, &bob_ek).unwrap(),
-                is_host: false,
-                device_wrap: wrap_gmk(&gmk1, &bob_ek, &group_id, 1, 1, &bob_pk).unwrap(),
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-        st.apply_entry(add_bob.clone(), None).unwrap();
-        let st_v1 = st.clone();
-
-        // Prepare Charlie's AddDevice (seq 3), updated directory (dir_seq 2), DM, and Shout.
-        let add_charlie = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 3,
-            prev_hash: st.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: charlie_pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: charlie_ek.clone(),
-                device_pop: sign_device_pop(&charlie_sk, &group_id, &charlie_ek).unwrap(),
-                is_host: false,
-                device_wrap: wrap_gmk(&gmk1, &charlie_ek, &group_id, 1, 1, &charlie_pk).unwrap(),
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-        st.apply_entry(add_charlie.clone(), None).unwrap();
-        let st_v2 = st;
-
-        let mut dir_v2 = dir_v1.clone();
-        dir_v2.members.insert(
-            charlie_pk,
-            MemberProfile {
-                handle: "charlie".to_owned(),
-                device_name: "charlie-laptop".to_owned(),
-                member_id: None,
-            },
-        );
-        let signed_dir_v1 =
-            SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 1, &gmk1, &dir_v1)
-                .unwrap()
-                .to_canonical_cbor()
-                .unwrap();
-        let signed_dir_v2 =
-            SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 2, &gmk1, &dir_v2)
-                .unwrap()
-                .to_canonical_cbor()
-                .unwrap();
-
-        let now_unix = ops::unix_now_secs();
-        let mut dm_payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id,
-            msg_id: [0x61; 16],
-            sent_at_unix: now_unix,
-            sender_pubkey: charlie_pk,
-            scope: MailScope::Direct {
-                recipient_device_pubkey: bob_pk,
-            },
-            body: MailBody::Envelope(
-                AppEnvelope::new(POBOX_APP_DM, b"hello from charlie dm".to_vec()).unwrap(),
-            ),
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        dm_payload.sign(&charlie_sk).unwrap();
-        let dm_cbor = seal_direct_mail(&bob_ek, &dm_payload)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-
-        let mut shout_payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id,
-            msg_id: [0x62; 16],
-            sent_at_unix: now_unix,
-            sender_pubkey: charlie_pk,
-            scope: MailScope::Shout {
-                gmk_epoch: 1,
-                pinned: false,
-            },
-            body: MailBody::Envelope(
-                AppEnvelope::new(POBOX_APP_SHOUT, b"hello from charlie shout".to_vec()).unwrap(),
-            ),
-            sig: Ed25519Signature([0u8; 64]),
-        };
-        shout_payload.sign(&charlie_sk).unwrap();
-        let shout_cbor = seal_shout_mail(&gmk1, &shout_payload)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-
-        let encode_entries_json = move |st_ref: &AuthorityState,
-                                        entries: &[hogman_dag::SignedLogEntry],
-                                        since_seq: u64|
-         -> Vec<u8> {
-            let items: Vec<serde_json::Value> = entries
-                .iter()
-                .filter(|e| e.body.seq > since_seq)
-                .map(|e| {
-                    serde_json::json!({
-                        "seq": e.body.seq,
-                        "entry_hash": e.entry_hash().unwrap().to_hex(),
-                        "owner_epoch": e.body.owner_epoch,
-                        "is_spine": e.body.op.is_spine_op(),
-                        "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
-                    })
-                })
-                .collect();
-            serde_json::to_vec(&serde_json::json!({
-                "group_id": group_id.to_hex(),
-                "head_seq": st_ref.head_seq(),
-                "head_hash": st_ref.head_hash().to_hex(),
-                "owner_epoch": st_ref.owner_epoch(),
-                "recovery_epoch": st_ref.recovery_epoch(),
-                "gmk_epoch": st_ref.gmk_epoch(),
-                "frozen": st_ref.is_frozen(),
-                "plan_tier": "free",
-                "pinned_relay_url": "",
-                "allowed_relay_urls": [],
-                "entries": items,
-                "has_more": false,
-                "next_since_seq": st_ref.head_seq(),
-            }))
-            .unwrap()
-        };
-
-        struct MockRegistry {
-            state: AuthorityState,
-            entries: Vec<hogman_dag::SignedLogEntry>,
-            directory_cbor: Option<Vec<u8>>,
-            direct_envelopes: Vec<Vec<u8>>,
-            shouts: Vec<(u64, Vec<u8>)>,
-        }
-
-        let mock = Arc::new(Mutex::new(MockRegistry {
-            state: st_v1.clone(),
-            entries: vec![genesis.clone(), add_bob.clone()],
-            directory_cbor: Some(signed_dir_v1),
-            direct_envelopes: Vec::new(),
-            shouts: Vec::new(),
-        }));
-
-        let sse_connected = Arc::new(Notify::new());
-        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<String>();
-        let sse_rx_slot = Arc::new(Mutex::new(Some(sse_rx)));
-
-        #[derive(Deserialize)]
-        struct EntriesQuery {
-            since_seq: Option<u64>,
-        }
-        #[derive(Deserialize)]
-        struct ShoutsQuery {
-            after_seq: Option<u64>,
-        }
-
-        let m_entries = Arc::clone(&mock);
-        let m_dir = Arc::clone(&mock);
-        let m_direct_get = Arc::clone(&mock);
-        let m_direct_ack = Arc::clone(&mock);
-        let m_shouts = Arc::clone(&mock);
-        let sse_connected_srv = Arc::clone(&sse_connected);
-        let sse_rx_srv = Arc::clone(&sse_rx_slot);
-
-        let app = Router::new()
-            .route(
-                "/v2/pens/{gid}/entries",
-                get(
-                    move |AxumPath(_gid): AxumPath<String>, Query(q): Query<EntriesQuery>| {
-                        let st = Arc::clone(&m_entries);
-                        async move {
-                            let since = q.since_seq.unwrap_or(0);
-                            let g = st.lock().unwrap();
-                            let body = encode_entries_json(&g.state, &g.entries, since);
-                            (
-                                StatusCode::OK,
-                                [(
-                                    header::CONTENT_TYPE,
-                                    HeaderValue::from_static("application/json"),
-                                )],
-                                body,
-                            )
-                                .into_response()
-                        }
-                    },
-                ),
-            )
-            .route(
-                "/v2/pens/{gid}/directory",
-                get(move |AxumPath(_gid): AxumPath<String>| {
-                    let st = Arc::clone(&m_dir);
-                    async move {
-                        let g = st.lock().unwrap();
-                        match &g.directory_cbor {
-                            Some(raw) => (
-                                StatusCode::OK,
-                                [(
-                                    header::CONTENT_TYPE,
-                                    HeaderValue::from_static("application/cbor"),
-                                )],
-                                Bytes::from(raw.clone()),
-                            )
-                                .into_response(),
-                            None => StatusCode::NOT_FOUND.into_response(),
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/direct",
-                get(move |AxumPath(_gid): AxumPath<String>| {
-                    let st = Arc::clone(&m_direct_get);
-                    async move {
-                        let g = st.lock().unwrap();
-                        let items: Vec<Value> = g
-                            .direct_envelopes
-                            .iter()
-                            .cloned()
-                            .map(Value::Bytes)
-                            .collect();
-                        let mut map = CborMapBuilder::new();
-                        map.insert(1, Value::Array(items));
-                        let bytes = encode_canonical_value_int_keys(&map.build()).unwrap();
-                        (
-                            StatusCode::OK,
-                            [(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("application/cbor"),
-                            )],
-                            bytes,
-                        )
-                            .into_response()
-                    }
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/direct/ack",
-                post(move |AxumPath(_gid): AxumPath<String>| {
-                    let st = Arc::clone(&m_direct_ack);
-                    async move {
-                        let mut g = st.lock().unwrap();
-                        let cleared = g.direct_envelopes.len() as u64;
-                        g.direct_envelopes.clear();
-                        let mut map = CborMapBuilder::new();
-                        map.insert(1, cbor_u64(cleared));
-                        let bytes = encode_canonical_value_int_keys(&map.build()).unwrap();
-                        (
-                            StatusCode::OK,
-                            [(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("application/cbor"),
-                            )],
-                            bytes,
-                        )
-                            .into_response()
-                    }
-                }),
-            )
-            .route(
-                "/v2/pens/{gid}/pobox/shouts",
-                get(
-                    move |AxumPath(_gid): AxumPath<String>, Query(q): Query<ShoutsQuery>| {
-                        let st = Arc::clone(&m_shouts);
-                        async move {
-                            let after = q.after_seq.unwrap_or(0);
-                            let g = st.lock().unwrap();
-                            let rows: Vec<Value> = g
-                                .shouts
-                                .iter()
-                                .filter(|(seq, _)| *seq > after)
-                                .map(|(seq, raw)| {
-                                    Value::Array(vec![cbor_u64(*seq), Value::Bytes(raw.clone())])
-                                })
-                                .collect();
-                            let mut map = CborMapBuilder::new();
-                            map.insert(1, Value::Array(rows));
-                            let bytes = encode_canonical_value_int_keys(&map.build()).unwrap();
-                            (
-                                StatusCode::OK,
-                                [(
-                                    header::CONTENT_TYPE,
-                                    HeaderValue::from_static("application/cbor"),
-                                )],
-                                bytes,
-                            )
-                                .into_response()
-                        }
-                    },
-                ),
-            )
-            .route(
-                "/v2/pens/{gid}/watch",
-                get(move |AxumPath(_gid): AxumPath<String>| {
-                    let connected = Arc::clone(&sse_connected_srv);
-                    let rx_slot = Arc::clone(&sse_rx_srv);
-                    async move {
-                        let rx_opt = rx_slot.lock().unwrap().take();
-                        connected.notify_one();
-                        let stream = futures_util::stream::unfold(rx_opt, |mut opt| async move {
-                            let rx = opt.as_mut()?;
-                            let chunk = rx.recv().await?;
-                            Some((Ok::<Bytes, std::io::Error>(Bytes::from(chunk)), opt))
-                        });
-                        (
-                            StatusCode::OK,
-                            [(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("text/event-stream"),
-                            )],
-                            Body::from_stream(stream),
-                        )
-                            .into_response()
-                    }
-                }),
-            );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let reg_url = Url::parse(&format!("http://{addr}")).unwrap();
-
-        // Seed Bob at head_seq=2, dir_seq=1 (only owner + bob; charlie NOT present yet).
-        let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-        ops::store_pen_gmk(&bob_kc, group_id, &gmk1).unwrap();
-        let mut bob_rec = PenClientRecord::new_active(
-            group_id,
-            st_v1.genesis_hash(),
-            "watchpen".to_owned(),
-            "pens.example".to_owned(),
-            bob_pk,
-            owner_sk.public_key(),
-            rec_bundle.pk_recovery,
-            1,
-            1,
-            1,
-            st_v1.head_seq(),
-            st_v1.head_hash(),
-            reg_url.clone(),
-            Vec::new(),
-            Some(dir_v1),
-        );
-        bob_rec.directory_seq = 1;
-        bob_store.upsert_pen(bob_rec).unwrap();
-        bob_store.save_pen_authority_log(&st_v1).unwrap();
-        drop(bob_store);
-
-        // Writer that forwards each completed NDJSON line to an async channel.
-        struct ChannelLineWriter {
-            buf: Vec<u8>,
-            tx: mpsc::UnboundedSender<String>,
-        }
-        impl std::io::Write for ChannelLineWriter {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.buf.extend_from_slice(data);
-                while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                    let line = String::from_utf8_lossy(&self.buf[..pos]).into_owned();
-                    self.buf.drain(..=pos);
-                    let _ = self.tx.send(line);
-                }
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
-        let cancel = CancellationToken::new();
-        let watch_cancel = cancel.clone();
-        let watch_ctx = CliContext {
-            state_dir: bob_dir.clone(),
-            using_default_state_dir: false,
-            json: true,
-            verbose: false,
-            allow_insecure_http: true,
-            password_file: None,
-            config: HogmanConfig::default(),
-        };
-        let watch_task = tokio::spawn(async move {
-            let mut writer = ChannelLineWriter {
-                buf: Vec::new(),
-                tx: line_tx,
-            };
-            run_inbox_watch_to_writer(
-                &watch_ctx,
-                InboxWatchArgs {
-                    pen: Some("watchpen".to_owned()),
-                    app: None,
-                    shouts_only: false,
-                    from_start: false,
-                    since: None,
-                    standalone: true,
-                },
-                &mut writer,
-                watch_cancel,
-            )
-            .await
-        });
-
-        // Wait until the standalone watcher connects to `/watch`.
-        tokio::time::timeout(Duration::from_secs(30), sse_connected.notified())
-            .await
-            .expect("standalone watcher must connect to SSE /watch");
-
-        // Now Charlie joins mid-watch (seq 3, dir_seq 2) and immediately sends a DM + Shout.
-        {
-            let mut g = mock.lock().unwrap();
-            g.state = st_v2;
-            g.entries.push(add_charlie);
-            g.directory_cbor = Some(signed_dir_v2);
-            g.direct_envelopes.push(dm_cbor);
-            g.shouts.push((1, shout_cbor));
-        }
-
-        // Push ONLY pobox_direct + pobox_shout wakes (no separate directory_updated required!).
-        let payload = serde_json::json!({ "group_id": group_id.to_hex() }).to_string();
-        sse_tx
-            .send(format!(
-                "event: pobox_direct\ndata: {payload}\n\nevent: pobox_shout\ndata: {payload}\n\n"
-            ))
-            .unwrap();
-
-        let mut received: Vec<serde_json::Value> = Vec::new();
-        while received.len() < 2 {
-            let line = tokio::time::timeout(Duration::from_secs(30), line_rx.recv())
-                .await
-                .expect("timed out waiting for standalone watch NDJSON output")
-                .expect("watch output channel closed early");
-            let parsed: serde_json::Value =
-                serde_json::from_str(&line).expect("valid NDJSON line");
-            received.push(parsed);
-        }
-
-        cancel.cancel();
-        watch_task
-            .await
-            .expect("watch task joined cleanly")
-            .expect("watch task exited Ok");
-
-        let dm_ev = received
-            .iter()
-            .find(|v| v.get("app").and_then(|k| k.as_str()) == Some("dm"))
-            .expect("expected emitted DM event from charlie");
-        assert_eq!(
-            dm_ev.get("text").and_then(|b| b.as_str()),
-            Some("hello from charlie dm")
-        );
-        assert_eq!(
-            dm_ev.get("sender_handle").and_then(|h| h.as_str()),
-            Some("charlie"),
-            "standalone watch must hydrate PenDirectory so newly joined member DM has sender_handle='charlie': {dm_ev}"
-        );
-        assert_eq!(
-            dm_ev.get("sender_device_name").and_then(|d| d.as_str()),
-            Some("charlie-laptop")
-        );
-
-        let shout_ev = received
-            .iter()
-            .find(|v| v.get("app").and_then(|k| k.as_str()) == Some("shout"))
-            .expect("expected emitted shout event from charlie");
-        assert_eq!(
-            shout_ev.get("text").and_then(|b| b.as_str()),
-            Some("hello from charlie shout")
-        );
-        assert_eq!(
-            shout_ev.get("sender_handle").and_then(|h| h.as_str()),
-            Some("charlie"),
-            "standalone watch must hydrate PenDirectory so newly joined member shout has sender_handle='charlie': {shout_ev}"
-        );
-        assert_eq!(
-            shout_ev.get("sender_device_name").and_then(|d| d.as_str()),
-            Some("charlie-laptop")
-        );
-
-        // Verify hydrated PenDirectory was persisted in ClientStore on disk (`dir_seq == 2`).
-        let persisted_store = ClientStore::open_readonly(bob_dir.clone()).unwrap();
-        let persisted_rec = persisted_store.get_pen(&group_id).unwrap();
-        assert_eq!(persisted_rec.directory_seq, 2);
-        assert_eq!(
-            persisted_rec
-                .directory
-                .as_ref()
-                .and_then(|d| d.members.get(&charlie_pk))
-                .map(|m| m.handle.as_str()),
-            Some("charlie")
-        );
-
-        srv_handle.abort();
-        let _ = std::fs::remove_dir_all(&bob_dir);
     }
 }

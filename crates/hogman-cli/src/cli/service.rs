@@ -4,15 +4,12 @@
 
 use std::path::Path;
 
-use anyhow::bail;
-
 use crate::browser_setup::{BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup};
 use crate::native_host::AllowedOrigins;
 use crate::service::{
-    CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceKind, SystemCommandRunner,
-    UNIFIED_HOSTD_SERVICE_ERROR, install_unified_daemon_service, resolve_service_binary,
-    restart_service, retire_legacy_user_hostd, service_status, start_service, stop_service,
-    uninstall_service,
+    CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest, ServiceKind,
+    SystemCommandRunner, install_service, resolve_service_binary, restart_service, service_status,
+    start_service, stop_service, uninstall_service,
 };
 
 use super::{CliContext, ServiceCommand};
@@ -37,7 +34,7 @@ fn env_var_truthy(name: &str) -> bool {
 
 /// Runs post-enrollment unified `hogman-daemon` service & browser Native Messaging auto-setup
 /// using injectable environments and command runner (never fails the caller's completed
-/// `init`/`knock`, and automatically retires any legacy per-user `ServiceKind::Hostd` unit).
+/// `init`/`knock`).
 pub fn run_post_enrollment_setup(
     svc_env: &ServiceEnv,
     browser_env: &BrowserSetupEnv,
@@ -49,39 +46,33 @@ pub fn run_post_enrollment_setup(
     let mut report = AutoSetupReport::default();
 
     if install_daemon {
-        match install_unified_daemon_service(svc_env, runner, hogman_bin.to_path_buf()) {
-            Ok(outcome) => {
-                if !outcome.retirement.removed_paths.is_empty() {
+        match install_service(
+            svc_env,
+            runner,
+            &ServiceInstallRequest {
+                kind: ServiceKind::Daemon,
+                binary_path: hogman_bin.to_path_buf(),
+            },
+        ) {
+            Ok(outcome) => match outcome {
+                ServiceInstallOutcome::Installed {
+                    label,
+                    unit_path,
+                    wants_symlink_path,
+                    ..
+                } => {
+                    let extra = match wants_symlink_path {
+                        Some(wants) => format!(", wants symlink: {wants}"),
+                        None => String::new(),
+                    };
                     report.info_lines.push(format!(
-                        "Retired legacy per-user hogman-hostd service (removed: {}).",
-                        outcome.retirement.removed_paths.join(", ")
+                        "Background service installed: {label} ({unit_path}{extra}) — manage with `hogman service status|stop|uninstall`."
                     ));
                 }
-                for w in outcome.retirement.warnings {
-                    report
-                        .warning_lines
-                        .push(format!("Warning retiring legacy hogman-hostd: {w}"));
+                ServiceInstallOutcome::Skipped { hint, .. } => {
+                    report.info_lines.push(hint);
                 }
-                match outcome.install {
-                    ServiceInstallOutcome::Installed {
-                        label,
-                        unit_path,
-                        wants_symlink_path,
-                        ..
-                    } => {
-                        let extra = match wants_symlink_path {
-                            Some(wants) => format!(", wants symlink: {wants}"),
-                            None => String::new(),
-                        };
-                        report.info_lines.push(format!(
-                            "Background service installed: {label} ({unit_path}{extra}) — manage with `hogman service status|stop|uninstall`."
-                        ));
-                    }
-                    ServiceInstallOutcome::Skipped { hint, .. } => {
-                        report.info_lines.push(hint);
-                    }
-                }
-            }
+            },
             Err(err) => {
                 report.warning_lines.push(format!(
                     "Warning: could not auto-install hogman-daemon service ({err}); run `hogman service install` or `hogman daemon` manually."
@@ -247,35 +238,8 @@ pub(super) fn maybe_auto_setup_daemon_on_share(ctx: &CliContext, offline: bool) 
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let runner = SystemCommandRunner::new();
     match service_status(&svc_env, &runner, ServiceKind::Daemon) {
-        Ok(st) if st.installed && st.running => {
-            // Still retire any lingering legacy per-user hogman-hostd unit cleanly.
-            if let Ok(ret) = retire_legacy_user_hostd(&svc_env, &runner)
-                && !ret.removed_paths.is_empty()
-                && !ctx.json
-            {
-                eprintln!(
-                    "Retired legacy per-user hogman-hostd service (removed: {}).",
-                    ret.removed_paths.join(", ")
-                );
-            }
-        }
+        Ok(st) if st.installed && st.running => {}
         Ok(st) if st.installed => {
-            match retire_legacy_user_hostd(&svc_env, &runner) {
-                Ok(ret) => {
-                    if !ret.removed_paths.is_empty() && !ctx.json {
-                        eprintln!(
-                            "Retired legacy per-user hogman-hostd service (removed: {}).",
-                            ret.removed_paths.join(", ")
-                        );
-                    }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Warning: could not confirm legacy hogman-hostd stopped ({err}); refusing to auto-start hogman-daemon."
-                    );
-                    return;
-                }
-            }
             match start_service(&svc_env, &runner, ServiceKind::Daemon) {
                 Ok(_) => {
                     if !ctx.json {
@@ -290,29 +254,26 @@ pub(super) fn maybe_auto_setup_daemon_on_share(ctx: &CliContext, offline: bool) 
             }
         }
         _ => match std::env::current_exe() {
-            Ok(hogman_bin) => match install_unified_daemon_service(&svc_env, &runner, hogman_bin) {
-                Ok(outcome) => {
-                    if !outcome.retirement.removed_paths.is_empty() && !ctx.json {
+            Ok(hogman_bin) => match install_service(
+                &svc_env,
+                &runner,
+                &ServiceInstallRequest {
+                    kind: ServiceKind::Daemon,
+                    binary_path: hogman_bin,
+                },
+            ) {
+                Ok(ServiceInstallOutcome::Installed {
+                    label, unit_path, ..
+                }) => {
+                    if !ctx.json {
                         eprintln!(
-                            "Retired legacy per-user hogman-hostd service (removed: {}).",
-                            outcome.retirement.removed_paths.join(", ")
+                            "Background service installed: {label} ({unit_path}) — manage with `hogman service status|stop|uninstall`."
                         );
                     }
-                    match outcome.install {
-                        ServiceInstallOutcome::Installed {
-                            label, unit_path, ..
-                        } => {
-                            if !ctx.json {
-                                eprintln!(
-                                    "Background service installed: {label} ({unit_path}) — manage with `hogman service status|stop|uninstall`."
-                                );
-                            }
-                        }
-                        ServiceInstallOutcome::Skipped { hint, .. } => {
-                            if !ctx.json {
-                                eprintln!("{hint}");
-                            }
-                        }
+                }
+                Ok(ServiceInstallOutcome::Skipped { hint, .. }) => {
+                    if !ctx.json {
+                        eprintln!("{hint}");
                     }
                 }
                 Err(err) => {
@@ -335,32 +296,20 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
     let runner = SystemCommandRunner::new();
 
     match action {
-        ServiceCommand::Install { hostd, binary } => {
-            if hostd {
-                bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-            }
+        ServiceCommand::Install { binary } => {
             let binary_path = resolve_service_binary(ServiceKind::Daemon, binary)?;
-            let outcome = install_unified_daemon_service(&env, &runner, binary_path)?;
+            let outcome = install_service(
+                &env,
+                &runner,
+                &ServiceInstallRequest {
+                    kind: ServiceKind::Daemon,
+                    binary_path,
+                },
+            )?;
             if ctx.json {
-                let mut val = serde_json::to_value(&outcome.install)?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert(
-                        "retired_legacy_hostd".to_owned(),
-                        serde_json::to_value(&outcome.retirement)?,
-                    );
-                }
-                println!("{}", serde_json::to_string_pretty(&val)?);
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
-                if !outcome.retirement.removed_paths.is_empty() {
-                    println!(
-                        "Retired legacy per-user hogman-hostd service (removed: {}).",
-                        outcome.retirement.removed_paths.join(", ")
-                    );
-                }
-                for warn_line in &outcome.retirement.warnings {
-                    eprintln!("Warning retiring legacy hogman-hostd: {warn_line}");
-                }
-                match outcome.install {
+                match outcome {
                     ServiceInstallOutcome::Installed {
                         label,
                         unit_path,
@@ -396,12 +345,8 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             }
             Ok(())
         }
-        ServiceCommand::Status { hostd } => {
-            let kind = if hostd {
-                ServiceKind::Hostd
-            } else {
-                ServiceKind::Daemon
-            };
+        ServiceCommand::Status => {
+            let kind = ServiceKind::Daemon;
             let status = service_status(&env, &runner, kind)?;
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
@@ -425,10 +370,7 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             }
             Ok(())
         }
-        ServiceCommand::Start { hostd } => {
-            if hostd {
-                bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-            }
+        ServiceCommand::Start => {
             let msg = start_service(&env, &runner, ServiceKind::Daemon)?;
             if ctx.json {
                 println!(
@@ -444,12 +386,8 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             }
             Ok(())
         }
-        ServiceCommand::Stop { hostd } => {
-            let kind = if hostd {
-                ServiceKind::Hostd
-            } else {
-                ServiceKind::Daemon
-            };
+        ServiceCommand::Stop => {
+            let kind = ServiceKind::Daemon;
             let msg = stop_service(&env, &runner, kind)?;
             if ctx.json {
                 println!(
@@ -465,10 +403,7 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             }
             Ok(())
         }
-        ServiceCommand::Restart { hostd } => {
-            if hostd {
-                bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-            }
+        ServiceCommand::Restart => {
             let msg = restart_service(&env, &runner, ServiceKind::Daemon)?;
             if ctx.json {
                 println!(
@@ -484,33 +419,17 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             }
             Ok(())
         }
-        ServiceCommand::Uninstall { hostd, all } => {
-            let kinds: Vec<ServiceKind> = if all {
-                vec![ServiceKind::Daemon, ServiceKind::Hostd]
-            } else if hostd {
-                vec![ServiceKind::Hostd]
-            } else {
-                vec![ServiceKind::Daemon]
-            };
-            let mut outcomes = Vec::with_capacity(kinds.len());
-            for kind in kinds {
-                outcomes.push(uninstall_service(&env, &runner, kind)?);
-            }
+        ServiceCommand::Uninstall => {
+            let out = uninstall_service(&env, &runner, ServiceKind::Daemon)?;
             if ctx.json {
-                if outcomes.len() == 1 {
-                    println!("{}", serde_json::to_string_pretty(&outcomes[0])?);
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&outcomes)?);
-                }
+                println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
-                for out in &outcomes {
-                    println!(
-                        "{} ({}): {}",
-                        out.kind.service_name(),
-                        out.label,
-                        out.detail
-                    );
-                }
+                println!(
+                    "{} ({}): {}",
+                    out.kind.service_name(),
+                    out.label,
+                    out.detail
+                );
             }
             Ok(())
         }

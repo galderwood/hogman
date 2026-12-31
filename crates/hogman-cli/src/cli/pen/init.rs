@@ -48,10 +48,9 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    OwnerCustodyKind, PenClientRecord, assert_owner_transport_key_separation,
-    is_loopback_control_plane_host, open_device_keychains, seal_active_hgo1_bundle,
-    validate_control_plane_url,
+    ClientStore, KeySyncPolicy, OwnerCustodyKind, OwnerKeySlot, OwnerKeyVaultStore,
+    PenClientRecord, assert_owner_transport_key_separation, is_loopback_control_plane_host,
+    open_hot_keychain, open_owner_vault, seal_active_hgo1_bundle, validate_control_plane_url,
 };
 
 use super::recovery::{emit_recovery_phrase_callout, run_with_recovery_phrase_guard};
@@ -580,14 +579,15 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         parse_and_validate_relays(&all_relay_strs, ctx.allow_insecure_http)?;
 
         let store = ClientStore::open(ctx.state_dir.clone())?;
-        let keychain = open_device_keychains(&ctx.state_dir)?;
+        let hot = open_hot_keychain(&ctx.state_dir)?;
+        let owner = open_owner_vault(&ctx.state_dir)?;
 
         let sk_owner = Ed25519SecretKey::generate()?;
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &sk_owner.public_key(),
             WrapAlg::X25519MlKem768,
         )?;
-        let master_seed = load_or_init_master_seed(&keychain)?;
+        let master_seed = load_or_init_master_seed(&hot)?;
         let sk_transport = derive_pen_transport_key(&master_seed, &group_id);
         assert_owner_transport_key_separation(&sk_owner, &sk_transport)?;
 
@@ -620,7 +620,8 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             proxy,
             admission_input,
             store,
-            keychain,
+            hot,
+            owner,
             sk_owner,
             group_id,
             rec_bundle,
@@ -652,7 +653,8 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         proxy,
         admission_input,
         mut store,
-        keychain,
+        hot,
+        owner,
         sk_owner,
         group_id,
         rec_bundle,
@@ -874,19 +876,19 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 |_rec, root_dir| {
                     ClientStore::write_pending_op_locked(root_dir, &genesis)?;
                     if let Some(ref sealed) = pre_sealed_owner_vault {
-                        keychain.owner().write_sealed_active_vault(group_id, sealed)?;
+                        owner.write_sealed_active_owner_vault(group_id, sealed)?;
                     } else {
-                        keychain.store_secret(
-                            &KeychainSlot::owner_key(group_id),
+                        owner.store_owner_secret(
+                            &OwnerKeySlot::OwnerSigningKey(group_id),
                             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                             sk_owner.as_bytes(),
                         )?;
-                        store_owner_kem_keypair(&keychain, group_id, &owner_kem)
+                        store_owner_kem_keypair(&owner, group_id, &owner_kem)
                             .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     }
-                    store_device_hybrid_kem(&keychain, group_id, &dev_kem)
+                    store_device_hybrid_kem(&hot, group_id, &dev_kem)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                    store_pen_gmk(&keychain, group_id, &gmk_for_keychain)
+                    store_pen_gmk(&hot, group_id, &gmk_for_keychain)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     Ok(())
                 },
@@ -1037,20 +1039,11 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                     .append_entry(&sk_owner, &group_id, &grant_entry, None, &[])
                     .await?;
                 store.clear_pending_op(&group_id, grant_entry.body.seq)?;
-                let auto_grant = AutoRenewGrantRecord {
-                    grant_id,
-                    host_pubkey: sk_transport.public_key(),
-                    scope: AutoRenewScope::RootPen,
-                    ttl_days: crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix,
-                };
                 store.mutate_pen_with_locked_post_commit(
                     &group_id,
                     Some(&state_check),
                     |updated_rec| {
                         updated_rec.record_verified_authority_head(&state_check);
-                        updated_rec.auto_renew_grants.push(auto_grant);
                         Ok(())
                     },
                     |_, _| Ok(()),

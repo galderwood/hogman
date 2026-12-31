@@ -15,15 +15,6 @@ updates:
     groups:
       rust:
         patterns: ["*"]
-  - package-ecosystem: docker
-    directory: "/deploy/sidecar"
-    target-branch: dev
-    schedule:
-      interval: weekly
-      day: monday
-      time: "07:00"
-    cooldown:
-      default-days: 7
   - package-ecosystem: github-actions
     directory: "/"
     target-branch: dev

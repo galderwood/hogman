@@ -43,6 +43,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use hogman_dag::{Ed25519PublicKey, GroupId};
+use hogman_net::stream_http::{
+    Http1HeadError, Http1PrevalidateOutcome, Http1PrevalidatePolicy, PrefixedIo,
+    read_and_prevalidate_http1_head,
+};
 use hogman_net::transport::{NetRecvStream, NetSendStream};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -51,7 +55,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::AbortHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -63,7 +67,7 @@ use crate::http_proxy::{CancellableIrohBiStream, strip_hop_by_hop_headers};
 use crate::ssrf::{DialGuard, strip_untrusted_ingress_headers};
 use crate::stream_host::{
     AbortHandleOnDrop, LiveStreamService, StreamTarget, record_activity,
-    validate_stream_tcp_target, wait_for_idle_timeout,
+    validate_stream_loopback_target, wait_for_idle_timeout,
 };
 use crate::{HostdError, Result};
 
@@ -88,355 +92,40 @@ fn peer_id_prefix(peer: &Ed25519PublicKey) -> String {
     hex::encode(&peer.as_bytes()[..PEER_LOG_PREFIX_BYTES])
 }
 
-#[inline]
-fn is_http_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// Checks whether an incomplete head buffer (containing no `\r\n\r\n` yet) already contains
-/// forbidden bytes (`NUL`, bare `LF`, bare `CR`, control characters, or non-ASCII octets).
-fn incomplete_head_has_invalid_bytes(buf: &[u8]) -> bool {
-    for (idx, &b) in buf.iter().enumerate() {
-        if b == 0 || b >= 0x7F {
-            return true;
+fn map_head_error_to_http_status(err: Http1HeadError) -> (StatusCode, &'static str) {
+    match err {
+        Http1HeadError::BadFraming(_) | Http1HeadError::PolicyRejected(_) => {
+            (StatusCode::BAD_REQUEST, "malformed HTTP/1.1 request head\n")
         }
-        if b == b'\n' && (idx == 0 || buf[idx - 1] != b'\r') {
-            return true;
-        }
-        if b == b'\r' && idx + 1 < buf.len() && buf[idx + 1] != b'\n' {
-            return true;
-        }
-        if b < 0x20 && b != b'\r' && b != b'\n' && b != b'\t' {
-            return true;
-        }
+        Http1HeadError::TooManyHeaders => (
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "too many HTTP headers\n",
+        ),
+        Http1HeadError::HeadTooLarge => (
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "HTTP request headers too large\n",
+        ),
+        Http1HeadError::HeadTimeout => (
+            StatusCode::REQUEST_TIMEOUT,
+            "HTTP request header read timed out\n",
+        ),
+        Http1HeadError::PayloadTooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds max_body_bytes\n",
+        ),
     }
-    false
 }
 
 /// Strictly validates raw HTTP/1.1 request head bytes (excluding the terminating `\r\n\r\n`)
-/// BEFORE handing the stream to `hyper` so `hyper` cannot silently drop dual `Content-Length`
-/// headers, strip `Content-Length` on `CL+TE`, or accept compound `Transfer-Encoding` values.
+/// via [`hogman_net::stream_http::validate_raw_http1_head`] BEFORE handing bytes to `hyper`.
+#[cfg(test)]
 pub(crate) fn validate_raw_http1_request_head(
     head_without_terminator: &[u8],
     max_body_bytes: u64,
 ) -> std::result::Result<(), (StatusCode, &'static str)> {
-    if head_without_terminator.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "empty HTTP/1.1 request head\n"));
-    }
-
-    // Strictly verify ASCII-only, zero NUL, zero control chars, zero bare CR/LF.
-    for (idx, &b) in head_without_terminator.iter().enumerate() {
-        if b == 0 || b >= 0x7F {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid bytes in HTTP/1.1 request head\n",
-            ));
-        }
-        if b == b'\r' {
-            if head_without_terminator.get(idx + 1) != Some(&b'\n') {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "bare CR in HTTP/1.1 request head\n",
-                ));
-            }
-            continue;
-        }
-        if b == b'\n' {
-            if idx == 0 || head_without_terminator[idx - 1] != b'\r' {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "bare LF in HTTP/1.1 request head\n",
-                ));
-            }
-            continue;
-        }
-        if b < 0x20 && b != b'\t' {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "control character in HTTP/1.1 request head\n",
-            ));
-        }
-    }
-
-    let head_str = std::str::from_utf8(head_without_terminator).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "non-UTF-8 HTTP/1.1 request head\n",
-        )
-    })?;
-
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or((StatusCode::BAD_REQUEST, "missing HTTP/1.1 request line\n"))?;
-
-    let mut req_parts = request_line.split(' ');
-    let method = req_parts
-        .next()
-        .ok_or((StatusCode::BAD_REQUEST, "missing HTTP method\n"))?;
-    let target = req_parts
-        .next()
-        .ok_or((StatusCode::BAD_REQUEST, "missing HTTP request target\n"))?;
-    let version = req_parts
-        .next()
-        .ok_or((StatusCode::BAD_REQUEST, "missing HTTP version\n"))?;
-    if req_parts.next().is_some() {
-        return Err((StatusCode::BAD_REQUEST, "malformed HTTP/1.1 request line\n"));
-    }
-
-    if method.is_empty()
-        || !method.bytes().all(is_http_tchar)
-        || method == "CONNECT"
-        || method == "PRI"
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid or forbidden HTTP method\n",
-        ));
-    }
-
-    // Require strict origin-form URI starting with '/' (rejects absolute-form `http://...`,
-    // authority-form `host:port`, and asterisk-form `*`).
-    if !target.starts_with('/') || target.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "HTTP request target must be origin-form starting with '/'\n",
-        ));
-    }
-
-    if version != "HTTP/1.1" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "only HTTP/1.1 requests are supported\n",
-        ));
-    }
-
-    let mut header_count: usize = 0;
-    let mut host_count: usize = 0;
-    let mut content_length_count: usize = 0;
-    let mut declared_content_length: Option<u64> = None;
-    let mut transfer_encoding_count: usize = 0;
-
-    for line in lines {
-        header_count = header_count.saturating_add(1);
-        if header_count > HTTP_IDENTITY_MAX_HEADERS {
-            return Err((
-                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                "too many HTTP headers\n",
-            ));
-        }
-        if line.is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "empty header line in HTTP/1.1 request\n",
-            ));
-        }
-        if line.starts_with(' ') || line.starts_with('\t') {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "obs-fold header continuation is forbidden\n",
-            ));
-        }
-        let Some((name, raw_val)) = line.split_once(':') else {
-            return Err((StatusCode::BAD_REQUEST, "malformed HTTP header line\n"));
-        };
-        if name.is_empty() || !name.bytes().all(is_http_tchar) {
-            return Err((StatusCode::BAD_REQUEST, "invalid HTTP header name\n"));
-        }
-
-        let val = raw_val.trim_matches([' ', '\t']);
-        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b >= 0x7F) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid bytes in HTTP header value\n",
-            ));
-        }
-
-        if name.eq_ignore_ascii_case("host") {
-            host_count = host_count.saturating_add(1);
-            if host_count > 1 {
-                return Err((StatusCode::BAD_REQUEST, "duplicate Host header\n"));
-            }
-        } else if name.eq_ignore_ascii_case("upgrade") {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "HTTP Upgrade requests are not permitted\n",
-            ));
-        } else if name.eq_ignore_ascii_case("connection") {
-            for tok in val.split(',') {
-                if tok.trim_matches([' ', '\t']).eq_ignore_ascii_case("upgrade") {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Connection: upgrade is not permitted\n",
-                    ));
-                }
-            }
-        } else if name.eq_ignore_ascii_case("content-length") {
-            content_length_count = content_length_count.saturating_add(1);
-            if content_length_count > 1 {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "multiple Content-Length headers are forbidden\n",
-                ));
-            }
-            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid or comma-separated Content-Length header\n",
-                ));
-            }
-            let parsed = val.parse::<u64>().map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Content-Length exceeds maximum supported size\n",
-                )
-            })?;
-            declared_content_length = Some(parsed);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            transfer_encoding_count = transfer_encoding_count.saturating_add(1);
-            if transfer_encoding_count > 1 {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "multiple Transfer-Encoding headers are forbidden\n",
-                ));
-            }
-            if !val.eq_ignore_ascii_case("chunked") {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "unsupported Transfer-Encoding (only single 'chunked' is allowed)\n",
-                ));
-            }
-        }
-    }
-
-    if host_count != 1 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "HTTP/1.1 request must contain exactly one Host header\n",
-        ));
-    }
-
-    if content_length_count > 0 && transfer_encoding_count > 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Content-Length and Transfer-Encoding cannot both be present\n",
-        ));
-    }
-
-    if let Some(cl) = declared_content_length
-        && cl > max_body_bytes
-    {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body exceeds max_body_bytes\n",
-        ));
-    }
-
-    Ok(())
-}
-
-enum HeadPreValidateOutcome {
-    Valid(Vec<u8>),
-    EmptyEof,
-    Cancelled,
-    Reject {
-        status: StatusCode,
-        body: &'static str,
-    },
-}
-
-async fn read_and_prevalidate_http1_head<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    max_body_bytes: u64,
-    timeout: Duration,
-    cancel: &CancellationToken,
-) -> HeadPreValidateOutcome {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 4096];
-
-    loop {
-        if let Some(pos) = find_crlf_crlf(&buf) {
-            let head_wire_len = pos + 4;
-            if head_wire_len > HTTP_IDENTITY_MAX_BUF_SIZE {
-                return HeadPreValidateOutcome::Reject {
-                    status: StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                    body: "HTTP request headers too large\n",
-                };
-            }
-            return match validate_raw_http1_request_head(&buf[..pos], max_body_bytes) {
-                Ok(()) => HeadPreValidateOutcome::Valid(buf),
-                Err((status, body)) => HeadPreValidateOutcome::Reject { status, body },
-            };
-        }
-
-        if incomplete_head_has_invalid_bytes(&buf) {
-            return HeadPreValidateOutcome::Reject {
-                status: StatusCode::BAD_REQUEST,
-                body: "malformed HTTP/1.1 request head\n",
-            };
-        }
-
-        if buf.len() >= HTTP_IDENTITY_MAX_BUF_SIZE {
-            return HeadPreValidateOutcome::Reject {
-                status: StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                body: "HTTP request headers too large\n",
-            };
-        }
-
-        let max_read = (HTTP_IDENTITY_MAX_BUF_SIZE - buf.len()).min(tmp.len());
-        let read_res = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return HeadPreValidateOutcome::Cancelled,
-            res = tokio::time::timeout_at(deadline, stream.read(&mut tmp[..max_read])) => res,
-        };
-
-        match read_res {
-            Ok(Ok(0)) => {
-                if buf.is_empty() {
-                    return HeadPreValidateOutcome::EmptyEof;
-                }
-                return HeadPreValidateOutcome::Reject {
-                    status: StatusCode::BAD_REQUEST,
-                    body: "truncated HTTP/1.1 request head\n",
-                };
-            }
-            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
-            Ok(Err(_)) => {
-                if cancel.is_cancelled() {
-                    return HeadPreValidateOutcome::Cancelled;
-                }
-                return HeadPreValidateOutcome::EmptyEof;
-            }
-            Err(_) => {
-                return HeadPreValidateOutcome::Reject {
-                    status: StatusCode::REQUEST_TIMEOUT,
-                    body: "HTTP request header read timed out\n",
-                };
-            }
-        }
-    }
+    let policy = Http1PrevalidatePolicy::host_identity(HTTP_IDENTITY_MAX_BUF_SIZE, max_body_bytes);
+    hogman_net::stream_http::validate_raw_http1_head(head_without_terminator, &policy)
+        .map_err(map_head_error_to_http_status)
 }
 
 async fn write_raw_http1_error_and_close<W: AsyncWrite + Unpin>(
@@ -654,72 +343,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackingBiStream<S> {
         if self.cancel_fut.as_mut().poll(cx).is_ready() {
             return Pin::new(&mut self.inner).poll_shutdown(cx);
         }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// Replays pre-validated request head bytes (plus any already-buffered body prefix) before
-/// delegating seamlessly to the underlying stream.
-struct PrefixedIo<S> {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: S,
-}
-
-impl<S: fmt::Debug> fmt::Debug for PrefixedIo<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PrefixedIo")
-            .field("remaining_prefix", &self.prefix.len().saturating_sub(self.pos))
-            .field("inner", &self.inner)
-            .finish()
-    }
-}
-
-impl<S> PrefixedIo<S> {
-    fn new(prefix: Vec<u8>, inner: S) -> Self {
-        Self {
-            prefix,
-            pos: 0,
-            inner,
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.pos < self.prefix.len() {
-            let avail = self.prefix.len() - self.pos;
-            let take = avail.min(buf.remaining());
-            buf.put_slice(&self.prefix[self.pos..self.pos + take]);
-            self.pos += take;
-            if self.pos == self.prefix.len() {
-                self.prefix = Vec::new();
-                self.pos = 0;
-            }
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -944,19 +567,22 @@ async fn serve_http_identity_io<S>(
         stream_cancel.clone(),
     );
 
-    // 1. Pre-validate raw HTTP/1.1 request head BEFORE hyper can normalize/drop CL+TE,
-    //    duplicate Content-Length, non-chunked TE, obs-fold, or invalid bytes.
+    // 1. Pre-validate raw HTTP/1.1 request head via `hogman_net::stream_http` BEFORE hyper can
+    //    normalize/drop CL+TE, duplicate Content-Length, non-chunked TE, obs-fold, or invalid bytes.
+    let policy =
+        Http1PrevalidatePolicy::host_identity(HTTP_IDENTITY_MAX_BUF_SIZE, service.max_body_bytes());
     let raw_prefix = match read_and_prevalidate_http1_head(
         &mut tracked_stream,
-        service.max_body_bytes(),
+        &policy,
         HTTP_IDENTITY_HEADER_READ_TIMEOUT,
         &stream_cancel,
     )
     .await
     {
-        HeadPreValidateOutcome::Valid(buf) => buf,
-        HeadPreValidateOutcome::EmptyEof | HeadPreValidateOutcome::Cancelled => return,
-        HeadPreValidateOutcome::Reject { status, body } => {
+        Http1PrevalidateOutcome::Valid(buf) => buf,
+        Http1PrevalidateOutcome::EmptyEof | Http1PrevalidateOutcome::Cancelled => return,
+        Http1PrevalidateOutcome::Rejected(err) => {
+            let (status, body) = map_head_error_to_http_status(err);
             debug!(
                 peer = %peer_prefix,
                 status = status.as_u16(),
@@ -1056,7 +682,7 @@ async fn handle_http_identity_request(
 
     let upstream_host = match ctx.service.target() {
         StreamTarget::UnixSocket(_) => "localhost".to_owned(),
-        StreamTarget::LoopbackTcp(addr) => addr.to_string(),
+        StreamTarget::LoopbackAddr(addr) => addr.to_string(),
     };
     let Ok(host_hv) = HeaderValue::from_str(&upstream_host) else {
         return log_and_return(
@@ -1310,8 +936,8 @@ async fn dial_verified_upstream(ctx: &HttpIdentityContext) -> Result<BoxedUpstre
         ));
     }
     match ctx.service.target() {
-        StreamTarget::LoopbackTcp(addr) => {
-            let validated = validate_stream_tcp_target(
+        StreamTarget::LoopbackAddr(addr) => {
+            let validated = validate_stream_loopback_target(
                 ctx.service.service(),
                 *addr,
                 ctx.service.allowed_peers(),
@@ -1342,7 +968,7 @@ async fn dial_verified_upstream(ctx: &HttpIdentityContext) -> Result<BoxedUpstre
         StreamTarget::UnixSocket(path) => {
             #[cfg(unix)]
             {
-                use crate::sidecar::{
+                use crate::unix_sock::{
                     UnixPeerCredPolicy, UnixSocketAccessMode, connect_verified_unix_socket,
                 };
 
@@ -1494,7 +1120,7 @@ mod tests {
         let registry = StreamHostRegistry::new();
         let mut spec = StreamServiceSpec::new(
             "sse-direct-loss",
-            StreamTarget::LoopbackTcp(addr),
+            StreamTarget::LoopbackAddr(addr),
             crate::acl::AllowedPeers::Explicit(HashSet::from([peer])),
         );
         spec.http_identity = true;

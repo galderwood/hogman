@@ -1,17 +1,17 @@
 //! Strict local target validation for `hogman-hostd` (`#4395`, D-92).
 //!
 //! Pure validation rules live in [`hogman_net::target_validation`]; this module provides
-//! `HostdError`-typed wrappers, `GameProtocol` string parsing, and no-follow
+//! `HostdError`-typed wrappers, `StreamProto` string parsing, and no-follow
 //! `cap_std::fs::Dir` opening on Unix and Windows.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use hogman_dag::StreamProto;
 use url::Url;
 
 pub use hogman_net::target_validation::TargetValidationPolicy;
 
-use crate::config::GameProtocol;
 use crate::{HostdError, Result};
 
 /// Validates a target IP address against [`TargetValidationPolicy`], returning the
@@ -45,17 +45,12 @@ pub fn validate_web_target(raw_url: &str, policy: &TargetValidationPolicy) -> Re
     )?)
 }
 
-/// Strictly parses a Game share transport protocol string (`"tcp"`, `"udp"`, or `"tcp_udp"`).
-pub fn parse_game_protocol(raw: &str) -> Result<GameProtocol> {
-    match hogman_dag::GameProtocol::parse_strict(raw) {
-        Ok(hogman_dag::GameProtocol::Tcp) => Ok(GameProtocol::Tcp),
-        Ok(hogman_dag::GameProtocol::Udp) => Ok(GameProtocol::Udp),
-        Ok(hogman_dag::GameProtocol::TcpUdp) => Ok(GameProtocol::TcpUdp),
-        Err(err) => Err(HostdError::Config(err.to_string())),
-    }
+/// Strictly parses a stream listener transport protocol string (`"tcp"`, `"udp"`, or `"tcp_udp"`).
+pub fn parse_game_protocol(raw: &str) -> Result<StreamProto> {
+    StreamProto::parse_strict(raw).map_err(|err| HostdError::Config(err.to_string()))
 }
 
-/// Strictly validates a Direct-Only Game share backend address (`<ip>:<port>` or
+/// Strictly validates a Direct-Only UDP/game backend address (`<ip>:<port>` or
 /// `localhost:<port>`) against D-92 port restrictions and [`TargetValidationPolicy`].
 pub fn validate_game_backend_addr(
     raw: &str,
@@ -66,12 +61,12 @@ pub fn validate_game_backend_addr(
     )?)
 }
 
-/// Strictly validates both game transport protocol and backend address (`D-92`).
+/// Strictly validates both stream transport protocol and backend address (`D-92`).
 pub fn validate_game_target(
     game_proto: &str,
     backend_addr: &str,
     policy: &TargetValidationPolicy,
-) -> Result<(GameProtocol, SocketAddr)> {
+) -> Result<(StreamProto, SocketAddr)> {
     let proto = parse_game_protocol(game_proto)?;
     let addr = validate_game_backend_addr(backend_addr, policy)?;
     Ok((proto, addr))
@@ -101,7 +96,7 @@ fn open_folder_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
 
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock())
+        .custom_flags(crate::unix_sock::unix_o_nofollow() | crate::unix_sock::unix_o_nonblock())
         .open(path)
 }
 

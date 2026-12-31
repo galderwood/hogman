@@ -26,7 +26,7 @@ use crate::registry_client::{
     RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
 use crate::state::{
-    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, WakeBindingState, open_hot_keychain,
+    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, open_hot_keychain,
     sweep_expired_door_keys, validate_control_plane_url,
 };
 
@@ -335,7 +335,8 @@ impl SseLineParser {
 }
 
 /// Configuration for one pen's signed SSE `/watch` listener task.
-pub(super) struct PenSseWatchParams {
+#[derive(Debug)]
+pub struct PenSseWatchParams {
     pub group_id: GroupId,
     pub registry_url: Url,
     pub proxy: Option<Url>,
@@ -459,6 +460,159 @@ pub(super) fn sweep_non_active_pen_gmks_on_startup(state_dir: &std::path::Path) 
     }
 }
 
+/// Best-effort idempotent startup sweep zero-wiping any leftover retired
+/// `<state_dir>/pens/<gid>/wakes.json` files left on disk by pre-Wave-4C-1 versions (`#6610`).
+/// Never panics or crashes the daemon on error; logs warnings if a leftover entry is refused
+/// (e.g., symlink, reparse point, or non-owner-owned).
+pub(super) fn sweep_retired_wakes_files_on_startup(state_dir: &std::path::Path) {
+    let mut wiped = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) {
+        for pen in store.list_pens() {
+            seen.insert(pen.group_id.to_hex());
+            match crate::state::cleanup_retired_wakes_file(state_dir, &pen.group_id) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    group_id = %pen.group_id.to_hex(),
+                    %err,
+                    "daemon startup retired wakes.json cleanup refused/failed"
+                ),
+            }
+        }
+    }
+
+    let pens_dir = state_dir.join("pens");
+    let pens_meta = match std::fs::symlink_metadata(&pens_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if wiped > 0 {
+                debug!(wiped, "daemon startup zero-wiped retired wakes.json files");
+            }
+            return;
+        }
+        Err(err) => {
+            warn!(%err, "daemon startup retired wakes.json sweep failed inspecting pens dir");
+            return;
+        }
+    };
+    #[cfg(windows)]
+    let pens_is_reparse = {
+        use std::os::windows::fs::MetadataExt;
+        (pens_meta.file_attributes() & 0x0400) != 0
+    };
+    #[cfg(not(windows))]
+    let pens_is_reparse = false;
+    if pens_meta.file_type().is_symlink() || pens_is_reparse || !pens_meta.file_type().is_dir() {
+        warn!(
+            path = %pens_dir.display(),
+            "daemon startup retired wakes.json sweep refused symlink or non-directory pens dir"
+        );
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&pens_dir) {
+        for entry in entries.flatten().take(1024) {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if seen.contains(name_str) {
+                continue;
+            }
+            let pen_dir = entry.path();
+            match crate::state::cleanup_retired_wakes_file_in_pen_dir(&pen_dir) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    path = %pen_dir.display(),
+                    %err,
+                    "daemon startup retired wakes.json cleanup refused/failed"
+                ),
+            }
+        }
+    }
+    if wiped > 0 {
+        debug!(wiped, "daemon startup zero-wiped retired wakes.json files");
+    }
+}
+
+/// Best-effort idempotent startup sweep zero-wiping any leftover retired
+/// `<state_dir>/pobox/<gid>/sealed_secrets/` directories left on disk by pre-Wave-4C-2
+/// versions (`#6610`). Never panics or crashes the daemon on error; logs warnings if a leftover
+/// entry is refused (e.g., symlink, reparse point, or non-owner-owned).
+pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Path) {
+    let mut wiped = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) {
+        for pen in store.list_pens() {
+            seen.insert(pen.group_id.to_hex());
+            match crate::state::cleanup_retired_sealed_secrets_dir(state_dir, &pen.group_id) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    group_id = %pen.group_id.to_hex(),
+                    %err,
+                    "daemon startup retired sealed_secrets/ cleanup refused/failed"
+                ),
+            }
+        }
+    }
+
+    let pobox_dir = state_dir.join("pobox");
+    let pobox_meta = match std::fs::symlink_metadata(&pobox_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if wiped > 0 {
+                debug!(
+                    removed_dirs = wiped,
+                    "daemon startup cleaned up retired sealed_secrets/ directories"
+                );
+            }
+            return;
+        }
+        Err(err) => {
+            warn!(%err, "daemon startup retired sealed_secrets/ sweep failed inspecting pobox dir");
+            return;
+        }
+    };
+    if crate::state::is_symlink_or_reparse_point(&pobox_meta) || !pobox_meta.file_type().is_dir() {
+        warn!(
+            path = %pobox_dir.display(),
+            "daemon startup retired sealed_secrets/ sweep refused symlink or non-directory pobox dir"
+        );
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&pobox_dir) {
+        for entry in entries.flatten().take(1024) {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if seen.contains(name_str) {
+                continue;
+            }
+            let pobox_pen_dir = entry.path();
+            match crate::state::cleanup_retired_sealed_secrets_dir_in_pobox_dir(&pobox_pen_dir) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    path = %pobox_pen_dir.display(),
+                    %err,
+                    "daemon startup retired sealed_secrets/ cleanup refused/failed"
+                ),
+            }
+        }
+    }
+    if wiped > 0 {
+        debug!(
+            removed_dirs = wiped,
+            "daemon startup cleaned up retired sealed_secrets/ directories"
+        );
+    }
+}
+
 /// Coalescing signal handle triggering a pen's background PO Box sync worker (`DX-07`/`RT-04`).
 #[derive(Debug, Clone)]
 pub(super) struct PoboxWakeSignal {
@@ -483,7 +637,7 @@ impl PoboxWakeSignal {
 /// Best-effort handler for coalesced PO Box SSE/startup/reconcile wakeups (`pobox_direct`,
 /// `pobox_shout`, `pobox_resync`). Runs independently of Layer-0 sync and never stalls it.
 ///
-/// Emits metadata-only [`DaemonEvent::MessageReceived`] and [`DaemonEvent::ShoutReceived`]
+/// Emits metadata-only [`DaemonEvent::PoboxDirectReceived`] and [`DaemonEvent::ShoutReceived`]
 /// events onto `event_bus` for every newly committed message/shout.
 #[cfg(test)]
 pub(super) async fn handle_pobox_wake(
@@ -505,107 +659,6 @@ pub(super) async fn handle_pobox_wake(
     .await;
 }
 
-/// Shared coordination state for standalone (`hogman inbox --watch --standalone`) Layer-1
-/// `PenDirectory` hydration and SSE `head_seq` tracking (`#6145`).
-#[derive(Clone)]
-struct StandaloneDirectorySync {
-    head_seq: Arc<AtomicU64>,
-    dir_refresh: Arc<AtomicBool>,
-}
-
-/// Best-effort Layer-1 `PenDirectory` hydration for `hogman inbox --watch --standalone` (`#6145`).
-///
-/// Uses strictly the pen's `HotKeychain` `PenGmk` (zero `OwnerKeyVault` required). Fetches and
-/// cryptographically verifies the latest Owner-signed `SignedDirectorySnapshot` from the registry
-/// (falling back to the latest inline Layer-0 directory when the registry returns 404) and
-/// atomically persists `rec.directory` + `rec.directory_seq` into `ClientStore` when the pen
-/// remains `Active` at the same `(owner_epoch, gmk_epoch)` without regressing `directory_seq`.
-///
-/// Non-fatal on error: logs a warning and returns so direct/shout PO Box sync still completes.
-async fn hydrate_standalone_pen_directory_best_effort(
-    store: &mut ClientStore,
-    keychain: &dyn crate::state::HotKeychainStore,
-    client: &RegistryClient,
-    sk_device: &Ed25519SecretKey,
-    state: &hogman_dag::AuthorityState,
-) {
-    let group_id = state.group_id();
-    let group_id_hex = group_id.to_hex();
-    if let Err(err) =
-        ops::load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_device, state).await
-    {
-        warn!(
-            group_id = %group_id_hex,
-            %err,
-            "standalone PO Box sync skipped PenDirectory hydration (verified GMK unavailable)"
-        );
-        return;
-    }
-    let hydrated = match ops::load_or_hydrate_directory(
-        store,
-        keychain,
-        state,
-        Some(client),
-        sk_device,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(err) => {
-            let err = ops::map_canonical_cbor_upgrade_error(err);
-            warn!(
-                group_id = %group_id_hex,
-                %err,
-                "standalone PO Box sync failed hydrating PenDirectory from registry"
-            );
-            return;
-        }
-    };
-
-    let target_owner_epoch = state.owner_epoch();
-    let target_gmk_epoch = state.gmk_epoch();
-    let needs_persist = store.get_pen(&group_id).is_some_and(|rec| {
-        matches!(rec.status, PenLifecycleStatus::Active)
-            && rec.owner_epoch == target_owner_epoch
-            && rec.gmk_epoch == target_gmk_epoch
-            && (rec.directory.as_ref() != Some(&hydrated.snapshot)
-                || hydrated.dir_seq > rec.directory_seq)
-    });
-    if !needs_persist {
-        return;
-    }
-
-    let snapshot = hydrated.snapshot;
-    let dir_seq = hydrated.dir_seq;
-    if let Err(err) = store.mutate_pen_atomic(&group_id, |updated_rec| {
-        if !matches!(updated_rec.status, PenLifecycleStatus::Active) {
-            return Ok(());
-        }
-        updated_rec.verify_authority_state(state)?;
-        if updated_rec.owner_epoch != target_owner_epoch
-            || updated_rec.gmk_epoch != target_gmk_epoch
-        {
-            return Ok(());
-        }
-        if dir_seq < updated_rec.directory_seq {
-            return Ok(());
-        }
-        if dir_seq > updated_rec.directory_seq
-            || updated_rec.directory.as_ref() != Some(&snapshot)
-        {
-            updated_rec.directory = Some(snapshot);
-            updated_rec.directory_seq = dir_seq;
-        }
-        Ok(())
-    }) {
-        warn!(
-            group_id = %group_id_hex,
-            %err,
-            "standalone PO Box sync failed persisting hydrated PenDirectory"
-        );
-    }
-}
-
 /// Drains local PO Box lanes for `group_id` on an explicit wakeup and publishes
 /// metadata-only [`DaemonEvent`]s onto `event_bus`.
 pub async fn handle_pobox_wake_with_bus(
@@ -616,30 +669,6 @@ pub async fn handle_pobox_wake_with_bus(
     wake: PoboxWake,
     event_bus: Option<&DaemonEventBus>,
     authority_cache: Option<&Arc<ValidatedAuthorityCache>>,
-) {
-    handle_pobox_wake_with_bus_inner(
-        state_dir,
-        group_id,
-        registry_url,
-        allow_insecure_http,
-        wake,
-        event_bus,
-        authority_cache,
-        None,
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_pobox_wake_with_bus_inner(
-    state_dir: &std::path::Path,
-    group_id: &GroupId,
-    registry_url: &Url,
-    allow_insecure_http: bool,
-    wake: PoboxWake,
-    event_bus: Option<&DaemonEventBus>,
-    authority_cache: Option<&Arc<ValidatedAuthorityCache>>,
-    standalone_dir_sync: Option<&StandaloneDirectorySync>,
 ) {
     let sd = state_dir.to_path_buf();
     let gid = *group_id;
@@ -714,9 +743,6 @@ async fn handle_pobox_wake_with_bus_inner(
     };
     let group_id_hex = group_id.to_hex();
     let sk_device = derive_pen_transport_key(&master_seed, group_id);
-    let prev_head_seq = local_state.head_seq();
-    let prev_owner_epoch = local_state.owner_epoch();
-    let prev_gmk_epoch = local_state.gmk_epoch();
     // Sync Layer-0 authority state before reading direct mail or shouts (fail closed on error),
     // reusing the already-loaded/cached verified local AuthorityState for incremental sync.
     let (mut state, _meta) = match ops::sync_authority_state_from_registry_with_local(
@@ -741,31 +767,6 @@ async fn handle_pobox_wake_with_bus_inner(
         return;
     }
 
-    // Standalone watch mode (`#6145`): hydrate and persist Layer-1 `PenDirectory` BEFORE
-    // decoding/emitting DMs and shouts whenever Layer-0 progressed, an active device is missing
-    // from the cached directory, or an SSE/periodic directory refresh was requested.
-    if let Some(dir_sync) = standalone_dir_sync {
-        dir_sync.head_seq.store(state.head_seq(), Ordering::Release);
-        let dir_requested = dir_sync.dir_refresh.swap(false, Ordering::AcqRel);
-        let head_or_epoch_changed = state.head_seq() != prev_head_seq
-            || state.owner_epoch() != prev_owner_epoch
-            || state.gmk_epoch() != prev_gmk_epoch;
-        let missing_active_device = store.get_pen(group_id).is_some_and(|rec| {
-            rec.directory.as_ref().is_none_or(|dir| {
-                state
-                    .active_devices()
-                    .keys()
-                    .any(|pk| !dir.members.contains_key(pk))
-            })
-        });
-        if dir_requested || head_or_epoch_changed || missing_active_device {
-            hydrate_standalone_pen_directory_best_effort(
-                &mut store, &keychain, &client, &sk_device, &state,
-            )
-            .await;
-        }
-    }
-
     let now_unix = ops::unix_now_secs();
     let bits = wake.bits();
 
@@ -787,54 +788,14 @@ async fn handle_pobox_wake_with_bus_inner(
                     Ok(out) => {
                         if let Some(bus) = event_bus {
                             for item in out.committed {
-                                bus.publish(DaemonEvent::MessageReceived {
+                                bus.publish(DaemonEvent::PoboxDirectReceived {
                                     pen: pen_slug.clone(),
                                     group_id: group_id_hex.clone(),
-                                    kind: item.kind.as_str().to_owned(),
+                                    app: item.app,
                                     msg_id: item.msg_id_hex,
                                     sender_peer_id: item.sender_peer_id,
-                                    app: item.app,
                                     received_at_unix: item.received_at_unix,
                                 });
-                            }
-                            for upd in out.wake_updates {
-                                // CRITICAL (#5608): WakeConfig updates emit ONLY host-only
-                                // `WakeConfigRotated` / `WakeConfigReceived` events
-                                // (`is_api_visible() == false`) — NEVER `MessageReceived`.
-                                if !upd.is_clear
-                                    && matches!(
-                                        upd.new_state,
-                                        WakeBindingState::Trusted | WakeBindingState::HalfOpenProbe
-                                    )
-                                {
-                                    bus.publish(DaemonEvent::WakeConfigRotated {
-                                        pen: pen_slug.clone(),
-                                        group_id: group_id_hex.clone(),
-                                        bot_peer_id: upd.bot_peer_id,
-                                        config_seq: upd.config_seq,
-                                        path_changed: upd.path_changed,
-                                    });
-                                } else {
-                                    let state_str = match upd.new_state {
-                                        WakeBindingState::PendingConsent => "pending_consent",
-                                        WakeBindingState::ReconsentRequired => "reconsent_required",
-                                        WakeBindingState::Cleared => "cleared",
-                                        WakeBindingState::Trusted => "trusted",
-                                        WakeBindingState::HalfOpenProbe => "half_open_probe",
-                                        WakeBindingState::PausedCircuitBreaker => {
-                                            "paused_circuit_breaker"
-                                        }
-                                    };
-                                    bus.publish(DaemonEvent::WakeConfigReceived {
-                                        pen: pen_slug.clone(),
-                                        group_id: group_id_hex.clone(),
-                                        bot_peer_id: upd.bot_peer_id,
-                                        config_seq: upd.config_seq,
-                                        state: state_str.to_owned(),
-                                        url_host: upd.url_host,
-                                        path_fp: upd.path_fp,
-                                    });
-                                }
                             }
                         }
                     }
@@ -860,6 +821,7 @@ async fn handle_pobox_wake_with_bus_inner(
                     bus.publish(DaemonEvent::ShoutReceived {
                         pen: pen_slug.clone(),
                         group_id: group_id_hex.clone(),
+                        app: item.app,
                         msg_id: item.msg_id_hex,
                         sender_peer_id: item.sender_peer_id,
                         received_at_unix: item.received_at_unix,
@@ -889,13 +851,6 @@ async fn handle_pobox_wake_with_bus_inner(
                         {
                             Ok((resynced_state, _meta)) => {
                                 state = resynced_state;
-                                if let Some(dir_sync) = standalone_dir_sync {
-                                    dir_sync.head_seq.store(state.head_seq(), Ordering::Release);
-                                    hydrate_standalone_pen_directory_best_effort(
-                                        &mut store, &keychain, &client, &sk_device, &state,
-                                    )
-                                    .await;
-                                }
                                 match ops::load_or_unwrap_verified_pen_gmk(
                                     &mut store, &keychain, &client, &sk_device, &state,
                                 )
@@ -958,29 +913,6 @@ pub(super) fn spawn_pobox_wake_worker_for_pen(
     authority_cache: Option<Arc<ValidatedAuthorityCache>>,
     cancel: CancellationToken,
 ) -> (PoboxWakeSignal, JoinHandle<()>) {
-    spawn_pobox_wake_worker_for_pen_inner(
-        state_dir,
-        group_id,
-        registry_url,
-        allow_insecure_http,
-        event_bus,
-        authority_cache,
-        None,
-        cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_pobox_wake_worker_for_pen_inner(
-    state_dir: PathBuf,
-    group_id: GroupId,
-    registry_url: Url,
-    allow_insecure_http: bool,
-    event_bus: Option<DaemonEventBus>,
-    authority_cache: Option<Arc<ValidatedAuthorityCache>>,
-    standalone_dir_sync: Option<StandaloneDirectorySync>,
-    cancel: CancellationToken,
-) -> (PoboxWakeSignal, JoinHandle<()>) {
     let signal = PoboxWakeSignal::new();
     // Trigger #1 (`DX-07`/`RT-04`): drain queued direct + shout mail on pen startup.
     signal.wake(PoboxWake::Both);
@@ -993,7 +925,6 @@ fn spawn_pobox_wake_worker_for_pen_inner(
         Arc::clone(&signal.notify),
         event_bus,
         authority_cache,
-        standalone_dir_sync,
         cancel,
     );
     (signal, handle)
@@ -1009,7 +940,6 @@ fn spawn_pobox_wake_worker(
     notify: Arc<Notify>,
     event_bus: Option<DaemonEventBus>,
     authority_cache: Option<Arc<ValidatedAuthorityCache>>,
-    standalone_dir_sync: Option<StandaloneDirectorySync>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1034,7 +964,7 @@ fn spawn_pobox_wake_worker(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
-                    _ = handle_pobox_wake_with_bus_inner(
+                    _ = handle_pobox_wake_with_bus(
                         &state_dir,
                         &group_id,
                         &registry_url,
@@ -1042,7 +972,6 @@ fn spawn_pobox_wake_worker(
                         wake,
                         event_bus.as_ref(),
                         authority_cache.as_ref(),
-                        standalone_dir_sync.as_ref(),
                     ) => {}
                 }
             }
@@ -1055,30 +984,70 @@ fn spawn_pobox_wake_worker(
     })
 }
 
+/// RAII health-state tracker updating a pen's `sse_healthy` flag and waking the per-pen
+/// reconcile loop strictly when the stream transitions between healthy and unhealthy (`RUN-035`).
+struct SseHealthTracker(Option<(Arc<AtomicBool>, Arc<Notify>)>);
+
+impl SseHealthTracker {
+    fn set(&self, healthy: bool) {
+        if let Some((ref flag, ref notify)) = self.0 {
+            let prev = flag.swap(healthy, Ordering::AcqRel);
+            if prev != healthy {
+                notify.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for SseHealthTracker {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// Spawns a signed SSE `/v2/pens/{group_id}/watch?since_seq={head_seq}` background listener
 /// that wakes `sync_notify` whenever `log_entry`, `directory_updated`, `host_shares`, or `resync` arrives.
-#[cfg(test)]
-pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
-    spawn_pen_sse_watcher_inner(params, None, None)
+pub fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
+    spawn_pen_sse_watcher_inner(params, None, None, None)
 }
 
 /// Variant of [`spawn_pen_sse_watcher`] that sweeps expired door keys on startup, drains PO Box
-/// on every SSE `/watch` (re)connect (`DX-07`/`RT-04`), and dispatches coalesced `pobox_direct`,
-/// `pobox_shout`, and `pobox_resync` wakeups through `pobox_signal`.
+/// on every SSE `/watch` (re)connect (`DX-07`/`RT-04`), dispatches coalesced `pobox_direct`,
+/// `pobox_shout`, and `pobox_resync` wakeups through `pobox_signal`, and tracks live SSE
+/// stream health via `(sse_healthy, sse_state_notify)` for idle fallback backoff (`RUN-035`).
 pub(super) fn spawn_pen_sse_watcher_with_pobox(
     params: PenSseWatchParams,
     state_dir: PathBuf,
     pobox_signal: PoboxWakeSignal,
+    sse_healthy: Arc<AtomicBool>,
+    sse_state_notify: Arc<Notify>,
 ) -> JoinHandle<()> {
-    spawn_pen_sse_watcher_inner(params, Some(state_dir), Some(pobox_signal))
+    spawn_pen_sse_watcher_inner(
+        params,
+        Some(state_dir),
+        Some(pobox_signal),
+        Some((sse_healthy, sse_state_notify)),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn spawn_pen_sse_watcher_with_health(
+    params: PenSseWatchParams,
+    sse_healthy: Arc<AtomicBool>,
+    sse_state_notify: Arc<Notify>,
+) -> JoinHandle<()> {
+    spawn_pen_sse_watcher_inner(params, None, None, Some((sse_healthy, sse_state_notify)))
 }
 
 fn spawn_pen_sse_watcher_inner(
     params: PenSseWatchParams,
     pobox_state_dir: Option<PathBuf>,
     external_pobox_signal: Option<PoboxWakeSignal>,
+    sse_health: Option<(Arc<AtomicBool>, Arc<Notify>)>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let health = SseHealthTracker(sse_health);
+        health.set(false);
         if let Some(ref state_dir) = pobox_state_dir {
             let sd = state_dir.clone();
             let now_unix = ops::unix_now_secs();
@@ -1212,6 +1181,7 @@ fn spawn_pen_sse_watcher_inner(
                         return;
                     }
                     backoff = min_backoff;
+                    health.set(true);
                     // Trigger #2 (`DX-07`/`RT-04`): drain queued PO Box direct + shout mail on
                     // every SSE `/watch` (re)connect so mail queued while offline is delivered!
                     if let Some(ref sig) = pobox_signal {
@@ -1260,8 +1230,10 @@ fn spawn_pen_sse_watcher_inner(
                             }
                         }
                     }
+                    health.set(false);
                 }
                 Ok(Ok(r)) => {
+                    health.set(false);
                     let status = r.status();
                     debug!(%status, group_id = %group_hex, "daemon SSE watch returned non-2xx; backing off");
                     if status == http::StatusCode::FORBIDDEN {
@@ -1269,9 +1241,11 @@ fn spawn_pen_sse_watcher_inner(
                     }
                 }
                 Ok(Err(err)) => {
+                    health.set(false);
                     debug!(%err, group_id = %group_hex, "daemon SSE watch unreachable; continuing offline");
                 }
                 Err(_) => {
+                    health.set(false);
                     debug!(
                         group_id = %group_hex,
                         timeout_secs = SSE_HEADER_TIMEOUT.as_secs(),
@@ -1288,104 +1262,6 @@ fn spawn_pen_sse_watcher_inner(
             backoff = (backoff * 2).min(max_backoff);
         }
     })
-}
-
-/// Background handle owning standalone SSE + startup/reconnect/periodic PO Box sync tasks
-/// for `hogman inbox --watch --standalone` (all tasks abort cleanly on [`Drop`]).
-#[derive(Debug)]
-pub struct StandalonePoboxSyncHandle {
-    cancel: CancellationToken,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl Drop for StandalonePoboxSyncHandle {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
-    }
-}
-
-/// Starts a standalone per-pen PO Box sync loop (startup drain, signed SSE `/watch` with
-/// reconnect drain + live `pobox_*` wakes, and periodic tick drain) publishing metadata-only
-/// [`DaemonEvent`]s onto `event_bus`.
-#[allow(clippy::too_many_arguments)]
-pub fn start_standalone_pobox_sync(
-    state_dir: PathBuf,
-    group_id: GroupId,
-    registry_url: Url,
-    proxy: Option<Url>,
-    sk_transport: Ed25519SecretKey,
-    head_seq: u64,
-    allow_insecure_http: bool,
-    sync_interval: Duration,
-    event_bus: DaemonEventBus,
-    parent_cancel: CancellationToken,
-) -> StandalonePoboxSyncHandle {
-    let cancel = parent_cancel.child_token();
-    let shared_head_seq = Arc::new(AtomicU64::new(head_seq));
-    let dir_refresh = Arc::new(AtomicBool::new(true));
-    let standalone_dir_sync = StandaloneDirectorySync {
-        head_seq: Arc::clone(&shared_head_seq),
-        dir_refresh: Arc::clone(&dir_refresh),
-    };
-    let (pobox_signal, pobox_worker) = spawn_pobox_wake_worker_for_pen_inner(
-        state_dir.clone(),
-        group_id,
-        registry_url.clone(),
-        allow_insecure_http,
-        Some(event_bus),
-        Some(Arc::new(ValidatedAuthorityCache::new())),
-        Some(standalone_dir_sync),
-        cancel.clone(),
-    );
-
-    let sync_notify = Arc::new(Notify::new());
-    let sse_task = spawn_pen_sse_watcher_with_pobox(
-        PenSseWatchParams {
-            group_id,
-            registry_url,
-            proxy,
-            sk_transport,
-            head_seq: shared_head_seq,
-            sync_notify: Arc::clone(&sync_notify),
-            allow_insecure_http,
-            initial_backoff: super::DEFAULT_SSE_INITIAL_BACKOFF,
-            max_backoff: super::DEFAULT_SSE_MAX_BACKOFF,
-            cancel: cancel.clone(),
-        },
-        state_dir,
-        pobox_signal.clone(),
-    );
-
-    let tick_cancel = cancel.clone();
-    let tick_signal = pobox_signal;
-    let tick_interval = sync_interval.max(Duration::from_millis(200));
-    let tick_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(tick_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = tick_cancel.cancelled() => break,
-                _ = sync_notify.notified() => {
-                    dir_refresh.store(true, Ordering::Release);
-                    tick_signal.wake(PoboxWake::Both);
-                }
-                _ = ticker.tick() => {
-                    dir_refresh.store(true, Ordering::Release);
-                    tick_signal.wake(PoboxWake::Both);
-                }
-            }
-        }
-    });
-
-    StandalonePoboxSyncHandle {
-        cancel,
-        tasks: vec![pobox_worker, sse_task, tick_task],
-    }
 }
 
 pub(super) fn should_wake_sync(ev: &SseEvent) -> bool {
@@ -1427,7 +1303,7 @@ fn build_signed_sse_request(
 mod pobox_tests {
     use super::*;
     use crate::state::{
-        open_device_keychains, StoredDoorSecret, list_door_index, load_door_secret, save_door_secret,
+        StoredDoorSecret, list_door_index, load_door_secret, open_hot_keychain, save_door_secret,
     };
 
     #[test]
@@ -1482,7 +1358,7 @@ mod pobox_tests {
         let dir = std::env::temp_dir().join(format!("hm-daemon-sweep-{}", hex::encode(rnd)));
         std::fs::create_dir_all(&dir).unwrap();
         let store = ClientStore::open(dir.clone()).unwrap();
-        let kc = open_device_keychains(&dir).unwrap();
+        let kc = open_hot_keychain(&dir).unwrap();
         let gid = GroupId::generate().unwrap();
 
         let expired = StoredDoorSecret {
@@ -1539,7 +1415,7 @@ mod pobox_tests {
         use serde::Deserialize;
         use tokio::net::TcpListener;
 
-        use crate::state::{PenClientRecord, list_inbox_entries};
+        use crate::state::{PenClientRecord, PoboxEnvelopeStore};
 
         hogman_net::ensure_crypto_provider();
         let mut rnd = [0u8; 6];
@@ -1559,7 +1435,7 @@ mod pobox_tests {
         let owner_dev_ek = owner_dev_kem.public_key().unwrap();
 
         // Bob's local keys persisted in bob_dir/keys.
-        let bob_kc = open_device_keychains(&bob_dir).unwrap();
+        let bob_kc = open_hot_keychain(&bob_dir).unwrap();
         let bob_seed = ops::load_or_init_master_seed(&bob_kc).unwrap();
         let bob_sk = derive_pen_transport_key(&bob_seed, &group_id);
         let bob_pk = bob_sk.public_key();
@@ -1814,7 +1690,13 @@ mod pobox_tests {
                 gmk_epoch: 2,
                 pinned: false,
             },
-            body: MailBody::TextMessage("epoch-2 shout arrived".to_owned()),
+            body: MailBody::Envelope(
+                hogman_dag::pobox::AppEnvelope::new(
+                    hogman_dag::pobox::POBOX_APP_SHOUT,
+                    b"epoch-2 shout arrived".to_vec(),
+                )
+                .unwrap(),
+            ),
             sig: Ed25519Signature([0u8; 64]),
         };
         shout_payload.sign(&owner_dev_sk).unwrap();
@@ -2037,9 +1919,16 @@ mod pobox_tests {
 
         // 2. Bob's inbox decrypted the epoch-2 shout.
         let bob_store_after = ClientStore::open(bob_dir.clone()).unwrap();
-        let inbox = list_inbox_entries(&bob_store_after, &group_id).unwrap();
+        let env_store = PoboxEnvelopeStore::for_store(&bob_store_after, group_id);
+        let inbox = env_store.list().unwrap();
         assert_eq!(inbox.len(), 1, "epoch-2 shout must be decrypted into inbox");
-        assert_eq!(inbox[0].body_text, "epoch-2 shout arrived");
+        assert_eq!(inbox[0].app, hogman_dag::pobox::POBOX_APP_SHOUT);
+        let msg_id = ops::pobox::parse_msg_id_hex(&inbox[0].msg_id_hex).unwrap();
+        let payload = env_store
+            .load_payload(&inbox[0].sender_pubkey_hex, &msg_id)
+            .unwrap()
+            .expect("shout payload on disk");
+        assert_eq!(&*payload, b"epoch-2 shout arrived");
 
         // 3. CLI-1 + CLI-2: Authority log persisted at seq=4 AND stale epoch-1 directory was cleared!
         let persisted_log = bob_store_after

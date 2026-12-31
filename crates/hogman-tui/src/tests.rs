@@ -10,11 +10,11 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 
 use hogman_dag::pobox::DoorKind;
-use hogman_dag::{Ed25519PublicKey, GameProtocol, HostShareKind};
+use hogman_dag::{Ed25519PublicKey, HostShareKind, StreamProto};
 
+use crate::client_state::{EnvelopeLane, SentEnvelopeMeta};
 use crate::daemon::{
-    AdminAgentResultView, AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView,
-    AdminPenView, AdminSealedSecretView, AdminShareView,
+    AdminDashboardSnapshot, AdminEnvelopeView, AdminMemberView, AdminPenView, AdminShareView,
 };
 use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
@@ -30,10 +30,11 @@ use super::app::{
 };
 use super::commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
-    evaluate_modal_confirmation, execute_commit_add_own_forward, execute_commit_join_approval,
-    execute_commit_owner_device_add, execute_kick_device, execute_refresh_approvals,
-    execute_send_dm, execute_send_shout, format_in_flight_interrupt_warning,
+    evaluate_modal_confirmation, execute_approval_action, execute_kick_device,
+    execute_refresh_approvals, execute_send_dm, execute_send_shout,
+    format_in_flight_interrupt_warning,
 };
+use super::pobox_door::{ApprovalAction, commit_approval, pending_approvals_from_snapshot};
 use super::config::{
     Vt100ClipboardMode, Vt100Config, Vt100DefaultPanel, Vt100DefaultTab, Vt100ThemePreset,
     Vt100TimeFormat, Vt100Timezone,
@@ -195,7 +196,6 @@ fn sample_populated_state() -> TuiState {
                         active_cert_grant_expires_at_unix: Some(
                             crate::ops::unix_now_secs() + 80 * 86_400,
                         ),
-                        auto_renew_enabled: true,
                         share_count: 1,
                         stream_service_count: 0,
                     },
@@ -208,7 +208,6 @@ fn sample_populated_state() -> TuiState {
                         is_this_device: false,
                         is_owner_handle: true,
                         active_cert_grant_expires_at_unix: None,
-                        auto_renew_enabled: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -223,7 +222,6 @@ fn sample_populated_state() -> TuiState {
                         active_cert_grant_expires_at_unix: Some(
                             crate::ops::unix_now_secs() + 70 * 86_400,
                         ),
-                        auto_renew_enabled: true,
                         share_count: 2,
                         stream_service_count: 0,
                     },
@@ -236,7 +234,6 @@ fn sample_populated_state() -> TuiState {
                         is_this_device: false,
                         is_owner_handle: false,
                         active_cert_grant_expires_at_unix: None,
-                        auto_renew_enabled: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -247,7 +244,7 @@ fn sample_populated_state() -> TuiState {
                         fqdn: "photos--homepen.p.example.net".to_owned(),
                         display_name: "Family Photos".to_owned(),
                         kind: HostShareKind::Web,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -262,7 +259,7 @@ fn sample_populated_state() -> TuiState {
                         fqdn: "wiki--homepen.p.example.net".to_owned(),
                         display_name: "Wiki".to_owned(),
                         kind: HostShareKind::Folder,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -276,8 +273,8 @@ fn sample_populated_state() -> TuiState {
                         share_slug: "mc".to_owned(),
                         fqdn: "mc--homepen.p.example.net".to_owned(),
                         display_name: "Minecraft".to_owned(),
-                        kind: HostShareKind::Game,
-                        game_proto: Some(GameProtocol::Tcp),
+                        kind: HostShareKind::Stream,
+                        stream_proto: Some(StreamProto::TcpUdp),
                         default_port: Some(25565),
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -288,11 +285,8 @@ fn sample_populated_state() -> TuiState {
                         cert_status: None,
                     },
                 ],
-                inbox_messages: Vec::new(),
-                sealed_secrets: Vec::new(),
-                agent_results: Vec::new(),
+                pobox_envelopes: Vec::new(),
                 expiring_cert_grants: Vec::new(),
-                auto_renew_audit: Vec::new(),
             }],
             applied_mutations: Vec::new(),
             warnings: Vec::new(),
@@ -300,7 +294,6 @@ fn sample_populated_state() -> TuiState {
         default_pen: Some("homepen".to_owned()),
         services: ServiceHealthSummary {
             daemon: Some(sample_service(ServiceKind::Daemon, true, Some(1010))),
-            legacy_hostd: None,
         },
         daemon_running: true,
         ..TuiSnapshot::default()
@@ -338,16 +331,12 @@ fn sample_multi_pen_state() -> TuiState {
             is_this_device: true,
             is_owner_handle: is_owner,
             active_cert_grant_expires_at_unix: None,
-            auto_renew_enabled: false,
             share_count: 0,
             stream_service_count: 0,
         }],
         shares: Vec::new(),
-        inbox_messages: Vec::new(),
-        sealed_secrets: Vec::new(),
-        agent_results: Vec::new(),
+        pobox_envelopes: Vec::new(),
         expiring_cert_grants: Vec::new(),
-        auto_renew_audit: Vec::new(),
     };
     let snapshot = TuiSnapshot {
         dashboard: AdminDashboardSnapshot {
@@ -514,15 +503,19 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields_and_escapes_zwsp() {
     pen.members[0].handle = bomb.to_owned();
     pen.members[0].device_name = "laptop\u{200b}".to_owned();
     pen.shares[0].display_name = bomb.to_owned();
-    pen.inbox_messages.push(AdminInboxMessageView {
-        kind_label: "direct_text".to_owned(),
+    pen.pobox_envelopes.push(AdminEnvelopeView {
+        lane: EnvelopeLane::Direct,
+        app: "dm".to_owned(),
         sender_handle: bomb.to_owned(),
         sender_pubkey_hex: "bb".repeat(32),
         msg_id_hex: "11".repeat(16),
         sent_at_unix: 1_700_000_000,
+        received_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_604_800,
+        size_bytes: bomb.len() as u64,
         shout_seq: None,
-        body_text: bomb.to_owned(),
         pinned: false,
+        body_text: Some(bomb.to_owned()),
     });
     state.push_log(LogLevel::Info, bomb);
     state.expand_member(bomb);
@@ -814,7 +807,7 @@ fn osc8_web_folder_emitted_game_never_emitted_and_modals_clear_all_links() {
     let (term_game, out_game) = render_with_output_to_terminal(120, 36, &state, &theme);
     assert!(
         out_game.links.is_empty(),
-        "HostShareKind::Game must NEVER emit OSC 8 links: {:?}",
+        "HostShareKind::Stream must NEVER emit OSC 8 links: {:?}",
         out_game.links
     );
     let game_text = buffer_text(&term_game);
@@ -843,7 +836,7 @@ fn pen_overview_emits_osc8_links_for_web_folder_not_game_stream_and_clears_on_mo
         fqdn: "rpc--homepen.p.example.net".to_owned(),
         display_name: "RPC Stream".to_owned(),
         kind: HostShareKind::Stream,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: true,
         stream_allow_relay: false,
@@ -1213,7 +1206,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     );
     if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
         assert!(
-            input.text.is_empty(),
+            input.is_empty(),
             "Repeat must be blocked in confirm modal"
         );
     }
@@ -1439,7 +1432,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
     }
     assert_eq!(input.insert_char('b'), ModalInputInsert::SaturatedFirst);
     assert_eq!(input.insert_char('c'), ModalInputInsert::SaturatedRepeat);
-    assert_eq!(input.text.len(), MAX_INPUT_BYTES);
+    assert_eq!(input.len(), MAX_INPUT_BYTES);
 
     // 2. Bracketed paste is STRICTLY BLOCKED inside confirmation modals!
     let mut state = sample_populated_state();
@@ -1460,7 +1453,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
     );
     handle_paste_event(&mut state, "KICK");
     if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
-        assert!(input.text.is_empty());
+        assert!(input.is_empty());
     }
     assert!(
         state
@@ -1492,7 +1485,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         ""
     );
 
@@ -1505,7 +1498,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         ""
     );
 
@@ -1519,7 +1512,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         ""
     );
 
@@ -1531,7 +1524,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         "hello world\\u{200b}"
     );
 }
@@ -1930,57 +1923,63 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
     let now = Instant::now();
     let mut state = sample_populated_state();
     let pen = &mut state.snapshot.dashboard.pens[0];
-    pen.inbox_messages = vec![
-        AdminInboxMessageView {
-            kind_label: "pinned_shout".to_owned(),
+    pen.pobox_envelopes = vec![
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Shout,
+            app: "shout".to_owned(),
             sender_handle: "alice".to_owned(),
             sender_pubkey_hex: "aa".repeat(32),
             msg_id_hex: "01".repeat(16),
             sent_at_unix: 1_700_000_100,
+            received_at_unix: 1_700_000_100,
+            expires_at_unix: 1_700_604_900,
+            size_bytes: 31,
             shout_seq: Some(4),
-            body_text: "Maintenance window at 22:00 UTC".to_owned(),
             pinned: true,
+            body_text: Some("Maintenance window at 22:00 UTC".to_owned()),
         },
-        AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "02".repeat(16),
             sent_at_unix: 1_700_000_200,
+            received_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_605_000,
+            size_bytes: 19,
             shout_seq: None,
-            body_text: "NAS backup finished".to_owned(),
             pinned: false,
+            body_text: Some("NAS backup finished".to_owned()),
+        },
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "hogman.send".to_owned(),
+            sender_handle: "carol".to_owned(),
+            sender_pubkey_hex: "dd".repeat(32),
+            msg_id_hex: "cafebabe".repeat(4),
+            sent_at_unix: 1_700_000_300,
+            received_at_unix: 1_700_000_300,
+            expires_at_unix: 1_700_605_100,
+            size_bytes: 512,
+            shout_seq: None,
+            pinned: false,
+            body_text: None,
         },
     ];
-    pen.sealed_secrets = vec![AdminSealedSecretView {
-        msg_id_hex: "deadbeef".repeat(4),
-        sender_handle: "bob".to_owned(),
-        sender_pubkey_hex: "bb".repeat(32),
-        sent_at_unix: None,
-        expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
-        size_bytes: Some(2048),
-    }];
-    pen.agent_results = vec![AdminAgentResultView {
-        msg_id_hex: "cafebabe".repeat(4),
-        sender_handle: "carol".to_owned(),
-        sender_pubkey_hex: "dd".repeat(32),
-        sent_at_unix: 1_700_000_300,
-        size_bytes: 512,
-    }];
     state.set_right_tab(RightTab::Messages);
 
-    // By default (`show_agent_results == false`), AgentResult rows are hidden from Messages.
+    // By default (`show_app_envelopes == false`), custom app rows are hidden from Messages.
     let rendered_default = buffer_text(&render_to_terminal(120, 36, &state, &theme));
     assert!(rendered_default.contains("[PIN #4] @alice: Maintenance window at 22:00 UTC"));
     assert!(rendered_default.contains("DM <-   @bob: NAS backup finished"));
-    assert!(rendered_default.contains("[SECRET deadbeef]"));
-    assert!(rendered_default.contains("hogman inbox read-secret"));
-    assert!(!rendered_default.contains("[AGENT cafebabe]"));
+    assert!(!rendered_default.contains("read-secret"));
+    assert!(!rendered_default.contains("[APP hogman.send cafebabe]"));
 
-    // Opting into `show_agent_results == true` surfaces metadata-only AgentResult rows.
-    state.config.show_agent_results = true;
+    // Opting into `show_app_envelopes == true` surfaces metadata-only custom app rows.
+    state.config.show_app_envelopes = true;
     let rendered = buffer_text(&render_to_terminal(120, 36, &state, &theme));
-    assert!(rendered.contains("[AGENT cafebabe]"));
+    assert!(rendered.contains("[APP hogman.send cafebabe]"));
     assert!(rendered.contains("never rendered raw"));
 
     // Compose modal: `m` from [2] Members pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
@@ -1994,7 +1993,7 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
             mode: ComposeMode::Direct,
             ref recipient,
             ..
-        }) if recipient.text == "bob"
+        }) if recipient.as_str() == "bob"
     ));
     let _ = handle_key_event_at(
         &mut state,
@@ -2059,7 +2058,7 @@ fn new_share_modal_gates_on_local_is_host_and_previews_double_hyphen_fqdn() {
             .any(|l| l.text.contains("not an active host server"))
     );
 
-    // Local host opens 3-field NewShare modal with live `https://<slug>--<pen>.<apex>` preview.
+    // Local host opens 2-field NewShare modal with live `https://<slug>--<pen>.<apex>` preview.
     let mut host = sample_populated_state();
     let _ = press(&mut host, KeyCode::Char('n'), now);
     assert!(matches!(
@@ -2077,15 +2076,12 @@ fn new_share_modal_gates_on_local_is_host_and_previews_double_hyphen_fqdn() {
     );
     let _ = press(&mut host, KeyCode::Tab, now);
     type_str(&mut host, "http://127.0.0.1:9000", now);
-    let _ = press(&mut host, KeyCode::Tab, now);
-    type_str(&mut host, "Team Docs", now);
     assert_eq!(
         press(&mut host, KeyCode::Enter, now),
         KeyAction::PublishShare {
             pen_slug: "homepen".to_owned(),
             slug: "docs".to_owned(),
             target: "http://127.0.0.1:9000".to_owned(),
-            display_name: Some("Team Docs".to_owned()),
         }
     );
 
@@ -2301,7 +2297,9 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
         store_owner_secret_key, store_pen_gmk, unix_now_secs,
     };
-    use crate::client_state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::client_state::{
+        ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault,
+    };
 
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let owner_dir = std::env::temp_dir().join(format!("hm-vt100-owner-{tag}-{}", hex::encode(rnd)));
@@ -2317,9 +2315,10 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     }
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&owner_dir).unwrap();
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = open_device_keychains(&member_dir).unwrap();
+    let member_kc = open_hot_keychain(&member_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -2332,7 +2331,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
     let gmk = Gmk::generate().unwrap();
 
-    let owner_master_seed = load_or_init_master_seed(&owner_kc).unwrap();
+    let owner_master_seed = load_or_init_master_seed(&owner_hot).unwrap();
     let sk_owner_dev = derive_pen_transport_key(&owner_master_seed, &group_id);
     let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
     let owner_dev_ek = owner_dev_kem.public_key().unwrap();
@@ -2494,10 +2493,10 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         .upsert_pen(make_rec(sk_owner_dev.public_key()))
         .unwrap();
     owner_store.save_pen_authority_log(&auth_state).unwrap();
-    store_owner_secret_key(&owner_kc, group_id, &sk_owner).unwrap();
-    store_owner_kem_keypair(&owner_kc, group_id, &owner_kp).unwrap();
-    store_pen_gmk(&owner_kc, group_id, &gmk).unwrap();
-    store_device_hybrid_kem(&owner_kc, group_id, &owner_dev_kem).unwrap();
+    store_owner_secret_key(&owner_vault, group_id, &sk_owner).unwrap();
+    store_owner_kem_keypair(&owner_vault, group_id, &owner_kp).unwrap();
+    store_pen_gmk(&owner_hot, group_id, &gmk).unwrap();
+    store_device_hybrid_kem(&owner_hot, group_id, &owner_dev_kem).unwrap();
 
     member_store
         .upsert_pen(make_rec(sk_member.public_key()))
@@ -2534,7 +2533,7 @@ async fn submit_test_join_knock(
     let dir = std::env::temp_dir().join(format!("hm-vt100-joiner-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&dir).unwrap();
     let mut store = crate::client_state::ClientStore::open(dir.clone()).unwrap();
-    let kc = crate::client_state::InMemoryKeychain::new();
+    let kc = hogman_test_support::InMemoryHotKeychain::new();
     let client = crate::registry_client::RegistryClient::new(registry_url.clone(), true).unwrap();
     let knocked = crate::ops::pobox_door::submit_pobox_knock(
         &mut store,
@@ -2627,13 +2626,16 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     assert_ne!(owner_col_knock_id, owner_col.device_pubkey.to_hex());
 
     // 4. Approve personal (`dave`) via typed executor (immediately clears pending row on Ok!).
-    let dave_rep = execute_commit_join_approval(
+    let dave_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        active_door.window_id_hex.clone(),
-        dave_knock_id.clone(),
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: active_door.window_id_hex.clone(),
+            knock_id: dave_knock_id.clone(),
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+        },
         None,
     )
     .await;
@@ -2652,13 +2654,16 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
 
     // 5. Approve desktop host (`bob`) directly -> AddDevice(is_host=true) + IssueCertGrant.
-    let bob_rep = execute_commit_join_approval(
+    let bob_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        active_door.window_id_hex.clone(),
-        bob_knock_id,
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: active_door.window_id_hex.clone(),
+            knock_id: bob_knock_id,
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+        },
         None,
     )
     .await;
@@ -2670,13 +2675,16 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     ));
 
     // 6. Approve owner-handle collision (`owner`) with `confirm_owner_handle = true` -> host forced OFF!
-    let col_rep = execute_commit_join_approval(
+    let col_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        active_door.window_id_hex.clone(),
-        owner_col_knock_id,
-        false,
-        true,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: active_door.window_id_hex.clone(),
+            knock_id: owner_col_knock_id,
+            client_only: false,
+            confirm_owner_handle: true,
+            confirm_restore_handle: None,
+        },
         None,
     )
     .await;
@@ -2714,7 +2722,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     // 8. Close door wipes local door secret and closes remotely.
     let msg = door.close(Some("farm"), None).await.unwrap();
     assert!(msg.contains("Closed door"));
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -2779,16 +2787,19 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     assert_ne!(phone_knock_id, phone.device_pubkey.to_hex());
 
     // 4. Alice forwards SAS-verified AddOwnDevice to pen owner -> closes door & sends owner envelope!
-    let fwd_rep = execute_commit_add_own_forward(
+    let fwd_rep = execute_approval_action(
         member_ctx,
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        phone_knock_id,
-        false,
+        ApprovalAction::AddOwnForward {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: phone_knock_id,
+            client_only: false,
+        },
+        None,
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
-    let mem_kc = crate::client_state::open_device_keychains(&fx.member_state_dir).unwrap();
+    let mem_kc = crate::client_state::open_hot_keychain(&fx.member_state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&mem_kc, &door_id)
             .unwrap()
@@ -2816,8 +2827,16 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     };
 
     // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + 90d CertGrant & acks owner envelope!
-    let appr_rep =
-        execute_commit_owner_device_add(owner_ctx, "farm".to_owned(), msg_id_hex, false).await;
+    let appr_rep = execute_approval_action(
+        owner_ctx,
+        ApprovalAction::OwnerDeviceAdd {
+            pen_slug: "farm".to_owned(),
+            msg_id_hex,
+            client_only: false,
+        },
+        None,
+    )
+    .await;
     assert!(
         appr_rep
             .logs
@@ -2907,7 +2926,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
             st.event_log
         );
     }
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -3301,11 +3320,11 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
     );
 
     let snap_after_shout = load_tui_snapshot(&fx.state_dir, false, &owner_ctx.config).await;
-    let msgs = &snap_after_shout.dashboard.pens[0].inbox_messages;
+    let msgs = &snap_after_shout.dashboard.pens[0].pobox_envelopes;
     assert!(
         msgs.iter()
-            .any(|m| m.pinned && m.body_text == "Welcome to the farm!"),
-        "single-pass snapshot must read pinned shout from local inbox.json: {msgs:?}"
+            .any(|m| m.pinned && m.body_text.as_deref() == Some("Welcome to the farm!")),
+        "single-pass snapshot must read pinned shout from local envelopes: {msgs:?}"
     );
 
     // 2. Non-owner attempting pinned shout fails closed!
@@ -3355,11 +3374,11 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
     let member_snap = load_tui_snapshot(&fx.member_state_dir, false, &member_ctx.config).await;
     assert!(
         member_snap.dashboard.pens[0]
-            .inbox_messages
+            .pobox_envelopes
             .iter()
-            .any(|m| m.body_text == "Direct hello!" && m.sender_handle == "owner"),
+            .any(|m| m.body_text.as_deref() == Some("Direct hello!") && m.sender_handle == "owner"),
         "member snapshot should include synced DM: {:?}",
-        member_snap.dashboard.pens[0].inbox_messages
+        member_snap.dashboard.pens[0].pobox_envelopes
     );
 
     // 4. Partial/rejected DM delivery surfaces explicit Warn + rejected device reason!
@@ -3600,26 +3619,35 @@ fn p1_2_right_pane_word_wrap_exact_osc8_row_and_bottom_lines_visible_at_80x24() 
     state.set_right_tab(RightTab::Messages);
     let pen = &mut state.snapshot.dashboard.pens[0];
     for i in 0..20 {
-        pen.inbox_messages.push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        let body = format!("msg-{i:02} superlongunbrokentokenforcingwrap{i:02} tailword{i:02}");
+        pen.pobox_envelopes.push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: format!("{i:032x}"),
             sent_at_unix: 1_700_000_000 + i,
+            received_at_unix: 1_700_000_000 + i,
+            expires_at_unix: 1_700_604_800 + i as u64,
+            size_bytes: body.len() as u64,
             shout_seq: None,
-            body_text: format!("msg-{i:02} superlongunbrokentokenforcingwrap{i:02} tailword{i:02}"),
             pinned: false,
+            body_text: Some(body),
         });
     }
-    pen.inbox_messages.push(AdminInboxMessageView {
-        kind_label: "direct_text".to_owned(),
+    pen.pobox_envelopes.push(AdminEnvelopeView {
+        lane: EnvelopeLane::Direct,
+        app: "dm".to_owned(),
         sender_handle: "alice".to_owned(),
         sender_pubkey_hex: "aa".repeat(32),
         msg_id_hex: "ff".repeat(16),
         sent_at_unix: 1_700_001_000,
+        received_at_unix: 1_700_001_000,
+        expires_at_unix: 1_700_605_800,
+        size_bytes: 23,
         shout_seq: None,
-        body_text: "SENTINEL_NEWEST_MSG_999".to_owned(),
         pinned: false,
+        body_text: Some("SENTINEL_NEWEST_MSG_999".to_owned()),
     });
     let (msg_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
     let msg_text = buffer_text(&msg_term);
@@ -3642,17 +3670,17 @@ fn p1_3_modal_cursor_lands_on_prompt_row_after_wrapping_and_stays_in_bounds() {
                 pen_slug: "homepen".to_owned(),
                 door_id_hex: "01".repeat(16),
                 knock_id: "02".repeat(16),
-                handle: "dave".to_owned(),
-                device_name: "production-server-node".to_owned(),
+                handle: "carol".to_owned(),
+                device_name: "returning-laptop-node".to_owned(),
                 fingerprint: "1122-3344-5566-7788".to_owned(),
                 client_only: false,
-                required_token: "SERVER".to_owned(),
-                restore_member_id: None,
+                required_token: "carol".to_owned(),
+                restore_member_id: Some("cc".repeat(16)),
                 from_live_door: true,
-                input: ModalInput::new("SER"),
+                input: ModalInput::new("car"),
                 error: None,
             },
-            "Type exact SERVER + Enter: SER",
+            "Type exact carol + Enter: car",
         ),
         (
             ModalState::ApproveEscalation {
@@ -3829,7 +3857,6 @@ fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_
                 active_field: NewShareField::Slug,
                 slug: ModalInput::new("docs"),
                 target: ModalInput::new("http://127.0.0.1:9000"),
-                display_name: ModalInput::default(),
                 error: None,
             },
             ModalState::ComposeMessage {
@@ -4078,7 +4105,7 @@ async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
 
     // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
     let store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     crate::client_state::delete_door_secret(&store, &kc, &door_id).unwrap();
 
     let mut saw_closed = false;
@@ -4275,14 +4302,14 @@ fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
             pen_slug: "homepen".to_owned(),
             door_id_hex: "01".repeat(16),
             knock_id: "aa".to_owned(),
-            handle: "dave".to_owned(),
+            handle: "alice".to_owned(),
             device_name: "srv-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             client_only: false,
-            required_token: "SERVER".to_owned(),
+            required_token: "OWNER-HANDLE".to_owned(),
             restore_member_id: None,
             from_live_door: true,
-            input: ModalInput::new("SER"),
+            input: ModalInput::new("OWN"),
             error: None,
         },
         t0,
@@ -4301,14 +4328,14 @@ fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
             pen_slug: "homepen".to_owned(),
             door_id_hex: "01".repeat(16),
             knock_id: "aa".to_owned(),
-            handle: "dave".to_owned(),
+            handle: "alice".to_owned(),
             device_name: "srv-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             client_only: false,
-            required_token: "SERVER".to_owned(),
+            required_token: "OWNER-HANDLE".to_owned(),
             restore_member_id: None,
             from_live_door: false,
-            input: ModalInput::new("SER"),
+            input: ModalInput::new("OWN"),
             error: None,
         },
         t0,
@@ -4368,11 +4395,11 @@ fn standalone_door_decline_emits_decline_door_drop_action() {
             pen_slug: "homepen".to_owned(),
             door_id_hex: door_hex.clone(),
             knock_id: "kk-2".to_owned(),
-            handle: "dave".to_owned(),
+            handle: "alice".to_owned(),
             device_name: "dave-srv".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             client_only: false,
-            required_token: "SERVER".to_owned(),
+            required_token: "OWNER-HANDLE".to_owned(),
             restore_member_id: None,
             from_live_door: false,
             input: ModalInput::new("n"),
@@ -4421,7 +4448,6 @@ async fn vt100_pobox_open_rejects_out_of_range_max_drops_fail_closed() {
 
 #[tokio::test]
 async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_drop() {
-    use super::commands::execute_decline_door_drop;
     use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
 
     let fx = setup_pobox_tui_fixture("streaming-decline").await;
@@ -4550,13 +4576,16 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         .expect("expected carol JoinDrop");
     assert_ne!(carol_knock_id, carol.device_pubkey.to_hex());
 
-    let carol_rep = execute_commit_join_approval(
+    let carol_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        door_hex.clone(),
-        carol_knock_id,
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: carol_knock_id,
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+        },
         None,
     )
     .await;
@@ -4564,7 +4593,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         carol_rep.close_live_door_id.is_none(),
         "multi-device door (max_drops=2) must NOT auto-close after streaming 3 drops"
     );
-    let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+    let kc = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
     assert!(
         crate::client_state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -4600,11 +4629,14 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         ))
     };
     assert_ne!(dave_knock_id, dave.device_pubkey.to_hex());
-    let dec_rep = execute_decline_door_drop(
+    let dec_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        door_hex.clone(),
-        dave_knock_id.clone(),
+        ApprovalAction::DeclineDrop {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: dave_knock_id.clone(),
+        },
+        None,
     )
     .await;
     assert_eq!(
@@ -4683,7 +4715,7 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
     let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-reknock-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&joiner_dir).unwrap();
     let mut joiner_store = crate::client_state::ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_kc = crate::client_state::InMemoryKeychain::new();
+    let joiner_kc = hogman_test_support::InMemoryHotKeychain::new();
     let client =
         crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
@@ -4808,7 +4840,7 @@ async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exac
     let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-dup-pk-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&joiner_dir).unwrap();
     let mut joiner_store = crate::client_state::ClientStore::open(joiner_dir.clone()).unwrap();
-    let joiner_kc = crate::client_state::InMemoryKeychain::new();
+    let joiner_kc = hogman_test_support::InMemoryHotKeychain::new();
     let client =
         crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
 
@@ -5352,8 +5384,8 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     use super::pobox_door::PoboxDoorController;
     use crate::ops::pobox_door::open_pobox_door;
     use crate::client_state::{
-        ClientStore, KeychainSlot, KeychainStore, open_device_keychains, list_door_index,
-        load_door_secret,
+        ClientStore, HotKeySlot, HotKeychainStore, list_door_index, load_door_secret,
+        open_hot_keychain, open_owner_vault,
     };
 
     let fx = setup_pobox_tui_fixture("door-reattach").await;
@@ -5362,8 +5394,9 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
     let opened = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5430,8 +5463,9 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 3. Remotely closed door -> `attach` returns `RemoteClosedOrExpired` and wipes stale local index.
     let opened2 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5441,7 +5475,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     assert_eq!(outcome2, AttachDoorOutcome::RemoteClosedOrExpired);
     {
         let store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
+        let kc = open_hot_keychain(&fx.state_dir).unwrap();
         assert!(list_door_index(&store).unwrap().is_empty());
         assert!(load_door_secret(&kc, &opened2.door_id).unwrap().is_none());
     }
@@ -5449,15 +5483,16 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 4. Missing keychain secret -> `attach` returns `MissingLocalSecret`.
     let opened3 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
     let door3_hex = hex::encode(opened3.door_id);
     {
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        kc.delete_secret(&KeychainSlot::door_hybrid_kem(opened3.door_id))
+        let kc = open_hot_keychain(&fx.state_dir).unwrap();
+        kc.delete_hot_secret(&HotKeySlot::DoorHybridKem(opened3.door_id))
             .unwrap();
     }
     let outcome3 = door.attach("farm", &door3_hex).await.unwrap();
@@ -5468,8 +5503,9 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     //    queues a non-secret warning log.
     let opened4 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
+        let hot = open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = open_owner_vault(&fx.state_dir).unwrap();
+        open_pobox_door(&mut store, &hot, &owner, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5704,34 +5740,43 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     let mut next_snap = state.snapshot.clone();
     next_snap.sent_dms_by_pen.insert(
         "pen-a".to_owned(),
-        vec![crate::client_state::SentDmEntry {
+        vec![SentEnvelopeMeta {
             msg_id_hex: "aa".repeat(16),
+            app: "dm".to_owned(),
             recipient: "bob".to_owned(),
             sent_at_unix: 1_700_000_250,
             body_text: "Checking backup now".to_owned(),
             delivered_devices: 1,
         }],
     );
-    next_snap.dashboard.pens[1].inbox_messages = vec![
-        AdminInboxMessageView {
-            kind_label: "pinned_shout".to_owned(),
+    next_snap.dashboard.pens[1].pobox_envelopes = vec![
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Shout,
+            app: "shout".to_owned(),
             sender_handle: "alice".to_owned(),
             sender_pubkey_hex: "aa".repeat(32),
             msg_id_hex: "01".repeat(16),
             sent_at_unix: 1_700_000_100,
+            received_at_unix: 1_700_000_100,
+            expires_at_unix: 1_700_604_900,
+            size_bytes: 19,
             shout_seq: Some(7),
-            body_text: "Pinned pen-b update".to_owned(),
             pinned: true,
+            body_text: Some("Pinned pen-b update".to_owned()),
         },
-        AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "02".repeat(16),
             sent_at_unix: 1_700_000_200,
+            received_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_605_000,
+            size_bytes: 14,
             shout_seq: None,
-            body_text: "Hello from bob".to_owned(),
             pinned: false,
+            body_text: Some("Hello from bob".to_owned()),
         },
     ];
     state.apply_snapshot(next_snap);
@@ -5796,33 +5841,35 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     assert_eq!(state.unread_messages_for_pen("pen-b"), 0);
     assert!(!state.any_unread_shout());
 
-    // Add a local sent DM echo, sealed secret, and agent result to pen-b in chronological order.
+    // Add a local sent DM echo and custom app envelope to pen-b in chronological order.
     state.snapshot.sent_dms_by_pen.insert(
         "pen-b".to_owned(),
-        vec![crate::client_state::SentDmEntry {
+        vec![SentEnvelopeMeta {
             msg_id_hex: "cc".repeat(16),
+            app: "dm".to_owned(),
             recipient: "bob".to_owned(),
             sent_at_unix: 1_700_000_250,
             body_text: "Reply from me".to_owned(),
             delivered_devices: 1,
         }],
     );
-    state.snapshot.dashboard.pens[1].sealed_secrets = vec![AdminSealedSecretView {
-        msg_id_hex: "deadbeef".repeat(4),
-        sender_handle: "bob".to_owned(),
-        sender_pubkey_hex: "bb".repeat(32),
-        sent_at_unix: Some(1_700_000_280),
-        expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
-        size_bytes: Some(1024),
-    }];
-    state.config.show_agent_results = true;
-    state.snapshot.dashboard.pens[1].agent_results = vec![AdminAgentResultView {
-        msg_id_hex: "cafebabe".repeat(4),
-        sender_handle: "carol".to_owned(),
-        sender_pubkey_hex: "dd".repeat(32),
-        sent_at_unix: 1_700_000_320,
-        size_bytes: 256,
-    }];
+    state.config.show_app_envelopes = true;
+    state.snapshot.dashboard.pens[1]
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "hogman.send".to_owned(),
+            sender_handle: "carol".to_owned(),
+            sender_pubkey_hex: "dd".repeat(32),
+            msg_id_hex: "cafebabe".repeat(4),
+            sent_at_unix: 1_700_000_320,
+            received_at_unix: 1_700_000_320,
+            expires_at_unix: 1_700_605_120,
+            size_bytes: 256,
+            shout_seq: None,
+            pinned: false,
+            body_text: None,
+        });
 
     let rows_b = buffer_rows(&render_to_terminal(120, 36, &state, &theme));
     let full_b = rows_b.join("\n");
@@ -5850,36 +5897,32 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
         .iter()
         .position(|r| r.contains("DM ->   You to @bob: Reply from me"))
         .expect("DM -> row");
-    let y_sec = rows_b
+    let y_app = rows_b
         .iter()
-        .position(|r| r.contains("[SECRET deadbeef]"))
-        .expect("SECRET row");
-    let y_agent = rows_b
-        .iter()
-        .position(|r| r.contains("[AGENT cafebabe]"))
-        .expect("AGENT row");
+        .position(|r| r.contains("[APP hogman.send cafebabe]"))
+        .expect("APP row");
     assert!(
-        y_pin < y_rule
-            && y_rule < y_shout
-            && y_shout < y_dm_in
-            && y_dm_in < y_dm_out
-            && y_dm_out < y_sec
-            && y_sec < y_agent,
+        y_pin < y_rule && y_rule < y_shout && y_shout < y_dm_in && y_dm_in < y_dm_out && y_dm_out < y_app,
         "MUD stream must be chronological newest-at-bottom below anchored pin:\n{full_b}"
     );
 
     // 5. Scroll-up pause & bottom-pinned auto-follow on Messages tab!
     let pen_b = &mut state.snapshot.dashboard.pens[1];
     for i in 0..25 {
-        pen_b.inbox_messages.push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        let body = format!("stream-history-msg-{i:02}");
+        pen_b.pobox_envelopes.push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: format!("{i:032x}"),
             sent_at_unix: 1_700_001_000 + i,
+            received_at_unix: 1_700_001_000 + i,
+            expires_at_unix: 1_700_605_800 + i as u64,
+            size_bytes: body.len() as u64,
             shout_seq: None,
-            body_text: format!("stream-history-msg-{i:02}"),
             pinned: false,
+            body_text: Some(body),
         });
     }
     let (term_bottom, out_bottom) = render_with_output_to_terminal(100, 24, &state, &theme);
@@ -5961,16 +6004,6 @@ fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
     );
     assert!(details_pen.contains("seq 12 · owner epoch 1 · GMK epoch 2"));
     assert!(details_pen.contains("←/→:tabs"));
-
-    // Legacy installed/running ServiceKind::Hostd surfaces an explicit warning row in Pen Overview.
-    let mut legacy_state = sample_populated_state();
-    legacy_state.snapshot.services.legacy_hostd =
-        Some(sample_service(ServiceKind::Hostd, true, Some(1011)));
-    let details_legacy = buffer_text(&render_to_terminal(120, 32, &legacy_state, &theme));
-    assert!(
-        details_legacy.contains("Legacy Hostd:") && details_legacy.contains("legacy running"),
-        "legacy running ServiceKind::Hostd must surface a clear warning in Pen Overview:\n{details_legacy}"
-    );
 
     state.focus = FocusPanel::Members;
     let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
@@ -6274,9 +6307,9 @@ fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_t
     }) = state.modal
     {
         assert!(
-            input.text.is_empty(),
+            input.is_empty(),
             "burst guard must wipe pasted input: {:?}",
-            input.text
+            input.as_str()
         );
         assert!(
             error
@@ -6317,7 +6350,7 @@ fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_t
     assert!(state.modal.is_some());
     if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
         assert!(
-            input.text.is_empty(),
+            input.is_empty(),
             "multi-char rapid paste must wipe confirmation input"
         );
     }
@@ -6410,7 +6443,7 @@ fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_t
 }
 
 #[test]
-fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exists() {
+fn t6_04_probe_service_health_probes_unified_daemon_only() {
     use std::sync::Mutex;
 
     use super::state::probe_service_health;
@@ -6418,7 +6451,6 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
 
     struct RecordingRunner {
         calls: Mutex<Vec<(String, Vec<String>)>>,
-        hostd_running: bool,
     }
 
     impl CommandRunner for RecordingRunner {
@@ -6433,15 +6465,6 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
                     success: true,
                     exit_code: Some(0),
                     stdout: "state = running\npid = 4242\n".to_owned(),
-                    stderr: String::new(),
-                })
-            } else if joined.contains(crate::service::launchd::launchd_label(ServiceKind::Hostd))
-                && self.hostd_running
-            {
-                Ok(CmdOutput {
-                    success: true,
-                    exit_code: Some(0),
-                    stdout: "state = running\npid = 5151\n".to_owned(),
                     stderr: String::new(),
                 })
             } else {
@@ -6479,19 +6502,15 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
         xdg_config_home: None,
         xdg_runtime_dir: None,
         state_dir: tmp.join("state"),
-        service_dir_override: Some(agents_dir.clone()),
+        service_dir_override: Some(agents_dir),
         uid: Some(501),
     };
 
-    // 1. Periodic refresh on a normal unified-daemon workstation MUST NOT invoke launchctl for
-    //    retired ServiceKind::Hostd and must return legacy_hostd=None with zero warnings.
     let clean_runner = RecordingRunner {
         calls: Mutex::new(Vec::new()),
-        hostd_running: false,
     };
-    let (clean_summary, clean_warnings) = probe_service_health(&env, &clean_runner, false);
+    let (clean_summary, clean_warnings) = probe_service_health(&env, &clean_runner);
     assert!(clean_summary.daemon.as_ref().is_some_and(|d| d.running));
-    assert!(clean_summary.legacy_hostd.is_none());
     assert!(clean_warnings.is_empty(), "{clean_warnings:?}");
     let clean_calls = clean_runner.calls.lock().unwrap();
     assert_eq!(
@@ -6504,33 +6523,6 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
         !clean_calls
             .iter()
             .any(|(_, a)| a.iter().any(|x| x.contains("hostd")))
-    );
-
-    // 2. When a legacy per-user hostd plist is installed on disk, probe_service_health detects it
-    //    and emits a clear migration warning matching `hogman doctor`.
-    std::fs::write(
-        agents_dir.join(format!(
-            "{}.plist",
-            crate::service::launchd::launchd_label(ServiceKind::Hostd)
-        )),
-        b"<plist/>",
-    )
-    .unwrap();
-    let legacy_runner = RecordingRunner {
-        calls: Mutex::new(Vec::new()),
-        hostd_running: true,
-    };
-    let (legacy_summary, legacy_warnings) = probe_service_health(&env, &legacy_runner, false);
-    assert!(
-        legacy_summary
-            .legacy_hostd
-            .as_ref()
-            .is_some_and(|h| h.installed && h.running && h.pid == Some(5151))
-    );
-    assert_eq!(legacy_warnings.len(), 1, "{legacy_warnings:?}");
-    assert!(
-        legacy_warnings[0].contains("legacy per-user") && legacy_warnings[0].contains("unified"),
-        "{legacy_warnings:?}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -6738,15 +6730,19 @@ fn step3_timezone_and_time_format_formatting_and_rendering() {
         ..Vt100Config::default()
     };
     let mut snap = sample_populated_state().snapshot;
-    snap.dashboard.pens[0].inbox_messages = vec![AdminInboxMessageView {
-        kind_label: "direct_text".to_owned(),
+    snap.dashboard.pens[0].pobox_envelopes = vec![AdminEnvelopeView {
+        lane: EnvelopeLane::Direct,
+        app: "dm".to_owned(),
         sender_handle: "bob".to_owned(),
         sender_pubkey_hex: "bb".repeat(32),
         msg_id_hex: "01".repeat(16),
         sent_at_unix: ts_evening,
+        received_at_unix: ts_evening,
+        expires_at_unix: ts_evening as u64 + 604_800,
+        size_bytes: 17,
         shout_seq: None,
-        body_text: "hello time format".to_owned(),
         pinned: false,
+        body_text: Some("hello time format".to_owned()),
     }];
     let mut state = TuiState::new_with_config(None, snap, cfg.clone());
     state.push_log_at(LogLevel::Info, "activity-time-check", ts_midnight);
@@ -6783,7 +6779,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
         clipboard: Vt100ClipboardMode::Off,
         bell_on_message: true,
         muted_pens: vec!["pen-b".to_owned()],
-        show_agent_results: false,
+        show_app_envelopes: false,
         ..Vt100Config::default()
     };
 
@@ -6794,17 +6790,24 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     assert_eq!(state.config.clipboard, Vt100ClipboardMode::Off);
     assert!(!state.take_pending_bell());
 
-    // 1. AgentResult arrives on unmuted pen-a while `show_agent_results == false`:
+    // 1. Custom app envelope arrives on unmuted pen-a while `show_app_envelopes == false`:
     //    MUST NOT increment pen_total_message_items, unread count/badges, Messages rows, or bell!
     let mut snap_agent = state.snapshot.clone();
     snap_agent.dashboard.pens[0]
-        .agent_results
-        .push(AdminAgentResultView {
-            msg_id_hex: "aa".repeat(16),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "hogman.send".to_owned(),
             sender_handle: "bot".to_owned(),
             sender_pubkey_hex: "cc".repeat(32),
+            msg_id_hex: "aa".repeat(16),
             sent_at_unix: 1_700_000_100,
+            received_at_unix: 1_700_000_100,
+            expires_at_unix: 1_700_604_900,
             size_bytes: 128,
+            shout_seq: None,
+            pinned: false,
+            body_text: None,
         });
     assert_eq!(
         pen_total_message_items(&snap_agent.dashboard.pens[0], false),
@@ -6820,7 +6823,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     assert_eq!(state.active_pen_unread_messages(), 0);
     assert!(
         !state.take_pending_bell(),
-        "AgentResult must NOT trigger bell when show_agent_results == false"
+        "custom app envelope must NOT trigger bell when show_app_envelopes == false"
     );
 
     let rendered_details = buffer_text(&render_to_terminal(120, 30, &state, &theme));
@@ -6830,22 +6833,26 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
 
     state.set_right_tab(RightTab::Messages);
     let rendered_msg = buffer_text(&render_to_terminal(120, 30, &state, &theme));
-    assert!(!rendered_msg.contains("[AGENT aaaaaaaa]"));
+    assert!(!rendered_msg.contains("[APP hogman.send aaaaaaaa]"));
     state.set_right_tab(RightTab::Details);
 
     // 2. Human DM arrives on MUTED pen-b -> updates unread count, but MUST NOT ring bell!
     let mut snap_muted_dm = state.snapshot.clone();
     snap_muted_dm.dashboard.pens[1]
-        .inbox_messages
-        .push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "bb".repeat(16),
             sent_at_unix: 1_700_000_200,
+            received_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_605_000,
+            size_bytes: 17,
             shout_seq: None,
-            body_text: "muted pen message".to_owned(),
             pinned: false,
+            body_text: Some("muted pen message".to_owned()),
         });
     state.apply_snapshot(snap_muted_dm);
     assert_eq!(state.unread_messages_for_pen("pen-b"), 1);
@@ -6857,16 +6864,20 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     // 3. Human DM arrives on unmuted pen-a -> rings bell ONCE and updates unread count!
     let mut snap_human_dm = state.snapshot.clone();
     snap_human_dm.dashboard.pens[0]
-        .inbox_messages
-        .push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "cc".repeat(16),
             sent_at_unix: 1_700_000_300,
+            received_at_unix: 1_700_000_300,
+            expires_at_unix: 1_700_605_100,
+            size_bytes: 7,
             shout_seq: None,
-            body_text: "wake up".to_owned(),
             pinned: false,
+            body_text: Some("wake up".to_owned()),
         });
     state.apply_snapshot(snap_human_dm);
     assert_eq!(state.unread_messages_for_pen("pen-a"), 1);
@@ -6882,16 +6893,20 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     // 4. Human shout on unmuted pen-a -> rings bell!
     let mut snap_shout = state.snapshot.clone();
     snap_shout.dashboard.pens[0]
-        .inbox_messages
-        .push(AdminInboxMessageView {
-            kind_label: "shout".to_owned(),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Shout,
+            app: "shout".to_owned(),
             sender_handle: "alice".to_owned(),
             sender_pubkey_hex: "aa".repeat(32),
             msg_id_hex: "dd".repeat(16),
             sent_at_unix: 1_700_000_400,
+            received_at_unix: 1_700_000_400,
+            expires_at_unix: 1_700_605_200,
+            size_bytes: 10,
             shout_seq: Some(1),
-            body_text: "team shout".to_owned(),
             pinned: false,
+            body_text: Some("team shout".to_owned()),
         });
     state.apply_snapshot(snap_shout);
     assert!(
@@ -6987,7 +7002,7 @@ fn step3_open_share_in_browser_key_gating_and_ssh_guard() {
             fqdn: "docs--homepen.p.example.net".to_owned(),
             display_name: "Docs".to_owned(),
             kind: HostShareKind::Folder,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -7146,7 +7161,7 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         fqdn: String::new(),
         display_name: "tickets".to_owned(),
         kind: HostShareKind::Stream,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: true,
         stream_allow_relay: true,
@@ -7161,7 +7176,7 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         fqdn: String::new(),
         display_name: "tickets".to_owned(),
         kind: HostShareKind::Stream,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -7359,9 +7374,9 @@ fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u
         KeyAction::LockOwnerVaults
     );
 
-    // 5. SecretModalInput rejects multi-line / control-char paste and oversized paste,
+    // 5. Masked ModalInput rejects multi-line / control-char paste and oversized paste,
     //    advances activity_tick on paste, and resets on clear.
-    let mut secret_in = crate::state::SecretModalInput::default();
+    let mut secret_in = ModalInput::masked();
     assert!(secret_in.is_empty());
     assert_eq!(secret_in.activity_tick(), 0);
     assert!(secret_in.paste("line1\nline2").is_err());
@@ -7678,7 +7693,6 @@ fn vt100_open_door_config_owner_toggles_friend_vs_own_device_and_renders_live_hi
 
 #[tokio::test]
 async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standalone() {
-    use super::commands::execute_commit_add_own_forward;
     use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
 
     let fx = setup_pobox_tui_fixture("owner-own-device-vt100").await;
@@ -7778,7 +7792,7 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
     )
     .await
     .unwrap();
-    let pending = inspected.into_pen_pending_approvals(crate::ops::unix_now_secs());
+    let pending = pending_approvals_from_snapshot(inspected, crate::ops::unix_now_secs());
     let (door_id_hex, knock_id) = match pending.items.as_slice() {
         [
             PendingRequestItem::AddOwnDrop {
@@ -7798,8 +7812,17 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
         other => panic!("expected sole AddOwnDrop for owner-mini, got {other:?}"),
     };
 
-    let report =
-        execute_commit_add_own_forward(ctx, "farm".to_owned(), door_id_hex, knock_id, false).await;
+    let report = execute_approval_action(
+        ctx,
+        ApprovalAction::AddOwnForward {
+            pen_slug: "farm".to_owned(),
+            door_id_hex,
+            knock_id,
+            client_only: false,
+        },
+        None,
+    )
+    .await;
     assert!(
         report.logs.iter().any(|(_, line)| line
             .contains("Approved own device 'owner-mini' for '@owner' in 'farm' (desktop hosting enabled")),
@@ -7834,12 +7857,8 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
 #[tokio::test]
 async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_never_auto_backfills()
 {
-    use super::commands::{
-        ModalConfirmDecision, evaluate_modal_confirmation, execute_commit_own_device_backfill,
-    };
-    use super::pobox_door::{
-        PoboxDoorController, commit_pobox_add_own_backfill, inspect_pen_pending_approvals,
-    };
+    use super::commands::{ModalConfirmDecision, evaluate_modal_confirmation};
+    use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
     use hogman_dag::{
         AddDeviceOp, CanonicalCbor, LogOp, MEMBER_ID_LEN, PROTOCOL_VERSION, SigAlg,
         SignedDirectorySnapshot, UnsignedLogEntry, wrap_gmk,
@@ -7861,9 +7880,13 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     let mid_member = [0xC2u8; MEMBER_ID_LEN];
     let mid_former = [0xD2u8; MEMBER_ID_LEN];
     let client = crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
-    let kc = crate::client_state::open_session_keychains(&fx.state_dir, std::sync::Arc::clone(&unlock_cache))
-        .unwrap();
-    let sk_owner = crate::ops::load_owner_secret_key(&kc, fx.group_id).unwrap();
+    let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+    let owner = crate::client_state::open_owner_vault_with_cache(
+        &fx.state_dir,
+        std::sync::Arc::clone(&unlock_cache),
+    )
+    .unwrap();
+    let sk_owner = crate::ops::load_owner_secret_key(&owner, fx.group_id).unwrap();
     let mut store = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
     let owner_dev_pk = store.get_pen(&fx.group_id).unwrap().device_pubkey;
     let (mut st, _) = crate::ops::sync_authority_state_from_registry(
@@ -7874,7 +7897,7 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     )
     .await
     .unwrap();
-    let gmk = crate::ops::load_verified_pen_gmk(&kc, &st).unwrap();
+    let gmk = crate::ops::load_verified_pen_gmk(&hot, &st).unwrap();
     let mut pb_dir = store
         .get_pen(&fx.group_id)
         .unwrap()
@@ -7937,9 +7960,10 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
 
     let door_id = crate::ops::pobox_door::parse_door_id_hex(&opened.window_id_hex).unwrap();
     let sk_opener =
-        crate::ops::pobox_door::resolve_door_opener_key(&kc, fx.group_id, &door_id).unwrap();
+        crate::ops::pobox_door::resolve_door_opener_key(&hot, &owner, fx.group_id, &door_id)
+            .unwrap();
     let batch =
-        crate::ops::pobox_door::fetch_and_verify_door_drops(&kc, &client, &sk_opener, &door_id)
+        crate::ops::pobox_door::fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id)
             .await
             .unwrap();
     let drop = &batch.drops[0];
@@ -8003,7 +8027,7 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
             .contains_key(&knocked.device_pubkey),
         "inspect_pen_pending_approvals(auto_handle_recovery=true) MUST NOT auto-backfill without SAS"
     );
-    let pending = inspected.into_pen_pending_approvals(crate::ops::unix_now_secs());
+    let pending = pending_approvals_from_snapshot(inspected, crate::ops::unix_now_secs());
     let (door_id_hex, knock_id, sas_code, fp) = match pending.items.as_slice() {
         [
             PendingRequestItem::AddOwnBackfill {
@@ -8073,17 +8097,19 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     );
 
     // 3. Direct commit with wrong SAS MUST fail closed without modifying directory.
-    let bad_err = commit_pobox_add_own_backfill(
+    let bad_err = commit_approval(
         &fx.state_dir,
         true,
-        "farm",
-        &door_id_hex,
-        &knock_id,
-        wrong_sas,
         &unlock_cache,
+        ApprovalAction::AddOwnBackfill {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: door_id_hex.clone(),
+            knock_id: knock_id.clone(),
+            typed_sas: wrong_sas.to_owned(),
+        },
     )
     .await
-    .expect_err("commit_pobox_add_own_backfill with wrong SAS must fail closed");
+    .expect_err("commit_approval(AddOwnBackfill) with wrong SAS must fail closed");
     assert!(bad_err.to_string().contains("verification code mismatch"));
     store.reload().unwrap();
     assert!(
@@ -8097,16 +8123,17 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
             .contains_key(&knocked.device_pubkey)
     );
 
-    // 4. Commit via execute_commit_own_device_backfill with exact matching SAS MUST succeed,
+    // 4. Commit via execute_approval_action(AddOwnBackfill) with exact matching SAS MUST succeed,
     //    inherit Phase-B mid_owner, preserve retired_handles, and ack the drop!
-    let report = execute_commit_own_device_backfill(
+    let report = execute_approval_action(
         ctx,
-        "farm".to_owned(),
-        door_id_hex,
-        knock_id,
-        "owner".to_owned(),
-        "owner-backfill-box".to_owned(),
-        sas_code,
+        ApprovalAction::AddOwnBackfill {
+            pen_slug: "farm".to_owned(),
+            door_id_hex,
+            knock_id,
+            typed_sas: sas_code,
+        },
+        Some(("owner".to_owned(), "owner-backfill-box".to_owned())),
     )
     .await;
     assert!(
@@ -8137,601 +8164,6 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
 }
 
 #[test]
-fn vt100_incoming_send_offer_populates_panel4_badges_bell_and_clears_on_decline_or_expiry() {
-    let cfg = Vt100Config {
-        bell_on_message: true,
-        ..Vt100Config::default()
-    };
-    let base_snap = sample_populated_state().snapshot;
-    let mut state = TuiState::new_with_config(Some("homepen".to_owned()), base_snap, cfg);
-    let theme = Theme::amber();
-    let now = Instant::now();
-    let future_exp = crate::ops::unix_now_secs() + 295;
-
-    assert_eq!(state.pending_count_for_pen("homepen"), 0);
-    assert!(!state.take_pending_bell());
-
-    // 1. Live `DaemonEvent::TransferOfferReceived` from `@bob/nas-box` populates `[SND]` row,
-    //    increments `pending_count_for_pen`, lights up top-bar `[1 PENDING]` badge at 80x24,
-    //    and rings terminal bell!
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferOfferReceived {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: "9f3a1c8e00112233445566778899aabb".to_owned(),
-            sender_peer_id: "bb".repeat(32),
-            kind: "file".to_owned(),
-            root_name: "report.pdf".to_owned(),
-            file_count: 1,
-            total_bytes: 4 * 1024 * 1024 + 204_800,
-            expires_at_unix: future_exp,
-        },
-        |name, _| {
-            (
-                format!("~/Downloads/{name}"),
-                Some(std::path::PathBuf::from("/tmp/downloads")),
-                None,
-            )
-        },
-        now,
-    );
-
-    assert_eq!(state.pending_count_for_pen("homepen"), 1);
-    assert!(
-        state.take_pending_bell(),
-        "new TransferOfferReceived on unmuted pen with bell_on_message=true must ring bell"
-    );
-    assert!(
-        !state.take_pending_bell(),
-        "pending bell must clear after take_pending_bell()"
-    );
-
-    state.focus = FocusPanel::DoorsRequests;
-    let buf_80x24 = render_to_terminal(80, 24, &state, &theme);
-    let text = buffer_text(&buf_80x24);
-    assert!(
-        text.contains("[1 PENDING]"),
-        "top bar must show [1 PENDING] at 80x24, got:\n{text}"
-    );
-    assert!(
-        text.contains("[SND]"),
-        "Panel [4] must render [SND] tag, got:\n{text}"
-    );
-    assert!(
-        text.contains("@bob/nas-box") && text.contains("report.pdf"),
-        "Panel [4] must show resolved sender and root_name, got:\n{text}"
-    );
-    assert!(
-        text.contains("homepen (1)"),
-        "Panel [1] must show (1) pending badge on pen row, got:\n{text}"
-    );
-
-    // 2. Muted pen suppresses bell on new `TransferOfferReceived`.
-    state.config.muted_pens.push("homepen".to_owned());
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferOfferReceived {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: "aa22bb4400112233445566778899ccdd".to_owned(),
-            sender_peer_id: "bb".repeat(32),
-            kind: "folder".to_owned(),
-            root_name: "photos".to_owned(),
-            file_count: 12,
-            total_bytes: 25 * 1024 * 1024,
-            expires_at_unix: future_exp,
-        },
-        |name, _| {
-            (
-                format!("~/Downloads/{name}"),
-                Some(std::path::PathBuf::from("/tmp/downloads")),
-                None,
-            )
-        },
-        now,
-    );
-    assert_eq!(state.pending_count_for_pen("homepen"), 2);
-    assert!(
-        !state.take_pending_bell(),
-        "muted pen must suppress bell on incoming send offer"
-    );
-
-    // 3. `TransferDeclined` removes the declined offer cleanly and updates count.
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferDeclined {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: "9f3a1c8e00112233445566778899aabb".to_owned(),
-            direction: "inbound".to_owned(),
-            reason: "user_declined".to_owned(),
-        },
-        |name, _| (name.to_owned(), None, None),
-        now,
-    );
-    assert_eq!(state.pending_count_for_pen("homepen"), 1);
-
-    // 4. Local TTL expiry prune removes expired offers cleanly.
-    state.prune_expired_incoming_sends(future_exp + 1);
-    assert_eq!(state.pending_count_for_pen("homepen"), 0);
-
-    // 5. `sync_incoming_send_offers_with`: initial hydration (`ring_on_new = false`) does NOT
-    //    ring bell; subsequent reconnect (`ring_on_new = true`) rings bell for newly added offer.
-    state.config.muted_pens.clear();
-    let offer_summary = crate::send::PendingOfferSummary {
-        pen_slug: "homepen".to_owned(),
-        group_id: "11".repeat(32),
-        transfer_id: "1234567800112233445566778899aabb".to_owned(),
-        sender_peer_id: "bb".repeat(32),
-        sender_handle: Some("bob".to_owned()),
-        sender_device_name: Some("nas-box".to_owned()),
-        sender_fingerprint: "BBBB-BBBB".to_owned(),
-        kind: "file".to_owned(),
-        root_name: "notes.txt".to_owned(),
-        file_count: 1,
-        empty_dir_count: 0,
-        total_bytes: 512,
-        expires_at_unix: future_exp,
-        remaining_ttl_secs: 295,
-    };
-    state.sync_incoming_send_offers_with(
-        vec![offer_summary.clone()],
-        false,
-        |name, _| (format!("~/Downloads/{name}"), None, None),
-        now,
-    );
-    assert_eq!(state.pending_count_for_pen("homepen"), 1);
-    assert!(
-        !state.take_pending_bell(),
-        "initial ReceiveList hydration must not ring bell"
-    );
-
-    let mut second_summary = offer_summary.clone();
-    second_summary.transfer_id = "abcdef0100112233445566778899aabb".to_owned();
-    second_summary.root_name = "deck.pdf".to_owned();
-    state.sync_incoming_send_offers_with(
-        vec![offer_summary, second_summary],
-        true,
-        |name, _| (format!("~/Downloads/{name}"), None, None),
-        now,
-    );
-    assert_eq!(state.pending_count_for_pen("homepen"), 2);
-    assert!(
-        state.take_pending_bell(),
-        "reconnect ReceiveList sync with new offer must ring bell"
-    );
-}
-
-#[test]
-fn vt100_accept_incoming_send_modal_confirmation_debounce_keys_sanitization_and_osc8_clear() {
-    let mut state = sample_populated_state();
-    let theme = Theme::amber();
-    let t0 = Instant::now();
-    let future_exp = crate::ops::unix_now_secs() + 280;
-
-    // Seed an incoming folder offer with hostile ANSI CSI/OSC + BiDi override chars to verify
-    // zero raw escapes ever reach terminal buffer cells.
-    let hostile_name = "proj\x1b[31m\x1b]8;;https://evil.test\x07\u{202E}txt";
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferOfferReceived {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: "9f3a1c8e00112233445566778899aabb".to_owned(),
-            sender_peer_id: "bb".repeat(32),
-            kind: "folder".to_owned(),
-            root_name: hostile_name.to_owned(),
-            file_count: 7,
-            total_bytes: 18 * 1024 * 1024,
-            expires_at_unix: future_exp,
-        },
-        |name, _| {
-            (
-                format!(
-                    "~/Downloads/{} (1) (existing folder kept)",
-                    sanitize_single_line(name)
-                ),
-                Some(std::path::PathBuf::from("/tmp/validated-downloads")),
-                None,
-            )
-        },
-        t0,
-    );
-
-    // Focus [4] Doors & Requests and select the [SND] row (row 1 after NoDoor).
-    state.focus = FocusPanel::DoorsRequests;
-    let keys = state.door_panel_keys();
-    state
-        .panel_state_mut(FocusPanel::DoorsRequests)
-        .select_index(1, &keys);
-
-    // Press Enter -> opens ModalState::AcceptIncomingSend.
-    let open_act = handle_key_event_at(
-        &mut state,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t0,
-    );
-    assert_eq!(open_act, KeyAction::None);
-    let modal = state
-        .modal
-        .as_ref()
-        .expect("Enter on [SND] row must open AcceptIncomingSend modal");
-    assert!(
-        matches!(modal, ModalState::AcceptIncomingSend { .. }),
-        "expected AcceptIncomingSend modal, got {modal:?}"
-    );
-    assert!(
-        modal.is_confirmation(),
-        "AcceptIncomingSend MUST return is_confirmation() == true"
-    );
-    assert!(
-        state.modal.as_mut().unwrap().active_input_mut().is_none(),
-        "AcceptIncomingSend MUST be strictly zero-text-input"
-    );
-
-    // Render at 80x24: verify OSC 8 cleared, zero raw ESC/BiDi, sanitized fields, and exact footer hint!
-    let (buf, out) = render_with_output_to_terminal_at(80, 24, &state, &theme, t0 + Duration::from_secs(1));
-    assert!(
-        out.links.is_empty(),
-        "OSC 8 hyperlinks MUST be cleared while AcceptIncomingSend modal is open"
-    );
-    let text = buffer_text(&buf);
-    assert!(
-        !text.contains('\x1b') && !text.contains('\u{202E}'),
-        "rendered modal must strip ANSI escapes and BiDi overrides, got:\n{text}"
-    );
-    assert!(text.contains("@bob/nas-box"));
-    assert!(text.contains("Folder (7 file(s)"));
-    assert!(text.contains("existing folder kept"));
-    assert!(
-        text.contains("Different folder? Press Esc and run: hogman receive 9f3a1c8e --dir <path>"),
-        "modal must display exact @marketing #6270 CLI --dir footer hint, got:\n{text}"
-    );
-
-    // 1. 500ms Enter debounce: Enter at t0 + 100ms MUST be rejected!
-    let too_fast = handle_key_event_at(
-        &mut state,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t0 + Duration::from_millis(100),
-    );
-    assert_eq!(too_fast, KeyAction::None);
-    assert!(
-        state.modal.is_some(),
-        "Enter inside 500ms debounce must keep modal open"
-    );
-
-    // 2. KeyEventKind::Repeat MUST be rejected even after 500ms!
-    let repeat_enter = handle_key_event_at(
-        &mut state,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        KeyEventKind::Repeat,
-        t0 + Duration::from_millis(700),
-    );
-    assert_eq!(repeat_enter, KeyAction::None);
-    assert!(state.modal.is_some());
-
-    // 3. Bracketed paste MUST be rejected while confirmation modal is open!
-    handle_paste_event(&mut state, "y\n");
-    assert!(state.modal.is_some());
-
-    // 3b. Windows RapidBurstPasteGuard MUST block queued rapid-burst Enter on AcceptIncomingSend!
-    let mut burst_guard = RapidBurstPasteGuard::default();
-    let t_burst = t0 + Duration::from_millis(710);
-    let _ = handle_key_event_with_burst_guard_at(
-        &mut state,
-        &mut burst_guard,
-        KeyCode::Char('y'),
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t_burst,
-    );
-    let burst_enter = handle_key_event_with_burst_guard_at(
-        &mut state,
-        &mut burst_guard,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t_burst + Duration::from_millis(5),
-    );
-    assert_eq!(burst_enter, KeyAction::None);
-    assert!(
-        state.modal.is_some(),
-        "rapid-burst pasted Enter must be blocked on AcceptIncomingSend"
-    );
-
-    // 4. Esc dismisses modal while LEAVING the offer pending in [4] Doors & Requests!
-    let esc_act = handle_key_event_at(
-        &mut state,
-        KeyCode::Esc,
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t0 + Duration::from_millis(750),
-    );
-    assert_eq!(esc_act, KeyAction::None);
-    assert!(state.modal.is_none());
-    assert_eq!(
-        state.pending_count_for_pen("homepen"),
-        1,
-        "Esc must leave incoming send offer pending in Panel [4]"
-    );
-
-    // 5. Re-open and press `d` -> dispatches KeyAction::DeclineIncomingSend!
-    let t1 = t0 + Duration::from_secs(2);
-    handle_key_event_at(
-        &mut state,
-        KeyCode::Char('a'),
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t1,
-    );
-    assert!(matches!(state.modal, Some(ModalState::AcceptIncomingSend { .. })));
-    let decline_act = handle_key_event_at(
-        &mut state,
-        KeyCode::Char('d'),
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t1 + Duration::from_millis(100),
-    );
-    assert!(matches!(
-        decline_act,
-        KeyAction::DeclineIncomingSend {
-            ref transfer_id_hex,
-            ..
-        } if transfer_id_hex == "9f3a1c8e00112233445566778899aabb"
-    ));
-    assert!(state.modal.is_none());
-
-    // 6. Re-open and press Enter AFTER 500ms debounce -> dispatches KeyAction::AcceptIncomingSend!
-    let t2 = t1 + Duration::from_secs(2);
-    handle_key_event_at(
-        &mut state,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t2,
-    );
-    let accept_act = handle_key_event_at(
-        &mut state,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t2 + CONFIRM_ENTER_DEBOUNCE + Duration::from_millis(50),
-    );
-    assert_eq!(
-        accept_act,
-        KeyAction::AcceptIncomingSend {
-            pen_slug: "homepen".to_owned(),
-            group_id_hex: "11".repeat(32),
-            transfer_id_hex: "9f3a1c8e00112233445566778899aabb".to_owned(),
-            dest_dir: std::path::PathBuf::from("/tmp/validated-downloads"),
-            root_name: hostile_name.to_owned(),
-            peer_label: "@bob/nas-box".to_owned(),
-        }
-    );
-    assert!(state.modal.is_none());
-
-    // 7. Unavailable destination (`dest_dir: None`) blocks Enter safely and keeps modal open.
-    state.open_modal_at(
-        ModalState::AcceptIncomingSend {
-            pen_slug: "homepen".to_owned(),
-            group_id_hex: "11".repeat(32),
-            transfer_id_hex: "9f3a1c8e00112233445566778899aabb".to_owned(),
-            short_id: "9f3a1c8e".to_owned(),
-            sender_handle: "bob".to_owned(),
-            sender_device: "nas-box".to_owned(),
-            sender_fingerprint: "BBBB-BBBB".to_owned(),
-            root_name: "report.pdf".to_owned(),
-            kind: "file".to_owned(),
-            file_count: 1,
-            total_bytes: 1024,
-            dest_preview: "~/Downloads/report.pdf (unavailable)".to_owned(),
-            dest_dir: None,
-            dest_error: Some("Default download directory ~/Downloads does not exist".to_owned()),
-            expires_at_unix: future_exp,
-            error: None,
-        },
-        t2,
-    );
-    let blocked_act = handle_key_event_at(
-        &mut state,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        t2 + CONFIRM_ENTER_DEBOUNCE + Duration::from_millis(50),
-    );
-    assert_eq!(blocked_act, KeyAction::None);
-    assert!(
-        state.modal.is_some(),
-        "unavailable ~/Downloads must refuse Enter without closing modal"
-    );
-}
-
-#[test]
-fn vt100_transfer_progress_completion_failure_and_cancel_update_ui_cleanly() {
-    let mut state = sample_populated_state();
-    let theme = Theme::amber();
-    let now = Instant::now();
-    let future_exp = crate::ops::unix_now_secs() + 300;
-    let tid = "deadbeef00112233445566778899aabb".to_owned();
-
-    // 1. Offer arrives -> pending count 1.
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferOfferReceived {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: tid.clone(),
-            sender_peer_id: "bb".repeat(32),
-            kind: "file".to_owned(),
-            root_name: "movie.mkv".to_owned(),
-            file_count: 1,
-            total_bytes: 100 * 1024 * 1024,
-            expires_at_unix: future_exp,
-        },
-        |name, _| (format!("~/Downloads/{name}"), None, None),
-        now,
-    );
-    assert_eq!(state.pending_count_for_pen("homepen"), 1);
-
-    // 2. `TransferProgress` transitions offer out of pending and into active_transfers (50%)!
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferProgress {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: tid.clone(),
-            direction: "inbound".to_owned(),
-            files_done: 0,
-            file_count: 1,
-            bytes_done: 50 * 1024 * 1024,
-            total_bytes: 100 * 1024 * 1024,
-        },
-        |name, _| (name.to_owned(), None, None),
-        now,
-    );
-    assert_eq!(state.pending_count_for_pen("homepen"), 0);
-    assert_eq!(state.active_transfers.len(), 1);
-    assert_eq!(state.active_transfers[0].percent(), 50);
-
-    // Render with [4] focused on [XFR] row -> shows [XFR 50%] in top bar, [XFR] row, and progress bar!
-    state.focus = FocusPanel::DoorsRequests;
-    let keys = state.door_panel_keys();
-    state
-        .panel_state_mut(FocusPanel::DoorsRequests)
-        .select_index(1, &keys);
-    let rendered = buffer_text(&render_to_terminal(100, 26, &state, &theme));
-    assert!(
-        rendered.contains("[XFR 50%]"),
-        "top bar must show [XFR 50%] progress badge, got:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("[XFR]") && rendered.contains("movie.mkv"),
-        "Panel [4] and Details must show active transfer progress, got:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("50.0 MiB / 100.0 MiB"),
-        "Details pane must show formatted transferred/total bytes, got:\n{rendered}"
-    );
-
-    // Pressing `c` on the selected inbound [XFR] row returns CancelActiveTransfer!
-    let cancel_act = handle_key_event_at(
-        &mut state,
-        KeyCode::Char('c'),
-        KeyModifiers::NONE,
-        KeyEventKind::Press,
-        now,
-    );
-    assert_eq!(
-        cancel_act,
-        KeyAction::CancelActiveTransfer {
-            transfer_id_hex: tid.clone(),
-            root_name: "movie.mkv".to_owned(),
-        }
-    );
-
-    // 3. `TransferIpcStreamEvent::Completed` + broadcast `DaemonEvent::TransferCompleted`
-    //    clears active transfer and deduplicates logs/toasts!
-    let logs_before = state.log_lines.len();
-    state.apply_transfer_ipc_stream_event(
-        "homepen",
-        &"11".repeat(32),
-        &tid,
-        crate::send::TransferIpcStreamEvent::Completed {
-            transfer_id: tid.clone(),
-            files_verified: 1,
-            bytes_verified: 100 * 1024 * 1024,
-            saved_path: Some(std::path::PathBuf::from("/tmp/downloads/movie (1).mkv")),
-            collided: true,
-        },
-        now,
-    );
-    assert!(state.active_transfers.is_empty());
-    assert_eq!(state.log_lines.len(), logs_before + 1);
-    assert!(state.log_lines.last().unwrap().text.contains("existing kept"));
-
-    // Subsequent broadcast `TransferCompleted` for same ID MUST NOT duplicate the log entry!
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferCompleted {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: tid.clone(),
-            direction: "inbound".to_owned(),
-            files_verified: 1,
-            bytes_verified: 100 * 1024 * 1024,
-        },
-        |name, _| (name.to_owned(), None, None),
-        now,
-    );
-    assert_eq!(
-        state.log_lines.len(),
-        logs_before + 1,
-        "duplicate broadcast TransferCompleted must be deduplicated"
-    );
-
-    // 4. `TransferFailed` clears active transfer + open modal and records error log cleanly.
-    let tid2 = "cafebabe00112233445566778899aabb".to_owned();
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferOfferReceived {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: tid2.clone(),
-            sender_peer_id: "bb".repeat(32),
-            kind: "file".to_owned(),
-            root_name: "corrupt.bin".to_owned(),
-            file_count: 1,
-            total_bytes: 8192,
-            expires_at_unix: future_exp,
-        },
-        |name, _| (format!("~/Downloads/{name}"), None, None),
-        now,
-    );
-    state.open_modal_at(
-        ModalState::AcceptIncomingSend {
-            pen_slug: "homepen".to_owned(),
-            group_id_hex: "11".repeat(32),
-            transfer_id_hex: tid2.clone(),
-            short_id: "cafebabe".to_owned(),
-            sender_handle: "bob".to_owned(),
-            sender_device: "nas-box".to_owned(),
-            sender_fingerprint: "BBBB-BBBB".to_owned(),
-            root_name: "corrupt.bin".to_owned(),
-            kind: "file".to_owned(),
-            file_count: 1,
-            total_bytes: 8192,
-            dest_preview: "~/Downloads/corrupt.bin".to_owned(),
-            dest_dir: None,
-            dest_error: None,
-            expires_at_unix: future_exp,
-            error: None,
-        },
-        now,
-    );
-    state.apply_daemon_transfer_event_with(
-        crate::daemon::DaemonEvent::TransferFailed {
-            pen: "homepen".to_owned(),
-            group_id: "11".repeat(32),
-            transfer_id: tid2,
-            direction: "inbound".to_owned(),
-            reason: "direct_loss".to_owned(),
-        },
-        |name, _| (name.to_owned(), None, None),
-        now,
-    );
-    assert_eq!(state.pending_count_for_pen("homepen"), 0);
-    assert!(state.active_transfers.is_empty());
-    assert!(
-        state.modal.is_none(),
-        "TransferFailed must close matching AcceptIncomingSend modal"
-    );
-    assert!(
-        state
-            .log_lines
-            .last()
-            .is_some_and(|l| l.level == LogLevel::Error && l.text.contains("direct_loss"))
-    );
-}
-
-#[test]
 fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toctou() {
     let t0 = Instant::now();
     let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
@@ -8748,7 +8180,6 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         is_this_device: false,
         is_owner_handle: false,
         active_cert_grant_expires_at_unix: None,
-        auto_renew_enabled: false,
         share_count: 0,
         stream_service_count: 0,
     });
@@ -8761,7 +8192,6 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         is_this_device: false,
         is_owner_handle: false,
         active_cert_grant_expires_at_unix: None,
-        auto_renew_enabled: false,
         share_count: 0,
         stream_service_count: 0,
     });
@@ -8812,7 +8242,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
     // Confirmation hardening: bracketed paste, Repeat, `y`, lowercase `kick`, and <500ms debounce ALL rejected!
     handle_paste_event(&mut state, "KICK");
     if let Some(ModalState::KickMember { ref input, .. }) = state.modal {
-        assert!(input.text.is_empty(), "paste must be blocked in KickMember");
+        assert!(input.is_empty(), "paste must be blocked in KickMember");
     }
     let _ = handle_key_event_at(
         &mut state,
@@ -8822,7 +8252,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         t_ready,
     );
     if let Some(ModalState::KickMember { ref input, .. }) = state.modal {
-        assert!(input.text.is_empty(), "Repeat must be blocked in KickMember");
+        assert!(input.is_empty(), "Repeat must be blocked in KickMember");
     }
     assert!(matches!(
         evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "y"),
@@ -8941,12 +8371,15 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         [PendingRequestItem::AddOwnDrop { knock_id, .. }] => knock_id.clone(),
         other => panic!("expected AddOwnDrop, got {other:?}"),
     };
-    let _ = execute_commit_add_own_forward(
+    let _ = execute_approval_action(
         member_ctx,
-        "farm".to_owned(),
-        opened.window_id_hex,
-        phone_knock_id,
-        false,
+        ApprovalAction::AddOwnForward {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex,
+            knock_id: phone_knock_id,
+            client_only: false,
+        },
+        None,
     )
     .await;
     let owner_inspect =
@@ -8956,9 +8389,16 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         [PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. }] => msg_id_hex.clone(),
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
-    let _ =
-        execute_commit_owner_device_add(owner_ctx.clone(), "farm".to_owned(), msg_id_hex, false)
-            .await;
+    let _ = execute_approval_action(
+        owner_ctx.clone(),
+        ApprovalAction::OwnerDeviceAdd {
+            pen_slug: "farm".to_owned(),
+            msg_id_hex,
+            client_only: false,
+        },
+        None,
+    )
+    .await;
     let alice_pk2 = phone.device_pubkey;
 
     // 1. Stale `execute_kick_member` (1 expected pk when alice now has 2 active devices) MUST abort TOCTOU!
@@ -9017,11 +8457,25 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
     let unlock_cache = std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new());
     let theme = Theme::amber();
 
-    // Upgrade fixture pen to Phase-B so kick retires `alice` into `retired_handles`.
+    // Enable Phase-B identity on the fixture pen so kick retires handles into `retired_handles`.
     {
         let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
-        crate::ops::upgrade_pen_format(&mut st, &kc, "farm", false, true)
+        let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = crate::client_state::open_owner_vault(&fx.state_dir).unwrap();
+        let gid = st.find_by_slug("farm").unwrap().group_id;
+        let mut dir = st.get_pen(&gid).unwrap().directory.clone().unwrap();
+        let mut by_handle: std::collections::BTreeMap<String, [u8; 16]> =
+            std::collections::BTreeMap::new();
+        let mut next_id: u8 = 1;
+        for profile in dir.members.values_mut() {
+            let mid = *by_handle.entry(profile.handle.clone()).or_insert_with(|| {
+                let id = [next_id; 16];
+                next_id += 1;
+                id
+            });
+            profile.member_id = Some(mid);
+        }
+        crate::ops::publish_directory(&mut st, &hot, &owner, "farm", dir, false, true)
             .await
             .unwrap();
     }
@@ -9053,20 +8507,24 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         config: crate::client_config::HogmanConfig::default(),
         owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
     };
-    let _ = execute_commit_join_approval(
+    let _ = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        c1_knock_id,
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: c1_knock_id,
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+        },
         None,
     )
     .await;
 
     let carol_mid = {
         let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
+        let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = crate::client_state::open_owner_vault(&fx.state_dir).unwrap();
         let gid = st.find_by_slug("farm").unwrap().group_id;
         let mid = st
             .get_pen(&gid)
@@ -9077,12 +8535,12 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
             .members[&carol1.device_pubkey]
             .member_id
             .expect("carol Phase-B member_id");
-        kick_devices(&mut st, &kc, "farm", &[carol1.device_pubkey], true)
+        kick_devices(&mut st, &hot, &owner, "farm", &[carol1.device_pubkey], true)
             .await
             .unwrap();
         fx.mock.lock().unwrap().directory_cbor = None;
         // Authorize 7-day pending restore; `"carol"` MUST remain in `retired_handles`!
-        restore_member(&mut st, &kc, "farm", "carol", false, true)
+        restore_member(&mut st, &hot, &owner, "farm", "carol", false, true)
             .await
             .unwrap();
         assert_eq!(
@@ -9314,15 +8772,16 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
     // 5. Kick `carol` again -> authorize restore -> `--cancel` -> subsequent knock refused as retired!
     {
         let mut st = crate::client_state::ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = crate::client_state::open_device_keychains(&fx.state_dir).unwrap();
-        kick_devices(&mut st, &kc, "farm", &[carol2.device_pubkey], true)
+        let hot = crate::client_state::open_hot_keychain(&fx.state_dir).unwrap();
+        let owner = crate::client_state::open_owner_vault(&fx.state_dir).unwrap();
+        kick_devices(&mut st, &hot, &owner, "farm", &[carol2.device_pubkey], true)
             .await
             .unwrap();
         fx.mock.lock().unwrap().directory_cbor = None;
-        restore_member(&mut st, &kc, "farm", "carol", false, true)
+        restore_member(&mut st, &hot, &owner, "farm", "carol", false, true)
             .await
             .unwrap();
-        let cancelled = cancel_restore_member(&mut st, &kc, "farm", "carol").unwrap();
+        let cancelled = cancel_restore_member(&mut st, &owner, "farm", "carol").unwrap();
         assert_eq!(cancelled.original_member_id, carol_mid_hex);
     }
     let carol3 = submit_test_join_knock(
@@ -9342,14 +8801,17 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         .find(|d| d.drop.knock.pk_device == carol3.device_pubkey)
         .unwrap();
     assert_eq!(c3.pending_restore_member_id, None);
-    let cancel_rep = execute_commit_join_approval(
+    let cancel_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        c3.knock_id.clone(),
-        false,
-        false,
-        Some("carol".to_owned()),
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: c3.knock_id.clone(),
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: Some("carol".to_owned()),
+        },
+        None,
     )
     .await;
     assert!(
@@ -9379,14 +8841,17 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         })
         .unwrap();
     }
-    let exp_rep = execute_commit_join_approval(
+    let exp_rep = execute_approval_action(
         ctx,
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        c3.knock_id.clone(),
-        false,
-        false,
-        Some("carol".to_owned()),
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: c3.knock_id.clone(),
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: Some("carol".to_owned()),
+        },
+        None,
     )
     .await;
     assert!(

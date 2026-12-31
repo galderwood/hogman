@@ -11,8 +11,6 @@ use anyhow::bail;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use hogman_dag::{AuthorityState, Ed25519PublicKey};
-
 use crate::browser_setup::BrowserSetupEnv;
 use crate::daemon::{
     DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_ipc_socket_path,
@@ -22,14 +20,12 @@ use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
 };
-use crate::game_client::verify_game_host_active;
 pub(crate) use crate::native_host::{fetch_live_daemon_proxy_ports, spawn_native_snapshot_watcher};
 use crate::native_host::{
     AllowedOrigins, chrome_native_manifest_json, firefox_native_manifest_json,
     run_native_host_loop, verify_browser_caller_origin,
 };
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
-use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
 use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
 use super::terminal::sanitize_cli_display;
@@ -37,42 +33,6 @@ use super::{BrowserTarget, CliContext};
 
 /// Polling interval used by `hogman native-host` to push live snapshot updates to Chrome/Firefox.
 const NATIVE_HOST_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
-/// from `store` and enforces `state.is_host_active(peer_pk)` fail-closed before dialing `ALPN_GAME` (`C4`).
-pub(crate) fn verify_pen_game_host(
-    store: &mut ClientStore,
-    pen: &str,
-    peer_pk: &Ed25519PublicKey,
-) -> anyhow::Result<(PenClientRecord, AuthorityState)> {
-    let Some(rec) = store.find_by_slug(pen).cloned() else {
-        bail!("pen '{pen}' not found");
-    };
-    if rec.is_quarantined() {
-        bail!(
-            "pen '{pen}' is quarantined; run `hogman recover --pen {pen}` to recover ownership before connecting"
-        );
-    }
-    if rec.is_pending_delete() {
-        bail!(
-            "pen '{pen}' is pending deletion; run `hogman pen cancel-delete {pen}` before connecting"
-        );
-    }
-    if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
-        bail!(
-            "pen '{pen}' is frozen due to a security conflict; run `hogman recover --pen {pen}` with your 24-word recovery phrase"
-        );
-    }
-    let state = store
-        .load_pen_authority_log(&rec.group_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no local pen state found for '{pen}'; run `hogman sync --pen {pen}` first"
-            )
-        })?;
-    verify_game_host_active(&state, peer_pk)?;
-    Ok((rec, state))
-}
 
 /// Returns `true` when `socket_path` has a live accepting daemon listener (or fails closed when
 /// the socket exists and its liveness cannot be proven dead). A nonexistent socket or a stale

@@ -4,8 +4,7 @@
 //! Security & bounded-memory invariants (`§3.4`, `§5.1`):
 //! - Bounded `tokio::sync::broadcast` ring of [`DAEMON_EVENT_BUS_CAPACITY`] (`64`) events.
 //!   Slow subscribers experiencing `RecvError::Lagged` MUST disconnect cleanly immediately.
-//! - Strictly metadata-only: NEVER carries raw `SecretDrop` plaintext/ciphertext, raw
-//!   `AgentResult` payloads, `GMK`, or signing keys.
+//! - Strictly metadata-only: NEVER carries raw PO Box envelope payloads, `GMK`, or signing keys.
 
 #![forbid(unsafe_code)]
 
@@ -29,7 +28,7 @@ pub fn format_directory_etag(owner_epoch: u64, gmk_epoch: u64, dir_seq: u64) -> 
 
 /// Metadata-only event emitted by `hogman daemon` onto [`DaemonEventBus`].
 ///
-/// NEVER carries raw `SecretDrop` or `AgentResult` bodies.
+/// NEVER carries raw PO Box envelope payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent {
@@ -68,20 +67,19 @@ pub enum DaemonEvent {
         /// `"added" | "updated" | "removed"`
         action: String,
     },
-    MessageReceived {
+    PoboxDirectReceived {
         pen: String,
         group_id: String,
-        /// `"dm" | "secret_drop" | "agent_result"`
-        kind: String,
+        app: String,
         msg_id: String,
         sender_peer_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        app: Option<String>,
         received_at_unix: i64,
     },
     ShoutReceived {
         pen: String,
         group_id: String,
+        #[serde(default)]
+        app: String,
         msg_id: String,
         sender_peer_id: String,
         received_at_unix: i64,
@@ -110,120 +108,6 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Host-only notification when a peer-published `SignedWakeConfig` enters
-    /// `PendingConsent`, `ReconsentRequired`, or `Cleared` (Design v2.1 §6).
-    ///
-    /// Strictly excluded from opt-in container `api.sock` `/v1/events` (`is_api_visible() == false`)
-    /// to preserve `#5608` isolation; NEVER carries raw webhook URLs, paths, queries, headers,
-    /// bearer tokens, or static JSON bodies.
-    WakeConfigReceived {
-        pen: String,
-        group_id: String,
-        bot_peer_id: String,
-        config_seq: u64,
-        /// `"pending_consent" | "reconsent_required" | "cleared"`
-        state: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        url_host: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path_fp: Option<String>,
-    },
-    /// Host-only notification when a validly signed same-host `SignedWakeConfig` rotation
-    /// updates an already-`Trusted` or `HalfOpenProbe` binding (Design v2.1 §6.2).
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    WakeConfigRotated {
-        pen: String,
-        group_id: String,
-        bot_peer_id: String,
-        config_seq: u64,
-        path_changed: bool,
-    },
-    /// Host-only notification when outbound wake failures trip a binding's circuit breaker
-    /// into `PausedCircuitBreaker` (Design v2.1 §7.3).
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    WakeCircuitBreakerTripped {
-        pen: String,
-        group_id: String,
-        bot_peer_id: String,
-        /// `"consecutive_4xx" | "consecutive_transient" | "half_open_probe_failed"`
-        reason: String,
-    },
-    /// Host-only notification emitted on a publishing bot when a previously authorized waker
-    /// recorded in `published_wakers` is revoked in Layer-0 (Design v2.1 §4.2).
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    WakeRotationRequired {
-        pen: String,
-        group_id: String,
-        waker_peer_id: String,
-        url_host: String,
-        config_seq: u64,
-    },
-    /// Host-only notification when a direct P2P file/folder transfer offer arrives (`#6178`).
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferOfferReceived {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        sender_peer_id: String,
-        /// `"file" | "folder"`
-        kind: String,
-        root_name: String,
-        file_count: u32,
-        total_bytes: u64,
-        expires_at_unix: i64,
-    },
-    /// Host-only throttled progress update (`>= 250 ms` or file boundaries) for an active transfer.
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferProgress {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        files_done: u32,
-        file_count: u32,
-        bytes_done: u64,
-        total_bytes: u64,
-    },
-    /// Host-only completion notice for a verified direct P2P transfer (never carries host paths).
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferCompleted {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        files_verified: u32,
-        bytes_verified: u64,
-    },
-    /// Host-only failure notice for a direct P2P transfer carrying strictly fixed reason tokens.
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferFailed {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        reason: String,
-    },
-    /// Host-only decline notice for a direct P2P transfer offer carrying strictly fixed reason tokens.
-    ///
-    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
-    TransferDeclined {
-        pen: String,
-        group_id: String,
-        transfer_id: String,
-        /// `"inbound" | "outbound"`
-        direction: String,
-        reason: String,
-    },
 }
 
 impl DaemonEvent {
@@ -235,19 +119,10 @@ impl DaemonEvent {
             | Self::DirectoryUpdated { pen, .. }
             | Self::ShareUpdated { pen, .. }
             | Self::StreamShareUpdated { pen, .. }
-            | Self::MessageReceived { pen, .. }
+            | Self::PoboxDirectReceived { pen, .. }
             | Self::ShoutReceived { pen, .. }
             | Self::PenRevoked { pen, .. }
-            | Self::DialStateChanged { pen, .. }
-            | Self::WakeConfigReceived { pen, .. }
-            | Self::WakeConfigRotated { pen, .. }
-            | Self::WakeCircuitBreakerTripped { pen, .. }
-            | Self::WakeRotationRequired { pen, .. }
-            | Self::TransferOfferReceived { pen, .. }
-            | Self::TransferProgress { pen, .. }
-            | Self::TransferCompleted { pen, .. }
-            | Self::TransferFailed { pen, .. }
-            | Self::TransferDeclined { pen, .. } => pen,
+            | Self::DialStateChanged { pen, .. } => pen,
         }
     }
 
@@ -259,19 +134,10 @@ impl DaemonEvent {
             | Self::DirectoryUpdated { group_id, .. }
             | Self::ShareUpdated { group_id, .. }
             | Self::StreamShareUpdated { group_id, .. }
-            | Self::MessageReceived { group_id, .. }
+            | Self::PoboxDirectReceived { group_id, .. }
             | Self::ShoutReceived { group_id, .. }
             | Self::PenRevoked { group_id, .. }
-            | Self::DialStateChanged { group_id, .. }
-            | Self::WakeConfigReceived { group_id, .. }
-            | Self::WakeConfigRotated { group_id, .. }
-            | Self::WakeCircuitBreakerTripped { group_id, .. }
-            | Self::WakeRotationRequired { group_id, .. }
-            | Self::TransferOfferReceived { group_id, .. }
-            | Self::TransferProgress { group_id, .. }
-            | Self::TransferCompleted { group_id, .. }
-            | Self::TransferFailed { group_id, .. }
-            | Self::TransferDeclined { group_id, .. } => group_id,
+            | Self::DialStateChanged { group_id, .. } => group_id,
         }
     }
 
@@ -283,19 +149,10 @@ impl DaemonEvent {
             Self::DirectoryUpdated { .. } => "directory_updated",
             Self::ShareUpdated { .. } => "share_updated",
             Self::StreamShareUpdated { .. } => "stream_share_updated",
-            Self::MessageReceived { .. } => "message_received",
+            Self::PoboxDirectReceived { .. } => "pobox_direct_received",
             Self::ShoutReceived { .. } => "shout_received",
             Self::PenRevoked { .. } => "pen_revoked",
             Self::DialStateChanged { .. } => "dial_state_changed",
-            Self::WakeConfigReceived { .. } => "wake_config_received",
-            Self::WakeConfigRotated { .. } => "wake_config_rotated",
-            Self::WakeCircuitBreakerTripped { .. } => "wake_circuit_breaker_tripped",
-            Self::WakeRotationRequired { .. } => "wake_rotation_required",
-            Self::TransferOfferReceived { .. } => "transfer_offer_received",
-            Self::TransferProgress { .. } => "transfer_progress",
-            Self::TransferCompleted { .. } => "transfer_completed",
-            Self::TransferFailed { .. } => "transfer_failed",
-            Self::TransferDeclined { .. } => "transfer_declined",
         }
     }
 
@@ -307,8 +164,8 @@ impl DaemonEvent {
     /// Returns `true` iff this event is safe to emit over opt-in `api.sock` `/v1/events`.
     ///
     /// Uses an exhaustive `match` so any future host-only daemon event must make an explicit
-    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] and all wake
-    /// lifecycle events return `false` to preserve `#5608` host isolation.
+    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] returns `false` to
+    /// preserve `#5608` host isolation.
     pub const fn is_api_visible(&self) -> bool {
         match self {
             Self::MemberJoined { .. }
@@ -316,19 +173,10 @@ impl DaemonEvent {
             | Self::DirectoryUpdated { .. }
             | Self::ShareUpdated { .. }
             | Self::StreamShareUpdated { .. }
-            | Self::MessageReceived { .. }
+            | Self::PoboxDirectReceived { .. }
             | Self::ShoutReceived { .. }
             | Self::PenRevoked { .. } => true,
-            Self::DialStateChanged { .. }
-            | Self::WakeConfigReceived { .. }
-            | Self::WakeConfigRotated { .. }
-            | Self::WakeCircuitBreakerTripped { .. }
-            | Self::WakeRotationRequired { .. }
-            | Self::TransferOfferReceived { .. }
-            | Self::TransferProgress { .. }
-            | Self::TransferCompleted { .. }
-            | Self::TransferFailed { .. }
-            | Self::TransferDeclined { .. } => false,
+            Self::DialStateChanged { .. } => false,
         }
     }
 }
@@ -577,6 +425,7 @@ mod tests {
             bus.publish(DaemonEvent::ShoutReceived {
                 pen: "dev-lab".to_owned(),
                 group_id: "aa".repeat(32),
+                app: "shout".to_owned(),
                 msg_id: format!("{i:032x}"),
                 sender_peer_id: "bb".repeat(32),
                 received_at_unix: 1_750_000_000 + i as i64,
@@ -604,20 +453,20 @@ mod tests {
         assert_eq!(ev.event_type(), "directory_updated");
         assert!(ev.is_api_visible());
 
-        let msg_ev = DaemonEvent::MessageReceived {
+        let msg_ev = DaemonEvent::PoboxDirectReceived {
             pen: "dev-lab".to_owned(),
             group_id: "11".repeat(32),
-            kind: "secret_drop".to_owned(),
+            app: "hogman.send".to_owned(),
             msg_id: "22".repeat(16),
             sender_peer_id: "33".repeat(32),
-            app: None,
             received_at_unix: 1_750_000_000,
         };
         let msg_val = serde_json::to_value(&msg_ev).unwrap();
-        assert_eq!(msg_val["type"], "message_received");
-        assert!(msg_val.get("app").is_none());
+        assert_eq!(msg_val["type"], "pobox_direct_received");
+        assert_eq!(msg_val["app"], "hogman.send");
+        assert!(msg_val.get("kind").is_none());
         assert!(msg_val.get("body").is_none());
-        assert!(msg_val.get("body_b64").is_none());
+        assert!(msg_val.get("payload_b64").is_none());
 
         let dial_ev = DaemonEvent::DialStateChanged {
             pen: "dev-lab".to_owned(),

@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::acme_proof::FreshnessAttestation;
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_u16, cbor_u64,
-    expect_array, expect_bool, expect_fixed_bytes, expect_i64, expect_u16, expect_u64,
+    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_decode_sorted_set, cbor_encode_array,
+    cbor_u64, expect_u64,
 };
 use crate::crypto::{
     DeviceKeyPop, Ed25519PublicKey, Ed25519Signature, EncryptedDirectory, EntryHash, GrantId,
     GroupId, HybridKemPublicKey, KeyCommit, SigAlg, WrapAlg, WrappedGmk,
 };
 use crate::recovery::EncryptedRecoveryDk;
-use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_DOMAIN, Result};
+use crate::{DagError, GROUP_ID_DOMAIN, Result};
 
 /// Maximum number of extra devices permitted in `RevokeDeviceOp.additional_device_pubkeys` (`#4680`).
 pub const MAX_ADDITIONAL_REVOKE_DEVICES: usize = 64;
@@ -329,51 +329,61 @@ impl LogOp {
     }
 }
 
+fn validate_delete_pen_ts(requested_at_unix: u64) -> Result<()> {
+    if requested_at_unix == 0
+        || requested_at_unix
+            .checked_add(crate::PEN_DELETE_GRACE_SECS)
+            .is_none_or(|t| i64::try_from(t).is_err())
+    {
+        return Err(DagError::CanonicalCbor(
+            "DeletePen requested_at_unix must be > 0 and not overflow grace deadline i64".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl CanonicalCbor for LogOp {
     fn to_cbor_value(&self) -> Result<Value> {
         let mut map = CborMapBuilder::new();
         match self {
             Self::Genesis(g) => {
                 map.insert(0, cbor_u64(1))
-                    .insert(1, cbor_bytes(g.pk_owner.as_bytes().as_slice()))
-                    .insert(2, cbor_u16(g.owner_key_alg.as_u16()))
-                    .insert(3, cbor_bytes(g.pk_recovery.as_bytes().as_slice()))
-                    .insert(4, cbor_u16(g.recovery_key_alg.as_u16()))
-                    .insert(5, g.ek_recovery.to_cbor_value()?)
-                    .insert(6, g.enc_dk_recovery.to_cbor_value()?)
-                    .insert(7, cbor_bytes(g.initial_device_pubkey.as_bytes().as_slice()))
-                    .insert(8, cbor_u16(g.initial_device_key_alg.as_u16()))
-                    .insert(9, g.initial_device_ek.to_cbor_value()?)
-                    .insert(
-                        10,
-                        cbor_bytes(g.initial_device_pop.signature.as_bytes().as_slice()),
-                    )
-                    .insert(11, Value::Bool(g.initial_device_is_host))
-                    .insert(12, g.initial_device_wrap.to_cbor_value()?)
-                    .insert(13, g.recovery_wrap.to_cbor_value()?)
-                    .insert(14, cbor_bytes(g.key_commit.as_bytes().as_slice()))
-                    .insert(15, g.directory.to_cbor_value()?)
-                    .insert(16, cbor_u16(g.min_sig_alg.as_u16()))
-                    .insert(17, cbor_u16(g.min_wrap_alg.as_u16()))
-                    .insert(18, g.freshness_attestation.to_cbor_value()?)
-                    .insert_opt(19, g.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
+                    .insert_field(1, &g.pk_owner)?
+                    .insert_field(2, &g.owner_key_alg)?
+                    .insert_field(3, &g.pk_recovery)?
+                    .insert_field(4, &g.recovery_key_alg)?
+                    .insert_field(5, &g.ek_recovery)?
+                    .insert_field(6, &g.enc_dk_recovery)?
+                    .insert_field(7, &g.initial_device_pubkey)?
+                    .insert_field(8, &g.initial_device_key_alg)?
+                    .insert_field(9, &g.initial_device_ek)?
+                    .insert_field(10, &g.initial_device_pop)?
+                    .insert_field(11, &g.initial_device_is_host)?
+                    .insert_field(12, &g.initial_device_wrap)?
+                    .insert_field(13, &g.recovery_wrap)?
+                    .insert_field(14, &g.key_commit)?
+                    .insert_field(15, &g.directory)?
+                    .insert_field(16, &g.min_sig_alg)?
+                    .insert_field(17, &g.min_wrap_alg)?
+                    .insert_field(18, &g.freshness_attestation)?
+                    .insert_opt_field(19, g.owner_ek_hash.as_ref())?;
             }
             Self::AddDevice(a) => {
                 map.insert(0, cbor_u64(2))
-                    .insert(1, cbor_bytes(a.device_pubkey.as_bytes().as_slice()))
-                    .insert(2, cbor_u16(a.device_key_alg.as_u16()))
-                    .insert(3, a.device_ek.to_cbor_value()?)
-                    .insert(4, cbor_bytes(a.device_pop.signature.as_bytes().as_slice()))
-                    .insert(5, Value::Bool(a.is_host))
-                    .insert(6, a.device_wrap.to_cbor_value()?);
+                    .insert_field(1, &a.device_pubkey)?
+                    .insert_field(2, &a.device_key_alg)?
+                    .insert_field(3, &a.device_ek)?
+                    .insert_field(4, &a.device_pop)?
+                    .insert_field(5, &a.is_host)?
+                    .insert_field(6, &a.device_wrap)?;
             }
             Self::RevokeDevice(r) => {
                 map.insert(0, cbor_u64(3))
-                    .insert(1, cbor_bytes(r.device_pubkey.as_bytes().as_slice()))
-                    .insert(2, cbor_u64(r.gmk_epoch))
-                    .insert(3, cbor_bytes(r.key_commit.as_bytes().as_slice()))
-                    .insert(4, r.recovery_wrap.to_cbor_value()?)
-                    .insert(5, r.directory.to_cbor_value()?);
+                    .insert_field(1, &r.device_pubkey)?
+                    .insert_field(2, &r.gmk_epoch)?
+                    .insert_field(3, &r.key_commit)?
+                    .insert_field(4, &r.recovery_wrap)?
+                    .insert_field(5, &r.directory)?;
                 if !r.additional_device_pubkeys.is_empty() {
                     if r.additional_device_pubkeys.len() > MAX_ADDITIONAL_REVOKE_DEVICES {
                         return Err(DagError::CanonicalCbor(format!(
@@ -387,120 +397,90 @@ impl CanonicalCbor for LogOp {
                                 .to_owned(),
                         ));
                     }
-                    let extra_arr: Vec<Value> = r
-                        .additional_device_pubkeys
-                        .iter()
-                        .map(|pk| cbor_bytes(pk.as_bytes().as_slice()))
-                        .collect();
-                    map.insert(6, Value::Array(extra_arr));
+                    map.insert(6, cbor_encode_array(&r.additional_device_pubkeys)?);
                 }
             }
             Self::Relink(r) => {
                 map.insert(0, cbor_u64(4))
-                    .insert(1, cbor_bytes(r.old_device_pubkey.as_bytes().as_slice()))
-                    .insert(2, cbor_bytes(r.new_device_pubkey.as_bytes().as_slice()))
-                    .insert(3, cbor_u16(r.new_device_key_alg.as_u16()))
-                    .insert(4, r.new_device_ek.to_cbor_value()?)
-                    .insert(
-                        5,
-                        cbor_bytes(r.new_device_pop.signature.as_bytes().as_slice()),
-                    )
-                    .insert(6, Value::Bool(r.is_host))
-                    .insert(7, cbor_u64(r.gmk_epoch))
-                    .insert(8, cbor_bytes(r.key_commit.as_bytes().as_slice()))
-                    .insert(9, r.recovery_wrap.to_cbor_value()?)
-                    .insert(10, r.directory.to_cbor_value()?);
+                    .insert_field(1, &r.old_device_pubkey)?
+                    .insert_field(2, &r.new_device_pubkey)?
+                    .insert_field(3, &r.new_device_key_alg)?
+                    .insert_field(4, &r.new_device_ek)?
+                    .insert_field(5, &r.new_device_pop)?
+                    .insert_field(6, &r.is_host)?
+                    .insert_field(7, &r.gmk_epoch)?
+                    .insert_field(8, &r.key_commit)?
+                    .insert_field(9, &r.recovery_wrap)?
+                    .insert_field(10, &r.directory)?;
             }
             Self::IssueCertGrant(i) => {
                 map.insert(0, cbor_u64(9))
-                    .insert(1, cbor_bytes(i.grant_id.as_bytes().as_slice()))
-                    .insert(2, cbor_bytes(i.host_pubkey.as_bytes().as_slice()))
-                    .insert(4, cbor_i64(i.expires_at_unix))
-                    .insert(5, cbor_bytes(i.ns1_grant_sig.as_bytes().as_slice()));
+                    .insert_field(1, &i.grant_id)?
+                    .insert_field(2, &i.host_pubkey)?
+                    .insert_field(4, &i.expires_at_unix)?
+                    .insert_field(5, &i.ns1_grant_sig)?;
             }
             Self::RevokeGrant(r) => {
-                map.insert(0, cbor_u64(10))
-                    .insert(1, cbor_bytes(r.grant_id.as_bytes().as_slice()));
+                map.insert(0, cbor_u64(10)).insert_field(1, &r.grant_id)?;
             }
             Self::EmitCheckpoint(c) => {
                 map.insert(0, cbor_u64(11))
-                    .insert(1, cbor_bytes(c.checkpoint_blob_hash.as_bytes().as_slice()));
+                    .insert_field(1, &c.checkpoint_blob_hash)?;
             }
             Self::RaiseAlgFloor(f) => {
                 map.insert(0, cbor_u64(12))
-                    .insert(1, cbor_u16(f.new_min_sig_alg.as_u16()))
-                    .insert(2, cbor_u16(f.new_min_wrap_alg.as_u16()));
+                    .insert_field(1, &f.new_min_sig_alg)?
+                    .insert_field(2, &f.new_min_wrap_alg)?;
             }
             Self::RotateOwner(r) => {
-                let revoked_arr: Vec<Value> = r
-                    .revoked_device_pubkeys
-                    .iter()
-                    .map(|pk| cbor_bytes(pk.as_bytes().as_slice()))
-                    .collect();
                 map.insert(0, cbor_u64(13))
-                    .insert(1, cbor_u64(r.new_owner_epoch))
-                    .insert(2, cbor_bytes(r.pk_owner_new.as_bytes().as_slice()))
-                    .insert(3, cbor_u16(r.pk_owner_new_alg.as_u16()))
-                    .insert(4, Value::Array(revoked_arr))
-                    .insert(5, cbor_u64(r.gmk_epoch))
-                    .insert(6, cbor_bytes(r.key_commit.as_bytes().as_slice()))
-                    .insert(7, r.recovery_wrap.to_cbor_value()?)
-                    .insert(8, r.directory.to_cbor_value()?)
-                    .insert(9, cbor_bytes(r.ns1_rotate_sig.as_bytes().as_slice()))
-                    .insert(10, r.freshness_attestation.to_cbor_value()?)
-                    .insert_opt(11, r.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
+                    .insert_field(1, &r.new_owner_epoch)?
+                    .insert_field(2, &r.pk_owner_new)?
+                    .insert_field(3, &r.pk_owner_new_alg)?
+                    .insert(4, cbor_encode_array(&r.revoked_device_pubkeys)?)
+                    .insert_field(5, &r.gmk_epoch)?
+                    .insert_field(6, &r.key_commit)?
+                    .insert_field(7, &r.recovery_wrap)?
+                    .insert_field(8, &r.directory)?
+                    .insert_field(9, &r.ns1_rotate_sig)?
+                    .insert_field(10, &r.freshness_attestation)?
+                    .insert_opt_field(11, r.owner_ek_hash.as_ref())?;
             }
             Self::RotateRecoveryKey(r) => {
                 map.insert(0, cbor_u64(14))
-                    .insert(1, cbor_u64(r.new_recovery_epoch))
-                    .insert(2, cbor_bytes(r.pk_recovery_new.as_bytes().as_slice()))
-                    .insert(3, cbor_u16(r.pk_recovery_new_alg.as_u16()))
-                    .insert(4, r.ek_recovery_new.to_cbor_value()?)
-                    .insert(5, r.enc_dk_recovery_new.to_cbor_value()?)
-                    .insert(6, cbor_u64(r.gmk_epoch))
-                    .insert(7, cbor_bytes(r.key_commit.as_bytes().as_slice()))
-                    .insert(8, r.recovery_wrap.to_cbor_value()?)
-                    .insert(9, r.directory.to_cbor_value()?)
-                    .insert(
-                        10,
-                        cbor_bytes(r.ns1_recovery_rotate_owner_sig.as_bytes().as_slice()),
-                    )
-                    .insert(
-                        11,
-                        cbor_bytes(r.ns1_recovery_rotate_old_sig.as_bytes().as_slice()),
-                    )
-                    .insert(12, r.freshness_attestation.to_cbor_value()?);
+                    .insert_field(1, &r.new_recovery_epoch)?
+                    .insert_field(2, &r.pk_recovery_new)?
+                    .insert_field(3, &r.pk_recovery_new_alg)?
+                    .insert_field(4, &r.ek_recovery_new)?
+                    .insert_field(5, &r.enc_dk_recovery_new)?
+                    .insert_field(6, &r.gmk_epoch)?
+                    .insert_field(7, &r.key_commit)?
+                    .insert_field(8, &r.recovery_wrap)?
+                    .insert_field(9, &r.directory)?
+                    .insert_field(10, &r.ns1_recovery_rotate_owner_sig)?
+                    .insert_field(11, &r.ns1_recovery_rotate_old_sig)?
+                    .insert_field(12, &r.freshness_attestation)?;
             }
             Self::SetDeviceHost(s) => {
                 map.insert(0, cbor_u64(15))
-                    .insert(1, cbor_bytes(s.device_pubkey.as_bytes().as_slice()))
-                    .insert(2, Value::Bool(s.is_host));
+                    .insert_field(1, &s.device_pubkey)?
+                    .insert_field(2, &s.is_host)?;
             }
             Self::CommitOwnerEk(c) => {
                 map.insert(0, cbor_u64(16))
-                    .insert(1, cbor_bytes(c.owner_ek_hash.as_slice()));
+                    .insert_field(1, &c.owner_ek_hash)?;
             }
             Self::DeletePen(d) => {
-                if d.requested_at_unix == 0
-                    || d.requested_at_unix
-                        .checked_add(crate::PEN_DELETE_GRACE_SECS)
-                        .is_none_or(|t| i64::try_from(t).is_err())
-                {
-                    return Err(DagError::CanonicalCbor(
-                        "DeletePen requested_at_unix must be > 0 and not overflow grace deadline i64"
-                            .to_owned(),
-                    ));
-                }
+                validate_delete_pen_ts(d.requested_at_unix)?;
                 map.insert(0, cbor_u64(17))
-                    .insert(1, cbor_u64(d.requested_at_unix));
+                    .insert_field(1, &d.requested_at_unix)?;
             }
             Self::CancelDelete(c) => {
-                map.insert(0, cbor_u64(18))
-                    .insert(1, cbor_u64(c.delete_seq));
+                map.insert(0, cbor_u64(18)).insert_field(1, &c.delete_seq)?;
             }
             Self::SelfRevokeDevice(s) => {
                 map.insert(0, cbor_u64(19))
-                    .insert(1, cbor_bytes(s.device_pubkey.as_bytes().as_slice()));
+                    .insert_field(1, &s.device_pubkey)?;
             }
         }
         Ok(map.build())
@@ -508,261 +488,159 @@ impl CanonicalCbor for LogOp {
 
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
-        let tag = expect_u64(r.take_required(0)?)?;
-        let op = match tag {
-            1 => {
-                let g = GenesisOp {
-                    pk_owner: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(1)?,
-                    )?),
-                    owner_key_alg: SigAlg::from_u16(expect_u16(r.take_required(2)?)?)?,
-                    pk_recovery: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(3)?,
-                    )?),
-                    recovery_key_alg: SigAlg::from_u16(expect_u16(r.take_required(4)?)?)?,
-                    ek_recovery: HybridKemPublicKey::from_cbor_value(r.take_required(5)?)?,
-                    enc_dk_recovery: EncryptedRecoveryDk::from_cbor_value(r.take_required(6)?)?,
-                    initial_device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(7)?,
-                    )?),
-                    initial_device_key_alg: SigAlg::from_u16(expect_u16(r.take_required(8)?)?)?,
-                    initial_device_ek: HybridKemPublicKey::from_cbor_value(r.take_required(9)?)?,
-                    initial_device_pop: DeviceKeyPop {
-                        signature: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                            r.take_required(10)?,
-                        )?),
-                    },
-                    initial_device_is_host: expect_bool(r.take_required(11)?)?,
-                    initial_device_wrap: WrappedGmk::from_cbor_value(r.take_required(12)?)?,
-                    recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(13)?)?,
-                    key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(14)?)?),
-                    directory: EncryptedDirectory::from_cbor_value(r.take_required(15)?)?,
-                    min_sig_alg: SigAlg::from_u16(expect_u16(r.take_required(16)?)?)?,
-                    min_wrap_alg: WrapAlg::from_u16(expect_u16(r.take_required(17)?)?)?,
-                    freshness_attestation: FreshnessAttestation::from_cbor_value(
-                        r.take_required(18)?,
-                    )?,
-                    owner_ek_hash: match r.take_optional(19) {
-                        Some(v) => Some(expect_fixed_bytes::<32>(v)?),
-                        None => None,
-                    },
-                };
-                Self::Genesis(Box::new(g))
-            }
-            2 => {
-                let a = AddDeviceOp {
-                    device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(1)?,
-                    )?),
-                    device_key_alg: SigAlg::from_u16(expect_u16(r.take_required(2)?)?)?,
-                    device_ek: HybridKemPublicKey::from_cbor_value(r.take_required(3)?)?,
-                    device_pop: DeviceKeyPop {
-                        signature: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                            r.take_required(4)?,
-                        )?),
-                    },
-                    is_host: expect_bool(r.take_required(5)?)?,
-                    device_wrap: WrappedGmk::from_cbor_value(r.take_required(6)?)?,
-                };
-                Self::AddDevice(Box::new(a))
-            }
+        let op = match expect_u64(r.take_required(0)?)? {
+            1 => Self::Genesis(Box::new(GenesisOp {
+                pk_owner: r.take_field(1)?,
+                owner_key_alg: r.take_field(2)?,
+                pk_recovery: r.take_field(3)?,
+                recovery_key_alg: r.take_field(4)?,
+                ek_recovery: r.take_field(5)?,
+                enc_dk_recovery: r.take_field(6)?,
+                initial_device_pubkey: r.take_field(7)?,
+                initial_device_key_alg: r.take_field(8)?,
+                initial_device_ek: r.take_field(9)?,
+                initial_device_pop: r.take_field(10)?,
+                initial_device_is_host: r.take_field(11)?,
+                initial_device_wrap: r.take_field(12)?,
+                recovery_wrap: r.take_field(13)?,
+                key_commit: r.take_field(14)?,
+                directory: r.take_field(15)?,
+                min_sig_alg: r.take_field(16)?,
+                min_wrap_alg: r.take_field(17)?,
+                freshness_attestation: r.take_field(18)?,
+                owner_ek_hash: r.take_opt_field(19)?,
+            })),
+            2 => Self::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: r.take_field(1)?,
+                device_key_alg: r.take_field(2)?,
+                device_ek: r.take_field(3)?,
+                device_pop: r.take_field(4)?,
+                is_host: r.take_field(5)?,
+                device_wrap: r.take_field(6)?,
+            })),
             3 => {
-                let device_pubkey =
-                    Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(1)?)?);
-                let gmk_epoch = expect_u64(r.take_required(2)?)?;
-                let key_commit = KeyCommit(expect_fixed_bytes::<32>(r.take_required(3)?)?);
-                let recovery_wrap = WrappedGmk::from_cbor_value(r.take_required(4)?)?;
-                let directory = EncryptedDirectory::from_cbor_value(r.take_required(5)?)?;
-                let mut additional_device_pubkeys = BTreeSet::new();
-                if let Some(extra_val) = r.take_optional(6) {
-                    let items = expect_array(extra_val)?;
-                    if items.is_empty() {
-                        return Err(DagError::CanonicalCbor(
-                            "RevokeDevice additional_device_pubkeys must be omitted when empty"
-                                .to_owned(),
-                        ));
-                    }
-                    if items.len() > MAX_ADDITIONAL_REVOKE_DEVICES {
-                        return Err(DagError::CanonicalCbor(format!(
-                            "RevokeDevice additional_device_pubkeys exceeds maximum {MAX_ADDITIONAL_REVOKE_DEVICES} (got {})",
-                            items.len()
-                        )));
-                    }
-                    let mut prev: Option<Ed25519PublicKey> = None;
-                    for item in items {
-                        let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(item)?);
-                        if pk == device_pubkey {
+                let device_pubkey: Ed25519PublicKey = r.take_field(1)?;
+                let gmk_epoch = r.take_field(2)?;
+                let key_commit = r.take_field(3)?;
+                let recovery_wrap = r.take_field(4)?;
+                let directory = r.take_field(5)?;
+                let additional_device_pubkeys = match r.take_optional(6) {
+                    Some(extra_val) => {
+                        let set: BTreeSet<Ed25519PublicKey> = cbor_decode_sorted_set(
+                            extra_val,
+                            "RevokeDevice additional_device_pubkeys",
+                        )?;
+                        if set.is_empty() {
+                            return Err(DagError::CanonicalCbor(
+                                "RevokeDevice additional_device_pubkeys must be omitted when empty"
+                                    .to_owned(),
+                            ));
+                        }
+                        if set.len() > MAX_ADDITIONAL_REVOKE_DEVICES {
+                            return Err(DagError::CanonicalCbor(format!(
+                                "RevokeDevice additional_device_pubkeys exceeds maximum {MAX_ADDITIONAL_REVOKE_DEVICES} (got {})",
+                                set.len()
+                            )));
+                        }
+                        if set.contains(&device_pubkey) {
                             return Err(DagError::CanonicalCbor(
                                 "RevokeDevice additional_device_pubkeys must not contain device_pubkey"
                                     .to_owned(),
                             ));
                         }
-                        if let Some(p) = prev
-                            && pk <= p
-                        {
-                            return Err(DagError::CanonicalCbor(
-                                "RevokeDevice additional_device_pubkeys must be strictly sorted and unique"
-                                    .to_owned(),
-                            ));
-                        }
-                        prev = Some(pk);
-                        additional_device_pubkeys.insert(pk);
+                        set
                     }
-                }
-                let op = RevokeDeviceOp {
+                    None => BTreeSet::new(),
+                };
+                Self::RevokeDevice(Box::new(RevokeDeviceOp {
                     device_pubkey,
                     gmk_epoch,
                     key_commit,
                     recovery_wrap,
                     directory,
                     additional_device_pubkeys,
-                };
-                Self::RevokeDevice(Box::new(op))
+                }))
             }
-            4 => {
-                let op = RelinkOp {
-                    old_device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(1)?,
-                    )?),
-                    new_device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(2)?,
-                    )?),
-                    new_device_key_alg: SigAlg::from_u16(expect_u16(r.take_required(3)?)?)?,
-                    new_device_ek: HybridKemPublicKey::from_cbor_value(r.take_required(4)?)?,
-                    new_device_pop: DeviceKeyPop {
-                        signature: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                            r.take_required(5)?,
-                        )?),
-                    },
-                    is_host: expect_bool(r.take_required(6)?)?,
-                    gmk_epoch: expect_u64(r.take_required(7)?)?,
-                    key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(8)?)?),
-                    recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(9)?)?,
-                    directory: EncryptedDirectory::from_cbor_value(r.take_required(10)?)?,
-                };
-                Self::Relink(Box::new(op))
-            }
+            4 => Self::Relink(Box::new(RelinkOp {
+                old_device_pubkey: r.take_field(1)?,
+                new_device_pubkey: r.take_field(2)?,
+                new_device_key_alg: r.take_field(3)?,
+                new_device_ek: r.take_field(4)?,
+                new_device_pop: r.take_field(5)?,
+                is_host: r.take_field(6)?,
+                gmk_epoch: r.take_field(7)?,
+                key_commit: r.take_field(8)?,
+                recovery_wrap: r.take_field(9)?,
+                directory: r.take_field(10)?,
+            })),
             9 => {
-                let expires_at_unix = expect_i64(r.take_required(4)?)?;
+                let expires_at_unix: i64 = r.take_field(4)?;
                 if expires_at_unix <= 0 {
                     return Err(DagError::CanonicalCbor(
                         "IssueCertGrant expires_at_unix must be > 0".to_owned(),
                     ));
                 }
                 Self::IssueCertGrant(IssueCertGrantOp {
-                    grant_id: GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(r.take_required(1)?)?),
-                    host_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(2)?,
-                    )?),
+                    grant_id: r.take_field(1)?,
+                    host_pubkey: r.take_field(2)?,
                     expires_at_unix,
-                    ns1_grant_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                        r.take_required(5)?,
-                    )?),
+                    ns1_grant_sig: r.take_field(5)?,
                 })
             }
             10 => Self::RevokeGrant(RevokeGrantOp {
-                grant_id: GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(r.take_required(1)?)?),
+                grant_id: r.take_field(1)?,
             }),
             11 => Self::EmitCheckpoint(EmitCheckpointOp {
-                checkpoint_blob_hash: EntryHash(expect_fixed_bytes::<32>(r.take_required(1)?)?),
+                checkpoint_blob_hash: r.take_field(1)?,
             }),
             12 => Self::RaiseAlgFloor(RaiseAlgFloorOp {
-                new_min_sig_alg: SigAlg::from_u16(expect_u16(r.take_required(1)?)?)?,
-                new_min_wrap_alg: WrapAlg::from_u16(expect_u16(r.take_required(2)?)?)?,
+                new_min_sig_alg: r.take_field(1)?,
+                new_min_wrap_alg: r.take_field(2)?,
             }),
-            13 => {
-                let mut revoked = BTreeSet::new();
-                let mut prev: Option<Ed25519PublicKey> = None;
-                for item in expect_array(r.take_required(4)?)? {
-                    let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(item)?);
-                    if let Some(p) = prev
-                        && pk <= p
-                    {
-                        return Err(DagError::CanonicalCbor(
-                            "revoked_device_pubkeys must be strictly sorted and unique".to_owned(),
-                        ));
-                    }
-                    prev = Some(pk);
-                    revoked.insert(pk);
-                }
-                let op = RotateOwnerOp {
-                    new_owner_epoch: expect_u64(r.take_required(1)?)?,
-                    pk_owner_new: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(2)?,
-                    )?),
-                    pk_owner_new_alg: SigAlg::from_u16(expect_u16(r.take_required(3)?)?)?,
-                    revoked_device_pubkeys: revoked,
-                    gmk_epoch: expect_u64(r.take_required(5)?)?,
-                    key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(6)?)?),
-                    recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(7)?)?,
-                    directory: EncryptedDirectory::from_cbor_value(r.take_required(8)?)?,
-                    ns1_rotate_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                        r.take_required(9)?,
-                    )?),
-                    freshness_attestation: FreshnessAttestation::from_cbor_value(
-                        r.take_required(10)?,
-                    )?,
-                    owner_ek_hash: match r.take_optional(11) {
-                        Some(v) => Some(expect_fixed_bytes::<32>(v)?),
-                        None => None,
-                    },
-                };
-                Self::RotateOwner(Box::new(op))
-            }
-            14 => {
-                let op = RotateRecoveryKeyOp {
-                    new_recovery_epoch: expect_u64(r.take_required(1)?)?,
-                    pk_recovery_new: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                        r.take_required(2)?,
-                    )?),
-                    pk_recovery_new_alg: SigAlg::from_u16(expect_u16(r.take_required(3)?)?)?,
-                    ek_recovery_new: HybridKemPublicKey::from_cbor_value(r.take_required(4)?)?,
-                    enc_dk_recovery_new: EncryptedRecoveryDk::from_cbor_value(r.take_required(5)?)?,
-                    gmk_epoch: expect_u64(r.take_required(6)?)?,
-                    key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(7)?)?),
-                    recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(8)?)?,
-                    directory: EncryptedDirectory::from_cbor_value(r.take_required(9)?)?,
-                    ns1_recovery_rotate_owner_sig: Ed25519Signature(expect_fixed_bytes::<
-                        ED25519_SIG_LEN,
-                    >(
-                        r.take_required(10)?
-                    )?),
-                    ns1_recovery_rotate_old_sig: Ed25519Signature(expect_fixed_bytes::<
-                        ED25519_SIG_LEN,
-                    >(
-                        r.take_required(11)?
-                    )?),
-                    freshness_attestation: FreshnessAttestation::from_cbor_value(
-                        r.take_required(12)?,
-                    )?,
-                };
-                Self::RotateRecoveryKey(Box::new(op))
-            }
+            13 => Self::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: r.take_field(1)?,
+                pk_owner_new: r.take_field(2)?,
+                pk_owner_new_alg: r.take_field(3)?,
+                revoked_device_pubkeys: cbor_decode_sorted_set(
+                    r.take_required(4)?,
+                    "revoked_device_pubkeys",
+                )?,
+                gmk_epoch: r.take_field(5)?,
+                key_commit: r.take_field(6)?,
+                recovery_wrap: r.take_field(7)?,
+                directory: r.take_field(8)?,
+                ns1_rotate_sig: r.take_field(9)?,
+                freshness_attestation: r.take_field(10)?,
+                owner_ek_hash: r.take_opt_field(11)?,
+            })),
+            14 => Self::RotateRecoveryKey(Box::new(RotateRecoveryKeyOp {
+                new_recovery_epoch: r.take_field(1)?,
+                pk_recovery_new: r.take_field(2)?,
+                pk_recovery_new_alg: r.take_field(3)?,
+                ek_recovery_new: r.take_field(4)?,
+                enc_dk_recovery_new: r.take_field(5)?,
+                gmk_epoch: r.take_field(6)?,
+                key_commit: r.take_field(7)?,
+                recovery_wrap: r.take_field(8)?,
+                directory: r.take_field(9)?,
+                ns1_recovery_rotate_owner_sig: r.take_field(10)?,
+                ns1_recovery_rotate_old_sig: r.take_field(11)?,
+                freshness_attestation: r.take_field(12)?,
+            })),
             15 => Self::SetDeviceHost(SetDeviceHostOp {
-                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                    r.take_required(1)?,
-                )?),
-                is_host: expect_bool(r.take_required(2)?)?,
+                device_pubkey: r.take_field(1)?,
+                is_host: r.take_field(2)?,
             }),
             16 => Self::CommitOwnerEk(CommitOwnerEkOp {
-                owner_ek_hash: expect_fixed_bytes::<32>(r.take_required(1)?)?,
+                owner_ek_hash: r.take_field(1)?,
             }),
             17 => {
-                let requested_at_unix = expect_u64(r.take_required(1)?)?;
-                if requested_at_unix == 0
-                    || requested_at_unix
-                        .checked_add(crate::PEN_DELETE_GRACE_SECS)
-                        .is_none_or(|t| i64::try_from(t).is_err())
-                {
-                    return Err(DagError::CanonicalCbor(
-                        "DeletePen requested_at_unix must be > 0 and not overflow grace deadline i64"
-                            .to_owned(),
-                    ));
-                }
+                let requested_at_unix: u64 = r.take_field(1)?;
+                validate_delete_pen_ts(requested_at_unix)?;
                 Self::DeletePen(DeletePenOp { requested_at_unix })
             }
             18 => {
-                let delete_seq = expect_u64(r.take_required(1)?)?;
+                let delete_seq: u64 = r.take_field(1)?;
                 if delete_seq < 2 {
                     return Err(DagError::CanonicalCbor(
                         "CancelDelete delete_seq must be >= 2".to_owned(),
@@ -771,9 +649,7 @@ impl CanonicalCbor for LogOp {
                 Self::CancelDelete(CancelDeleteOp { delete_seq })
             }
             19 => Self::SelfRevokeDevice(SelfRevokeDeviceOp {
-                device_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                    r.take_required(1)?,
-                )?),
+                device_pubkey: r.take_field(1)?,
             }),
             other => {
                 return Err(DagError::CanonicalCbor(format!(

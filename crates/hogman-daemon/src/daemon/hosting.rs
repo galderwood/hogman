@@ -30,13 +30,10 @@ use hogman_hostd::config::{
     LocalSharesFile, LocalStreamSpec, LocalStreamsFile, MAX_PERSISTENT_STREAMS_PER_PEN,
     TargetValidationPolicy,
 };
-use hogman_hostd::game_host::GameListenerSpec;
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy, unmap_ip};
 use hogman_hostd::stream_host::StreamServiceSpec;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
-use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
 use crate::ops::{self, ResolvedShareRoute};
@@ -103,8 +100,9 @@ pub(crate) fn build_peer_identity_map(
     map
 }
 
-/// Default polling interval for the debounced `pens/*/shares.json` watcher (`200 ms`).
-pub const DEFAULT_SHARES_WATCH_INTERVAL: Duration = Duration::from_millis(200);
+/// Default polling interval for the debounced `pens/*/shares.json` watcher (`5 s`, `RUN-035`).
+/// CLI mutations (`share`, `listen`, `apply`, `connect`) push instant reloads over `ipc.sock`.
+pub const DEFAULT_SHARES_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Live per-pen slot atomically pairing the active embedded [`HostdServer`] and its
 /// lifecycle [`CancellationToken`] for in-process self-dial (`P1-2`).
@@ -248,7 +246,7 @@ pub(super) async fn clear_pen_acme_certs_on_disk(state_dir: &Path, group_id: &Gr
 
 /// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`],
 /// outbound [`crate::blind_proxy::BlindConnectProxy`], and [`PenInboundRouter`] (including any
-/// active `ALPN_SEND` transfer) alive (`G2`).
+/// active ephemeral `ALPN_STREAM` transfer) alive (`G2`).
 pub(super) async fn stop_embedded_host(
     mut host: EmbeddedHostHandle,
     self_dial_slot: &SelfDialSlot,
@@ -321,27 +319,19 @@ fn has_local_opt_in_shares(state_dir: &Path, group_id: &GroupId) -> anyhow::Resu
     Ok(ops::load_local_shares_file_optional(&shares_path)?.is_some_and(|f| !f.shares.is_empty()))
 }
 
-/// Loads and validates `<state_dir>/pens/<gid>/streams.json` v2 against `dial_guard`,
-/// partitioning TCP (`StreamServiceSpec`) and UDP/TCP+UDP (`GameListenerSpec`) listeners,
-/// returning empty vectors when absent or empty, or `Err` fail-closed on unsafe/invalid files (`RT-3`).
+/// Loads and validates `<state_dir>/pens/<gid>/streams.json` v2 against `dial_guard` into
+/// unified `ALPN_STREAM` [`StreamServiceSpec`] entries (TCP, UDP, and TCP+UDP), returning an
+/// empty vector when absent or empty, or `Err` fail-closed on unsafe/invalid files (`RT-3`).
 fn load_local_opt_in_streams(
     state_dir: &Path,
     group_id: &GroupId,
-    pen_slug: Option<&str>,
-    pen_apex: &str,
     dial_guard: &DialGuard,
-) -> anyhow::Result<(Vec<StreamServiceSpec>, Vec<GameListenerSpec>)> {
+) -> anyhow::Result<Vec<StreamServiceSpec>> {
     let streams_path = ops::default_streams_file_path(state_dir, group_id);
     let Some(file) = ops::LocalStreamsFile::load_from_file_optional(&streams_path)? else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     };
-    Ok(file.to_listener_specs(
-        pen_slug,
-        pen_apex,
-        UpstreamPolicy::default(),
-        dial_guard,
-        false,
-    )?)
+    Ok(file.to_stream_service_specs(dial_guard)?)
 }
 
 /// Augments `resolved` with locally hosted shares from `<state_dir>/pens/<gid>/shares.json`
@@ -631,8 +621,6 @@ impl DaemonInner {
         HostdConfig {
             group_id: rec.group_id,
             pen_apex: rec.pen_apex.clone(),
-            host_secret_key_hex: String::new(),
-            host_secret_key_file: None,
             pinned_genesis_hash: Some(rec.genesis_hash),
             pinned_pk_owner: Some(rec.genesis_pk_owner),
             min_owner_epoch: rec.min_owner_epoch.max(rec.owner_epoch).max(1),
@@ -641,20 +629,13 @@ impl DaemonInner {
                 && rec.allowed_relay_urls.is_empty(),
             allow_insecure_http: effective_allow_insecure_http,
             bind_addrs: self.config.bind_addrs.clone(),
-            authority_log_path: None,
             acme_storage_dir: Some(acme_storage_dir),
             acme,
             pen_slug_binding,
             admission_voucher,
-            registry_watch: None,
-            ca_bundle: CaBundleConfig::default(),
-            sealed_sidecar: false,
             upstream_policy: UpstreamPolicy::default(),
             shares: Vec::new(),
-            config_path: None,
             shares_file: Some(shares_path),
-            streams_file: None,
-            pid_file: None,
             cert_status_file: Some(cert_status_path),
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
             max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
@@ -762,27 +743,41 @@ impl DaemonInner {
         }
     }
 
-    /// Reloads `<state_dir>/pens/<gid>/streams.json` immediately into `group_id`'s
-    /// `StreamHostRegistry` (TCP), `GameHostRegistry` (UDP/TCP+UDP), and embedded `HostdServer`
+    /// Reloads `<state_dir>/pens/<gid>/streams.json` immediately into `group_id`'s unified
+    /// `StreamHostRegistry` (TCP, UDP, and TCP+UDP) and embedded `HostdServer`
     /// (`RT-3`, `RT-7`), returning an error fail-closed if `streams.json` fails validation,
     /// collides with a live ephemeral listener, or violates `DialGuard`.
+    ///
+    /// Acquires `pen_config_reload_lock` (strictly outer to `reconcile_lock` -> `hosting_lock`
+    /// -> `store_lock` / `active_pens` -> `pen_teardown_gen`) so IPC `ReloadStreams` serializes
+    /// cleanly with `reload_pen_config` and `spawn_shares_watcher` (`I-176`).
     pub(super) async fn reload_persistent_streams_for_pen(
+        self: &Arc<Self>,
+        group_id: &GroupId,
+    ) -> anyhow::Result<()> {
+        let _reload_guard = self.pen_config_reload_lock.lock().await;
+        self.reload_persistent_streams_for_pen_locked(group_id)
+            .await
+    }
+
+    /// Inner implementation of [`Self::reload_persistent_streams_for_pen`].
+    ///
+    /// Caller MUST already hold `self.pen_config_reload_lock` so an empty-host stop here can never
+    /// race an in-flight `reload_pen_config` (`I-176`).
+    async fn reload_persistent_streams_for_pen_locked(
         self: &Arc<Self>,
         group_id: &GroupId,
     ) -> anyhow::Result<()> {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        let (pen_slug, pen_apex, stream_registry, game_registry, inbound_router, hostd_opt) = {
+        let (stream_registry, inbound_router, hostd_opt) = {
             let pens = self.active_pens.lock().await;
             let Some(running) = pens.get(group_id) else {
                 anyhow::bail!("pen {} is not active in hogman daemon", group_id.to_hex());
             };
             (
-                running.pen_slug.clone(),
-                running.pen_apex.clone(),
                 Arc::clone(&running.stream_registry),
-                Arc::clone(&running.game_registry),
                 Arc::clone(&running.inbound_router),
                 running
                     .embedded_host
@@ -795,42 +790,15 @@ impl DaemonInner {
         let state_dir = self.config.state_dir.clone();
         let gid = *group_id;
         let dg = self.dial_guard.clone();
-        let slug_clone = pen_slug.clone();
-        let apex_clone = pen_apex.clone();
-        let (stream_specs, game_specs) = tokio::task::spawn_blocking(move || {
-            load_local_opt_in_streams(&state_dir, &gid, Some(&slug_clone), &apex_clone, &dg)
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("streams.json reload task panicked: {err}"))??;
+        let stream_specs =
+            tokio::task::spawn_blocking(move || load_local_opt_in_streams(&state_dir, &gid, &dg))
+                .await
+                .map_err(|err| anyhow::anyhow!("streams.json reload task panicked: {err}"))??;
 
         if let Some(hostd) = hostd_opt {
-            // Reconcile both registries; validate ephemeral collisions before committing.
-            for gspec in &game_specs {
-                if game_registry.has_ephemeral_service(&gspec.service)
-                    || stream_registry.has_ephemeral_service(&gspec.service)
-                {
-                    anyhow::bail!(
-                        "persistent UDP/TCP+UDP listener {:?} collides with an active ephemeral `hogman listen` session",
-                        gspec.service
-                    );
-                }
-            }
-            for sspec in &stream_specs {
-                if game_registry.has_ephemeral_service(&sspec.service) {
-                    anyhow::bail!(
-                        "persistent TCP listener {:?} collides with an active ephemeral `hogman listen` session",
-                        sspec.service
-                    );
-                }
-            }
             hostd.reload_streams(stream_specs)?;
-            hostd.game_host().reconcile_persistent(game_specs)?;
-            let _ = hostd.recompute_alpns();
             inbound_router.sync_hosting_alpns_now();
-            if hostd.active_shares().is_empty()
-                && hostd.stream_registry().is_empty()
-                && hostd.game_host().is_empty()
-            {
+            if hostd.active_shares().is_empty() && hostd.stream_registry().is_empty() {
                 info!(
                     group_id = %group_id.to_hex(),
                     "both shares.json and streams.json/ephemeral listeners are empty; stopping embedded HostdServer"
@@ -843,13 +811,8 @@ impl DaemonInner {
         // Embedded HostdServer is not currently running: reconcile persistent specs first
         // (failing closed on any ephemeral collision or validation error), then start
         // HostdServer if non-empty and `is_host_active`.
-        let is_non_empty = !stream_specs.is_empty() || !game_specs.is_empty();
+        let is_non_empty = !stream_specs.is_empty();
         stream_registry.reconcile_persistent(stream_specs, &self.dial_guard)?;
-        game_registry.reconcile_persistent(
-            game_specs,
-            UpstreamPolicy::default(),
-            &self.dial_guard,
-        )?;
         if is_non_empty {
             self.reconcile_stream_host_for_pen(group_id).await;
         }
@@ -858,8 +821,8 @@ impl DaemonInner {
 
     /// Read-only validation of candidate `connects`, `shares`, and `streams` for one active pen
     /// against live daemon state (`DialGuard`, live ephemeral connects, `BlindConnectProxy`,
-    /// `GameClientTunnel`, endpoint ports, OTHER pens' persistent connects, live ephemeral
-    /// TCP & UDP `StreamListen` slugs, and `TargetValidationPolicy`) WITHOUT mutating disk or
+    /// `StreamUdpTunnel`, endpoint ports, OTHER pens' persistent connects, live ephemeral
+    /// `StreamListen` slugs, and `TargetValidationPolicy`) WITHOUT mutating disk or
     /// runtime state (`@swinherd` `#6204` #2 / `#6211`).
     ///
     /// Shared identically by both `DaemonIpcRequest::ValidatePenConfig` (Phase 1 pre-publish)
@@ -902,7 +865,6 @@ impl DaemonInner {
             local_device_pubkey,
             endpoint,
             stream_registry,
-            game_registry,
             connect_supervisor,
             other_persistent_connects,
         ) = {
@@ -921,7 +883,6 @@ impl DaemonInner {
                 running.local_device_pubkey,
                 Arc::clone(&running.endpoint),
                 Arc::clone(&running.stream_registry),
-                Arc::clone(&running.game_registry),
                 Arc::clone(&running.connect_supervisor),
                 other_connects,
             )
@@ -937,7 +898,7 @@ impl DaemonInner {
 
         // Subtract ONLY this pen's own currently-managed persistent connects when computing the
         // effective baseline `DialGuard` and `claimed_connect_tcp_binds`, keeping ALL live
-        // ephemeral binds, `BlindConnectProxy`, `GameClientTunnel`, endpoint ports, and OTHER
+        // ephemeral binds, `BlindConnectProxy`, `StreamUdpTunnel`, endpoint ports, and OTHER
         // pens' persistent connects protected!
         let (own_tcp_binds, own_unix_binds) =
             connect_supervisor.current_persistent_bind_snapshot().await;
@@ -1028,34 +989,12 @@ impl DaemonInner {
             }
 
             // 2. Validate candidate listeners (`streams`) against augmented `DialGuard` AND
-            //    live ephemeral TCP (`StreamHostRegistry`) + UDP (`GameHostRegistry`) listeners.
-            let mut streams_file = LocalStreamsFile::new(streams_owned);
-            streams_file.pen_slug = Some(pen_slug.clone());
-            let (validated_streams, validated_games) = streams_file.to_listener_specs(
-                Some(&pen_slug),
-                &pen_apex,
-                UpstreamPolicy::default(),
-                &candidate_dial_guard,
-                false,
-            )?;
-            let mut listener_slugs = std::collections::HashSet::with_capacity(
-                validated_streams.len() + validated_games.len(),
-            );
+            //    live ephemeral `StreamHostRegistry` listeners.
+            let streams_file = LocalStreamsFile::new(streams_owned);
+            let validated_streams = streams_file.to_stream_service_specs(&candidate_dial_guard)?;
+            let mut listener_slugs = std::collections::HashSet::with_capacity(validated_streams.len());
             for spec in &validated_streams {
-                if stream_registry.has_ephemeral_service(&spec.service)
-                    || game_registry.has_ephemeral_service(&spec.service)
-                {
-                    anyhow::bail!(
-                        "persistent listener {:?} collides with an active ephemeral `hogman listen` session",
-                        spec.service
-                    );
-                }
-                listener_slugs.insert(spec.service.clone());
-            }
-            for spec in &validated_games {
-                if stream_registry.has_ephemeral_service(&spec.service)
-                    || game_registry.has_ephemeral_service(&spec.service)
-                {
+                if stream_registry.has_ephemeral_service(&spec.service) {
                     anyhow::bail!(
                         "persistent listener {:?} collides with an active ephemeral `hogman listen` session",
                         spec.service
@@ -1109,6 +1048,20 @@ impl DaemonInner {
     /// them via [`Self::validate_pen_config_candidate`], then reconciles in strict **`RT-5`**
     /// order (**connects -> shares -> streams**) and refreshes `LivePenRouteTable` +
     /// `NativeHostSnapshot` (`@swinherd` `#6204` #2 / `#6211`).
+    ///
+    /// Acyclic lock order (`I-176`, strictly deadlock-free across `hosting.rs` and `reconcile.rs`):
+    ///   `pen_config_reload_lock`
+    ///     -> `reconcile_lock`
+    ///     -> `hosting_lock`
+    ///     -> `store_lock` / `active_pens`
+    ///     -> `pen_teardown_gen` (sync leaf, never held across `.await`).
+    ///
+    /// `pen_config_reload_lock` is strictly outer to every other daemon lock and `HostdServer`
+    /// reload/stop operation; no inner path may ever acquire `pen_config_reload_lock` or re-enter
+    /// `reload_pen_config`. Holding `pen_config_reload_lock` across `reload_pen_config`,
+    /// `apply_watched_file_actions`, and `reload_persistent_streams_for_pen` prevents the
+    /// debounced watcher from stopping `HostdServer` between snapshotting `hostd_opt` and
+    /// `hostd.reload_shares().await?`.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) async fn reload_pen_config(
         self: &Arc<Self>,
@@ -1121,8 +1074,8 @@ impl DaemonInner {
 
         let state_dir = self.config.state_dir.clone();
         let gid = *group_id;
-        let (shares_file, streams_file, connects_file, accept_incoming_sends) = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<(LocalSharesFile, LocalStreamsFile, LocalConnectsFile, bool)> {
+        let (shares_file, streams_file, connects_file) = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(LocalSharesFile, LocalStreamsFile, LocalConnectsFile)> {
                 let shares_path = ops::default_shares_file_path(&state_dir, &gid);
                 let streams_path = ops::default_streams_file_path(&state_dir, &gid);
                 let connects_path = default_connects_file_path(&state_dir, &gid);
@@ -1132,11 +1085,7 @@ impl DaemonInner {
                     .unwrap_or_default();
                 let connects = LocalConnectsFile::load_from_file_optional(&connects_path)?
                     .unwrap_or_default();
-                let accept_sends = ClientStore::open_readonly(state_dir)
-                    .ok()
-                    .and_then(|s| s.get_pen(&gid).map(|r| r.accept_incoming_sends))
-                    .unwrap_or(false);
-                Ok((shares, streams, connects, accept_sends))
+                Ok((shares, streams, connects))
             },
         )
         .await
@@ -1166,23 +1115,20 @@ impl DaemonInner {
                     .map(|h| Arc::clone(&h.server)),
             )
         };
+        #[cfg(test)]
+        test_hooks::maybe_pause_reload_pen_config_after_snapshot(group_id).await;
         if let Some(hostd) = hostd_opt {
             hostd.reload_shares().await?;
             if let Some(ref router) = inbound_router_opt {
                 router.sync_hosting_alpns_now();
             }
-            self.reload_persistent_streams_for_pen(group_id).await?;
+            self.reload_persistent_streams_for_pen_locked(group_id)
+                .await?;
         } else {
-            self.reload_persistent_streams_for_pen(group_id).await?;
+            self.reload_persistent_streams_for_pen_locked(group_id)
+                .await?;
             if !shares_file.shares.is_empty() {
                 self.reconcile_stream_host_for_pen(group_id).await;
-            }
-        }
-        if let Some(router) = inbound_router_opt {
-            let _ = router.set_send_persistent_enabled(accept_incoming_sends);
-            #[cfg(unix)]
-            if !accept_incoming_sends {
-                self.transfer_manager.clear_pending_offers_for_pen(group_id);
             }
         }
 
@@ -1278,7 +1224,6 @@ impl DaemonInner {
                 Arc::clone(&running.self_dial_slot),
                 Arc::clone(&running.inbound_router),
                 Arc::clone(&running.stream_registry),
-                Arc::clone(&running.game_registry),
                 running.cancel.clone(),
                 existing_server,
                 finished_host,
@@ -1291,7 +1236,6 @@ impl DaemonInner {
             self_dial_slot,
             inbound_router,
             stream_registry,
-            game_registry,
             pen_cancel,
             existing_server,
             finished_host,
@@ -1373,29 +1317,21 @@ impl DaemonInner {
             st.is_host_active(&rec.device_pubkey) && !st.is_frozen() && !st.is_pending_delete()
         });
 
-        // Reconcile persistent `<state_dir>/pens/<gid>/streams.json` v2 into BOTH
-        // `stream_registry` (TCP) and `game_registry` (UDP/TCP+UDP) BEFORE checking
-        // `is_empty()` so listener-only hosts with 0 `shares.json` start embedded `HostdServer`
-        // cleanly (with zero ACME/ALPN_WEB) and removed listeners tear down cleanly (`RT-3`, `RT-7`).
+        // Reconcile persistent `<state_dir>/pens/<gid>/streams.json` v2 into unified
+        // `stream_registry` (TCP, UDP, and TCP+UDP) BEFORE checking `is_empty()` so
+        // listener-only hosts with 0 `shares.json` start embedded `HostdServer` cleanly
+        // (with zero ACME/ALPN_WEB) and removed listeners tear down cleanly (`RT-3`, `RT-7`).
         let mut streams_file_error = false;
         if state_allows_hosting {
             let state_dir = self.config.state_dir.clone();
             let dg = self.dial_guard.clone();
-            let pen_slug_for_load = rec.pen_slug.clone();
-            let pen_apex_for_load = rec.pen_apex.clone();
             let streams_res = tokio::task::spawn_blocking(move || {
-                load_local_opt_in_streams(
-                    &state_dir,
-                    &gid,
-                    Some(&pen_slug_for_load),
-                    &pen_apex_for_load,
-                    &dg,
-                )
+                load_local_opt_in_streams(&state_dir, &gid, &dg)
             })
             .await
             .unwrap_or_else(|err| Err(anyhow::anyhow!("streams.json check task panicked: {err}")));
             match streams_res {
-                Ok((stream_specs, game_specs)) => {
+                Ok(stream_specs) => {
                     if let Err(err) =
                         stream_registry.reconcile_persistent(stream_specs, &self.dial_guard)
                     {
@@ -1404,20 +1340,7 @@ impl DaemonInner {
                             group_id = %gid.to_hex(),
                             pen = %rec.pen_slug,
                             %err,
-                            "failed reconciling persistent TCP streams.json into StreamHostRegistry (fail-closed)"
-                        );
-                    }
-                    if let Err(err) = game_registry.reconcile_persistent(
-                        game_specs,
-                        UpstreamPolicy::default(),
-                        &self.dial_guard,
-                    ) {
-                        streams_file_error = true;
-                        warn!(
-                            group_id = %gid.to_hex(),
-                            pen = %rec.pen_slug,
-                            %err,
-                            "failed reconciling persistent UDP/TCP+UDP streams.json into GameHostRegistry (fail-closed)"
+                            "failed reconciling persistent streams.json into StreamHostRegistry (fail-closed)"
                         );
                     }
                 }
@@ -1433,7 +1356,7 @@ impl DaemonInner {
             }
         }
 
-        let has_active_stream_listeners = !stream_registry.is_empty() || !game_registry.is_empty();
+        let has_active_stream_listeners = !stream_registry.is_empty();
         let should_run = match (&existing_server, &shares_res) {
             (_, Ok(true)) => state_allows_hosting,
             (_, Ok(false)) => {
@@ -1457,7 +1380,6 @@ impl DaemonInner {
             // (`P1-3`, `RT-7`).
             if host_demoted_or_revoked {
                 stream_registry.cancel_all();
-                game_registry.cancel_all();
                 clear_pen_acme_certs_on_disk(&self.config.state_dir, &gid).await;
                 clear_pen_streams_file_on_demotion(&self.config.state_dir, &gid).await;
             }
@@ -1470,7 +1392,7 @@ impl DaemonInner {
 
         // Case A: Embedded HostdServer is already running (AuthorityState already pushed above)
         // — reconcile PeerIdentityMap on directory-only refreshes (`same_head == true` after
-        // `member rename`, `pen upgrade-format`, `member restore`), ALPNs, and pen admission.
+        // `member rename`, `member restore`), ALPNs, and pen admission.
         if let Some(hostd) = existing_server {
             let desired_identities = build_peer_identity_map(&state, rec.directory.as_ref());
             if *hostd.acl().peer_identities_snapshot() != desired_identities {
@@ -1558,12 +1480,13 @@ impl DaemonInner {
             }
         }
 
-        let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+        let mut opts = EmbeddedHostdOptions::new(
+            Arc::clone(&endpoint),
+            Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()),
+        );
         opts.dial_guard = self.dial_guard.clone();
         opts.inbound_runtime = self.inbound_runtime_handle();
-        opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()));
         opts.stream_registry = Some(Arc::clone(&stream_registry));
-        opts.game_registry = Some(Arc::clone(&game_registry));
         opts.external_inbound_router = true;
         opts.initial_peer_identities =
             Some(build_peer_identity_map(&state, rec.directory.as_ref()));
@@ -1758,8 +1681,7 @@ impl DaemonInner {
                     .unwrap_or_default();
 
                 let now = Instant::now();
-                let mut ready_actions: Vec<(GroupId, WatchedFileKind, Option<Arc<HostdServer>>)> =
-                    Vec::new();
+                let mut ready_actions: Vec<(GroupId, WatchedFileKind)> = Vec::new();
 
                 for (gid, hostd_opt) in active_snapshot {
                     for kind in [
@@ -1796,7 +1718,7 @@ impl DaemonInner {
                                 } else if now.duration_since(*since) >= debounce_window {
                                     pending.remove(&key);
                                     last_applied.insert(key, cur_stamp);
-                                    ready_actions.push((gid, kind, hostd_opt.clone()));
+                                    ready_actions.push((gid, kind));
                                 }
                             }
                             None => {
@@ -1808,84 +1730,84 @@ impl DaemonInner {
 
                 // Process `Connects` BEFORE `Shares`/`Streams` so newly registered connect UDS/TCP
                 // bind guards enter `DialGuard` before any `HostdServer` starts or reloads (`RT-5`).
-                ready_actions.sort_by_key(|(_, kind, _)| match kind {
+                ready_actions.sort_by_key(|(_, kind)| match kind {
                     WatchedFileKind::Connects => 0u8,
                     WatchedFileKind::Shares => 1u8,
                     WatchedFileKind::Streams => 2u8,
                 });
 
-                let mut needs_store_refresh = false;
-                for (gid, kind, hostd_opt) in ready_actions {
-                    match kind {
-                        WatchedFileKind::Connects => {
-                            if let Err(err) = inner.reconcile_connects_for_pen(&gid).await {
-                                warn!(
-                                    group_id = %gid.to_hex(),
-                                    %err,
-                                    "ignoring invalid or unsafe connects.json change (fail-closed)"
-                                );
-                            }
-                        }
-                        WatchedFileKind::Shares => {
-                            let shares_path =
-                                ops::default_shares_file_path(&inner.config.state_dir, &gid);
-                            let load_res = tokio::task::spawn_blocking(move || {
-                                ops::load_local_shares_file_optional(&shares_path)
-                            })
-                            .await
-                            .unwrap_or_else(|err| {
-                                Err(anyhow::anyhow!("shares load task panicked: {err}"))
-                            });
-                            match load_res {
-                                Ok(Some(local_file)) if !local_file.shares.is_empty() => {
-                                    if let Some(hostd) = hostd_opt {
-                                        match hostd.reload_shares().await {
-                                            Ok(count) => {
-                                                if let Some(router) = inner
-                                                    .active_pens
-                                                    .lock()
-                                                    .await
-                                                    .get(&gid)
-                                                    .map(|r| Arc::clone(&r.inbound_router))
-                                                {
-                                                    router.sync_hosting_alpns_now();
-                                                }
-                                                info!(
-                                                    group_id = %gid.to_hex(),
-                                                    shares = count,
-                                                    "debounced shares.json watcher reloaded embedded HostdServer shares"
-                                                );
-                                                needs_store_refresh = true;
-                                            }
-                                            Err(err) => {
-                                                warn!(
-                                                    group_id = %gid.to_hex(),
-                                                    %err,
-                                                    "debounced shares.json reload failed validation; keeping existing verified share routes"
-                                                );
-                                            }
-                                        }
-                                    } else {
-                                        debug!(
-                                            group_id = %gid.to_hex(),
-                                            "shares.json appeared for non-hosted pen; scheduling daemon reconcile"
-                                        );
-                                        needs_store_refresh = true;
-                                    }
-                                }
-                                Ok(_) => {
-                                    if let Some(hostd) = hostd_opt {
-                                        // `RT-7` lifecycle fix: ALWAYS reconcile `reload_shares()`
-                                        // FIRST, then stop `HostdServer` ONLY when both shares AND
-                                        // `stream_registry.is_empty()`.
-                                        if let Err(err) = hostd.reload_shares().await {
-                                            warn!(
-                                                group_id = %gid.to_hex(),
-                                                %err,
-                                                "failed clearing share routes during shares.json removal"
-                                            );
-                                        }
-                                        if let Some(router) = inner
+                inner.apply_watched_file_actions(ready_actions).await;
+            }
+        })
+    }
+
+    /// Applies a debounced batch of `(GroupId, WatchedFileKind)` changes under
+    /// `pen_config_reload_lock` so watcher-driven reloads and empty-host stops serialize cleanly
+    /// with IPC [`Self::reload_pen_config`] and [`Self::reload_persistent_streams_for_pen`]
+    /// (`I-176`).
+    ///
+    /// Preserves strict acyclic lock order:
+    ///   `pen_config_reload_lock` -> `reconcile_lock` -> `hosting_lock` -> `store_lock` / `active_pens`.
+    /// Re-reads each pen's live `HostdServer` handle from `active_pens` AFTER acquiring
+    /// `pen_config_reload_lock` so a pre-lock snapshot can never target a replaced or stopped host.
+    async fn apply_watched_file_actions(
+        self: &Arc<Self>,
+        ready_actions: Vec<(GroupId, WatchedFileKind)>,
+    ) {
+        if ready_actions.is_empty() || self.cancel.is_cancelled() {
+            return;
+        }
+
+        #[cfg(test)]
+        test_hooks::notify_watcher_before_reload_lock(&ready_actions);
+
+        let _reload_guard = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return,
+            guard = self.pen_config_reload_lock.lock() => guard,
+        };
+        if self.cancel.is_cancelled() {
+            return;
+        }
+
+        #[cfg(test)]
+        test_hooks::notify_watcher_acquired_reload_lock(&ready_actions);
+
+        let mut needs_store_refresh = false;
+        for (gid, kind) in ready_actions {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            match kind {
+                WatchedFileKind::Connects => {
+                    if let Err(err) = self.reconcile_connects_for_pen(&gid).await {
+                        warn!(
+                            group_id = %gid.to_hex(),
+                            %err,
+                            "ignoring invalid or unsafe connects.json change (fail-closed)"
+                        );
+                    }
+                }
+                WatchedFileKind::Shares => {
+                    let hostd_opt = {
+                        let pens = self.active_pens.lock().await;
+                        pens.get(&gid)
+                            .and_then(|r| r.embedded_host.as_ref())
+                            .filter(|h| h.is_running())
+                            .map(|h| Arc::clone(&h.server))
+                    };
+                    let shares_path = ops::default_shares_file_path(&self.config.state_dir, &gid);
+                    let load_res = tokio::task::spawn_blocking(move || {
+                        ops::load_local_shares_file_optional(&shares_path)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(anyhow::anyhow!("shares load task panicked: {err}")));
+                    match load_res {
+                        Ok(Some(local_file)) if !local_file.shares.is_empty() => {
+                            if let Some(hostd) = hostd_opt {
+                                match hostd.reload_shares().await {
+                                    Ok(count) => {
+                                        if let Some(router) = self
                                             .active_pens
                                             .lock()
                                             .await
@@ -1894,52 +1816,218 @@ impl DaemonInner {
                                         {
                                             router.sync_hosting_alpns_now();
                                         }
-                                        if hostd.stream_registry().is_empty()
-                                            && hostd.game_host().is_empty()
-                                        {
-                                            info!(
-                                                group_id = %gid.to_hex(),
-                                                "shares.json became empty or was removed with zero active listeners; stopping embedded HostdServer"
-                                            );
-                                            inner.stop_embedded_host_for_pen(&gid).await;
-                                        } else {
-                                            info!(
-                                                group_id = %gid.to_hex(),
-                                                "shares.json became empty or was removed while stream/game listeners remain active; cleared share routes and kept embedded HostdServer running"
-                                            );
-                                        }
+                                        info!(
+                                            group_id = %gid.to_hex(),
+                                            shares = count,
+                                            "debounced shares.json watcher reloaded embedded HostdServer shares"
+                                        );
                                         needs_store_refresh = true;
                                     }
+                                    Err(err) => {
+                                        warn!(
+                                            group_id = %gid.to_hex(),
+                                            %err,
+                                            "debounced shares.json reload failed validation; keeping existing verified share routes"
+                                        );
+                                    }
                                 }
-                                Err(err) => {
+                            } else {
+                                debug!(
+                                    group_id = %gid.to_hex(),
+                                    "shares.json appeared for non-hosted pen; scheduling daemon reconcile"
+                                );
+                                needs_store_refresh = true;
+                            }
+                        }
+                        Ok(_) => {
+                            if let Some(hostd) = hostd_opt {
+                                // `RT-7` lifecycle fix: ALWAYS reconcile `reload_shares()`
+                                // FIRST, then stop `HostdServer` ONLY when both shares AND
+                                // `stream_registry.is_empty()`.
+                                if let Err(err) = hostd.reload_shares().await {
                                     warn!(
                                         group_id = %gid.to_hex(),
                                         %err,
-                                        "ignoring invalid or unsafe shares.json change (fail-closed)"
+                                        "failed clearing share routes during shares.json removal"
                                     );
                                 }
+                                if let Some(router) = self
+                                    .active_pens
+                                    .lock()
+                                    .await
+                                    .get(&gid)
+                                    .map(|r| Arc::clone(&r.inbound_router))
+                                {
+                                    router.sync_hosting_alpns_now();
+                                }
+                                if hostd.stream_registry().is_empty() {
+                                    info!(
+                                        group_id = %gid.to_hex(),
+                                        "shares.json became empty or was removed with zero active listeners; stopping embedded HostdServer"
+                                    );
+                                    self.stop_embedded_host_for_pen(&gid).await;
+                                } else {
+                                    info!(
+                                        group_id = %gid.to_hex(),
+                                        "shares.json became empty or was removed while stream listeners remain active; cleared share routes and kept embedded HostdServer running"
+                                    );
+                                }
+                                needs_store_refresh = true;
                             }
                         }
-                        WatchedFileKind::Streams => {
-                            if let Err(err) = inner.reload_persistent_streams_for_pen(&gid).await {
-                                warn!(
-                                    group_id = %gid.to_hex(),
-                                    %err,
-                                    "ignoring invalid or unsafe streams.json change (fail-closed)"
-                                );
-                            }
+                        Err(err) => {
+                            warn!(
+                                group_id = %gid.to_hex(),
+                                %err,
+                                "ignoring invalid or unsafe shares.json change (fail-closed)"
+                            );
                         }
                     }
                 }
-
-                if needs_store_refresh
-                    && !cancel.is_cancelled()
-                    && let Err(err) = inner.refresh_from_store().await
-                {
-                    warn!(%err, "daemon shares watcher refresh_from_store failed");
+                WatchedFileKind::Streams => {
+                    if let Err(err) = self.reload_persistent_streams_for_pen_locked(&gid).await {
+                        warn!(
+                            group_id = %gid.to_hex(),
+                            %err,
+                            "ignoring invalid or unsafe streams.json change (fail-closed)"
+                        );
+                    }
                 }
             }
-        })
+        }
+
+        if needs_store_refresh
+            && !self.cancel.is_cancelled()
+            && let Err(err) = self.refresh_from_store().await
+        {
+            warn!(%err, "daemon shares watcher refresh_from_store failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use hogman_dag::GroupId;
+    use tokio::sync::Notify;
+
+    use super::WatchedFileKind;
+
+    type PauseSlot = (Arc<Notify>, Arc<Notify>);
+    type WatcherProbeSlot = (Arc<Notify>, Arc<AtomicBool>);
+
+    static RELOAD_PAUSE_HOOKS: Mutex<Option<HashMap<GroupId, PauseSlot>>> = Mutex::new(None);
+    static WATCHER_LOCK_PROBES: Mutex<Option<HashMap<GroupId, WatcherProbeSlot>>> =
+        Mutex::new(None);
+
+    pub(super) struct ReloadPauseGuard {
+        group_id: GroupId,
+    }
+
+    impl Drop for ReloadPauseGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = RELOAD_PAUSE_HOOKS.lock()
+                && let Some(map) = guard.as_mut()
+            {
+                map.remove(&self.group_id);
+            }
+        }
+    }
+
+    pub(super) fn arm_reload_pause(
+        group_id: GroupId,
+    ) -> (ReloadPauseGuard, Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut guard = RELOAD_PAUSE_HOOKS
+            .lock()
+            .expect("RELOAD_PAUSE_HOOKS lock poisoned");
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(group_id, (Arc::clone(&entered), Arc::clone(&release)));
+        (ReloadPauseGuard { group_id }, entered, release)
+    }
+
+    pub(super) async fn maybe_pause_reload_pen_config_after_snapshot(group_id: &GroupId) {
+        let pair = {
+            let guard = RELOAD_PAUSE_HOOKS
+                .lock()
+                .expect("RELOAD_PAUSE_HOOKS lock poisoned");
+            guard.as_ref().and_then(|map| map.get(group_id).cloned())
+        };
+        if let Some((entered, release)) = pair {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+
+    pub(super) struct WatcherProbeGuard {
+        group_id: GroupId,
+    }
+
+    impl Drop for WatcherProbeGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = WATCHER_LOCK_PROBES.lock()
+                && let Some(map) = guard.as_mut()
+            {
+                map.remove(&self.group_id);
+            }
+        }
+    }
+
+    pub(super) fn arm_watcher_lock_probe(
+        group_id: GroupId,
+    ) -> (WatcherProbeGuard, Arc<Notify>, Arc<AtomicBool>) {
+        let before_lock = Arc::new(Notify::new());
+        let acquired = Arc::new(AtomicBool::new(false));
+        let mut guard = WATCHER_LOCK_PROBES
+            .lock()
+            .expect("WATCHER_LOCK_PROBES lock poisoned");
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(group_id, (Arc::clone(&before_lock), Arc::clone(&acquired)));
+        (WatcherProbeGuard { group_id }, before_lock, acquired)
+    }
+
+    pub(super) fn notify_watcher_before_reload_lock(ready_actions: &[(GroupId, WatchedFileKind)]) {
+        let notifies: Vec<Arc<Notify>> = {
+            let guard = WATCHER_LOCK_PROBES
+                .lock()
+                .expect("WATCHER_LOCK_PROBES lock poisoned");
+            let Some(map) = guard.as_ref() else {
+                return;
+            };
+            ready_actions
+                .iter()
+                .filter_map(|(gid, _)| map.get(gid).map(|(n, _)| Arc::clone(n)))
+                .collect()
+        };
+        for notify in notifies {
+            notify.notify_one();
+        }
+    }
+
+    pub(super) fn notify_watcher_acquired_reload_lock(
+        ready_actions: &[(GroupId, WatchedFileKind)],
+    ) {
+        let flags: Vec<Arc<AtomicBool>> = {
+            let guard = WATCHER_LOCK_PROBES
+                .lock()
+                .expect("WATCHER_LOCK_PROBES lock poisoned");
+            let Some(map) = guard.as_ref() else {
+                return;
+            };
+            ready_actions
+                .iter()
+                .filter_map(|(gid, _)| map.get(gid).map(|(_, f)| Arc::clone(f)))
+                .collect()
+        };
+        for flag in flags {
+            flag.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -2511,56 +2599,57 @@ pub fn prod_after_inline_mod() {
             .expect("status web share merged");
         assert_eq!(web.kind, HostShareKind::Web);
 
-        // 2. streams.json v2 partitions UDP and TCP+UDP listeners cleanly into GameListenerSpecs!
+        // 2. streams.json v2 loads TCP, UDP, and TCP+UDP listeners into unified StreamServiceSpecs!
         let streams_path = default_streams_file_path(&tmp_dir, &group_id);
-        let mut streams_file = LocalStreamsFile::new(vec![
+        let streams_file = LocalStreamsFile::new(vec![
             LocalStreamSpec {
                 service: "minecraft".to_owned(),
-                target_tcp: Some("127.0.0.1:25565".parse().unwrap()),
+                target_addr: Some("127.0.0.1:25565".parse().unwrap()),
                 target_unix: None,
-                proto: hogman_hostd::config::GameProtocol::TcpUdp,
+                proto: hogman_dag::StreamProto::TcpUdp,
                 allowed_peers: LocalAllowedPeers::All,
                 direct_only: true,
                 http_identity: false,
             },
             LocalStreamSpec {
                 service: "v6game".to_owned(),
-                target_tcp: Some("[::1]:2456".parse().unwrap()),
+                target_addr: Some("[::1]:2456".parse().unwrap()),
                 target_unix: None,
-                proto: hogman_hostd::config::GameProtocol::Udp,
+                proto: hogman_dag::StreamProto::Udp,
                 allowed_peers: LocalAllowedPeers::All,
                 direct_only: true,
                 http_identity: false,
             },
         ]);
-        streams_file.pen_slug = Some("gamepen".to_owned());
         streams_file
             .save_to_file(&streams_path)
             .expect("save streams.json v2");
 
-        let (tcp_specs, game_specs) = load_local_opt_in_streams(
-            &tmp_dir,
-            &group_id,
-            Some("gamepen"),
-            "pens.example",
-            &DialGuard::new(),
-        )
-        .expect("load streams.json v2");
-        assert!(tcp_specs.is_empty());
-        assert_eq!(game_specs.len(), 2);
-        let mc = game_specs
+        let stream_specs = load_local_opt_in_streams(&tmp_dir, &group_id, &DialGuard::new())
+            .expect("load streams.json v2");
+        assert_eq!(stream_specs.len(), 2);
+        let mc = stream_specs
             .iter()
             .find(|g| g.service == "minecraft")
-            .expect("minecraft game listener");
-        assert_eq!(mc.protocol, hogman_hostd::config::GameProtocol::TcpUdp);
-        assert_eq!(mc.target, "127.0.0.1:25565".parse().unwrap());
-        assert_eq!(mc.fqdn, "minecraft--gamepen.pens.example");
-        let v6 = game_specs
+            .expect("minecraft stream listener");
+        assert_eq!(mc.proto, hogman_dag::StreamProto::TcpUdp);
+        assert_eq!(
+            mc.target,
+            hogman_hostd::stream_host::StreamTarget::LoopbackAddr(
+                "127.0.0.1:25565".parse().unwrap()
+            )
+        );
+        let v6 = stream_specs
             .iter()
             .find(|g| g.service == "v6game")
-            .expect("v6game listener");
-        assert_eq!(v6.protocol, hogman_hostd::config::GameProtocol::Udp);
-        assert_eq!(v6.target, "[::1]:2456".parse().unwrap());
+            .expect("v6game stream listener");
+        assert_eq!(v6.proto, hogman_dag::StreamProto::Udp);
+        assert_eq!(
+            v6.target,
+            hogman_hostd::stream_host::StreamTarget::LoopbackAddr(
+                "[::1]:2456".parse().unwrap()
+            )
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2639,16 +2728,8 @@ pub fn prod_after_inline_mod() {
         // Idle desktop host (`is_host=true`, valid 90d CertGrant, 0 local shares, 0 local streams):
         // opt-in gates stay false, embedded HostdServer never starts, zero ACME certs requested!
         assert!(!has_local_opt_in_shares(&state_dir, &gid).unwrap());
-        let (tcp_specs, game_specs) = load_local_opt_in_streams(
-            &state_dir,
-            &gid,
-            Some("idlepen"),
-            "pens.example",
-            &dial_guard,
-        )
-        .unwrap();
-        assert!(tcp_specs.is_empty());
-        assert!(game_specs.is_empty());
+        let stream_specs = load_local_opt_in_streams(&state_dir, &gid, &dial_guard).unwrap();
+        assert!(stream_specs.is_empty());
         assert!(!state_dir.join("pens").join(gid.to_hex()).join("acme").exists());
 
         let _ = std::fs::remove_dir_all(&state_dir);
@@ -2810,5 +2891,453 @@ pub fn prod_after_inline_mod() {
         assert_eq!(v1.handle, "alice");
         assert_eq!(v1.member_id, [0x11u8; 16]);
         assert!(!map.contains_key(&dev2.public_key()));
+    }
+
+    struct I176HostingTestFixture {
+        state_dir: std::path::PathBuf,
+        group_id: hogman_dag::GroupId,
+        peer_pk: hogman_dag::Ed25519PublicKey,
+        daemon: std::sync::Arc<crate::daemon::DaemonRuntime>,
+    }
+
+    impl I176HostingTestFixture {
+        async fn start(tag: &str) -> Self {
+            use hogman_dag::{
+                AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+                GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
+                PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+                derive_pen_transport_key, encrypt_directory, sign_device_pop, wrap_gmk,
+            };
+            use hogman_hostd::config::{
+                LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile, StreamProto,
+            };
+            use url::Url;
+
+            use crate::daemon::{DaemonConfig, DaemonRuntime};
+            use crate::ops::{
+                default_streams_file_path, load_or_init_master_seed, store_pen_gmk, unix_now_secs,
+            };
+            use crate::state::{ClientStore, PenClientRecord, open_hot_keychain};
+
+            hogman_net::ensure_crypto_provider();
+            let mut rnd = [0u8; 6];
+            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+                .expect("random suffix");
+            let state_dir =
+                std::env::temp_dir().join(format!("hm-{tag}-{}", hex::encode(rnd)));
+            std::fs::create_dir_all(&state_dir).expect("create temp state dir");
+
+            let mut store = ClientStore::open(state_dir.clone()).expect("open client store");
+            let keychain = open_hot_keychain(&state_dir).expect("open hot keychain");
+            let master_seed = load_or_init_master_seed(&keychain).expect("init master seed");
+
+            let sk_owner = Ed25519SecretKey::generate().expect("generate owner sk");
+            let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+                &sk_owner.public_key(),
+                WrapAlg::X25519MlKem768,
+            )
+            .expect("generate recovery bundle");
+            let sk_host = derive_pen_transport_key(&master_seed, &group_id);
+            let host_pk = sk_host.public_key();
+            let host_kem = HybridKemKeyPair::generate().expect("generate host kem");
+            let host_ek = host_kem.public_key().expect("host ek");
+            let gmk = Gmk::generate().expect("generate gmk");
+            let now = unix_now_secs();
+
+            let mut dir = DirectorySnapshot {
+                pen_name: "I176 Pen".to_owned(),
+                pen_slug: "i176pen".to_owned(),
+                ..Default::default()
+            };
+            dir.members.insert(
+                host_pk,
+                MemberProfile {
+                    handle: "alice".to_owned(),
+                    device_name: "host-box".to_owned(),
+                    member_id: None,
+                },
+            );
+            let enc_dir =
+                encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir)
+                    .expect("encrypt genesis directory");
+
+            let genesis = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: sk_owner.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rec_bundle.pk_recovery,
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rec_bundle.ek_recovery.clone(),
+                    enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                    initial_device_pubkey: host_pk,
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: host_ek.clone(),
+                    initial_device_pop: sign_device_pop(&sk_host, &group_id, &host_ek)
+                        .expect("sign host pop"),
+                    initial_device_is_host: true,
+                    initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk)
+                        .expect("wrap host gmk"),
+                    recovery_wrap: wrap_gmk(
+                        &gmk,
+                        &rec_bundle.ek_recovery,
+                        &group_id,
+                        1,
+                        1,
+                        &rec_bundle.pk_recovery,
+                    )
+                    .expect("wrap recovery gmk"),
+                    key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                    directory: enc_dir,
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                    freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                        &rec_bundle.sk_recovery,
+                        group_id,
+                        now - 60,
+                    )
+                    .expect("sign freshness"),
+                    owner_ek_hash: None,
+                })),
+            }
+            .sign(&sk_owner)
+            .expect("sign genesis");
+
+            let mut state = AuthorityState::from_genesis(genesis).expect("apply genesis");
+            let peer_sk = Ed25519SecretKey::generate().expect("generate peer sk");
+            let peer_pk = peer_sk.public_key();
+            let peer_kem = HybridKemKeyPair::generate().expect("generate peer kem");
+            let peer_ek = peer_kem.public_key().expect("peer ek");
+            let add_peer = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 2,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: peer_pk,
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: peer_ek.clone(),
+                    device_pop: sign_device_pop(&peer_sk, &group_id, &peer_ek)
+                        .expect("sign peer pop"),
+                    is_host: false,
+                    device_wrap: wrap_gmk(&gmk, &peer_ek, &group_id, 1, 1, &peer_pk)
+                        .expect("wrap peer gmk"),
+                })),
+            }
+            .sign(&sk_owner)
+            .expect("sign add peer");
+            state.apply_entry(add_peer, None).expect("apply add peer");
+
+            store_pen_gmk(&keychain, group_id, &gmk).expect("store gmk");
+            let rec = PenClientRecord::new_active(
+                group_id,
+                state.genesis_hash(),
+                "i176pen".to_owned(),
+                "pens.example".to_owned(),
+                host_pk,
+                sk_owner.public_key(),
+                rec_bundle.pk_recovery,
+                state.owner_epoch(),
+                state.recovery_epoch(),
+                state.gmk_epoch(),
+                state.head_seq(),
+                state.head_hash(),
+                Url::parse("http://127.0.0.1:9").unwrap(),
+                Vec::new(),
+                Some(dir),
+            );
+            store.upsert_pen(rec).expect("upsert pen");
+            store
+                .save_pen_authority_log(&state)
+                .expect("save authority log");
+
+            // Seed one persistent TCP stream listener (and 0 shares) so embedded HostdServer starts.
+            let streams_file = LocalStreamsFile::new(vec![LocalStreamSpec {
+                service: "rpc".to_owned(),
+                proto: StreamProto::Tcp,
+                target_addr: Some("127.0.0.1:19176".parse().unwrap()),
+                target_unix: None,
+                allowed_peers: LocalAllowedPeers::Explicit(vec![peer_pk.to_hex()]),
+                http_identity: false,
+                direct_only: true,
+            }]);
+            streams_file
+                .save_to_file(&default_streams_file_path(&state_dir, &group_id))
+                .expect("save initial streams.json");
+
+            let mut cfg = DaemonConfig::new(state_dir.clone());
+            cfg.allow_insecure_http = true;
+            cfg.allow_relay_disabled = true;
+            cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+            // Disable background watcher polling so tests drive watcher actions deterministically.
+            cfg.shares_watch_interval = std::time::Duration::from_secs(3600);
+            let daemon = std::sync::Arc::new(
+                DaemonRuntime::start(cfg)
+                    .await
+                    .expect("start daemon with embedded host"),
+            );
+
+            // Confirm embedded HostdServer is actively running for the persistent stream listener.
+            {
+                let pens = daemon.inner.active_pens.lock().await;
+                let running = pens.get(&group_id).expect("pen active in daemon");
+                assert!(
+                    running
+                        .embedded_host
+                        .as_ref()
+                        .is_some_and(|h| h.is_running()),
+                    "embedded HostdServer must be running for initial streams.json"
+                );
+            }
+
+            Self {
+                state_dir,
+                group_id,
+                peer_pk,
+                daemon,
+            }
+        }
+
+        async fn shutdown(self) {
+            self.daemon.shutdown_shared().await;
+            let _ = std::fs::remove_dir_all(&self.state_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn i176_reload_pen_config_serializes_with_shares_watcher_without_host_stopped_rollback() {
+        use std::sync::atomic::Ordering;
+
+        use hogman_hostd::config::{
+            LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamsFile,
+        };
+
+        use super::{WatchedFileKind, test_hooks};
+        use crate::ops::{
+            default_shares_file_path, default_streams_file_path, save_local_shares_file,
+        };
+
+        let fx = I176HostingTestFixture::start("i176-race").await;
+        let _ = fx.peer_pk;
+
+        // Simulate `hogman apply` transitioning from stream-only to share-only:
+        // write a new share in shares.json AND empty streams.json.
+        let shares_file = LocalSharesFile::new(
+            Some("i176pen".to_owned()),
+            vec![LocalShareSpec {
+                slug: "app".to_owned(),
+                fqdn: Some("app--i176pen.pens.example".to_owned()),
+                kind: LocalShareKind::Web,
+                upstream_url: Some("http://127.0.0.1:18176".to_owned()),
+                tls_pin: None,
+                root_dir: None,
+                direct_only: false,
+            }],
+        );
+        save_local_shares_file(
+            &default_shares_file_path(&fx.state_dir, &fx.group_id),
+            &shares_file,
+        )
+        .expect("save updated shares.json");
+        let empty_streams = LocalStreamsFile::new(Vec::new());
+        empty_streams
+            .save_to_file(&default_streams_file_path(&fx.state_dir, &fx.group_id))
+            .expect("save emptied streams.json");
+
+        // Arm deterministic pause right after `reload_pen_config` snapshots `hostd_opt`
+        // and BEFORE `hostd.reload_shares().await?`, plus a watcher lock probe.
+        let (_pause_guard, reload_entered, reload_release) =
+            test_hooks::arm_reload_pause(fx.group_id);
+        let (_probe_guard, watcher_before_lock, watcher_acquired) =
+            test_hooks::arm_watcher_lock_probe(fx.group_id);
+
+        let inner_for_reload = std::sync::Arc::clone(&fx.daemon.inner);
+        let gid = fx.group_id;
+        let reload_task =
+            tokio::spawn(async move { inner_for_reload.reload_pen_config(&gid).await });
+
+        // Wait deterministically until `reload_pen_config` has snapshotted `hostd_opt` and paused.
+        reload_entered.notified().await;
+
+        // While `reload_pen_config` is paused mid-flight, trigger the watcher's Streams action
+        // which sees empty streams.json and would stop the host if not serialized by
+        // `pen_config_reload_lock`.
+        let inner_for_watcher = std::sync::Arc::clone(&fx.daemon.inner);
+        let watcher_task = tokio::spawn(async move {
+            inner_for_watcher
+                .apply_watched_file_actions(vec![(gid, WatchedFileKind::Streams)])
+                .await;
+        });
+
+        // Wait deterministically until the watcher has reached `pen_config_reload_lock.lock()`.
+        watcher_before_lock.notified().await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Watcher MUST remain blocked on `pen_config_reload_lock` and MUST NOT stop HostdServer!
+        assert!(
+            !watcher_acquired.load(Ordering::SeqCst),
+            "watcher must block on pen_config_reload_lock while reload_pen_config is mid-flight"
+        );
+        assert!(
+            !watcher_task.is_finished(),
+            "watcher task must not finish before reload_pen_config releases pen_config_reload_lock"
+        );
+        {
+            let pens = fx.daemon.inner.active_pens.lock().await;
+            let running = pens.get(&gid).expect("pen still active");
+            assert!(
+                running
+                    .embedded_host
+                    .as_ref()
+                    .is_some_and(|h| h.is_running()),
+                "embedded HostdServer must remain running while reload_pen_config holds pen_config_reload_lock"
+            );
+        }
+
+        // Release `reload_pen_config` -> MUST complete cleanly with ZERO `Forbidden("host stopped")`!
+        reload_release.notify_one();
+        reload_task
+            .await
+            .expect("reload_pen_config task join")
+            .expect("reload_pen_config must succeed without Forbidden(host stopped) rollback");
+        watcher_task
+            .await
+            .expect("watcher task join after reload_pen_config completes");
+        assert!(
+            watcher_acquired.load(Ordering::SeqCst),
+            "watcher must acquire pen_config_reload_lock and finish once reload_pen_config releases it"
+        );
+
+        // Final state: embedded HostdServer is still running with the new web share active and
+        // 0 stream listeners.
+        {
+            let pens = fx.daemon.inner.active_pens.lock().await;
+            let running = pens.get(&gid).expect("pen still active");
+            let host = running
+                .embedded_host
+                .as_ref()
+                .expect("embedded HostdServer must remain running for active share");
+            assert!(host.is_running(), "embedded HostdServer must still be running");
+            assert!(
+                host.server.stream_registry().is_empty(),
+                "removed stream listener must be cleared"
+            );
+            assert!(
+                host.server
+                    .active_shares()
+                    .iter()
+                    .any(|s| s.fqdn == "app--i176pen.pens.example"),
+                "reloaded share must remain active on embedded HostdServer"
+            );
+        }
+
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn i176_watcher_still_stops_embedded_host_when_streams_and_shares_both_empty() {
+        use hogman_hostd::config::{
+            LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamsFile,
+        };
+
+        use super::WatchedFileKind;
+        use crate::ops::{
+            default_shares_file_path, default_streams_file_path, save_local_shares_file,
+        };
+
+        let fx = I176HostingTestFixture::start("i176-empty-stop").await;
+        let gid = fx.group_id;
+
+        // 1. Streams watcher path: empty streams.json while shares.json is absent -> watcher MUST
+        //    cleanly stop embedded HostdServer when no reload_pen_config is in flight.
+        let empty_streams = LocalStreamsFile::new(Vec::new());
+        empty_streams
+            .save_to_file(&default_streams_file_path(&fx.state_dir, &gid))
+            .expect("save emptied streams.json");
+
+        fx.daemon
+            .inner
+            .apply_watched_file_actions(vec![(gid, WatchedFileKind::Streams)])
+            .await;
+
+        {
+            let pens = fx.daemon.inner.active_pens.lock().await;
+            let running = pens.get(&gid).expect("pen still active");
+            assert!(
+                running.embedded_host.is_none(),
+                "watcher must stop embedded HostdServer when streams.json becomes empty and shares.json is empty"
+            );
+        }
+
+        // 2. Shares watcher path: re-start embedded HostdServer via shares.json, then empty
+        //    shares.json while streams.json is empty -> watcher MUST stop embedded HostdServer.
+        let shares_file = LocalSharesFile::new(
+            Some("i176pen".to_owned()),
+            vec![LocalShareSpec {
+                slug: "app".to_owned(),
+                fqdn: Some("app--i176pen.pens.example".to_owned()),
+                kind: LocalShareKind::Web,
+                upstream_url: Some("http://127.0.0.1:18177".to_owned()),
+                tls_pin: None,
+                root_dir: None,
+                direct_only: false,
+            }],
+        );
+        save_local_shares_file(&default_shares_file_path(&fx.state_dir, &gid), &shares_file)
+            .expect("save shares.json");
+        fx.daemon
+            .refresh_from_store()
+            .await
+            .expect("refresh_from_store restarts embedded host for shares.json");
+        {
+            let pens = fx.daemon.inner.active_pens.lock().await;
+            let running = pens.get(&gid).expect("pen still active");
+            assert!(
+                running
+                    .embedded_host
+                    .as_ref()
+                    .is_some_and(|h| h.is_running()),
+                "embedded HostdServer must restart when shares.json becomes non-empty"
+            );
+        }
+
+        let empty_shares = LocalSharesFile::new(Some("i176pen".to_owned()), Vec::new());
+        save_local_shares_file(
+            &default_shares_file_path(&fx.state_dir, &gid),
+            &empty_shares,
+        )
+        .expect("save emptied shares.json");
+        fx.daemon
+            .inner
+            .apply_watched_file_actions(vec![(gid, WatchedFileKind::Shares)])
+            .await;
+
+        {
+            let pens = fx.daemon.inner.active_pens.lock().await;
+            let running = pens.get(&gid).expect("pen still active");
+            assert!(
+                running.embedded_host.is_none(),
+                "watcher must stop embedded HostdServer when shares.json becomes empty and streams.json is empty"
+            );
+        }
+
+        fx.shutdown().await;
     }
 }

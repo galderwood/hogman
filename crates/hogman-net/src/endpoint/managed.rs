@@ -19,12 +19,10 @@ use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::ca::{CaRootMode, build_ca_tls_config};
-use crate::game::connect_game_direct_only;
 use crate::transport::{
-    BoxFuture, HomeRelayInfo, IrohPeerConnection, PeerEndpointAddr, PeerId, PenId, PenTransport,
-    endpoint_id_to_peer_id,
+    BoxFuture, IrohPeerConnection, PeerEndpointAddr, PeerId, PenId, endpoint_id_to_peer_id,
 };
-use crate::{ALPN_GAME, ALPN_WEB, NetError, Result, ensure_crypto_provider, redact_url};
+use crate::{ALPN_STREAM, ALPN_WEB, NetError, Result, ensure_crypto_provider};
 
 /// Action returned by [`RevocationVerifier`] when a home relay denies authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +56,8 @@ pub struct PenEndpointConfig {
     pub allow_relay_disabled: bool,
     /// Allow plaintext `http://` relay URLs (defaults to `false`; set `true` only in local tests).
     pub allow_insecure_http: bool,
-    /// ALPN protocols accepted by this endpoint (defaults to `[ALPN_WEB, ALPN_GAME]`).
+    /// ALPN protocols accepted by this endpoint (defaults to `[ALPN_WEB, ALPN_STREAM]`).
     pub alpns: Vec<Vec<u8>>,
-    /// Explicit loopback proxy URL (`http://hogman:<hex64>@127.0.0.1:<ephemeral>`).
-    /// Never populated from environment variables.
-    pub proxy_url: Option<Url>,
     /// CA trust configuration for external TLS connections.
     pub ca_mode: CaRootMode,
     /// Enable HTTPS `/ping` net_report probes (`captive_portal_check` is always `false`).
@@ -79,7 +74,6 @@ pub struct PenEndpointConfig {
 
 impl fmt::Debug for PenEndpointConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_proxy = self.proxy_url.as_ref().map(redact_url);
         f.debug_struct("PenEndpointConfig")
             .field("pen_id", &self.pen_id)
             .field("secret_key_bytes", &"<redacted>")
@@ -87,7 +81,6 @@ impl fmt::Debug for PenEndpointConfig {
             .field("allow_relay_disabled", &self.allow_relay_disabled)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("alpns_count", &self.alpns.len())
-            .field("proxy_url", &redacted_proxy)
             .field("ca_mode", &self.ca_mode)
             .field("https_probes", &self.https_probes)
             .field("relay_quic_port", &self.relay_quic_port)
@@ -106,7 +99,7 @@ impl Drop for PenEndpointConfig {
 impl ZeroizeOnDrop for PenEndpointConfig {}
 
 impl PenEndpointConfig {
-    /// Creates a hardened V2.0 pen endpoint config with `ALPN_WEB` + `ALPN_GAME`,
+    /// Creates a hardened V2.0 pen endpoint config with `ALPN_WEB` + `ALPN_STREAM`,
     /// `https_probes = true`, `captive_portal_check = false`, and V3 relay pinning.
     pub fn new(pen_id: PenId, secret_key_bytes: [u8; 32], allowed_relay_urls: Vec<Url>) -> Self {
         Self {
@@ -115,8 +108,7 @@ impl PenEndpointConfig {
             allowed_relay_urls,
             allow_relay_disabled: false,
             allow_insecure_http: false,
-            alpns: vec![ALPN_WEB.to_vec(), ALPN_GAME.to_vec()],
-            proxy_url: None,
+            alpns: vec![ALPN_WEB.to_vec(), ALPN_STREAM.to_vec()],
             ca_mode: CaRootMode::default(),
             https_probes: true,
             relay_quic_port: Some(7842),
@@ -240,8 +232,15 @@ impl ManagedPenEndpoint {
         };
 
         let initial_alpns = std::mem::take(&mut config.alpns);
+        // Hogman never sends 0-RTT application data (every connection awaits full 1-RTT
+        // handshake completion, preamble exchange, and direct-path enforcement). Disabling
+        // TLS 1.3 session ticket caching avoids RFC 9000 §7.4.1 / RFC 9221 §3
+        // `0-RTT accepted with incompatible transport parameters` failures when a host
+        // transitions `ALPN_STREAM` from UDP-enabled (`max_datagram_frame_size > 0`) to
+        // TCP-only (`datagram_receive_buffer_size(None)`) or tightens transport limits.
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&config.secret_key_bytes))
+            .max_tls_tickets(0)
             .clear_address_lookup()
             .relay_mode(relay_mode)
             .min_relay_protocol_version(RelayProtocolVersion::V3)
@@ -250,10 +249,6 @@ impl ManagedPenEndpoint {
             .net_report_config(net_report)
             .portmapper_config(portmapper)
             .alpns(initial_alpns.clone());
-
-        if let Some(proxy_url) = config.proxy_url.take() {
-            builder = builder.proxy_url(proxy_url);
-        }
 
         let bind_addrs = std::mem::take(&mut config.bind_addrs);
         if !bind_addrs.is_empty() {
@@ -304,8 +299,7 @@ impl ManagedPenEndpoint {
         self.pen_id
     }
 
-    /// Borrows the underlying `iroh::Endpoint` for `hogman-net` callers that need direct
-    /// access to advanced APIs (prefer [`PenTransport`] in higher crates).
+    /// Borrows the underlying `iroh::Endpoint` for callers that need direct access to advanced APIs.
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
@@ -380,7 +374,7 @@ impl ManagedPenEndpoint {
     /// sockets or changing `local_peer_id()`.
     ///
     /// Passing an empty `Vec` immediately stops accepting new inbound handshakes while keeping
-    /// outbound `connect` / `connect_game` fully operational.
+    /// outbound `connect` fully operational.
     pub fn set_alpns(&self, alpns: Vec<Vec<u8>>) -> Result<()> {
         if self.endpoint.is_closed() {
             return Err(NetError::Closed);
@@ -406,82 +400,46 @@ impl ManagedPenEndpoint {
         self.monitor_cancel.cancel();
         self.endpoint.close().await;
     }
-}
 
-impl PenTransport for ManagedPenEndpoint {
-    type Conn = IrohPeerConnection;
-
-    fn local_peer_id(&self) -> PeerId {
+    /// Local peer public key for this pen.
+    pub fn local_peer_id(&self) -> PeerId {
         endpoint_id_to_peer_id(self.endpoint.id())
     }
 
-    fn local_addr(&self) -> PeerEndpointAddr {
+    /// Current local addressing snapshot (direct sockets + home relays).
+    pub fn local_addr(&self) -> PeerEndpointAddr {
         PeerEndpointAddr::from(self.endpoint.addr())
     }
 
-    fn home_relays(&self) -> Vec<HomeRelayInfo> {
-        self.endpoint
-            .home_relay_status()
-            .get()
-            .into_iter()
-            .map(|status| HomeRelayInfo {
-                url: Url::from(status.url().clone()),
-                connected: status.is_connected(),
-                auth_denied_reason: status.auth_denied_reason().map(ToOwned::to_owned),
-                protocol_incompatible: status.is_protocol_incompatible(),
-                last_error: status.last_error().map(|e| e.to_string()),
-            })
-            .collect()
+    /// Opens a standard connection using the specified ALPN.
+    pub async fn connect(&self, addr: PeerEndpointAddr, alpn: &[u8]) -> Result<IrohPeerConnection> {
+        let target = addr.to_iroh_addr()?;
+        let conn = self
+            .endpoint
+            .connect(target, alpn)
+            .await
+            .map_err(|err| NetError::Connection(format!("connect failed: {err}")))?;
+        Ok(IrohPeerConnection::new(conn))
     }
 
-    fn connect(&self, addr: PeerEndpointAddr, alpn: &[u8]) -> BoxFuture<'_, Result<Self::Conn>> {
-        let alpn = alpn.to_vec();
-        Box::pin(async move {
-            let target = addr.to_iroh_addr()?;
-            let conn = self
-                .endpoint
-                .connect(target, &alpn)
-                .await
-                .map_err(|err| NetError::Connection(format!("connect failed: {err}")))?;
-            Ok(IrohPeerConnection::new(conn))
-        })
+    /// Accepts the next incoming peer connection (`None` once closed).
+    pub async fn accept(&self) -> Option<Result<IrohPeerConnection>> {
+        let incoming = self.endpoint.accept().await?;
+        let res = incoming
+            .await
+            .map(IrohPeerConnection::new)
+            .map_err(|err| NetError::Connection(format!("accept failed: {err}")));
+        Some(res)
     }
 
-    fn connect_game(&self, addr: PeerEndpointAddr) -> BoxFuture<'_, Result<Self::Conn>> {
-        Box::pin(async move {
-            let target = addr.to_iroh_addr()?;
-            let conn = connect_game_direct_only(&self.endpoint, target).await?;
-            Ok(IrohPeerConnection::new(conn))
-        })
+    /// Notifies the transport of an OS network interface transition.
+    pub async fn network_change(&self) {
+        self.endpoint.network_change().await;
     }
 
-    fn accept(&self) -> BoxFuture<'_, Option<Result<Self::Conn>>> {
-        Box::pin(async move {
-            let incoming = self.endpoint.accept().await?;
-            let res = incoming
-                .await
-                .map(IrohPeerConnection::new)
-                .map_err(|err| NetError::Connection(format!("accept failed: {err}")));
-            Some(res)
-        })
-    }
-
-    fn sync_allowed_relays(&self, allowed_relay_urls: Vec<Url>) -> BoxFuture<'_, Result<()>> {
-        Box::pin(
-            async move { ManagedPenEndpoint::sync_allowed_relays(self, allowed_relay_urls).await },
-        )
-    }
-
-    fn network_change(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            self.endpoint.network_change().await;
-        })
-    }
-
-    fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            self.shutdown().await;
-        })
+    /// Gracefully shuts down the underlying endpoint.
+    pub async fn close(&self) {
+        self.shutdown().await;
     }
 }
 

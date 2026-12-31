@@ -1,17 +1,14 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 use crate::AcmeProvider;
-use crate::ns1::{ClockFn, random_bytes};
+use crate::ns1::random_bytes;
 
 fn temp_dir(name: &str) -> PathBuf {
     let nonce = hex::encode(random_bytes(6).unwrap());
@@ -103,83 +100,19 @@ fn atomic_write_sets_0600_and_persists_certs_and_retry() {
 }
 
 #[test]
-fn flock_and_nfs_exclusive_fallback_with_five_minute_stale_takeover() {
+fn file_try_lock_prevents_concurrent_lock_acquisition() {
     let dir = temp_dir("locks");
-    let now = Arc::new(AtomicI64::new(1_750_000_000));
-    let now_clone = Arc::clone(&now);
-    let clock: ClockFn = Arc::new(move || now_clone.load(Ordering::SeqCst));
+    let storage = AcmeStorage::open(&dir).unwrap();
 
-    // 1. Standard Rust safe File::try_lock() prevents concurrent lock acquisition
-    let storage_flock = AcmeStorage::open_with_options(
-        &dir,
-        LockMode::Auto,
-        STALE_LOCK_TIMEOUT,
-        Arc::clone(&clock),
-        None,
-    )
-    .unwrap();
-    let guard = storage_flock
-        .try_lock("app--pen.hogmanpens.example")
-        .unwrap();
-    assert!(!guard.is_exclusive_file_fallback());
+    let guard = storage.try_lock("app--pen.hogmanpens.example").unwrap();
     assert!(
-        storage_flock
-            .try_lock("app--pen.hogmanpens.example")
-            .is_err()
+        storage.try_lock("app--pen.hogmanpens.example").is_err(),
+        "concurrent try_lock on held key must fail"
     );
     drop(guard);
-    let guard2 = storage_flock
-        .try_lock("app--pen.hogmanpens.example")
-        .unwrap();
+
+    let guard2 = storage.try_lock("app--pen.hogmanpens.example").unwrap();
     drop(guard2);
-
-    // 2. Simulated NFS/SMB ENOLCK/EOPNOTSUPP -> O_CREAT|O_EXCL fallback + 5-min stale takeover
-    let storage_nfs = AcmeStorage::open_with_options(
-        &dir,
-        LockMode::ForceExclusiveFallback,
-        STALE_LOCK_TIMEOUT,
-        Arc::clone(&clock),
-        None,
-    )
-    .unwrap();
-    let g1 = storage_nfs.try_lock("share-lock").unwrap();
-    assert!(g1.is_exclusive_file_fallback());
-
-    // Still fresh at +299s -> must NOT take over!
-    now.fetch_add(299, Ordering::SeqCst);
-    assert!(storage_nfs.try_lock("share-lock").is_err());
-
-    // At +300s (5 minutes) -> stale lock takeover succeeds!
-    now.fetch_add(1, Ordering::SeqCst);
-    let g2 = storage_nfs.try_lock("share-lock").unwrap();
-    assert!(g2.is_exclusive_file_fallback());
-
-    // Dropping the old timed-out guard g1 must NOT unlink g2's live lockfile!
-    drop(g1);
-    assert!(
-        storage_nfs.try_lock("share-lock").is_err(),
-        "old guard drop must not delete new owner's lockfile"
-    );
-
-    // Dropping g2 releases the lock cleanly
-    drop(g2);
-    let g3 = storage_nfs.try_lock("share-lock").unwrap();
-    drop(g3);
-
-    // Verify ENOLCK / EOPNOTSUPP classifier
-    assert!(is_lock_unsupported(&io::Error::from(
-        io::ErrorKind::Unsupported
-    )));
-    #[cfg(target_os = "macos")]
-    {
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(77))); // ENOLCK
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(45))); // EOPNOTSUPP
-    }
-    #[cfg(target_os = "linux")]
-    {
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(37))); // ENOLCK
-        assert!(is_lock_unsupported(&io::Error::from_raw_os_error(95))); // EOPNOTSUPP
-    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -284,90 +217,6 @@ fn gc_deleted_shares_removes_stale_certs_and_retries_but_keeps_accounts() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn concurrent_stale_exclusive_lockfile_reclaim_never_allows_two_holders() {
-    use std::sync::Barrier;
-    use std::sync::atomic::AtomicUsize;
-
-    let dir = temp_dir("stale-race");
-    let now = Arc::new(AtomicI64::new(1_750_000_000));
-    let now_clone = Arc::clone(&now);
-    let clock: ClockFn = Arc::new(move || now_clone.load(Ordering::SeqCst));
-
-    let storage = AcmeStorage::open_with_options(
-        &dir,
-        LockMode::ForceExclusiveFallback,
-        STALE_LOCK_TIMEOUT,
-        clock,
-        None,
-    )
-    .unwrap();
-
-    const CONTENDERS: usize = 8;
-    const ROUNDS: usize = 20;
-
-    for _round in 0..ROUNDS {
-        // Seed a lockfile and simulate a crashed holder by forgetting its guard
-        // and advancing the clock past STALE_LOCK_TIMEOUT.
-        let abandoned = storage.try_lock("contended-share").unwrap();
-        std::mem::forget(abandoned);
-        now.fetch_add(STALE_LOCK_TIMEOUT.as_secs() as i64 + 1, Ordering::SeqCst);
-
-        let start_barrier = Arc::new(Barrier::new(CONTENDERS));
-        let done_barrier = Arc::new(Barrier::new(CONTENDERS));
-        let active_in_cs = Arc::new(AtomicUsize::new(0));
-        let winners = Arc::new(AtomicUsize::new(0));
-
-        std::thread::scope(|s| {
-            for _ in 0..CONTENDERS {
-                let st = storage.clone();
-                let sb = Arc::clone(&start_barrier);
-                let db = Arc::clone(&done_barrier);
-                let active = Arc::clone(&active_in_cs);
-                let wins = Arc::clone(&winners);
-                s.spawn(move || {
-                    sb.wait();
-                    let acquired = st.try_lock("contended-share");
-                    if let Ok(_guard) = acquired {
-                        let prev = active.fetch_add(1, Ordering::SeqCst);
-                        assert_eq!(
-                            prev, 0,
-                            "two contending reclaimers entered critical section!"
-                        );
-                        wins.fetch_add(1, Ordering::SeqCst);
-                        // Keep holding the lock while every other contender finishes trying.
-                        std::thread::sleep(Duration::from_millis(2));
-                        db.wait();
-                        assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
-                        // `_guard` drops here, cleanly releasing the lockfile.
-                    } else {
-                        db.wait();
-                    }
-                });
-            }
-        });
-
-        assert_eq!(
-            winners.load(Ordering::SeqCst),
-            1,
-            "exactly one contender must win each stale takeover round"
-        );
-        assert_eq!(active_in_cs.load(Ordering::SeqCst), 0);
-
-        // Confirm no leaked lockfiles or reclaim artifacts remain in `locks/`.
-        let stray: Vec<_> = fs::read_dir(dir.join("locks"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            stray.is_empty(),
-            "expected clean locks/ dir after guard drop, found {stray:?}"
-        );
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
 fn sample_meta(fqdn: &str) -> CertMetadata {
     CertMetadata {
         fqdn: fqdn.to_owned(),
@@ -384,67 +233,6 @@ fn sample_meta(fqdn: &str) -> CertMetadata {
         ari_selected_renew_unix: None,
         ari_explanation_url: None,
     }
-}
-
-#[test]
-fn legacy_three_file_cache_migrates_to_bundle_and_rejects_torn_pair() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let dir = temp_dir("legacy-migrate");
-    let storage = AcmeStorage::open(&dir).unwrap();
-    let fqdn = "legacy--pen.hogmanpens.example";
-    let cert_dir = storage.cert_dir(fqdn).unwrap();
-
-    let pair_a = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
-    let pair_b = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
-    let meta = sample_meta(fqdn);
-
-    // 1. Torn legacy 3-file cache (cert A + key B) must be treated as a cache miss (Ok(None)).
-    atomic_write_file(&cert_dir.join("cert.pem"), pair_a.cert.pem().as_bytes()).unwrap();
-    atomic_write_file(
-        &cert_dir.join("key.pem"),
-        pair_b.signing_key.serialize_pem().as_bytes(),
-    )
-    .unwrap();
-    atomic_write_file(
-        &cert_dir.join("meta.json"),
-        &serde_json::to_vec_pretty(&meta).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        storage.load_cert(fqdn).unwrap().is_none(),
-        "torn legacy cert/key pair must return cache miss"
-    );
-
-    // 2. Valid legacy 3-file cache loads cleanly, then save_cert_metadata upgrades it
-    //    atomically to bundle.json and removes stale legacy files.
-    atomic_write_file(
-        &cert_dir.join("key.pem"),
-        pair_a.signing_key.serialize_pem().as_bytes(),
-    )
-    .unwrap();
-    let loaded = storage
-        .load_cert(fqdn)
-        .unwrap()
-        .expect("valid legacy 3-file cert must load");
-    assert_eq!(loaded.cert_pem, pair_a.cert.pem());
-    assert_eq!(loaded.key_pem, pair_a.signing_key.serialize_pem());
-
-    let mut updated_meta = meta.clone();
-    updated_meta.ari_next_check_unix = Some(2222);
-    storage.save_cert_metadata(&updated_meta).unwrap();
-
-    assert!(cert_dir.join("bundle.json").exists());
-    for legacy in ["cert.pem", "key.pem", "meta.json"] {
-        assert!(
-            !cert_dir.join(legacy).exists(),
-            "stale legacy {legacy} must be removed once bundle.json is durable"
-        );
-    }
-    let migrated = storage.load_cert(fqdn).unwrap().unwrap();
-    assert_eq!(migrated.cert_pem, pair_a.cert.pem());
-    assert_eq!(migrated.meta.ari_next_check_unix, Some(2222));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -523,50 +311,39 @@ fn gc_deleted_shares_skips_actively_locked_fqdn_and_preserves_retry() {
 fn concurrent_retry_state_updates_serialize_without_would_block_drops() {
     use std::sync::Barrier;
 
-    for mode in [LockMode::Auto, LockMode::ForceExclusiveFallback] {
-        let dir = temp_dir(&format!("retry-contend-{mode:?}"));
-        let storage = AcmeStorage::open_with_options(
-            &dir,
-            mode,
-            STALE_LOCK_TIMEOUT,
-            Arc::new(|| 1_750_000_000),
-            None,
-        )
-        .unwrap();
+    let dir = temp_dir("retry-contend");
+    let storage = AcmeStorage::open_with_options(&dir, Arc::new(|| 1_750_000_000), None).unwrap();
 
-        const WORKERS: usize = 6;
-        const UPDATES_PER_WORKER: u32 = 5;
-        let barrier = Arc::new(Barrier::new(WORKERS));
+    const WORKERS: usize = 6;
+    const UPDATES_PER_WORKER: u32 = 5;
+    let barrier = Arc::new(Barrier::new(WORKERS));
 
-        std::thread::scope(|s| {
-            for worker_id in 0..WORKERS {
-                let st = storage.clone();
-                let b = Arc::clone(&barrier);
-                s.spawn(move || {
-                    let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
-                    b.wait();
-                    for _ in 0..UPDATES_PER_WORKER {
-                        st.record_failure_with_scope(&fqdn, "rate-limited", Some(120), Some("pen"))
-                            .expect(
-                                "bounded retry-state lock must not drop updates with WouldBlock",
-                            );
-                    }
-                });
-            }
-        });
-
-        let state = storage.load_retry_state().unwrap();
-        assert_eq!(state.entries.len(), WORKERS);
+    std::thread::scope(|s| {
         for worker_id in 0..WORKERS {
-            let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
-            let entry = &state.entries[&fqdn];
-            assert_eq!(entry.failures, UPDATES_PER_WORKER);
-            assert!(entry.explicit_retry_after);
-            assert_eq!(entry.rate_limit_scope.as_deref(), Some("pen"));
+            let st = storage.clone();
+            let b = Arc::clone(&barrier);
+            s.spawn(move || {
+                let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
+                b.wait();
+                for _ in 0..UPDATES_PER_WORKER {
+                    st.record_failure_with_scope(&fqdn, "rate-limited", Some(120), Some("pen"))
+                        .expect("bounded retry-state lock must not drop updates with WouldBlock");
+                }
+            });
         }
+    });
 
-        let _ = fs::remove_dir_all(&dir);
+    let state = storage.load_retry_state().unwrap();
+    assert_eq!(state.entries.len(), WORKERS);
+    for worker_id in 0..WORKERS {
+        let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
+        let entry = &state.entries[&fqdn];
+        assert_eq!(entry.failures, UPDATES_PER_WORKER);
+        assert!(entry.explicit_retry_after);
+        assert_eq!(entry.rate_limit_scope.as_deref(), Some("pen"));
     }
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -738,6 +515,66 @@ fn atomic_write_file_create_and_overwrite_succeeds_cross_platform() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec!["account-le.json".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_three_file_cache_fails_closed_and_wipes_legacy_key_pem_on_save_and_gc() {
+    let dir = temp_dir("legacy-key-wipe");
+    let storage = AcmeStorage::open(&dir).unwrap();
+
+    // 1. Legacy 3-file cache without bundle.json must fail closed (Ok(None)).
+    let fqdn = "legacy--pen.hogmanpens.example";
+    let cert_dir = storage.cert_dir(fqdn).unwrap();
+    let meta = sample_meta(fqdn);
+    atomic_write_file(&cert_dir.join("cert.pem"), b"LEGACY_CERT").unwrap();
+    atomic_write_file(&cert_dir.join("key.pem"), b"LEGACY_PRIVATE_KEY_SECRET").unwrap();
+    atomic_write_file(
+        &cert_dir.join("meta.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        storage.load_cert(fqdn).unwrap().is_none(),
+        "legacy 3-file cache must fail closed without bundle.json"
+    );
+
+    // 2. Saving a new bundle.json must wipe & remove stale legacy key.pem/cert.pem/meta.json.
+    storage
+        .save_cert(&StoredCertificate {
+            cert_pem: "FRESH_CERT".into(),
+            key_pem: "FRESH_KEY".into(),
+            meta,
+        })
+        .unwrap();
+    assert!(cert_dir.join("bundle.json").exists());
+    for legacy in ["key.pem", "cert.pem", "meta.json"] {
+        assert!(
+            !cert_dir.join(legacy).exists(),
+            "stale legacy {legacy} must be wiped/removed after bundle.json is durable"
+        );
+    }
+
+    // 3. zero_wipe_private_files_in_dir must wipe leftover legacy key.pem and .key.pem.tmp-*
+    //    files (e.g. during gc_deleted_shares).
+    let gc_fqdn = "gc-legacy--pen.hogmanpens.example";
+    let gc_dir = storage.cert_dir(gc_fqdn).unwrap();
+    atomic_write_file(&gc_dir.join("key.pem"), b"OLD_PRIVATE_KEY_MATERIAL").unwrap();
+    atomic_write_file(&gc_dir.join(".key.pem.tmp-1234-abcd"), b"OLD_TMP_KEY").unwrap();
+    atomic_write_file(&gc_dir.join("cert.pem"), b"PUBLIC_CERT").unwrap();
+
+    zero_wipe_private_files_in_dir(&gc_dir);
+    assert!(!gc_dir.join("key.pem").exists());
+    assert!(!gc_dir.join(".key.pem.tmp-1234-abcd").exists());
+    assert!(
+        gc_dir.join("cert.pem").exists(),
+        "non-private cert.pem should be left to remove_dir_all"
+    );
+
+    let removed = storage.gc_deleted_shares(&HashSet::new()).unwrap();
+    assert!(removed.contains(&gc_fqdn.to_owned()));
+    assert!(!gc_dir.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }

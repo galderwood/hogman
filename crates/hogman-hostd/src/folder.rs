@@ -45,7 +45,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
-use crate::sidecar::{unix_o_nofollow, unix_o_nonblock};
+use crate::unix_sock::{unix_o_nofollow, unix_o_nonblock};
 use crate::{HostdError, Result};
 
 /// Maximum symlink hops permitted while walking intra-folder relative symlinks on Unix.
@@ -67,6 +67,12 @@ const DIR_LONG_NAME_CACHE_MAX_DIRS: usize = 256;
 /// stays strictly bounded.
 #[cfg_attr(not(windows), allow(dead_code))]
 const DIR_LONG_NAME_CACHE_MAX_ENTRIES_PER_DIR: usize = 10_000;
+
+/// Maximum total cached unique filename entries across all directories in one
+/// [`ConfinedFolderServer`] cache (`I-173`). Keeps worst-case memory strictly bounded
+/// even when many large directories are accessed concurrently.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIR_LONG_NAME_CACHE_MAX_TOTAL_ENTRIES: usize = 100_000;
 
 /// Minimum age of a directory's `mtime` before its snapshot may be cached.
 ///
@@ -131,8 +137,10 @@ enum DirCacheLookup {
 struct DirLongNameCache {
     max_dirs: usize,
     max_entries_per_dir: usize,
+    max_total_entries: usize,
     racy_window: Duration,
     entries: HashMap<Vec<String>, DirLongNameSnapshot>,
+    total_entries: usize,
     tick: u64,
 }
 
@@ -142,16 +150,24 @@ impl DirLongNameCache {
         Self::with_limits(
             DIR_LONG_NAME_CACHE_MAX_DIRS,
             DIR_LONG_NAME_CACHE_MAX_ENTRIES_PER_DIR,
+            DIR_LONG_NAME_CACHE_MAX_TOTAL_ENTRIES,
             DIR_LONG_NAME_CACHE_RACY_WINDOW,
         )
     }
 
-    fn with_limits(max_dirs: usize, max_entries_per_dir: usize, racy_window: Duration) -> Self {
+    fn with_limits(
+        max_dirs: usize,
+        max_entries_per_dir: usize,
+        max_total_entries: usize,
+        racy_window: Duration,
+    ) -> Self {
         Self {
             max_dirs,
             max_entries_per_dir,
+            max_total_entries,
             racy_window,
             entries: HashMap::new(),
+            total_entries: 0,
             tick: 0,
         }
     }
@@ -165,12 +181,20 @@ impl DirLongNameCache {
         self.entries.len()
     }
 
+    #[cfg(test)]
+    fn total_entries(&self) -> usize {
+        self.total_entries
+    }
+
     fn clear(&mut self) {
         self.entries.clear();
+        self.total_entries = 0;
     }
 
     fn invalidate(&mut self, dir_key: &[String]) {
-        self.entries.remove(dir_key);
+        if let Some(removed) = self.entries.remove(dir_key) {
+            self.total_entries = self.total_entries.saturating_sub(removed.exact.len());
+        }
     }
 
     fn is_cacheable_stamp(&self, stamp: DirCacheStamp, now: SystemTime) -> bool {
@@ -185,27 +209,42 @@ impl DirLongNameCache {
                 snap.last_used = self.tick;
                 return DirCacheLookup::Hit(snap.lookup(seg));
             }
-            self.entries.remove(dir_key);
+            if let Some(removed) = self.entries.remove(dir_key) {
+                self.total_entries = self.total_entries.saturating_sub(removed.exact.len());
+            }
         }
         DirCacheLookup::Miss
     }
 
     fn insert(&mut self, dir_key: Vec<String>, mut snapshot: DirLongNameSnapshot) {
-        if self.max_dirs == 0 {
+        let new_entries = snapshot.exact.len();
+        if self.max_dirs == 0 || new_entries > self.max_total_entries {
+            if let Some(removed) = self.entries.remove(&dir_key) {
+                self.total_entries = self.total_entries.saturating_sub(removed.exact.len());
+            }
             return;
         }
-        if !self.entries.contains_key(&dir_key)
-            && self.entries.len() >= self.max_dirs
-            && let Some(evict_key) = self
+        if let Some(prev) = self.entries.remove(&dir_key) {
+            self.total_entries = self.total_entries.saturating_sub(prev.exact.len());
+        }
+        while self.entries.len() >= self.max_dirs
+            || self.total_entries.saturating_add(new_entries) > self.max_total_entries
+        {
+            let Some(evict_key) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, snap)| snap.last_used)
                 .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&evict_key);
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.total_entries = self.total_entries.saturating_sub(evicted.exact.len());
+            }
         }
         self.tick = self.tick.wrapping_add(1);
         snapshot.last_used = self.tick;
+        self.total_entries = self.total_entries.saturating_add(new_entries);
         self.entries.insert(dir_key, snapshot);
     }
 }
@@ -2340,7 +2379,7 @@ mod tests {
             created: Some(base_time + Duration::from_secs(1)),
         };
 
-        let mut cache = DirLongNameCache::with_limits(2, 4, Duration::from_millis(100));
+        let mut cache = DirLongNameCache::with_limits(2, 4, 16, Duration::from_millis(100));
 
         // 1. Racy-mtime window: timestamps within 100ms of `now` (or in the future) are NOT cached.
         assert!(!cache.is_cacheable_stamp(stamp_v1, base_time + Duration::from_millis(50)));
@@ -2444,6 +2483,100 @@ mod tests {
             over_snap.is_none(),
             "directory exceeding per-dir entry cap MUST NOT be cached"
         );
+    }
+
+    #[test]
+    fn dir_long_name_cache_enforces_total_entries_budget_lru_eviction_and_oversized_skip() {
+        let base_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp_v1 = DirCacheStamp {
+            modified: base_time,
+            created: Some(base_time),
+        };
+        let stamp_v2 = DirCacheStamp {
+            modified: base_time + Duration::from_secs(1),
+            created: Some(base_time),
+        };
+        let make_snap = |prefix: &str, count: usize, stamp: DirCacheStamp| {
+            let entries: Vec<Option<String>> = (0..count)
+                .map(|i| Some(format!("{prefix}_{i}.txt")))
+                .collect();
+            let (_, snap) =
+                scan_dir_entries_for_segment(entries, "missing.txt", count.max(1), Some(stamp));
+            snap.expect("snapshot built")
+        };
+
+        // Total budget = 6 entries across up to 8 directories.
+        let mut cache = DirLongNameCache::with_limits(8, 10, 6, Duration::from_millis(100));
+        cache.insert(vec!["d1".to_owned()], make_snap("d1", 2, stamp_v1));
+        cache.insert(vec!["d2".to_owned()], make_snap("d2", 2, stamp_v1));
+        cache.insert(vec!["d3".to_owned()], make_snap("d3", 2, stamp_v1));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_entries(), 6);
+
+        // Touch d1 so LRU order (oldest -> newest) is d2, d3, d1.
+        assert_eq!(
+            cache.lookup(&["d1".to_owned()], stamp_v1, "d1_0.txt"),
+            DirCacheLookup::Hit(Some("d1_0.txt".to_owned()))
+        );
+
+        // Inserting d4 with 4 entries must evict BOTH d2 and d3 (4 entries freed) to keep
+        // total_entries = 2 (d1) + 4 (d4) = 6 <= budget while retaining MRU d1.
+        cache.insert(vec!["d4".to_owned()], make_snap("d4", 4, stamp_v1));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_entries(), 6);
+        assert_eq!(
+            cache.lookup(&["d2".to_owned()], stamp_v1, "d2_0.txt"),
+            DirCacheLookup::Miss
+        );
+        assert_eq!(
+            cache.lookup(&["d3".to_owned()], stamp_v1, "d3_0.txt"),
+            DirCacheLookup::Miss
+        );
+        assert_eq!(
+            cache.lookup(&["d1".to_owned()], stamp_v1, "d1_1.txt"),
+            DirCacheLookup::Hit(Some("d1_1.txt".to_owned()))
+        );
+        assert_eq!(
+            cache.lookup(&["d4".to_owned()], stamp_v1, "d4_3.txt"),
+            DirCacheLookup::Hit(Some("d4_3.txt".to_owned()))
+        );
+
+        // Oversized snapshot (7 > 6) for a new dir is skipped without evicting or corrupting accounting.
+        cache.insert(vec!["huge".to_owned()], make_snap("huge", 7, stamp_v1));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_entries(), 6);
+        assert_eq!(
+            cache.lookup(&["huge".to_owned()], stamp_v1, "huge_0.txt"),
+            DirCacheLookup::Miss
+        );
+        assert_eq!(
+            cache.lookup(&["d1".to_owned()], stamp_v1, "d1_0.txt"),
+            DirCacheLookup::Hit(Some("d1_0.txt".to_owned()))
+        );
+
+        // Overwriting d4 with a smaller snapshot (1 entry) decrements total_entries accurately.
+        cache.insert(vec!["d4".to_owned()], make_snap("d4", 1, stamp_v2));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_entries(), 3);
+
+        // Stale-stamp lookup and explicit invalidate decrement total_entries accurately.
+        assert_eq!(
+            cache.lookup(&["d1".to_owned()], stamp_v2, "d1_0.txt"),
+            DirCacheLookup::Miss
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_entries(), 1);
+
+        cache.invalidate(&["d4".to_owned()]);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_entries(), 0);
+
+        // clear() resets total_entries to 0.
+        cache.insert(vec!["d5".to_owned()], make_snap("d5", 3, stamp_v1));
+        assert_eq!(cache.total_entries(), 3);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_entries(), 0);
     }
 
     #[cfg(windows)]

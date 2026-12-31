@@ -5,6 +5,7 @@
 
 use std::io::{self, IsTerminal};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::bail;
 
@@ -18,13 +19,13 @@ use crate::ops::{
     PreparedKickState, ResolvedDeviceCandidate, kick_devices_checked,
     prepare_kick_state_with_owner_info, resolve_pen,
 };
-use crate::state::{ClientStore, SessionDeviceKeychains};
+use crate::state::{ClientStore, OwnerUnlockCache, open_hot_keychain, open_owner_vault_with_cache};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, format_revoked_published_waker_warning, note_implicit_pen};
+use super::{CliContext, note_implicit_pen};
 
 const MAX_ATOMIC_KICK_DEVICES: usize = MAX_ADDITIONAL_REVOKE_DEVICES + 1;
 
@@ -109,18 +110,19 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     let request = parse_kick_request(&pen, target, device)?;
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     if let Ok(rec) = resolve_pen(&store, &pen) {
         let gid = rec.group_id;
         let pw_source = PasswordSource::InteractiveOrFile {
             password_file: ctx.password_file.as_deref(),
             interactive: interactive && !ctx.json,
         };
-        reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+        reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
     }
 
     let prepared =
-        prepare_kick_state_with_owner_info(&mut store, &keychain, &pen, ctx.allow_insecure_http)
+        prepare_kick_state_with_owner_info(&mut store, &hot, &owner, &pen, ctx.allow_insecure_http)
             .await?;
 
     let (selected, expected_handle) =
@@ -140,10 +142,18 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     let any_owner_handle = selected
         .iter()
         .any(|c| is_owner_handle_candidate(c, prepared.owner_handle.as_deref()));
-    let require_exact_kick = any_host || any_owner_handle;
+    let require_exact_kick =
+        any_host || any_owner_handle || (expected_handle.is_some() && selected.len() > 1);
 
     if !confirm {
         if !interactive {
+            if let Some(ref handle) = expected_handle {
+                let sh = sanitize_cli_display(handle);
+                bail!(
+                    "RevokeDevice is a high-privilege Owner mutation affecting {} device(s) for @{sh}; pass --yes to proceed (or revoke a single device via 'hogman kick @{sh}/<device>')",
+                    selected.len()
+                );
+            }
             bail!(
                 "RevokeDevice is a high-privilege Owner mutation affecting {} device(s); pass --yes to proceed",
                 selected.len()
@@ -178,6 +188,12 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
                 ),
             ));
         }
+        if let Some(ref handle) = expected_handle {
+            let sh = sanitize_cli_display(handle);
+            prompt.push_str(&format!(
+                "\nThis revokes the entire member (all {count} active {noun}). To kick a single device instead, cancel and run: hogman kick @{sh}/<device>\n",
+            ));
+        }
         if any_host {
             prompt.push_str(
                 "\nWarning: Hosted shares/listeners on [HOST] device(s) will stop serving immediately.\n",
@@ -209,22 +225,14 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     let target_pks: Vec<Ed25519PublicKey> = selected.iter().map(|c| c.device_pubkey).collect();
     let out = kick_devices_checked(
         &mut store,
-        &keychain,
+        &hot,
+        &owner,
         &prepared.pen_slug,
         &target_pks,
         expected_handle.as_deref(),
         ctx.allow_insecure_http,
     )
     .await?;
-
-    for rw in &out.revoked_published_wakers {
-        let handle_device = selected
-            .iter()
-            .find(|c| c.device_pubkey.to_hex() == rw.waker_device_pubkey_hex)
-            .and_then(|c| Some((c.handle.as_deref()?, c.device_name.as_deref()?)));
-        let warning = format_revoked_published_waker_warning(rw, handle_device);
-        io.write_prompt(&format!("{warning}\n"))?;
-    }
 
     if ctx.json {
         if out.revoked_devices.len() == 1 {

@@ -5,8 +5,7 @@
 #   deploy/release.sh <v2-semver-tag>              validate tag and print dispatch commands
 #   deploy/release.sh --dispatch <v2-semver-tag>   validate tag and trigger release.yml
 #
-# Hogman V2 release binaries (`hogman-*`) and multi-arch
-# `FROM scratch` sidecar images are compiled, dual-signed (`Ed25519` domain-separated
+# Hogman V2 release binaries (`hogman-*`) are compiled, dual-signed (`Ed25519` domain-separated
 # + FIPS 204 `ML-DSA-87` with `hogman-client-release-v2`), SLSA-attested, and
 # published strictly by `.github/workflows/release.yml` as an immutable prerelease.
 # Production promotion to `/releases/latest` happens exclusively via

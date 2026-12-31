@@ -19,7 +19,7 @@ bench-client (10.200.3.2/24)
 2. **`kernel-wg`** — Linux kernel WireGuard (`ip link add wg0 type wireguard`, `10.200.10.1/24 <-> 10.200.10.2/24`, runtime-generated ephemeral keys).
 3. **`wireguard-go`** — userspace WireGuard TUN (`wireguard-go`, `10.200.11.1/24 <-> 10.200.11.2/24`, runtime-generated ephemeral keys).
 4. **`hogman`** — unmodified shipped `hogman` binary in isolated `0700` throwaway `HOGMAN_STATE_DIR`s (`HOGMAN_NO_SERVICE=1`), measuring all three Hogman transports:
-   - **`hogman-game`**: `ALPN_GAME` (`hogman listen ... --proto tcp_udp` + `hogman --json connect`) — 20/s TCP ticks (Minecraft-style) + 30/s UDP datagrams (Valheim/Bedrock-style, `1300 B` at 1500 MTU or `1200 B` at 1280 MTU), including concurrent bulk saturation over `ALPN_STREAM` and `conntrack -D` NAT rebind recovery.
+   - **`hogman-game`**: unified `ALPN_STREAM` UDP+TCP mode (`hogman listen ... --proto tcp_udp` + `hogman --json connect`) — 20/s TCP ticks (Minecraft-style) + 30/s UDP datagrams (Valheim/Bedrock-style, `1300 B` at 1500 MTU or `1200 B` at 1280 MTU), including concurrent bulk saturation over `ALPN_STREAM` and `conntrack -D` NAT rebind recovery.
    - **`hogman-stream`**: `ALPN_STREAM` (persistent listeners via `hogman apply` + `hogman --json connect`) — 20/s TCP ticks + 50 MiB bulk throughput.
    - **`hogman-web`**: `ALPN_WEB` (`hogman share ... --no-wait` with a runtime-generated ephemeral single-SAN `bundle.json` loaded by `spawn_cached_cert_watcher` + `BlindConnectProxy` via `hogman proxy-url`) — HTTPS `/ping` TTFB/RTT + 50 MiB HTTPS bulk download throughput.
 
@@ -147,7 +147,7 @@ python3 bench/report.py /var/tmp/hogman-bench-run1/results.jsonl \
 No single transport wins every metric:
 
 - **Where Kernel WireGuard (`kernel-wg`) typically wins:** raw encrypted bulk throughput (`Mbps`), lowest CPU % and zero userspace tunnel daemon RSS, and the lowest quiet-link latency/jitter floor among encrypted transports because packets stay inside the Linux kernel dataplane.
-- **Where Hogman (`hogman-game`, `hogman-stream`, `hogman-web`) typically wins:** zero-root / zero-virtual-NIC operation with per-port blast radius, lower game tick tail latency (`p99`, `max`, `>150ms` stutters) under concurrent downloads because `ALPN_GAME` uses a separate low-buffer QUIC channel instead of sharing a single FIFO L3 tunnel queue, RFC 9002 QUIC loss recovery on lossy links vs userspace TCP over `wireguard-go`, and clean NAT rebind recovery without dropping the game session.
+- **Where Hogman (`hogman-game`, `hogman-stream`, `hogman-web`) typically wins:** zero-root / zero-virtual-NIC operation with per-port blast radius, lower game tick tail latency (`p99`, `max`, `>150ms` stutters) under concurrent downloads because `hogman-game` uses a separate low-buffer `ALPN_STREAM` QUIC connection instead of sharing a single FIFO L3 tunnel queue, RFC 9002 QUIC loss recovery on lossy links vs userspace TCP over `wireguard-go`, and clean NAT rebind recovery without dropping the game session.
 - **Where `direct` stands:** unencrypted, unauthenticated wire floor; direct TCP connections stall or require reconnect on `conntrack -D` NAT flushes.
 
 Always publish the full `results.jsonl` and `summary.md` together — including `p95`, `p99`, `max`, `>150ms` stutters, throughput, CPU %, and RSS — so readers can inspect every trade-off directly.

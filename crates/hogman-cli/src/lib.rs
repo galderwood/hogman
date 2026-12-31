@@ -9,6 +9,12 @@ pub mod doctor;
 pub mod manifest;
 pub mod update;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
+    pub use crate::cli::ScriptedIo;
+}
+
 pub use hogman_tui as tui;
 
 pub use hogman_client_core::{
@@ -16,7 +22,7 @@ pub use hogman_client_core::{
 };
 pub use hogman_client_ops::{ops, service};
 pub use hogman_daemon::{
-    blind_proxy, browser_setup, daemon, game_client, native_host, send, stream_forward,
+    blind_proxy, browser_setup, daemon, native_host, stream_forward,
 };
 
 // Compile-time RT-2 / RT-12 invariant: `hogman-cli`'s `dev-client` feature must always match
@@ -109,7 +115,7 @@ pub mod dev_guard {
 #[cfg(test)]
 pub(crate) use hogman_test_support::mock_registry;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
@@ -122,102 +128,18 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// CLI version string displayed by `--version` (annotated under `--features dev-client`).
 pub use dev_guard::CLI_VERSION_DISPLAY;
 
-/// Returns `true` when this invocation must take the sealed `hogman hostd` fast path
-/// at the very top of `main()`, before any workstation tracing/TUI/config/keychain/store/updater
-/// code is initialized (`S1`, `S2`, `S3`).
-///
-/// No environment variable or config file may switch a sealed `hogman hostd` invocation into
-/// workstation mode.
-pub fn should_dispatch_sealed_hostd(raw_args: &[OsString]) -> bool {
-    let Some(argv0) = raw_args.first() else {
-        return false;
-    };
-    if native_host::is_native_host_argv0(argv0) {
-        return false;
-    }
-    if raw_args.get(1).is_none_or(|arg| arg != "hostd") {
-        return false;
-    }
-    raw_args
-        .get(2)
-        .is_none_or(|arg| arg != "init-config" && arg != "publish-shares")
-}
-
-/// Returns `true` when `val` enables sealed sidecar mode (`HOGMAN_SEALED_SIDECAR=1` or `true`).
-pub fn is_sealed_sidecar_env_truthy(val: Option<&OsStr>) -> bool {
-    let Some(s) = val.and_then(OsStr::to_str) else {
-        return false;
-    };
-    let trimmed = s.trim();
-    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-}
-
-/// Returns `true` iff `raw_args` is an explicitly permitted sealed sidecar invocation:
-/// `hogman hostd {sidecar|serve|bridge|--version|-V|--help|-h} ...`.
-///
-/// Rejects `init-config`, `publish-shares`, missing subcommands, multi-call `hogman-native-host`,
-/// and all workstation commands fail-closed so containers with `HOGMAN_SEALED_SIDECAR=1` can never
-/// fall through to workstation initialization (`D-112`, `CC-11`).
-pub fn is_allowed_sealed_sidecar_args(raw_args: &[OsString]) -> bool {
-    let Some(argv0) = raw_args.first() else {
-        return false;
-    };
-    if native_host::is_native_host_argv0(argv0) {
-        return false;
-    }
-    if raw_args.get(1).is_none_or(|arg| arg != "hostd") {
-        return false;
-    }
-    matches!(
-        raw_args.get(2).and_then(|arg| arg.to_str()),
-        Some("sidecar" | "serve" | "bridge" | "--version" | "-V" | "--help" | "-h")
-    )
-}
-
 fn format_safe_stderr_error(err: &(impl std::fmt::Display + ?Sized)) -> String {
     let redacted = registry_client::redact_invite_tokens(&format!("{err:#}"));
     format!("Error: {}", cli::sanitize_cli_display(&redacted))
 }
 
-/// Shared binary entrypoint for the unified `hogman` executable.
+/// Shared binary entrypoint for the `hogman` executable.
 ///
-/// Enforces the `S1` top-of-`main()` sealed `hogman hostd` fast-path dispatch directly into
-/// `hogman_hostd::run_cli_from` before any client tracing, TUI, store, keychain, or updater code
-/// is initialized, and falls back to the multi-call Native Messaging host and standard client CLI
-/// for all other invocations.
+/// Dispatches multi-call Native Messaging host invocations (`hogman-native-host`) directly and
+/// routes all other invocations through the standard client CLI.
 pub fn run_entrypoint() -> ExitCode {
     dev_guard::register_prod_release_pins();
     let raw_args: Vec<OsString> = std::env::args_os().collect();
-    if is_sealed_sidecar_env_truthy(std::env::var_os("HOGMAN_SEALED_SIDECAR").as_deref())
-        && !is_allowed_sealed_sidecar_args(&raw_args)
-    {
-        eprintln!(
-            "Error: HOGMAN_SEALED_SIDECAR is enabled; only sealed `hogman hostd` commands (`sidecar`, `serve`, `bridge`, `--version`, `--help`) are permitted"
-        );
-        return ExitCode::FAILURE;
-    }
-    if should_dispatch_sealed_hostd(&raw_args) {
-        let mut hostd_args: Vec<OsString> = Vec::with_capacity(raw_args.len());
-        hostd_args.push(OsString::from("hogman hostd"));
-        hostd_args.extend(raw_args.into_iter().skip(2));
-
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_stack_size(8 * 1024 * 1024)
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(err) => {
-                eprintln!("{}", format_safe_stderr_error(&err));
-                return ExitCode::FAILURE;
-            }
-        };
-        if let Err(err) = rt.block_on(Box::pin(hogman_hostd::run_cli_from(hostd_args))) {
-            eprintln!("{}", format_safe_stderr_error(&err));
-            return ExitCode::FAILURE;
-        }
-        return ExitCode::SUCCESS;
-    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -330,157 +252,6 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
 #[cfg(test)]
 mod entrypoint_tests {
     use super::*;
-
-    fn args(items: &[&str]) -> Vec<OsString> {
-        items.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn should_dispatch_sealed_hostd_matches_only_sealed_hostd_invocations() {
-        assert!(should_dispatch_sealed_hostd(&args(&[
-            "hogman",
-            "hostd",
-            "serve",
-            "--config",
-            "/etc/hogman/hostd.json",
-        ])));
-        assert!(should_dispatch_sealed_hostd(&args(&[
-            "/hogman",
-            "hostd",
-            "sidecar",
-            "--config",
-            "/etc/hogman/hostd.json",
-        ])));
-        assert!(should_dispatch_sealed_hostd(&args(&[
-            "/hogman",
-            "hostd",
-            "bridge",
-            "--check-unix",
-            "/run/hogman-in/app.sock",
-        ])));
-        assert!(should_dispatch_sealed_hostd(&args(&[
-            "hogman",
-            "hostd",
-            "--version",
-        ])));
-        assert!(should_dispatch_sealed_hostd(&args(&[
-            "hogman", "hostd", "--help",
-        ])));
-        assert!(should_dispatch_sealed_hostd(&args(&["hogman", "hostd"])));
-
-        // Workstation config generator, hostd share publisher, and client commands must NOT take the sealed fast path.
-        assert!(!should_dispatch_sealed_hostd(&args(&[
-            "hogman",
-            "hostd",
-            "init-config",
-        ])));
-        assert!(!should_dispatch_sealed_hostd(&args(&[
-            "hogman",
-            "hostd",
-            "publish-shares",
-        ])));
-        assert!(!should_dispatch_sealed_hostd(&args(&[
-            "hogman",
-            "hostd",
-            "publish-shares",
-            "--config",
-            "/etc/hogman/hostd.json",
-        ])));
-        assert!(!should_dispatch_sealed_hostd(&args(&["hogman", "daemon"])));
-        assert!(!should_dispatch_sealed_hostd(&args(&[
-            "hogman",
-            "--version",
-        ])));
-        assert!(!should_dispatch_sealed_hostd(&args(&["hogman"])));
-        assert!(!should_dispatch_sealed_hostd(&args(&[])));
-
-        // Multi-call native messaging host argv0 always bypasses sealed hostd dispatch.
-        assert!(!should_dispatch_sealed_hostd(&args(&[
-            "hogman-native-host",
-            "hostd",
-            "serve",
-        ])));
-        assert!(!should_dispatch_sealed_hostd(&args(&[
-            "/usr/local/bin/hogman-native-host.exe",
-            "hostd",
-            "serve",
-        ])));
-    }
-
-    #[test]
-    fn sealed_sidecar_env_gate_permits_only_sealed_hostd_commands_and_rejects_init_config() {
-        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new("1"))));
-        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new("true"))));
-        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new("TRUE"))));
-        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new(" 1 "))));
-        assert!(!is_sealed_sidecar_env_truthy(None));
-        assert!(!is_sealed_sidecar_env_truthy(Some(OsStr::new(""))));
-        assert!(!is_sealed_sidecar_env_truthy(Some(OsStr::new("0"))));
-        assert!(!is_sealed_sidecar_env_truthy(Some(OsStr::new("false"))));
-
-        // Permitted sealed sidecar invocations.
-        for allowed in [
-            &[
-                "/hogman",
-                "hostd",
-                "sidecar",
-                "--config",
-                "/etc/hogman/hostd.json",
-            ][..],
-            &[
-                "/hogman",
-                "hostd",
-                "serve",
-                "--config",
-                "/etc/hogman/hostd.json",
-            ][..],
-            &[
-                "/hogman",
-                "hostd",
-                "bridge",
-                "--check-unix",
-                "/run/hogman-in/app.sock",
-            ][..],
-            &["/hogman", "hostd", "--version"][..],
-            &["/hogman", "hostd", "-V"][..],
-            &["/hogman", "hostd", "--help"][..],
-            &["/hogman", "hostd", "-h"][..],
-        ] {
-            assert!(
-                is_allowed_sealed_sidecar_args(&args(allowed)),
-                "expected sealed sidecar to allow {allowed:?}"
-            );
-        }
-
-        // Rejected invocations: init-config, publish-shares, bare hostd, workstation commands, native-host.
-        for rejected in [
-            &["/hogman", "hostd", "init-config"][..],
-            &["/hogman", "hostd", "init-config", "--pen", "demo"][..],
-            &["/hogman", "hostd", "publish-shares"][..],
-            &[
-                "/hogman",
-                "hostd",
-                "publish-shares",
-                "--config",
-                "/etc/hogman/hostd.json",
-            ][..],
-            &["/hogman", "hostd"][..],
-            &["/hogman", "hostd", "unknown"][..],
-            &["/hogman", "daemon"][..],
-            &["/hogman", "vt100"][..],
-            &["/hogman", "init"][..],
-            &["/hogman", "update"][..],
-            &["/hogman", "--version"][..],
-            &["/hogman"][..],
-            &[][..],
-            &["hogman-native-host", "hostd", "serve"][..],
-        ] {
-            assert!(
-                !is_allowed_sealed_sidecar_args(&args(rejected)),
-                "expected sealed sidecar to reject {rejected:?}"
-            );
-        }
-    }
 
     #[test]
     fn format_safe_stderr_error_scrubs_secrets_and_ansi_and_preserves_causes() {
@@ -626,9 +397,9 @@ mod entrypoint_tests {
             .finish();
 
         tracing::subscriber::with_default(cli_sub, || {
-            tracing::debug!(target: "hogman_cli::game_client", "cli debug visible");
-            tracing::debug!(target: "hogman_net::game::direct", "net debug visible");
-            tracing::debug!(target: "hogman_hostd::game_host", "hostd debug visible");
+            tracing::debug!(target: "hogman_cli::stream_forward", "cli debug visible");
+            tracing::debug!(target: "hogman_net::direct", "net debug visible");
+            tracing::debug!(target: "hogman_hostd::stream_host", "hostd debug visible");
             tracing::debug!(target: "iroh::net", "third party debug suppressed");
             tracing::warn!(target: "iroh::net", "third party warn visible");
         });
@@ -648,7 +419,7 @@ mod entrypoint_tests {
             .finish();
 
         tracing::subscriber::with_default(daemon_sub, || {
-            tracing::debug!(target: "hogman_net::game::direct", "daemon net debug visible");
+            tracing::debug!(target: "hogman_net::direct", "daemon net debug visible");
             tracing::info!(target: "hogman::stream_request", "daemon stream request info visible");
         });
 

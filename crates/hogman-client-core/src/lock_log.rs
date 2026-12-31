@@ -15,7 +15,10 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 
 use crate::registry_client::redact_invite_tokens;
-use crate::state::ensure_private_dir;
+use crate::state::{
+    ensure_private_dir, is_symlink_or_reparse_point, open_verified_owner_0600_file,
+    verify_optional_regular_owner_file,
+};
 
 /// Default maximum size of `<state_dir>/daemon.log` before whole-file rotation to
 /// `<state_dir>/daemon.log.1` (`5 MiB`).
@@ -35,28 +38,22 @@ const DAEMON_ACQUIRE_WOULDBLOCK_RETRIES: usize = 5;
 /// Delay between bounded retry attempts in [`DaemonLockGuard::acquire`].
 const DAEMON_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// Identifies which long-running process currently owns `<state_dir>/daemon.lock`.
+/// Identifies the active holder tag stored inside `<state_dir>/daemon.lock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonLockHolder {
     Daemon,
-    StandaloneGameConnect,
-    StandaloneStream,
 }
 
 impl DaemonLockHolder {
     const fn label(self) -> &'static [u8] {
         match self {
             Self::Daemon => b"daemon\n",
-            Self::StandaloneGameConnect => b"game-connect\n",
-            Self::StandaloneStream => b"stream\n",
         }
     }
 
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "daemon" => Some(Self::Daemon),
-            "game-connect" => Some(Self::StandaloneGameConnect),
-            "stream" => Some(Self::StandaloneStream),
             _ => None,
         }
     }
@@ -80,9 +77,8 @@ fn read_lock_holder(file: &File) -> Option<DaemonLockHolder> {
     DaemonLockHolder::parse(text)
 }
 
-/// Exclusive cross-process advisory file lock held by a running [`super::DaemonRuntime`]
-/// or standalone `hogman game connect` session on `<state_dir>/daemon.lock`
-/// (`O_NOFOLLOW`, `0600` on Unix, regular-file & same-UID verified).
+/// Exclusive cross-process advisory file lock held by a running `DaemonRuntime`
+/// on `<state_dir>/daemon.lock` (`O_NOFOLLOW`, `0600` on Unix, regular-file & same-UID verified).
 ///
 /// The lock file inode is intentionally NOT unlinked on drop to avoid flock inode-swap races.
 #[derive(Debug)]
@@ -95,79 +91,28 @@ impl DaemonLockGuard {
     /// Acquires the exclusive non-blocking lock on `<state_dir>/daemon.lock` for
     /// `hogman daemon`, retrying briefly on `WouldBlock` (`5 * 20 ms = 100 ms` max) to absorb
     /// transient read-only probes (`is_daemon_running` / `is_daemon_lock_held`). Fails closed
-    /// if another daemon or standalone tunnel session remains holding the lock, or immediately
-    /// if `<state_dir>` / `daemon.lock` violates symlink, regular-file, ownership, or
-    /// permission invariants.
+    /// if another daemon remains holding the lock, or immediately if `<state_dir>` /
+    /// `daemon.lock` violates symlink, regular-file, ownership, or permission invariants.
     pub fn acquire(state_dir: &Path) -> anyhow::Result<Self> {
-        let mut last_holder = None;
         for attempt in 0..=DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
-            match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::Daemon)? {
-                Ok(guard) => return Ok(guard),
-                Err(holder) => {
-                    last_holder = holder;
-                    if attempt < DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
-                        thread::sleep(DAEMON_ACQUIRE_RETRY_DELAY);
-                    }
-                }
+            if let Ok(guard) = Self::try_acquire_with_holder(state_dir, DaemonLockHolder::Daemon)? {
+                return Ok(guard);
+            }
+            if attempt < DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
+                thread::sleep(DAEMON_ACQUIRE_RETRY_DELAY);
             }
         }
-        match last_holder {
-            Some(DaemonLockHolder::StandaloneGameConnect) => bail!(
-                "a standalone `hogman game connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
-                state_dir.display()
-            ),
-            Some(DaemonLockHolder::StandaloneStream) => bail!(
-                "a standalone `hogman listen` or `hogman connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
-                state_dir.display()
-            ),
-            Some(DaemonLockHolder::Daemon) => bail!(
-                "another hogman daemon is already running for state directory {}",
-                state_dir.display()
-            ),
-            None => bail!(
-                "another hogman daemon is already running (or a standalone tunnel session holds the lock) for state directory {}",
-                state_dir.display()
-            ),
-        }
-    }
-
-    /// Attempts to acquire the exclusive non-blocking lock on `<state_dir>/daemon.lock` for a
-    /// standalone `hogman game connect` session.
-    ///
-    /// - Returns `Ok(Some(guard))` if the lock was acquired (caller MUST hold `guard` until its
-    ///   standalone `ManagedPenEndpoint` has shut down).
-    /// - Returns `Ok(None)` ONLY when another process already holds `daemon.lock` (`WouldBlock`),
-    ///   signaling the caller to coordinate over `ipc.sock` fail-closed.
-    /// - Returns `Err(...)` on any symlink, non-regular file, ownership, permission, or I/O error.
-    pub fn try_acquire_for_standalone_game(state_dir: &Path) -> anyhow::Result<Option<Self>> {
-        match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::StandaloneGameConnect)? {
-            Ok(guard) => Ok(Some(guard)),
-            Err(_holder) => Ok(None),
-        }
-    }
-
-    /// Attempts to acquire the exclusive non-blocking lock on `<state_dir>/daemon.lock` for a
-    /// standalone `hogman listen` or `hogman dial` session.
-    ///
-    /// - Returns `Ok(Some(guard))` if the lock was acquired (caller MUST hold `guard` until its
-    ///   standalone `ManagedPenEndpoint` has shut down).
-    /// - Returns `Ok(None)` ONLY when another process already holds `daemon.lock` (`WouldBlock`),
-    ///   signaling the caller to coordinate over `ipc.sock` fail-closed.
-    /// - Returns `Err(...)` on any symlink, non-regular file, ownership, permission, or I/O error.
-    pub fn try_acquire_for_standalone_stream(state_dir: &Path) -> anyhow::Result<Option<Self>> {
-        match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::StandaloneStream)? {
-            Ok(guard) => Ok(Some(guard)),
-            Err(_holder) => Ok(None),
-        }
+        bail!(
+            "another hogman daemon is already running for state directory {}",
+            state_dir.display()
+        )
     }
 
     fn try_acquire_with_holder(
         state_dir: &Path,
         holder: DaemonLockHolder,
     ) -> anyhow::Result<Result<Self, Option<DaemonLockHolder>>> {
-        verify_dir_not_symlink(state_dir)?;
         ensure_private_dir(state_dir)?;
-        verify_dir_not_symlink(state_dir)?;
 
         let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
         let mut file = open_verified_owner_0600_file(&lock_path, true, false)?;
@@ -203,6 +148,53 @@ impl Drop for DaemonLockGuard {
     }
 }
 
+enum LockProbeOpen {
+    Missing,
+    Invalid,
+    Open(File),
+}
+
+fn open_verified_lock_for_probe(state_dir: &Path) -> LockProbeOpen {
+    let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
+    #[cfg(windows)]
+    match std::fs::symlink_metadata(&lock_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LockProbeOpen::Missing,
+        Err(_) => return LockProbeOpen::Invalid,
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => return LockProbeOpen::Invalid,
+        Ok(_) => {}
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let file = match opts.open(&lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LockProbeOpen::Missing,
+        Err(_) => return LockProbeOpen::Invalid,
+    };
+    let Ok(meta) = file.metadata() else {
+        return LockProbeOpen::Invalid;
+    };
+    if !meta.file_type().is_file() || is_symlink_or_reparse_point(&meta) {
+        return LockProbeOpen::Invalid;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(my_uid) = crate::peer_uid::current_uid() else {
+            return LockProbeOpen::Invalid;
+        };
+        if meta.uid() != my_uid {
+            return LockProbeOpen::Invalid;
+        }
+    }
+    LockProbeOpen::Open(file)
+}
+
 /// Fail-closed probe returning `true` when `<state_dir>/daemon.lock` is currently held by a
 /// running daemon OR when the lock file exists and its unlocked state cannot be safely verified
 /// (e.g. symlink, non-regular file, foreign UID, or I/O error).
@@ -210,114 +202,29 @@ impl Drop for DaemonLockGuard {
 /// Returns `false` ONLY when `daemon.lock` does not exist (`NotFound`) or can be verified and
 /// non-blockingly locked & immediately unlocked.
 pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
-    let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(&lock_path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
-            Err(_) => return true,
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return true;
-                }
+    match open_verified_lock_for_probe(state_dir) {
+        LockProbeOpen::Missing => false,
+        LockProbeOpen::Invalid => true,
+        LockProbeOpen::Open(file) => match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
             }
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = match opts.open(&lock_path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    let Ok(meta) = file.metadata() else {
-        return true;
-    };
-    if !meta.file_type().is_file() {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(my_uid) = crate::peer_uid::current_uid() else {
-            return true;
-        };
-        if meta.uid() != my_uid {
-            return true;
-        }
-    }
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            false
-        }
-        Err(std::fs::TryLockError::WouldBlock) | Err(std::fs::TryLockError::Error(_)) => true,
+            Err(_) => true,
+        },
     }
 }
 
-/// Returns `true` when `<state_dir>/daemon.lock` is actively held by `hogman daemon`
-/// (specifically holder `Daemon`, NOT a standalone `hogman game connect` or `hogman listen`/
-/// `dial` session).
+/// Returns `true` when `<state_dir>/daemon.lock` is actively held by `hogman daemon`.
 ///
 /// Fails closed (returns `false`) when `daemon.lock` is missing, unlocked, unreadable,
 /// or fails symlink/regular-file/UID checks. On non-Unix platforms where mandatory file
 /// locking prevents reading the holder tag of a live lock, returns `true` when the verified
 /// lock file is actively held (`WouldBlock`).
 pub fn is_daemon_running(state_dir: &Path) -> bool {
-    let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(&lock_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return false;
-                }
-            }
-            Err(_) => return false,
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = match opts.open(&lock_path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let Ok(meta) = file.metadata() else {
+    let LockProbeOpen::Open(file) = open_verified_lock_for_probe(state_dir) else {
         return false;
     };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(my_uid) = crate::peer_uid::current_uid() else {
-            return false;
-        };
-        if meta.uid() != my_uid {
-            return false;
-        }
-    }
     match file.try_lock_shared() {
         Ok(()) => {
             let _ = file.unlock();
@@ -330,10 +237,7 @@ pub fn is_daemon_running(state_dir: &Path) -> bool {
             }
             #[cfg(not(unix))]
             {
-                match read_lock_holder(&file) {
-                    Some(holder) => holder == DaemonLockHolder::Daemon,
-                    None => true,
-                }
+                read_lock_holder(&file).is_none_or(|holder| holder == DaemonLockHolder::Daemon)
             }
         }
         Err(std::fs::TryLockError::Error(_)) => false,
@@ -357,6 +261,16 @@ struct RotatingLogWriter {
 }
 
 impl RotatingLogWriter {
+    fn open_active(&mut self) -> io::Result<&mut File> {
+        if self.file.is_none() {
+            let reopened = open_verified_owner_0600_file(&self.path, true, true)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            self.current_size = reopened.metadata()?.len();
+            self.file = Some(reopened);
+        }
+        Ok(self.file.as_mut().expect("opened above"))
+    }
+
     fn write_scrubbed_bytes(&mut self, raw: &[u8]) -> io::Result<()> {
         if raw.is_empty() {
             return Ok(());
@@ -371,39 +285,20 @@ impl RotatingLogWriter {
         if needs_rotate {
             if let Some(mut old_file) = self.file.take() {
                 let _ = old_file.flush();
-                drop(old_file);
             }
-            verify_optional_regular_owner_file(&self.path)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            verify_optional_regular_owner_file(&self.rotated_path)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            for check_path in [&self.path, &self.rotated_path] {
+                verify_optional_regular_owner_file(check_path).map_err(|err| {
+                    io::Error::new(io::ErrorKind::PermissionDenied, err.to_string())
+                })?;
+            }
             match std::fs::rename(&self.path, &self.rotated_path) {
                 Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    // External unlink before rotation threshold: recover cleanly by recreating
-                    // `self.path` with verified owner-only 0600 permissions instead of failing.
-                    self.current_size = 0;
-                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => self.current_size = 0,
                 Err(err) => return Err(err),
             }
-            let fresh = open_verified_owner_0600_file(&self.path, true, true)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            self.current_size = fresh.metadata()?.len();
-            self.file = Some(fresh);
         }
 
-        let file = match self.file.as_mut() {
-            Some(f) => f,
-            None => {
-                let reopened =
-                    open_verified_owner_0600_file(&self.path, true, true).map_err(|err| {
-                        io::Error::new(io::ErrorKind::PermissionDenied, err.to_string())
-                    })?;
-                self.current_size = reopened.metadata()?.len();
-                self.file = Some(reopened);
-                self.file.as_mut().expect("just opened")
-            }
-        };
+        let file = self.open_active()?;
         file.write_all(bytes)?;
         file.flush()?;
         self.current_size = self.current_size.saturating_add(write_len);
@@ -456,7 +351,6 @@ impl RotatingDaemonLog {
     /// Opens `<state_dir>/daemon.log` with the default [`DEFAULT_DAEMON_LOG_MAX_BYTES`] (`5 MiB`)
     /// rotation threshold.
     pub fn open(state_dir: &Path) -> anyhow::Result<Self> {
-        verify_dir_not_symlink(state_dir)?;
         ensure_private_dir(state_dir)?;
         Self::open_with_max_bytes(
             state_dir.join(DAEMON_LOG_FILE_NAME),
@@ -475,9 +369,7 @@ impl RotatingDaemonLog {
             .ok_or_else(|| {
                 anyhow::anyhow!("daemon log path '{}' missing parent", path.display())
             })?;
-        verify_dir_not_symlink(parent)?;
         ensure_private_dir(parent)?;
-        verify_dir_not_symlink(parent)?;
 
         let rotated_path = rotated_log_path(&path);
         verify_optional_regular_owner_file(&rotated_path)?;
@@ -613,147 +505,6 @@ fn rotated_log_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn verify_dir_not_symlink(dir: &Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing symlink directory '{}'", dir.display());
-            }
-            if !meta.file_type().is_dir() {
-                bail!("path '{}' is not a directory", dir.display());
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    bail!("refusing reparse point directory '{}'", dir.display());
-                }
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn verify_optional_regular_owner_file(path: &Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing symlink file '{}'", path.display());
-            }
-            if !meta.file_type().is_file() {
-                bail!("refusing non-regular file '{}'", path.display());
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    bail!("refusing reparse point file '{}'", path.display());
-                }
-                crate::windows_acl::verify_windows_owner_only_dacl(path)?;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let expected_uid =
-                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-                if meta.uid() != expected_uid {
-                    bail!(
-                        "refusing file '{}' owned by UID {} (expected UID {expected_uid})",
-                        path.display(),
-                        meta.uid()
-                    );
-                }
-                let mode = meta.permissions().mode() & 0o7777;
-                if (mode & 0o7177) != 0 {
-                    bail!(
-                        "refusing file '{}' with unsafe mode {:04o} (require 0600)",
-                        path.display(),
-                        mode
-                    );
-                }
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn open_verified_owner_0600_file(path: &Path, create: bool, append: bool) -> anyhow::Result<File> {
-    #[cfg(windows)]
-    let existed_before = match std::fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err.into()),
-    };
-    verify_optional_regular_owner_file(path)?;
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    if append {
-        opts.append(true);
-    } else {
-        opts.write(true);
-    }
-    opts.create(create);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = opts.open(path).with_context(|| {
-        format!(
-            "failed opening owner-only file '{}' with O_NOFOLLOW",
-            path.display()
-        )
-    })?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!("refusing non-regular file '{}'", path.display());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!("refusing reparse point file '{}'", path.display());
-        }
-        if !existed_before {
-            crate::windows_acl::apply_windows_owner_only_dacl(path)?;
-        }
-        crate::windows_acl::verify_windows_owner_only_dacl(path)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if meta.uid() != expected_uid {
-            bail!(
-                "refusing file '{}' owned by UID {} (expected UID {expected_uid})",
-                path.display(),
-                meta.uid()
-            );
-        }
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o7177) != 0 {
-            bail!(
-                "refusing file '{}' with unsafe permissions {:04o} (require 0600)",
-                path.display(),
-                mode
-            );
-        }
-        if mode != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    Ok(file)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,66 +547,16 @@ mod tests {
         drop(guard);
         assert!(!is_daemon_lock_held(&dir));
         let _guard2 = DaemonLockGuard::acquire(&dir).expect("re-acquire after release succeeds");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn standalone_game_lock_blocks_daemon_with_clear_error_and_vice_versa() {
-        let dir = temp_dir("game-lock");
-        assert!(!is_daemon_lock_held(&dir));
-
-        // Order 1: standalone game connect acquires first -> daemon fails closed naming it,
-        // and a second standalone game connect sees WouldBlock (Ok(None)).
-        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&dir)
-            .expect("standalone game lock acquire")
-            .expect("lock should be free");
-        assert!(is_daemon_lock_held(&dir));
-
-        let daemon_err = DaemonLockGuard::acquire(&dir)
-            .expect_err("daemon start must fail closed while standalone game connect holds lock");
-        let err_msg = daemon_err.to_string();
-        #[cfg(unix)]
-        assert!(
-            err_msg.contains("standalone `hogman game connect` session"),
-            "daemon error must name standalone game session, got: {err_msg}"
-        );
-        #[cfg(not(unix))]
-        assert!(
-            err_msg.contains("standalone tunnel session holds the lock"),
-            "non-Unix daemon lock error must mention standalone tunnel session (mandatory LockFileEx blocks holder read), got: {err_msg}"
-        );
-
-        assert!(
-            DaemonLockGuard::try_acquire_for_standalone_game(&dir)
-                .expect("second standalone try_acquire returns Ok(None)")
-                .is_none(),
-            "second standalone game connect must observe WouldBlock"
-        );
-
-        drop(game_guard);
-        assert!(!is_daemon_lock_held(&dir));
-
-        // Order 2: daemon acquires first -> standalone game connect observes Ok(None) (signals
-        // ipc.sock coordination) instead of binding a second endpoint.
-        let daemon_guard = DaemonLockGuard::acquire(&dir).expect("daemon lock acquire after drop");
-        assert!(
-            DaemonLockGuard::try_acquire_for_standalone_game(&dir)
-                .expect("standalone try_acquire while daemon holds lock")
-                .is_none(),
-            "standalone game connect must yield to running daemon"
-        );
-        drop(daemon_guard);
-
-        // Security invariant: symlink daemon.lock returns Err (never Ok(None)).
         #[cfg(unix)]
         {
-            let sym_dir = temp_dir("game-lock-sym");
+            let sym_dir = temp_dir("daemon-lock-sym");
             let victim = sym_dir.join("victim.txt");
             std::fs::write(&victim, b"keep").unwrap();
             std::os::unix::fs::symlink(&victim, sym_dir.join(DAEMON_LOCK_FILE_NAME)).unwrap();
             assert!(
-                DaemonLockGuard::try_acquire_for_standalone_game(&sym_dir).is_err(),
-                "symlink daemon.lock must fail closed with Err, not Ok(None)"
+                DaemonLockGuard::acquire(&sym_dir).is_err(),
+                "symlink daemon.lock must fail closed"
             );
             assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
             let _ = std::fs::remove_dir_all(&sym_dir);
@@ -865,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn fric034_is_daemon_running_distinguishes_daemon_from_standalone_holders() {
+    fn fric034_is_daemon_running_detects_daemon_lock_and_refuses_symlinks() {
         let dir = temp_dir("daemon-running-holder");
         assert!(!is_daemon_running(&dir));
 
@@ -873,26 +574,6 @@ mod tests {
         assert!(is_daemon_running(&dir));
         drop(daemon_guard);
         assert!(!is_daemon_running(&dir));
-
-        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&dir)
-            .expect("acquire standalone game lock")
-            .expect("lock free");
-        #[cfg(unix)]
-        assert!(
-            !is_daemon_running(&dir),
-            "StandaloneGameConnect holder must NOT be reported as running hogman daemon"
-        );
-        drop(game_guard);
-
-        let stream_guard = DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
-            .expect("acquire standalone stream lock")
-            .expect("lock free");
-        #[cfg(unix)]
-        assert!(
-            !is_daemon_running(&dir),
-            "StandaloneStream holder must NOT be reported as running hogman daemon"
-        );
-        drop(stream_guard);
 
         #[cfg(unix)]
         {

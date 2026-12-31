@@ -18,6 +18,7 @@
 
 mod approve;
 mod knock;
+pub mod workflow;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -43,7 +44,7 @@ use crate::registry_client::RegistryClient;
 #[cfg(test)]
 use crate::state::save_door_secret;
 use crate::state::{
-    ClientStore, HotKeychainStore, KeychainStore, PenClientRecord, StoredDoorSecret,
+    ClientStore, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord, StoredDoorSecret,
     delete_door_secret, encode_hybrid_kem_keypair, list_door_index, load_door_secret,
     save_door_secret_for_pen, sweep_expired_door_keys,
 };
@@ -108,13 +109,14 @@ pub fn parse_door_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
 /// `sk_member` for `AddOwnDevice` doors), matching any locally stored `DoorOpenPayload.opener_pubkey`
 /// when available.
 pub fn resolve_door_opener_key(
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> anyhow::Result<Ed25519SecretKey> {
-    let master_seed = load_or_init_master_seed(keychain)?;
+    let master_seed = load_or_init_master_seed(hot)?;
     let sk_member = derive_pen_transport_key(&master_seed, &group_id);
-    let stored_opener = load_door_secret(keychain, door_id)
+    let stored_opener = load_door_secret(hot, door_id)
         .ok()
         .flatten()
         .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
@@ -124,7 +126,7 @@ pub fn resolve_door_opener_key(
     if stored_opener == Some(sk_member.public_key()) {
         return Ok(sk_member);
     }
-    let owner_sk_opt = load_owner_secret_key_opt(keychain, group_id)?;
+    let owner_sk_opt = load_owner_secret_key_opt(owner, group_id)?;
     Ok(match (stored_opener, owner_sk_opt) {
         (Some(op), Some(sk_o)) if sk_o.public_key() == op => sk_o,
         (Some(op), _) if sk_member.public_key() == op => sk_member,
@@ -311,9 +313,11 @@ impl fmt::Debug for OpenedPoboxDoor {
 /// `POBOX_DEFAULT_MAX_DROPS` (`100`) for `JoinPen` and `1` for `AddOwnDevice`. When `Some(n)` is
 /// provided, validates `1..=POBOX_MAX_DROPS_LIMIT` upfront and fails closed if `own_device == true`
 /// with `n != 1`.
+#[allow(clippy::too_many_arguments)]
 pub async fn open_pobox_door(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_or_group_id: &str,
     ttl_secs: i64,
     max_drops: Option<u8>,
@@ -333,15 +337,17 @@ pub async fn open_pobox_door(
         allow_insecure_http,
     )?;
     open_pobox_door_with_client(
-        store, keychain, &client, &rec, ttl_secs, max_drops, own_device,
+        store, hot, owner, &client, &rec, ttl_secs, max_drops, own_device,
     )
     .await
 }
 
 /// Same as [`open_pobox_door`] using an explicit [`RegistryClient`] and [`PenClientRecord`].
+#[allow(clippy::too_many_arguments)]
 pub async fn open_pobox_door_with_client(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     rec: &PenClientRecord,
     ttl_secs: i64,
@@ -357,7 +363,7 @@ pub async fn open_pobox_door_with_client(
 
     // Fail closed BEFORE any network call when bare `hogman open` (`own_device == false`) is
     // invoked on a non-owner device (metadata-only check; never unlocks `HGO1`).
-    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let owner_info = owner.inspect_owner_state(rec.group_id)?;
     let local_pk_owner_hint = store
         .load_pen_authority_log_readonly(&rec.group_id)
         .ok()
@@ -378,7 +384,7 @@ pub async fn open_pobox_door_with_client(
     // Enforce at most one open door per pen on this device. Sweep expired local doors first and
     // verify whether any still-unexpired local door for this pen is still live on the registry.
     let now_check = unix_now_secs();
-    let _ = sweep_expired_door_keys(store, keychain, now_check)?;
+    let _ = sweep_expired_door_keys(store, hot, now_check)?;
     let target_gid_hex = rec.group_id.to_hex();
     for entry in list_door_index(store)? {
         if entry.group_id_hex != target_gid_hex || entry.expires_at_unix <= now_check {
@@ -394,7 +400,7 @@ pub async fn open_pobox_door_with_client(
         match client.pobox_get_door_payload(&existing_id).await {
             Ok(None) => {
                 // Already closed or expired remotely — clean up stale local secret and allow open.
-                let _ = delete_door_secret(store, keychain, &existing_id);
+                let _ = delete_door_secret(store, hot, &existing_id);
             }
             Ok(Some(_)) => {
                 bail!(
@@ -415,10 +421,10 @@ pub async fn open_pobox_door_with_client(
         }
     }
 
-    let master_seed = load_or_init_master_seed(keychain)?;
+    let master_seed = load_or_init_master_seed(hot)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     let owner_sk_opt = if !own_device && maybe_active_owner {
-        load_owner_secret_key_opt(keychain, rec.group_id)?
+        load_owner_secret_key_opt(owner, rec.group_id)?
     } else {
         None
     };
@@ -440,9 +446,8 @@ pub async fn open_pobox_door_with_client(
         );
     }
 
-    if load_verified_pen_gmk(keychain, &state).is_err() {
-        let _ =
-            load_or_unwrap_verified_pen_gmk(store, keychain, client, &sk_transport, &state).await;
+    if load_verified_pen_gmk(hot, &state).is_err() {
+        let _ = load_or_unwrap_verified_pen_gmk(store, hot, client, &sk_transport, &state).await;
     }
 
     let is_active_owner = owner_info.active_pk_owner == Some(state.pk_owner());
@@ -454,7 +459,7 @@ pub async fn open_pobox_door_with_client(
     } else {
         match owner_sk_opt {
             Some(sk) => Some(sk),
-            None if is_active_owner => load_owner_secret_key_opt(keychain, rec.group_id)?,
+            None if is_active_owner => load_owner_secret_key_opt(owner, rec.group_id)?,
             None => None,
         }
     };
@@ -499,8 +504,7 @@ pub async fn open_pobox_door_with_client(
         }
     };
 
-    let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(client), &opener_sk).await?;
+    let hydrated = load_or_hydrate_directory(store, hot, &state, Some(client), &opener_sk).await?;
 
     // Non-owner AddOwnDevice doors must verify `owner_ek` so `hogman approve` can seal to `pobox/owner`.
     // Owner-opened AddOwnDevice doors approve directly on this device without `pobox/owner` sealing.
@@ -568,13 +572,13 @@ pub async fn open_pobox_door_with_client(
         expires_at_unix,
         door_open_payload_cbor,
     };
-    save_door_secret_for_pen(store, keychain, &stored)?;
+    save_door_secret_for_pen(store, hot, &stored)?;
 
     if let Err(err) = client
         .pobox_open_door(&opener_sk, &rec.group_id, &payload)
         .await
     {
-        let _ = delete_door_secret(store, keychain, &door_id);
+        let _ = delete_door_secret(store, hot, &door_id);
         return Err(err.into());
     }
 
@@ -598,11 +602,11 @@ pub async fn open_pobox_door_with_client(
 /// `pobox_doors.json` or logs secret material.
 pub fn reconstruct_persisted_door(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
     group_id: GroupId,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> anyhow::Result<Option<OpenedPoboxDoor>> {
-    let Some(stored) = load_door_secret(keychain, door_id)? else {
+    let Some(stored) = load_door_secret(hot, door_id)? else {
         return Ok(None);
     };
     if stored.group_id != group_id || stored.door_id != *door_id {
@@ -639,14 +643,14 @@ pub fn reconstruct_persisted_door(
 /// door secret.
 pub async fn close_pobox_door(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
     client: &RegistryClient,
     sk_opener: &Ed25519SecretKey,
     group_id: &GroupId,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> anyhow::Result<bool> {
     let remote_res = client.pobox_close_door(sk_opener, group_id, door_id).await;
-    delete_door_secret(store, keychain, door_id)?;
+    delete_door_secret(store, hot, door_id)?;
     Ok(remote_res?)
 }
 

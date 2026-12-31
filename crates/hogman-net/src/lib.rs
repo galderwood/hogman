@@ -1,7 +1,7 @@
-//! Transport abstraction layer over `iroh` and `noq` for Hogman V2:
-//! lazy per-active-pen `iroh::Endpoint` lifecycle, authenticated loopback
-//! `CONNECT`-only corporate proxy forwarder, authoritative relay-URL sync,
-//! and dedicated `ALPN_GAME` direct-only barrier + 6-byte UDP framer.
+//! Transport layer over `iroh` and `noq` for Hogman V2:
+//! lazy per-active-pen `iroh::Endpoint` lifecycle, relay preflight diagnostics,
+//! authoritative relay-URL sync, generic direct-only path barrier, and unified
+//! `ALPN_STREAM` TCP + 6-byte framed UDP transport.
 
 #![forbid(unsafe_code)]
 
@@ -11,15 +11,13 @@ use thiserror::Error;
 use url::Url;
 
 pub mod cert_status;
+pub mod direct;
 pub mod endpoint;
-pub mod game;
 pub mod preamble;
-pub mod proxy;
-pub mod send;
 pub mod stream;
+pub mod stream_http;
 pub mod target_validation;
 pub mod transport;
-pub mod webhook_validation;
 
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
@@ -27,7 +25,7 @@ pub use cert_status::{
     ShareCertStatus, compute_retry_wait_minutes, default_cert_status_path,
     sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
-pub use hogman_dag::{ALPN_GAME, ALPN_SEND, ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
+pub use hogman_dag::{ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
 pub use stream::validate_stream_service_slug;
 #[cfg(unix)]
 pub use target_validation::SENSITIVE_SYSTEM_DIRS;
@@ -40,9 +38,6 @@ pub use target_validation::{
     validate_game_port, validate_game_target, validate_resolved_addrs, validate_target_ip,
     validate_upstream_hostname, validate_upstream_ip, validate_web_target,
     validate_windows_folder_path_policy_str,
-};
-pub use webhook_validation::{
-    validate_public_webhook_ip, validate_resolved_public_webhook_addrs, validate_webhook_url,
 };
 
 /// Crate semantic version.
@@ -104,14 +99,8 @@ pub enum NetError {
     )]
     HandshakeTimeout,
 
-    #[error("peer is not accepting file transfers right now (ALPN_SEND disabled or refused)")]
-    SendDisabledByPeer,
-
     #[error("relay policy rejected configuration: {0}")]
     RelayPolicy(String),
-
-    #[error("proxy forwarder error: {0}")]
-    Proxy(String),
 
     #[error("endpoint error: {0}")]
     Endpoint(String),

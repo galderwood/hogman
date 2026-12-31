@@ -1,11 +1,11 @@
-//! Strictly local-only configuration for `hogman-hostd` and sealed sidecars.
+//! Strictly local-only configuration for embedded `hogman-hostd`.
 //!
 //! Security invariant (V2 Blueprint Section 4.3.3):
 //! - All upstream targets (`http://`, `https://`, `unix://`, static folder path,
 //!   and `tcp:`/`udp:`/`tcp+udp:` game ports) live exclusively in local `hostd`
 //!   configuration and are NEVER read from or mutated by remote Layer-0/1 logs.
 //! - Every share FQDN is validated against the V2 flattened single-label grammar
-//!   (`<share>--<pen>.<pen-apex>`) and bound strictly to `ShareScope::RootPen`.
+//!   (`<share>--<pen>.<pen-apex>`).
 
 pub mod cert_status;
 mod hostd;
@@ -31,26 +31,23 @@ pub use hostd::{
     DEFAULT_HTTP_HEADER_TIMEOUT, DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER,
     DEFAULT_TLS_HANDSHAKE_TIMEOUT, HostdConfig, MAX_ACME_PROPAGATION_DELAY_MS,
     MAX_ACME_RENEWAL_CHECK_INTERVAL_SECS, MIN_ACME_RENEWAL_CHECK_INTERVAL_SECS,
-    RegistryWatchConfig,
 };
 #[cfg(unix)]
 pub use secret_io::current_effective_uid;
 pub use secret_io::{
-    MAX_ACME_CUSTOM_ROOT_PEM_BYTES, MAX_HOSTD_CONFIG_FILE_BYTES, MAX_HOSTD_KEY_FILE_BYTES,
-    is_loopback_control_plane_host, read_private_secret_file, read_validated_pem_file,
+    MAX_ACME_CUSTOM_ROOT_PEM_BYTES, is_loopback_control_plane_host, read_validated_pem_file,
     validate_control_plane_url,
 };
 pub use crate::acl::AllowedPeers;
+pub use hogman_dag::StreamProto;
 pub use share::{
-    GAME_PORT_DENYLIST, GAME_PORT_MIN, GameProtocol, ShareConfig, ShareScope, UpstreamTarget,
-    is_denied_game_port, parse_spki_sha256_pin, validate_upstream_target,
+    GAME_PORT_DENYLIST, GAME_PORT_MIN, ShareConfig, UpstreamTarget, is_denied_game_port,
+    parse_spki_sha256_pin, validate_upstream_target,
 };
 pub use shares_file::{
-    HOSTD_RUNTIME_MODE_FILE_VERSION, HostdRuntimeModeFile, LOCAL_SHARES_FILE_VERSION,
-    LocalShareKind, LocalShareSpec, LocalSharesFile, MAX_HOSTD_PID_FILE_BYTES,
-    MAX_HOSTD_RUNTIME_MODE_FILE_BYTES, MAX_LOCAL_SHARES_FILE_BYTES, PidFileGuard, pid_lock_path,
-    pid_mode_path, read_pid_file, read_strict_owner_file, read_strict_owner_file_optional,
-    write_pid_file, write_pid_file_with_mode, write_strict_owner_file,
+    LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
+    MAX_LOCAL_SHARES_FILE_BYTES, read_strict_owner_file, read_strict_owner_file_optional,
+    write_strict_owner_file,
 };
 pub use streams_file::{
     LOCAL_STREAMS_FILE_VERSION, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile,

@@ -1,6 +1,6 @@
 //! Comprehensive unit & integration tests for declarative `hogman.toml` (`hogman apply` /
-//! `hogman export`), `ValidatePenConfig` / `ReloadPenConfig`, standalone `hogman-hostd`
-//! runtime mode file gates (`#6211`), widened elevation gates (`#6204` Q2), `seq+2` rollback,
+//! `hogman export`), `ValidatePenConfig` / `ReloadPenConfig`,
+//! widened elevation gates (`#6204` Q2), `seq+2` rollback,
 //! multi-pen stop-and-report, Windows Phase 0 fail-closed rules, and `#5608` `sk_owner` isolation.
 
 use std::collections::BTreeMap;
@@ -12,30 +12,21 @@ use hogman_dag::{
     PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
     derive_pen_transport_key, encrypt_directory, sign_device_pop, wrap_gmk,
 };
-#[cfg(unix)]
-use hogman_hostd::config::{HostdRuntimeModeFile, pid_mode_path, write_pid_file_with_mode};
-use hogman_hostd::config::{
-    HostdConfig, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile, ShareConfig, ShareScope,
-    UpstreamTarget,
-};
-use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
-use hogman_hostd::ssrf::UpstreamPolicy;
+use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile};
 use url::Url;
 
 use crate::cli::{Cli, Commands};
 #[cfg(unix)]
 use crate::daemon::LocalConnectSpec;
 use crate::mock_registry::MockRegistry;
-#[cfg(unix)]
-use crate::ops::default_hostd_pid_path;
 use crate::ops::{
     default_shares_file_path, default_streams_file_path, load_local_shares_file_optional,
     load_or_init_master_seed, store_device_hybrid_kem, store_pen_gmk,
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, open_device_keychains,
-    open_hot_keychain,
+    ClientStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
+    open_hot_keychain, open_owner_vault,
 };
 
 use super::apply::{
@@ -108,12 +99,10 @@ impl ApplyPromptIo for MockPromptIo {
 
 struct ManifestTestPen {
     group_id: hogman_dag::GroupId,
-    owner_sk: Ed25519SecretKey,
     local_dev_pk: Ed25519PublicKey,
     peer_alice_pk: Ed25519PublicKey,
     peer_bob_pk: Ed25519PublicKey,
     revoked_pk: Ed25519PublicKey,
-    state: AuthorityState,
 }
 
 struct ManifestFixture {
@@ -147,16 +136,17 @@ impl ManifestFixture {
 
     async fn add_pen(&mut self, pen_slug: &str, local_is_host: bool) -> &ManifestTestPen {
         let mut store = ClientStore::open(self.state_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&self.state_dir).unwrap();
+        let keychain = open_hot_keychain(&self.state_dir).unwrap();
+        let owner = open_owner_vault(&self.state_dir).unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &owner_sk.public_key(),
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(group_id),
+        owner
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(group_id),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 owner_sk.as_bytes(),
             )
@@ -425,12 +415,10 @@ impl ManifestFixture {
             pen_slug.to_owned(),
             ManifestTestPen {
                 group_id,
-                owner_sk,
                 local_dev_pk,
                 peer_alice_pk: alice_pk,
                 peer_bob_pk: bob_pk,
                 revoked_pk,
-                state,
             },
         );
         self.pens.get(pen_slug).unwrap()
@@ -511,7 +499,7 @@ bogus_key = 1
         .is_err(),
         "unknown share key must fail closed"
     );
-    // Explicit v0.2.14 migration hints (no bare serde `unknown field`!)
+    // Removed/unknown keys fail closed via `#[serde(deny_unknown_fields)]`.
     let dials_err = parse_manifest_bytes(
         br#"version = 1
 [pens.homelab.dials.pg]
@@ -522,8 +510,8 @@ bind = "127.0.0.1:15432"
     .unwrap_err()
     .to_string();
     assert!(
-        dials_err.contains("connects"),
-        "expected dials -> connects migration hint, got: {dials_err}"
+        dials_err.contains("unknown field"),
+        "expected deny_unknown_fields rejection for dials, got: {dials_err}"
     );
     let kind_err = parse_manifest_bytes(
         br#"version = 1
@@ -535,8 +523,8 @@ target = "http://127.0.0.1:8080"
     .unwrap_err()
     .to_string();
     assert!(
-        kind_err.contains("'kind' was removed"),
-        "expected kind migration hint, got: {kind_err}"
+        kind_err.contains("unknown field"),
+        "expected deny_unknown_fields rejection for kind, got: {kind_err}"
     );
     let allow_peers_err = parse_manifest_bytes(
         br#"version = 1
@@ -548,8 +536,8 @@ allow_peers = ["@alice/laptop"]
     .unwrap_err()
     .to_string();
     assert!(
-        allow_peers_err.contains("renamed to 'allow'"),
-        "expected allow_peers migration hint, got: {allow_peers_err}"
+        allow_peers_err.contains("unknown field"),
+        "expected deny_unknown_fields rejection for allow_peers, got: {allow_peers_err}"
     );
 
     // 4. Absolute path validator emits exact actionable error message.
@@ -580,13 +568,10 @@ allow_peers = ["@alice/laptop"]
 
 #[test]
 fn windows_phase0_platform_constraints_fail_closed_for_listeners_dials_folders_and_unix_shares() {
-    // Web, folder shares, accept_incoming_sends, loopback TCP/UDP listeners, and loopback TCP
+    // Web, folder shares, loopback TCP/UDP listeners, and loopback TCP
     // connects are all permitted on Windows (`I-156`).
     let supported_windows = parse_manifest_bytes(
         br#"version = 1
-[pens.homelab]
-accept_incoming_sends = true
-
 [pens.homelab.shares.app]
 target = "http://127.0.0.1:8080"
 direct_only = true
@@ -611,7 +596,7 @@ bind = "127.0.0.1:15432"
     )
     .unwrap();
     validate_platform_constraints(&supported_windows, &["homelab".to_owned()], true).expect(
-        "web, folder, accept_incoming_sends, TCP/UDP listeners, and TCP connects must be permitted on Windows",
+        "web, folder, TCP/UDP listeners, and TCP connects must be permitted on Windows",
     );
 
     // Unix-socket listener targets (`/path.sock`) MUST remain rejected on Windows.
@@ -1309,23 +1294,8 @@ target = "http://127.0.0.1:8082"
 "#,
     );
 
-    // Note: beta fails during Phase 0 online sync if !offline, so use --offline? No, we want
-    // Phase 0 to succeed on all 3 pens and beta to fail during Phase 1/2/3!
-    // Restore beta's registry URL to live MockRegistry, and instead inject a Phase 3 failure?
-    // Even cleaner: restore beta's URL and corrupt beta's `shares.json` path into a directory
-    // AFTER Phase 0? No, easiest deterministic way is: give `alpha` a real change, make `beta`
-    // have a live `hostd.pid` + `sealed_sidecar = false` on Unix (wait: cross-platform!).
-    // Cross-platform way: keep `alpha`, `beta`, `gamma` all valid in Phase 0, and put a live
-    // MockRegistry on `alpha` and `gamma` while giving `beta` a valid cached authority log in
-    // `--offline` mode? Even simpler: use `fail_phase3_after_publish_for_test`!
-    // If `alpha` is already unchanged and `beta` is changed, `alpha` is Unchanged, `beta` Failed,
-    // `gamma` Skipped — OR pre-apply `alpha`? Wait: we want `alpha` Applied (already live), `beta`
-    // Failed, `gamma` Skipped! Let's restore beta's URL, apply `alpha` + `beta` + `gamma` where
-    // `beta`'s `registry_url` points to a separate stopped MockRegistry... no, Phase 0 syncs online.
-    // Let's test BOTH:
-    //   1) `alpha` unchanged, `beta` fails Phase 3 -> `gamma` skipped (all platforms!)
-    //   2) On Unix, `alpha` applies cleanly, `beta` has standalone hostd SIGHUP (returns Failed),
-    //      `gamma` is Skipped AND status table explicitly names `alpha` as already live!
+    // Restore beta's URL and inject a deterministic Phase 3 failure on the first pen (`alpha`)
+    // to verify stop-and-report skips remaining pens (`beta`, `gamma`) cross-platform.
     {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
         let mut rec = store.get_pen(&beta_gid).unwrap().clone();
@@ -1333,13 +1303,11 @@ target = "http://127.0.0.1:8082"
         store.upsert_pen(rec).unwrap();
     }
 
-    // Apply alpha first so alpha is already live when testing cross-platform skip, then test
-    // full Applied -> Failed -> Skipped on Unix using standalone hostd on beta.
     let rep_all_fail_first = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(path.clone()),
+            file: Some(path),
             yes: true,
             allow_insecure_http: true,
             fail_phase3_after_publish_for_test: Some("boom".to_owned()),
@@ -1356,203 +1324,18 @@ target = "http://127.0.0.1:8082"
     assert_eq!(rep_all_fail_first.outcomes[1].status, ApplyPenStatus::Skipped);
     assert_eq!(rep_all_fail_first.outcomes[2].pen_slug, "gamma");
     assert_eq!(rep_all_fail_first.outcomes[2].status, ApplyPenStatus::Skipped);
-
-    #[cfg(unix)]
-    {
-        let beta_pid = default_hostd_pid_path(&default_shares_file_path(&fx.state_dir, &beta_gid));
-        let _beta_guard = write_pid_file_with_mode(&beta_pid, false).unwrap();
-
-        let rep = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(path),
-                yes: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .unwrap();
-        assert!(rep.has_failure());
-        assert_eq!(rep.outcomes[0].pen_slug, "alpha");
-        assert_eq!(rep.outcomes[0].status, ApplyPenStatus::Applied);
-        assert_eq!(rep.outcomes[1].pen_slug, "beta");
-        assert_eq!(rep.outcomes[1].status, ApplyPenStatus::Failed);
-        assert!(
-            !rep.outcomes[1].message.starts_with("applied"),
-            "standalone SIGHUP MUST NEVER claim applied: {}",
-            rep.outcomes[1].message
-        );
-        assert!(
-            rep.outcomes[1].message.contains("reload result unknown"),
-            "standalone SIGHUP must state reload result unknown: {}",
-            rep.outcomes[1].message
-        );
-        assert_eq!(rep.outcomes[2].pen_slug, "gamma");
-        assert_eq!(rep.outcomes[2].status, ApplyPenStatus::Skipped);
-
-        let table = rep.format_status_table();
-        assert!(
-            table.contains("already live: alpha"),
-            "status table must explicitly name already-live pens:\n{table}"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn standalone_hostd_mode_file_gates_shares_listeners_and_allows_dials_only() {
-    let mut fx = ManifestFixture::start().await;
-    let pen = fx.add_pen("homelab", true).await;
-    let gid = pen.group_id;
-    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
-    let mut io = MockPromptIo::non_tty();
-
-    let pid_path = default_hostd_pid_path(&default_shares_file_path(&fx.state_dir, &gid));
-    let mode_path = pid_mode_path(&pid_path);
-
-    // Case 1: Live standalone hostd with MISSING `<pid_file>.mode.json`:
-    //   - Rejects shares/listeners BEFORE Phase 2 publish (local_host_shares_seq stays 0!)
-    //   - Permits dials-only change cleanly!
-    {
-        let _guard = write_pid_file_with_mode(&pid_path, false).unwrap();
-        std::fs::remove_file(&mode_path).unwrap();
-
-        let share_manifest = fx.write_manifest(
-            "share.toml",
-            r#"version = 1
-[pens.homelab.shares.app]
-target = "http://127.0.0.1:8080"
-"#,
-        );
-        let err = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(share_manifest),
-                yes: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("mode file"),
-            "missing mode file must fail closed on shares: {err}"
-        );
-        assert_eq!(
-            ClientStore::open_readonly(fx.state_dir.clone())
-                .unwrap()
-                .get_pen(&gid)
-                .unwrap()
-                .local_host_shares_seq,
-            0,
-            "must fail BEFORE Phase 2 registry publish"
-        );
-
-        let dial_only = fx.write_manifest(
-            "dial_only.toml",
-            r#"version = 1
-[pens.homelab.connects.pgdb]
-service = "postgres"
-peer = "@alice/laptop"
-bind = "127.0.0.1:15432"
-"#,
-        );
-        // Dials-only passes Phase 0 validation cleanly even when mode file is missing!
-        let dry = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(dial_only),
-                dry_run: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .expect("dials-only change must still be allowed when mode file is missing");
-        assert!(dry.plan.has_any_change());
-    }
-
-    // Case 2: Live standalone hostd with `sealed_sidecar: true` in `<pid_file>.mode.json`
-    // (even though there is NO `hostd.json` on disk!):
-    //   - Rejects web/folder/game shares AND TCP listeners BEFORE Phase 2 publish!
-    //   - `hogman export` fails closed per D-56!
-    {
-        let _guard = write_pid_file_with_mode(&pid_path, true).unwrap();
-        let loaded = HostdRuntimeModeFile::load_from_file(&mode_path).unwrap();
-        assert!(loaded.sealed_sidecar);
-
-        let web_manifest = fx.write_manifest(
-            "sealed_web.toml",
-            r#"version = 1
-[pens.homelab.shares.app]
-target = "http://127.0.0.1:8080"
-"#,
-        );
-        let err_web = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(web_manifest),
-                yes: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .unwrap_err();
-        assert!(err_web.to_string().contains("sealed_sidecar = true"));
-
-        let tcp_listener = fx.write_manifest(
-            "sealed_tcp.toml",
-            r#"version = 1
-[pens.homelab.listeners.rpc]
-target = "127.0.0.1:18080"
-allow = ["@alice/laptop"]
-"#,
-        );
-        let err_tcp = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(tcp_listener),
-                yes: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .unwrap_err();
-        assert!(err_tcp.to_string().contains("sealed_sidecar = true"));
-
-        let exp_err = export_manifest(&fx.state_dir, &ExportOptions::default()).unwrap_err();
-        assert!(
-            exp_err.to_string().contains("sealed_sidecar"),
-            "export must fail closed when standalone hostd is in sealed_sidecar mode: {exp_err}"
-        );
-    }
 }
 
 #[tokio::test]
-async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_and_revoked_peers() {
+async fn export_d56_handles_ambiguous_and_revoked_peers() {
     let mut fx = ManifestFixture::start().await;
     let pen = fx.add_pen("homelab", true).await;
     let gid = pen.group_id;
     let alice_pk = pen.peer_alice_pk;
     let revoked_pk = pen.revoked_pk;
-    let owner_pk = pen.owner_sk.public_key();
 
-    // 1. Ambiguous `@alice/laptop` (bob renamed to duplicate alice/laptop) -> falls back to 64-hex!
-    //    Revoked peer -> falls back to 64-hex + emits sanitized stderr warning!
+    // Ambiguous `@alice/laptop` (bob renamed to duplicate alice/laptop) -> falls back to 64-hex!
+    // Revoked peer -> falls back to 64-hex + emits sanitized stderr warning!
     let streams_path = default_streams_file_path(&fx.state_dir, &gid);
     let streams_file = LocalStreamsFile::new(vec![LocalStreamSpec::tcp(
         "rpc",
@@ -1596,61 +1379,6 @@ async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_
         "warning should include 12-hex prefix of revoked peer: {:?}",
         exp.warnings
     );
-
-    // 2. D-56 truthfulness: inline UnixSocket share in `<pen_dir>/hostd.json` causes export to fail closed!
-    let hostd_json_path = fx
-        .state_dir
-        .join("pens")
-        .join(gid.to_hex())
-        .join("hostd.json");
-    let cfg = HostdConfig {
-        group_id: gid,
-        pen_apex: "pens.example".to_owned(),
-        host_secret_key_hex: hex::encode([0x44u8; 32]),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(fx.pens["homelab"].state.genesis_hash()),
-        pinned_pk_owner: Some(owner_pk),
-        min_owner_epoch: 1,
-        allowed_relay_urls: vec![Url::parse("https://relay.example.net").unwrap()],
-        allow_relay_disabled: false,
-        allow_insecure_http: false,
-        bind_addrs: Vec::new(),
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: vec![ShareConfig {
-            fqdn: "sock--homelab.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
-            target: UpstreamTarget::UnixSocket {
-                path: PathBuf::from("/run/hogman-in/app.sock"),
-                access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
-            },
-            direct_only: false,
-        }],
-        config_path: None,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        max_streams_per_peer: 8,
-        max_requests_per_share: 64,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-    };
-    cfg.save_to_file(&hostd_json_path).unwrap();
-
-    let exp_err = export_manifest(&fx.state_dir, &ExportOptions::default()).unwrap_err();
-    assert!(
-        exp_err.to_string().contains("inline shares"),
-        "export MUST fail closed on inline hostd.json shares: {exp_err}"
-    );
 }
 
 #[cfg(unix)]
@@ -1685,9 +1413,9 @@ async fn live_daemon_validate_pen_config_blocks_ephemeral_and_rt5_collisions_and
     let eph_req = DaemonIpcRequest::StreamListen {
         group_id_hex: gid.to_hex(),
         service: "ephem".to_owned(),
-        target_tcp: Some("127.0.0.1:18100".parse().unwrap()),
+        target_addr: Some("127.0.0.1:18100".parse().unwrap()),
         target_unix: None,
-        proto: crate::daemon::GameProtocolIpc::Tcp,
+        proto: hogman_dag::StreamProto::Tcp,
         allow_all: false,
         allowed_peer_ids_hex: vec![alice_pk.to_hex()],
         direct_only: true,
@@ -2014,7 +1742,7 @@ target = "http://127.0.0.1:8080"
     #[cfg(unix)]
     assert_eq!(
         rep1.outcomes[0].message,
-        "saved; no running hogman daemon or discoverable hogman-hostd found — nothing has reloaded these changes yet"
+        "saved; no running hogman daemon found — nothing has reloaded these changes yet"
     );
 
     let shares_disk =
@@ -2100,94 +1828,6 @@ target = "http://192.168.1.40:8080"
             "expected migration hint naming {bad_key:?}, got: {err}"
         );
     }
-}
-
-#[tokio::test]
-async fn manifest_accept_incoming_sends_round_trip_and_owner_vault_elevation_gate() {
-    let mut fx = ManifestFixture::start().await;
-    let pen = fx.add_pen("homelab", false).await;
-    let gid = pen.group_id;
-    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
-
-    // 1. Mark local device as holding an HGO1 owner vault for this pen.
-    let keys_dir = fx.state_dir.join("keys");
-    std::fs::create_dir_all(&keys_dir).unwrap();
-    std::fs::write(
-        keys_dir.join(format!("owner-vault-{}.key", gid.to_hex())),
-        b"HGO1sealed-test",
-    )
-    .unwrap();
-
-    // 2. Enabling `accept_incoming_sends = true` non-interactively without `--allow-unsafe`
-    //    MUST fail closed on all platforms (elevation gate)!
-    let enable_toml = fx.write_manifest(
-        "send_enable.toml",
-        "version = 1\n[pens.homelab]\naccept_incoming_sends = true\n",
-    );
-    let mut io = MockPromptIo::non_tty();
-    let err = apply_manifest_with_io(
-        &fx.state_dir,
-        &keychain,
-        &ApplyOptions {
-            file: Some(enable_toml.clone()),
-            yes: true,
-            allow_unsafe: false,
-            offline: true,
-            allow_insecure_http: true,
-            ..Default::default()
-        },
-        &mut io,
-    )
-    .await
-    .expect_err("accept_incoming_sends false->true must fail closed");
-    assert!(
-        err.to_string().contains("accept_incoming_sends"),
-        "expected accept_incoming_sends error, got: {err}"
-    );
-
-    // 3. With `--yes --allow-unsafe`, apply succeeds on BOTH Unix and Windows even on a non-host
-    //    device (`is_host = false`) and round-trips cleanly through `hogman export`!
-    let report = apply_manifest_with_io(
-        &fx.state_dir,
-        &keychain,
-        &ApplyOptions {
-            file: Some(enable_toml),
-            yes: true,
-            allow_unsafe: true,
-            offline: true,
-            allow_insecure_http: true,
-            ..Default::default()
-        },
-        &mut io,
-    )
-    .await
-    .expect("apply accept_incoming_sends with --allow-unsafe");
-    assert!(!report.has_failure());
-
-    let store = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
-    assert!(store.get_pen(&gid).unwrap().accept_incoming_sends);
-
-    let exported = export_manifest(
-        &fx.state_dir,
-        &ExportOptions {
-            pen: Some("homelab".to_owned()),
-            out_file: None,
-        },
-    )
-    .expect("export accept_incoming_sends");
-    assert!(
-        exported.toml.contains("accept_incoming_sends = true"),
-        "exported TOML must include accept_incoming_sends = true:\n{}",
-        exported.toml
-    );
-
-    // 4. Windows platform constraint gate permits `accept_incoming_sends = true` (`I-156`).
-    crate::manifest::validate::validate_platform_constraints(
-        &exported.manifest,
-        &["homelab".to_owned()],
-        true,
-    )
-    .expect("Windows manifest validation must permit accept_incoming_sends = true");
 }
 
 #[tokio::test]
@@ -2309,4 +1949,42 @@ target = "http://127.0.0.1:9090"
     assert_eq!(pen_v2["listeners"][0]["name"], "api");
     assert_eq!(pen_v2["connects"][0]["action"], "remove");
     assert_eq!(pen_v2["connects"][0]["name"], "remote-db");
+}
+
+#[test]
+fn compute_recipes_doc_toml_snippets_parse_cleanly_under_locked_schema() {
+    let doc = include_str!("../../../../docs/compute-recipes.md");
+    let mut in_toml = false;
+    let mut buf = String::new();
+    let mut checked = 0usize;
+
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if !in_toml && trimmed == "```toml" {
+            in_toml = true;
+            buf.clear();
+            continue;
+        }
+        if in_toml && trimmed == "```" {
+            in_toml = false;
+            checked += 1;
+            let parsed = super::schema::parse_manifest_bytes(buf.as_bytes()).unwrap_or_else(|err| {
+                panic!("docs/compute-recipes.md TOML snippet #{checked} failed locked schema:\n{buf}\nerr: {err:#}")
+            });
+            assert_eq!(parsed.version, super::MANIFEST_VERSION);
+            assert!(
+                !parsed.pens.is_empty(),
+                "docs/compute-recipes.md TOML snippet #{checked} must declare a pen"
+            );
+            continue;
+        }
+        if in_toml {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert!(
+        checked >= 10,
+        "expected >= 10 TOML snippets in docs/compute-recipes.md, checked {checked}"
+    );
 }

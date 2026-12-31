@@ -21,8 +21,8 @@ use super::websocket::{
 use crate::acl::SessionCancellationGuard;
 use crate::folder::{HostdBody, empty_body};
 use crate::ssrf::{
-    IdentityScope, UpstreamPolicy, inject_trusted_forwarded_headers,
-    resolve_and_dial_tcp_with_guard, sanitize_and_inject_identity_headers,
+    UpstreamPolicy, inject_trusted_forwarded_headers, resolve_and_dial_tcp_with_guard,
+    sanitize_and_inject_identity_headers,
 };
 use crate::{HostdError, Result};
 
@@ -74,7 +74,6 @@ impl HttpProxyServer {
         sanitize_and_inject_identity_headers(
             &mut upstream_headers,
             &session_guard.peer(),
-            IdentityScope::from(route.scope),
             &route.fqdn,
             route.inject_identity_headers,
             peer_identity.as_ref(),
@@ -425,7 +424,7 @@ impl HttpProxyServer {
                 {
                     let unix = tokio::time::timeout(
                         self.config.upstream_dial_timeout,
-                        crate::sidecar::connect_verified_unix_socket(
+                        crate::unix_sock::connect_verified_unix_socket(
                             path,
                             *access_mode,
                             peer_cred_policy,

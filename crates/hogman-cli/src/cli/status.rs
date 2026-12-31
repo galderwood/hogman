@@ -265,17 +265,12 @@ fn count_server_stream_services_local(
         .map_or(0, |entries| {
             entries
                 .iter()
-                .filter(|e| {
-                    matches!(
-                        e.kind,
-                        hogman_dag::HostShareKind::Stream | hogman_dag::HostShareKind::Game
-                    ) && e.validate().is_ok()
-                })
+                .filter(|e| e.kind == hogman_dag::HostShareKind::Stream && e.validate().is_ok())
                 .count()
         })
 }
 
-/// Collects strictly read-only Web/Folder/Game [`ShareStatusView`] entries for one pen
+/// Collects strictly read-only Web/Folder [`ShareStatusView`] entries for one pen
 /// (`resolve_effective_pen_shares` excluding `HostShareKind::Stream`, plus active non-orphaned
 /// `DirectorySnapshot.shares` with `grant_active: false`), never exposing `grant_id` or 64-hex
 /// `host_pubkey` (`#4665` §5, `#6101`).
@@ -314,7 +309,6 @@ pub(crate) fn collect_pen_shares_readonly(
             let (kind_str, url) = match route.kind {
                 HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
                 HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Game => ("game", None),
                 HostShareKind::Stream => continue,
             };
             let (host_device_name, host_handle) = lookup_host_identity(&route.host_pubkey);
@@ -379,7 +373,6 @@ pub(crate) fn collect_pen_shares_readonly(
             let (kind_str, url) = match kind {
                 HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
                 HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Game => ("game", None),
                 HostShareKind::Stream => continue,
             };
             let (host_device_name, host_handle) = lookup_host_identity(&def.host_pubkey);
@@ -717,7 +710,7 @@ fn build_pen_status_view(
                 ));
             }
         }
-        for exp in crate::daemon::collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix) {
+        for exp in crate::ops::collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix) {
             let host_fp = crate::ops::format_device_fingerprint(&exp.host_pubkey);
             let scope = sanitize_cli_display(&exp.scope_label);
             let status_desc = if exp.remaining_secs <= 0 {
@@ -727,7 +720,7 @@ fn build_pen_status_view(
                 format!("expires in <= {days}d")
             };
             if is_sealed_active_owner
-                && exp.remaining_secs < crate::daemon::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
+                && exp.remaining_secs < crate::ops::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
             {
                 cert_grant_fail = true;
                 errors.push(format!(
@@ -735,17 +728,8 @@ fn build_pen_status_view(
                 ));
             } else {
                 cert_grant_warn = true;
-                let action = if is_sealed_active_owner {
-                    format!(
-                        "owner vault is password-sealed (unattended renewal disabled); run `hogman grant renew --pen {safe_slug}`"
-                    )
-                } else {
-                    format!(
-                        "ensure `hogman daemon` is running on the owner device or run `hogman grant renew --pen {safe_slug}`"
-                    )
-                };
                 warnings.push(format!(
-                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — {action}"
+                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — run `hogman grant renew --pen {safe_slug}`"
                 ));
             }
         }
@@ -1255,7 +1239,10 @@ mod tests {
     };
     use url::Url;
 
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains};
+    use crate::state::{
+        HotKeySlot, HotKeychainStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore,
+        open_hot_keychain, open_owner_vault,
+    };
 
     struct TempDirGuard(PathBuf);
 
@@ -1326,7 +1313,8 @@ mod tests {
         let work = TempDirGuard::new("secrets");
         let state_dir = work.path().join("state");
         let mut store = ClientStore::open(state_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&state_dir).unwrap();
+        let hot = open_hot_keychain(&state_dir).unwrap();
+        let owner = open_owner_vault(&state_dir).unwrap();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1343,16 +1331,16 @@ mod tests {
         let gmk = Gmk::generate().unwrap();
         let now = crate::ops::unix_now_secs();
 
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(gid),
+        owner
+            .store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(gid),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 sk_owner.as_bytes(),
             )
             .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::pen_gmk(gid),
+        hot
+            .store_hot_secret(
+                &HotKeySlot::PenGmk(gid),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 gmk.as_bytes(),
             )
@@ -1680,7 +1668,7 @@ mod tests {
         let work = TempDirGuard::new("staged");
         let state_dir = work.path().join("state");
         let mut store = ClientStore::open(state_dir.clone()).unwrap();
-        let kc = open_device_keychains(&state_dir).unwrap();
+        let kc = open_owner_vault(&state_dir).unwrap();
 
         let gid = GroupId::generate().unwrap();
         let pk = hogman_dag::Ed25519SecretKey::generate()
@@ -1784,7 +1772,7 @@ mod tests {
 
         let sk_path = keys_dir.join(format!(
             "{}.key",
-            KeychainSlot::pending_owner_key(gid).slot_id()
+            OwnerKeySlot::PendingOwnerSigningKey(gid).slot_id()
         ));
         std::fs::write(&sk_path, [0xde, 0xad]).unwrap();
         #[cfg(unix)]
@@ -1797,7 +1785,7 @@ mod tests {
         {
             let kem_path = keys_dir.join(format!(
                 "{}.key",
-                KeychainSlot::pending_owner_kem_key(gid).slot_id()
+                OwnerKeySlot::PendingOwnerHybridKem(gid).slot_id()
             ));
             let target = state_dir.join("missing-target");
             std::os::unix::fs::symlink(&target, &kem_path).unwrap();
@@ -1867,8 +1855,10 @@ mod tests {
 
         let log_path = store.authority_log_path(&gid);
         std::fs::write(&log_path, b"not-valid-cbor").unwrap();
-        let owner_key_path =
-            keys_dir.join(format!("{}.key", KeychainSlot::owner_key(gid).slot_id()));
+        let owner_key_path = keys_dir.join(format!(
+            "{}.key",
+            OwnerKeySlot::OwnerSigningKey(gid).slot_id()
+        ));
         std::fs::write(&owner_key_path, [0x11, 0x22, 0x33]).unwrap();
         #[cfg(unix)]
         {
@@ -2093,7 +2083,7 @@ mod tests {
                     slug: "app".to_owned(),
                     display_name: Some("App".to_owned()),
                     kind: hogman_dag::HostShareKind::Web,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2180,7 +2170,7 @@ mod tests {
     #[test]
     fn status_renders_clickable_web_folder_urls_and_game_connect_without_secrets() {
         use hogman_dag::{
-            GameProtocol, HostShareEntry, IssueCertGrantOp, sign_acme_root_grant,
+            HostShareEntry, IssueCertGrantOp, StreamProto, sign_acme_root_grant,
         };
 
         let work = TempDirGuard::new("shares-urls");
@@ -2373,7 +2363,7 @@ mod tests {
                     slug: "photos".to_owned(),
                     display_name: Some("Photos".to_owned()),
                     kind: HostShareKind::Web,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2382,7 +2372,7 @@ mod tests {
                     slug: "docs".to_owned(),
                     display_name: Some("Docs".to_owned()),
                     kind: HostShareKind::Folder,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2390,8 +2380,8 @@ mod tests {
                 HostShareEntry {
                     slug: "mcraft".to_owned(),
                     display_name: Some("Minecraft".to_owned()),
-                    kind: HostShareKind::Game,
-                    game_proto: Some(GameProtocol::Tcp),
+                    kind: HostShareKind::Stream,
+                    stream_proto: Some(StreamProto::TcpUdp),
                     default_port: Some(25565),
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2400,7 +2390,7 @@ mod tests {
                     slug: "internalrpc".to_owned(),
                     display_name: Some("Internal RPC".to_owned()),
                     kind: HostShareKind::Stream,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: true,
                     stream_allow_relay: false,
@@ -2739,7 +2729,7 @@ mod tests {
             slug: "plex".to_owned(),
             display_name: None,
             kind: HostShareKind::Web,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,

@@ -1,6 +1,7 @@
 //! Thin `hogman sync` CLI wrapper delegating to [`crate::ops::sync_pen_once`].
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::bail;
 use url::Url;
@@ -8,13 +9,16 @@ use url::Url;
 use hogman_dag::{Ed25519PublicKey, GroupId, format_device_name_for_render};
 
 use crate::ops::{SyncPenOutcome, sync_pen_once};
-use crate::state::{ClientStore, OwnerKeyVaultStore, PendingNotice, SessionDeviceKeychains};
+use crate::state::{
+    ClientStore, OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache, PendingNotice,
+    open_hot_keychain, open_owner_vault_with_cache,
+};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, format_revoked_published_waker_warning_with_dir};
+use super::CliContext;
 
 pub(super) async fn run_sync(
     ctx: &CliContext,
@@ -61,22 +65,23 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
     let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
 
     if group_id.is_some() || pen.is_some() {
         let selector = resolve_sync_selector(&store, group_id.as_deref(), pen.as_deref())?;
         let out = sync_pen_once(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &selector,
             registry,
             save_registry,
             ctx.allow_insecure_http,
         )
         .await?;
-        maybe_promote_matching_sealed_pending_vault(&mut store, &keychain, out.group_id, &pw_source)?;
-        emit_revoked_published_waker_warnings(&out, io)?;
+        maybe_promote_matching_sealed_pending_vault(&mut store, &owner, out.group_id, &pw_source)?;
         let notices_rendered = emit_single_sync_output(ctx.json, ctx.verbose, &out, io)?;
         if notices_rendered {
             clear_printed_pending_notices(&mut store, &out)?;
@@ -101,7 +106,8 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     for (slug, gid_hex) in pen_selectors {
         match sync_pen_once(
             &mut store,
-            &keychain,
+            &hot,
+            &owner,
             &gid_hex,
             registry.clone(),
             save_registry,
@@ -112,7 +118,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
             Ok(out) => {
                 if let Err(err) = maybe_promote_matching_sealed_pending_vault(
                     &mut store,
-                    &keychain,
+                    &owner,
                     out.group_id,
                     &pw_source,
                 ) {
@@ -121,7 +127,6 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
                         "Warning: pending owner vault promotion deferred for pen '{safe_slug}': {err}"
                     );
                 }
-                emit_revoked_published_waker_warnings(&out, io)?;
                 if !ctx.json {
                     let (rendered, notices_rendered) =
                         format_sync_outcome(&out, ctx.verbose, io.use_stdout_color());
@@ -181,11 +186,11 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
 /// staged recovery bundle.
 fn maybe_promote_matching_sealed_pending_vault(
     store: &mut ClientStore,
-    keychain: &SessionDeviceKeychains,
+    owner: &OwnerKeyVault,
     group_id: GroupId,
     pw_source: &PasswordSource<'_>,
 ) -> anyhow::Result<()> {
-    let Some(hdr) = keychain.inspect_sealed_pending_owner_vault(group_id)? else {
+    let Some(hdr) = owner.inspect_sealed_pending_owner_vault(group_id)? else {
         return Ok(());
     };
     let Some(state) = store.load_pen_authority_log_readonly(&group_id)? else {
@@ -195,21 +200,7 @@ fn maybe_promote_matching_sealed_pending_vault(
     let ek_matches = state.owner_ek_hash().is_some()
         && hdr.public_meta.owner_ek_hash == state.owner_ek_hash().copied();
     if pk_matches || ek_matches {
-        reconcile_and_unlock_pen_record(store, keychain, group_id, false, pw_source)?;
-    }
-    Ok(())
-}
-
-fn emit_revoked_published_waker_warnings<IO: ApprovePromptIo>(
-    out: &SyncPenOutcome,
-    io: &mut IO,
-) -> anyhow::Result<()> {
-    if out.revoked || out.frozen || out.pending_delete || out.registry_access_denied {
-        return Ok(());
-    }
-    for rw in &out.revoked_published_wakers {
-        let warning = format_revoked_published_waker_warning_with_dir(rw, out.directory.as_ref());
-        io.write_prompt(&format!("{warning}\n"))?;
+        reconcile_and_unlock_pen_record(store, owner, group_id, false, pw_source)?;
     }
     Ok(())
 }
@@ -278,7 +269,6 @@ fn sync_outcome_json(out: &SyncPenOutcome) -> serde_json::Value {
         "new_member_devices": out.new_member_devices,
         "hosting_enabled_notice": out.hosting_enabled_notice,
         "pending_notices": out.pending_notices,
-        "committed_owner_ek": out.committed_owner_ek,
     });
     if out.self_revokes_since_gmk_rotation > 0
         && let Some(map) = obj.as_object_mut()
@@ -399,11 +389,6 @@ fn format_sync_outcome(out: &SyncPenOutcome, verbose: bool, use_color: bool) -> 
                 style::pen_name(&safe_slug, use_color),
                 out.head_seq,
                 out.gmk_epoch,
-            ));
-        }
-        if out.committed_owner_ek {
-            rendered.push_str(&format!(
-                "  Upgraded pen '{safe_slug}' with Layer-0 owner_ek commitment (enables member own-device enrollment via 'hogman open --own-device').\n",
             ));
         }
         // Surface ALL persisted pending notices (both newly detected and previously queued by daemon).

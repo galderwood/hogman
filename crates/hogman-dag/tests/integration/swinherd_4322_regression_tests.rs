@@ -8,174 +8,24 @@
 //! - `#4322 #9`: Bounded live entry state via immediate `EmitCheckpoint` compaction over 2,000+
 //!   entries with forward-only `RotateOwner` and unconditional grant wipe.
 
-use std::collections::BTreeSet;
-
+use hogman_dag::test_support::DagFixture;
 use hogman_dag::{
-    AcmeGrantCheck, AddDeviceOp, AuthorityState, DagError, DirectorySnapshot, Ed25519SecretKey,
-    EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId,
-    HybridKemKeyPair, IssueCertGrantOp, KeyRotationProof, LogOp, PROTOCOL_VERSION, RevokeGrantOp,
-    RotateOwnerOp, SigAlg, StrictV2Verifier, UnsignedLogEntry,
-    WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload, compute_key_commit,
-    encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant, sign_device_pop,
-    verify_acme_owner_rotate, verify_acme_root_grant, wrap_gmk,
+    AcmeGrantCheck, AuthorityState, DagError, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId, HybridKemKeyPair, IssueCertGrantOp,
+    KeyRotationProof, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg,
+    acme_owner_rotate_payload, acme_root_grant_payload, compute_key_commit, encrypt_directory,
+    sign_acme_owner_rotate, sign_acme_root_grant, sign_device_pop, verify_acme_owner_rotate,
+    verify_acme_root_grant, wrap_gmk,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
 
-struct TestPen {
-    group_id: GroupId,
-    genesis_hash: EntryHash,
-    sk_owner: Ed25519SecretKey,
-    rec_bundle: GeneratedRecoveryBundle,
-    gmk: Gmk,
-    state: AuthorityState,
-}
-
-fn new_test_pen(fixed_group_id: Option<GroupId>) -> TestPen {
-    let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let pk_owner = sk_owner.public_key();
-    let (group_id, rec_bundle) = match fixed_group_id {
-        Some(gid) => (
-            gid,
-            GeneratedRecoveryBundle::generate(&gid, 1, WrapAlg::X25519MlKem768).unwrap(),
-        ),
-        None => GeneratedRecoveryBundle::generate_for_genesis(&pk_owner, WrapAlg::X25519MlKem768)
-            .unwrap(),
-    };
-
-    let init_sk = Ed25519SecretKey::generate().unwrap();
-    let init_pk = init_sk.public_key();
-    let init_kem = HybridKemKeyPair::generate().unwrap();
-    let init_ek = init_kem.public_key().unwrap();
-    let init_pop = sign_device_pop(&init_sk, &group_id, &init_ek).unwrap();
-
-    let gmk = Gmk::generate().unwrap();
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let init_wrap = wrap_gmk(&gmk, &init_ek, &group_id, 1, 1, &init_pk).unwrap();
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )
-    .unwrap();
-    let dir = encrypt_directory(
-        &gmk,
-        &group_id,
-        1,
-        1,
-        1,
-        &pk_owner,
-        &DirectorySnapshot::default(),
-    )
-    .unwrap();
-
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: pk_owner,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner,
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery.clone(),
-            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-            initial_device_pubkey: init_pk,
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: init_ek,
-            initial_device_pop: init_pop,
-            initial_device_is_host: false,
-            initial_device_wrap: init_wrap,
-            recovery_wrap: rec_wrap,
-            key_commit,
-            directory: dir,
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    let genesis_hash = genesis.entry_hash().unwrap();
-    let state = AuthorityState::from_genesis(genesis).unwrap();
-
-    TestPen {
-        group_id,
-        genesis_hash,
-        sk_owner,
-        rec_bundle,
-        gmk,
-        state,
-    }
-}
-
-fn add_device(pen: &mut TestPen, is_host: bool) -> (Ed25519SecretKey, HybridKemKeyPair) {
-    let sk_dev = Ed25519SecretKey::generate().unwrap();
-    let pk_dev = sk_dev.public_key();
-    let kem_dev = HybridKemKeyPair::generate().unwrap();
-    let device_ek = kem_dev.public_key().unwrap();
-    let device_pop = sign_device_pop(&sk_dev, &pen.group_id, &device_ek).unwrap();
-    let device_wrap = wrap_gmk(
-        &pen.gmk,
-        &device_ek,
-        &pen.group_id,
-        pen.state.owner_epoch(),
-        pen.state.gmk_epoch(),
-        &pk_dev,
-    )
-    .unwrap();
-
-    let entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: pen.state.owner_epoch(),
-        recovery_epoch: pen.state.recovery_epoch(),
-        author: pen.sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: pk_dev,
-            device_key_alg: SigAlg::Ed25519,
-            device_ek,
-            device_pop,
-            is_host,
-            device_wrap,
-        })),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
-    pen.state.apply_entry(entry, None).unwrap();
-    (sk_dev, kem_dev)
-}
-
 #[test]
 fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
-    let pen = new_test_pen(None);
-    let pk_owner = pen.sk_owner.public_key();
+    let pen = DagFixture::new_pen("testpen");
+    let pk_owner = pen.owner_pk;
     let pk_recovery = pen.rec_bundle.pk_recovery;
+    let genesis_hash = pen.genesis_hash();
 
     // Deterministic GroupId matches GenesisOp::expected_group_id and changes if either key changes.
     assert_eq!(
@@ -198,24 +48,24 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
         panic!("seq 1 must be Genesis");
     }
 
-    // AuthorityState::verify_genesis_pin verifies real pen and rejects fake pen with same group_id.
+    // AuthorityState::verify_genesis_and_epoch_pin verifies real pen and rejects fake pen with same group_id.
     let fake_genesis = EntryHash([0xee; 32]);
     pen.state
-        .verify_genesis_pin(&pen.genesis_hash, &pk_owner)
+        .verify_genesis_and_epoch_pin(&genesis_hash, &pk_owner, 1)
         .unwrap();
     assert!(
         pen.state
-            .verify_genesis_pin(&EntryHash::ZERO, &pk_owner)
+            .verify_genesis_and_epoch_pin(&EntryHash::ZERO, &pk_owner, 1)
             .is_err()
     );
     assert!(
         pen.state
-            .verify_genesis_pin(&fake_genesis, &pk_owner)
+            .verify_genesis_and_epoch_pin(&fake_genesis, &pk_owner, 1)
             .is_err()
     );
     assert!(
         pen.state
-            .verify_genesis_pin(&pen.genesis_hash, &other_owner)
+            .verify_genesis_and_epoch_pin(&genesis_hash, &other_owner, 1)
             .is_err()
     );
 
@@ -310,14 +160,14 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
 
 #[test]
 fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
-    let mut pen = new_test_pen(None);
-    let (sk_host, _) = add_device(&mut pen, true);
-    let (sk_admin, _) = add_device(&mut pen, false);
+    let mut pen = DagFixture::new_pen("testpen");
+    let host = pen.add_device(true);
+    let admin = pen.add_device(false);
 
-    let host_pk = sk_host.public_key();
-    let owner_pk = pen.sk_owner.public_key();
+    let host_pk = host.pk;
+    let owner_pk = pen.owner_pk;
     let rec_pk = pen.rec_bundle.pk_recovery;
-
+    let genesis_hash = pen.genesis_hash();
     let root_grant_id = GrantId([0x01; 16]);
 
     // 1. Verify exact canonical UTF-8 `\n`-terminated byte payloads (matching Go challenge-dns).
@@ -350,68 +200,28 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     assert_eq!(rot_payload.iter().filter(|&&b| b == b'\n').count(), 4);
 
     // 2. Forged ns1_grant_sig on IssueCertGrant is rejected; valid owner-signed grant succeeds.
-    let bad_root_sig = sign_acme_root_grant(
-        &sk_admin,
-        &pen.group_id,
-        1,
-        &root_grant_id,
-        &host_pk,
-        TEST_GRANT_EXPIRY_UNIX,
-    );
-    let bad_root_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+    let bad_root_entry = pen.sign_owner_op(
+        None,
+        LogOp::IssueCertGrant(IssueCertGrantOp {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
             expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: bad_root_sig,
+            ns1_grant_sig: sign_acme_root_grant(
+                &admin.sk,
+                &pen.group_id,
+                1,
+                &root_grant_id,
+                &host_pk,
+                TEST_GRANT_EXPIRY_UNIX,
+            ),
         }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
+    );
     assert!(matches!(
         pen.state.apply_entry(bad_root_entry, None),
         Err(DagError::Unauthorized(_))
     ));
 
-    let good_root_sig = sign_acme_root_grant(
-        &pen.sk_owner,
-        &pen.group_id,
-        1,
-        &root_grant_id,
-        &host_pk,
-        TEST_GRANT_EXPIRY_UNIX,
-    );
-    let root_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: root_grant_id,
-            host_pubkey: host_pk,
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: good_root_sig,
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
-    pen.state.apply_entry(root_entry, None).unwrap();
+    pen.issue_grant_with_id(host_pk, root_grant_id, TEST_GRANT_EXPIRY_UNIX);
 
     // Verify owner-signed proof bundle.
     let root_bundle = pen.state.acme_grant_proof_bundle(&root_grant_id).unwrap();
@@ -437,161 +247,41 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
 
     // 3. RotateOwner with forged ns1_rotate_sig is rejected; valid RotateOwner succeeds
     //    and yields a full 2-link chain (pk_recovery -> owner2 -> grant)!
-    let gmk2 = Gmk::generate().unwrap();
-    let kc2 = compute_key_commit(&pen.group_id, 2, 2, &gmk2);
-    let rec_wrap2 = wrap_gmk(
-        &gmk2,
-        &pen.rec_bundle.ek_recovery,
-        &pen.group_id,
-        2,
-        2,
-        &rec_pk,
-    )
-    .unwrap();
-    let head_seq = pen.state.head_seq();
-    let dir2 = encrypt_directory(
-        &gmk2,
-        &pen.group_id,
-        2,
-        2,
-        head_seq + 1,
-        &rec_pk,
-        &DirectorySnapshot::default(),
-    )
-    .unwrap();
-
-    let forged_rot_sig = sign_acme_owner_rotate(&sk_owner2, &pen.group_id, 2, &owner2_pk);
-    let bad_rot = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: head_seq + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: rec_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 2,
-            pk_owner_new: owner2_pk,
-            pk_owner_new_alg: SigAlg::Ed25519,
-            revoked_device_pubkeys: BTreeSet::new(),
-            gmk_epoch: 2,
-            key_commit: kc2,
-            recovery_wrap: rec_wrap2.clone(),
-            directory: dir2.clone(),
-            ns1_rotate_sig: forged_rot_sig,
-            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
-                &pen.rec_bundle.sk_recovery,
-                pen.group_id,
-                2,
-                1,
-                head_seq,
-                *pen.state.head_hash().as_bytes(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
+    let (rot_template, _) = pen.build_rotate_owner_at(
+        pen.state.head_seq(),
+        pen.state.head_hash(),
+        owner2_pk,
+        Default::default(),
+        None,
+    );
+    let mut bad_rot_body = rot_template.body;
+    if let LogOp::RotateOwner(ref mut ro) = bad_rot_body.op {
+        ro.ns1_rotate_sig = sign_acme_owner_rotate(&sk_owner2, &pen.group_id, 2, &owner2_pk);
     }
-    .sign(&pen.rec_bundle.sk_recovery)
-    .unwrap();
+    let bad_rot = bad_rot_body.sign(&pen.rec_bundle.sk_recovery).unwrap();
     assert!(matches!(
         pen.state.apply_entry(bad_rot, None),
         Err(DagError::Unauthorized(_))
     ));
 
-    let good_rot_sig =
-        sign_acme_owner_rotate(&pen.rec_bundle.sk_recovery, &pen.group_id, 2, &owner2_pk);
-    let good_rot = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: head_seq + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: rec_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 2,
-            pk_owner_new: owner2_pk,
-            pk_owner_new_alg: SigAlg::Ed25519,
-            revoked_device_pubkeys: BTreeSet::new(),
-            gmk_epoch: 2,
-            key_commit: kc2,
-            recovery_wrap: rec_wrap2,
-            directory: dir2,
-            ns1_rotate_sig: good_rot_sig,
-            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
-                &pen.rec_bundle.sk_recovery,
-                pen.group_id,
-                2,
-                1,
-                head_seq,
-                *pen.state.head_hash().as_bytes(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&pen.rec_bundle.sk_recovery)
-    .unwrap();
-    pen.state.apply_entry(good_rot, None).unwrap();
+    pen.rotate_owner(sk_owner2);
 
-    // Genesis pin still accepts BOTH original genesis_pk_owner AND new active owner2_pk!
+    // Genesis pin verifies original genesis_pk_owner at rotated epoch 2 and rejects epoch downgrade or swapped genesis owner.
     pen.state
-        .verify_genesis_pin(&pen.genesis_hash, &owner_pk)
+        .verify_genesis_and_epoch_pin(&genesis_hash, &owner_pk, 2)
         .unwrap();
-    pen.state
-        .verify_genesis_pin(&pen.genesis_hash, &owner2_pk)
-        .unwrap();
+    assert!(
+        pen.state
+            .verify_genesis_and_epoch_pin(&genesis_hash, &owner2_pk, 2)
+            .is_err()
+    );
 
     // Superseded epoch-1 grant is rejected by acme_grant_proof_bundle.
     assert!(pen.state.acme_grant_proof_bundle(&root_grant_id).is_err());
 
     // Owner2 issues an epoch-2 pen-wide grant.
     let grant2_id = GrantId([0x22; 16]);
-    let grant2_sig = sign_acme_root_grant(
-        &sk_owner2,
-        &pen.group_id,
-        2,
-        &grant2_id,
-        &host_pk,
-        TEST_GRANT_EXPIRY_UNIX,
-    );
-    let grant2_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: owner2_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: grant2_id,
-            host_pubkey: host_pk,
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: grant2_sig,
-        }),
-    }
-    .sign(&sk_owner2)
-    .unwrap();
-    pen.state.apply_entry(grant2_entry, None).unwrap();
+    pen.issue_grant_with_id(host_pk, grant2_id, TEST_GRANT_EXPIRY_UNIX);
 
     let bundle2 = pen.state.acme_grant_proof_bundle(&grant2_id).unwrap();
     assert_eq!(bundle2.owner_epoch, 2);
@@ -645,75 +335,33 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
 
 #[test]
 fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed() {
-    let mut pen = new_test_pen(None);
-    let (sk_host, _) = add_device(&mut pen, true);
-    let (sk_admin, _) = add_device(&mut pen, false);
-    let host_pk = sk_host.public_key();
-    let admin_pk = sk_admin.public_key();
-    let owner_pk = pen.sk_owner.public_key();
+    let mut pen = DagFixture::new_pen("testpen");
+    let host = pen.add_device(true);
+    let admin = pen.add_device(false);
 
-    // Owner writes an entry at seq = retry_seq.
+    // Craft three entries all competing for the same retry_seq before applying the owner winner.
     let retry_seq = pen.state.head_seq() + 1;
-    let retry_prev = pen.state.head_hash();
-    let g_owner = GrantId([0x20; 16]);
-    let owner_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: retry_seq,
-        prev_hash: retry_prev,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_owner,
-            host_pubkey: host_pk,
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_root_grant(
-                &pen.sk_owner,
-                &pen.group_id,
-                1,
-                &g_owner,
-                &host_pk,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
+    let owner_entry = pen.build_issue_grant_entry(
+        &pen.owner_sk,
+        host.pk,
+        GrantId([0x20; 16]),
+        TEST_GRANT_EXPIRY_UNIX,
+    );
+    let colliding_admin_entry = pen.build_issue_grant_entry(
+        &admin.sk,
+        host.pk,
+        GrantId([0x21; 16]),
+        TEST_GRANT_EXPIRY_UNIX,
+    );
+    let owner_equiv_entry = pen.build_issue_grant_entry(
+        &pen.owner_sk,
+        host.pk,
+        GrantId([0x99; 16]),
+        TEST_GRANT_EXPIRY_UNIX,
+    );
     pen.state.apply_entry(owner_entry, None).unwrap();
 
     // Non-owner colliding with an Owner winner at retry_seq MUST return Unauthorized and NOT freeze.
-    let g_admin2 = GrantId([0x21; 16]);
-    let colliding_admin_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: retry_seq,
-        prev_hash: retry_prev,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: admin_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_admin2,
-            host_pubkey: host_pk,
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_root_grant(
-                &sk_admin,
-                &pen.group_id,
-                1,
-                &g_admin2,
-                &host_pk,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    }
-    .sign(&sk_admin)
-    .unwrap();
     assert!(matches!(
         pen.state.apply_entry(colliding_admin_entry, None),
         Err(DagError::Unauthorized(_))
@@ -721,34 +369,6 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
     assert!(!pen.state.is_frozen());
 
     // True pk_owner vs pk_owner equivocation at retry_seq DOES freeze the pen!
-    let g_equiv = GrantId([0x99; 16]);
-    let owner_equiv_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: retry_seq,
-        prev_hash: retry_prev,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_pk,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: g_equiv,
-            host_pubkey: host_pk,
-            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-            ns1_grant_sig: sign_acme_root_grant(
-                &pen.sk_owner,
-                &pen.group_id,
-                1,
-                &g_equiv,
-                &host_pk,
-                TEST_GRANT_EXPIRY_UNIX,
-            ),
-        }),
-    }
-    .sign(&pen.sk_owner)
-    .unwrap();
     let equiv_err = pen
         .state
         .apply_entry(owner_equiv_entry, None)
@@ -767,10 +387,8 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
 
 #[test]
 fn swinherd_4322_9_bounded_compacted_entries_over_2000_entries_and_forward_rotate_owner() {
-    let mut pen = new_test_pen(None);
-    let (sk_host, _) = add_device(&mut pen, true);
-    let host_pk = sk_host.public_key();
-    let owner_pk = pen.sk_owner.public_key();
+    let mut pen = DagFixture::new_pen("testpen");
+    let host = pen.add_device(true);
 
     // Apply 2,000 sequential entries (interleaved IssueCertGrant, RevokeGrant, and periodic
     // EmitCheckpoint every 100 steps) and verify immediate compaction keeps live entries bounded.
@@ -783,58 +401,10 @@ fn swinherd_4322_9_bounded_compacted_entries_over_2000_entries_and_forward_rotat
         gid_bytes[..8].copy_from_slice(&grant_counter.to_be_bytes());
         let grant_id = GrantId(gid_bytes);
 
-        let issue_entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: pen.group_id,
-            seq: pen.state.head_seq() + 1,
-            prev_hash: pen.state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_pk,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: None,
-            op: LogOp::IssueCertGrant(IssueCertGrantOp {
-                grant_id,
-                host_pubkey: host_pk,
-                expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-                ns1_grant_sig: sign_acme_root_grant(
-                    &pen.sk_owner,
-                    &pen.group_id,
-                    1,
-                    &grant_id,
-                    &host_pk,
-                    TEST_GRANT_EXPIRY_UNIX,
-                ),
-            }),
-        }
-        .sign(&pen.sk_owner)
-        .unwrap();
-        pen.state
-            .apply_entry_with_verifier(issue_entry, None, &StrictV2Verifier)
-            .unwrap();
+        pen.issue_grant_with_id(host.pk, grant_id, TEST_GRANT_EXPIRY_UNIX);
 
         if step > 0 && step % 100 == 0 {
-            let blob = pen.state.build_checkpoint_blob().unwrap();
-            let blob_hash = blob.blob_hash().unwrap();
-            let cp_entry = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id: pen.group_id,
-                seq: pen.state.head_seq() + 1,
-                prev_hash: pen.state.head_hash(),
-                owner_epoch: 1,
-                recovery_epoch: 1,
-                author: owner_pk,
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: None,
-                op: LogOp::EmitCheckpoint(EmitCheckpointOp {
-                    checkpoint_blob_hash: blob_hash,
-                }),
-            }
-            .sign(&pen.sk_owner)
-            .unwrap();
-            pen.state.apply_entry(cp_entry, Some(blob)).unwrap();
+            pen.emit_checkpoint();
             // Immediately after EmitCheckpoint, only spine ops + the checkpoint itself remain!
             assert_eq!(pen.state.active_seqs().len(), 2);
             last_active_grant = Some(grant_id);
@@ -842,24 +412,7 @@ fn swinherd_4322_9_bounded_compacted_entries_over_2000_entries_and_forward_rotat
             // Leave the final grant active to prove RotateOwner wipes ALL active grants.
             last_active_grant = Some(grant_id);
         } else {
-            let revoke_entry = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id: pen.group_id,
-                seq: pen.state.head_seq() + 1,
-                prev_hash: pen.state.head_hash(),
-                owner_epoch: 1,
-                recovery_epoch: 1,
-                author: owner_pk,
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: None,
-                op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
-            }
-            .sign(&pen.sk_owner)
-            .unwrap();
-            pen.state
-                .apply_entry_with_verifier(revoke_entry, None, &StrictV2Verifier)
-                .unwrap();
+            pen.revoke_grant(grant_id);
         }
 
         assert!(
@@ -877,73 +430,9 @@ fn swinherd_4322_9_bounded_compacted_entries_over_2000_entries_and_forward_rotat
 
     // Forward-only RotateOwner appends strictly at head_seq + 1 and wipes ALL active grants.
     let head_seq = pen.state.head_seq();
-    let head_hash = pen.state.head_hash();
     let sk_owner2 = Ed25519SecretKey::generate().unwrap();
     let owner2_pk = sk_owner2.public_key();
-    let gmk2 = Gmk::generate().unwrap();
-    let kc2 = compute_key_commit(&pen.group_id, 2, 2, &gmk2);
-    let rec_wrap2 = wrap_gmk(
-        &gmk2,
-        &pen.rec_bundle.ek_recovery,
-        &pen.group_id,
-        2,
-        2,
-        &pen.rec_bundle.pk_recovery,
-    )
-    .unwrap();
-    let dir2 = encrypt_directory(
-        &gmk2,
-        &pen.group_id,
-        2,
-        2,
-        head_seq + 1,
-        &pen.rec_bundle.pk_recovery,
-        &DirectorySnapshot::default(),
-    )
-    .unwrap();
-    let rot_sig = sign_acme_owner_rotate(&pen.rec_bundle.sk_recovery, &pen.group_id, 2, &owner2_pk);
-
-    let rot_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: head_seq + 1,
-        prev_hash: head_hash,
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: pen.rec_bundle.pk_recovery,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 2,
-            pk_owner_new: owner2_pk,
-            pk_owner_new_alg: SigAlg::Ed25519,
-            revoked_device_pubkeys: BTreeSet::new(),
-            gmk_epoch: 2,
-            key_commit: kc2,
-            recovery_wrap: rec_wrap2,
-            directory: dir2,
-            ns1_rotate_sig: rot_sig,
-            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
-                &pen.rec_bundle.sk_recovery,
-                pen.group_id,
-                2,
-                1,
-                head_seq,
-                *head_hash.as_bytes(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&pen.rec_bundle.sk_recovery)
-    .unwrap();
-    pen.state.apply_entry(rot_entry, None).unwrap();
+    pen.rotate_owner(sk_owner2);
 
     assert_eq!(pen.state.head_seq(), head_seq + 1);
     assert_eq!(pen.state.owner_epoch(), 2);

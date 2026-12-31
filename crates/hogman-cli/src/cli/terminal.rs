@@ -547,98 +547,218 @@ pub fn read_password_from_file_or_stdin(path: &Path) -> anyhow::Result<Zeroizing
 
 pub use hogman_client_core::sanitize_cli_display;
 
+/// Deterministic scripted implementation of [`ApprovePromptIo`] for unit and integration tests.
+///
+/// Compiled strictly under `#[cfg(any(test, feature = "test-support"))]`; never included in
+/// normal production `--bins --lib` builds.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct ScriptedIo {
+    replies: std::collections::VecDeque<Option<String>>,
+    prompts: String,
+    outputs: String,
+    interactive: bool,
+    prompt_tty: bool,
+    stderr_tty: bool,
+    stdout_color: bool,
+    stderr_color: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ScriptedIo {
+    /// Creates a non-interactive scripted I/O harness (`is_interactive() == false`) yielding the
+    /// provided reply lines in order (followed by EOF).
+    pub fn non_interactive<I, S>(replies: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            replies: replies.into_iter().map(|s| Some(s.into())).collect(),
+            prompts: String::new(),
+            outputs: String::new(),
+            interactive: false,
+            prompt_tty: false,
+            stderr_tty: false,
+            stdout_color: false,
+            stderr_color: false,
+        }
+    }
+
+    /// Creates an interactive TTY scripted I/O harness (`is_interactive() == true`,
+    /// `is_prompt_tty() == true`, `is_stderr_tty() == true`) yielding the provided reply lines
+    /// in order (followed by EOF).
+    pub fn interactive<I, S>(replies: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            replies: replies.into_iter().map(|s| Some(s.into())).collect(),
+            prompts: String::new(),
+            outputs: String::new(),
+            interactive: true,
+            prompt_tty: true,
+            stderr_tty: true,
+            stdout_color: false,
+            stderr_color: false,
+        }
+    }
+
+    /// Creates a scripted I/O harness from explicit `Option<String>` replies (allowing mid-stream
+    /// `None` EOF markers).
+    pub fn from_replies<I>(replies: I, interactive: bool) -> Self
+    where
+        I: IntoIterator<Item = Option<String>>,
+    {
+        Self {
+            replies: replies.into_iter().collect(),
+            prompts: String::new(),
+            outputs: String::new(),
+            interactive,
+            prompt_tty: interactive,
+            stderr_tty: interactive,
+            stdout_color: false,
+            stderr_color: false,
+        }
+    }
+
+    /// Overrides the TTY flags reported by [`ApprovePromptIo`].
+    pub fn with_tty(mut self, interactive: bool, prompt_tty: bool, stderr_tty: bool) -> Self {
+        self.interactive = interactive;
+        self.prompt_tty = prompt_tty;
+        self.stderr_tty = stderr_tty;
+        self
+    }
+
+    /// Overrides the stdout/stderr ANSI color flags reported by [`ApprovePromptIo`].
+    pub fn with_color(mut self, stdout_color: bool, stderr_color: bool) -> Self {
+        self.stdout_color = stdout_color;
+        self.stderr_color = stderr_color;
+        self
+    }
+
+    /// Returns all prompt text written via [`ApprovePromptIo::write_prompt`].
+    pub fn prompts(&self) -> &str {
+        &self.prompts
+    }
+
+    /// Returns all output text written via [`ApprovePromptIo::write_output`].
+    pub fn outputs(&self) -> &str {
+        &self.outputs
+    }
+
+    /// Returns concatenated prompt and output text.
+    pub fn combined_output(&self) -> String {
+        format!("{}{}", self.prompts, self.outputs)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ApprovePromptIo for ScriptedIo {
+    fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn is_prompt_tty(&self) -> bool {
+        self.prompt_tty
+    }
+
+    fn is_stderr_tty(&self) -> bool {
+        self.stderr_tty
+    }
+
+    fn use_stdout_color(&self) -> bool {
+        self.stdout_color
+    }
+
+    fn use_stderr_color(&self) -> bool {
+        self.stderr_color
+    }
+
+    fn write_prompt(&mut self, text: &str) -> io::Result<()> {
+        self.prompts.push_str(text);
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> io::Result<Option<String>> {
+        Ok(self.replies.pop_front().flatten())
+    }
+
+    fn write_output(&mut self, text: &str) -> io::Result<()> {
+        self.outputs.push_str(text);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct ScriptedIo {
-        prompts: String,
-        replies: std::collections::VecDeque<Option<String>>,
-        interactive: bool,
-    }
+    #[test]
+    fn scripted_io_constructors_tty_flags_and_capture() {
+        let mut non_tty = ScriptedIo::non_interactive(["yes\n"]);
+        assert!(!non_tty.is_interactive());
+        assert!(!non_tty.is_prompt_tty());
+        assert!(!non_tty.is_stderr_tty());
+        non_tty.write_prompt("Confirm? ").unwrap();
+        non_tty.write_output("done\n").unwrap();
+        assert_eq!(non_tty.read_line().unwrap().as_deref(), Some("yes\n"));
+        assert_eq!(non_tty.read_line().unwrap(), None);
+        assert_eq!(non_tty.prompts(), "Confirm? ");
+        assert_eq!(non_tty.outputs(), "done\n");
 
-    impl ScriptedIo {
-        fn new(replies: impl IntoIterator<Item = Option<&'static str>>) -> Self {
-            Self {
-                prompts: String::new(),
-                replies: replies.into_iter().map(|r| r.map(str::to_owned)).collect(),
-                interactive: false,
-            }
-        }
-
-        fn new_interactive(replies: impl IntoIterator<Item = Option<&'static str>>) -> Self {
-            Self {
-                prompts: String::new(),
-                replies: replies.into_iter().map(|r| r.map(str::to_owned)).collect(),
-                interactive: true,
-            }
-        }
-    }
-
-    impl ApprovePromptIo for ScriptedIo {
-        fn is_interactive(&self) -> bool {
-            self.interactive
-        }
-
-        fn write_prompt(&mut self, text: &str) -> io::Result<()> {
-            self.prompts.push_str(text);
-            Ok(())
-        }
-
-        fn read_line(&mut self) -> io::Result<Option<String>> {
-            Ok(self.replies.pop_front().flatten())
-        }
-
-        fn write_output(&mut self, _text: &str) -> io::Result<()> {
-            Ok(())
-        }
+        let custom = ScriptedIo::interactive(["ok\n"]).with_tty(true, false, true);
+        assert!(custom.is_interactive());
+        assert!(!custom.is_prompt_tty());
+        assert!(custom.is_stderr_tty());
     }
 
     #[test]
     fn prompt_handle_with_default_io_handles_default_override_invalid_and_none() {
         // Enter accepts valid default.
-        let mut io_accept = ScriptedIo::new([Some("\n")]);
+        let mut io_accept = ScriptedIo::non_interactive(["\n"]);
         let got = prompt_handle_with_default_io(Some("Alice"), &mut io_accept)
             .expect("empty enter accepts default");
         assert_eq!(got, "alice");
-        assert_eq!(io_accept.prompts, "Your handle [Alice]: ");
+        assert_eq!(io_accept.prompts(), "Your handle [Alice]: ");
 
         // Explicit input overrides default.
-        let mut io_override = ScriptedIo::new([Some("  Bob_1 \r\n")]);
+        let mut io_override = ScriptedIo::non_interactive(["  Bob_1 \r\n"]);
         let got = prompt_handle_with_default_io(Some("alice"), &mut io_override)
             .expect("explicit input overrides default");
         assert_eq!(got, "bob_1");
-        assert_eq!(io_override.prompts, "Your handle [alice]: ");
+        assert_eq!(io_override.prompts(), "Your handle [alice]: ");
 
         // Control chars in default are escaped in prompt.
-        let mut io_escape = ScriptedIo::new([Some("carol\n")]);
+        let mut io_escape = ScriptedIo::non_interactive(["carol\n"]);
         let got = prompt_handle_with_default_io(Some("a\x1b[31m"), &mut io_escape)
             .expect("valid override succeeds");
         assert_eq!(got, "carol");
-        assert!(!io_escape.prompts.contains('\x1b'));
-        assert!(io_escape.prompts.contains("\\u{1b}"));
+        assert!(!io_escape.prompts().contains('\x1b'));
+        assert!(io_escape.prompts().contains("\\u{1b}"));
 
         // Invalid default fails closed on empty Enter.
-        let mut io_invalid = ScriptedIo::new([Some("\n")]);
+        let mut io_invalid = ScriptedIo::non_interactive(["\n"]);
         let err = prompt_handle_with_default_io(Some("bad handle!"), &mut io_invalid)
             .expect_err("invalid default must fail closed on empty enter");
         assert!(err.to_string().contains("member handle"));
 
         // `None` preserves exact existing `"Your handle: "` prompt.
-        let mut io_none = ScriptedIo::new([Some("dana\n")]);
+        let mut io_none = ScriptedIo::non_interactive(["dana\n"]);
         let got = prompt_handle_with_default_io(None, &mut io_none).expect("none prompt succeeds");
         assert_eq!(got, "dana");
-        assert_eq!(io_none.prompts, "Your handle: ");
+        assert_eq!(io_none.prompts(), "Your handle: ");
 
         // Empty Enter with `None` fails closed.
-        let mut io_none_empty = ScriptedIo::new([Some("\n")]);
+        let mut io_none_empty = ScriptedIo::non_interactive(["\n"]);
         assert!(prompt_handle_with_default_io(None, &mut io_none_empty).is_err());
 
         // `prompt_handle_with_io` keeps exact existing behavior.
-        let mut io_delegate = ScriptedIo::new([Some("eve\n")]);
+        let mut io_delegate = ScriptedIo::non_interactive(["eve\n"]);
         let got = prompt_handle_with_io(&mut io_delegate).expect("delegate succeeds");
         assert_eq!(got, "eve");
-        assert_eq!(io_delegate.prompts, "Your handle: ");
+        assert_eq!(io_delegate.prompts(), "Your handle: ");
     }
 
     #[test]
@@ -704,25 +824,25 @@ mod tests {
         let empty_cfg = HogmanConfig::default();
 
         // 1. Pick by number (1-based sorted order: 1=alpha, 2=beta).
-        let mut io_num = ScriptedIo::new_interactive([Some("2\n")]);
+        let mut io_num = ScriptedIo::interactive(["2\n"]);
         let picked_num = resolve_effective_pen_or_pick_with_io(
             &store, &empty_cfg, None, true, false, None, &mut io_num,
         )
         .expect("number selection succeeds");
         assert_eq!(picked_num.pen, "beta");
         assert!(!picked_num.implicit);
-        assert!(io_num.prompts.contains("1) alpha\n"), "{}", io_num.prompts);
-        assert!(io_num.prompts.contains("2) beta\n"), "{}", io_num.prompts);
+        assert!(io_num.prompts().contains("1) alpha\n"), "{}", io_num.prompts());
+        assert!(io_num.prompts().contains("2) beta\n"), "{}", io_num.prompts());
         assert!(
             io_num
-                .prompts
+                .prompts()
                 .contains("Select pen [1-2, or Enter to cancel]: "),
             "{}",
-            io_num.prompts
+            io_num.prompts()
         );
 
         // 2. Pick by exact slug.
-        let mut io_slug = ScriptedIo::new_interactive([Some("alpha\n")]);
+        let mut io_slug = ScriptedIo::interactive(["alpha\n"]);
         let picked_slug = resolve_effective_pen_or_pick_with_io(
             &store, &empty_cfg, None, true, false, None, &mut io_slug,
         )
@@ -731,7 +851,7 @@ mod tests {
         assert!(!picked_slug.implicit);
 
         // 3. Empty Enter cancels.
-        let mut io_enter = ScriptedIo::new_interactive([Some("\n")]);
+        let mut io_enter = ScriptedIo::interactive(["\n"]);
         let err_enter = resolve_effective_pen_or_pick_with_io(
             &store, &empty_cfg, None, true, false, None, &mut io_enter,
         )
@@ -739,7 +859,7 @@ mod tests {
         assert!(err_enter.to_string().contains("canceled"), "{err_enter}");
 
         // 4. EOF cancels.
-        let mut io_eof = ScriptedIo::new_interactive([None]);
+        let mut io_eof = ScriptedIo::from_replies([None], true);
         let err_eof = resolve_effective_pen_or_pick_with_io(
             &store, &empty_cfg, None, true, false, None, &mut io_eof,
         )
@@ -748,7 +868,7 @@ mod tests {
 
         // 5. Invalid selection fails closed.
         for bad in ["0\n", "3\n", "gamma\n"] {
-            let mut io_bad = ScriptedIo::new_interactive([Some(bad)]);
+            let mut io_bad = ScriptedIo::interactive([bad]);
             let err = resolve_effective_pen_or_pick_with_io(
                 &store, &empty_cfg, None, true, false, None, &mut io_bad,
             )
@@ -760,7 +880,7 @@ mod tests {
         }
 
         // 6. Non-TTY remains strictly fail-closed without prompting.
-        let mut io_non_tty = ScriptedIo::new([Some("1\n")]);
+        let mut io_non_tty = ScriptedIo::non_interactive(["1\n"]);
         let err_non_tty = resolve_effective_pen_or_pick_with_io(
             &store, &empty_cfg, None, true, false, None, &mut io_non_tty,
         )
@@ -769,10 +889,10 @@ mod tests {
             err_non_tty.to_string().contains("multiple active pens"),
             "{err_non_tty}"
         );
-        assert!(io_non_tty.prompts.is_empty());
+        assert!(io_non_tty.prompts().is_empty());
 
         // 7. `--json` remains strictly fail-closed without prompting.
-        let mut io_json = ScriptedIo::new_interactive([Some("1\n")]);
+        let mut io_json = ScriptedIo::interactive(["1\n"]);
         let err_json = resolve_effective_pen_or_pick_with_io(
             &store, &empty_cfg, None, true, true, None, &mut io_json,
         )
@@ -781,14 +901,14 @@ mod tests {
             err_json.to_string().contains("multiple active pens"),
             "{err_json}"
         );
-        assert!(io_json.prompts.is_empty());
+        assert!(io_json.prompts().is_empty());
 
         // 8. Stale `config.default_pen` fails closed (never silently prompts over stale config).
         let stale_cfg = HogmanConfig {
             default_pen: Some("deleted-pen".to_owned()),
             ..Default::default()
         };
-        let mut io_stale = ScriptedIo::new_interactive([Some("1\n")]);
+        let mut io_stale = ScriptedIo::interactive(["1\n"]);
         let err_stale = resolve_effective_pen_or_pick_with_io(
             &store, &stale_cfg, None, true, false, None, &mut io_stale,
         )
@@ -797,10 +917,10 @@ mod tests {
             err_stale.to_string().contains("no longer present"),
             "{err_stale}"
         );
-        assert!(io_stale.prompts.is_empty());
+        assert!(io_stale.prompts().is_empty());
 
         // 9. `--password-file -` disables interactive picker so stdin is never stolen.
-        let mut io_pw_stdin = ScriptedIo::new_interactive([Some("1\n")]);
+        let mut io_pw_stdin = ScriptedIo::interactive(["1\n"]);
         let err_pw = resolve_effective_pen_or_pick_with_io(
             &store,
             &empty_cfg,
@@ -815,10 +935,10 @@ mod tests {
             err_pw.to_string().contains("multiple active pens"),
             "{err_pw}"
         );
-        assert!(io_pw_stdin.prompts.is_empty());
+        assert!(io_pw_stdin.prompts().is_empty());
 
         // 10. `allow_multi_default = false` (e.g., kick) remains strictly fail-closed.
-        let mut io_strict = ScriptedIo::new_interactive([Some("1\n")]);
+        let mut io_strict = ScriptedIo::interactive(["1\n"]);
         let err_strict = resolve_effective_pen_or_pick_with_io(
             &store, &empty_cfg, None, false, false, None, &mut io_strict,
         )
@@ -827,7 +947,7 @@ mod tests {
             err_strict.to_string().contains("pass --pen <slug> explicitly"),
             "{err_strict}"
         );
-        assert!(io_strict.prompts.is_empty());
+        assert!(io_strict.prompts().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

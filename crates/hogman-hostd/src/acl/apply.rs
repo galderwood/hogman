@@ -13,15 +13,14 @@ use super::controller::AclController;
 use super::identity::{PeerIdentityMap, filter_peer_identities_for_state};
 use super::push::MAX_LOG_PUSH_FRAME_BYTES;
 use super::session::{
-    AclScope, ApplyOutcome, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
+    ApplyOutcome, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_PENDING_DELETE,
     HOSTD_CLOSE_CODE_REVOKED,
 };
 use crate::{HostdError, Result};
 
 impl AclController {
     /// Applies one verified Layer-0 [`SignedLogEntry`], immediately enforces any resulting
-    /// Root-Pen kicks or active-epoch equivocation freeze, atomically persists
-    /// to `authority_log_path` (if configured), and emits a signed [`RevocationAck`] receipt.
+    /// Root-Pen kicks or active-epoch equivocation freeze, and emits a signed [`RevocationAck`] receipt.
     pub async fn apply_log_entry(
         &self,
         entry: SignedLogEntry,
@@ -319,10 +318,6 @@ impl AclController {
             }
         }
 
-        // Atomically persist updated log (write-temp + fsync + rename, 0600 on Unix)
-        // BEFORE signing and emitting RevocationAck!
-        self.persist_current_state_if_configured().await?;
-
         let ack = self.sign_and_publish_ack(owner_epoch, seq, entry_hash)?;
         self.state_rev_tx
             .send_modify(|rev| *rev = rev.saturating_add(1));
@@ -346,8 +341,6 @@ impl AclController {
     /// `FreshnessAttestation` high-water marks fail-closed BEFORE mutating live state.
     /// After dropping the write lock, immediately enforces all resulting Root-Pen kicks,
     /// equivocation freezes, pending-deletion halts, and host quarantine/demotion.
-    ///
-    /// Does NOT write to disk when `authority_log_path` is `None`.
     pub async fn replace_verified_authority_state(
         &self,
         new_state: AuthorityState,
@@ -580,8 +573,6 @@ impl AclController {
             }
         }
 
-        // Only persists when authority_log_path is configured (no-op in embedded mode).
-        self.persist_current_state_if_configured().await?;
         self.state_rev_tx
             .send_modify(|rev| *rev = rev.saturating_add(1));
         Ok(())
@@ -614,19 +605,10 @@ impl AclController {
     /// AND closes EVERY active `iroh::Connection` held by `peer`.
     fn enforce_root_pen_kick(&self, peer: &Ed25519PublicKey) {
         let mut cancelled_sessions = 0usize;
-        let matching_keys: Vec<(Ed25519PublicKey, AclScope)> = self
-            .sessions
-            .iter()
-            .filter(|entry| entry.key().0 == *peer)
-            .map(|entry| *entry.key())
-            .collect();
-
-        for key in matching_keys {
-            if let Some(bucket) = self.sessions.get(&key) {
-                for entry in bucket.iter() {
-                    entry.value().cancel_and_abort();
-                    cancelled_sessions += 1;
-                }
+        if let Some(bucket) = self.sessions.get(peer) {
+            for entry in bucket.iter() {
+                entry.value().cancel_and_abort();
+                cancelled_sessions += 1;
             }
         }
 

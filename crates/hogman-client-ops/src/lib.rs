@@ -1,4 +1,4 @@
-//! Hogman V2 reusable pen, membership, directory, share, PO Box, wake, recovery, sync, and
+//! Hogman V2 reusable pen, membership, directory, share, PO Box, recovery, sync, and
 //! per-user background service operations shared between the `hogman` CLI, `DaemonRuntime`, and
 //! `hogman vt100`.
 //!
@@ -13,9 +13,7 @@ pub mod service;
 
 #[cfg(unix)]
 pub(crate) use hogman_client_core::peer_uid;
-pub(crate) use hogman_client_core::{
-    CliError, Result, config, dev_guard, lock_log, registry_client,
-};
+pub(crate) use hogman_client_core::{CliError, Result, config, dev_guard, registry_client};
 
 pub(crate) mod state {
     pub use hogman_client_core::state::*;

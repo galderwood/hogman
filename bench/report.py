@@ -329,12 +329,12 @@ def build_honest_wins(
         hogman_wins.append(
             "**Zero root, zero virtual NIC, per-port blast radius (architectural):** "
             "Hogman runs entirely as an unprivileged per-user process exposing only "
-            "explicit loopback ports/shares (`ALPN_GAME`, `ALPN_STREAM`, `ALPN_WEB`), "
+            "explicit loopback ports/shares (`ALPN_STREAM`, `ALPN_WEB`), "
             "whereas `kernel-wg` and `wireguard-go` require root / `CAP_NET_ADMIN` "
             "and attach a routable L3 tunnel interface."
         )
 
-    # 2b. Saturated game responsiveness (ALPN_GAME vs concurrent bulk downloads).
+    # 2b. Saturated game responsiveness (dedicated low-buffer ALPN_STREAM UDP channel vs concurrent bulk downloads).
     for p in ("clean_20ms_saturated", "clean_50ms_saturated", "lossy_3pct_50ms_saturated"):
         hg_tcp = _find_row(by_profile, p, "hogman-game", "tcp_ticks")
         if not hg_tcp or hg_tcp["p99_ms"] is None:
@@ -350,7 +350,7 @@ def build_honest_wins(
             hogman_wins.append(
                 f"**Saturated game TCP tick tail latency (`{p}`):** `hogman-game` held "
                 f"p99=**{hg_tcp['p99_ms']:.2f} ms** (>150ms={_fmt_stutters(hg_tcp['stutters_gt_150ms'], hg_tcp['stutters_gt_150ms_pct'])}) "
-                f"under concurrent bulk download via its separate low-buffer `ALPN_GAME` channel "
+                f"under concurrent bulk download via its separate low-buffer `ALPN_STREAM` UDP channel "
                 f"(vs {'; '.join(better_vs)})."
             )
 

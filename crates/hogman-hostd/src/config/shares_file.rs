@@ -1,9 +1,9 @@
-//! Strictly local `0600` `O_NOFOLLOW` shares file (`LocalSharesFile`) and PID file
-//! (`PidFileGuard`) for GMK-free `hogman-hostd` live `SIGHUP` reloading (`#4393`, `#4395`, `#4402`).
+//! Strictly local `0600` `O_NOFOLLOW` shares file (`LocalSharesFile`) for embedded
+//! `hogman-hostd` live share reloading (`#4393`, `#4395`, `#4402`).
 //!
 //! Exported publicly from `hogman_hostd::config` so `hogman-cli` (`hogman share`)
-//! shares the exact same validated JSON schema, strict `0600` atomic writer, PID file
-//! reader, and target validation rules without any control socket.
+//! and `hogman-daemon` share the exact same validated JSON schema, strict `0600` atomic
+//! writer, and target validation rules.
 
 use std::collections::HashSet;
 use std::io::{self, Read as _, Write as _};
@@ -21,7 +21,7 @@ use super::target_validation::verify_trusted_os_compat_symlink;
 use super::target_validation::{
     TargetValidationPolicy, validate_folder_target, validate_web_target,
 };
-use super::{ShareConfig, ShareScope, UpstreamTarget, parse_spki_sha256_pin};
+use super::{ShareConfig, UpstreamTarget, parse_spki_sha256_pin};
 use crate::{HostdError, Result};
 
 /// Current schema version for [`LocalSharesFile`] (`v0.2.15` slimmed opinionated format).
@@ -29,15 +29,6 @@ pub const LOCAL_SHARES_FILE_VERSION: u32 = 2;
 
 /// Maximum allowed size of a local `shares.json` file (`256 KiB`).
 pub const MAX_LOCAL_SHARES_FILE_BYTES: u64 = 256 * 1024;
-
-/// Maximum allowed size of a local `hostd.pid` file (`64 bytes`).
-pub const MAX_HOSTD_PID_FILE_BYTES: u64 = 64;
-
-/// Current schema version for [`HostdRuntimeModeFile`].
-pub const HOSTD_RUNTIME_MODE_FILE_VERSION: u32 = 1;
-
-/// Maximum allowed size of a local `<pid_file>.mode.json` runtime mode file (`4 KiB`).
-pub const MAX_HOSTD_RUNTIME_MODE_FILE_BYTES: u64 = 4096;
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -54,7 +45,7 @@ pub enum LocalShareKind {
     Folder,
 }
 
-/// Complete local shares file persisted as `0600` JSON alongside `hostd.json`.
+/// Complete local shares file persisted as `0600` JSON under `<state_dir>/pens/<gid>/shares.json`.
 ///
 /// `hogman-hostd` remains 100% GMK-free: this file stores only local routing targets
 /// and public scope metadata (`slug`, `fqdn`),
@@ -158,8 +149,6 @@ impl LocalShareSpec {
         pen_apex: &str,
         policy: &TargetValidationPolicy,
     ) -> Result<ShareConfig> {
-        let scope = ShareScope::RootPen;
-
         let fqdn_str = match (&self.fqdn, default_pen_slug) {
             (Some(explicit), _) => explicit.clone(),
             (None, Some(pen_slug)) => format!("{}--{pen_slug}.{pen_apex}", self.slug),
@@ -242,7 +231,6 @@ impl LocalShareSpec {
 
         Ok(ShareConfig {
             fqdn: parsed.as_str().to_owned(),
-            scope,
             target,
             direct_only: self.direct_only,
         })
@@ -393,397 +381,69 @@ fn parse_local_shares_json(path: &Path, raw: &str) -> Result<LocalSharesFile> {
     Ok(parsed)
 }
 
-/// Returns the sibling exclusive lock file path for a `hostd.pid` file (`<pid_path>.lock`).
-pub fn pid_lock_path(pid_path: &Path) -> PathBuf {
-    let mut os = pid_path.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
+/// Maximum attempts for atomic file replacement on Windows when Defender or the search
+/// indexer briefly holds the target file open (`I-169`).
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS: usize = 6;
+
+/// Short per-retry backoff schedule (milliseconds) between Windows rename retries.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ATOMIC_RENAME_BACKOFF_MS: [u64; 5] = [10, 15, 20, 25, 25];
+
+/// Returns `true` iff `err` matches a transient Windows Defender / search-indexer sharing
+/// violation (`ERROR_SHARING_VIOLATION` = 32, `ERROR_ACCESS_DENIED` = 5, or
+/// `ErrorKind::PermissionDenied`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_transient_windows_rename_error(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+    ) || err.kind() == io::ErrorKind::PermissionDenied
 }
 
-/// Returns the sibling effective runtime mode file path for a `hostd.pid` file
-/// (`<pid_path>.mode.json`), written atomically (`0600` owner-only) under [`PidFileGuard`]
-/// (`@swinherd` `#6211`).
-pub fn pid_mode_path(pid_path: &Path) -> PathBuf {
-    let mut os = pid_path.as_os_str().to_os_string();
-    os.push(".mode.json");
-    PathBuf::from(os)
-}
-
-/// Truthful effective runtime mode published by standalone `hogman-hostd` alongside
-/// `hostd.pid` (`<pid_file>.mode.json`, `0600` owner-only, `<= 4 KiB`) so `hogman apply`
-/// and `hogman export` can observe whether standalone `hogman-hostd` is running in
-/// `sealed_sidecar` mode (even when forced in memory by `hogman hostd sidecar` rather than
-/// set in `hostd.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostdRuntimeModeFile {
-    /// Schema version (must equal [`HOSTD_RUNTIME_MODE_FILE_VERSION`] = `1`).
-    pub version: u32,
-    /// Effective `sealed_sidecar` mode of the running standalone `hogman-hostd` process.
-    pub sealed_sidecar: bool,
-    /// Share kinds accepted by this standalone `hogman-hostd` instance.
-    pub accepted_share_kinds: Vec<String>,
-    /// `ALPN_STREAM` listener target kinds accepted by this standalone `hogman-hostd` instance.
-    pub accepted_listener_targets: Vec<String>,
-}
-
-impl HostdRuntimeModeFile {
-    /// Constructs the canonical effective runtime mode document for `sealed_sidecar`.
-    pub fn for_sealed_sidecar(sealed_sidecar: bool) -> Self {
-        if sealed_sidecar {
-            Self {
-                version: HOSTD_RUNTIME_MODE_FILE_VERSION,
-                sealed_sidecar: true,
-                accepted_share_kinds: vec!["unix_socket".to_owned()],
-                accepted_listener_targets: vec!["unix".to_owned()],
+#[cfg_attr(not(windows), allow(dead_code))]
+fn retry_windows_rename_with<F, S>(mut op: F, mut sleep: S) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+    S: FnMut(std::time::Duration),
+{
+    for attempt in 0..WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt + 1 < WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS
+                    && is_transient_windows_rename_error(&err) =>
+            {
+                let delay_ms = WINDOWS_ATOMIC_RENAME_BACKOFF_MS
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(25);
+                sleep(std::time::Duration::from_millis(delay_ms));
             }
-        } else {
-            Self {
-                version: HOSTD_RUNTIME_MODE_FILE_VERSION,
-                sealed_sidecar: false,
-                accepted_share_kinds: vec!["web".to_owned(), "folder".to_owned()],
-                accepted_listener_targets: vec!["tcp".to_owned(), "unix".to_owned()],
-            }
+            Err(err) => return Err(err),
         }
     }
-
-    /// Validates schema version and mode consistency fail-closed.
-    pub fn validate(&self) -> Result<()> {
-        if self.version != HOSTD_RUNTIME_MODE_FILE_VERSION {
-            return Err(HostdError::Config(format!(
-                "unsupported HostdRuntimeModeFile version {} (expected {HOSTD_RUNTIME_MODE_FILE_VERSION})",
-                self.version
-            )));
-        }
-        if self.accepted_share_kinds.is_empty() {
-            return Err(HostdError::Config(
-                "HostdRuntimeModeFile accepted_share_kinds must not be empty".to_owned(),
-            ));
-        }
-        if self.accepted_listener_targets.is_empty() {
-            return Err(HostdError::Config(
-                "HostdRuntimeModeFile accepted_listener_targets must not be empty".to_owned(),
-            ));
-        }
-        for kind in &self.accepted_share_kinds {
-            let valid = if self.sealed_sidecar {
-                kind == "unix_socket"
-            } else {
-                matches!(kind.as_str(), "web" | "folder" | "unix_socket")
-            };
-            if !valid {
-                return Err(HostdError::Config(format!(
-                    "HostdRuntimeModeFile invalid accepted_share_kinds entry {kind:?} for sealed_sidecar={}",
-                    self.sealed_sidecar
-                )));
-            }
-        }
-        for target in &self.accepted_listener_targets {
-            let valid = if self.sealed_sidecar {
-                target == "unix"
-            } else {
-                matches!(target.as_str(), "tcp" | "udp" | "tcp_udp" | "unix")
-            };
-            if !valid {
-                return Err(HostdError::Config(format!(
-                    "HostdRuntimeModeFile invalid accepted_listener_targets entry {target:?} for sealed_sidecar={}",
-                    self.sealed_sidecar
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Loads and strictly validates a `0600`/`0400` `O_NOFOLLOW` `<pid_file>.mode.json` (`<= 4 KiB`).
-    pub fn load_from_file(path: &Path) -> Result<Self> {
-        let raw = read_strict_owner_file(path, MAX_HOSTD_RUNTIME_MODE_FILE_BYTES)?;
-        parse_hostd_runtime_mode_json(path, &raw)
-    }
-
-    /// Loads `<pid_file>.mode.json` if it exists, returning `Ok(None)` ONLY on genuine `ENOENT`.
-    pub fn load_from_file_optional(path: &Path) -> Result<Option<Self>> {
-        let Some(raw) = read_strict_owner_file_optional(path, MAX_HOSTD_RUNTIME_MODE_FILE_BYTES)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(parse_hostd_runtime_mode_json(path, &raw)?))
-    }
-
-    /// Atomically writes this [`HostdRuntimeModeFile`] with strict `0600` + `O_NOFOLLOW`.
-    pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        self.validate()?;
-        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
-            HostdError::Config(format!("failed to serialize hostd runtime mode file: {err}"))
-        })?;
-        write_strict_owner_file(path, &bytes, MAX_HOSTD_RUNTIME_MODE_FILE_BYTES)
-    }
+    unreachable!("WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS >= 1")
 }
 
-fn parse_hostd_runtime_mode_json(path: &Path, raw: &str) -> Result<HostdRuntimeModeFile> {
-    let parsed: HostdRuntimeModeFile = serde_json::from_str(raw).map_err(|err| {
-        HostdError::Config(format!(
-            "failed to parse hostd runtime mode file {}: {err}",
-            path.display()
-        ))
-    })?;
-    parsed.validate()?;
-    Ok(parsed)
-}
-
-/// RAII guard for a `0600` `O_NOFOLLOW` `hostd.pid` file, its sibling `<pid_file>.mode.json`
-/// effective runtime mode file, and its exclusively `flock`-locked sibling `<pid_file>.lock`
-/// file held for the entire lifetime of `hogman-hostd` (`87a-L2`, `@swinherd` `#6211`).
-///
-/// The 0-byte `0600` `<pid_file>.lock` inode is intentionally NOT unlinked on drop or error
-/// (matching `daemon.lock`) to prevent POSIX `flock` inode-swap races.
-#[derive(Debug)]
-pub struct PidFileGuard {
-    path: PathBuf,
-    lock_path: PathBuf,
-    mode_path: PathBuf,
-    pid: u32,
-    lock_file: Option<std::fs::File>,
-    removed: bool,
-}
-
-impl PidFileGuard {
-    /// Returns the PID file path managed by this guard.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Returns the sibling `<pid_file>.lock` path held by this guard.
-    pub fn lock_path(&self) -> &Path {
-        &self.lock_path
-    }
-
-    /// Returns the sibling `<pid_file>.mode.json` effective runtime mode file path.
-    pub fn mode_path(&self) -> &Path {
-        &self.mode_path
-    }
-
-    /// Returns the PID recorded in this PID file.
-    pub fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    /// Atomically writes or refreshes the sibling `<pid_file>.mode.json` (`0600`) to reflect
-    /// the standalone `hogman-hostd` instance's effective `sealed_sidecar` mode.
-    pub fn write_runtime_mode(&self, sealed_sidecar: bool) -> Result<()> {
-        HostdRuntimeModeFile::for_sealed_sidecar(sealed_sidecar).save_to_file(&self.mode_path)
-    }
-
-    /// Removes `hostd.pid` and `<pid_file>.mode.json` (if `hostd.pid` still belongs to this
-    /// process) and releases the exclusive lock on `<pid_file>.lock` while preserving the
-    /// 0-byte `0600` `.lock` inode to avoid POSIX `flock` inode-swap races. Safe to call
-    /// multiple times.
-    pub fn remove(&mut self) {
-        if self.removed {
-            return;
-        }
-        self.removed = true;
-        if let Ok(recorded) = read_pid_file(&self.path)
-            && recorded == self.pid
-        {
-            let _ = std::fs::remove_file(&self.path);
-            let _ = std::fs::remove_file(&self.mode_path);
-        }
-        if let Some(lock_file) = self.lock_file.take() {
-            let _ = lock_file.unlock();
-            drop(lock_file);
-        }
-    }
-}
-
-impl Drop for PidFileGuard {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
-/// Atomically writes the current process's PID to `path` (and `<path>.mode.json` with
-/// `sealed_sidecar = false`) with `0600` permissions and `O_NOFOLLOW` symlink defense,
-/// acquiring and holding an exclusive `flock` on sibling `<path>.lock` (`0600`, `O_NOFOLLOW`,
-/// owner-UID verified) for the lifetime of the returned [`PidFileGuard`].
-pub fn write_pid_file(path: &Path) -> Result<PidFileGuard> {
-    write_pid_file_with_mode(path, false)
-}
-
-/// Like [`write_pid_file`], recording the standalone `hogman-hostd` instance's effective
-/// `sealed_sidecar` runtime mode in sibling `<path>.mode.json` (`0600`, `O_NOFOLLOW`) under
-/// the exact same [`PidFileGuard`] lifecycle.
-pub fn write_pid_file_with_mode(path: &Path, sealed_sidecar: bool) -> Result<PidFileGuard> {
-    validate_file_path_basic(path)?;
-    let lock_path = pid_lock_path(path);
-    validate_file_path_basic(&lock_path)?;
-    let mode_path = pid_mode_path(path);
-    validate_file_path_basic(&mode_path)?;
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let _ = verify_ancestors_no_symlinks(parent)?;
-    create_dir_all_owner_only(parent)?;
-    let _ = verify_ancestors_no_symlinks(parent)?;
-
-    // Refuse overwriting an existing symlink, non-regular file, or foreign-owned PID/mode file
-    // before touching `<path>.lock`.
-    for target in [path, mode_path.as_path()] {
-        match std::fs::symlink_metadata(target) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(HostdError::Config(format!(
-                        "refusing to write {}: destination is a symlink",
-                        target.display()
-                    )));
-                }
-                if !meta.file_type().is_file() {
-                    return Err(HostdError::Config(format!(
-                        "refusing to write {}: destination is not a regular file",
-                        target.display()
-                    )));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let expected_uid = current_effective_uid()?;
-                    if meta.uid() != expected_uid {
-                        return Err(HostdError::Config(format!(
-                            "refusing to overwrite {}: owned by UID {}, expected current UID {expected_uid}",
-                            target.display(),
-                            meta.uid()
-                        )));
-                    }
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(HostdError::Config(format!(
-                    "failed to stat destination {}: {err}",
-                    target.display()
-                )));
-            }
-        }
-    }
-
-    let mut lock_opts = std::fs::OpenOptions::new();
-    lock_opts.read(true).write(true).create(true);
-    #[cfg(unix)]
+/// Atomically replaces `dst` with `src`, retrying briefly ONLY on Windows for transient
+/// Defender / search-indexer sharing violations (`ERROR_SHARING_VIOLATION` /
+/// `ERROR_ACCESS_DENIED` / `PermissionDenied`). Propagates all errors strictly once
+/// retries exhaust or on any non-transient error.
+pub(crate) fn rename_replace_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        lock_opts.mode(0o600);
-        lock_opts
-            .custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
+        retry_windows_rename_with(|| std::fs::rename(src, dst), std::thread::sleep)
     }
-    let lock_file = lock_opts.open(&lock_path).map_err(|err| {
-        HostdError::Config(format!(
-            "failed to open PID lock file {} with O_NOFOLLOW: {err}",
-            lock_path.display()
-        ))
-    })?;
-    let lock_meta = lock_file.metadata().map_err(|err| {
-        HostdError::Config(format!(
-            "failed to fstat PID lock file {}: {err}",
-            lock_path.display()
-        ))
-    })?;
-    if !lock_meta.file_type().is_file() {
-        return Err(HostdError::Config(format!(
-            "PID lock path {} must be a regular file",
-            lock_path.display()
-        )));
-    }
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = lock_meta.permissions().mode() & 0o7777;
-        if (mode & 0o7177) != 0 {
-            return Err(HostdError::Config(format!(
-                "PID lock file {} has unsafe permissions {:04o}; require 0600",
-                lock_path.display(),
-                mode
-            )));
-        }
-        let expected_uid = current_effective_uid()?;
-        if lock_meta.uid() != expected_uid {
-            return Err(HostdError::Config(format!(
-                "PID lock file {} is owned by UID {}, expected current UID {expected_uid}",
-                lock_path.display(),
-                lock_meta.uid()
-            )));
-        }
-        if mode != 0o600 {
-            lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
+        std::fs::rename(src, dst)
     }
-
-    match lock_file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(HostdError::Config(format!(
-                "PID lock file {} is already held by another running hogman-hostd instance",
-                lock_path.display()
-            )));
-        }
-        Err(std::fs::TryLockError::Error(err)) => {
-            return Err(HostdError::Config(format!(
-                "failed to lock PID lock file {}: {err}",
-                lock_path.display()
-            )));
-        }
-    }
-
-    let pid = std::process::id();
-    let payload = format!("{pid}\n");
-    if let Err(err) = write_strict_owner_file(path, payload.as_bytes(), MAX_HOSTD_PID_FILE_BYTES) {
-        // Preserve the `.lock` inode so concurrent contenders never hit a POSIX flock inode swap.
-        let _ = lock_file.unlock();
-        return Err(err);
-    }
-
-    if let Err(err) = HostdRuntimeModeFile::for_sealed_sidecar(sealed_sidecar).save_to_file(&mode_path) {
-        let _ = std::fs::remove_file(path);
-        let _ = lock_file.unlock();
-        return Err(err);
-    }
-
-    Ok(PidFileGuard {
-        path: path.to_path_buf(),
-        lock_path,
-        mode_path,
-        pid,
-        lock_file: Some(lock_file),
-        removed: false,
-    })
 }
 
-/// Reads and strictly validates a `0600`/`0400` `O_NOFOLLOW` same-UID PID file, returning
-/// the positive numeric PID so `hogman share` can safely `SIGHUP` the local same-UID
-/// `hogman-hostd` without any control socket.
-pub fn read_pid_file(path: &Path) -> Result<u32> {
-    let raw = read_strict_owner_file(path, MAX_HOSTD_PID_FILE_BYTES)?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HostdError::Config(format!(
-            "invalid PID file {} contents",
-            path.display()
-        )));
-    }
-    let pid: u32 = trimmed
-        .parse()
-        .map_err(|err| HostdError::Config(format!("invalid PID in {}: {err}", path.display())))?;
-    if pid == 0 {
-        return Err(HostdError::Config(format!(
-            "PID file {} must contain a positive PID, got 0",
-            path.display()
-        )));
-    }
-    Ok(pid)
-}
-
-/// Opens a strict owner-only local file (`shares.json`, `hostd.pid`) on Unix with
+/// Opens a strict owner-only local file (`shares.json`, `streams.json`, `cert_status.json`) on Unix with
 /// `O_NOFOLLOW | O_NONBLOCK`, verifying zero symlink traversal along ancestor directories,
 /// `fstat` regular file, owner UID == current `euid`, mode `0600` or `0400`
 /// (`(mode & 0o7177) == 0`, rejecting any group/world/exec/special bits), and bounded size
@@ -811,7 +471,7 @@ pub fn read_strict_owner_file_optional(path: &Path, max_bytes: u64) -> Result<Op
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
+        opts.custom_flags(crate::unix_sock::unix_o_nofollow() | crate::unix_sock::unix_o_nonblock());
     }
     let file = match opts.open(path) {
         Ok(f) => f,
@@ -959,7 +619,7 @@ pub fn write_strict_owner_file(path: &Path, bytes: &[u8], max_bytes: u64) -> Res
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
             opts.custom_flags(
-                crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock(),
+                crate::unix_sock::unix_o_nofollow() | crate::unix_sock::unix_o_nonblock(),
             );
         }
         let mut file = opts.open(&tmp_path)?;
@@ -971,13 +631,13 @@ pub fn write_strict_owner_file(path: &Path, bytes: &[u8], max_bytes: u64) -> Res
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        crate::acl::rename_replace_atomic(&tmp_path, path)?;
+        rename_replace_atomic(&tmp_path, path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             let mut dir_opts = std::fs::OpenOptions::new();
             dir_opts.read(true).custom_flags(
-                crate::sidecar::unix_o_directory() | crate::sidecar::unix_o_nofollow(),
+                crate::unix_sock::unix_o_directory() | crate::unix_sock::unix_o_nofollow(),
             );
             if let Ok(dir) = dir_opts.open(parent) {
                 let _ = dir.sync_all();
@@ -1170,147 +830,71 @@ fn create_dir_all_owner_only(dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod shares_file_pid_lock_tests {
+mod rename_retry_tests {
     use super::*;
 
     #[test]
-    fn pid_file_guard_preserves_lock_inode_across_drop_and_allows_relock() {
-        let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("hm-pid-lock-inode-{}-{nonce}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-
-        let pid_path = dir.join("hostd.pid");
-        let lock_path = pid_lock_path(&pid_path);
-
-        let guard1 = write_pid_file(&pid_path).expect("first write_pid_file");
-        #[cfg(unix)]
-        let ino1 = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(&lock_path).unwrap().ino()
-        };
-        drop(guard1);
-
-        assert!(
-            !pid_path.exists(),
-            "hostd.pid must be removed when PidFileGuard drops"
+    fn i169_windows_rename_retry_recovers_after_transient_sharing_violations() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let res = retry_windows_rename_with(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(std::io::Error::from_raw_os_error(32)),
+                    2 => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "defender scan lock",
+                    )),
+                    _ => Ok(()),
+                }
+            },
+            |d| sleeps.push(d),
         );
-        assert!(
-            lock_path.exists(),
-            "hostd.pid.lock inode must be preserved across drop to prevent flock inode-swap races"
+        assert!(res.is_ok(), "attempt 3 should succeed: {res:?}");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(15),
+            ]
         );
-        let probe = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("open preserved lock file");
-        probe
-            .try_lock()
-            .expect("preserved lock file must be unlocked after PidFileGuard drop");
-        probe.unlock().unwrap();
-        drop(probe);
-
-        let guard2 =
-            write_pid_file(&pid_path).expect("second write_pid_file reuses preserved inode");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let ino2 = std::fs::symlink_metadata(&lock_path).unwrap().ino();
-            assert_eq!(
-                ino1, ino2,
-                "re-acquired PidFileGuard must reuse the exact same .lock inode"
-            );
-        }
-        drop(guard2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn pid_file_guard_writes_and_cleans_runtime_mode_file_for_serve_and_sealed_sidecar() {
-        let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("hm-pid-mode-file-{}-{nonce}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+    fn i169_windows_rename_retry_propagates_after_exhaustion_and_non_transient_immediately() {
+        let mut exhausted_attempts = 0usize;
+        let mut exhausted_sleeps = Vec::new();
+        let exhausted = retry_windows_rename_with(
+            || {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            |d| exhausted_sleeps.push(d),
+        );
+        let err = exhausted.expect_err("exhausted retries must propagate final error");
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(exhausted_attempts, WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS);
+        assert_eq!(exhausted_sleeps.len(), WINDOWS_ATOMIC_RENAME_MAX_ATTEMPTS - 1);
 
-        let pid_path = dir.join("hostd.pid");
-        let lock_path = pid_lock_path(&pid_path);
-        let mode_path = pid_mode_path(&pid_path);
-
-        // 1. Standard standalone mode (sealed_sidecar = false).
-        {
-            let guard = write_pid_file_with_mode(&pid_path, false).expect("write normal mode");
-            assert_eq!(guard.mode_path(), mode_path.as_path());
-            assert!(mode_path.exists());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::symlink_metadata(&mode_path)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o7777;
-                assert_eq!(perms, 0o600, "mode file must be 0600 owner-only");
-            }
-            let loaded = HostdRuntimeModeFile::load_from_file(&mode_path).unwrap();
-            assert_eq!(loaded.version, HOSTD_RUNTIME_MODE_FILE_VERSION);
-            assert!(!loaded.sealed_sidecar);
-            assert_eq!(loaded.accepted_share_kinds, vec!["web", "folder"]);
-            assert_eq!(loaded.accepted_listener_targets, vec!["tcp", "unix"]);
-        }
-        assert!(!pid_path.exists(), "hostd.pid removed on drop");
-        assert!(!mode_path.exists(), "hostd.pid.mode.json removed on drop");
-        assert!(lock_path.exists(), "hostd.pid.lock inode preserved on drop");
-
-        // 2. Sealed sidecar mode (e.g. forced in memory by `hogman hostd sidecar`).
-        {
-            let guard =
-                write_pid_file_with_mode(&pid_path, true).expect("write sealed_sidecar mode");
-            let loaded = HostdRuntimeModeFile::load_from_file(guard.mode_path()).unwrap();
-            assert_eq!(loaded.version, HOSTD_RUNTIME_MODE_FILE_VERSION);
-            assert!(loaded.sealed_sidecar);
-            assert_eq!(loaded.accepted_share_kinds, vec!["unix_socket"]);
-            assert_eq!(loaded.accepted_listener_targets, vec!["unix"]);
-
-            // Unknown fields or oversized/wrong-mode files fail closed.
-            let bad_path = dir.join("bad.mode.json");
-            write_strict_owner_file(
-                &bad_path,
-                br#"{"version":1,"sealed_sidecar":true,"accepted_share_kinds":["unix_socket"],"accepted_listener_targets":["unix"],"extra":1}"#,
-                MAX_HOSTD_RUNTIME_MODE_FILE_BYTES,
-            )
-            .unwrap();
-            assert!(HostdRuntimeModeFile::load_from_file(&bad_path).is_err());
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let link_path = dir.join("link.mode.json");
-                std::os::unix::fs::symlink(&mode_path, &link_path).unwrap();
-                assert!(HostdRuntimeModeFile::load_from_file(&link_path).is_err());
-
-                let loose_path = dir.join("loose.mode.json");
-                std::fs::copy(&mode_path, &loose_path).unwrap();
-                std::fs::set_permissions(&loose_path, std::fs::Permissions::from_mode(0o644))
-                    .unwrap();
-                assert!(HostdRuntimeModeFile::load_from_file(&loose_path).is_err());
-            }
-        }
-        assert!(!pid_path.exists());
-        assert!(!mode_path.exists());
-        assert!(lock_path.exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut non_transient_attempts = 0usize;
+        let mut non_transient_sleeps = 0usize;
+        let non_transient = retry_windows_rename_with(
+            || {
+                non_transient_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing temp file",
+                ))
+            },
+            |_| non_transient_sleeps += 1,
+        );
+        assert_eq!(
+            non_transient.expect_err("NotFound must fail immediately").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(non_transient_attempts, 1);
+        assert_eq!(non_transient_sleeps, 0);
     }
 }

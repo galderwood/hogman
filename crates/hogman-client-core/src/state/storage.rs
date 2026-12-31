@@ -501,8 +501,8 @@ impl ClientStore {
     /// atomically, and refreshes `self.pens`.
     ///
     /// Prevents concurrent cross-process writers from clobbering unrelated fields
-    /// (`host_shares_pins`, `cached_host_shares`, `pinned_share_hosts`, `auto_renew_grants`,
-    /// `auto_renew_audit`, `local_host_shares_seq`) while still failing closed on any
+    /// (`host_shares_pins`, `cached_host_shares`, `pinned_share_hosts`,
+    /// `local_host_shares_seq`) while still failing closed on any
     /// monotonic pin regression performed by `f`.
     pub fn mutate_pen_atomic<F>(&mut self, group_id: &GroupId, f: F) -> Result<PenClientRecord>
     where
@@ -590,7 +590,6 @@ impl ClientStore {
             webview_cache_purged: true,
         };
         write_persisted_pens(&self.root_dir, &merged)?;
-        let wakes_res = super::wakes::wipe_pen_wakes_file_locked(&self.root_dir, group_id);
 
         if let Some(prev) = self.pens.get_mut(group_id) {
             prev.zeroize_gmk_and_caches();
@@ -599,7 +598,6 @@ impl ClientStore {
         self.pens = merged;
         self.dirty_pens.clear();
         self.removed_pens.clear();
-        wakes_res?;
         Ok(())
     }
 
@@ -654,7 +652,6 @@ impl ClientStore {
         rec.directory = Some(new_directory);
         rec.directory_seq = 0;
         rec.reset_host_shares_for_new_epoch();
-        rec.auto_renew_grants.clear();
         rec.set_gmk(new_gmk)?;
         write_persisted_pens(&self.root_dir, &merged)?;
 
@@ -774,6 +771,31 @@ impl ClientStore {
             group_id,
             authority_log,
             false,
+            false,
+            mutate,
+            post_commit,
+        )
+    }
+
+    /// Same as [`Self::mutate_pen_with_locked_post_commit`], except skips rewriting
+    /// `client_state.json` when no durable persisted field changed, no authority log was written,
+    /// and no prior dirty/removed pen mutations were pending (`RUN-035` idle SSD/Defender hygiene).
+    pub fn mutate_pen_with_locked_post_commit_if_changed<T, FMut, FPost>(
+        &mut self,
+        group_id: &GroupId,
+        authority_log: Option<&AuthorityState>,
+        mutate: FMut,
+        post_commit: FPost,
+    ) -> Result<(PenClientRecord, T)>
+    where
+        FMut: FnOnce(&mut PenClientRecord) -> Result<()>,
+        FPost: FnOnce(&mut PenClientRecord, &Path) -> Result<T>,
+    {
+        self.mutate_pen_with_locked_post_commit_inner(
+            group_id,
+            authority_log,
+            false,
+            true,
             mutate,
             post_commit,
         )
@@ -801,6 +823,7 @@ impl ClientStore {
             group_id,
             Some(authority_log),
             true,
+            false,
             mutate,
             post_commit,
         )
@@ -811,6 +834,7 @@ impl ClientStore {
         group_id: &GroupId,
         authority_log: Option<&AuthorityState>,
         skip_log_if_behind: bool,
+        skip_write_if_unchanged: bool,
         mutate: FMut,
         post_commit: FPost,
     ) -> Result<(PenClientRecord, T)>
@@ -872,6 +896,7 @@ impl ClientStore {
             ));
         }
         let mut validated = validate_and_merge_pen_transition(Some(&existing), validated)?;
+        let had_pending_dirty = !self.dirty_pens.is_empty() || !self.removed_pens.is_empty();
         if should_write_log && let Some((state, entries, checkpoints)) = prebuilt_log {
             write_pen_authority_log_prebuilt_locked(
                 &self.root_dir,
@@ -881,8 +906,14 @@ impl ClientStore {
                 checkpoints,
             )?;
         }
+        let must_write_state = !skip_write_if_unchanged
+            || had_pending_dirty
+            || should_write_log
+            || !validated.persisted_eq(&existing);
         merged.insert(*group_id, validated.clone());
-        write_persisted_pens(&self.root_dir, &merged)?;
+        if must_write_state {
+            write_persisted_pens(&self.root_dir, &merged)?;
+        }
 
         restore_live_gmks(&mut self.pens, &mut merged);
         let returned = merged.get(group_id).cloned().unwrap_or(validated);
@@ -991,25 +1022,12 @@ impl ClientStore {
         for (gid, rec) in &pens {
             match rec.status {
                 PenLifecycleStatus::Active => continue,
-                PenLifecycleStatus::Frozen { .. } => {
-                    // Frozen pens intentionally preserve `wakes.json` across `RotateOwner`
-                    // recovery while `reserve_wake_slot_atomic` blocks dispatch unless `Active`.
+                PenLifecycleStatus::Frozen { .. }
+                | PenLifecycleStatus::Quarantined { .. }
+                | PenLifecycleStatus::PendingDelete { .. } => {
                     match keychain.delete_hot_secret(&HotKeySlot::PenGmk(*gid)) {
                         Ok(()) => swept += 1,
                         Err(err) => {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                    }
-                }
-                PenLifecycleStatus::Quarantined { .. }
-                | PenLifecycleStatus::PendingDelete { .. } => {
-                    let gmk_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(*gid));
-                    let wakes_res = super::wakes::wipe_pen_wakes_file_locked(&self.root_dir, gid);
-                    match (gmk_res, wakes_res) {
-                        (Ok(()), Ok(())) => swept += 1,
-                        (Err(err), _) | (Ok(()), Err(err)) => {
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }

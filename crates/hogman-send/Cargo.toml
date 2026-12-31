@@ -1,0 +1,48 @@
+[package]
+name = "hogman-send"
+description = "Isolated direct-only P2P file and folder transfer leaf crate built strictly on Core Primitives #3 (ephemeral ALPN_STREAM) and #4 (signed E2EE app messages)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Strictly NO `dev-client` feature (`RT-12a` / `D-117`) and ZERO direct `hogman-net`, `iroh`,
+# `hogman-daemon`, `hogman-hostd`, `hogman-owner-keys`, `hogman-client-ops`, `hogman-api-server`,
+# `hogman-tui`, or `hogman-cli` dependencies.
+[features]
+default = []
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+cap-std.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+hogman-client-core.workspace = true
+hogman-dag.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "io-util", "macros"] }
+tokio-util.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hogman-darwin-proc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+hogman-win-proc.workspace = true
+
+[dev-dependencies]
+hogman-dag = { workspace = true, features = ["test-support"] }

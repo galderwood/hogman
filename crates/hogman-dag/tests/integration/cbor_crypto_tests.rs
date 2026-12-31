@@ -792,3 +792,681 @@ fn directory_display_str_validation_and_decrypt_reject_control_bidi_and_overlong
         "SignedDirectorySnapshot::verify_and_decrypt MUST fail closed on poisoned display_name"
     );
 }
+
+#[test]
+fn cbor_map_golden_wire_parity() {
+    use std::collections::BTreeSet;
+    use hogman_dag::acme_proof::{FreshnessAttestation, KeyRotationProof, PenSlugBinding};
+    use hogman_dag::crypto::{
+        HostShareEntry, HostShareKind, HostSharesPayload, HybridKemPublicKey, StreamProto,
+        HybridSealedBox, SigAlg, SignedHostShares, WrappedGmk, X25519SecretKey,
+    };
+    use hogman_dag::log::{
+        AddDeviceOp, CancelDeleteOp, CertGrant, CheckpointBlob, CommitOwnerEkOp, DeletePenOp,
+        DeviceRecord, EmitCheckpointOp, GenesisOp, IssueCertGrantOp, LogOp, RaiseAlgFloorOp,
+        RelinkOp, RevokeDeviceOp, RevokeGrantOp, RotateOwnerOp, RotateRecoveryKeyOp,
+        SelfRevokeDeviceOp, SetDeviceHostOp, SignedLogEntry, UnsignedLogEntry,
+    };
+    use hogman_dag::pobox::{
+        DeviceAddBody, DirectEnvelope, DoorKind, DoorOpenPayload, KnockPayload, MailBody,
+        MailScope, OwnerEnvelope, POBOX_VERSION, ShoutEnvelope, SignedMailPayload,
+    };
+    use hogman_dag::recovery::{EncryptedRecoveryDk, RECOVERY_DK_CIPHERTEXT_LEN};
+    use hogman_dag::voucher::SignupAdmissionVoucher;
+    use hogman_dag::{GrantId, ML_KEM_768_CT_LEN, PROTOCOL_VERSION, XCHACHA20_NONCE_LEN};
+
+    let owner_sk = Ed25519SecretKey::from_bytes([0x11; 32]);
+    let owner_pk = owner_sk.public_key();
+    let rec_sk = Ed25519SecretKey::from_bytes([0x22; 32]);
+    let rec_pk = rec_sk.public_key();
+    let dev_sk = Ed25519SecretKey::from_bytes([0x33; 32]);
+    let dev_pk = dev_sk.public_key();
+    let dev2_pk = Ed25519SecretKey::from_bytes([0x44; 32]).public_key();
+    let group_id = GroupId([0xaa; 32]);
+    let grant_id = GrantId([0xbb; 16]);
+    let entry_hash_val = EntryHash([0xcc; 32]);
+    let key_commit = KeyCommit([0xdd; 32]);
+    let sig = Ed25519Signature([0xee; 64]);
+
+    let x25519_pk = X25519SecretKey::from_bytes([0x55; 32])
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let ek = HybridKemPublicKey {
+        wrap_alg: WrapAlg::X25519MlKem768,
+        ek_x25519: x25519_pk,
+        ek_mlkem: MlKem768EncapsulationKey([0x01; ML_KEM_768_EK_LEN]),
+    };
+    ek.validate().expect("deterministic HybridKemPublicKey valid");
+
+    let wrapped_gmk = WrappedGmk {
+        wrap_alg: WrapAlg::X25519MlKem768,
+        ct_mlkem: [0x21; ML_KEM_768_CT_LEN],
+        eph_x25519_pk: x25519_pk,
+        nonce: [0x22; XCHACHA20_NONCE_LEN],
+        ciphertext: [0x23; 48],
+    };
+    let enc_dir = hogman_dag::crypto::EncryptedDirectory {
+        nonce: [0x24; XCHACHA20_NONCE_LEN],
+        ciphertext: vec![0x25; 64],
+    };
+    let enc_rec_dk = EncryptedRecoveryDk {
+        nonce: [0x26; XCHACHA20_NONCE_LEN],
+        ciphertext: vec![0x27; RECOVERY_DK_CIPHERTEXT_LEN],
+    };
+    let freshness = FreshnessAttestation {
+        group_id,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        head_seq: 0,
+        head_hash: [0u8; 32],
+        issued_at_unix: 1_750_000_000,
+        expires_at_unix: 1_750_086_400,
+        sig_alg: SigAlg::Ed25519,
+        signature: vec![0x28; 64],
+    };
+    let binding = PenSlugBinding {
+        group_id,
+        owner_epoch: 1,
+        pen_slug: "myfarm".to_owned(),
+        sig_alg: SigAlg::Ed25519,
+        signature: vec![0x29; 64],
+    };
+    let rot_owner_proof = KeyRotationProof::Owner {
+        owner_epoch: 2,
+        new_pk_owner: dev2_pk,
+        recovery_sig: sig,
+    };
+    let rot_rec_proof = KeyRotationProof::Recovery {
+        owner_epoch: 2,
+        recovery_epoch: 2,
+        new_pk_recovery: dev_pk,
+        owner_sig: sig,
+        old_recovery_sig: sig,
+    };
+    let dev_pop = sign_device_pop(&dev_sk, &group_id, &ek).unwrap();
+
+    let cert_grant = CertGrant {
+        grant_id,
+        host_pubkey: dev_pk,
+        issuer_pubkey: owner_pk,
+        owner_epoch: 1,
+        ns1_grant_sig: sig,
+        expires_at_unix: 1_800_000_000,
+    };
+    let dev_rec = DeviceRecord {
+        device_pubkey: dev_pk,
+        key_alg: SigAlg::Ed25519,
+        ek: ek.clone(),
+        is_host: true,
+    };
+    let wrap_blob_key = WrapBlobKey::new(group_id, 1, 2, dev_pk);
+    let rev_ack_body = RevocationAckBody {
+        group_id,
+        host_pubkey: dev_pk,
+        owner_epoch: 1,
+        acked_seq: 5,
+        acked_entry_hash: entry_hash_val,
+        timestamp_unix: 1_750_000_000,
+    };
+    let rev_ack = RevocationAck {
+        body: rev_ack_body.clone(),
+        signature: sig,
+    };
+
+    let unsigned_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: entry_hash_val,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_pk,
+        co_signer: Some(rec_pk),
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: entry_hash_val,
+        }),
+    };
+    let signed_entry = SignedLogEntry {
+        body: unsigned_entry.clone(),
+        signature: sig,
+        co_signature: Some(sig),
+    };
+
+    let mut active_devices = BTreeMap::new();
+    active_devices.insert(dev_pk, dev_rec.clone());
+    let mut revoked_pubkeys = BTreeSet::new();
+    revoked_pubkeys.insert(dev2_pk);
+    let mut active_grants = BTreeMap::new();
+    active_grants.insert(grant_id, cert_grant.clone());
+    let mut revoked_grants = BTreeSet::new();
+    revoked_grants.insert(GrantId([0xbc; 16]));
+    let checkpoint_blob = CheckpointBlob {
+        group_id,
+        seq: 10,
+        prev_hash: entry_hash_val,
+        owner_epoch: 2,
+        recovery_epoch: 2,
+        pk_owner: owner_pk,
+        owner_key_alg: SigAlg::Ed25519,
+        pk_recovery: rec_pk,
+        recovery_key_alg: SigAlg::Ed25519,
+        ek_recovery: ek.clone(),
+        min_sig_alg: SigAlg::Ed25519,
+        min_wrap_alg: WrapAlg::X25519MlKem768,
+        gmk_epoch: 3,
+        key_commit,
+        active_devices,
+        revoked_pubkeys: revoked_pubkeys.clone(),
+        active_grants,
+        revoked_grants,
+        genesis_pk_owner: owner_pk,
+        genesis_pk_recovery: rec_pk,
+        key_rotations: vec![rot_owner_proof.clone(), rot_rec_proof.clone()],
+        genesis_hash: entry_hash_val,
+        last_spine_seq: 1,
+        last_spine_hash: entry_hash_val,
+        prev_checkpoint_seq: Some(5),
+        prev_checkpoint_hash: Some(entry_hash_val),
+        prefix_chain_hash: entry_hash_val,
+        freshness_attestation: freshness.clone(),
+        owner_ek_hash: Some([0x77; 32]),
+    };
+
+    let member_profile_some = MemberProfile {
+        handle: "alice".to_owned(),
+        device_name: "laptop".to_owned(),
+        member_id: Some([0x12; 16]),
+    };
+    let member_profile_none = MemberProfile {
+        handle: "bob".to_owned(),
+        device_name: "desktop".to_owned(),
+        member_id: None,
+    };
+    let share_def = ShareDefinition {
+        share_slug: "app".to_owned(),
+        display_name: "My App".to_owned(),
+        host_pubkey: dev_pk,
+        grant_id: Some(grant_id),
+    };
+    let mut dir_members = BTreeMap::new();
+    dir_members.insert(dev_pk, member_profile_some.clone());
+    let mut dir_shares = BTreeMap::new();
+    dir_shares.insert("app".to_owned(), share_def.clone());
+    let mut retired_handles = BTreeMap::new();
+    retired_handles.insert("carol".to_owned(), [0x13; 16]);
+    let dir_snap = DirectorySnapshot {
+        pen_name: "Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        members: dir_members,
+        shares: dir_shares,
+        pen_slug_binding: Some(binding.clone()),
+        allowed_relay_urls: vec!["https://relay.example.com".to_owned()],
+        owner_ek: Some(ek.clone()),
+        retired_handles,
+        handles_exhausted_at_unix: Some(1_750_000_000),
+        members_can_host: false,
+    };
+    let dir_snap_body = DirectorySnapshotBody {
+        group_id,
+        owner_epoch: 1,
+        gmk_epoch: 1,
+        dir_seq: 1,
+        author: owner_pk,
+        directory: enc_dir.clone(),
+    };
+    let signed_dir_snap = SignedDirectorySnapshot {
+        body: dir_snap_body.clone(),
+        signature: sig,
+    };
+
+    let host_share_stream = HostShareEntry {
+        slug: "ssh-box".to_owned(),
+        kind: HostShareKind::Stream,
+        display_name: Some("SSH".to_owned()),
+        stream_proto: None,
+        default_port: Some(2222),
+        stream_http_identity: true,
+        stream_allow_relay: true,
+    };
+    let host_share_udp_stream = HostShareEntry {
+        slug: "mc1".to_owned(),
+        kind: HostShareKind::Stream,
+        display_name: None,
+        stream_proto: Some(StreamProto::TcpUdp),
+        default_port: Some(25565),
+        stream_http_identity: false,
+        stream_allow_relay: false,
+    };
+    let host_shares_payload = HostSharesPayload {
+        group_id,
+        host_pubkey: dev_pk,
+        gmk_epoch: 1,
+        shares_seq: 2,
+        shares: vec![host_share_udp_stream.clone(), host_share_stream.clone()],
+    };
+    let signed_host_shares = SignedHostShares {
+        version: hogman_dag::crypto::HOST_SHARES_VERSION_V1,
+        group_id,
+        host_pubkey: dev_pk,
+        gmk_epoch: 1,
+        shares_seq: 2,
+        nonce: [0x31; XCHACHA20_NONCE_LEN],
+        ciphertext: vec![0x32; 64],
+        signature: sig,
+    };
+
+    let sealed_box = HybridSealedBox {
+        wrap_alg: WrapAlg::X25519MlKem768,
+        ct_mlkem: [0x41; ML_KEM_768_CT_LEN],
+        eph_x25519_pk: x25519_pk,
+        nonce: [0x42; XCHACHA20_NONCE_LEN],
+        ciphertext: vec![0x43; 4096 + 16],
+    };
+
+    let mut door_open = DoorOpenPayload {
+        version: POBOX_VERSION,
+        door_id: [0x51; 16],
+        group_id,
+        genesis_hash: entry_hash_val,
+        owner_epoch: 2,
+        pk_owner: owner_pk,
+        genesis_pk_owner: Some(rec_pk),
+        owner_ek_hash: Some([0x52; 32]),
+        pen_slug: "myfarm".to_owned(),
+        pen_apex: "hogman.test".to_owned(),
+        relay_urls: vec!["https://relay.example.com".to_owned()],
+        door_kind: DoorKind::JoinPen,
+        opener_pubkey: owner_pk,
+        door_ek: ek.clone(),
+        opened_at_unix: 1_750_000_000,
+        expires_at_unix: 1_750_003_600,
+        max_drops: 10,
+        sig,
+    };
+    door_open.sign(&owner_sk).unwrap();
+
+    let mut knock = KnockPayload {
+        version: POBOX_VERSION,
+        door_id: [0x51; 16],
+        group_id,
+        opener_pubkey: owner_pk,
+        pk_device: dev_pk,
+        device_key_alg: SigAlg::Ed25519,
+        ek_device: ek.clone(),
+        device_pop: dev_pop,
+        handle: "alice".to_owned(),
+        device_name: "laptop".to_owned(),
+        wants_host: false,
+        sent_at_unix: 1_750_000_100,
+        sig,
+    };
+    knock.sign(&dev_sk).unwrap();
+    let device_add_body = DeviceAddBody {
+        knock_payload: knock.clone(),
+    };
+
+    let mut signed_mail = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id,
+        msg_id: [0x61; 16],
+        sent_at_unix: 1_750_000_200,
+        sender_pubkey: dev_pk,
+        scope: MailScope::Direct {
+            recipient_device_pubkey: owner_pk,
+        },
+        body: MailBody::Envelope(
+            hogman_dag::pobox::AppEnvelope::new("dm", b"hello".to_vec()).unwrap(),
+        ),
+        sig,
+    };
+    signed_mail.sign(&dev_sk).unwrap();
+
+    let direct_env = DirectEnvelope {
+        group_id,
+        msg_id: [0x61; 16],
+        sender_device_pubkey: dev_pk,
+        recipient_device_pubkey: owner_pk,
+        sealed: sealed_box.clone(),
+    };
+    let owner_env = OwnerEnvelope {
+        group_id,
+        owner_epoch: 1,
+        msg_id: [0x62; 16],
+        sender_device_pubkey: dev_pk,
+        sealed: sealed_box.clone(),
+    };
+    let shout_env = ShoutEnvelope {
+        group_id,
+        gmk_epoch: 1,
+        pinned: true,
+        msg_id: [0x63; 16],
+        sender_pubkey: owner_pk,
+        nonce: [0x64; XCHACHA20_NONCE_LEN],
+        ciphertext: vec![0x65; 4096 + 16],
+    };
+
+    let voucher = SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: group_id.to_hex(),
+        pen_slug: "myfarm".to_owned(),
+        tier: "paid".to_owned(),
+        issued_at: 1_750_000_000,
+        expires_at: 1_750_003_600,
+        nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+        signature_hex: hex::encode([0x71u8; 64]),
+    };
+
+    let log_ops: Vec<(&str, LogOp)> = vec![
+        (
+            "LogOp::Genesis",
+            LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_pk,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_pk,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: ek.clone(),
+                enc_dk_recovery: enc_rec_dk.clone(),
+                initial_device_pubkey: dev_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: ek.clone(),
+                initial_device_pop: dev_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrapped_gmk.clone(),
+                recovery_wrap: wrapped_gmk.clone(),
+                key_commit,
+                directory: enc_dir.clone(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: freshness.clone(),
+                owner_ek_hash: Some([0x78; 32]),
+            })),
+        ),
+        (
+            "LogOp::AddDevice",
+            LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: dev_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek.clone(),
+                device_pop: dev_pop,
+                is_host: false,
+                device_wrap: wrapped_gmk.clone(),
+            })),
+        ),
+        (
+            "LogOp::RevokeDevice",
+            LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: dev_pk,
+                gmk_epoch: 2,
+                key_commit,
+                recovery_wrap: wrapped_gmk.clone(),
+                directory: enc_dir.clone(),
+                additional_device_pubkeys: revoked_pubkeys.clone(),
+            })),
+        ),
+        (
+            "LogOp::Relink",
+            LogOp::Relink(Box::new(RelinkOp {
+                old_device_pubkey: dev2_pk,
+                new_device_pubkey: dev_pk,
+                new_device_key_alg: SigAlg::Ed25519,
+                new_device_ek: ek.clone(),
+                new_device_pop: dev_pop,
+                is_host: true,
+                gmk_epoch: 2,
+                key_commit,
+                recovery_wrap: wrapped_gmk.clone(),
+                directory: enc_dir.clone(),
+            })),
+        ),
+        (
+            "LogOp::IssueCertGrant",
+            LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: dev_pk,
+                expires_at_unix: 1_800_000_000,
+                ns1_grant_sig: sig,
+            }),
+        ),
+        (
+            "LogOp::RevokeGrant",
+            LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
+        ),
+        (
+            "LogOp::EmitCheckpoint",
+            LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: entry_hash_val,
+            }),
+        ),
+        (
+            "LogOp::RaiseAlgFloor",
+            LogOp::RaiseAlgFloor(RaiseAlgFloorOp {
+                new_min_sig_alg: SigAlg::Ed25519,
+                new_min_wrap_alg: WrapAlg::X25519MlKem768,
+            }),
+        ),
+        (
+            "LogOp::RotateOwner",
+            LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: 2,
+                pk_owner_new: dev2_pk,
+                pk_owner_new_alg: SigAlg::Ed25519,
+                revoked_device_pubkeys: revoked_pubkeys.clone(),
+                gmk_epoch: 2,
+                key_commit,
+                recovery_wrap: wrapped_gmk.clone(),
+                directory: enc_dir.clone(),
+                ns1_rotate_sig: sig,
+                freshness_attestation: freshness.clone(),
+                owner_ek_hash: Some([0x79; 32]),
+            })),
+        ),
+        (
+            "LogOp::RotateRecoveryKey",
+            LogOp::RotateRecoveryKey(Box::new(RotateRecoveryKeyOp {
+                new_recovery_epoch: 2,
+                pk_recovery_new: dev2_pk,
+                pk_recovery_new_alg: SigAlg::Ed25519,
+                ek_recovery_new: ek.clone(),
+                enc_dk_recovery_new: enc_rec_dk.clone(),
+                gmk_epoch: 2,
+                key_commit,
+                recovery_wrap: wrapped_gmk.clone(),
+                directory: enc_dir.clone(),
+                ns1_recovery_rotate_owner_sig: sig,
+                ns1_recovery_rotate_old_sig: sig,
+                freshness_attestation: freshness.clone(),
+            })),
+        ),
+        (
+            "LogOp::SetDeviceHost",
+            LogOp::SetDeviceHost(SetDeviceHostOp {
+                device_pubkey: dev_pk,
+                is_host: false,
+            }),
+        ),
+        (
+            "LogOp::CommitOwnerEk",
+            LogOp::CommitOwnerEk(CommitOwnerEkOp {
+                owner_ek_hash: [0x7a; 32],
+            }),
+        ),
+        (
+            "LogOp::DeletePen",
+            LogOp::DeletePen(DeletePenOp {
+                requested_at_unix: 1_750_000_000,
+            }),
+        ),
+        (
+            "LogOp::CancelDelete",
+            LogOp::CancelDelete(CancelDeleteOp { delete_seq: 3 }),
+        ),
+        (
+            "LogOp::SelfRevokeDevice",
+            LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+                device_pubkey: dev_pk,
+            }),
+        ),
+    ];
+
+    fn capture<'a, T: CanonicalCbor + PartialEq + std::fmt::Debug>(
+        name: &'a str,
+        val: &T,
+    ) -> (&'a str, usize, String) {
+        let bytes = val.to_canonical_cbor().expect(name);
+        let decoded = T::from_canonical_cbor(&bytes).expect(name);
+        assert_eq!(&decoded, val, "round-trip mismatch for {name}");
+        (name, bytes.len(), blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    let mut actual = vec![
+        capture("WrapBlobKey", &wrap_blob_key),
+        capture("CertGrant", &cert_grant),
+        capture("DeviceRecord", &dev_rec),
+        capture("RevocationAckBody", &rev_ack_body),
+        capture("RevocationAck", &rev_ack),
+        capture("UnsignedLogEntry", &unsigned_entry),
+        capture("SignedLogEntry", &signed_entry),
+        capture("CheckpointBlob", &checkpoint_blob),
+        capture("HybridKemPublicKey", &ek),
+        capture("WrappedGmk", &wrapped_gmk),
+        capture("HybridSealedBox", &sealed_box),
+        capture("MemberProfile(some)", &member_profile_some),
+        capture("MemberProfile(none)", &member_profile_none),
+        capture("ShareDefinition", &share_def),
+        capture("DirectorySnapshot", &dir_snap),
+        capture("EncryptedDirectory", &enc_dir),
+        capture("DirectorySnapshotBody", &dir_snap_body),
+        capture("SignedDirectorySnapshot", &signed_dir_snap),
+        capture("HostShareEntry(stream)", &host_share_stream),
+        capture("HostShareEntry(stream_udp)", &host_share_udp_stream),
+        capture("HostSharesPayload", &host_shares_payload),
+        capture("SignedHostShares", &signed_host_shares),
+        capture("EncryptedRecoveryDk", &enc_rec_dk),
+        capture("FreshnessAttestation", &freshness),
+        capture("PenSlugBinding", &binding),
+        capture("KeyRotationProof::Owner", &rot_owner_proof),
+        capture("KeyRotationProof::Recovery", &rot_rec_proof),
+        capture("DoorOpenPayload", &door_open),
+        capture("KnockPayload", &knock),
+        capture("DeviceAddBody", &device_add_body),
+        capture(
+            "MailScope::Direct",
+            &MailScope::Direct {
+                recipient_device_pubkey: owner_pk,
+            },
+        ),
+        capture("MailScope::Owner", &MailScope::Owner { owner_epoch: 2 }),
+        capture(
+            "MailScope::Shout",
+            &MailScope::Shout {
+                gmk_epoch: 3,
+                pinned: true,
+            },
+        ),
+        capture(
+            "MailBody::Envelope",
+            &MailBody::Envelope(
+                hogman_dag::pobox::AppEnvelope::new("dm", b"hi".to_vec()).unwrap(),
+            ),
+        ),
+        capture(
+            "MailBody::DeviceAdd",
+            &MailBody::DeviceAddRequest(Box::new(device_add_body.clone())),
+        ),
+        capture("SignedMailPayload", &signed_mail),
+        capture("DirectEnvelope", &direct_env),
+        capture("OwnerEnvelope", &owner_env),
+        capture("ShoutEnvelope", &shout_env),
+    ];
+    for (name, op) in &log_ops {
+        actual.push(capture(name, op));
+    }
+    let knock_unsigned = knock.canonical_cbor_without_sig().unwrap();
+    actual.push((
+        "KnockPayload::unsigned",
+        knock_unsigned.len(),
+        blake3::hash(&knock_unsigned).to_hex().to_string(),
+    ));
+    let voucher_cbor = encode_canonical(&voucher).unwrap();
+    actual.push((
+        "SignupAdmissionVoucher",
+        voucher_cbor.len(),
+        blake3::hash(&voucher_cbor).to_hex().to_string(),
+    ));
+
+    let expected: &[(&str, usize, &str)] = &[
+        ("WrapBlobKey", 75, "3383855d7efba8c0049a92621b43dc79821ef199d7bf5b1821131bb0987d87d6"),
+        ("CertGrant", 164, "be7280e65dbe83266940a7f929bd3770799fc52b6707067756cece09d05ef872"),
+        ("DeviceRecord", 1267, "e40704de5d0b8df7512391d4267f8bc1996e2bfbbc9bb0f3d263625461cc58bb"),
+        ("RevocationAckBody", 116, "6e5fe1879f811cf0a60fc68a15705bb5bb8d5845d11544b5c4ca35bb4bbce05f"),
+        ("RevocationAck", 185, "f82c6ed92030a30aa915ff07ce319dcc1a69633e11f07e3cd2e253ac0d7149ef"),
+        ("UnsignedLogEntry", 192, "ce93c97e9de36640a11628b04f514e61efa91ac88fe187b9bc2df0fec473e4ef"),
+        ("SignedLogEntry", 328, "b66efa062441dfa03cbf58eb3b4d118704e250c97d5662e6c02eea32e2cc6357"),
+        ("CheckpointBlob", 3608, "d35b3710dff24c139727a8c3bd77ff042f05bcc14975e912fa480a825b3aec10"),
+        ("HybridKemPublicKey", 1226, "ac457c8e3be1d6d465419cfe6be7ea682b81070c9dfc49c3ed5ae6afe01e754d"),
+        ("WrappedGmk", 1208, "625319e5601c91d48ad969e66b919ed3918cf148c2a8f52a996ad0d2f4bf86f7"),
+        ("HybridSealedBox", 5273, "001b5aef153687fa6e085785137359ca4bb9611cf318b3ee6f17bb8ea1a6e3d6"),
+        ("MemberProfile(some)", 34, "8d945f3862a584586d993761a458013bc6ac1de10a2a8854cf23f9ca9be63fec"),
+        ("MemberProfile(none)", 15, "1cba3929e4d53a1d51503f8b478c454d4e38416d46da568ed8c7d37c2fef37ce"),
+        ("ShareDefinition", 67, "fe521127027f171c03a3915c0e2f0e659f4f45ea5d2ad7fd3806b5e528bf557f"),
+        ("DirectorySnapshot", 1572, "a87f878fdba9cebdc72c073ebe604bd78a25e72f79c6257632ae3ec3e88b82b9"),
+        ("EncryptedDirectory", 95, "7d493af4980bbf270895d4f312208c7cc1917213e4c8651ba74a596e0eb87590"),
+        ("DirectorySnapshotBody", 173, "4b583087e558d6ac131fa274772e5e89d4ea27371ad3f3e6bcf960969a144891"),
+        ("SignedDirectorySnapshot", 242, "56bc07493cdd42fe284488851ae9e4a6ccb015bff17cf3472395286cf2607e7f"),
+        ("HostShareEntry(stream)", 25, "cdbb54412a455f4c4d0b4c270d1309e77d908444455099164f120e0758bdc918"),
+        ("HostShareEntry(stream_udp)", 14, "7922ea0428a6748a36917403f08d429b305c648b950860283e8ac67b44c03abd"),
+        ("HostSharesPayload", 116, "5517bf9fe09025af0a26698c8407e168dcb1e3280f593d6556735f92e232e775"),
+        ("SignedHostShares", 238, "4a6b358493f6f8d5b866e8ac04e5496df488918b895b8b00215e977d446107d0"),
+        ("EncryptedRecoveryDk", 3696, "bcf6e58c99fe5a4e9a5f2604bb5223ae71fedae33bcc336c8155b865b2d7268c"),
+        ("FreshnessAttestation", 158, "8e903c09187d783563f1e4f0ce816908b5aa90212f7911cf63bd7fd3c52aa667"),
+        ("PenSlugBinding", 115, "7498133acecaef51d36c578285e9d20f55143acbdb8910f637d83b03207f33c7"),
+        ("KeyRotationProof::Owner", 107, "c8a7af4b92f8cfefe857af29d3f4d46a91a2ef31c095ffa5da3ec9c98090d1e0"),
+        ("KeyRotationProof::Recovery", 176, "9361b8f317a791efb141e1c16a9b279720f0d0801de4bc8dfca4c5228d45a65c"),
+        ("DoorOpenPayload", 1593, "c6fc2bae738cdc2e091e3697c7f1b114ac2db279454e965e655a2c20b6b9fede"),
+        ("KnockPayload", 1512, "187bb7d1af7e3fb1283e6a1e98c73db51927615c588fa4c0217c3b4780636271"),
+        ("DeviceAddBody", 1514, "fedab509d812539f8b2ee3f0c266dfb641444776018d4ba838ddffc0aece6d82"),
+        ("MailScope::Direct", 38, "9a59d6c74bbfea74e9d39add8c67ce48236729bb9dac322315f604367c9ee79f"),
+        ("MailScope::Owner", 5, "75c77f718b9009fdfa99099b7638f8fe0f0c47142e22ec1725d27c06999b7c63"),
+        ("MailScope::Shout", 7, "5b0dca5fcfc8db4cfa0e25c07b702f53a969ed2533346b3e5c1c2fa74898976f"),
+        ("MailBody::Envelope", 11, "99a9d528ffd1d17afbfef8ff4d974d30341ff9d8640a0569194cd86c29fab79d"),
+        ("MailBody::DeviceAdd", 1518, "cd8e1a0ca3c86783847ba894e77f6287e4fbda67c36f6fab682ca086398238c3"),
+        ("SignedMailPayload", 218, "50660d6f3013aa57298abb4935bdb47e52deaeb77eff98967db1ef8c1225b51f"),
+        ("DirectEnvelope", 5398, "e78fde6f8f075115d2118e6af850aa8718b68feedcac54ff9a331032e28b85ad"),
+        ("OwnerEnvelope", 5365, "500e9818cd12cb1a156c3c9f47f22bc7b99b05c38783b4116d8285628d080328"),
+        ("ShoutEnvelope", 4236, "99876fc654cb238fbfef912cc39f2e5ce5ad759d610a51d98e086767a15e9113"),
+        ("LogOp::Genesis", 9081, "5b00a63517025085eceeec9857aeaa1cd456793f9584634b03fe890459a6eebd"),
+        ("LogOp::AddDevice", 2545, "e9d9399f97581879d1f696b24797b3b3bc23cda66bf66a89b6b4844256990502"),
+        ("LogOp::RevokeDevice", 1416, "96a1cbeafe4c6139f6c71fd9e71670313492ba5c4f30a72a3e1d074d677b65c3"),
+        ("LogOp::Relink", 2713, "48f6b13a0a34544e2e885310fdbe2d587752a448b632f2e1e3349b5e9247005b"),
+        ("LogOp::IssueCertGrant", 129, "267329bcae9a44580babeaf9e4beaf9bce49c54da38e242621c877eb01ed2c18"),
+        ("LogOp::RevokeGrant", 21, "657f630b60e6860f922424b1b8a7f6c2698fc64768a8c185c11fb5e93308eddf"),
+        ("LogOp::EmitCheckpoint", 38, "9398d851fc33dff8c66aea10c8eec5527ff5f4717973a31695484ee3946a96ca"),
+        ("LogOp::RaiseAlgFloor", 7, "f8e914b9cb284ca0e2c7958af0db999f5b8351b457a9b6f27315b127db3d77ec"),
+        ("LogOp::RotateOwner", 1681, "da29fe6a6c76ad4349b913a52cbec237d2578e737ed100e880ff333fdcb34c5c"),
+        ("LogOp::RotateRecoveryKey", 6601, "5b244e44a658390be7ab5d379ae5ecdfdda67cdde6ad8b8c3c143def550b43a2"),
+        ("LogOp::SetDeviceHost", 40, "1884795b5fbfb42dd6e6b788a7711dbcebf88688f48d946db8a052fff34055d4"),
+        ("LogOp::CommitOwnerEk", 38, "cde9415275c00e7d6bf191cfc41753d29b0e776fced6cf42d1878f8d5ccf6c6f"),
+        ("LogOp::DeletePen", 9, "c4abab4068fd92e3e95baa63bf0fc5faff780fc57336dcc043d066a363e6ea3a"),
+        ("LogOp::CancelDelete", 5, "e120765cc5e1ff7dc937bb6ddf5176a228ee14ad35f60c8f5da667e34f9ecd76"),
+        ("LogOp::SelfRevokeDevice", 38, "b49f8f8011e91c3cd3b40eb8e1ff191c5ad48811df5fb1563f9c5bff95ee6756"),
+        ("KnockPayload::unsigned", 1445, "c4d406f5c22d0bd194238f28212d8b5da88b8c0c41e01459f45b0d6ca50a6fb9"),
+        ("SignupAdmissionVoucher", 328, "3179aa41cd88eafc8f12aa111da59820e75e26a4ee3ca498047ef01fdff9ced3"),
+    ];
+
+    assert_eq!(actual.len(), expected.len());
+    for ((name, len, hash), &(exp_name, exp_len, exp_hash)) in actual.iter().zip(expected.iter()) {
+        assert_eq!(*name, exp_name);
+        assert_eq!(
+            (*len, hash.as_str()),
+            (exp_len, exp_hash),
+            "canonical CBOR RFC 8949 wire byte drift for {name}"
+        );
+    }
+    // Also verify all 3 signed PO Box payloads verify their signatures cleanly.
+    door_open.verify().expect("DoorOpenPayload verify");
+    knock.verify().expect("KnockPayload verify");
+    signed_mail.verify().expect("SignedMailPayload verify");
+}

@@ -30,8 +30,8 @@ use crate::ops::sync::{
 use crate::ops::{load_owner_kem_keypair, load_verified_pen_gmk, unix_now_secs};
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore, PenClientRecord,
-    PendingMemberRestore, delete_door_secret,
+    ClientStore, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord, PendingMemberRestore,
+    delete_door_secret,
 };
 
 use super::POBOX_MAX_ACK_BATCH;
@@ -126,7 +126,6 @@ pub struct PoboxApprovedDevice {
     pub auto_cert_grant_id: Option<GrantId>,
     pub auto_cert_grant_seq: Option<u64>,
     pub auto_cert_expires_at_unix: Option<i64>,
-    pub auto_renew_enabled: bool,
     /// 6-digit verification SAS displayed to the approver for `JoinPen` door approvals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sas: Option<String>,
@@ -138,7 +137,8 @@ pub struct PoboxApprovedDevice {
 #[allow(clippy::too_many_arguments)]
 async fn commit_pobox_add_device(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     state: &mut AuthorityState,
@@ -152,10 +152,9 @@ async fn commit_pobox_add_device(
     remove_retired_handle: Option<&str>,
     device_name: String,
     is_host: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<PoboxApprovedDevice> {
     let group_id = state.group_id();
-    let current_gmk = load_verified_pen_gmk(keychain, state)?;
+    let current_gmk = load_verified_pen_gmk(hot, state)?;
     let device_wrap = wrap_gmk(
         &current_gmk,
         &device_ek,
@@ -196,7 +195,6 @@ async fn commit_pobox_add_device(
     let mut auto_cert_grant_id = None;
     let mut auto_cert_grant_seq = None;
     let mut auto_cert_expires_at_unix = None;
-    let mut auto_renew_record: Option<AutoRenewGrantRecord> = None;
 
     if is_host {
         let grant_id = GrantId::generate()?;
@@ -242,19 +240,8 @@ async fn commit_pobox_add_device(
         auto_cert_grant_id = Some(grant_id);
         auto_cert_grant_seq = Some(grant_commit.seq);
         auto_cert_expires_at_unix = Some(expires_at_unix);
-        if !no_auto_renew {
-            auto_renew_record = Some(AutoRenewGrantRecord {
-                grant_id,
-                host_pubkey: device_pubkey,
-                scope: AutoRenewScope::RootPen,
-                ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                last_renewed_at_unix: now_unix,
-                expires_at_unix,
-            });
-        }
     }
 
-    let auto_renew_enabled = auto_renew_record.is_some();
     store.mutate_pen_with_locked_post_commit(
         &group_id,
         Some(state),
@@ -263,9 +250,6 @@ async fn commit_pobox_add_device(
             updated_rec.owner_epoch = state.owner_epoch();
             updated_rec.recovery_epoch = state.recovery_epoch();
             updated_rec.gmk_epoch = state.gmk_epoch();
-            if let Some(ar) = auto_renew_record {
-                updated_rec.record_auto_renew_grant(ar);
-            }
             Ok(())
         },
         |_, _| Ok(()),
@@ -286,7 +270,8 @@ async fn commit_pobox_add_device(
     dir.validate_identity_invariants()?;
     let pub_out = publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         state,
         Some(client),
         sk_owner,
@@ -308,7 +293,6 @@ async fn commit_pobox_add_device(
         auto_cert_grant_id,
         auto_cert_grant_seq,
         auto_cert_expires_at_unix,
-        auto_renew_enabled,
         sas: None,
         door_closed: false,
     })
@@ -336,7 +320,7 @@ pub struct ForwardedDeviceAdd {
 /// `pobox_send_owner` succeeds.
 pub async fn forward_device_add_to_owner(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
     client: &RegistryClient,
     sk_member: &Ed25519SecretKey,
     drop: &VerifiedPoboxDrop,
@@ -391,9 +375,8 @@ pub async fn forward_device_add_to_owner(
         );
     }
 
-    let _gmk = load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_member, &state).await?;
-    let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_member).await?;
+    let _gmk = load_or_unwrap_verified_pen_gmk(store, hot, client, sk_member, &state).await?;
+    let hydrated = load_or_hydrate_directory(store, hot, &state, Some(client), sk_member).await?;
     let requester_profile = hydrated
         .snapshot
         .members
@@ -452,11 +435,11 @@ pub async fn forward_device_add_to_owner(
         .await
     {
         Ok(_) => {
-            delete_door_secret(store, keychain, &drop.door_id)?;
+            delete_door_secret(store, hot, &drop.door_id)?;
             true
         }
         Err(err) if err.http_status() == Some(404) => {
-            delete_door_secret(store, keychain, &drop.door_id)?;
+            delete_door_secret(store, hot, &drop.door_id)?;
             true
         }
         Err(err) => {
@@ -533,7 +516,8 @@ pub fn inspect_pending_restore_for_handle(
 #[allow(clippy::too_many_arguments)]
 pub async fn backfill_join_drop_directory_if_missing(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     state: &AuthorityState,
@@ -669,7 +653,8 @@ pub async fn backfill_join_drop_directory_if_missing(
     dir.validate_identity_invariants()?;
     let pub_out = publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         state,
         Some(client),
         sk_owner,
@@ -696,7 +681,8 @@ pub async fn backfill_join_drop_directory_if_missing(
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_pobox_join_drop(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     drop: &VerifiedPoboxDrop,
@@ -706,7 +692,6 @@ pub async fn approve_pobox_join_drop(
     confirm_owner_handle: bool,
     confirmed_restore_handle: Option<&str>,
     close_door_after: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<PoboxApprovedDevice> {
     if drop.door_kind != DoorKind::JoinPen {
         bail!("expected a JoinPen door drop");
@@ -749,7 +734,7 @@ pub async fn approve_pobox_join_drop(
     }
 
     let mut hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(client), sk_owner).await?;
     let now_unix = unix_now_secs();
     reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, now_unix);
 
@@ -885,7 +870,8 @@ pub async fn approve_pobox_join_drop(
 
     let mut approved = commit_pobox_add_device(
         store,
-        keychain,
+        hot,
+        owner,
         client,
         sk_owner,
         &mut state,
@@ -899,7 +885,6 @@ pub async fn approve_pobox_join_drop(
         consumed_restore.then_some(final_handle.as_str()),
         drop.knock.device_name.clone(),
         effective_is_host,
-        no_auto_renew,
     )
     .await?;
     if consumed_restore {
@@ -916,11 +901,11 @@ pub async fn approve_pobox_join_drop(
             .await
         {
             Ok(_) => {
-                delete_door_secret(store, keychain, &drop.door_id)?;
+                delete_door_secret(store, hot, &drop.door_id)?;
                 approved.door_closed = true;
             }
             Err(err) if err.http_status() == Some(404) => {
-                delete_door_secret(store, keychain, &drop.door_id)?;
+                delete_door_secret(store, hot, &drop.door_id)?;
                 approved.door_closed = true;
             }
             Err(err) => {
@@ -969,7 +954,8 @@ pub async fn approve_pobox_join_drop(
 #[allow(clippy::too_many_arguments)]
 pub async fn backfill_owner_own_device_directory_if_missing(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     state: &AuthorityState,
@@ -1035,7 +1021,8 @@ pub async fn backfill_owner_own_device_directory_if_missing(
     );
     let pub_out = publish_directory_with_state(
         store,
-        keychain,
+        hot,
+        owner,
         state,
         Some(client),
         sk_owner,
@@ -1065,14 +1052,14 @@ pub async fn backfill_owner_own_device_directory_if_missing(
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_pobox_owner_own_device_drop(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     sk_opener: &Ed25519SecretKey,
     drop: &VerifiedPoboxDrop,
     sas_confirmed: bool,
     client_only: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<PoboxApprovedDevice> {
     if drop.door_kind != DoorKind::AddOwnDevice {
         bail!("expected an AddOwnDevice door drop");
@@ -1141,7 +1128,7 @@ pub async fn approve_pobox_owner_own_device_drop(
     }
 
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(client), sk_owner).await?;
     let owner_profile = hydrated
         .snapshot
         .members
@@ -1188,7 +1175,8 @@ pub async fn approve_pobox_owner_own_device_drop(
     let effective_is_host = !client_only;
     let mut approved = commit_pobox_add_device(
         store,
-        keychain,
+        hot,
+        owner,
         client,
         sk_owner,
         &mut state,
@@ -1202,7 +1190,6 @@ pub async fn approve_pobox_owner_own_device_drop(
         None,
         drop.knock.device_name.clone(),
         effective_is_host,
-        no_auto_renew,
     )
     .await?;
     approved.sas = Some(drop.sas.clone());
@@ -1214,11 +1201,11 @@ pub async fn approve_pobox_owner_own_device_drop(
         .await
     {
         Ok(_) => {
-            delete_door_secret(store, keychain, &drop.door_id)?;
+            delete_door_secret(store, hot, &drop.door_id)?;
             approved.door_closed = true;
         }
         Err(err) if err.http_status() == Some(404) => {
-            delete_door_secret(store, keychain, &drop.door_id)?;
+            delete_door_secret(store, hot, &drop.door_id)?;
             approved.door_closed = true;
         }
         Err(err) => {
@@ -1297,15 +1284,16 @@ pub struct OwnerRequestsBatch {
 /// 7-day TTL and count against the owner-lane caps (3/sender, 20/pen).
 pub async fn list_pobox_owner_requests(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     group_id: &GroupId,
 ) -> anyhow::Result<OwnerRequestsBatch> {
-    let owner_kp = load_owner_kem_keypair(keychain, *group_id)?;
+    let owner_kp = load_owner_kem_keypair(owner, *group_id)?;
     let (state, _) = sync_authority_state_from_registry(store, client, sk_owner, group_id).await?;
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(client), sk_owner).await?;
     let raw_items = client.pobox_list_owner(sk_owner, group_id).await?;
     let now_unix = unix_now_secs();
 
@@ -1417,14 +1405,15 @@ pub async fn list_pobox_owner_requests(
 ///   acking if `pk_device` is active in Layer-0 but missing from directory.
 /// - Otherwise commits `AddDevice(is_host)` + optional 90-day `CertGrant` + `PUT /directory`
 ///   BEFORE acking, respecting `client_only` and `dir.members_can_host` (`v0.2.15` §3.1).
+#[allow(clippy::too_many_arguments)]
 pub async fn process_pobox_owner_request(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     req: &VerifiedOwnerDeviceAdd,
     client_only: bool,
-    no_auto_renew: bool,
 ) -> anyhow::Result<OwnerRequestAction> {
     if req.knock.wants_host {
         bail!("DeviceAddRequest cannot request host/server role");
@@ -1476,7 +1465,7 @@ pub async fn process_pobox_owner_request(
     }
 
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(client), sk_owner).await?;
     let requester_profile = hydrated
         .snapshot
         .members
@@ -1529,7 +1518,8 @@ pub async fn process_pobox_owner_request(
         );
         let pub_out = publish_directory_with_state(
             store,
-            keychain,
+            hot,
+            owner,
             &state,
             Some(client),
             sk_owner,
@@ -1586,7 +1576,8 @@ pub async fn process_pobox_owner_request(
         !client_only && (hydrated.snapshot.members_can_host || is_owner_handle);
     let approved = commit_pobox_add_device(
         store,
-        keychain,
+        hot,
+        owner,
         client,
         sk_owner,
         &mut state,
@@ -1600,7 +1591,6 @@ pub async fn process_pobox_owner_request(
         None,
         req.knock.device_name.clone(),
         effective_is_host,
-        no_auto_renew,
     )
     .await?;
 
@@ -1617,13 +1607,14 @@ pub async fn process_pobox_owner_request(
 /// and unapproved new requests are left pending on the registry.
 pub async fn approve_pobox_owner_requests(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     client: &RegistryClient,
     sk_owner: &Ed25519SecretKey,
     group_id: &GroupId,
     approve_new: bool,
 ) -> anyhow::Result<(Vec<OwnerRequestAction>, usize)> {
-    let batch = list_pobox_owner_requests(store, keychain, client, sk_owner, group_id).await?;
+    let batch = list_pobox_owner_requests(store, hot, owner, client, sk_owner, group_id).await?;
     let mut actions = Vec::new();
     for req in &batch.requests {
         let is_recovery_or_dup = req.already_active || req.already_revoked;
@@ -1631,7 +1622,7 @@ pub async fn approve_pobox_owner_requests(
             continue;
         }
         let action = process_pobox_owner_request(
-            store, keychain, client, sk_owner, req, false, false,
+            store, hot, owner, client, sk_owner, req, false,
         )
         .await?;
         actions.push(action);

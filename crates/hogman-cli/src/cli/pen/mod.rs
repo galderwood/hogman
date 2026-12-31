@@ -17,12 +17,14 @@ use serde::Serialize;
 use crate::config::{HogmanConfig, mutate_config_atomic};
 use crate::ops::{
     cancel_restore_member, canonical_relay_url_str, collect_directory_relay_urls,
-    plan_restore_member, plan_upgrade_pen_format, rename_member, resolve_pen, restore_member,
-    set_pen_members_can_host, set_pen_relays, unix_now_secs, upgrade_pen_format,
+    plan_restore_member, rename_member, resolve_pen, restore_member, set_pen_members_can_host,
+    set_pen_relays, unix_now_secs,
 };
+use std::sync::Arc;
+
 use crate::state::{
-    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
-    open_owner_vault_readonly,
+    ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, PenLifecycleStatus, open_hot_keychain,
+    open_owner_vault_readonly, open_owner_vault_with_cache,
 };
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
@@ -237,17 +239,20 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
             let out = rename_member(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &old,
                 &new,
@@ -301,12 +306,14 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
 
             if cancel {
-                let out = cancel_restore_member(&mut store, &keychain, &resolved.pen, &handle)?;
+                let out = cancel_restore_member(&mut store, &owner, &resolved.pen, &handle)?;
                 if ctx.json {
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 } else {
@@ -323,12 +330,13 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
 
             let plan = plan_restore_member(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &handle,
                 offline,
@@ -372,7 +380,8 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
 
             let out = restore_member(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &handle,
                 offline,
@@ -437,7 +446,9 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
 
             let target_enabled = toggle.as_bool();
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             let safe_slug = sanitize_cli_display(&resolved.pen);
@@ -467,12 +478,13 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
 
             let out = set_pen_members_can_host(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 target_enabled,
                 offline,
@@ -514,120 +526,6 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                         }
                     }
                 }
-            }
-            Ok(())
-        }
-        PenCommand::UpgradeFormat { pen, yes, offline } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-            note_implicit_pen(ctx, &resolved);
-            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
-                let gid = rec.group_id;
-                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
-            }
-
-            let plan = plan_upgrade_pen_format(
-                &mut store,
-                &keychain,
-                &resolved.pen,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-
-            if plan.already_active {
-                let out = upgrade_pen_format(
-                    &mut store,
-                    &keychain,
-                    &resolved.pen,
-                    offline,
-                    ctx.allow_insecure_http,
-                )
-                .await?;
-                if ctx.json {
-                    println!("{}", serde_json::to_string_pretty(&out)?);
-                } else {
-                    println!(
-                        "Pen '{}' is already using Layer-1 Phase-B identity format ({} member(s), {} device(s)).",
-                        sanitize_cli_display(&out.pen_slug),
-                        out.upgraded_member_count,
-                        out.upgraded_device_count,
-                    );
-                }
-                return Ok(());
-            }
-
-            if !yes {
-                let interactive = std::io::stdin().is_terminal() && !ctx.json;
-                if !interactive {
-                    bail!(
-                        "upgrading pen '{}' directory format requires explicit confirmation (devices on Hogman <= 0.2.13 will stop syncing until updated); pass --yes non-interactively",
-                        sanitize_cli_display(&plan.pen_slug)
-                    );
-                }
-                let mut io = StdApproveIo;
-                let safe_slug = sanitize_cli_display(&plan.pen_slug);
-                let mut preview = format!(
-                    "Upgrade pen '{safe_slug}' to Layer-1 Phase-B identity format:\n  Active members to assign immutable member_id ({}):\n",
-                    plan.member_groups.len()
-                );
-                for g in &plan.member_groups {
-                    preview.push_str(&format!(
-                        "    - @{} ({} device{})\n",
-                        sanitize_cli_display(&g.handle),
-                        g.device_count,
-                        if g.device_count == 1 { "" } else { "s" }
-                    ));
-                }
-                if plan.stale_revoked_to_prune > 0 {
-                    preview.push_str(&format!(
-                        "  Stale revoked directory entries to prune: {}\n",
-                        plan.stale_revoked_to_prune
-                    ));
-                }
-                preview.push_str(
-                    "\nWARNING: devices on Hogman <= 0.2.13 will stop syncing, and so won't get revocations or GMK rotations, until updated.\nNote: handle retirement cannot retroactively cover handles removed before upgrading; audit existing handle-keyed app accounts after upgrading.\n\n",
-                );
-                preview.push_str(&format!(
-                    "Type UPGRADE (or '{safe_slug}') to confirm [anything else cancels]: "
-                ));
-                io.write_prompt(&preview)?;
-                let Some(line) = io.read_line()? else {
-                    io.write_output("Canceled.\n")?;
-                    return Ok(());
-                };
-                let typed = line.trim();
-                if typed != "UPGRADE" && typed != plan.pen_slug {
-                    io.write_output("Canceled.\n")?;
-                    return Ok(());
-                }
-            }
-
-            let out = upgrade_pen_format(
-                &mut store,
-                &keychain,
-                &resolved.pen,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                println!(
-                    "Upgraded pen '{}' to Layer-1 Phase-B identity format ({} member(s), {} device(s), dir_seq={}){offline_note}.",
-                    sanitize_cli_display(&out.pen_slug),
-                    out.upgraded_member_count,
-                    out.upgraded_device_count,
-                    out.dir_seq,
-                );
             }
             Ok(())
         }
@@ -776,7 +674,9 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 collect_directory_relay_urls(&relays)?
             };
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let explicit = pen.or(pen_flag);
             let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
@@ -784,7 +684,7 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             if let Ok(rec) = resolve_pen(&store, &pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
             }
             if !ctx.json {
                 if clear {
@@ -801,7 +701,8 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
 
             let out = set_pen_relays(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &pen,
                 if clear { &[] } else { &relays },
                 offline,

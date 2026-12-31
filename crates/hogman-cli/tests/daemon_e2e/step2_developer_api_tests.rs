@@ -2,17 +2,18 @@
 //! - Opt-in `<state_dir>/api/api.sock` HTTP/1.1 + JSON/SSE server (`developer_api.json`),
 //!   permissions (`0700` dir / `0600` socket), `DialGuard` exclusion, all 10 v1 endpoints,
 //!   `413 Payload Too Large` on oversize/non-empty bodies, `409 Conflict` on duplicate slugs,
-//!   empty `allowed_pens` fail-closed, `SecretDrop` metadata-only, `"pin": true` rejection,
-//!   Owner routes unreachable, `directory_updated` and `pen_revoked` closing `/v1/events`,
-//!   and per-item poison-pill isolation.
+//!   empty `allowed_pens` fail-closed, `"pin": true` rejection, Owner routes unreachable,
+//!   `directory_updated` and `pen_revoked` closing `/v1/events`, and arbitrary binary payload
+//!   isolation.
 //! - Daemon offline startup & SSE-reconnect PO Box drain emitting metadata-only events to
 //!   `<state_dir>/ipc.sock` `events` (and slow-reader lag disconnect + single-pen `PenRevoked`
 //!   auto-close).
 //! - Real `hogman` binary E2E for `hogman status --json` (`dir_seq`/`directory_etag`),
-//!   `hogman share list --json` (`cert_ready`), `hogman msg --peer ... --app ... '<json>'`,
+//!   `hogman share list --json` (`cert_ready`), `hogman msg --peer ... --app ... '<payload>'`,
 //!   `hogman inbox --watch --json` (daemon-only with `api.sock` disabled, single-line NDJSON,
 //!   `--from-start`/`--app`, SSE-reconnect live delivery), `hogman inbox --shouts --json`,
-//!   and `hogman inbox delete --sender <64-hex> <msg_id>`.
+//!   `hogman inbox read --sender <peer> <msg_id> [--out <path>]`, and
+//!   `hogman inbox delete --sender <peer> <msg_id>`.
 
 
 use crate::common;
@@ -38,22 +39,19 @@ use hogman_cli::daemon::{
 };
 use hogman_cli::ops::{
     CERT_STATUS_FILE_VERSION, CertStatusFile, ShareCertStatus, default_cert_status_path,
-    default_shares_file_path, load_master_seed_readonly, load_owner_secret_key,
-    load_verified_pen_gmk, store_device_hybrid_kem,
+    default_shares_file_path, load_owner_secret_key, load_verified_pen_gmk,
+    store_device_hybrid_kem,
 };
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
-    AgentResultEnvelope, ClientStore, InboxEntry, InboxKind, open_device_keychains, PenClientRecord,
-    PoboxReplayCache, append_inbox_entries, list_agent_results, list_inbox_entries,
-    store_agent_result, store_sealed_secret,
+    ClientStore, EnvelopeLane, PenClientRecord, PendingEnvelope, PoboxEnvelopeStore,
+    PoboxReplayCache, open_hot_keychain, open_owner_vault,
 };
-use hogman_dag::pobox::{
-    MailBody, MailScope, POBOX_VERSION, SignedMailPayload, seal_direct_mail,
-};
+use hogman_dag::pobox::{MAX_DIRECT_ENVELOPE_BYTES, POBOX_APP_DM, POBOX_APP_SHOUT};
 use hogman_dag::{
-    AddDeviceOp, CanonicalCbor, Ed25519PublicKey, Ed25519Signature, GroupId, HybridKemKeyPair,
-    LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry,
-    WrapAlg, derive_pen_transport_key, sign_device_pop, wrap_gmk,
+    AddDeviceOp, CanonicalCbor, Ed25519PublicKey, GroupId, HybridKemKeyPair, LogOp, MemberProfile,
+    PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
+    derive_pen_transport_key, sign_device_pop, wrap_gmk,
 };
 
 use common::mock_registry::MockRegistry;
@@ -205,22 +203,23 @@ async fn enroll_member_device(
     std::fs::set_permissions(member_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).unwrap();
-    let owner_kc = open_device_keychains(owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(owner_dir).unwrap();
+    let owner_vault = open_owner_vault(owner_dir).unwrap();
     let owner_rec = owner_store.find_by_slug(pen_slug).unwrap().clone();
     let gid = owner_rec.group_id;
-    let sk_owner = load_owner_secret_key(&owner_kc, gid).unwrap();
+    let sk_owner = load_owner_secret_key(&owner_vault, gid).unwrap();
     let mut state = owner_store
         .load_pen_authority_log(&gid)
         .unwrap()
         .expect("owner authority log");
-    let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+    let gmk = load_verified_pen_gmk(&owner_hot, &state).unwrap();
 
-    let mem_kc = open_device_keychains(member_dir).unwrap();
-    let mem_seed = hogman_cli::ops::load_or_init_master_seed(&mem_kc).unwrap();
+    let mem_hot = open_hot_keychain(member_dir).unwrap();
+    let mem_seed = hogman_cli::ops::load_or_init_master_seed(&mem_hot).unwrap();
     let mem_sk = derive_pen_transport_key(&mem_seed, &gid);
     let mem_pk = mem_sk.public_key();
     let mem_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&mem_kc, gid, &mem_kem).unwrap();
+    store_device_hybrid_kem(&mem_hot, gid, &mem_kem).unwrap();
     let mem_ek = mem_kem.public_key().unwrap();
 
     let add = UnsignedLogEntry {
@@ -439,135 +438,85 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     assert_eq!(listed_share["cert_ready"], true);
     assert_eq!(listed_share["local_owned"], true);
 
-    // 5. Seed local inbox with:
-    //    - 1 DirectText DM
+    // 5. Seed local unified PO Box store with:
+    //    - 1 Direct DM (`app: "dm"`)
     //    - 2 Shouts (#1 regular, #2 pinned)
-    //    - 1 valid AgentResult (`app: "bot/v1"`)
-    //    - 1 poison-pill corrupt non-CBOR AgentResult
-    //    - 1 poison-pill deep-JSON (> 32) AgentResult
-    //    - 1 sealed SecretDrop containing a canary secret (MUST stay metadata-only!)
+    //    - 1 UTF-8 JSON app envelope (`app: "bot/v1"`)
+    //    - 1 arbitrary binary app envelope (`app: "bot/v1"`, non-UTF-8 bytes)
     let alice_store = ClientStore::open(alice_dir.clone()).unwrap();
     let alice_rec = alice_store.get_pen(&gid).unwrap().clone();
     let alice_pk = alice_rec.device_pubkey;
     let now = unix_now_secs();
+    let env_store = PoboxEnvelopeStore::for_store(&alice_store, gid);
 
-    append_inbox_entries(
-        &alice_store,
-        &gid,
-        &[
-            InboxEntry {
-                kind: InboxKind::DirectText,
-                sender_pubkey_hex: bob_pk.to_hex(),
-                msg_id_hex: "01".repeat(16),
-                sent_at_unix: now - 50,
-                received_at_unix: now - 50,
+    let good_app_id = [0x11u8; 16];
+    let bin_app_id = [0x22u8; 16];
+    let bin_app_raw = b"\xff\xfe\x00binary-app-payload";
+
+    env_store
+        .record_and_store_batch_atomic(
+            &[
+                PendingEnvelope {
+                    lane: EnvelopeLane::Direct,
+                    app: POBOX_APP_DM.to_owned(),
+                    sender_pk: *bob_pk.as_bytes(),
+                    msg_id: [0x01; 16],
+                    sent_at_unix: now - 50,
+                    shout_seq: None,
+                    pinned: false,
+                    payload: b"hello from bob".to_vec(),
+                },
+                PendingEnvelope {
+                    lane: EnvelopeLane::Shout,
+                    app: POBOX_APP_SHOUT.to_owned(),
+                    sender_pk: *bob_pk.as_bytes(),
+                    msg_id: [0x02; 16],
+                    sent_at_unix: now - 40,
+                    shout_seq: Some(1),
+                    pinned: false,
+                    payload: b"shout one".to_vec(),
+                },
+                PendingEnvelope {
+                    lane: EnvelopeLane::Shout,
+                    app: POBOX_APP_SHOUT.to_owned(),
+                    sender_pk: *alice_pk.as_bytes(),
+                    msg_id: [0x03; 16],
+                    sent_at_unix: now - 30,
+                    shout_seq: Some(2),
+                    pinned: true,
+                    payload: b"shout two pinned".to_vec(),
+                },
+                PendingEnvelope {
+                    lane: EnvelopeLane::Direct,
+                    app: "bot/v1".to_owned(),
+                    sender_pk: *bob_pk.as_bytes(),
+                    msg_id: good_app_id,
+                    sent_at_unix: now - 20,
+                    shout_seq: None,
+                    pinned: false,
+                    payload: br#"{"task":"build","ok":true}"#.to_vec(),
+                },
+            ],
+            now - 20,
+            Some(2),
+        )
+        .unwrap();
+    env_store
+        .record_and_store_batch_atomic(
+            &[PendingEnvelope {
+                lane: EnvelopeLane::Direct,
+                app: "bot/v1".to_owned(),
+                sender_pk: *bob_pk.as_bytes(),
+                msg_id: bin_app_id,
+                sent_at_unix: now - 10,
                 shout_seq: None,
-                body_text: "hello from bob".to_owned(),
-            },
-            InboxEntry {
-                kind: InboxKind::Shout,
-                sender_pubkey_hex: bob_pk.to_hex(),
-                msg_id_hex: "02".repeat(16),
-                sent_at_unix: now - 40,
-                received_at_unix: now - 40,
-                shout_seq: Some(1),
-                body_text: "shout one".to_owned(),
-            },
-            InboxEntry {
-                kind: InboxKind::PinnedShout,
-                sender_pubkey_hex: alice_pk.to_hex(),
-                msg_id_hex: "03".repeat(16),
-                sent_at_unix: now - 30,
-                received_at_unix: now - 30,
-                shout_seq: Some(2),
-                body_text: "shout two pinned".to_owned(),
-            },
-        ],
-    )
-    .unwrap();
-
-    let good_ar_id = [0x11u8; 16];
-    let good_ar_cbor = AgentResultEnvelope::new(
-        "bot/v1",
-        "application/json",
-        br#"{"task":"build","ok":true}"#.to_vec(),
-    )
-    .unwrap()
-    .to_canonical_cbor()
-    .unwrap();
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &good_ar_id,
-        now - 20,
-        now - 20,
-        &good_ar_cbor,
-    )
-    .unwrap();
-
-    let bad_cbor_id = [0x22u8; 16];
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &bad_cbor_id,
-        now - 15,
-        now - 15,
-        b"not-valid-cbor-poison-pill",
-    )
-    .unwrap();
-
-    let deep_ar_id = [0x33u8; 16];
-    let deep_json = format!("{}0{}", "[".repeat(40), "]".repeat(40));
-    let deep_ar_cbor = AgentResultEnvelope::new("bot/v1", "application/json", deep_json.into_bytes())
-        .unwrap()
-        .to_canonical_cbor()
+                pinned: false,
+                payload: bin_app_raw.to_vec(),
+            }],
+            now - 10,
+            None,
+        )
         .unwrap();
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &deep_ar_id,
-        now - 10,
-        now - 10,
-        &deep_ar_cbor,
-    )
-    .unwrap();
-
-    // Seal a real SecretDrop envelope with a recognizable canary string.
-    let alice_kc = open_device_keychains(&alice_dir).unwrap();
-    let alice_kem = hogman_cli::ops::load_device_hybrid_kem(&alice_kc, gid).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
-    let bob_seed = load_master_seed_readonly(&bob_kc).unwrap();
-    let bob_sk = derive_pen_transport_key(&bob_seed, &gid);
-    let secret_msg_id = [0x44u8; 16];
-    let mut secret_payload = SignedMailPayload {
-        version: POBOX_VERSION,
-        group_id: gid,
-        msg_id: secret_msg_id,
-        sent_at_unix: now - 5,
-        sender_pubkey: bob_pk,
-        scope: MailScope::Direct {
-            recipient_device_pubkey: alice_pk,
-        },
-        body: MailBody::SecretDrop(b"SUPER_SECRET_CANARY_DO_NOT_LEAK".to_vec()),
-        sig: Ed25519Signature([0u8; 64]),
-    };
-    secret_payload.sign(&bob_sk).unwrap();
-    let sealed_env = seal_direct_mail(&alice_kem.public_key().unwrap(), &secret_payload)
-        .unwrap()
-        .to_canonical_cbor()
-        .unwrap();
-    store_sealed_secret(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &secret_msg_id,
-        &sealed_env,
-        now + 86_400 * 7,
-    )
-    .unwrap();
     drop(alice_store);
 
     // 6. Enable opt-in `developer_api.json` (`0600`) scoped strictly to `["dev-lab"]` and start daemon.
@@ -623,7 +572,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     assert_eq!(v["pens"][0]["dir_seq"], dir_seq);
     assert_eq!(v["pens"][0]["directory_etag"], format!("1:1:{dir_seq}"));
     assert!(v["pens"][0]["proxy_url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
-    assert!(v["pens"][0]["unread_count"].as_u64().unwrap() >= 6);
+    assert!(v["pens"][0]["unread_count"].as_u64().unwrap() >= 5);
 
     // 9. Test GET /v1/pens/dev-lab/members
     let (st, body) =
@@ -653,44 +602,35 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     assert_eq!(shares[0]["cert_ready"], true);
     assert_eq!(shares[0]["local_owned"], true);
 
-    // 11. Test GET /v1/pens/dev-lab/messages (SecretDrop metadata-only + poison-pill isolation + ?app pagination)
+    // 11. Test GET /v1/pens/dev-lab/messages (unified EnvelopeView + binary isolation + ?app pagination)
     let (st, body) =
         unix_http_request(&api_sock, Method::GET, "/v1/pens/dev-lab/messages", Bytes::new(), &[])
             .await;
     assert_eq!(st, StatusCode::OK);
-    let body_text = String::from_utf8_lossy(&body);
-    assert!(
-        !body_text.contains("SUPER_SECRET_CANARY_DO_NOT_LEAK"),
-        "SecretDrop plaintext MUST NEVER appear in GET /messages"
-    );
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let msgs = v["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 5, "expected 1 DM + 3 AgentResults + 1 SecretDrop metadata: {msgs:?}");
-    let sec_item = msgs.iter().find(|m| m["kind"] == "secret_drop").unwrap();
-    assert!(sec_item.get("body").is_none());
-    assert!(sec_item.get("body_b64").is_none());
-    assert!(sec_item["byte_len"].as_u64().unwrap() > 0);
+    assert_eq!(msgs.len(), 3, "expected 1 DM + 2 bot/v1 direct envelopes: {msgs:?}");
 
     let good_item = msgs
         .iter()
-        .find(|m| m["msg_id"] == hex::encode(good_ar_id))
+        .find(|m| m["msg_id"] == hex::encode(good_app_id))
         .unwrap();
-    assert_eq!(good_item["envelope_valid"], true);
-    assert_eq!(good_item["body"]["task"], "build");
+    assert_eq!(good_item["lane"], "direct");
+    assert_eq!(good_item["app"], "bot/v1");
+    assert_eq!(good_item["text"], r#"{"task":"build","ok":true}"#);
+    assert!(good_item["payload_b64"].as_str().is_some());
 
-    let bad_cbor_item = msgs
+    let bin_item = msgs
         .iter()
-        .find(|m| m["msg_id"] == hex::encode(bad_cbor_id))
+        .find(|m| m["msg_id"] == hex::encode(bin_app_id))
         .unwrap();
-    assert_eq!(bad_cbor_item["envelope_valid"], false);
-    assert!(bad_cbor_item["body_b64"].as_str().is_some());
-
-    let deep_item = msgs
-        .iter()
-        .find(|m| m["msg_id"] == hex::encode(deep_ar_id))
-        .unwrap();
-    assert_eq!(deep_item["envelope_valid"], false);
-    assert!(deep_item["body_b64"].as_str().is_some());
+    assert_eq!(bin_item["lane"], "direct");
+    assert_eq!(bin_item["app"], "bot/v1");
+    assert!(bin_item.get("text").is_none());
+    assert_eq!(
+        bin_item["payload_b64"],
+        data_encoding::BASE64.encode(bin_app_raw)
+    );
 
     // Indexed `?app=bot/v1&limit=1` pagination:
     let (st, body) = unix_http_request(
@@ -704,7 +644,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     assert_eq!(st, StatusCode::OK);
     let page1: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(page1["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(page1["messages"][0]["msg_id"], hex::encode(good_ar_id));
+    assert_eq!(page1["messages"][0]["msg_id"], hex::encode(good_app_id));
     let next_cursor = page1["next_cursor"].as_str().unwrap().to_owned();
 
     let (st, body) = unix_http_request(
@@ -718,7 +658,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     assert_eq!(st, StatusCode::OK);
     let page2: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(page2["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(page2["messages"][0]["msg_id"], hex::encode(deep_ar_id));
+    assert_eq!(page2["messages"][0]["msg_id"], hex::encode(bin_app_id));
 
     // 12. Test GET /v1/pens/dev-lab/shouts (+ ?since=1)
     let (st, body) = unix_http_request(
@@ -733,11 +673,12 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     let shouts_v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let shouts = shouts_v["shouts"].as_array().unwrap();
     assert_eq!(shouts.len(), 1);
+    assert_eq!(shouts[0]["lane"], "shout");
     assert_eq!(shouts[0]["shout_seq"], 2);
     assert_eq!(shouts[0]["pinned"], true);
-    assert_eq!(shouts[0]["body"], "shout two pinned");
+    assert_eq!(shouts[0]["text"], "shout two pinned");
 
-    // 13. Test POST /v1/pens/dev-lab/messages (DM + typed app + validation + 413)
+    // 13. Test POST /v1/pens/dev-lab/messages (DM + custom app + payload_b64 + validation + 413)
     let (st, body) = unix_http_request(
         &api_sock,
         Method::POST,
@@ -746,7 +687,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
             serde_json::to_vec(&serde_json::json!({
                 "peer_id": bob_pk.to_hex(),
                 "app": "ci-bot/v1",
-                "body": {"status": "green"}
+                "text": r#"{"status":"green"}"#
             }))
             .unwrap(),
         ),
@@ -756,8 +697,9 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     assert_eq!(st, StatusCode::OK, "POST app msg failed: {}", String::from_utf8_lossy(&body));
     let send_v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(send_v["accepted"].as_array().unwrap().len(), 1);
+    assert_eq!(send_v["app"], "ci-bot/v1");
 
-    // Also test plain text DM over POST /v1/pens/dev-lab/messages + >16 KiB text 413 + depth >32 400:
+    // Also test plain text DM over POST /v1/pens/dev-lab/messages + >44 KiB text 413 + both text & payload_b64 400:
     let (st, dm_body) = unix_http_request(
         &api_sock,
         Method::POST,
@@ -781,7 +723,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
         Bytes::from(
             serde_json::to_vec(&serde_json::json!({
                 "peer_id": bob_pk.to_hex(),
-                "text": "x".repeat(16 * 1024 + 1)
+                "text": "x".repeat(MAX_DIRECT_ENVELOPE_BYTES + 1)
             }))
             .unwrap(),
         ),
@@ -790,8 +732,6 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     .await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
 
-    let deep_send_json: serde_json::Value =
-        serde_json::from_str(&format!("{}0{}", "[".repeat(34), "]".repeat(34))).unwrap();
     let (st, _) = unix_http_request(
         &api_sock,
         Method::POST,
@@ -800,7 +740,8 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
             serde_json::to_vec(&serde_json::json!({
                 "peer_id": bob_pk.to_hex(),
                 "app": "ci-bot/v1",
-                "body": deep_send_json
+                "text": "a",
+                "payload_b64": "YQ=="
             }))
             .unwrap(),
         ),
@@ -818,7 +759,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
             serde_json::to_vec(&serde_json::json!({
                 "recipient": "@bob",
                 "app": "ci-bot/v1",
-                "body": {"x": 1}
+                "text": "x"
             }))
             .unwrap(),
         ),
@@ -888,7 +829,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     let del_uri = format!(
         "/v1/pens/dev-lab/messages/{}/{}",
         bob_pk.to_hex(),
-        hex::encode(good_ar_id)
+        hex::encode(good_app_id)
     );
     let (st, body) = unix_http_request(&api_sock, Method::DELETE, &del_uri, Bytes::new(), &[]).await;
     assert_eq!(st, StatusCode::OK, "DELETE failed: {}", String::from_utf8_lossy(&body));
@@ -899,13 +840,13 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     let (st, _) = unix_http_request(&api_sock, Method::DELETE, &del_uri, Bytes::new(), &[]).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // Verify replay.json tombstoned the deleted AgentResult!
+    // Verify replay.json tombstoned the deleted envelope!
     {
         let st_check = ClientStore::open(alice_dir.clone()).unwrap();
         let mut replay = PoboxReplayCache::load(&st_check, &gid).unwrap();
         assert!(
             !replay
-                .check_and_record(*bob_pk.as_bytes(), good_ar_id, now - 20, now)
+                .check_and_record(*bob_pk.as_bytes(), good_app_id, now - 20, now)
                 .unwrap(),
             "DELETE over api.sock MUST tombstone replay.json"
         );
@@ -1019,6 +960,7 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
         daemon.event_bus().publish(DaemonEvent::ShoutReceived {
             pen: "dev-lab".to_owned(),
             group_id: gid.to_hex(),
+            app: POBOX_APP_SHOUT.to_owned(),
             msg_id: format!("{i:032x}"),
             sender_peer_id: bob_pk.to_hex(),
             received_at_unix: now + i as i64,
@@ -1288,7 +1230,6 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     .await;
     assert_eq!(send1["accepted"].as_array().unwrap().len(), 1);
     assert_eq!(send1["app"], "echo-bot/req/v1");
-    assert_eq!(send1["content_type"], "application/json");
     let msg1_id = send1["accepted"][0].as_str().unwrap().to_owned();
 
     let (sh_ok, sh_out, sh_err) = run_hogman(
@@ -1323,7 +1264,7 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     );
 
     // 3. Wait for Bob's daemon startup PO Box drain (`DX-07`/`RT-04`) to automatically pull
-    //    BOTH the queued offline AgentResult AND the queued offline shout without manual `hogman inbox`!
+    //    BOTH the queued offline app envelope AND the queued offline shout without manual `hogman inbox`!
     let drained_startup = wait_until(Duration::from_secs(5), || {
         let dir = bob_dir.clone();
         let want_id = msg1_id.clone();
@@ -1331,19 +1272,26 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
             let Ok(st) = ClientStore::open_readonly(dir) else {
                 return false;
             };
-            let ar_ok = list_agent_results(&st, &gid)
-                .map(|v| v.iter().any(|m| m.msg_id_hex == want_id))
-                .unwrap_or(false);
-            let sh_ok = list_inbox_entries(&st, &gid)
-                .map(|v| v.iter().any(|e| e.body_text == "offline-shout"))
-                .unwrap_or(false);
-            ar_ok && sh_ok
+            let env_store = PoboxEnvelopeStore::for_store(&st, gid);
+            let Ok(all) = env_store.list() else {
+                return false;
+            };
+            let app_ok = all.iter().any(|m| m.msg_id_hex == want_id);
+            let sh_ok = all.iter().any(|m| {
+                m.lane == EnvelopeLane::Shout
+                    && m.app == POBOX_APP_SHOUT
+                    && hogman_cli::ops::pobox::parse_msg_id_hex(&m.msg_id_hex)
+                        .ok()
+                        .and_then(|id| env_store.load_payload(&m.sender_pubkey_hex, &id).ok().flatten())
+                        .is_some_and(|raw| &*raw == b"offline-shout")
+            });
+            app_ok && sh_ok
         }
     })
     .await;
     assert!(
         drained_startup,
-        "daemon MUST automatically drain queued offline AgentResult and shout on pen startup"
+        "daemon MUST automatically drain queued offline app envelope and shout on pen startup"
     );
 
     // Also wait for Bob's initial SSE `/watch` connection to register on MockRegistry.
@@ -1387,22 +1335,19 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
         .expect("expected first NDJSON line");
     let obj1: serde_json::Value =
         serde_json::from_str(&line1).expect("line1 must be valid compact single-line JSON");
-    assert_eq!(obj1["kind"], "agent_result");
+    assert_eq!(obj1["lane"], "direct");
     assert_eq!(obj1["pen"], "bot-pen");
     assert_eq!(obj1["msg_id"], msg1_id);
     assert_eq!(obj1["sender_peer_id"], alice_pk.to_hex());
     assert_eq!(obj1["app"], "echo-bot/req/v1");
-    assert_eq!(obj1["content_type"], "application/json");
-    assert_eq!(obj1["envelope_valid"], true);
-    assert_eq!(obj1["body"]["text"], "queued-offline");
+    assert_eq!(obj1["text"], r#"{"text":"queued-offline"}"#);
+    assert!(obj1["payload_b64"].as_str().is_some());
 
     // 5. Exercise SSE `/watch` reconnect PO Box drain (`DX-07`/`RT-04`):
-    //    Alice queues a SECOND AgentResult (MockRegistry emits NO pobox_* SSE frames!),
+    //    Alice queues a SECOND envelope (MockRegistry emits NO pobox_* SSE frames!),
     //    then we drop Bob's open SSE connection so Bob reconnects `/watch`, drains PO Box on
-    //    reconnect, emits `MessageReceived` onto `ipc.sock` `events`, and `hogman inbox --watch`
+    //    reconnect, emits `PoboxDirectReceived` onto `ipc.sock` `events`, and `hogman inbox --watch`
     //    immediately flushes line 2!
-    //    Advance past `msg1`'s integer second so `msg2.received_at_unix > msg1.received_at_unix`
-    //    deterministically for the `--since <msg1_id>` assertion below (independent of random msg_id).
     let msg1_received_at = obj1["received_at_unix"]
         .as_i64()
         .expect("obj1 must carry received_at_unix");
@@ -1443,37 +1388,36 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
         .expect("expected second NDJSON line");
     let obj2: serde_json::Value =
         serde_json::from_str(&line2).expect("line2 must be valid compact single-line JSON");
-    assert_eq!(obj2["kind"], "agent_result");
+    assert_eq!(obj2["lane"], "direct");
     assert_eq!(obj2["msg_id"], msg2_id);
-    assert_eq!(obj2["body"]["text"], "after-sse-reconnect");
+    assert_eq!(obj2["text"], r#"{"text":"after-sse-reconnect"}"#);
 
     let _ = watch_child.kill().await;
     let _ = watch_child.wait().await;
 
-    // 5b. Verify `--since <msg1_id>` replays ONLY `msg2_id` (plus a poison-pill AgentResult
-    //     projected with `envelope_valid: false` + `body_b64` without aborting the stream!),
-    //     while cold-start default emits ZERO pre-existing items!
-    let poison_id = [0xeeu8; 16];
+    // 5b. Verify `--since <msg1_id>` replays ONLY `msg2_id` (plus an arbitrary binary payload
+    //     projected with `payload_b64` and no `text` without aborting the stream!).
+    let binary_id = [0xeeu8; 16];
+    let binary_raw = vec![0xff, 0xfe, 0x00, 0xde, 0xad, 0xbe, 0xef];
     {
         let bob_st = ClientStore::open(bob_dir.clone()).unwrap();
-        let deep_payload = AgentResultEnvelope::new(
-            "echo-bot/req/v1",
-            "application/json",
-            format!("{}0{}", "[".repeat(40), "]".repeat(40)).into_bytes(),
-        )
-        .unwrap()
-        .to_canonical_cbor()
-        .unwrap();
-        store_agent_result(
-            &bob_st,
-            &gid,
-            &alice_pk.to_hex(),
-            &poison_id,
-            unix_now_secs() + 10,
-            unix_now_secs() + 10,
-            &deep_payload,
-        )
-        .unwrap();
+        let env_store = PoboxEnvelopeStore::for_store(&bob_st, gid);
+        env_store
+            .record_and_store_batch_atomic(
+                &[PendingEnvelope {
+                    lane: EnvelopeLane::Direct,
+                    app: "echo-bot/req/v1".to_owned(),
+                    sender_pk: *alice_pk.as_bytes(),
+                    msg_id: binary_id,
+                    sent_at_unix: unix_now_secs() + 10,
+                    shout_seq: None,
+                    pinned: false,
+                    payload: binary_raw.clone(),
+                }],
+                unix_now_secs() + 10,
+                None,
+            )
+            .unwrap();
     }
 
     let mut since_child = Command::new(hogman_bin())
@@ -1504,18 +1448,17 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
         .expect("expected msg2 from --since");
     let s_obj1: serde_json::Value = serde_json::from_str(&s_line1).unwrap();
     assert_eq!(s_obj1["msg_id"], msg2_id);
-    assert_eq!(s_obj1["envelope_valid"], true);
+    assert_eq!(s_obj1["text"], r#"{"text":"after-sse-reconnect"}"#);
 
     let s_line2 = tokio::time::timeout(Duration::from_secs(5), since_lines.next_line())
         .await
         .unwrap()
         .unwrap()
-        .expect("expected poison pill item from --since without aborting");
+        .expect("expected binary item from --since without aborting");
     let s_obj2: serde_json::Value = serde_json::from_str(&s_line2).unwrap();
-    assert_eq!(s_obj2["msg_id"], hex::encode(poison_id));
-    assert_eq!(s_obj2["envelope_valid"], false);
-    assert!(s_obj2["body_b64"].as_str().is_some());
-    assert!(s_obj2.get("body").is_none());
+    assert_eq!(s_obj2["msg_id"], hex::encode(binary_id));
+    assert_eq!(s_obj2["payload_b64"], data_encoding::BASE64.encode(&binary_raw));
+    assert!(s_obj2.get("text").is_none());
 
     let _ = since_child.kill().await;
     let _ = since_child.wait().await;
@@ -1528,7 +1471,7 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     .await;
     let shouts = shouts_json["shouts"].as_array().unwrap();
     assert_eq!(shouts.len(), 1);
-    assert_eq!(shouts[0]["body"], "offline-shout");
+    assert_eq!(shouts[0]["text"], "offline-shout");
 
     // 7. Verify `hogman inbox delete --sender <64-hex> <msg_id> --json` deletes + tombstones!
     let del_json = run_hogman_json(
@@ -1559,6 +1502,7 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
         bob_daemon.event_bus().publish(DaemonEvent::ShoutReceived {
             pen: "bot-pen".to_owned(),
             group_id: gid.to_hex(),
+            app: POBOX_APP_SHOUT.to_owned(),
             msg_id: format!("{i:032x}"),
             sender_peer_id: alice_pk.to_hex(),
             received_at_unix: 1_750_000_000 + i as i64,
@@ -1612,10 +1556,10 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
 }
 
 #[tokio::test]
-async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitization_e2e() {
+async fn inbox_read_cli_json_out_sender_scope_expiry_and_sanitization_e2e() {
     hogman_net::ensure_crypto_provider();
     let reg = MockRegistry::start().await;
-    let work = TempDirGuard::new("read-result");
+    let work = TempDirGuard::new("inbox-read");
     let alice_dir = work.path().join("alice");
     let bob_dir = work.path().join("bob");
     std::fs::create_dir_all(&alice_dir).unwrap();
@@ -1657,163 +1601,86 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
     let alice_store = ClientStore::open(alice_dir.clone()).unwrap();
     let alice_pk = alice_store.get_pen(&gid).unwrap().device_pubkey;
     let now = unix_now_secs();
+    let env_store = PoboxEnvelopeStore::for_store(&alice_store, gid);
 
-    // 1. Valid application/json AgentResult from Bob.
+    // 1. Expired envelope (> 7 days old) seeded first chronologically so replay watermark advances
+    //    monotonically — must be swept and fail closed as not found on `hogman inbox read`!
     let json_id = [0x11u8; 16];
-    let json_cbor = AgentResultEnvelope::new(
-        "build-bot/v1",
-        "application/json",
-        br#"{"status":"ok","steps":3}"#.to_vec(),
-    )
-    .unwrap()
-    .to_canonical_cbor()
-    .unwrap();
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &json_id,
-        now - 30,
-        now - 30,
-        &json_cbor,
-    )
-    .unwrap();
-
-    // 2. Poison-pill raw invalid CBOR AgentResult from Bob.
-    let poison_id = [0x22u8; 16];
-    let poison_raw = b"\xff\xfe\x1b[31mnot-valid-cbor-poison-pill";
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &poison_id,
-        now - 25,
-        now - 25,
-        poison_raw,
-    )
-    .unwrap();
-
-    // 3. Valid text/plain AgentResult containing ANSI CSI, OSC 52, BEL, and BiDi overrides.
-    let escape_id = [0x33u8; 16];
-    let escape_text = "hello \x1b[31mred\x1b]52;c;ZXZpbA==\x07 \u{202e}spoof";
-    let escape_cbor =
-        AgentResultEnvelope::new("log-bot/v1", "text/plain", escape_text.as_bytes().to_vec())
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &escape_id,
-        now - 20,
-        now - 20,
-        &escape_cbor,
-    )
-    .unwrap();
-
-    // 4. Valid application/json AgentResult containing BiDi and ESC inside JSON strings.
-    let json_escape_id = [0x34u8; 16];
-    let json_escape_payload = serde_json::to_vec(&serde_json::json!({
-        "msg": "val \x1b[31mred\x07 \u{202e}spoof"
-    }))
-    .unwrap();
-    let json_escape_cbor =
-        AgentResultEnvelope::new("log-bot/v1", "application/json", json_escape_payload)
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &json_escape_id,
-        now - 18,
-        now - 18,
-        &json_escape_cbor,
-    )
-    .unwrap();
-
-    // 5. Valid binary (application/octet-stream) AgentResult.
-    let bin_id = [0x44u8; 16];
-    let bin_payload = vec![0x00, 0x1b, 0x7f, 0xff, 0xde, 0xad, 0xbe, 0xef];
-    let bin_cbor = AgentResultEnvelope::new(
-        "bin-bot/v1",
-        "application/octet-stream",
-        bin_payload.clone(),
-    )
-    .unwrap()
-    .to_canonical_cbor()
-    .unwrap();
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &bin_id,
-        now - 15,
-        now - 15,
-        &bin_cbor,
-    )
-    .unwrap();
-
-    // 6. Expired AgentResult (> 7 days old) — must be swept and fail closed as not found!
+    let json_raw = br#"{"status":"ok","steps":3}"#;
     let expired_id = [0x55u8; 16];
     let old_ts = now - (8 * 86_400);
-    store_agent_result(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &expired_id,
-        old_ts,
-        old_ts,
-        &json_cbor,
-    )
-    .unwrap();
-
-    // 7. Sealed SecretDrop from Bob — MUST NEVER be decrypted or returned by `inbox read-result`!
-    let alice_kc = open_device_keychains(&alice_dir).unwrap();
-    let alice_kem = hogman_cli::ops::load_device_hybrid_kem(&alice_kc, gid).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
-    let bob_seed = load_master_seed_readonly(&bob_kc).unwrap();
-    let bob_sk = derive_pen_transport_key(&bob_seed, &gid);
-    let secret_id = [0x66u8; 16];
-    let mut secret_payload = SignedMailPayload {
-        version: POBOX_VERSION,
-        group_id: gid,
-        msg_id: secret_id,
-        sent_at_unix: now - 5,
-        sender_pubkey: bob_pk,
-        scope: MailScope::Direct {
-            recipient_device_pubkey: alice_pk,
-        },
-        body: MailBody::SecretDrop(b"SECRET_DROP_CANARY_NEVER_READ_RESULT".to_vec()),
-        sig: Ed25519Signature([0u8; 64]),
-    };
-    secret_payload.sign(&bob_sk).unwrap();
-    let sealed_env = seal_direct_mail(&alice_kem.public_key().unwrap(), &secret_payload)
-        .unwrap()
-        .to_canonical_cbor()
+    env_store
+        .record_and_store_batch_atomic(
+            &[PendingEnvelope {
+                lane: EnvelopeLane::Direct,
+                app: "build-bot/v1".to_owned(),
+                sender_pk: *bob_pk.as_bytes(),
+                msg_id: expired_id,
+                sent_at_unix: old_ts,
+                shout_seq: None,
+                pinned: false,
+                payload: json_raw.to_vec(),
+            }],
+            old_ts,
+            None,
+        )
         .unwrap();
-    store_sealed_secret(
-        &alice_store,
-        &gid,
-        &bob_pk.to_hex(),
-        &secret_id,
-        &sealed_env,
-        now + 86_400 * 7,
-    )
-    .unwrap();
+
+    // 2. Valid UTF-8 JSON envelope, ANSI/BiDi UTF-8 envelope, and arbitrary binary payload from Bob.
+    let bin_id = [0x44u8; 16];
+    let bin_payload = vec![0x00, 0x1b, 0x7f, 0xff, 0xde, 0xad, 0xbe, 0xef];
+    let escape_id = [0x33u8; 16];
+    let escape_text = "hello \x1b[31mred\x1b]52;c;ZXZpbA==\x07 \u{202e}spoof";
+
+    env_store
+        .record_and_store_batch_atomic(
+            &[
+                PendingEnvelope {
+                    lane: EnvelopeLane::Direct,
+                    app: "build-bot/v1".to_owned(),
+                    sender_pk: *bob_pk.as_bytes(),
+                    msg_id: json_id,
+                    sent_at_unix: now - 30,
+                    shout_seq: None,
+                    pinned: false,
+                    payload: json_raw.to_vec(),
+                },
+                PendingEnvelope {
+                    lane: EnvelopeLane::Direct,
+                    app: "log-bot/v1".to_owned(),
+                    sender_pk: *bob_pk.as_bytes(),
+                    msg_id: escape_id,
+                    sent_at_unix: now - 20,
+                    shout_seq: None,
+                    pinned: false,
+                    payload: escape_text.as_bytes().to_vec(),
+                },
+                PendingEnvelope {
+                    lane: EnvelopeLane::Direct,
+                    app: "bin-bot/v1".to_owned(),
+                    sender_pk: *bob_pk.as_bytes(),
+                    msg_id: bin_id,
+                    sent_at_unix: now - 15,
+                    shout_seq: None,
+                    pinned: false,
+                    payload: bin_payload.clone(),
+                },
+            ],
+            now - 15,
+            None,
+        )
+        .unwrap();
     drop(alice_store);
 
     let bob_hex = bob_pk.to_hex();
     let alice_hex = alice_pk.to_hex();
 
-    // (a) Valid application/json AgentResult via `inbox read-result --json`
+    // (a) Valid UTF-8 envelope via `inbox read --json`
     let res_json = run_hogman_json(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
             &hex::encode(json_id),
@@ -1823,25 +1690,23 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
         ],
     )
     .await;
-    assert_eq!(res_json["kind"], "agent_result");
+    assert_eq!(res_json["lane"], "direct");
     assert_eq!(res_json["pen"], "dx-pen");
     assert_eq!(res_json["sender_peer_id"], bob_hex);
     assert_eq!(res_json["sender_handle"], "bob");
     assert_eq!(res_json["sender_device_name"], "bob-worker");
     assert_eq!(res_json["msg_id"], hex::encode(json_id));
     assert_eq!(res_json["app"], "build-bot/v1");
-    assert_eq!(res_json["content_type"], "application/json");
-    assert_eq!(res_json["envelope_valid"], true);
-    assert_eq!(res_json["body"], serde_json::json!({"status": "ok", "steps": 3}));
-    assert!(res_json.get("body_b64").is_none());
+    assert_eq!(res_json["text"], r#"{"status":"ok","steps":3}"#);
+    assert_eq!(res_json["payload_b64"], data_encoding::BASE64.encode(json_raw));
 
-    // Confirm non-destructive read: a second read-result still returns the exact same payload!
+    // Confirm non-destructive read: a second read still returns the exact same payload!
     let res_json_again = run_hogman_json(
         &alice_dir,
         &[
             "--json",
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
             &hex::encode(json_id),
@@ -1852,61 +1717,33 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
     .await;
     assert_eq!(res_json_again, res_json);
 
-    // (b) Poison-pill / invalid CBOR bytes isolate cleanly (`envelope_valid: false`, `body_b64`).
-    let poison_json = run_hogman_json(
+    // (b) Binary payload: `--json` gives `payload_b64` with `text` omitted; plain never dumps
+    //     raw ESC bytes; `--out <file>` writes exact bytes with mode `0600`!
+    let bin_json = run_hogman_json(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
-            &hex::encode(poison_id),
+            &hex::encode(bin_id),
             "--pen",
             "dx-pen",
             "--json",
         ],
     )
     .await;
-    assert_eq!(poison_json["kind"], "agent_result");
-    assert_eq!(poison_json["envelope_valid"], false);
-    assert!(poison_json.get("body").is_none());
+    assert!(bin_json.get("text").is_none());
     assert_eq!(
-        poison_json["body_b64"],
-        data_encoding::BASE64.encode(poison_raw)
-    );
-
-    // Human-readable output on poison pill and binary payload never dumps raw bytes/escapes.
-    let (ok_poison_txt, poison_stdout, poison_stderr) = run_hogman(
-        &alice_dir,
-        &[
-            "inbox",
-            "read-result",
-            "--sender",
-            &bob_hex,
-            &hex::encode(poison_id),
-            "--pen",
-            "dx-pen",
-        ],
-    )
-    .await;
-    assert!(
-        ok_poison_txt,
-        "human read-result on poison pill failed:\n{poison_stdout}\n{poison_stderr}"
-    );
-    assert!(!poison_stdout.contains('\x1b'));
-    assert!(
-        poison_stdout.contains(&format!(
-            "<binary {} bytes; pass --json for body_b64>",
-            poison_raw.len()
-        )),
-        "expected binary fallback notice:\n{poison_stdout}"
+        bin_json["payload_b64"],
+        data_encoding::BASE64.encode(&bin_payload)
     );
 
     let (ok_bin_txt, bin_stdout, bin_stderr) = run_hogman(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
             &hex::encode(bin_id),
@@ -1917,15 +1754,43 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
     .await;
     assert!(
         ok_bin_txt,
-        "human read-result on binary payload failed:\n{bin_stdout}\n{bin_stderr}"
+        "human inbox read on binary payload failed:\n{bin_stdout}\n{bin_stderr}"
     );
     assert!(!bin_stdout.contains('\x1b'));
     assert!(
         bin_stdout.contains(&format!(
-            "<binary {} bytes; pass --json for body_b64>",
+            "<binary {} bytes; pass --json for payload_b64 or --out <path>>",
             bin_payload.len()
         )),
         "expected binary fallback notice:\n{bin_stdout}"
+    );
+
+    let out_file = work.path().join("extracted.bin");
+    let out_json = run_hogman_json(
+        &alice_dir,
+        &[
+            "--json",
+            "inbox",
+            "read",
+            "--sender",
+            &bob_hex,
+            &hex::encode(bin_id),
+            "--pen",
+            "dx-pen",
+            "--out",
+            out_file.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(out_json["bytes_written"], bin_payload.len() as u64);
+    assert_eq!(std::fs::read(&out_file).unwrap(), bin_payload);
+    assert_eq!(
+        std::fs::symlink_metadata(&out_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
     );
 
     // (c) Wrong `--sender` fails closed (sender-scoped isolation).
@@ -1933,7 +1798,7 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &alice_hex,
             &hex::encode(json_id),
@@ -1949,31 +1814,12 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
     );
     assert!(wrong_err.contains("not found"), "stderr={wrong_err}");
 
-    // (d) SecretDrop msg_id fails closed and NEVER decrypts or leaks plaintext.
-    let (sec_ok, sec_out, sec_err) = run_hogman(
-        &alice_dir,
-        &[
-            "inbox",
-            "read-result",
-            "--sender",
-            &bob_hex,
-            &hex::encode(secret_id),
-            "--pen",
-            "dx-pen",
-            "--json",
-        ],
-    )
-    .await;
-    assert!(!sec_ok, "SecretDrop MUST NEVER be returned by read-result");
-    assert!(!sec_out.contains("SECRET_DROP_CANARY_NEVER_READ_RESULT"));
-    assert!(!sec_err.contains("SECRET_DROP_CANARY_NEVER_READ_RESULT"));
-
-    // (e) Expired AgentResult was swept on read-result and exits non-zero.
+    // (d) Expired envelope was swept on read and exits non-zero.
     let (exp_ok, _, exp_err) = run_hogman(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
             &hex::encode(expired_id),
@@ -1983,15 +1829,15 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
         ],
     )
     .await;
-    assert!(!exp_ok, "expired AgentResult must be swept and fail closed");
+    assert!(!exp_ok, "expired envelope must be swept and fail closed");
     assert!(exp_err.contains("not found"), "stderr={exp_err}");
 
-    // (f) Missing msg_id and explicitly deleted msg_id both exit non-zero.
+    // (e) Missing msg_id and explicitly deleted msg_id both exit non-zero.
     let (miss_ok, _, miss_err) = run_hogman(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
             &"99".repeat(16),
@@ -2023,7 +1869,7 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
             &hex::encode(json_id),
@@ -2033,19 +1879,15 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
         ],
     )
     .await;
-    assert!(
-        !after_del_ok,
-        "deleted msg_id must exit non-zero on read-result"
-    );
+    assert!(!after_del_ok, "deleted msg_id must exit non-zero on read");
     assert!(after_del_err.contains("not found"), "stderr={after_del_err}");
 
-    // (g) Human-readable output sanitizes ANSI CSI, OSC 52, BEL, and BiDi control sequences
-    //     for both `text/plain` and `application/json` payloads.
+    // (f) Human-readable output sanitizes ANSI CSI, OSC 52, BEL, and BiDi control sequences.
     let (esc_ok, esc_out, esc_err) = run_hogman(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &bob_hex,
             &hex::encode(escape_id),
@@ -2054,7 +1896,7 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
         ],
     )
     .await;
-    assert!(esc_ok, "human read-result text failed:\n{esc_out}\n{esc_err}");
+    assert!(esc_ok, "human inbox read text failed:\n{esc_out}\n{esc_err}");
     assert!(!esc_out.contains('\x1b'), "raw ESC leaked:\n{esc_out}");
     assert!(!esc_out.contains('\x07'), "raw BEL leaked:\n{esc_out}");
     assert!(!esc_out.contains('\u{202e}'), "raw BiDi leaked:\n{esc_out}");
@@ -2062,40 +1904,13 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
         esc_out.contains("\\u{1b}[31mred\\u{1b}]52;c;ZXZpbA==\\u{7} \\u{202e}spoof"),
         "expected visibly escaped text body:\n{esc_out}"
     );
-    assert!(esc_out.contains("App:            log-bot/v1"));
-    assert!(esc_out.contains("Content-Type:   text/plain"));
-
-    let (jesc_ok, jesc_out, jesc_err) = run_hogman(
-        &alice_dir,
-        &[
-            "inbox",
-            "read-result",
-            "--sender",
-            &bob_hex,
-            &hex::encode(json_escape_id),
-            "--pen",
-            "dx-pen",
-        ],
-    )
-    .await;
-    assert!(
-        jesc_ok,
-        "human read-result json failed:\n{jesc_out}\n{jesc_err}"
-    );
-    assert!(!jesc_out.contains('\x1b'), "raw ESC leaked:\n{jesc_out}");
-    assert!(!jesc_out.contains('\x07'), "raw BEL leaked:\n{jesc_out}");
-    assert!(!jesc_out.contains('\u{202e}'), "raw BiDi leaked:\n{jesc_out}");
-    assert!(jesc_out.contains("\\u{202e}spoof"), "BiDi must be escaped:\n{jesc_out}");
+    assert!(esc_out.contains("App:        log-bot/v1"));
 
     reg.shutdown().await;
 }
 
 #[tokio::test]
 async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
-    use hogman_cli::state::{
-        AgentResultEnvelope, InboxEntry, InboxKind, append_inbox_entries, store_agent_result,
-    };
-
     hogman_net::ensure_crypto_provider();
     let reg = MockRegistry::start().await;
     let work = TempDirGuard::new("fric013");
@@ -2176,68 +1991,66 @@ async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
     let txt_res_id = [0x31u8; 16];
     {
         let store = ClientStore::open(alice_dir.clone()).unwrap();
-        append_inbox_entries(
-            &store,
-            &gid,
-            &[
-                InboxEntry {
-                    kind: InboxKind::DirectText,
-                    sender_pubkey_hex: bob_pk.to_hex(),
-                    msg_id_hex: hex::encode(dm_id),
-                    sent_at_unix: now_unix - 30,
-                    received_at_unix: now_unix - 30,
-                    shout_seq: None,
-                    body_text: "dm-should-be-filtered".to_owned(),
-                },
-                InboxEntry {
-                    kind: InboxKind::Shout,
-                    sender_pubkey_hex: bob_pk.to_hex(),
-                    msg_id_hex: hex::encode(shout1_id),
-                    sent_at_unix: now_unix - 20,
-                    received_at_unix: now_unix - 20,
-                    shout_seq: Some(1),
-                    body_text: "shout-one".to_owned(),
-                },
-                InboxEntry {
-                    kind: InboxKind::PinnedShout,
-                    sender_pubkey_hex: bob_pk.to_hex(),
-                    msg_id_hex: hex::encode(shout2_id),
-                    sent_at_unix: now_unix - 10,
-                    received_at_unix: now_unix - 10,
-                    shout_seq: Some(2),
-                    body_text: "shout-two".to_owned(),
-                },
-            ],
-        )
-        .unwrap();
-
-        let multiline_env = AgentResultEnvelope::new(
-            "log-bot/v1",
-            "text/plain",
-            "first line \x1b[31mred\nsecond line \u{202e}spoof".as_bytes().to_vec(),
-        )
-        .unwrap()
-        .to_canonical_cbor()
-        .unwrap();
-        store_agent_result(
-            &store,
-            &gid,
-            &bob_pk.to_hex(),
-            &txt_res_id,
-            now_unix - 5,
-            now_unix - 5,
-            &multiline_env,
-        )
-        .unwrap();
+        let env_store = PoboxEnvelopeStore::for_store(&store, gid);
+        env_store
+            .record_and_store_batch_atomic(
+                &[
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: POBOX_APP_DM.to_owned(),
+                        sender_pk: *bob_pk.as_bytes(),
+                        msg_id: dm_id,
+                        sent_at_unix: now_unix - 30,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: b"dm-should-be-filtered".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Shout,
+                        app: POBOX_APP_SHOUT.to_owned(),
+                        sender_pk: *bob_pk.as_bytes(),
+                        msg_id: shout1_id,
+                        sent_at_unix: now_unix - 20,
+                        shout_seq: Some(1),
+                        pinned: false,
+                        payload: b"shout-one".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Shout,
+                        app: POBOX_APP_SHOUT.to_owned(),
+                        sender_pk: *bob_pk.as_bytes(),
+                        msg_id: shout2_id,
+                        sent_at_unix: now_unix - 10,
+                        shout_seq: Some(2),
+                        pinned: true,
+                        payload: b"shout-two".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: "log-bot/v1".to_owned(),
+                        sender_pk: *bob_pk.as_bytes(),
+                        msg_id: txt_res_id,
+                        sent_at_unix: now_unix - 5,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: "first line \x1b[31mred\nsecond line \u{202e}spoof"
+                            .as_bytes()
+                            .to_vec(),
+                    },
+                ],
+                now_unix - 5,
+                Some(2),
+            )
+            .unwrap();
     }
 
-    // 1. `@handle/device` works for `inbox read-result` (both JSON & human multiline text/plain),
-    //    while bare `@bob` and ambiguous `@carol/dup` fail closed!
+    // 1. `@handle/device` works for `inbox read` (multiline UTF-8), while bare `@bob` and
+    //    ambiguous `@carol/dup` fail closed!
     let (rr_ok, rr_out, rr_err) = run_hogman(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             "@bob/worker",
             &hex::encode(txt_res_id),
@@ -2246,19 +2059,19 @@ async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
         ],
     )
     .await;
-    assert!(rr_ok, "read-result with @bob/worker failed:\n{rr_out}\n{rr_err}");
+    assert!(rr_ok, "inbox read with @bob/worker failed:\n{rr_out}\n{rr_err}");
     assert!(!rr_out.contains('\x1b') && !rr_out.contains('\u{202e}'));
     assert!(
         !rr_out.contains("\\u{a}")
             && rr_out.contains("first line \\u{1b}[31mred\nsecond line \\u{202e}spoof"),
-        "multiline text/plain must preserve real newlines while escaping ANSI/BiDi:\n{rr_out}"
+        "multiline UTF-8 must preserve real newlines while escaping ANSI/BiDi:\n{rr_out}"
     );
 
     let (bare_ok, _, bare_err) = run_hogman(
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             "@bob",
             &hex::encode(txt_res_id),
@@ -2274,7 +2087,7 @@ async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
         &alice_dir,
         &[
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             "@carol/dup",
             &hex::encode(txt_res_id),
@@ -2372,53 +2185,59 @@ async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
             .expect("expected shout 2"),
     )
     .unwrap();
-    assert_eq!(s1["kind"], "shout");
-    assert_eq!(s1["body"], "shout-one");
-    assert_eq!(s2["kind"], "shout");
-    assert_eq!(s2["body"], "shout-two");
+    assert_eq!(s1["lane"], "shout");
+    assert_eq!(s1["text"], "shout-one");
+    assert_eq!(s2["lane"], "shout");
+    assert_eq!(s2["text"], "shout-two");
     assert_eq!(s2["pinned"], true);
 
     // Persist + publish a live DM (must be ignored!) AND a live shout (must be streamed!).
     {
         let store = ClientStore::open(alice_dir.clone()).unwrap();
-        append_inbox_entries(
-            &store,
-            &gid,
-            &[
-                InboxEntry {
-                    kind: InboxKind::DirectText,
-                    sender_pubkey_hex: bob_pk.to_hex(),
-                    msg_id_hex: hex::encode(live_dm_id),
-                    sent_at_unix: now_unix,
-                    received_at_unix: now_unix,
-                    shout_seq: None,
-                    body_text: "live-dm-ignored".to_owned(),
-                },
-                InboxEntry {
-                    kind: InboxKind::Shout,
-                    sender_pubkey_hex: bob_pk.to_hex(),
-                    msg_id_hex: hex::encode(live_shout_id),
-                    sent_at_unix: now_unix + 1,
-                    received_at_unix: now_unix + 1,
-                    shout_seq: Some(3),
-                    body_text: "shout-live-three".to_owned(),
-                },
-            ],
-        )
-        .unwrap();
+        let env_store = PoboxEnvelopeStore::for_store(&store, gid);
+        env_store
+            .record_and_store_batch_atomic(
+                &[
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: POBOX_APP_DM.to_owned(),
+                        sender_pk: *bob_pk.as_bytes(),
+                        msg_id: live_dm_id,
+                        sent_at_unix: now_unix,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: b"live-dm-ignored".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Shout,
+                        app: POBOX_APP_SHOUT.to_owned(),
+                        sender_pk: *bob_pk.as_bytes(),
+                        msg_id: live_shout_id,
+                        sent_at_unix: now_unix + 1,
+                        shout_seq: Some(3),
+                        pinned: false,
+                        payload: b"shout-live-three".to_vec(),
+                    },
+                ],
+                now_unix + 1,
+                Some(3),
+            )
+            .unwrap();
     }
-    alice_daemon.event_bus().publish(DaemonEvent::MessageReceived {
-        pen: "ergo-pen".to_owned(),
-        group_id: gid.to_hex(),
-        kind: "dm".to_owned(),
-        msg_id: hex::encode(live_dm_id),
-        sender_peer_id: bob_pk.to_hex(),
-        app: None,
-        received_at_unix: now_unix,
-    });
+    alice_daemon
+        .event_bus()
+        .publish(DaemonEvent::PoboxDirectReceived {
+            pen: "ergo-pen".to_owned(),
+            group_id: gid.to_hex(),
+            app: POBOX_APP_DM.to_owned(),
+            msg_id: hex::encode(live_dm_id),
+            sender_peer_id: bob_pk.to_hex(),
+            received_at_unix: now_unix,
+        });
     alice_daemon.event_bus().publish(DaemonEvent::ShoutReceived {
         pen: "ergo-pen".to_owned(),
         group_id: gid.to_hex(),
+        app: POBOX_APP_SHOUT.to_owned(),
         msg_id: hex::encode(live_shout_id),
         sender_peer_id: bob_pk.to_hex(),
         received_at_unix: now_unix + 1,
@@ -2432,8 +2251,8 @@ async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
             .expect("expected live shout 3"),
     )
     .unwrap();
-    assert_eq!(s3["kind"], "shout");
-    assert_eq!(s3["body"], "shout-live-three");
+    assert_eq!(s3["lane"], "shout");
+    assert_eq!(s3["text"], "shout-live-three");
     assert_eq!(s3["shout_seq"], 3);
 
     let _ = watch_child.kill().await;

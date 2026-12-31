@@ -27,14 +27,11 @@ pub(crate) mod style;
 mod sync;
 mod terminal;
 mod update;
-pub(crate) mod wake;
 
 #[cfg(test)]
 pub(crate) mod ops_cli_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod wake_tests;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -56,10 +53,10 @@ pub use admission::{
 };
 pub use args::{
     ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, ConnectArgs,
-    ConnectCommand, ExportArgs, HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand,
-    InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand, MsgArgs,
-    NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs, ServerCommand,
-    ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
+    ConnectCommand, ExportArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
+    ListenArgs, ListenCommand, MemberCommand, MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs,
+    ReceiveCommand, RecoverArgs, SendArgs, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
+    StreamArgs, StreamCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -86,48 +83,15 @@ pub use terminal::{
     prompt_pen_name_with_io, propose_default_device_name, propose_default_device_name_with_config,
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use terminal::ScriptedIo;
 
 pub use hogman_client_core::dev_guard::{
     DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, default_state_dir,
 };
 #[cfg(test)]
 use hogman_client_core::dev_guard::resolve_default_state_dir;
-
-/// Formats the canonical Design v2.1 §4.2 operator warning for a revoked previously authorized
-/// wake publisher (`stderr` only; every string sanitized through [`sanitize_cli_display`]).
-pub(crate) fn format_revoked_published_waker_warning(
-    waker: &crate::state::RevokedPublishedWaker,
-    handle_device: Option<(&str, &str)>,
-) -> String {
-    let short_hex: String = waker.waker_device_pubkey_hex.chars().take(12).collect();
-    let safe_short = sanitize_cli_display(&short_hex);
-    let safe_host = sanitize_cli_display(&waker.url_host);
-    let label = match handle_device {
-        Some((handle, device_name)) => format!(
-            "@{}/{} ({safe_short})",
-            sanitize_cli_display(handle),
-            sanitize_cli_display(device_name),
-        ),
-        None => safe_short,
-    };
-    format!(
-        "WARNING: Previously authorized waker {label} was revoked. Because it already decrypted your wake hook, rotate the trigger URL / bearer token at {safe_host} and re-run 'hogman wake publish' for remaining wakers."
-    )
-}
-
-/// Resolves an optional `@handle/device` from `dir` and delegates to
-/// [`format_revoked_published_waker_warning`].
-pub(crate) fn format_revoked_published_waker_warning_with_dir(
-    waker: &crate::state::RevokedPublishedWaker,
-    dir: Option<&hogman_dag::DirectorySnapshot>,
-) -> String {
-    let handle_device = dir.and_then(|d| {
-        let pk = hogman_dag::Ed25519PublicKey::from_hex(&waker.waker_device_pubkey_hex).ok()?;
-        let profile = d.members.get(&pk)?;
-        Some((profile.handle.as_str(), profile.device_name.as_str()))
-    });
-    format_revoked_published_waker_warning(waker, handle_device)
-}
 
 pub(crate) struct CliContext {
     pub(crate) state_dir: PathBuf,
@@ -480,7 +444,6 @@ fn dispatch_cli_command(
             pen,
             door_id,
             client_only,
-            no_auto_renew,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
             knock::run_pobox_approve_with_password_file(
@@ -490,7 +453,6 @@ fn dispatch_cli_command(
                 pen.as_deref(),
                 door_id.as_deref(),
                 client_only,
-                no_auto_renew,
                 ctx.password_file.as_deref(),
                 &mut io,
             )
@@ -506,17 +468,18 @@ fn dispatch_cli_command(
                     pen: a.pen,
                     peer: a.peer,
                     app: a.app,
-                    content_type: a.content_type,
                     stdin: a.stdin,
                     file: a.file,
-                    secret_file: a.secret_file,
                 },
             )
             .await
         }),
-        Commands::Shout { text, pen, pin } => {
-            Box::pin(async move { pobox::run_shout(&ctx, pen, pin, text).await })
-        }
+        Commands::Shout {
+            text,
+            pen,
+            pin,
+            app,
+        } => Box::pin(async move { pobox::run_shout(&ctx, pen, pin, app, text).await }),
         Commands::Inbox(args) => Box::pin(async move {
             match args.action {
                 None if args.watch => {
@@ -528,24 +491,21 @@ fn dispatch_cli_command(
                             shouts_only: args.shouts,
                             from_start: args.from_start,
                             since: args.since,
-                            standalone: args.standalone,
                         },
                     )
                     .await
                 }
-                None if args.shouts => pobox::run_inbox_shouts(&ctx, args.pen, args.since).await,
-                None => pobox::run_inbox(&ctx, args.pen, args.reset_clock_guard).await,
-                Some(InboxCommand::ReadSecret {
-                    msg_id,
-                    out,
-                    pen,
-                    force,
-                }) => pobox::run_inbox_read_secret(&ctx, pen, msg_id, out, force).await,
-                Some(InboxCommand::ReadResult {
+                None if args.shouts => {
+                    pobox::run_inbox_shouts(&ctx, args.pen, args.app, args.since).await
+                }
+                None => pobox::run_inbox(&ctx, args.pen, args.app, args.reset_clock_guard).await,
+                Some(InboxCommand::Read {
                     sender,
                     msg_id,
                     pen,
-                }) => pobox::run_inbox_read_result(&ctx, pen, sender, msg_id).await,
+                    out,
+                    force,
+                }) => pobox::run_inbox_read(&ctx, pen, sender, msg_id, out, force).await,
                 Some(InboxCommand::Delete {
                     sender,
                     msg_id,
@@ -553,7 +513,6 @@ fn dispatch_cli_command(
                 }) => pobox::run_inbox_delete(&ctx, pen, sender, msg_id).await,
             }
         }),
-        Commands::Wake { action } => Box::pin(async move { wake::run_wake(&ctx, action).await }),
         Commands::Sync {
             group_id,
             pen,
@@ -566,10 +525,9 @@ fn dispatch_cli_command(
             pen,
             server,
             ttl_days,
-            auto_renew,
             offline,
         } => Box::pin(async move {
-            grant::run_issue_grant(&ctx, pen, server, ttl_days, auto_renew, offline).await
+            grant::run_issue_grant(&ctx, pen, server, ttl_days, offline).await
         }),
         Commands::Kick {
             pen,
@@ -579,7 +537,6 @@ fn dispatch_cli_command(
         } => Box::pin(async move { kick::run_kick(&ctx, pen, target, device, yes).await }),
         Commands::Member { action } => Box::pin(async move { pen::run_member(&ctx, action).await }),
         Commands::Pen { action } => Box::pin(async move { pen::run_pen(&ctx, action).await }),
-        Commands::Pens => Box::pin(async move { pen::run_pen_list(&ctx) }),
         Commands::Leave { pen, yes, offline } => {
             Box::pin(async move { pen::run_leave(&ctx, pen, yes, offline).await })
         }
@@ -587,9 +544,9 @@ fn dispatch_cli_command(
         Commands::Unshare { name, pen, offline } => {
             Box::pin(async move { share::run_unshare(&ctx, name, pen, offline).await })
         }
-        Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action).await }),
         Commands::Listen(args) => Box::pin(async move { stream::run_listen(&ctx, args).await }),
         Commands::Connect(args) => Box::pin(async move { stream::run_connect(&ctx, args).await }),
+        Commands::Stream(args) => Box::pin(async move { stream::run_stream(&ctx, args).await }),
         Commands::Recover(args) => Box::pin(async move {
             let a = *args;
             let _ = a.revoke_all_others;

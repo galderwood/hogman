@@ -11,6 +11,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Dev-only local HTTPS ACME v2 + mock ns1 test harness; strictly `[dev-dependencies]` only.
+test-support = []
+
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
@@ -20,6 +25,7 @@ hogman-dag.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 instant-acme.workspace = true
+jiff.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -32,7 +38,12 @@ tokio = { workspace = true, features = ["fs"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
+x509-parser.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+hogman-acme = { path = ".", features = ["test-support"] }

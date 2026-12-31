@@ -380,12 +380,11 @@ pub(crate) fn lock_pens_with_password(
                 Ok(())
             },
             |_, _| {
-                vault.write_sealed_active_vault(gid, &active_sealed)?;
+                vault.write_sealed_active_owner_vault(gid, &active_sealed)?;
                 if let Some(ref pend) = pending_sealed {
-                    vault.write_sealed_pending_vault(gid, pend)?;
+                    vault.write_sealed_pending_owner_vault(gid, pend)?;
                 }
-                let _ = vault.wipe_legacy_plaintext_active_owner_files(gid)?;
-                let _ = vault.wipe_legacy_plaintext_pending_owner_files(gid)?;
+                let _ = vault.wipe_legacy_plaintext_owner_files(gid)?;
                 Ok(())
             },
         )?;
@@ -589,12 +588,11 @@ fn commit_rotated_vault_passwords(
                 Ok(())
             },
             |_, _| {
-                vault.write_sealed_active_vault(gid, &active_sealed)?;
+                vault.write_sealed_active_owner_vault(gid, &active_sealed)?;
                 if let Some(ref ps) = pending_sealed {
-                    vault.write_sealed_pending_vault(gid, ps)?;
+                    vault.write_sealed_pending_owner_vault(gid, ps)?;
                 }
-                let _ = vault.wipe_legacy_plaintext_active_owner_files(gid)?;
-                let _ = vault.wipe_legacy_plaintext_pending_owner_files(gid)?;
+                let _ = vault.wipe_legacy_plaintext_owner_files(gid)?;
                 Ok(())
             },
         )?;
@@ -703,7 +701,7 @@ pub(crate) fn unlock_pen_to_plaintext_file_with_password(
         },
         |_, _| {
             vault.write_plaintext_active_owner_keys(group_id, &unlocked)?;
-            vault.delete_sealed_active_vault(group_id)?;
+            vault.delete_sealed_active_owner_vault(group_id)?;
             Ok(())
         },
     )?;
@@ -746,9 +744,8 @@ mod tests {
     use crate::ops::{store_owner_kem_keypair, store_owner_secret_key};
     use crate::state::{
         ClientStore, OwnerCustodyKind, OwnerKeyAccess, OwnerKeySlot, OwnerKeyVaultStore,
-        OwnerUnlockCache, PenClientRecord, SessionDeviceKeychains, UnlockedOwnerKeys,
-        open_device_keychains, open_owner_vault, seal_active_hgo1_bundle,
-        seal_pending_hgo1_bundle,
+        OwnerUnlockCache, PenClientRecord, UnlockedOwnerKeys, open_owner_vault,
+        open_owner_vault_with_cache, seal_active_hgo1_bundle, seal_pending_hgo1_bundle,
     };
 
     use super::{
@@ -987,7 +984,7 @@ mod tests {
         // 5. Anti-downgrade tamper check (Crypto P1-1): deleting alpha's sealed vault and
         //    planting plaintext while `owner_vault_sealed == true` MUST fail closed in both
         //    `verify_custody_consistency` and `hogman doctor`!
-        vault.delete_sealed_active_vault(gid_a).unwrap();
+        vault.delete_sealed_active_owner_vault(gid_a).unwrap();
         store_owner_secret_key(&vault, gid_a, &sk_a).unwrap();
         let tampered_info = vault.inspect_owner_state(gid_a).unwrap();
         assert!(
@@ -1022,7 +1019,7 @@ mod tests {
         // Old active vault sealed under a FORGOTTEN password.
         let forgotten_pw = "forgotten-old-owner-password";
         let old_sealed = seal_active_hgo1_bundle(gid, &sk_old, Some(&kem_old), forgotten_pw).unwrap();
-        vault.write_sealed_active_vault(gid, &old_sealed).unwrap();
+        vault.write_sealed_active_owner_vault(gid, &old_sealed).unwrap();
         vault.wipe_legacy_plaintext_active_owner_files(gid).unwrap();
 
         // Simulate crash after RotateOwner accepted on registry: new epoch=2 keys staged in
@@ -1033,10 +1030,10 @@ mod tests {
         let new_pw = "brand-new-recovery-password";
         let pending_sealed =
             seal_pending_hgo1_bundle(gid, 2, Some(&sk_new), Some(&kem_new), new_pw).unwrap();
-        vault.write_sealed_pending_vault(gid, &pending_sealed).unwrap();
+        vault.write_sealed_pending_owner_vault(gid, &pending_sealed).unwrap();
 
         let cache = Arc::new(OwnerUnlockCache::new());
-        let session = SessionDeviceKeychains::new(open_device_keychains(&dir).unwrap(), cache);
+        let session = open_owner_vault_with_cache(&dir, cache).unwrap();
         let outcome = reconcile_and_unlock_owner_vault(
             &mut store,
             &session,

@@ -1,19 +1,16 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
+use aws_lc_rs::agreement::{self, EphemeralPrivateKey, PrivateKey, UnparsedPublicKey, X25519};
 use aws_lc_rs::encoding::{AsBigEndian, Curve25519SeedBin};
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
-use ciborium::Value;
+use aws_lc_rs::rand::SystemRandom;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::types::{MlKem768EncapsulationKey, WrapAlg, X25519PublicKey};
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16, expect_fixed_bytes,
-    expect_u16,
-};
+use crate::cbor::CanonicalCbor;
 use crate::{
     DagError, ML_KEM_768_CT_LEN, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, Result, X25519_KEY_LEN,
 };
@@ -360,29 +357,106 @@ pub fn compute_owner_ek_hash(ek: &HybridKemPublicKey) -> Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-impl CanonicalCbor for HybridKemPublicKey {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_u16(self.wrap_alg.as_u16()))
-            .insert(1, cbor_bytes(self.ek_x25519.as_bytes().as_slice()))
-            .insert(2, cbor_bytes(self.ek_mlkem.as_bytes().as_slice()));
-        Ok(map.build())
-    }
+crate::cbor_map!(HybridKemPublicKey {
+    0 => wrap_alg,
+    1 => ek_x25519,
+    2 => ek_mlkem,
+});
 
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let wrap_alg = WrapAlg::from_u16(expect_u16(r.take_required(0)?)?)?;
-        let ek_x25519 = X25519PublicKey(expect_fixed_bytes::<X25519_KEY_LEN>(r.take_required(1)?)?);
-        let ek_mlkem = MlKem768EncapsulationKey(expect_fixed_bytes::<ML_KEM_768_EK_LEN>(
-            r.take_required(2)?,
-        )?);
-        r.finish()?;
-        Ok(Self {
-            wrap_alg,
-            ek_x25519,
-            ek_mlkem,
-        })
+/// Output of hybrid `X25519 + ML-KEM-768` encapsulation prior to domain-separated KDF combining.
+pub(crate) struct HybridKemEncapOutput {
+    pub ct_mlkem: [u8; ML_KEM_768_CT_LEN],
+    pub eph_x25519_pk: X25519PublicKey,
+    pub ss_mlkem: Zeroizing<[u8; 32]>,
+    pub ss_x25519: Zeroizing<[u8; 32]>,
+}
+
+/// Validates `recipient_ek` and performs ML-KEM-768 encapsulation + ephemeral X25519 agreement.
+pub(crate) fn hybrid_kem_encap(recipient_ek: &HybridKemPublicKey) -> Result<HybridKemEncapOutput> {
+    recipient_ek.validate()?;
+
+    let mlkem_ek = EncapsulationKey::new(&ML_KEM_768, recipient_ek.ek_mlkem.as_bytes())
+        .map_err(|_| DagError::InvalidKey("invalid ML-KEM-768 encapsulation key".to_owned()))?;
+    let (ct_raw, ss_mlkem_raw) = mlkem_ek
+        .encapsulate()
+        .map_err(|_| DagError::Crypto("ML-KEM-768 encapsulation failed".to_owned()))?;
+    let ct_mlkem: [u8; ML_KEM_768_CT_LEN] = ct_raw
+        .as_ref()
+        .try_into()
+        .map_err(|_| DagError::Crypto("unexpected ML-KEM-768 ciphertext length".to_owned()))?;
+    let mut ss_mlkem = Zeroizing::new([0u8; 32]);
+    if ss_mlkem_raw.as_ref().len() != 32 {
+        return Err(DagError::Crypto(
+            "unexpected ML-KEM-768 shared secret length".to_owned(),
+        ));
     }
+    ss_mlkem.copy_from_slice(ss_mlkem_raw.as_ref());
+
+    let rng = SystemRandom::new();
+    let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng)
+        .map_err(|_| DagError::Crypto("ephemeral X25519 keygen failed".to_owned()))?;
+    let eph_pub_raw = eph_priv
+        .compute_public_key()
+        .map_err(|_| DagError::Crypto("ephemeral X25519 pubkey failed".to_owned()))?;
+    let eph_x25519_pk = X25519PublicKey::from_slice(eph_pub_raw.as_ref())?;
+    let ss_x25519: Zeroizing<[u8; 32]> = agreement::agree_ephemeral(
+        eph_priv,
+        UnparsedPublicKey::new(&X25519, recipient_ek.ek_x25519.as_bytes()),
+        DagError::Crypto("ephemeral X25519 agreement failed".to_owned()),
+        |secret| {
+            let mut out = Zeroizing::new([0u8; 32]);
+            if secret.len() != 32 {
+                return Err(DagError::Crypto(
+                    "unexpected X25519 shared secret length".to_owned(),
+                ));
+            }
+            out.copy_from_slice(secret);
+            if bool::from(out.ct_eq(&[0u8; 32])) {
+                return Err(DagError::InvalidKey(
+                    "all-zero X25519 shared secret rejected".to_owned(),
+                ));
+            }
+            Ok(out)
+        },
+    )?;
+
+    Ok(HybridKemEncapOutput {
+        ct_mlkem,
+        eph_x25519_pk,
+        ss_mlkem,
+        ss_x25519,
+    })
+}
+
+/// Output of hybrid `X25519 + ML-KEM-768` decapsulation prior to domain-separated KDF combining.
+pub(crate) struct HybridKemDecapOutput {
+    pub recipient_ek_x25519: X25519PublicKey,
+    pub ss_mlkem: Zeroizing<[u8; 32]>,
+    pub ss_x25519: Zeroizing<[u8; 32]>,
+}
+
+/// Verifies `wrap_alg` match and performs ML-KEM-768 decapsulation + static-ephemeral X25519 agreement.
+pub(crate) fn hybrid_kem_decap(
+    recipient_kp: &HybridKemKeyPair,
+    envelope_wrap_alg: WrapAlg,
+    ct_mlkem: &[u8; ML_KEM_768_CT_LEN],
+    eph_x25519_pk: &X25519PublicKey,
+) -> Result<HybridKemDecapOutput> {
+    if envelope_wrap_alg != recipient_kp.wrap_alg() {
+        return Err(DagError::Crypto(format!(
+            "wrap_alg mismatch: envelope has {:?}, keypair has {:?}",
+            envelope_wrap_alg,
+            recipient_kp.wrap_alg()
+        )));
+    }
+    let recipient_ek_x25519 = recipient_kp.x25519_secret().public_key()?;
+    let ss_mlkem = recipient_kp.mlkem().decapsulate(ct_mlkem)?;
+    let ss_x25519 = recipient_kp.x25519_secret().agree(eph_x25519_pk)?;
+    Ok(HybridKemDecapOutput {
+        recipient_ek_x25519,
+        ss_mlkem,
+        ss_x25519,
+    })
 }
 
 /// Secret hybrid KEM keypair (`X25519 + ML-KEM-768`), always storing `ek_mlkem`

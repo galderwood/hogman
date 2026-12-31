@@ -106,24 +106,19 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
             short_peer_id(host_peer_id),
             sanitize_cli_display(action),
         ),
-        DaemonEvent::MessageReceived {
+        DaemonEvent::PoboxDirectReceived {
             pen,
             group_id: _,
-            kind,
+            app,
             msg_id,
             sender_peer_id,
-            app,
             received_at_unix,
         } => {
             let when = style::format_unix_brief(*received_at_unix);
-            let app_part = app
-                .as_deref()
-                .map(|a| format!(" app={}", sanitize_cli_display(a)))
-                .unwrap_or_default();
             format!(
-                "[{}] message_received kind={}{app_part} id={} from=[{}] ({when})",
+                "[{}] pobox_direct_received app={} id={} from=[{}] ({when})",
                 sanitize_cli_display(pen),
-                sanitize_cli_display(kind),
+                sanitize_cli_display(app),
                 sanitize_cli_display(msg_id),
                 short_peer_id(sender_peer_id),
             )
@@ -131,13 +126,19 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
         DaemonEvent::ShoutReceived {
             pen,
             group_id: _,
+            app,
             msg_id,
             sender_peer_id,
             received_at_unix,
         } => {
             let when = style::format_unix_brief(*received_at_unix);
+            let app_part = if app.is_empty() || app == hogman_dag::pobox::POBOX_APP_SHOUT {
+                String::new()
+            } else {
+                format!(" app={}", sanitize_cli_display(app))
+            };
             format!(
-                "[{}] shout_received id={} from=[{}] ({when})",
+                "[{}] shout_received{app_part} id={} from=[{}] ({when})",
                 sanitize_cli_display(pen),
                 sanitize_cli_display(msg_id),
                 short_peer_id(sender_peer_id),
@@ -172,151 +173,6 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
                 sanitize_cli_display(service),
                 short_peer_id(peer_id),
                 sanitize_cli_display(state),
-            )
-        }
-        DaemonEvent::WakeConfigReceived {
-            pen,
-            group_id: _,
-            bot_peer_id,
-            config_seq,
-            state,
-            url_host,
-            path_fp,
-        } => {
-            let host_part = url_host
-                .as_deref()
-                .map(|h| format!(" host={}", sanitize_cli_display(h)))
-                .unwrap_or_default();
-            let path_part = path_fp
-                .as_deref()
-                .map(|fp| format!(" path#{}", sanitize_cli_display(fp)))
-                .unwrap_or_default();
-            format!(
-                "[{}] wake_config_received bot=[{}] seq={config_seq} state={}{host_part}{path_part}",
-                sanitize_cli_display(pen),
-                short_peer_id(bot_peer_id),
-                sanitize_cli_display(state),
-            )
-        }
-        DaemonEvent::WakeConfigRotated {
-            pen,
-            group_id: _,
-            bot_peer_id,
-            config_seq,
-            path_changed,
-        } => format!(
-            "[{}] wake_config_rotated bot=[{}] seq={config_seq} path_changed={path_changed}",
-            sanitize_cli_display(pen),
-            short_peer_id(bot_peer_id),
-        ),
-        DaemonEvent::WakeCircuitBreakerTripped {
-            pen,
-            group_id: _,
-            bot_peer_id,
-            reason,
-        } => format!(
-            "[{}] wake_circuit_breaker_tripped bot=[{}] reason={}",
-            sanitize_cli_display(pen),
-            short_peer_id(bot_peer_id),
-            sanitize_cli_display(reason),
-        ),
-        DaemonEvent::WakeRotationRequired {
-            pen,
-            group_id: _,
-            waker_peer_id,
-            url_host,
-            config_seq,
-        } => format!(
-            "[{}] wake_rotation_required waker=[{}] host={} seq={config_seq}",
-            sanitize_cli_display(pen),
-            short_peer_id(waker_peer_id),
-            sanitize_cli_display(url_host),
-        ),
-        DaemonEvent::TransferOfferReceived {
-            pen,
-            group_id: _,
-            transfer_id,
-            sender_peer_id,
-            kind,
-            root_name,
-            file_count,
-            total_bytes,
-            expires_at_unix: _,
-        } => {
-            let short_id: String = transfer_id.chars().take(8).collect();
-            format!(
-                "[{}] transfer_offer_received id={} from=[{}] kind={} name={} files={file_count} bytes={total_bytes}",
-                sanitize_cli_display(pen),
-                sanitize_cli_display(&short_id),
-                short_peer_id(sender_peer_id),
-                sanitize_cli_display(kind),
-                sanitize_cli_display(root_name),
-            )
-        }
-        DaemonEvent::TransferProgress {
-            pen,
-            group_id: _,
-            transfer_id,
-            direction,
-            files_done,
-            file_count,
-            bytes_done,
-            total_bytes,
-        } => {
-            let short_id: String = transfer_id.chars().take(8).collect();
-            format!(
-                "[{}] transfer_progress id={} dir={} files={files_done}/{file_count} bytes={bytes_done}/{total_bytes}",
-                sanitize_cli_display(pen),
-                sanitize_cli_display(&short_id),
-                sanitize_cli_display(direction),
-            )
-        }
-        DaemonEvent::TransferCompleted {
-            pen,
-            group_id: _,
-            transfer_id,
-            direction,
-            files_verified,
-            bytes_verified,
-        } => {
-            let short_id: String = transfer_id.chars().take(8).collect();
-            format!(
-                "[{}] transfer_completed id={} dir={} files={files_verified} bytes={bytes_verified}",
-                sanitize_cli_display(pen),
-                sanitize_cli_display(&short_id),
-                sanitize_cli_display(direction),
-            )
-        }
-        DaemonEvent::TransferFailed {
-            pen,
-            group_id: _,
-            transfer_id,
-            direction,
-            reason,
-        } => {
-            let short_id: String = transfer_id.chars().take(8).collect();
-            format!(
-                "[{}] transfer_failed id={} dir={} reason={}",
-                sanitize_cli_display(pen),
-                sanitize_cli_display(&short_id),
-                sanitize_cli_display(direction),
-                sanitize_cli_display(reason),
-            )
-        }
-        DaemonEvent::TransferDeclined {
-            pen,
-            group_id: _,
-            transfer_id,
-            direction,
-            reason,
-        } => {
-            let short_id: String = transfer_id.chars().take(8).collect();
-            format!(
-                "[{}] transfer_declined id={} dir={} reason={}",
-                sanitize_cli_display(pen),
-                sanitize_cli_display(&short_id),
-                sanitize_cli_display(direction),
-                sanitize_cli_display(reason),
             )
         }
     }
@@ -546,14 +402,13 @@ mod tests {
                 },
             ),
             (
-                "message_received",
-                DaemonEvent::MessageReceived {
+                "pobox_direct_received",
+                DaemonEvent::PoboxDirectReceived {
                     pen: "demo".to_owned(),
                     group_id: gid.to_owned(),
-                    kind: "agent_result".to_owned(),
+                    app: "ci-bot/v1\x1b[0m".to_owned(),
                     msg_id: "11".repeat(16),
                     sender_peer_id: "bb".repeat(32),
-                    app: Some("ci-bot/v1\x1b[0m".to_owned()),
                     received_at_unix: 1_750_000_000,
                 },
             ),
@@ -562,6 +417,7 @@ mod tests {
                 DaemonEvent::ShoutReceived {
                     pen: "demo".to_owned(),
                     group_id: gid.to_owned(),
+                    app: "shout".to_owned(),
                     msg_id: "22".repeat(16),
                     sender_peer_id: "cc".repeat(32),
                     received_at_unix: 1_750_000_120,
@@ -587,47 +443,6 @@ mod tests {
                     reason: Some("peer_revoked\x1b[31m".to_owned()),
                 },
             ),
-            (
-                "wake_config_received",
-                DaemonEvent::WakeConfigReceived {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    bot_peer_id: "ab".repeat(32),
-                    config_seq: 1,
-                    state: "pending_consent\x1b[31m".to_owned(),
-                    url_host: Some("hooks.example.com".to_owned()),
-                    path_fp: Some("deadbeef".to_owned()),
-                },
-            ),
-            (
-                "wake_config_rotated",
-                DaemonEvent::WakeConfigRotated {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    bot_peer_id: "cd".repeat(32),
-                    config_seq: 2,
-                    path_changed: true,
-                },
-            ),
-            (
-                "wake_circuit_breaker_tripped",
-                DaemonEvent::WakeCircuitBreakerTripped {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    bot_peer_id: "ef".repeat(32),
-                    reason: "consecutive_4xx\r\nfake".to_owned(),
-                },
-            ),
-            (
-                "wake_rotation_required",
-                DaemonEvent::WakeRotationRequired {
-                    pen: "demo".to_owned(),
-                    group_id: gid.to_owned(),
-                    waker_peer_id: "99".repeat(32),
-                    url_host: "hooks.example.com\x07".to_owned(),
-                    config_seq: 4,
-                },
-            ),
         ]
     }
 
@@ -636,14 +451,7 @@ mod tests {
         let gid = "11".repeat(32);
         for (expected_type, ev) in all_sample_events(&gid) {
             assert_eq!(ev.event_type(), expected_type);
-            if matches!(
-                expected_type,
-                "dial_state_changed"
-                    | "wake_config_received"
-                    | "wake_config_rotated"
-                    | "wake_circuit_breaker_tripped"
-                    | "wake_rotation_required"
-            ) {
+            if expected_type == "dial_state_changed" {
                 assert!(
                     !ev.is_api_visible(),
                     "{expected_type} must be hidden from api.sock (#5608)"
@@ -995,7 +803,7 @@ mod tests {
             assert_eq!(dir_val["pen"], "alpha");
             assert_eq!(dir_val["group_id"], gid_a);
 
-            // Emit MemberJoined, ShareUpdated, MessageReceived for alpha + another ignored beta event.
+            // Emit MemberJoined, ShareUpdated, PoboxDirectReceived for alpha + another ignored beta event.
             bus.publish(DaemonEvent::MemberJoined {
                 pen: "beta".to_owned(),
                 group_id: gid_b.clone(),
@@ -1016,13 +824,12 @@ mod tests {
                 share_slug: "web".to_owned(),
                 fqdn: "web--alpha.p.hogpen.network".to_owned(),
             });
-            bus.publish(DaemonEvent::MessageReceived {
+            bus.publish(DaemonEvent::PoboxDirectReceived {
                 pen: "alpha".to_owned(),
                 group_id: gid_a.clone(),
-                kind: "dm".to_owned(),
+                app: "dm".to_owned(),
                 msg_id: "33".repeat(16),
                 sender_peer_id: "bb".repeat(32),
-                app: None,
                 received_at_unix: 1_750_000_000,
             });
             bus.publish(DaemonEvent::PenRevoked {
@@ -1047,7 +854,7 @@ mod tests {
             }
             assert!(received_types.contains(&"member_joined".to_owned()));
             assert!(received_types.contains(&"share_updated".to_owned()));
-            assert!(received_types.contains(&"message_received".to_owned()));
+            assert!(received_types.contains(&"pobox_direct_received".to_owned()));
             assert_eq!(received_types.last().map(String::as_str), Some("pen_revoked"));
 
             let (res, flushes) = tokio::time::timeout(Duration::from_secs(2), task)
@@ -1089,6 +896,7 @@ mod tests {
             bus.publish(DaemonEvent::ShoutReceived {
                 pen: "beta".to_owned(),
                 group_id: gid_b.clone(),
+                app: "shout".to_owned(),
                 msg_id: "44".repeat(16),
                 sender_peer_id: "cc".repeat(32),
                 received_at_unix: 1_750_000_060,
@@ -1123,6 +931,7 @@ mod tests {
                 bus.publish(DaemonEvent::ShoutReceived {
                     pen: "beta".to_owned(),
                     group_id: gid_b.clone(),
+                    app: "shout".to_owned(),
                     msg_id: "55".repeat(16),
                     sender_peer_id: "cc".repeat(32),
                     received_at_unix: 1_750_000_100,
@@ -1142,6 +951,7 @@ mod tests {
                 bus.publish(DaemonEvent::ShoutReceived {
                     pen: "beta".to_owned(),
                     group_id: gid_b.clone(),
+                    app: "shout".to_owned(),
                     msg_id: format!("{i:032x}"),
                     sender_peer_id: "cc".repeat(32),
                     received_at_unix: 1_750_000_200 + i as i64,

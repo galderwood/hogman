@@ -2,17 +2,96 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{Method, Request, StatusCode, header};
+use http::{HeaderValue, Method, Request, StatusCode, header};
 use http_body_util::Empty;
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::ca::{CaRootMode, build_ca_tls_config};
-use crate::proxy::basic_proxy_auth_header_from_url;
 use crate::{PreflightError, ensure_crypto_provider};
+
+/// Builds a `Basic ...` `Proxy-Authorization` header value from a URL's userinfo, if present.
+fn basic_proxy_auth_header_from_url(url: &Url) -> Option<HeaderValue> {
+    if url.username().is_empty() && url.password().is_none() {
+        return None;
+    }
+    let user = Zeroizing::new(percent_decode(url.username().as_bytes()));
+    let pass = Zeroizing::new(percent_decode(
+        url.password().unwrap_or_default().as_bytes(),
+    ));
+    let mut combined = Zeroizing::new(Vec::with_capacity(user.len() + 1 + pass.len()));
+    combined.extend_from_slice(&user);
+    combined.push(b':');
+    combined.extend_from_slice(&pass);
+    let encoded = Zeroizing::new(base64_encode(&combined));
+    let raw_hdr = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+    let mut val = HeaderValue::from_str(&raw_hdr).ok()?;
+    val.set_sensitive(true);
+    Some(val)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(input[i + 1]), hex_nibble(input[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 /// Successful preflight `/ping` diagnostic result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,5 +520,17 @@ mod tests {
             classify_tls_io_error("relay.example", prose_only),
             PreflightError::TlsHandshakeFailed { .. }
         ));
+    }
+
+    #[test]
+    fn basic_proxy_auth_header_from_url_encodes_percent_decoded_userinfo_as_sensitive() {
+        let bare = Url::parse("http://proxy.example:8080").unwrap();
+        assert!(basic_proxy_auth_header_from_url(&bare).is_none());
+
+        let with_creds = Url::parse("http://alice%40corp:p%3Ass@proxy.example:8080").unwrap();
+        let hdr = basic_proxy_auth_header_from_url(&with_creds).expect("auth header");
+        assert!(hdr.is_sensitive(), "Proxy-Authorization must be marked sensitive");
+        // "alice@corp:p:ss" base64 = "YWxpY2VAY29ycDpwOnNz"
+        assert_eq!(hdr.to_str().unwrap(), "Basic YWxpY2VAY29ycDpwOnNz");
     }
 }

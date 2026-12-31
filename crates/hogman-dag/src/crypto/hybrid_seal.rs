@@ -6,23 +6,13 @@
 
 use std::fmt;
 
-use aws_lc_rs::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
-use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
-use aws_lc_rs::rand::SystemRandom;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ciborium::Value;
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use super::hybrid_kem::{HybridKemKeyPair, HybridKemPublicKey};
+use super::hybrid_kem::{HybridKemKeyPair, HybridKemPublicKey, hybrid_kem_decap, hybrid_kem_encap};
 use super::random_bytes;
 use super::types::{GroupId, MlKem768EncapsulationKey, WrapAlg, X25519PublicKey};
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16,
-    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_bytes,
-    expect_fixed_bytes, expect_u16,
-};
 use crate::{
     DagError, GROUP_ID_LEN, ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN, Result, X25519_KEY_LEN,
     XCHACHA20_NONCE_LEN,
@@ -89,61 +79,17 @@ impl fmt::Debug for HybridSealedBox {
     }
 }
 
-impl CanonicalCbor for HybridSealedBox {
-    fn to_cbor_value(&self) -> Result<Value> {
-        self.validate()?;
-        let mut map = CborMapBuilder::new();
-        map.insert(1, cbor_u16(self.wrap_alg.as_u16()))
-            .insert(2, cbor_bytes(self.ct_mlkem.as_slice()))
-            .insert(3, cbor_bytes(self.eph_x25519_pk.as_bytes().as_slice()))
-            .insert(4, cbor_bytes(self.nonce.as_slice()))
-            .insert(5, cbor_bytes(self.ciphertext.as_slice()));
-        Ok(map.build())
+crate::cbor_map!(
+    HybridSealedBox,
+    validate = Self::validate,
+    max_bytes = MAX_HYBRID_SEALED_BOX_BYTES {
+        1 => wrap_alg,
+        2 => ct_mlkem,
+        3 => eph_x25519_pk,
+        4 => nonce,
+        5 => ciphertext,
     }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let wrap_alg = WrapAlg::from_u16(expect_u16(r.take_required(1)?)?)?;
-        let ct_mlkem = expect_fixed_bytes::<ML_KEM_768_CT_LEN>(r.take_required(2)?)?;
-        let eph_x25519_pk =
-            X25519PublicKey(expect_fixed_bytes::<X25519_KEY_LEN>(r.take_required(3)?)?);
-        let nonce = expect_fixed_bytes::<XCHACHA20_NONCE_LEN>(r.take_required(4)?)?;
-        let ciphertext = expect_bytes(r.take_required(5)?)?.to_vec();
-        r.finish()?;
-        let sealed = Self {
-            wrap_alg,
-            ct_mlkem,
-            eph_x25519_pk,
-            nonce,
-            ciphertext,
-        };
-        sealed.validate()?;
-        Ok(sealed)
-    }
-
-    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
-        let value = self.to_cbor_value()?;
-        let bytes = encode_canonical_value_int_keys(&value)?;
-        if bytes.len() > MAX_HYBRID_SEALED_BOX_BYTES {
-            return Err(DagError::CanonicalCbor(format!(
-                "HybridSealedBox ({} bytes) exceeds maximum {MAX_HYBRID_SEALED_BOX_BYTES}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
-    }
-
-    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_HYBRID_SEALED_BOX_BYTES {
-            return Err(DagError::CanonicalCbor(format!(
-                "HybridSealedBox ({} bytes) exceeds maximum {MAX_HYBRID_SEALED_BOX_BYTES}",
-                bytes.len()
-            )));
-        }
-        let value = decode_canonical_value_int_keys(bytes)?;
-        Self::from_cbor_value(&value)
-    }
-}
+);
 
 fn hash_aad(aad: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
@@ -206,69 +152,22 @@ pub(crate) fn seal_hybrid_raw(
             recipient_ek.wrap_alg
         )));
     }
-    recipient_ek.validate()?;
+    let encap = hybrid_kem_encap(recipient_ek)?;
 
-    // 1. ML-KEM-768 encapsulation
-    let mlkem_ek = EncapsulationKey::new(&ML_KEM_768, recipient_ek.ek_mlkem.as_bytes())
-        .map_err(|_| DagError::InvalidKey("invalid ML-KEM-768 encapsulation key".to_owned()))?;
-    let (ct_raw, ss_mlkem_raw) = mlkem_ek
-        .encapsulate()
-        .map_err(|_| DagError::Crypto("ML-KEM-768 encapsulation failed".to_owned()))?;
-    let ct_mlkem: [u8; ML_KEM_768_CT_LEN] = ct_raw
-        .as_ref()
-        .try_into()
-        .map_err(|_| DagError::Crypto("unexpected ML-KEM-768 ciphertext length".to_owned()))?;
-    let mut ss_mlkem = Zeroizing::new([0u8; 32]);
-    if ss_mlkem_raw.as_ref().len() != 32 {
-        return Err(DagError::Crypto(
-            "unexpected ML-KEM-768 shared secret length".to_owned(),
-        ));
-    }
-    ss_mlkem.copy_from_slice(ss_mlkem_raw.as_ref());
-
-    // 2. Ephemeral X25519 agreement
-    let rng = SystemRandom::new();
-    let eph_priv = EphemeralPrivateKey::generate(&X25519, &rng)
-        .map_err(|_| DagError::Crypto("ephemeral X25519 keygen failed".to_owned()))?;
-    let eph_pub_raw = eph_priv
-        .compute_public_key()
-        .map_err(|_| DagError::Crypto("ephemeral X25519 pubkey failed".to_owned()))?;
-    let eph_x25519_pk = X25519PublicKey::from_slice(eph_pub_raw.as_ref())?;
-    let ss_x25519: Zeroizing<[u8; 32]> = agreement::agree_ephemeral(
-        eph_priv,
-        UnparsedPublicKey::new(&X25519, recipient_ek.ek_x25519.as_bytes()),
-        DagError::Crypto("ephemeral X25519 agreement failed".to_owned()),
-        |secret| {
-            let mut out = Zeroizing::new([0u8; 32]);
-            if secret.len() != 32 {
-                return Err(DagError::Crypto(
-                    "unexpected X25519 shared secret length".to_owned(),
-                ));
-            }
-            out.copy_from_slice(secret);
-            if bool::from(out.ct_eq(&[0u8; 32])) {
-                return Err(DagError::InvalidKey(
-                    "all-zero X25519 shared secret rejected".to_owned(),
-                ));
-            }
-            Ok(out)
-        },
-    )?;
-
-    // 3. Domain-separated full-transcript hybrid KDF
+    // Domain-separated full-transcript hybrid KDF
     let key = derive_hybrid_seal_key(
-        &ss_mlkem,
-        &ss_x25519,
-        &ct_mlkem,
+        &encap.ss_mlkem,
+        &encap.ss_x25519,
+        &encap.ct_mlkem,
         &recipient_ek.ek_mlkem,
-        &eph_x25519_pk,
+        &encap.eph_x25519_pk,
         &recipient_ek.ek_x25519,
         group_id,
         recipient_ek.wrap_alg,
         aad,
     );
 
-    // 4. XChaCha20-Poly1305 AEAD encrypt with random 24-byte CSPRNG nonce
+    // XChaCha20-Poly1305 AEAD encrypt with random 24-byte CSPRNG nonce
     let nonce: [u8; XCHACHA20_NONCE_LEN] = random_bytes()?;
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
         .map_err(|_| DagError::Crypto("XChaCha20-Poly1305 key init failed".to_owned()))?;
@@ -284,8 +183,8 @@ pub(crate) fn seal_hybrid_raw(
 
     let sealed = HybridSealedBox {
         wrap_alg: recipient_ek.wrap_alg,
-        ct_mlkem,
-        eph_x25519_pk,
+        ct_mlkem: encap.ct_mlkem,
+        eph_x25519_pk: encap.eph_x25519_pk,
         nonce,
         ciphertext,
     };
@@ -311,25 +210,20 @@ pub(crate) fn open_hybrid_raw(
         )));
     }
     sealed.validate()?;
-    if sealed.wrap_alg != recipient_kp.wrap_alg() {
-        return Err(DagError::Crypto(format!(
-            "wrap_alg mismatch: box has {:?}, keypair has {:?}",
-            sealed.wrap_alg,
-            recipient_kp.wrap_alg()
-        )));
-    }
-
-    let ek_x25519 = recipient_kp.x25519_secret().public_key()?;
-    let ss_mlkem = recipient_kp.mlkem().decapsulate(&sealed.ct_mlkem)?;
-    let ss_x25519 = recipient_kp.x25519_secret().agree(&sealed.eph_x25519_pk)?;
+    let decap = hybrid_kem_decap(
+        recipient_kp,
+        sealed.wrap_alg,
+        &sealed.ct_mlkem,
+        &sealed.eph_x25519_pk,
+    )?;
 
     let key = derive_hybrid_seal_key(
-        &ss_mlkem,
-        &ss_x25519,
+        &decap.ss_mlkem,
+        &decap.ss_x25519,
         &sealed.ct_mlkem,
         recipient_kp.mlkem().ek(),
         &sealed.eph_x25519_pk,
-        &ek_x25519,
+        &decap.recipient_ek_x25519,
         group_id,
         sealed.wrap_alg,
         aad,
@@ -352,6 +246,7 @@ pub(crate) fn open_hybrid_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cbor::CanonicalCbor;
 
     #[test]
     fn hybrid_seal_roundtrip_and_adversarial_failures() {

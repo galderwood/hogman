@@ -11,395 +11,46 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ciborium::Value;
-use hogman_dag::acme_proof::{
-    sign_acme_owner_rotate, sign_acme_root_grant, sign_epoch_freshness_attestation,
-    sign_genesis_freshness_attestation,
-};
 use hogman_dag::cbor::{
     CanonicalCbor, CborMapBuilder, cbor_bytes, cbor_text, cbor_u64, encode_canonical_value_int_keys,
 };
+use hogman_dag::test_support::DagFixture;
 use hogman_dag::{
-    AcmeGrantCheck, AddDeviceOp, AuthorityState, CheckpointBlob, CommitOwnerEkOp, DagError,
-    DefaultDeviceNameProposal, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
-    EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId,
-    HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, IssueCertGrantOp, LogOp,
-    MAX_ADDITIONAL_REVOKE_DEVICES, MAX_DEVICE_NAME_LEN, MemberProfile,
-    PROTOCOL_VERSION, RelinkOp, RevokeDeviceOp, RevokeGrantOp, RotateOwnerOp, SetDeviceHostOp,
-    SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
-    encrypt_and_sign_host_shares, encrypt_directory, format_device_name_for_render,
-    is_forbidden_display_char, is_safe_device_name_display, normalize_and_validate_device_name,
-    propose_default_device_name_from_hostname, sanitize_default_device_name_from_hostname,
-    sanitize_device_name_for_render, sign_device_pop, wrap_gmk,
+    AcmeGrantCheck, AuthorityState, CommitOwnerEkOp, DagError, DefaultDeviceNameProposal,
+    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EmitCheckpointOp, GrantId,
+    HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, LogOp,
+    MAX_ADDITIONAL_REVOKE_DEVICES, MAX_DEVICE_NAME_LEN, MemberProfile, PROTOCOL_VERSION,
+    RevokeGrantOp, SetDeviceHostOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_owner_ek_hash,
+    encrypt_and_sign_host_shares, format_device_name_for_render, is_forbidden_display_char,
+    is_safe_device_name_display, normalize_and_validate_device_name,
+    propose_default_device_name_from_hostname, sanitize_device_name_for_render,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
 
-fn test_now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        - 60
-}
-
-struct Dev {
-    sk: Ed25519SecretKey,
-    pk: Ed25519PublicKey,
-    kp: HybridKemKeyPair,
-}
-
-impl Dev {
-    fn new() -> Self {
-        let sk = Ed25519SecretKey::generate().unwrap();
-        let pk = sk.public_key();
-        let kp = HybridKemKeyPair::generate().unwrap();
-        Self { sk, pk, kp }
-    }
-}
-
-struct TestPen {
-    group_id: GroupId,
-    owner_sk: Ed25519SecretKey,
-    rec_bundle: GeneratedRecoveryBundle,
-    d1: Dev,
-    gmk: Gmk,
-    genesis: SignedLogEntry,
-    state: AuthorityState,
-}
-
-impl TestPen {
-    fn new(initial_device_is_host: bool, owner_ek_hash: Option<[u8; 32]>) -> Self {
-        let owner_sk = Ed25519SecretKey::generate().unwrap();
-        let owner_pk = owner_sk.public_key();
-        let (group_id, rec_bundle) =
-            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
-                .unwrap();
-        let d1 = Dev::new();
-        let d1_ek = d1.kp.public_key().unwrap();
-        let d1_pop = sign_device_pop(&d1.sk, &group_id, &d1_ek).unwrap();
-        let gmk = Gmk::generate().unwrap();
-        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-        let d1_wrap = wrap_gmk(&gmk, &d1_ek, &group_id, 1, 1, &d1.pk).unwrap();
-        let rec_wrap = wrap_gmk(
-            &gmk,
-            &rec_bundle.ek_recovery,
-            &group_id,
-            1,
-            1,
-            &rec_bundle.pk_recovery,
-        )
-        .unwrap();
-        let dir = encrypt_directory(
-            &gmk,
-            &group_id,
-            1,
-            1,
-            1,
-            &owner_pk,
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_pk,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_pk,
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery.clone(),
-                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-                initial_device_pubkey: d1.pk,
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: d1_ek,
-                initial_device_pop: d1_pop,
-                initial_device_is_host,
-                initial_device_wrap: d1_wrap,
-                recovery_wrap: rec_wrap,
-                key_commit,
-                directory: dir,
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    test_now_unix(),
-                )
-                .unwrap(),
-                owner_ek_hash,
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-
-        let bytes = genesis.to_canonical_cbor().unwrap();
-        let decoded = SignedLogEntry::from_canonical_cbor(&bytes).unwrap();
-        let state = AuthorityState::from_genesis(decoded.clone()).unwrap();
-        state.check_invariants().unwrap();
-
-        Self {
-            group_id,
-            owner_sk,
-            rec_bundle,
-            d1,
-            gmk,
-            genesis: decoded,
-            state,
-        }
-    }
-
-    fn sign_next(
-        &self,
-        signer_sk: &Ed25519SecretKey,
-        wrap_alg: Option<WrapAlg>,
-        op: LogOp,
-    ) -> SignedLogEntry {
-        let entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: self.group_id,
-            seq: self.state.head_seq() + 1,
-            prev_hash: self.state.head_hash(),
-            owner_epoch: self.state.owner_epoch(),
-            recovery_epoch: self.state.recovery_epoch(),
-            author: signer_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg,
-            op,
-        }
-        .sign(signer_sk)
-        .unwrap();
-        let bytes = entry.to_canonical_cbor().unwrap();
-        SignedLogEntry::from_canonical_cbor(&bytes).unwrap()
-    }
-
-    fn add_device(&mut self, dev: &Dev, is_host: bool) -> SignedLogEntry {
-        let ek = dev.kp.public_key().unwrap();
-        let pop = sign_device_pop(&dev.sk, &self.group_id, &ek).unwrap();
-        let wrap = wrap_gmk(
-            &self.gmk,
-            &ek,
-            &self.group_id,
-            self.state.owner_epoch(),
-            self.state.gmk_epoch(),
-            &dev.pk,
-        )
-        .unwrap();
-        let e = self.sign_next(
-            &self.owner_sk,
-            Some(WrapAlg::X25519MlKem768),
-            LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: dev.pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: ek,
-                device_pop: pop,
-                is_host,
-                device_wrap: wrap,
-            })),
-        );
-        self.state.apply_entry(e.clone(), None).unwrap();
-        e
-    }
-
-    fn make_revoke_op(
-        &self,
-        target: Ed25519PublicKey,
-        additional: BTreeSet<Ed25519PublicKey>,
-    ) -> (RevokeDeviceOp, Gmk) {
-        let new_gmk = Gmk::generate().unwrap();
-        let new_gmk_epoch = self.state.gmk_epoch() + 1;
-        let kc = compute_key_commit(
-            &self.group_id,
-            self.state.owner_epoch(),
-            new_gmk_epoch,
-            &new_gmk,
-        );
-        let rec_wrap = wrap_gmk(
-            &new_gmk,
-            self.state.ek_recovery(),
-            &self.group_id,
-            self.state.owner_epoch(),
-            new_gmk_epoch,
-            &self.state.pk_recovery(),
-        )
-        .unwrap();
-        let dir = encrypt_directory(
-            &new_gmk,
-            &self.group_id,
-            self.state.owner_epoch(),
-            new_gmk_epoch,
-            self.state.head_seq() + 1,
-            &self.owner_sk.public_key(),
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-        (
-            RevokeDeviceOp {
-                device_pubkey: target,
-                gmk_epoch: new_gmk_epoch,
-                key_commit: kc,
-                recovery_wrap: rec_wrap,
-                directory: dir,
-                additional_device_pubkeys: additional,
-            },
-            new_gmk,
-        )
-    }
-
-    fn issue_root_grant(&mut self, host_pk: Ed25519PublicKey) -> GrantId {
-        let gid = GrantId::generate().unwrap();
-        let e = self.sign_next(
-            &self.owner_sk,
-            None,
-            LogOp::IssueCertGrant(IssueCertGrantOp {
-                grant_id: gid,
-                host_pubkey: host_pk,
-                expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
-                ns1_grant_sig: sign_acme_root_grant(
-                    &self.owner_sk,
-                    &self.group_id,
-                    self.state.owner_epoch(),
-                    &gid,
-                    &host_pk,
-                    TEST_GRANT_EXPIRY_UNIX,
-                ),
-            }),
-        );
-        self.state.apply_entry(e, None).unwrap();
-        gid
-    }
-
-    fn emit_checkpoint(&mut self) -> (SignedLogEntry, CheckpointBlob) {
-        let blob = self.state.build_checkpoint_blob().unwrap();
-        let blob_bytes = blob.to_canonical_cbor().unwrap();
-        let blob = CheckpointBlob::from_canonical_cbor(&blob_bytes).unwrap();
-        let e = self.sign_next(
-            &self.owner_sk,
-            None,
-            LogOp::EmitCheckpoint(EmitCheckpointOp {
-                checkpoint_blob_hash: blob.blob_hash().unwrap(),
-            }),
-        );
-        self.state
-            .apply_entry(e.clone(), Some(blob.clone()))
-            .unwrap();
-        (e, blob)
-    }
-
-    fn rotate_owner(
-        &mut self,
-        revoked: BTreeSet<Ed25519PublicKey>,
-        owner_ek_hash: Option<[u8; 32]>,
-    ) -> (Ed25519SecretKey, SignedLogEntry) {
-        let new_owner_sk = Ed25519SecretKey::generate().unwrap();
-        let new_owner_pk = new_owner_sk.public_key();
-        let new_owner_epoch = self.state.owner_epoch() + 1;
-        let new_gmk = Gmk::generate().unwrap();
-        let new_gmk_epoch = self.state.gmk_epoch() + 1;
-        let head_seq = self.state.head_seq();
-        let head_hash = self.state.head_hash();
-        let kc = compute_key_commit(&self.group_id, new_owner_epoch, new_gmk_epoch, &new_gmk);
-        let rec_wrap = wrap_gmk(
-            &new_gmk,
-            self.state.ek_recovery(),
-            &self.group_id,
-            new_owner_epoch,
-            new_gmk_epoch,
-            &self.state.pk_recovery(),
-        )
-        .unwrap();
-        let dir = encrypt_directory(
-            &new_gmk,
-            &self.group_id,
-            new_owner_epoch,
-            new_gmk_epoch,
-            head_seq + 1,
-            &self.rec_bundle.pk_recovery,
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-        let ro = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: self.group_id,
-            seq: head_seq + 1,
-            prev_hash: head_hash,
-            owner_epoch: new_owner_epoch,
-            recovery_epoch: self.state.recovery_epoch(),
-            author: self.rec_bundle.pk_recovery,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-                new_owner_epoch,
-                pk_owner_new: new_owner_pk,
-                pk_owner_new_alg: SigAlg::Ed25519,
-                revoked_device_pubkeys: revoked,
-                gmk_epoch: new_gmk_epoch,
-                key_commit: kc,
-                recovery_wrap: rec_wrap,
-                directory: dir,
-                ns1_rotate_sig: sign_acme_owner_rotate(
-                    &self.rec_bundle.sk_recovery,
-                    &self.group_id,
-                    new_owner_epoch,
-                    &new_owner_pk,
-                ),
-                freshness_attestation: sign_epoch_freshness_attestation(
-                    &self.rec_bundle.sk_recovery,
-                    self.group_id,
-                    new_owner_epoch,
-                    self.state.recovery_epoch(),
-                    head_seq,
-                    *head_hash.as_bytes(),
-                    test_now_unix(),
-                )
-                .unwrap(),
-                owner_ek_hash,
-            })),
-        }
-        .sign(&self.rec_bundle.sk_recovery)
-        .unwrap();
-        let bytes = ro.to_canonical_cbor().unwrap();
-        let ro = SignedLogEntry::from_canonical_cbor(&bytes).unwrap();
-        self.state.apply_entry(ro.clone(), None).unwrap();
-        self.owner_sk = new_owner_sk.clone();
-        self.gmk = new_gmk;
-        (new_owner_sk, ro)
-    }
-}
-
 #[test]
 fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     // Founding device is_host mirrors Genesis initial_device_is_host (invariant (e)).
-    let pen_server_genesis = TestPen::new(true, None);
+    let pen_server_genesis = DagFixture::new_pen_with_options("homelab", true, false);
     assert!(
         pen_server_genesis
             .state
-            .is_host_active(&pen_server_genesis.d1.pk)
+            .is_host_active(&pen_server_genesis.initial_device_pk)
     );
-    assert!(pen_server_genesis.state.active_devices()[&pen_server_genesis.d1.pk].is_host);
+    assert!(
+        pen_server_genesis.state.active_devices()[&pen_server_genesis.initial_device_pk].is_host
+    );
 
-    let mut pen = TestPen::new(false, None);
-    assert!(!pen.state.is_host_active(&pen.d1.pk));
-    assert!(!pen.state.active_devices()[&pen.d1.pk].is_host);
+    let mut pen = DagFixture::new_pen("homelab");
+    assert!(!pen.state.is_host_active(&pen.initial_device_pk));
+    assert!(!pen.state.active_devices()[&pen.initial_device_pk].is_host);
 
-    let d2 = Dev::new();
-    let d3 = Dev::new();
-    let unknown = Dev::new();
-    pen.add_device(&d2, false);
-    pen.add_device(&d3, false);
+    let d2 = pen.add_device(false);
+    let d3 = pen.add_device(false);
+    let unknown_pk = Ed25519SecretKey::generate().unwrap().public_key();
 
     // Non-owner SetDeviceHost rejected (invariant (a)).
-    let non_owner = pen.sign_next(
+    let non_owner = pen.sign_as(
         &d2.sk,
         None,
         LogOp::SetDeviceHost(SetDeviceHostOp {
@@ -413,8 +64,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     ));
 
     // SetDeviceHost carrying wrap_alg rejected (must not rotate GMK).
-    let bad_wrap = pen.sign_next(
-        &pen.owner_sk,
+    let bad_wrap = pen.sign_owner_op(
         Some(WrapAlg::X25519MlKem768),
         LogOp::SetDeviceHost(SetDeviceHostOp {
             device_pubkey: d2.pk,
@@ -427,11 +77,10 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     ));
 
     // Unknown device rejected.
-    let unknown_dev = pen.sign_next(
-        &pen.owner_sk,
+    let unknown_dev = pen.sign_owner_op(
         None,
         LogOp::SetDeviceHost(SetDeviceHostOp {
-            device_pubkey: unknown.pk,
+            device_pubkey: unknown_pk,
             is_host: true,
         }),
     );
@@ -441,8 +90,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     ));
 
     // No-op (already false -> false) rejected.
-    let noop_false = pen.sign_next(
-        &pen.owner_sk,
+    let noop_false = pen.sign_owner_op(
         None,
         LogOp::SetDeviceHost(SetDeviceHostOp {
             device_pubkey: d2.pk,
@@ -456,22 +104,13 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
 
     // Enable host role on d2 -> succeeds without GMK rotation.
     let gmk_epoch_before = pen.state.gmk_epoch();
-    let enable_d2 = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SetDeviceHost(SetDeviceHostOp {
-            device_pubkey: d2.pk,
-            is_host: true,
-        }),
-    );
-    pen.state.apply_entry(enable_d2, None).unwrap();
+    pen.set_device_host(d2.pk, true);
     assert_eq!(pen.state.gmk_epoch(), gmk_epoch_before);
     assert!(pen.state.is_host_active(&d2.pk));
     assert!(pen.state.active_grants().is_empty());
 
     // No-op (already true -> true) rejected.
-    let noop_true = pen.sign_next(
-        &pen.owner_sk,
+    let noop_true = pen.sign_owner_op(
         None,
         LogOp::SetDeviceHost(SetDeviceHostOp {
             device_pubkey: d2.pk,
@@ -484,7 +123,8 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     ));
 
     // Issue a pen-wide CertGrant to d2, and sign HostShares.
-    let g_root = pen.issue_root_grant(d2.pk);
+    let g_root = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(d2.pk, g_root, TEST_GRANT_EXPIRY_UNIX);
 
     let shares_payload = HostSharesPayload {
         group_id: pen.group_id,
@@ -495,7 +135,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
             slug: "portal".to_owned(),
             kind: HostShareKind::Web,
             display_name: Some("Portal".to_owned()),
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -511,15 +151,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
 
     // Disable host role on d2 -> atomically revokes grant (invariant (b))
     // AND immediately rejects SignedHostShares (invariant (d))!
-    let disable_d2 = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SetDeviceHost(SetDeviceHostOp {
-            device_pubkey: d2.pk,
-            is_host: false,
-        }),
-    );
-    pen.state.apply_entry(disable_d2, None).unwrap();
+    pen.set_device_host(d2.pk, false);
     assert!(!pen.state.is_host_active(&d2.pk));
     assert!(!pen.state.active_grants().contains_key(&g_root));
     assert!(pen.state.revoked_grants().contains(&g_root));
@@ -546,10 +178,10 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     // Emit checkpoint & cold-start verify parity.
     let (cp_entry, cp_blob) = pen.emit_checkpoint();
     let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
-        std::slice::from_ref(&pen.genesis),
+        std::slice::from_ref(pen.genesis_entry()),
         Some(&cp_entry),
         Some(&cp_blob),
-        &pen.state.genesis_hash(),
+        &pen.genesis_hash(),
         &pen.state.genesis_pk_owner(),
         1,
         &[],
@@ -561,16 +193,8 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     cold.check_invariants().unwrap();
 
     // Revoke d3, then confirm SetDeviceHost on revoked device fails closed.
-    let (rev_d3_op, gmk2) = pen.make_revoke_op(d3.pk, BTreeSet::new());
-    let rev_d3 = pen.sign_next(
-        &pen.owner_sk,
-        Some(WrapAlg::X25519MlKem768),
-        LogOp::RevokeDevice(Box::new(rev_d3_op)),
-    );
-    pen.state.apply_entry(rev_d3, None).unwrap();
-    pen.gmk = gmk2;
-    let host_revoked = pen.sign_next(
-        &pen.owner_sk,
+    pen.revoke_device(d3.pk);
+    let host_revoked = pen.sign_owner_op(
         None,
         LogOp::SetDeviceHost(SetDeviceHostOp {
             device_pubkey: d3.pk,
@@ -585,21 +209,14 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
     // Re-enable host role on d2 and issue a new grant, then apply forward-only RotateOwner:
     // RotateOwner preserves d2's host status and d3's permanent revocation while revoking ALL
     // active CertGrants unconditionally.
-    let enable_again = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::SetDeviceHost(SetDeviceHostOp {
-            device_pubkey: d2.pk,
-            is_host: true,
-        }),
-    );
-    pen.state.apply_entry(enable_again, None).unwrap();
-    let g_root2 = pen.issue_root_grant(d2.pk);
+    pen.set_device_host(d2.pk, true);
+    let g_root2 = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(d2.pk, g_root2, TEST_GRANT_EXPIRY_UNIX);
     assert!(pen.state.is_host_active(&d2.pk));
     assert!(pen.state.active_grants().contains_key(&g_root2));
 
     let head_before_ro = pen.state.head_seq();
-    pen.rotate_owner(BTreeSet::new(), None);
+    pen.rotate_owner(Ed25519SecretKey::generate().unwrap());
     assert_eq!(pen.state.head_seq(), head_before_ro + 1);
     assert!(pen.state.is_host_active(&d2.pk));
     assert!(pen.state.revoked_pubkeys().contains(&d3.pk));
@@ -660,7 +277,8 @@ fn unknown_log_op_discriminants_and_extra_keys_fail_closed() {
 #[test]
 fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     // 1. Legacy Genesis (owner_ek_hash = None).
-    let mut pen = TestPen::new(false, None);
+    let mut pen = DagFixture::new_pen("homelab");
+    let genesis = pen.genesis_entry().clone();
     assert_eq!(pen.state.owner_ek_hash(), None);
 
     let owner_kem1 = HybridKemKeyPair::generate().unwrap();
@@ -671,8 +289,8 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     let hash3 = compute_owner_ek_hash(&owner_kem3.public_key().unwrap()).unwrap();
 
     // Non-owner CommitOwnerEk rejected.
-    let bad_actor = pen.sign_next(
-        &pen.d1.sk,
+    let bad_actor = pen.sign_as(
+        &pen.initial_device_sk,
         None,
         LogOp::CommitOwnerEk(CommitOwnerEkOp {
             owner_ek_hash: hash1,
@@ -684,8 +302,7 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     ));
 
     // CommitOwnerEk with wrap_alg set rejected.
-    let bad_wrap = pen.sign_next(
-        &pen.owner_sk,
+    let bad_wrap = pen.sign_owner_op(
         Some(WrapAlg::X25519MlKem768),
         LogOp::CommitOwnerEk(CommitOwnerEkOp {
             owner_ek_hash: hash1,
@@ -697,8 +314,7 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     ));
 
     // First CommitOwnerEk succeeds.
-    let commit1 = pen.sign_next(
-        &pen.owner_sk,
+    let commit1 = pen.sign_owner_op(
         None,
         LogOp::CommitOwnerEk(CommitOwnerEkOp {
             owner_ek_hash: hash1,
@@ -708,8 +324,7 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     assert_eq!(pen.state.owner_ek_hash(), Some(&hash1));
 
     // Second CommitOwnerEk in same owner_epoch MUST be rejected!
-    let commit_again = pen.sign_next(
-        &pen.owner_sk,
+    let commit_again = pen.sign_owner_op(
         None,
         LogOp::CommitOwnerEk(CommitOwnerEkOp {
             owner_ek_hash: hash2,
@@ -725,10 +340,10 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     let (cp_entry, cp_blob) = pen.emit_checkpoint();
     assert_eq!(cp_blob.owner_ek_hash, Some(hash1));
     let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
-        std::slice::from_ref(&pen.genesis),
+        std::slice::from_ref(&genesis),
         Some(&cp_entry),
         Some(&cp_blob),
-        &pen.state.genesis_hash(),
+        &pen.genesis_hash(),
         &pen.state.genesis_pk_owner(),
         1,
         &[],
@@ -739,12 +354,11 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
 
     // RotateOwner omitting owner_ek_hash (None) MUST clear owner_ek_hash to None,
     // allowing a fresh one-shot CommitOwnerEk in epoch 2!
-    let (_own2_sk, ro2) = pen.rotate_owner(BTreeSet::new(), None);
+    let ro2 = pen.rotate_owner(Ed25519SecretKey::generate().unwrap());
     assert_eq!(pen.state.owner_epoch(), 2);
     assert_eq!(pen.state.owner_ek_hash(), None);
 
-    let commit_ep2 = pen.sign_next(
-        &pen.owner_sk,
+    let commit_ep2 = pen.sign_owner_op(
         None,
         LogOp::CommitOwnerEk(CommitOwnerEkOp {
             owner_ek_hash: hash2,
@@ -754,12 +368,15 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     assert_eq!(pen.state.owner_ek_hash(), Some(&hash2));
 
     // RotateOwner with Some(hash3) sets new hash and rejects CommitOwnerEk in epoch 3!
-    let (_own3_sk, ro3) = pen.rotate_owner(BTreeSet::new(), Some(hash3));
+    let ro3 = pen.rotate_owner_with_options(
+        Ed25519SecretKey::generate().unwrap(),
+        BTreeSet::new(),
+        Some(hash3),
+    );
     assert_eq!(pen.state.owner_epoch(), 3);
     assert_eq!(pen.state.owner_ek_hash(), Some(&hash3));
 
-    let commit_ep3_blocked = pen.sign_next(
-        &pen.owner_sk,
+    let commit_ep3_blocked = pen.sign_owner_op(
         None,
         LogOp::CommitOwnerEk(CommitOwnerEkOp {
             owner_ek_hash: hash1,
@@ -772,12 +389,12 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
 
     // Cold-start checkpoint tampering: dropping spine-committed hash3 MUST fail closed!
     let (cp3_entry, cp3_blob) = pen.emit_checkpoint();
-    let spine = vec![pen.genesis.clone(), ro2, ro3];
+    let spine = vec![genesis, ro2, ro3];
     let cold3 = AuthorityState::from_spine_and_checkpoint_with_pin(
         &spine,
         Some(&cp3_entry),
         Some(&cp3_blob),
-        &pen.state.genesis_hash(),
+        &pen.genesis_hash(),
         &pen.state.genesis_pk_owner(),
         3,
         &[],
@@ -794,7 +411,7 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
         prev_hash: cp3_entry.body.prev_hash,
         owner_epoch: cp3_entry.body.owner_epoch,
         recovery_epoch: cp3_entry.body.recovery_epoch,
-        author: pen.owner_sk.public_key(),
+        author: pen.owner_pk,
         co_signer: None,
         sig_alg: SigAlg::Ed25519,
         wrap_alg: None,
@@ -809,7 +426,7 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
             &spine,
             Some(&forged_cp_entry),
             Some(&forged_blob),
-            &pen.state.genesis_hash(),
+            &pen.genesis_hash(),
             &pen.state.genesis_pk_owner(),
             3,
             &[],
@@ -821,16 +438,13 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
 
 #[test]
 fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
-    let mut pen = TestPen::new(true, None);
-    let h1 = Dev::new();
-    let h2 = Dev::new();
-    let d3 = Dev::new();
-    pen.add_device(&h1, true);
-    pen.add_device(&h2, true);
-    pen.add_device(&d3, false);
+    let mut pen = DagFixture::new_pen_with_options("homelab", true, false);
+    let h1 = pen.add_device(true);
+    let h2 = pen.add_device(true);
+    let d3 = pen.add_device(false);
 
     // 1. Byte-for-byte CBOR compatibility for single-device RevokeDevice (key 6 omitted when empty).
-    let (single_op, _) = pen.make_revoke_op(d3.pk, BTreeSet::new());
+    let (single_op, _) = pen.build_revoke_device_op(d3.pk, BTreeSet::new());
     let encoded_single = LogOp::RevokeDevice(Box::new(single_op.clone()))
         .to_canonical_cbor()
         .unwrap();
@@ -862,9 +476,7 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
     assert!(LogOp::from_canonical_cbor(&empty_extra_cbor).is_err());
 
     // Duplicate device_pubkey inside additional_device_pubkeys rejected on encode & decode.
-    let mut dup_set = BTreeSet::new();
-    dup_set.insert(d3.pk);
-    let (dup_op, _) = pen.make_revoke_op(d3.pk, dup_set);
+    let (dup_op, _) = pen.build_revoke_device_op(d3.pk, BTreeSet::from([d3.pk]));
     assert!(
         LogOp::RevokeDevice(Box::new(dup_op))
             .to_canonical_cbor()
@@ -877,7 +489,7 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
         over_max.insert(Ed25519SecretKey::generate().unwrap().public_key());
     }
     assert_eq!(over_max.len(), MAX_ADDITIONAL_REVOKE_DEVICES + 1);
-    let (over_op, _) = pen.make_revoke_op(d3.pk, over_max.clone());
+    let (over_op, _) = pen.build_revoke_device_op(d3.pk, over_max.clone());
     assert!(
         LogOp::RevokeDevice(Box::new(over_op))
             .to_canonical_cbor()
@@ -904,18 +516,17 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
     assert!(LogOp::from_canonical_cbor(&over_cbor).is_err());
 
     // 2. Atomic batch revocation of h1 + h2 + d3 with active grants!
-    let g_h1_root = pen.issue_root_grant(h1.pk);
-    let g_h2_root = pen.issue_root_grant(h2.pk);
-    let g_d1_root = pen.issue_root_grant(pen.d1.pk);
+    let g_h1_root = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(h1.pk, g_h1_root, TEST_GRANT_EXPIRY_UNIX);
+    let g_h2_root = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(h2.pk, g_h2_root, TEST_GRANT_EXPIRY_UNIX);
+    let g_d1_root = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(pen.initial_device_pk, g_d1_root, TEST_GRANT_EXPIRY_UNIX);
 
     // Attempt to revoke ALL active devices (including d1) -> MUST be rejected!
-    let mut all_four_extra = BTreeSet::new();
-    all_four_extra.insert(h1.pk);
-    all_four_extra.insert(h2.pk);
-    all_four_extra.insert(d3.pk);
-    let (revoke_all_op, _) = pen.make_revoke_op(pen.d1.pk, all_four_extra);
-    let revoke_all_entry = pen.sign_next(
-        &pen.owner_sk,
+    let (revoke_all_op, _) =
+        pen.build_revoke_device_op(pen.initial_device_pk, BTreeSet::from([h1.pk, h2.pk, d3.pk]));
+    let revoke_all_entry = pen.sign_owner_op(
         Some(WrapAlg::X25519MlKem768),
         LogOp::RevokeDevice(Box::new(revoke_all_op)),
     );
@@ -926,18 +537,11 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
 
     // Batch revoke h1 + h2 + d3 (leaving d1 active) -> SUCCEEDS in ONE GMK epoch bump!
     let prev_gmk_epoch = pen.state.gmk_epoch();
-    let mut extra = BTreeSet::new();
-    extra.insert(h2.pk);
-    extra.insert(d3.pk);
-    let (batch_op, gmk2) = pen.make_revoke_op(h1.pk, extra);
+    let batch_entry = pen.revoke_devices(h1.pk, BTreeSet::from([h2.pk, d3.pk]));
+    let LogOp::RevokeDevice(ref batch_op) = batch_entry.body.op else {
+        panic!("expected RevokeDevice");
+    };
     assert_eq!(batch_op.all_revoked_devices().len(), 3);
-    let batch_entry = pen.sign_next(
-        &pen.owner_sk,
-        Some(WrapAlg::X25519MlKem768),
-        LogOp::RevokeDevice(Box::new(batch_op)),
-    );
-    pen.state.apply_entry(batch_entry, None).unwrap();
-    pen.gmk = gmk2;
 
     assert_eq!(pen.state.gmk_epoch(), prev_gmk_epoch + 1);
     for rev_pk in [h1.pk, h2.pk, d3.pk] {
@@ -969,83 +573,36 @@ fn batch_revoke_device_atomic_grants_bounds_and_cbor_compat() {
     // 3. Exact boundary test: 64 additional devices (65 total revoked in 1 batch) succeeds!
     let mut batch65 = Vec::with_capacity(MAX_ADDITIONAL_REVOKE_DEVICES + 1);
     for _ in 0..=MAX_ADDITIONAL_REVOKE_DEVICES {
-        let dev = Dev::new();
-        pen.add_device(&dev, false);
-        batch65.push(dev.pk);
+        batch65.push(pen.add_device(false).pk);
     }
     let primary = batch65[0];
     let additional_64: BTreeSet<Ed25519PublicKey> = batch65[1..].iter().copied().collect();
     assert_eq!(additional_64.len(), MAX_ADDITIONAL_REVOKE_DEVICES);
-    let (op65, gmk3) = pen.make_revoke_op(primary, additional_64);
-    let e65 = pen.sign_next(
-        &pen.owner_sk,
-        Some(WrapAlg::X25519MlKem768),
-        LogOp::RevokeDevice(Box::new(op65)),
-    );
-    pen.state.apply_entry(e65, None).unwrap();
-    pen.gmk = gmk3;
+    pen.revoke_devices(primary, additional_64);
     assert_eq!(pen.state.active_devices().len(), 1);
-    assert!(pen.state.active_devices().contains_key(&pen.d1.pk));
+    assert!(pen.state.active_devices().contains_key(&pen.initial_device_pk));
     pen.state.check_invariants().unwrap();
 }
 
 #[test]
 fn relink_and_rotate_owner_atomic_grant_revocation() {
-    let mut pen = TestPen::new(true, None);
-    let h1 = Dev::new();
-    let h1_new = Dev::new();
-    let h2 = Dev::new();
-    pen.add_device(&h1, true);
-    pen.add_device(&h2, true);
+    let mut pen = DagFixture::new_pen_with_options("homelab", true, false);
+    let h1 = pen.add_device(true);
+    let h2 = pen.add_device(true);
+    let h1_new_sk = Ed25519SecretKey::generate().unwrap();
+    let h1_new_pk = h1_new_sk.public_key();
+    let h1_new_kem = HybridKemKeyPair::generate().unwrap();
 
-    let g_h1_root = pen.issue_root_grant(h1.pk);
-    let g_h2_root = pen.issue_root_grant(h2.pk);
+    let g_h1_root = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(h1.pk, g_h1_root, TEST_GRANT_EXPIRY_UNIX);
+    let g_h2_root = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(h2.pk, g_h2_root, TEST_GRANT_EXPIRY_UNIX);
 
     // 1. Relink(h1 -> h1_new) immediately invalidates all grants of h1!
-    let new_gmk = Gmk::generate().unwrap();
-    let new_gmk_epoch = pen.state.gmk_epoch() + 1;
-    let kc = compute_key_commit(
-        &pen.group_id,
-        pen.state.owner_epoch(),
-        new_gmk_epoch,
-        &new_gmk,
-    );
-    let rec_wrap = wrap_gmk(
-        &new_gmk,
-        pen.state.ek_recovery(),
-        &pen.group_id,
-        pen.state.owner_epoch(),
-        new_gmk_epoch,
-        &pen.state.pk_recovery(),
-    )
-    .unwrap();
-    let dir = encrypt_directory(
-        &new_gmk,
-        &pen.group_id,
-        pen.state.owner_epoch(),
-        new_gmk_epoch,
-        pen.state.head_seq() + 1,
-        &pen.owner_sk.public_key(),
-        &DirectorySnapshot::default(),
-    )
-    .unwrap();
-    let h1_new_ek = h1_new.kp.public_key().unwrap();
-    let h1_new_pop = sign_device_pop(&h1_new.sk, &pen.group_id, &h1_new_ek).unwrap();
-    let relink_e = pen.sign_next(
-        &pen.owner_sk,
+    let (relink_op, new_gmk) = pen.build_relink_op(h1.pk, &h1_new_sk, &h1_new_kem, true);
+    let relink_e = pen.sign_owner_op(
         Some(WrapAlg::X25519MlKem768),
-        LogOp::Relink(Box::new(RelinkOp {
-            old_device_pubkey: h1.pk,
-            new_device_pubkey: h1_new.pk,
-            new_device_key_alg: SigAlg::Ed25519,
-            new_device_ek: h1_new_ek,
-            new_device_pop: h1_new_pop,
-            is_host: true,
-            gmk_epoch: new_gmk_epoch,
-            key_commit: kc,
-            recovery_wrap: rec_wrap,
-            directory: dir,
-        })),
+        LogOp::Relink(Box::new(relink_op)),
     );
     pen.state.apply_entry(relink_e, None).unwrap();
     pen.gmk = new_gmk;
@@ -1054,14 +611,16 @@ fn relink_and_rotate_owner_atomic_grant_revocation() {
             .is_grant_valid(&pen.state.active_grants()[&g_h1_root])
     );
     assert!(pen.state.acme_grant_proof_bundle(&g_h1_root).is_err());
-    assert!(pen.state.is_host_active(&h1_new.pk));
+    assert!(pen.state.is_host_active(&h1_new_pk));
     pen.state.check_invariants().unwrap();
 
     // 2. Forward-only RotateOwner revoking `h2` MUST immediately revoke `h2` AND
     //    wipe all active CertGrants unconditionally!
-    let mut rev_h2 = BTreeSet::new();
-    rev_h2.insert(h2.pk);
-    pen.rotate_owner(rev_h2, None);
+    pen.rotate_owner_with_options(
+        Ed25519SecretKey::generate().unwrap(),
+        BTreeSet::from([h2.pk]),
+        None,
+    );
     assert!(!pen.state.active_devices().contains_key(&h2.pk));
     assert!(pen.state.active_grants().is_empty());
     assert!(pen.state.revoked_grants().contains(&g_h1_root));
@@ -1139,16 +698,14 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
             DefaultDeviceNameProposal::Valid(expected.to_owned()),
             "hostname {raw:?} proposed unexpectedly"
         );
-        let got = sanitize_default_device_name_from_hostname(raw).unwrap();
-        assert_eq!(got, expected, "hostname {raw:?} sanitized unexpectedly");
         assert_eq!(
-            normalize_and_validate_device_name(&got).unwrap(),
-            got,
-            "sanitized hostname {got:?} must pass strict device name validation"
+            normalize_and_validate_device_name(expected).unwrap(),
+            expected,
+            "proposed hostname {expected:?} must pass strict device name validation"
         );
     }
 
-    // Overlong hostname MUST return TooLong(full_slug) (never slice [..32]) and fail closed in sanitize!
+    // Overlong hostname MUST return TooLong(full_slug) (never slice [..32])!
     let long_host = "very-long-workstation-hostname-exceeding-32-chars.local";
     assert_eq!(
         propose_default_device_name_from_hostname(long_host),
@@ -1156,15 +713,13 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
             "very-long-workstation-hostname-exceeding-32-chars".to_owned()
         )
     );
-    assert!(sanitize_default_device_name_from_hostname(long_host).is_err());
 
-    // Empty / punctuation-only hostnames return Empty and fail closed in sanitize!
+    // Empty / punctuation-only hostnames return Empty!
     for empty_host in ["   ---!!!.local  ", ""] {
         assert_eq!(
             propose_default_device_name_from_hostname(empty_host),
             DefaultDeviceNameProposal::Empty
         );
-        assert!(sanitize_default_device_name_from_hostname(empty_host).is_err());
     }
 
     // 3. Exported shared forbidden-char predicate (S5) + render-time defense without truncation (S6).
@@ -1297,25 +852,18 @@ fn b1_legacy_log_replay_revoke_device_compatibility() {
     //   IssueCertGrant(h) -> RevokeDevice(h) -> EmitCheckpoint
     // Both live replay and checkpoint cold-start MUST PASS while is_grant_valid /
     // acme_grant_proof_bundle / verify_acme_grant_at IMMEDIATELY fail closed!
-    let mut pen = TestPen::new(true, None);
-    let h = Dev::new();
-    let e_add_h = pen.add_device(&h, true);
-    let g_root = pen.issue_root_grant(h.pk);
-    let e_issue_root = pen.state.entry(pen.state.head_seq()).unwrap().clone();
+    let mut pen = DagFixture::new_pen_with_options("homelab", true, false);
+    let genesis = pen.genesis_entry().clone();
+    let h = pen.add_device(true);
+    let g_root = GrantId::generate().unwrap();
+    let e_issue_root = pen.issue_grant_with_id(h.pk, g_root, TEST_GRANT_EXPIRY_UNIX);
     assert!(
         pen.state
             .is_grant_valid(&pen.state.active_grants()[&g_root])
     );
     pen.state.acme_grant_proof_bundle(&g_root).unwrap();
 
-    let (rev_h_op, gmk2) = pen.make_revoke_op(h.pk, BTreeSet::new());
-    let e_rev_h = pen.sign_next(
-        &pen.owner_sk,
-        Some(WrapAlg::X25519MlKem768),
-        LogOp::RevokeDevice(Box::new(rev_h_op)),
-    );
-    pen.state.apply_entry(e_rev_h.clone(), None).unwrap();
-    pen.gmk = gmk2;
+    let e_rev_h = pen.revoke_device(h.pk);
 
     // Raw grants map preserves the inert v0.2.1 grant entry (no blob hash drift!),
     // while operational validity and ACME proofs fail closed immediately!
@@ -1352,8 +900,8 @@ fn b1_legacy_log_replay_revoke_device_compatibility() {
     pen.state.check_invariants().unwrap();
 
     // Full live replay from Genesis through EmitCheckpoint passes cleanly.
-    let mut replayed = AuthorityState::from_genesis(pen.genesis.clone()).unwrap();
-    replayed.apply_entry(e_add_h, None).unwrap();
+    let mut replayed = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    replayed.apply_entry(h.entry, None).unwrap();
     replayed.apply_entry(e_issue_root, None).unwrap();
     replayed.apply_entry(e_rev_h, None).unwrap();
     replayed
@@ -1365,10 +913,10 @@ fn b1_legacy_log_replay_revoke_device_compatibility() {
 
     // Cold-start from Genesis + EmitCheckpoint passes cleanly and fails closed on inert grant.
     let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
-        std::slice::from_ref(&pen.genesis),
+        std::slice::from_ref(&genesis),
         Some(&cp_entry),
         Some(&cp_blob),
-        &pen.state.genesis_hash(),
+        &pen.genesis_hash(),
         &pen.state.genesis_pk_owner(),
         1,
         &[],
@@ -1379,35 +927,26 @@ fn b1_legacy_log_replay_revoke_device_compatibility() {
     assert!(cold.acme_grant_proof_bundle(&g_root).is_err());
 
     // Regression 2: Base-format log: IssueCertGrant(h) -> RevokeDevice(h) -> RevokeGrant(g) PASSES!
-    let e_revoke_g = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::RevokeGrant(RevokeGrantOp { grant_id: g_root }),
-    );
-    pen.state.apply_entry(e_revoke_g, None).unwrap();
+    pen.revoke_grant(g_root);
     assert!(!pen.state.active_grants().contains_key(&g_root));
     assert!(pen.state.revoked_grants().contains(&g_root));
     // Second explicit RevokeGrant(g_root) still fails closed.
-    let e_double_revoke = pen.sign_next(
-        &pen.owner_sk,
-        None,
-        LogOp::RevokeGrant(RevokeGrantOp { grant_id: g_root }),
-    );
+    let e_double_revoke = pen.sign_owner_op(None, LogOp::RevokeGrant(RevokeGrantOp { grant_id: g_root }));
     assert!(pen.state.apply_entry(e_double_revoke, None).is_err());
     pen.state.check_invariants().unwrap();
 
     // Regression 3: CheckpointBlob forging an un-evicted grant on an ACTIVE non-host device
     // (is_host == false) MUST still be rejected fail-closed!
-    let g_d1 = pen.issue_root_grant(pen.d1.pk);
+    let g_d1 = GrantId::generate().unwrap();
+    pen.issue_grant_with_id(pen.initial_device_pk, g_d1, TEST_GRANT_EXPIRY_UNIX);
     let mut forged_blob = pen.state.build_checkpoint_blob().unwrap();
     forged_blob
         .active_devices
-        .get_mut(&pen.d1.pk)
+        .get_mut(&pen.initial_device_pk)
         .unwrap()
         .is_host = false;
     assert!(forged_blob.active_grants.contains_key(&g_d1));
-    let forged_cp_entry = pen.sign_next(
-        &pen.owner_sk,
+    let forged_cp_entry = pen.sign_owner_op(
         None,
         LogOp::EmitCheckpoint(EmitCheckpointOp {
             checkpoint_blob_hash: forged_blob.blob_hash().unwrap(),
@@ -1415,10 +954,10 @@ fn b1_legacy_log_replay_revoke_device_compatibility() {
     );
     assert!(
         AuthorityState::from_spine_and_checkpoint_with_pin(
-            std::slice::from_ref(&pen.genesis),
+            std::slice::from_ref(&genesis),
             Some(&forged_cp_entry),
             Some(&forged_blob),
-            &pen.state.genesis_hash(),
+            &pen.genesis_hash(),
             &pen.state.genesis_pk_owner(),
             1,
             &[],

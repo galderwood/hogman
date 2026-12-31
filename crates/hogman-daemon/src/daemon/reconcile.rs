@@ -3,7 +3,7 @@
 //! lock-free registry sync (`C5`), verified Layer-0 route table updates (`C4`), and teardown.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -11,37 +11,30 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{AuthorityState, Ed25519SecretKey, GroupId, derive_pen_transport_key};
-use hogman_hostd::game_host::GameHostRegistry;
 use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, ResolvedConnectService, ResolvedShareRoute, SyncPenOutcome};
 use crate::state::{
-    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
-    PenLifecycleStatus, open_hot_keychain, open_owner_vault, open_owner_vault_readonly,
-    validate_control_plane_url,
+    ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, PenLifecycleStatus,
+    open_hot_keychain, validate_control_plane_url,
 };
 
-use super::api_dial_adapter::ApiDialPool;
-use super::autorenew::run_autorenew_pass_for_pen;
+use super::stream_pool::PenStreamPool;
 use super::connects::ConnectSupervisor;
-use super::events::{DaemonEvent, PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
+use super::events::{PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
 use super::hosting::{
     SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
     merge_local_hosted_shares_for_self_dial, stop_embedded_host,
 };
-use super::inbound_router::{
-    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, PenInboundRouter, SendConnectionHandler,
-};
+use super::inbound_router::{DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, PenInboundRouter};
 use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
@@ -50,6 +43,24 @@ use super::sync_loop::{
     spawn_pen_sse_watcher_with_pobox, spawn_pobox_wake_worker_for_pen,
 };
 
+/// Computes the effective periodic fallback sync interval for one active pen (`RUN-035`):
+/// - Under the default production cadence (`configured_sync_interval == DEFAULT_DAEMON_SYNC_INTERVAL`):
+///   uses [`super::DEFAULT_SSE_HEALTHY_SYNC_INTERVAL`] (`300 s`) while the pen's signed SSE `/watch`
+///   stream is connected and healthy, and drops immediately to `DEFAULT_DAEMON_SYNC_INTERVAL` (`30 s`)
+///   whenever SSE is disconnected or unhealthy.
+/// - Any non-default `sync_interval` override (e.g. fast deterministic test cadences) is honored
+///   verbatim (subject to the `200 ms` floor).
+pub(super) fn effective_fallback_sync_interval(
+    configured_sync_interval: Duration,
+    sse_healthy: bool,
+) -> Duration {
+    if configured_sync_interval == super::DEFAULT_DAEMON_SYNC_INTERVAL && sse_healthy {
+        super::DEFAULT_SSE_HEALTHY_SYNC_INTERVAL
+    } else {
+        configured_sync_interval.max(Duration::from_millis(200))
+    }
+}
+
 struct PenSnapshotFromDisk {
     rec: PenClientRecord,
     has_gmk: bool,
@@ -57,7 +68,6 @@ struct PenSnapshotFromDisk {
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
     resolved_connect_services: Vec<ResolvedConnectService>,
-    revoked_published_wakers: Vec<crate::state::RevokedPublishedWaker>,
     authority_log_error: bool,
     master_seed: Option<Zeroizing<[u8; 32]>>,
 }
@@ -135,7 +145,7 @@ impl Drop for UncommittedPenStartupGuard {
     fn drop(&mut self) {
         if let Some(mut running) = self.running.take() {
             running.cancel.cancel();
-            running.api_dial_pool.shutdown_all();
+            running.stream_pool.shutdown_all();
             if let Some(sse) = running.sse_task.take() {
                 sse.abort();
             }
@@ -192,16 +202,6 @@ impl DaemonInner {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        // B1 (S6/I-151): also fail closed on later store refreshes if a legacy hostd.json
-        // pid_file still names a live standalone hogman-hostd process.
-        {
-            let state_dir = self.config.state_dir.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::service::ensure_no_live_legacy_hostd(&state_dir)
-            })
-            .await
-            .map_err(|err| anyhow::anyhow!("legacy hostd check task panicked: {err}"))??;
-        }
 
         let disk_pens: Vec<PenSnapshotFromDisk> = {
             let _guard = self.store_lock.lock().await;
@@ -244,7 +244,6 @@ impl DaemonInner {
                         authority_routes,
                         resolved_shares,
                         resolved_connect_services,
-                        revoked_published_wakers,
                         authority_log_error,
                     ) = match authority_cache.get_or_load_readonly(&store, &rec) {
                         Ok(Some(st)) => {
@@ -270,30 +269,17 @@ impl DaemonInner {
                             );
                             let connect_services =
                                 ops::resolve_effective_connect_services(&st, &rec);
-                            let revoked_wakers =
-                                if matches!(rec.status, PenLifecycleStatus::Active) {
-                                    crate::state::detect_revoked_published_wakers_readonly(
-                                        &state_dir,
-                                        &rec.group_id,
-                                        &st,
-                                    )
-                                    .unwrap_or_default()
-                                } else {
-                                    Vec::new()
-                                };
                             (
                                 Some((*st).clone()),
                                 routes,
                                 shares,
                                 connect_services,
-                                revoked_wakers,
                                 false,
                             )
                         }
                         Ok(None) => (
                             None,
                             VerifiedAuthorityRoutes::default(),
-                            Vec::new(),
                             Vec::new(),
                             Vec::new(),
                             false,
@@ -308,7 +294,6 @@ impl DaemonInner {
                             (
                                 None,
                                 VerifiedAuthorityRoutes::default(),
-                                Vec::new(),
                                 Vec::new(),
                                 Vec::new(),
                                 true,
@@ -327,7 +312,6 @@ impl DaemonInner {
                         authority_routes,
                         resolved_shares,
                         resolved_connect_services,
-                        revoked_published_wakers,
                         authority_log_error,
                         master_seed: pen_master_seed,
                     });
@@ -407,11 +391,6 @@ impl DaemonInner {
 
             // Pen is now active with GMK: stop any pending-join poller cleanly.
             self.stop_pending_join_task(&gid);
-            self.emit_wake_rotation_required_events(
-                gid,
-                &item.rec.pen_slug,
-                &item.revoked_published_wakers,
-            );
 
             let Some(master_seed) = item.master_seed else {
                 warn!(
@@ -451,6 +430,7 @@ impl DaemonInner {
                                 item.rec.allowed_relay_urls.clone(),
                                 item.authority_routes.clone(),
                             );
+                            tbl.update_peer_profiles(item.rec.directory.as_ref());
                             tbl.update_connect_services(
                                 item.resolved_connect_services.clone(),
                                 item.rec.pinned_stream_hosts.clone(),
@@ -695,47 +675,6 @@ impl DaemonInner {
         }
     }
 
-    pub(super) fn emit_wake_rotation_required_events(
-        &self,
-        group_id: GroupId,
-        pen_slug: &str,
-        revoked_wakers: &[crate::state::RevokedPublishedWaker],
-    ) {
-        for rw in revoked_wakers {
-            let key = (
-                group_id,
-                rw.waker_device_pubkey_hex.clone(),
-                rw.url_host.clone(),
-                rw.config_seq,
-            );
-            let should_emit = {
-                let mut emitted = self
-                    .emitted_wake_rotation_warnings
-                    .lock()
-                    .expect("emitted_wake_rotation_warnings lock poisoned");
-                emitted.insert(key)
-            };
-            if should_emit {
-                let prefix_len = rw.waker_device_pubkey_hex.len().min(12);
-                warn!(
-                    pen = %pen_slug,
-                    group_id = %group_id.to_hex(),
-                    waker_prefix = %&rw.waker_device_pubkey_hex[..prefix_len],
-                    url_host = %rw.url_host,
-                    config_seq = rw.config_seq,
-                    "WARNING: previously authorized waker was revoked; rotate wake hook credentials and re-run 'hogman wake publish' for remaining wakers"
-                );
-                self.event_bus.publish(DaemonEvent::WakeRotationRequired {
-                    pen: pen_slug.to_owned(),
-                    group_id: group_id.to_hex(),
-                    waker_peer_id: rw.waker_device_pubkey_hex.clone(),
-                    url_host: rw.url_host.clone(),
-                    config_seq: rw.config_seq,
-                });
-            }
-        }
-    }
-
     async fn start_pen_runtime(
         self: &Arc<Self>,
         rec: &PenClientRecord,
@@ -815,6 +754,7 @@ impl DaemonInner {
             authority_routes,
             hints,
         );
+        route_table.update_peer_profiles(rec.directory.as_ref());
         route_table.update_connect_services(
             resolved_connect_services,
             rec.pinned_stream_hosts.clone(),
@@ -857,6 +797,8 @@ impl DaemonInner {
         let pen_cancel = self.cancel.child_token();
         let head_seq = Arc::new(AtomicU64::new(rec.head_seq));
         let sync_notify = Arc::new(Notify::new());
+        let sse_healthy = Arc::new(AtomicBool::new(false));
+        let sse_state_notify = Arc::new(Notify::new());
 
         let (pobox_wake, pobox_worker) = spawn_pobox_wake_worker_for_pen(
             self.config.state_dir.clone(),
@@ -893,6 +835,8 @@ impl DaemonInner {
                 },
                 self.config.state_dir.clone(),
                 pobox_wake.clone(),
+                Arc::clone(&sse_healthy),
+                Arc::clone(&sse_state_notify),
             )),
             Err(err) => {
                 tracing::error!(
@@ -907,15 +851,15 @@ impl DaemonInner {
         let sync_task = self.spawn_pen_reconcile_loop(
             rec.group_id,
             Arc::clone(&sync_notify),
+            sse_healthy,
+            sse_state_notify,
             pobox_wake.clone(),
             pen_cancel.clone(),
         );
 
         let proxy_addr = proxy.local_addr();
         let (routes_version, routes_version_rx) = watch::channel(0u64);
-        let send_handler: Arc<dyn SendConnectionHandler> =
-            Arc::clone(&self.transfer_manager) as Arc<dyn SendConnectionHandler>;
-        let inbound_router = PenInboundRouter::start(
+        let inbound_router = PenInboundRouter::start_with_ephemeral_budget(
             rec.group_id,
             rec.device_pubkey,
             Arc::clone(&endpoint),
@@ -925,11 +869,18 @@ impl DaemonInner {
             self.inbound_runtime_handle(),
             pen_cancel.child_token(),
             DEFAULT_PEN_MAX_INBOUND_CONNECTIONS,
-            send_handler,
+            Arc::clone(&self.global_ephemeral_budget),
         );
-        if rec.accept_incoming_sends {
-            let _ = inbound_router.set_send_persistent_enabled(true);
-        }
+        let stream_pool = PenStreamPool::new(
+            rec.group_id,
+            rec.pen_slug.clone(),
+            rec.device_pubkey,
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version.clone(),
+            pen_cancel.clone(),
+            self.config.allow_insecure_http,
+        );
         let connect_supervisor = ConnectSupervisor::new(
             rec.pen_slug.clone(),
             rec.group_id,
@@ -938,18 +889,9 @@ impl DaemonInner {
             Arc::clone(&routes),
             routes_version.clone(),
             pen_cancel.clone(),
+            Arc::clone(&stream_pool),
             self.dial_guard.clone(),
             self.event_bus.clone(),
-            self.config.allow_insecure_http,
-        );
-        let api_dial_pool = ApiDialPool::new(
-            rec.group_id,
-            rec.pen_slug.clone(),
-            rec.device_pubkey,
-            Arc::clone(&endpoint),
-            Arc::clone(&routes),
-            routes_version.clone(),
-            pen_cancel.clone(),
             self.config.allow_insecure_http,
         );
         let registered_endpoint_ports = std::mem::take(&mut startup_guard.endpoint_ports);
@@ -967,9 +909,8 @@ impl DaemonInner {
             self_dial_slot,
             inbound_router,
             stream_registry: StreamHostRegistry::new(),
-            game_registry: GameHostRegistry::new(),
             connect_supervisor,
-            api_dial_pool,
+            stream_pool,
             ephemeral_connects: Arc::new(DashMap::new()),
             next_ephemeral_connect_id: AtomicU64::new(1),
             embedded_host: None,
@@ -1038,16 +979,16 @@ impl DaemonInner {
         self: &Arc<Self>,
         group_id: GroupId,
         sync_notify: Arc<Notify>,
+        sse_healthy: Arc<AtomicBool>,
+        sse_state_notify: Arc<Notify>,
         pobox_wake: PoboxWakeSignal,
         pen_cancel: CancellationToken,
     ) -> JoinHandle<()> {
         let inner_weak = Arc::downgrade(self);
-        let interval_dur = self.config.sync_interval.max(Duration::from_millis(200));
+        let configured_sync_interval = self.config.sync_interval;
         let republish_timing = self.config.auto_republish_timing;
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval_dur);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ticker.tick().await;
+            let mut last_sync_at = tokio::time::Instant::now();
             let mut auto_republish = HostSharesAutoRepublishState::new(republish_timing);
 
             // Evaluate once on pen startup in case initial startup sync already observed a
@@ -1065,8 +1006,14 @@ impl DaemonInner {
                     Cancel,
                     RepublishDue,
                     SyncNotify,
+                    SseStateChanged,
                     PeriodicTick,
                 }
+                let effective_interval = effective_fallback_sync_interval(
+                    configured_sync_interval,
+                    sse_healthy.load(Ordering::Acquire),
+                );
+                let next_periodic_deadline = last_sync_at + effective_interval;
                 let wake = {
                     let republish_sleep = async {
                         match auto_republish.next_deadline() {
@@ -1079,7 +1026,8 @@ impl DaemonInner {
                         _ = pen_cancel.cancelled() => LoopWake::Cancel,
                         _ = republish_sleep => LoopWake::RepublishDue,
                         _ = sync_notify.notified() => LoopWake::SyncNotify,
-                        _ = ticker.tick() => LoopWake::PeriodicTick,
+                        _ = sse_state_notify.notified() => LoopWake::SseStateChanged,
+                        _ = tokio::time::sleep_until(next_periodic_deadline) => LoopWake::PeriodicTick,
                     }
                 };
                 if pen_cancel.is_cancelled() {
@@ -1105,6 +1053,16 @@ impl DaemonInner {
                         continue;
                     }
                     LoopWake::SyncNotify => false,
+                    LoopWake::SseStateChanged => {
+                        let updated_interval = effective_fallback_sync_interval(
+                            configured_sync_interval,
+                            sse_healthy.load(Ordering::Acquire),
+                        );
+                        if last_sync_at.elapsed() < updated_interval {
+                            continue;
+                        }
+                        true
+                    }
                     LoopWake::PeriodicTick => true,
                 };
                 match inner.sync_and_apply_pen_outcome(group_id, true).await {
@@ -1120,6 +1078,7 @@ impl DaemonInner {
                         break;
                     }
                     Ok(Some(out)) => {
+                        last_sync_at = tokio::time::Instant::now();
                         if !out.registry_access_denied && !pen_cancel.is_cancelled() {
                             // Trigger #3 (`DX-07`/`RT-04`): drain queued direct + shout PO Box
                             // mail on periodic reconcile ticks so mail queued while offline is
@@ -1132,32 +1091,10 @@ impl DaemonInner {
                             inner
                                 .evaluate_host_shares_auto_republish(group_id, &mut auto_republish)
                                 .await;
-                            match run_autorenew_pass_for_pen(
-                                &inner.config.state_dir,
-                                group_id,
-                                &inner.store_lock,
-                                inner.config.allow_insecure_http,
-                                ops::unix_now_secs(),
-                            )
-                            .await
-                            {
-                                Ok(ar) if !ar.renewed.is_empty() || ar.pruned > 0 => {
-                                    // Never call `refresh_from_store` inline from an abortable
-                                    // per-pen task; wake the daemon-owned store watcher instead.
-                                    inner.reconcile_notify.notify_one();
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    debug!(
-                                        group_id = %group_id.to_hex(),
-                                        %err,
-                                        "auto-renew pass deferred"
-                                    );
-                                }
-                            }
                         }
                     }
                     Err(err) => {
+                        last_sync_at = tokio::time::Instant::now();
                         debug!(
                             group_id = %group_id.to_hex(),
                             %err,
@@ -1488,25 +1425,8 @@ impl DaemonInner {
             }
         };
 
-        // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
-        let state_dir = self.config.state_dir.clone();
-        let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-            let owner_vault = open_owner_vault_readonly(&state_dir);
-            match owner_vault.try_load_unattended(group_id) {
-                Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
-                Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
-                Err(err) => {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        %err,
-                        "failed loading owner signing key for reconcile sync owner fallback"
-                    );
-                    None
-                }
-            }
-        })
-        .await
-        {
+        // Stage 2 (ZERO locks, ZERO sk_owner access — `I-137`): async registry fetch + crypto verification.
+        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
             Ok(res) => res,
             Err(err) => {
                 let removed_locally = {
@@ -1527,7 +1447,8 @@ impl DaemonInner {
             }
         };
 
-        // Stage 3 (brief lock): reload latest disk pins, verify monotonic invariants, persist atomically.
+        // Stage 3 (brief lock, strictly hot keychain — ZERO owner vault): reload latest disk pins,
+        // verify monotonic invariants, persist atomically when changed.
         let result = {
             let _guard = self.store_lock.lock().await;
             let sd = self.config.state_dir.clone();
@@ -1537,12 +1458,11 @@ impl DaemonInner {
                     return Ok(None);
                 }
                 let hot = open_hot_keychain(&sd)?;
-                let owner = open_owner_vault(&sd)?;
                 let device_pubkey = prepared.rec.device_pubkey;
-                let (outcome, state_opt) = match ops::apply_pen_sync_result_split(
+                let (outcome, state_opt) = match ops::apply_pen_sync_result(
                     &mut store,
                     &hot,
-                    &owner,
+                    None,
                     &prepared,
                     fetched,
                     false,
@@ -1683,6 +1603,7 @@ impl DaemonInner {
                             rec.allowed_relay_urls.clone(),
                             authority_routes,
                         );
+                        tbl.update_peer_profiles(rec.directory.as_ref());
                         tbl.update_connect_services(
                             resolved_connect_services,
                             rec.pinned_stream_hosts.clone(),
@@ -1701,11 +1622,6 @@ impl DaemonInner {
                 }
             }
             self.update_and_emit_pen_events(group_id, next_event_snap);
-            self.emit_wake_rotation_required_events(
-                group_id,
-                &rec.pen_slug,
-                &outcome.revoked_published_wakers,
-            );
             if let Some(new_relays) = relay_sync_target
                 && let Err(err) = self
                     .endpoint_mgr
@@ -1781,13 +1697,6 @@ impl DaemonInner {
         deactivate_endpoint: bool,
         from_sync_task: bool,
     ) -> (Option<Arc<ManagedPenEndpoint>>, Vec<u16>) {
-        // Cancel all queued/armed/in-flight wake dispatches for this pen and clear its
-        // deduplicated rotation-warning cache so re-enrollment re-emits cleanly.
-        self.wake_dispatcher.cancel_pen(group_id);
-        if let Ok(mut emitted) = self.emitted_wake_rotation_warnings.lock() {
-            emitted.retain(|(gid, _, _, _)| gid != group_id);
-        }
-
         // Atomically advance the per-pen teardown generation fence while removing any active
         // RunningPen so a concurrent `start_pen_runtime` cannot commit after teardown begins.
         // Never acquires `reconcile_lock`, `hosting_lock`, or `store_lock` (deadlock-free from revocation monitor).
@@ -1826,7 +1735,7 @@ impl DaemonInner {
         from_sync_task: bool,
     ) -> (Arc<ManagedPenEndpoint>, Vec<u16>) {
         running.cancel.cancel();
-        running.api_dial_pool.shutdown_all();
+        running.stream_pool.shutdown_all();
         // Shut down persistent dials BEFORE clearing `running.routes` so every dial emits
         // terminal `DialStateChanged { state: "stopped", reason: Some("pen_revoked") }`
         // cleanly and releases DialGuard UDS paths & TCP ports (`RT-1`, `RT-5`).
@@ -1850,7 +1759,6 @@ impl DaemonInner {
         }
         running.self_dial_slot.store(Arc::new(None));
         running.stream_registry.cancel_all();
-        running.game_registry.cancel_all();
         if let Some(embedded_host) = running.embedded_host.take() {
             stop_embedded_host(
                 embedded_host,

@@ -84,7 +84,8 @@ mod dev_client_only {
     use hogman_cli::ops::parse_and_validate_relays;
     use hogman_cli::ops::pobox_door::submit_pobox_knock;
     use hogman_cli::registry_client::RegistryClient;
-    use hogman_cli::state::{ClientStore, InMemoryKeychain, validate_control_plane_url};
+    use hogman_cli::state::{ClientStore, validate_control_plane_url};
+    use hogman_test_support::InMemoryHotKeychain;
     use hogman_cli::update::PINNED_ED25519_SPKI_B64;
     use hogman_dag::pobox::{DoorKind, DoorOpenPayload, DoorSecret, POBOX_VERSION};
     use hogman_dag::{CanonicalCbor, Ed25519SecretKey, EntryHash, GroupId, HybridKemKeyPair};
@@ -370,18 +371,6 @@ mod dev_client_only {
                 "--apex",
                 "p.hogpen.network",
             ][..],
-            &[
-                "--state-dir",
-                state_str.as_str(),
-                "share",
-                "pac",
-                "--pen",
-                "demo",
-                "--port",
-                "8080",
-                "--apex",
-                "p.hogpen.network",
-            ][..],
         ] {
             let out = run_bin(&home, &[], args);
             assert!(
@@ -590,10 +579,10 @@ mod dev_client_only {
             let client = RegistryClient::new(base, true).expect("loopback client");
             let tmp = TempDirGuard::new("door-alias");
             let mut store = ClientStore::open(tmp.path().join("state")).expect("store");
-            let keychain = InMemoryKeychain::new();
+            let hot_kc = InMemoryHotKeychain::new();
             let err = submit_pobox_knock(
                 &mut store,
-                &keychain,
+                &hot_kc,
                 &client,
                 &door_key,
                 "bob",

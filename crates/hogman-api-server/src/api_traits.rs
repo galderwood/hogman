@@ -13,11 +13,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use iroh::endpoint::{RecvStream, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio_util::sync::CancellationToken;
 
 use hogman_client_core::pobox_query::{RecipientTarget, SendDirectOutcome, SendShoutOutcome};
 use hogman_dag::{Ed25519PublicKey, GroupId};
+use hogman_net::stream::EphemeralStreamToken;
 
 use crate::api_dial::ApiDialError;
 
@@ -26,26 +27,19 @@ pub type ApiBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Narrow, non-owner PO Box send interface given to [`crate::api_server::ApiServerState`].
 pub trait ApiPoboxSender: Send + Sync {
-    fn send_text_dm<'a>(
+    fn send_direct_envelope<'a>(
         &'a self,
         group_id: GroupId,
         target: RecipientTarget,
-        text: String,
-    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
-
-    fn send_agent_result<'a>(
-        &'a self,
-        group_id: GroupId,
-        recipient_device: Ed25519PublicKey,
         app: String,
-        content_type: String,
-        body: Vec<u8>,
+        payload: Vec<u8>,
     ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
 
-    fn send_shout<'a>(
+    fn send_shout_envelope<'a>(
         &'a self,
         group_id: GroupId,
-        text: String,
+        app: String,
+        payload: Vec<u8>,
     ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>>;
 }
 
@@ -61,12 +55,21 @@ pub trait ApiProxyPortLookup: Send + Sync {
     }
 }
 
+/// Target of a `<state_dir>/api/dial.sock` request (strictly `service` XOR `ephemeral_token`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiDialTarget {
+    /// Persistent or hostd-registered named `ALPN_STREAM` service slug.
+    Service(String),
+    /// Programmatic ephemeral peer-authenticated `ALPN_STREAM` token (`allow_ephemeral_streams`).
+    Ephemeral(EphemeralStreamToken),
+}
+
 /// Validated parameters passed to [`ApiStreamDialer::dial_stream`].
 #[derive(Debug, Clone)]
 pub struct ApiDialParams {
     pub pen: String,
     pub peer_id: Ed25519PublicKey,
-    pub service: String,
+    pub target: ApiDialTarget,
     pub allow_relay: bool,
     pub timeout: Duration,
 }
@@ -76,10 +79,14 @@ pub struct OpenedApiStream {
     pub pen_slug: String,
     pub group_id: GroupId,
     pub peer_id: Ed25519PublicKey,
-    pub service: String,
+    /// Named service slug (`None` for ephemeral peer-authenticated streams).
+    pub service: Option<String>,
     pub relayed: bool,
     pub send: SendStream,
     pub recv: RecvStream,
+    /// Dedicated QUIC connection for unpooled ephemeral streams (`service.is_none()`), enabling
+    /// symmetric graceful drain-ack before close (`#6712`). Always `None` for pooled services.
+    pub ephemeral_conn: Option<Connection>,
     /// Fired immediately on peer revocation, host demotion, or pen teardown.
     pub cancel: CancellationToken,
     /// Fired immediately if a direct-only QUIC connection loses its direct path.
@@ -107,4 +114,74 @@ pub trait ApiStreamDialer: Send + Sync {
         params: ApiDialParams,
         server_cancel: CancellationToken,
     ) -> ApiBoxFuture<'a, Result<OpenedApiStream, ApiDialError>>;
+}
+
+/// Validated parameters passed to [`ApiEphemeralStreamHost::register_ephemeral_listener`].
+#[derive(Debug, Clone)]
+pub struct ApiListenParams {
+    pub pen: String,
+    pub allowed_peers: Vec<Ed25519PublicKey>,
+    pub direct_only: bool,
+    pub ttl: Duration,
+}
+
+/// Live accepted inbound ephemeral `ALPN_STREAM` bi-stream delivered to `UnixApiListenServer`.
+pub struct AcceptedApiEphemeralStream {
+    pub peer_id: Ed25519PublicKey,
+    pub handle: Option<String>,
+    pub device_name: Option<String>,
+    pub member_id: Option<[u8; 16]>,
+    pub relayed: bool,
+    pub conn: Connection,
+    pub send: SendStream,
+    pub recv: RecvStream,
+    /// Fired immediately on peer revocation, `RotateOwner`, direct-path loss, or pen teardown.
+    pub cancel: CancellationToken,
+    /// RAII guard releasing inbound ephemeral connection tracking on drop.
+    pub _guard: Box<dyn Send + Sync>,
+}
+
+impl fmt::Debug for AcceptedApiEphemeralStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptedApiEphemeralStream")
+            .field("peer_id", &self.peer_id)
+            .field("handle", &self.handle)
+            .field("device_name", &self.device_name)
+            .field("relayed", &self.relayed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Active process-tethered ephemeral listener handle returned to `UnixApiListenServer`.
+///
+/// Dropping `_guard` immediately unregisters the listener and updates endpoint ALPNs.
+pub struct ApiRegisteredEphemeralListener {
+    pub pen_slug: String,
+    pub group_id: GroupId,
+    pub listener_id: String,
+    pub token: EphemeralStreamToken,
+    pub expires_at_unix: i64,
+    pub accept_rx: tokio::sync::oneshot::Receiver<Result<AcceptedApiEphemeralStream, ApiDialError>>,
+    pub _guard: Box<dyn Send + Sync>,
+}
+
+impl fmt::Debug for ApiRegisteredEphemeralListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiRegisteredEphemeralListener")
+            .field("pen_slug", &self.pen_slug)
+            .field("group_id", &self.group_id)
+            .field("listener_id", &self.listener_id)
+            .field("token", &self.token)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Narrow ephemeral-listener host interface injected into `UnixApiListenServer` (`RT-15`).
+pub trait ApiEphemeralStreamHost: Send + Sync {
+    fn register_ephemeral_listener<'a>(
+        &'a self,
+        params: ApiListenParams,
+        server_cancel: CancellationToken,
+    ) -> ApiBoxFuture<'a, Result<ApiRegisteredEphemeralListener, ApiDialError>>;
 }

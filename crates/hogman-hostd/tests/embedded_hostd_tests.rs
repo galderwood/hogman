@@ -22,24 +22,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hogman_acme::build_certified_key;
 use hogman_dag::{
-    ALPN_GAME, ALPN_WEB, AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot,
+    ALPN_STREAM, ALPN_WEB, AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot,
     Ed25519PublicKey, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
     GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SelfRevokeDeviceOp, SigAlg, SignedLogEntry,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    StreamProto, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
+    wrap_gmk,
 };
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, AllowedPeers};
-use hogman_hostd::config::{
-    GameProtocol, HostdConfig, ShareConfig, ShareScope, UpstreamTarget, is_denied_game_port,
-};
-use hogman_hostd::game_host::{GameHostServer, GameListenerSpec, send_game_bind_control};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget, is_denied_game_port};
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
 };
-use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
+use hogman_hostd::stream_host::{
+    StreamHostRegistry, StreamHostServer, StreamServiceSpec, StreamTarget,
+};
+use hogman_hostd::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::{PeerConnection, PenTransport};
+use hogman_net::stream::{StreamBindAck, StreamBindPreamble, exchange_stream_bind};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -223,14 +224,13 @@ impl EmbeddedTestPen {
     }
 
     fn pinned_acl(&self) -> Arc<AclController> {
-        AclController::with_pin_and_persistence(
+        AclController::with_pin(
             self.state.clone(),
             self.host_pk,
             Some(self.host_sk.clone()),
             self.state.genesis_hash(),
             self.state.genesis_pk_owner(),
             self.state.owner_epoch(),
-            None,
         )
         .unwrap()
     }
@@ -239,8 +239,6 @@ impl EmbeddedTestPen {
         HostdConfig {
             group_id: self.group_id,
             pen_apex: PEN_APEX.to_owned(),
-            host_secret_key_hex: hex::encode(self.host_sk.as_bytes()),
-            host_secret_key_file: None,
             pinned_genesis_hash: Some(self.state.genesis_hash()),
             pinned_pk_owner: Some(self.owner_sk.public_key()),
             min_owner_epoch: self.state.owner_epoch(),
@@ -248,20 +246,13 @@ impl EmbeddedTestPen {
             allow_relay_disabled: true,
             allow_insecure_http: true,
             bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            authority_log_path: None,
             acme_storage_dir: None,
             acme: None,
             pen_slug_binding: None,
             admission_voucher: None,
-            registry_watch: None,
-            ca_bundle: CaBundleConfig::default(),
-            sealed_sidecar: false,
             upstream_policy: UpstreamPolicy::default(),
             shares,
-            config_path: None,
             shares_file: None,
-            streams_file: None,
-            pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
             max_requests_per_share: 16,
@@ -454,7 +445,6 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
     proxy
         .register_share(&ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -519,11 +509,10 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
     assert!(matches!(
         proxy.register_share(&ShareConfig {
             fqdn: sock_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+                peer_cred_policy: UnixPeerCredPolicy::exact_uid(1000),
             },
             direct_only: false,
         }),
@@ -536,11 +525,10 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
         proxy
             .register_share(&ShareConfig {
                 fqdn: sock_fqdn.to_owned(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::UnixSocket {
                     path: swapped_sock.clone(),
                     access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                    peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+                    peer_cred_policy: UnixPeerCredPolicy::exact_uid(1000),
                 },
                 direct_only: false,
             })
@@ -573,9 +561,8 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
 async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     let pen = EmbeddedTestPen::new();
     let acl = pen.pinned_acl();
-    let game_fqdn = "mc--pena.pens.example";
 
-    // Bind a local loopback TCP listener on a valid non-D92 unprivileged game port.
+    // Bind a local loopback TCP listener on a valid non-D92 unprivileged port.
     let mut held_listeners = Vec::new();
     let tcp_listener = loop {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -614,21 +601,24 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     });
 
     let dial_guard = DialGuard::new();
-    let game_host = GameHostServer::new_with_dial_guard(
+    let registry = StreamHostRegistry::new();
+    let stream_host = StreamHostServer::new(
         Arc::clone(&acl),
-        UpstreamPolicy::default(),
+        Arc::clone(&registry),
         dial_guard.clone(),
     );
 
-    // Register game listener BEFORE pivot_port is added to forbidden_self_ports.
-    game_host
-        .register_listener(GameListenerSpec {
-            service: "mcsrv".to_owned(),
-            fqdn: game_fqdn.to_owned(),
-            protocol: GameProtocol::Tcp,
-            target: game_target,
-            allowed_peers: AllowedPeers::AllPenMembers,
-        })
+    // Register TcpUdp stream listener BEFORE pivot_port is added to forbidden_self_ports.
+    let _reg = registry
+        .register(
+            StreamServiceSpec::new(
+                "mcsrv",
+                StreamTarget::LoopbackAddr(game_target),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_proto(StreamProto::TcpUdp),
+            &dial_guard,
+        )
         .unwrap();
 
     // Bind loopback server & client ManagedPenEndpoints.
@@ -639,7 +629,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     );
     srv_ep_cfg.allow_relay_disabled = true;
     srv_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    srv_ep_cfg.alpns = vec![ALPN_GAME.to_vec()];
+    srv_ep_cfg.alpns = vec![ALPN_STREAM.to_vec()];
     let srv_ep = ManagedPenEndpoint::bind(srv_ep_cfg).await.unwrap();
 
     let mut cli_ep_cfg = PenEndpointConfig::new(
@@ -649,41 +639,46 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     );
     cli_ep_cfg.allow_relay_disabled = true;
     cli_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    cli_ep_cfg.alpns = vec![ALPN_GAME.to_vec()];
+    cli_ep_cfg.alpns = vec![ALPN_STREAM.to_vec()];
     let cli_ep = ManagedPenEndpoint::bind(cli_ep_cfg).await.unwrap();
 
-    // Part A: Dynamically forbid pivot_port BEFORE connection -> run_game_bridge refuses with Ssrf!
+    // Part A: Dynamically forbid pivot_port BEFORE connection -> bind MUST fail closed (Denied)!
     dial_guard.add_forbidden_port(pivot_port);
     {
         let srv_ep_c = Arc::clone(&srv_ep);
-        let gh = Arc::clone(&game_host);
+        let sh = Arc::clone(&stream_host);
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
         let srv_task = tokio::spawn(async move {
             let conn = srv_ep_c.accept().await.unwrap().unwrap();
-            gh.handle_connection(conn).await
+            sh.handle_connection(conn, cancel_c).await
         });
 
         let cli_conn = cli_ep
-            .connect(srv_ep.local_addr(), ALPN_GAME)
+            .connect(srv_ep.local_addr(), ALPN_STREAM)
             .await
             .unwrap();
-        let bind_err = send_game_bind_control(&cli_conn, game_fqdn)
-            .await
-            .expect_err("bind must fail closed when game target loopback port is forbidden");
-        let _ = bind_err;
-        let srv_res = tokio::time::timeout(Duration::from_secs(5), srv_task)
-            .await
-            .expect("game host task must finish")
-            .unwrap();
-        assert!(
-            matches!(srv_res, Err(HostdError::Ssrf(_))),
-            "expected HostdError::Ssrf when game loopback port is dynamically forbidden, got {srv_res:?}"
+        let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("mcsrv").unwrap(),
+        )
+        .await
+        .expect("denied ack returned");
+        assert_eq!(
+            ack,
+            StreamBindAck::denied(),
+            "bind must fail closed when target loopback port is dynamically forbidden"
         );
         assert_eq!(
             accepted_conns.load(Ordering::Acquire),
             0,
-            "forbidden loopback TCP port must never be dialed by GameHostServer"
+            "forbidden loopback TCP port must never be dialed by StreamHostServer"
         );
         cli_conn.close(0, b"done");
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), srv_task).await;
     }
 
     // Part B: Mid-session dynamic pivot: connect while allowed, prove TCP works, THEN forbid
@@ -691,20 +686,29 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
     dial_guard.remove_forbidden_port(pivot_port);
     {
         let srv_ep_c = Arc::clone(&srv_ep);
-        let gh = Arc::clone(&game_host);
+        let sh = Arc::clone(&stream_host);
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
         let srv_task = tokio::spawn(async move {
             let conn = srv_ep_c.accept().await.unwrap().unwrap();
-            gh.handle_connection(conn).await
+            sh.handle_connection(conn, cancel_c).await
         });
 
         let cli_conn = cli_ep
-            .connect(srv_ep.local_addr(), ALPN_GAME)
+            .connect(srv_ep.local_addr(), ALPN_STREAM)
             .await
             .unwrap();
-        send_game_bind_control(&cli_conn, game_fqdn).await.unwrap();
 
         // First TCP stream succeeds while allowed.
         let (mut s1, mut r1) = cli_conn.open_bi().await.unwrap();
+        let ack1 = exchange_stream_bind(
+            &mut s1,
+            &mut r1,
+            &StreamBindPreamble::new("mcsrv").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack1, StreamBindAck::ok());
         s1.write_all(b"ping").await.unwrap();
         s1.finish().unwrap();
         let mut echo = [0u8; 4];
@@ -712,28 +716,31 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
         assert_eq!(&echo, b"ping");
         assert_eq!(accepted_conns.load(Ordering::Acquire), 1);
 
-        // Dynamically forbid pivot_port while the game connection is open.
+        // Dynamically forbid pivot_port while the ALPN_STREAM connection is open.
         dial_guard.add_forbidden_port(pivot_port);
 
-        // Second TCP stream MUST be reset/refused before TcpStream::connect!
+        // Second TCP stream MUST be denied before TcpStream::connect!
         let (mut s2, mut r2) = cli_conn.open_bi().await.unwrap();
-        let _ = s2.write_all(b"pivot").await;
-        let _ = s2.finish();
-        let mut buf = [0u8; 16];
-        let read_res = tokio::time::timeout(Duration::from_secs(2), r2.read(&mut buf))
-            .await
-            .expect("refused TCP stream must not hang");
-        assert!(
-            !matches!(read_res, Ok(n) if n > 0),
-            "dynamically forbidden game TCP stream must not receive backend bytes, got {read_res:?}"
+        let ack2 = exchange_stream_bind(
+            &mut s2,
+            &mut r2,
+            &StreamBindPreamble::new("mcsrv").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ack2,
+            StreamBindAck::denied(),
+            "dynamically forbidden TCP stream must be denied before connect"
         );
         assert_eq!(
             accepted_conns.load(Ordering::Acquire),
             1,
-            "bridge_tcp_streams must not connect after port enters forbidden_self_ports"
+            "StreamHostServer must not connect after port enters forbidden_self_ports"
         );
 
         cli_conn.close(0, b"done");
+        cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
     }
 
@@ -781,7 +788,10 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let captured_clone = Arc::clone(&captured_external_entries);
 
     let dial_guard = DialGuard::new();
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts.dial_guard = dial_guard.clone();
     opts.inbound_runtime = Some(inbound_rt.handle().clone());
     opts.max_inbound_connections = 1;
@@ -801,9 +811,6 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     .await
     .expect("HostdServer::start_embedded must succeed");
 
-    assert!(server.is_embedded());
-    assert!(server.acl().authority_log_path().is_none());
-    assert!(server.pid_file_path().is_none());
     assert_eq!(server.available_inbound_connection_permits(), 1);
     assert_eq!(server.http_proxy().max_h2_concurrent_streams(), 64);
     assert!(
@@ -815,7 +822,6 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let share_count = server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1068,7 +1074,10 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let (certified_2, cert_der_2) = generate_single_san_cert(fqdn);
     cert_resolver_2.insert_cert(fqdn, certified_2);
 
-    let mut opts2 = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let mut opts2 = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     opts2.dial_guard = dial_guard;
     opts2.inbound_runtime = Some(inbound_rt.handle().clone());
 
@@ -1083,7 +1092,6 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     server2
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1148,7 +1156,10 @@ async fn start_embedded_fails_closed_on_wrong_endpoint_peer_id_without_mutating_
         pen.hostd_config(Vec::new()),
         pen.state.clone(),
         ShareCertResolver::new(),
-        EmbeddedHostdOptions::new(Arc::clone(&wrong_ep)),
+        EmbeddedHostdOptions::new(
+            Arc::clone(&wrong_ep),
+            Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+        ),
     )
     .await;
     assert!(
@@ -1178,7 +1189,6 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
  {
     let pen = EmbeddedTestPen::new();
     let web_fqdn = "web--stoptest.pens.example";
-    let game_fqdn = "game--stoptest.pens.example";
 
     let acme_dir =
         std::env::temp_dir().join(format!("hogman-embed-stop-acme-{}", std::process::id()));
@@ -1238,7 +1248,10 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         config.clone(),
         pen.state.clone(),
         Arc::clone(&cert_resolver),
-        EmbeddedHostdOptions::new(Arc::clone(&endpoint)),
+        EmbeddedHostdOptions::new(
+            Arc::clone(&endpoint),
+            Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+        ),
     )
     .await
     .unwrap();
@@ -1251,7 +1264,6 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
     let count = server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: web_fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(SocketAddr::from(([127, 0, 0, 1], 18080))),
             },
@@ -1260,17 +1272,14 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         .unwrap();
     assert_eq!(count, 1);
     server
-        .game_host()
-        .reconcile_persistent(vec![GameListenerSpec {
-            service: "mcsrv".to_owned(),
-            fqdn: game_fqdn.to_owned(),
-            protocol: GameProtocol::Tcp,
-            target: SocketAddr::from(([127, 0, 0, 1], game_port)),
-            allowed_peers: AllowedPeers::AllPenMembers,
-        }])
+        .reload_streams(vec![StreamServiceSpec::new(
+            "mcsrv",
+            StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], game_port))),
+            AllowedPeers::AllPenMembers,
+        )])
         .unwrap();
     assert_eq!(server.http_proxy().route_count(), 1);
-    assert_eq!(server.game_host().share_count(), 1);
+    assert_eq!(server.stream_registry().len(), 1);
 
     let cancel = CancellationToken::new();
     let srv_run = Arc::clone(&server);
@@ -1290,7 +1299,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         !server.acl().is_self_revoked(),
         "graceful embedded stop must NOT set self_revoked"
     );
-    assert_eq!(server.game_host().share_count(), 0);
+    assert_eq!(server.stream_registry().len(), 0);
     assert_eq!(server.http_proxy().route_count(), 0);
     assert!(server.http_proxy().cert_resolver().is_empty());
     assert!(endpoint.alpns().is_empty());
@@ -1336,7 +1345,10 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
         config,
         pen.state.clone(),
         Arc::clone(&cert_resolver_2),
-        EmbeddedHostdOptions::new(Arc::clone(&endpoint)),
+        EmbeddedHostdOptions::new(
+            Arc::clone(&endpoint),
+            Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+        ),
     )
     .await
     .unwrap();
@@ -1386,7 +1398,6 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
     proxy
         .register_share(&ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1513,103 +1524,17 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
 
 #[test]
 fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::path::Path;
 
+    use hogman_dag::test_support::lock_boundary::LockGraph;
+
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
 
     // 1. Parse workspace `Cargo.lock` directly (offline, zero subprocesses) to build the exact
     //    transitive dependency graph of `hogman-hostd`.
-    let lock_path = workspace_root.join("Cargo.lock");
-    let lock_text = std::fs::read_to_string(&lock_path)
-        .unwrap_or_else(|e| panic!("failed reading {}: {e}", lock_path.display()));
-
-    #[derive(Default)]
-    struct LockPkg {
-        has_source: bool,
-        deps: Vec<String>,
-    }
-
-    let mut packages: BTreeMap<String, LockPkg> = BTreeMap::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur_pkg = LockPkg::default();
-    let mut in_deps_array = false;
-
-    let flush =
-        |packages: &mut BTreeMap<String, LockPkg>, name: &mut Option<String>, pkg: &mut LockPkg| {
-            if let Some(pkg_name) = name.take() {
-                let entry = packages.entry(pkg_name).or_default();
-                entry.has_source |= pkg.has_source;
-                entry.deps.append(&mut pkg.deps);
-                *pkg = LockPkg::default();
-            }
-        };
-
-    for raw_line in lock_text.lines() {
-        let line = raw_line.trim();
-        if line == "[[package]]" {
-            flush(&mut packages, &mut cur_name, &mut cur_pkg);
-            in_deps_array = false;
-            continue;
-        }
-        if in_deps_array {
-            if line == "]" {
-                in_deps_array = false;
-                continue;
-            }
-            if let Some(stripped) = line.strip_prefix('"')
-                && let Some(end) = stripped.find('"')
-            {
-                let dep_spec = &stripped[..end];
-                if let Some(dep_name) = dep_spec.split_whitespace().next() {
-                    cur_pkg.deps.push(dep_name.to_owned());
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("name = \"")
-            && let Some(end) = rest.find('"')
-        {
-            cur_name = Some(rest[..end].to_owned());
-        } else if line.starts_with("source = ") {
-            cur_pkg.has_source = true;
-        } else if line.starts_with("dependencies = [") {
-            if line.ends_with(']') {
-                // Single-line array (e.g. `dependencies = ["foo"]`).
-                for part in line.split('"').skip(1).step_by(2) {
-                    if let Some(dep_name) = part.split_whitespace().next() {
-                        cur_pkg.deps.push(dep_name.to_owned());
-                    }
-                }
-            } else {
-                in_deps_array = true;
-            }
-        }
-    }
-    flush(&mut packages, &mut cur_name, &mut cur_pkg);
-
-    assert!(
-        packages.contains_key("hogman-hostd"),
-        "Cargo.lock must contain hogman-hostd"
-    );
-
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    visited.insert("hogman-hostd".to_owned());
-    queue.push_back("hogman-hostd".to_owned());
-    while let Some(pkg_name) = queue.pop_front() {
-        if let Some(pkg) = packages.get(&pkg_name) {
-            for dep in &pkg.deps {
-                if visited.insert(dep.clone()) {
-                    queue.push_back(dep.clone());
-                }
-            }
-        }
-    }
+    let graph = LockGraph::from_manifest_dir(manifest_dir)
+        .expect("workspace Cargo.lock must be present for S1 crate-boundary verification");
+    let visited = graph.transitive_closure("hogman-hostd");
     assert!(
         visited.len() > 10,
         "sanity check: expected non-trivial transitive closure for hogman-hostd, got {}",
@@ -1620,25 +1545,16 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
     //    (blocks `hogman-cli`, `hogman-mobile`, `hogman-darwin-proc`, `hogman-win-proc`, and any
     //    future client store or keychain workspace crate). `netwatch` is a local path patch of
     //    crates.io `netwatch 0.20.3` (`crates/patches/netwatch`, `PERF-001`).
-    let allowed_workspace_crates: BTreeSet<&str> = [
+    graph.assert_workspace_allowlist(
         "hogman-hostd",
-        "hogman-dag",
-        "hogman-net",
-        "hogman-acme",
-        "netwatch",
-    ]
-    .into_iter()
-    .collect();
-    for pkg_name in &visited {
-        let is_workspace_pkg = packages.get(pkg_name).is_some_and(|p| !p.has_source)
-            || pkg_name.starts_with("hogman-");
-        if is_workspace_pkg {
-            assert!(
-                allowed_workspace_crates.contains(pkg_name.as_str()),
-                "S1 crate-boundary violation: hogman-hostd transitively depends on disallowed workspace crate '{pkg_name}'"
-            );
-        }
-    }
+        &[
+            "hogman-hostd",
+            "hogman-dag",
+            "hogman-net",
+            "hogman-acme",
+            "netwatch",
+        ],
+    );
 
     // 3. Explicit forbidden external crate denylist for OS keychains, client UI, and client stores.
     let forbidden_external_crates = [
@@ -1649,6 +1565,7 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
         "hogman-test-support",
         "hogman-daemon",
         "hogman-api-server",
+        "hogman-send",
         "hogman-tui",
         "hogman-mobile",
         "hogman-darwin-proc",
@@ -1674,21 +1591,11 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
         "toml_writer",
         "serde_spanned",
     ];
-    for forbidden in forbidden_external_crates {
-        assert!(
-            !visited.contains(forbidden),
-            "S1 crate-boundary violation: hogman-hostd transitively pulls in forbidden crate '{forbidden}'"
-        );
-    }
+    graph.assert_forbidden_transitive("hogman-hostd", &forbidden_external_crates);
 
     // 4. Direct Cargo.toml + production source audit: `hogman-hostd/src` must never reference
     //    `hogman_cli` or client-store / keychain types.
-    let hostd_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
-        .expect("read hogman-hostd Cargo.toml");
-    assert!(
-        !hostd_toml.contains("hogman-cli"),
-        "hogman-hostd/Cargo.toml must never depend on hogman-cli"
-    );
+    LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, &forbidden_external_crates);
 
     let forbidden_src_tokens = [
         "hogman_cli",
@@ -1748,7 +1655,10 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
     let (certified, cert_der) = generate_single_san_cert(fqdn);
     cert_resolver.insert_cert(fqdn, certified);
 
-    let opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     let config = pen.hostd_config(Vec::new());
     let server = HostdServer::start_embedded(config, pen.state.clone(), cert_resolver, opts)
         .await
@@ -1757,7 +1667,6 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
     server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },
@@ -1849,7 +1758,10 @@ async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_a
     cert_resolver.insert_cert(fqdn, certified);
 
     // Start with empty initial_peer_identities (simulating pre-Phase-B pen or standalone hostd).
-    let opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
     let config = pen.hostd_config(Vec::new());
     let server = HostdServer::start_embedded(config, pen.state.clone(), cert_resolver, opts)
         .await
@@ -1857,7 +1769,6 @@ async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_a
     server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(backend_addr),
             },

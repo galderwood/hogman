@@ -6,15 +6,24 @@ use std::path::{Path, PathBuf};
 
 use url::Url;
 
-use hogman_dag::GameProtocol;
+use hogman_dag::StreamProto;
 
 pub use hogman_hostd::config::{
     LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    MAX_HOSTD_PID_FILE_BYTES,
 };
 pub use hogman_net::target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, TargetValidationPolicy, is_denied_game_port,
 };
+
+/// Loads [`LocalSharesFile`] from `path` with `0600`/`0400` + `O_NOFOLLOW` + UID verification.
+pub fn load_local_shares_file_optional(path: &Path) -> anyhow::Result<Option<LocalSharesFile>> {
+    Ok(LocalSharesFile::load_from_file_optional(path)?)
+}
+
+/// Atomically writes [`LocalSharesFile`] to `path` with `0600` + `O_NOFOLLOW` + symlink refusal.
+pub fn save_local_shares_file(path: &Path, file_data: &LocalSharesFile) -> anyhow::Result<()> {
+    Ok(file_data.save_to_file(path)?)
+}
 
 /// Strictly validates a local Web share target URL (`http://` or `https://`).
 pub fn validate_web_target(raw_url: &str, policy: &TargetValidationPolicy) -> anyhow::Result<Url> {
@@ -26,10 +35,10 @@ pub fn validate_web_target(raw_url: &str, policy: &TargetValidationPolicy) -> an
 /// Strictly validates a Direct-Only Game share backend (`<ip>:<port>` or `localhost:<port>`),
 /// D-92 port restrictions, and strict `tcp|udp|tcp_udp` protocol.
 pub fn validate_game_target(
-    proto: GameProtocol,
+    proto: StreamProto,
     backend_addr: &str,
     policy: &TargetValidationPolicy,
-) -> anyhow::Result<(GameProtocol, SocketAddr)> {
+) -> anyhow::Result<(StreamProto, SocketAddr)> {
     Ok(hogman_net::target_validation::validate_game_target(
         proto,
         backend_addr,

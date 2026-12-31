@@ -14,7 +14,7 @@ use hogman_dag::{
 };
 
 use crate::registry_client::{RegistryClient, WrapUpload};
-use crate::state::{ClientStore, KeychainStore, RevokedPublishedWaker};
+use crate::state::{ClientStore, HotKeychainStore, OwnerKeyVaultStore};
 
 use super::directory::load_or_hydrate_directory;
 use super::resolve::{
@@ -49,10 +49,6 @@ pub struct KickDeviceOutcome {
     pub gmk_rotated: bool,
     pub entry_seq: u64,
     pub registry_synced: bool,
-    /// Previously authorized wakers recorded in `published_wakers` that are no longer active
-    /// after this revocation and require wake-hook credential rotation (Design v2.1 §4.2).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoked_published_wakers: Vec<RevokedPublishedWaker>,
 }
 
 /// Hydrated Layer-0 + Layer-1 directory snapshot prepared for `hogman kick` target resolution,
@@ -70,12 +66,13 @@ pub struct PreparedKickState {
 /// and all Layer-0-active devices.
 pub async fn prepare_kick_state_with_owner_info(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PreparedKickState> {
     let rec = resolve_pen(store, pen_slug)?.clone();
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
         rec.registry_url.clone(),
@@ -84,7 +81,7 @@ pub async fn prepare_kick_state_with_owner_info(
     let (state, _meta) =
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
+        load_or_hydrate_directory(store, hot, &state, Some(&client), &sk_owner).await?;
     let owner_handle = hydrated
         .snapshot
         .members
@@ -111,7 +108,8 @@ pub async fn prepare_kick_state_with_owner_info(
 ///    device join or revocation during confirmation aborts fail-closed without signing.
 pub async fn kick_devices_checked(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     device_pubkeys: &[Ed25519PublicKey],
     expected_handle: Option<&str>,
@@ -151,7 +149,7 @@ pub async fn kick_devices_checked(
     if unique_pks.contains(&rec.device_pubkey) {
         bail!("cannot kick the active owner device; use 'hogman recover' to rotate owner keys");
     }
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
 
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
@@ -164,7 +162,7 @@ pub async fn kick_devices_checked(
     // Hydrate the latest verified directory using the pre-kick AuthorityState, current GMK,
     // and registry client BEFORE rotating GMK so kicking never wipes shares or owner_ek, and
     // so whole-member commit-time TOCTOU verification checks the latest active device set.
-    let mut dir_snap = load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner)
+    let mut dir_snap = load_or_hydrate_directory(store, hot, &state, Some(&client), &sk_owner)
         .await?
         .snapshot;
 
@@ -213,7 +211,7 @@ pub async fn kick_devices_checked(
         }
     }
     dir_snap.remove_devices_and_retire_phase_b_handles(&pks_to_remove, unix_now_secs());
-    ensure_owner_ek_on_directory(keychain, &state, &mut dir_snap, rec.directory.as_ref())?;
+    ensure_owner_ek_on_directory(owner, &state, &mut dir_snap, rec.directory.as_ref())?;
     if dir_snap.pen_slug_binding.is_none()
         && let Ok(binding) = hogman_dag::sign_pen_slug_binding(
             &sk_owner,
@@ -303,11 +301,8 @@ pub async fn kick_devices_checked(
         .await?;
     store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
 
-    let revoked_for_clear = unique_pks.clone();
     let self_revoked = unique_pks.contains(&rec.device_pubkey);
     let pen_slug_for_clear = rec.pen_slug.clone();
-    let revoked_published_wakers: std::cell::RefCell<Vec<RevokedPublishedWaker>> =
-        std::cell::RefCell::new(Vec::new());
     store.mutate_pen_with_locked_post_commit(
         &rec.group_id,
         Some(&state),
@@ -318,20 +313,11 @@ pub async fn kick_devices_checked(
             updated_rec.directory = Some(dir_snap);
             updated_rec.reset_host_shares_for_new_epoch();
             updated_rec.reconcile_share_pins_with_state(&state);
-            for pk in &revoked_for_clear {
-                updated_rec.remove_auto_renew_for_host(pk);
-            }
             Ok(())
         },
         |_updated_rec, root_dir| {
-            store_pen_gmk(keychain, rec.group_id, &new_gmk)
+            store_pen_gmk(hot, rec.group_id, &new_gmk)
                 .map_err(|e| crate::CliError::Config(e.to_string()))?;
-            let wakes_report = crate::state::reconcile_wakes_with_authority_locked(
-                root_dir,
-                &rec.group_id,
-                &state,
-            )?;
-            *revoked_published_wakers.borrow_mut() = wakes_report.revoked_published_wakers;
             if self_revoked {
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
@@ -352,7 +338,6 @@ pub async fn kick_devices_checked(
         gmk_rotated: true,
         entry_seq: revoke_entry.body.seq,
         registry_synced: true,
-        revoked_published_wakers: revoked_published_wakers.into_inner(),
     })
 }
 
@@ -360,14 +345,16 @@ pub async fn kick_devices_checked(
 /// set checking, delegating to [`kick_devices_checked`].
 pub async fn kick_devices(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     device_pubkeys: &[Ed25519PublicKey],
     allow_insecure_http: bool,
 ) -> anyhow::Result<KickDeviceOutcome> {
     kick_devices_checked(
         store,
-        keychain,
+        hot,
+        owner,
         pen_slug,
         device_pubkeys,
         None,
@@ -379,11 +366,12 @@ pub async fn kick_devices(
 /// Revokes a single `device_pubkey_hex` from `pen_slug`, delegating to [`kick_devices`].
 pub async fn kick_device(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_slug: &str,
     device_pubkey_hex: &str,
     allow_insecure_http: bool,
 ) -> anyhow::Result<KickDeviceOutcome> {
     let target_pk = Ed25519PublicKey::from_hex(device_pubkey_hex)?;
-    kick_devices(store, keychain, pen_slug, &[target_pk], allow_insecure_http).await
+    kick_devices(store, hot, owner, pen_slug, &[target_pk], allow_insecure_http).await
 }

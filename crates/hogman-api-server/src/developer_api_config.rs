@@ -76,9 +76,14 @@ pub struct DeveloperApiConfig {
     #[serde(default)]
     pub allowed_dial_services: Vec<String>,
     /// Opt-in switch allowing `allow_relay: true` requests on `<state_dir>/api/dial.sock`
-    /// (default `false`, fail-closed).
+    /// and `direct_only: false` on `<state_dir>/api/listen.sock` (default `false`, fail-closed).
     #[serde(default)]
     pub allow_dial_relay: bool,
+    /// Opt-in switch enabling ephemeral peer-authenticated `ALPN_STREAM` tokens on
+    /// `<state_dir>/api/dial.sock` AND binding `<state_dir>/api/listen.sock`
+    /// (default `false`, fail-closed so containers cannot dial offers from `envelopes`).
+    #[serde(default)]
+    pub allow_ephemeral_streams: bool,
 }
 
 fn is_canonical_group_id_hex(raw: &str) -> bool {
@@ -95,13 +100,14 @@ fn is_valid_allowed_dial_service_entry(entry: &str) -> bool {
 
 impl DeveloperApiConfig {
     /// Returns a fail-closed disabled configuration (`enabled = false`, empty allowlists,
-    /// `allow_dial_relay = false`).
+    /// `allow_dial_relay = false`, `allow_ephemeral_streams = false`).
     pub const fn disabled() -> Self {
         Self {
             enabled: false,
             allowed_pens: Vec::new(),
             allowed_dial_services: Vec::new(),
             allow_dial_relay: false,
+            allow_ephemeral_streams: false,
         }
     }
 
@@ -145,16 +151,30 @@ impl DeveloperApiConfig {
         self.pen_allow_match(group_id, pen_slug) != PenAllowMatch::Denied
     }
 
-    /// Returns `true` iff `<state_dir>/api/dial.sock` should be enabled (fail-closed unless
-    /// `enabled == true`, `!allowed_pens.is_empty()`, and `!allowed_dial_services.is_empty()`).
-    pub fn is_dial_enabled(&self) -> bool {
-        self.enabled && !self.allowed_pens.is_empty() && !self.allowed_dial_services.is_empty()
+    /// Returns `true` iff ephemeral peer-authenticated `ALPN_STREAM` dials and
+    /// `<state_dir>/api/listen.sock` are explicitly enabled (fail-closed unless
+    /// `enabled == true`, `!allowed_pens.is_empty()`, and `allow_ephemeral_streams == true`).
+    pub fn is_ephemeral_streams_enabled(&self) -> bool {
+        self.enabled && !self.allowed_pens.is_empty() && self.allow_ephemeral_streams
     }
 
-    /// Returns `true` iff `dial.sock` is enabled and `service` is a valid stream service slug
-    /// permitted by `self.allowed_dial_services`.
+    /// Returns `true` iff `<state_dir>/api/dial.sock` should be enabled (fail-closed unless
+    /// `enabled == true`, `!allowed_pens.is_empty()`, and either `!allowed_dial_services.is_empty()`
+    /// or `allow_ephemeral_streams == true`).
+    pub fn is_dial_enabled(&self) -> bool {
+        self.enabled
+            && !self.allowed_pens.is_empty()
+            && (!self.allowed_dial_services.is_empty() || self.allow_ephemeral_streams)
+    }
+
+    /// Returns `true` iff named-service dialing is enabled and `service` is a valid stream
+    /// service slug permitted by `self.allowed_dial_services`.
     pub fn is_dial_service_allowed(&self, service: &str) -> bool {
-        if !self.is_dial_enabled() || validate_stream_service_slug(service).is_err() {
+        if !self.enabled
+            || self.allowed_pens.is_empty()
+            || self.allowed_dial_services.is_empty()
+            || validate_stream_service_slug(service).is_err()
+        {
             return false;
         }
         self.allowed_dial_services.iter().any(|entry| {
@@ -415,6 +435,7 @@ mod tests {
             allowed_pens: vec!["*".to_owned()],
             allowed_dial_services: vec!["*".to_owned()],
             allow_dial_relay: true,
+            allow_ephemeral_streams: true,
         };
         assert!(!disabled_wild.is_pen_allowed(&gid_c, "anything"));
         assert_eq!(
@@ -422,7 +443,25 @@ mod tests {
             PenAllowMatch::Denied
         );
         assert!(!disabled_wild.is_dial_enabled());
+        assert!(!disabled_wild.is_ephemeral_streams_enabled());
         assert!(!disabled_wild.is_dial_service_allowed("anything-svc"));
+
+        // Ephemeral-only opt-in enables dial.sock (for ephemeral tokens) and listen.sock
+        // while keeping named services strictly fail-closed when allowed_dial_services is empty.
+        let eph_json = serde_json::json!({
+            "enabled": true,
+            "allowed_pens": ["dev-lab"],
+            "allow_ephemeral_streams": true
+        });
+        write_private_file(
+            &developer_api_config_path(&dir),
+            serde_json::to_vec(&eph_json).unwrap().as_slice(),
+        );
+        let (eph_cfg, eph_warn) = load_developer_api_config(&dir);
+        assert!(eph_warn.is_none(), "unexpected warning: {eph_warn:?}");
+        assert!(eph_cfg.is_ephemeral_streams_enabled());
+        assert!(eph_cfg.is_dial_enabled());
+        assert!(!eph_cfg.is_dial_service_allowed("ollama"));
 
         let _ = fs::remove_dir_all(&dir);
     }

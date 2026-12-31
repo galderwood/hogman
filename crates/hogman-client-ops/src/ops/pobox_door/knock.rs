@@ -351,7 +351,38 @@ pub async fn poll_knock_pickup_with_door_recheck(
     poll_interval: Duration,
     door_recheck_interval: Duration,
 ) -> anyhow::Result<KnockWaitOutcome> {
-    let start = tokio::time::Instant::now();
+    poll_knock_pickup_with_clock(
+        client,
+        sk_device,
+        group_id,
+        door_id,
+        max_wait,
+        poll_interval,
+        door_recheck_interval,
+        tokio::time::Instant::now,
+        tokio::time::sleep,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn poll_knock_pickup_with_clock<FNow, FSleep, Fut>(
+    client: &RegistryClient,
+    sk_device: &Ed25519SecretKey,
+    group_id: &GroupId,
+    door_id: &[u8; POBOX_ID_LEN],
+    max_wait: Duration,
+    poll_interval: Duration,
+    door_recheck_interval: Duration,
+    mut now_fn: FNow,
+    mut sleep_fn: FSleep,
+) -> anyhow::Result<KnockWaitOutcome>
+where
+    FNow: FnMut() -> tokio::time::Instant,
+    FSleep: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let start = now_fn();
     let deadline = start + max_wait;
     // `submit_pobox_knock` just confirmed the door is open, so start the recheck timer now.
     let mut last_door_check = start;
@@ -378,7 +409,7 @@ pub async fn poll_knock_pickup_with_door_recheck(
             }
         }
 
-        let now = tokio::time::Instant::now();
+        let now = now_fn();
         let mut checked_door = false;
         if now.duration_since(last_door_check) >= door_recheck_interval {
             last_door_check = now;
@@ -395,7 +426,7 @@ pub async fn poll_knock_pickup_with_door_recheck(
             return Ok(KnockWaitOutcome::TimedOut);
         }
         let remaining = deadline.saturating_duration_since(now);
-        tokio::time::sleep(poll_interval.min(remaining)).await;
+        sleep_fn(poll_interval.min(remaining)).await;
     }
 }
 

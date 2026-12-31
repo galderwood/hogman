@@ -15,9 +15,10 @@
 //!   control/BiDi characters as `\u{xxxx}`.
 //! - Emits zero `\x1b` bytes into Ratatui `Buffer` cells; validated HTTPS OSC 8 hyperlinks and
 //!   allowlisted OSC 52 clipboard payloads are emitted post-flush, with OSC 8 cleared under modals.
-//! - Requires explicit typed confirmation (`y`/`yes` + `Enter`, or exact case-sensitive `KICK`,
-//!   `SERVER`, or `OWNER-HANDLE` + `Enter`) with 500ms `Enter` debounce, key-repeat rejection,
-//!   and bracketed paste blocking before executing destructive or privileged actions.
+//! - Requires explicit typed confirmation (`y`/`yes` + `Enter`, 6-digit SAS, or exact
+//!   case-sensitive `KICK`, `OWNER-HANDLE`, or restore handle + `Enter`) with 500ms `Enter`
+//!   debounce, key-repeat rejection, and bracketed paste blocking before executing destructive or
+//!   privileged actions.
 
 #![forbid(unsafe_code)]
 
@@ -37,9 +38,9 @@ pub mod tracing_sink;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use hogman_client_core::{CliError, config as client_config, registry_client};
+pub(crate) use hogman_client_core::{config as client_config, registry_client};
 pub(crate) use hogman_client_ops::{ops, service};
-pub(crate) use hogman_daemon::{daemon, native_host, send};
+pub(crate) use hogman_daemon::{daemon, native_host};
 
 pub(crate) mod client_state {
     pub use hogman_client_core::state::*;
@@ -73,12 +74,11 @@ pub use sanitize::{
     sanitize_single_line,
 };
 pub use state::{
-    ActiveDoorView, ActiveTransferView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode,
-    DoorPanelRow, DoorTtlPreset, FocusPanel, IncomingSendOfferView, LogLevel, LogLine,
-    MAX_INPUT_BYTES, MemberGroupView, MemberPanelRow, ModalInput, ModalInputInsert, ModalState,
-    NewShareField, PanelListState, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
-    PersistedDoorBanner, RightTab, ServiceHealthSummary, TuiSnapshot, TuiState,
-    format_send_peer_label, format_transfer_bytes, load_tui_snapshot, resolve_send_dest_preview,
+    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode, DoorPanelRow,
+    DoorTtlPreset, FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, MemberGroupView,
+    MemberPanelRow, ModalInput, ModalInputInsert, ModalState, NewShareField, PanelListState,
+    PenPendingApprovals, PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab,
+    ServiceHealthSummary, TuiSnapshot, TuiState, load_tui_snapshot,
 };
 pub use theme::{
     ColorCapability, Theme, detect_color_capability, detect_color_capability_from,

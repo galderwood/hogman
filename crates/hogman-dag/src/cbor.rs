@@ -11,9 +11,12 @@
 //!   re-encoded canonically and rejected unless `canonical_bytes == input_bytes`
 //! - Unsigned entry hashing: `BLAKE3("hogman-v2-entry-hash" || canonical_bytes)`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use ciborium::Value;
+pub use ciborium::Value as CborValue;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zeroize::{Zeroize, Zeroizing};
@@ -46,8 +49,141 @@ pub trait CanonicalCbor: Sized {
     /// Decodes `Self` from canonical RFC 8949 CBOR bytes with integer map keys,
     /// enforcing the full decode-time canonical round-trip byte equality check.
     fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        let value = decode_canonical_value_int_keys(bytes)?;
+        let value = ZeroizingCborValue::new(decode_canonical_value_int_keys(bytes)?);
         Self::from_cbor_value(&value)
+    }
+}
+
+/// Trait implemented by individual CBOR map field types used by [`CborMapBuilder`],
+/// [`CborMapReader`], and [`crate::cbor_map!`].
+pub trait CborField: Sized {
+    /// Encodes `self` into a [`ciborium::Value`].
+    fn to_cbor_field(&self) -> Result<Value>;
+
+    /// Decodes `Self` from a validated [`ciborium::Value`].
+    fn from_cbor_field(value: &Value) -> Result<Self>;
+}
+
+impl<T: CanonicalCbor> CborField for T {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        self.to_cbor_value()
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        Self::from_cbor_value(value)
+    }
+}
+
+impl CborField for u8 {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u64(u64::from(*self)))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        let v = expect_u64(value)?;
+        Self::try_from(v).map_err(|_| {
+            DagError::CanonicalCbor(format!("CBOR integer {v} out of u8 range"))
+        })
+    }
+}
+
+impl CborField for u16 {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u16(*self))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        expect_u16(value)
+    }
+}
+
+impl CborField for u32 {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u32(*self))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        expect_u32(value)
+    }
+}
+
+impl CborField for u64 {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_u64(*self))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        expect_u64(value)
+    }
+}
+
+impl CborField for i64 {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_i64(*self))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        expect_i64(value)
+    }
+}
+
+impl CborField for bool {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(Value::Bool(*self))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        expect_bool(value)
+    }
+}
+
+impl CborField for String {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_text(self.as_str()))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        Ok(expect_text(value)?.to_owned())
+    }
+}
+
+impl CborField for Vec<u8> {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_bytes(self.as_slice()))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        Ok(expect_bytes(value)?.to_vec())
+    }
+}
+
+impl<const N: usize> CborField for [u8; N] {
+    #[inline]
+    fn to_cbor_field(&self) -> Result<Value> {
+        Ok(cbor_bytes(self.as_slice()))
+    }
+
+    #[inline]
+    fn from_cbor_field(value: &Value) -> Result<Self> {
+        expect_fixed_bytes::<N>(value)
     }
 }
 
@@ -84,6 +220,142 @@ pub fn zeroize_cbor_value(v: &mut Value) {
     }
 }
 
+/// RAII guard that recursively zeroizes a [`ciborium::Value`] on drop unless unwrapped via
+/// [`Self::into_inner`].
+pub struct ZeroizingCborValue(Option<Value>);
+
+impl ZeroizingCborValue {
+    /// Wraps `value` so all nested byte and text buffers are zeroized on drop.
+    #[inline]
+    pub fn new(value: Value) -> Self {
+        Self(Some(value))
+    }
+
+    /// Transfers ownership of the inner [`Value`] out of the guard without zeroizing it.
+    #[inline]
+    pub fn into_inner(mut self) -> Value {
+        self.0.take().expect("ZeroizingCborValue already consumed")
+    }
+}
+
+impl Deref for ZeroizingCborValue {
+    type Target = Value;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("ZeroizingCborValue already consumed")
+    }
+}
+
+impl DerefMut for ZeroizingCborValue {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("ZeroizingCborValue already consumed")
+    }
+}
+
+impl fmt::Debug for ZeroizingCborValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroizingCborValue").finish_non_exhaustive()
+    }
+}
+
+impl Drop for ZeroizingCborValue {
+    fn drop(&mut self) {
+        if let Some(ref mut v) = self.0 {
+            zeroize_cbor_value(v);
+        }
+    }
+}
+
+/// RAII guard that recursively zeroizes every [`ciborium::Value`] in a `Vec` on drop unless
+/// unwrapped via [`Self::into_inner`].
+pub struct ZeroizingCborVec(Vec<Value>);
+
+impl ZeroizingCborVec {
+    /// Wraps an existing `Vec<Value>` for automatic zeroization on drop.
+    #[inline]
+    pub fn new(items: Vec<Value>) -> Self {
+        Self(items)
+    }
+
+    /// Allocates an empty guard with capacity for `cap` items.
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    /// Transfers ownership of the inner `Vec<Value>` out without zeroizing it.
+    #[inline]
+    pub fn into_inner(mut self) -> Vec<Value> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Deref for ZeroizingCborVec {
+    type Target = Vec<Value>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingCborVec {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for ZeroizingCborVec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZeroizingCborVec")
+            .field("len", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ZeroizingCborVec {
+    fn drop(&mut self) {
+        for v in &mut self.0 {
+            zeroize_cbor_value(v);
+        }
+    }
+}
+
+struct ZeroizingPairs(Vec<(Value, Value)>);
+
+impl Drop for ZeroizingPairs {
+    fn drop(&mut self) {
+        for (k, v) in &mut self.0 {
+            zeroize_cbor_value(k);
+            zeroize_cbor_value(v);
+        }
+    }
+}
+
+struct ZeroizingKeyedEntries<K>(Vec<(K, Value, Value)>);
+
+impl<K> ZeroizingKeyedEntries<K> {
+    fn into_inner(mut self) -> Vec<(K, Value, Value)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl<K> Drop for ZeroizingKeyedEntries<K> {
+    fn drop(&mut self) {
+        for (_, k, v) in &mut self.0 {
+            zeroize_cbor_value(k);
+            zeroize_cbor_value(v);
+        }
+    }
+}
+
 /// Canonicalizes a [`Value`] recursively according to RFC 8949 §4.2.1.
 ///
 /// Rejects floats, CBOR tags, bignums outside major types 0/1, duplicate map keys,
@@ -116,23 +388,23 @@ fn cbor_int_sort_key(int: ciborium::value::Integer) -> Result<(bool, u64)> {
 }
 
 fn canonicalize_value_inner(
-    mut value: Value,
+    value: Value,
     require_int_keys: bool,
     depth: usize,
 ) -> Result<Value> {
+    let value = ZeroizingCborValue::new(value);
     if depth > MAX_CBOR_DEPTH {
-        zeroize_cbor_value(&mut value);
         return Err(DagError::CanonicalCbor(format!(
             "CBOR nesting depth exceeds maximum {MAX_CBOR_DEPTH}"
         )));
     }
 
-    match value {
+    match value.into_inner() {
         Value::Float(_) => Err(DagError::CanonicalCbor(
             "floating-point values are forbidden in canonical CBOR".to_owned(),
         )),
-        Value::Tag(tag, mut inner) => {
-            zeroize_cbor_value(&mut inner);
+        Value::Tag(tag, inner) => {
+            let _scrub = ZeroizingCborValue::new(*inner);
             Err(DagError::CanonicalCbor(format!(
                 "CBOR tag {tag} is forbidden in canonical CBOR"
             )))
@@ -147,191 +419,92 @@ fn canonicalize_value_inner(
             }
             Ok(Value::Integer(int))
         }
-        Value::Bytes(_) | Value::Text(_) | Value::Bool(_) | Value::Null => Ok(value),
+        v @ (Value::Bytes(_) | Value::Text(_) | Value::Bool(_) | Value::Null) => Ok(v),
         Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            let mut iter = items.into_iter();
-            while let Some(item) = iter.next() {
-                match canonicalize_value_inner(item, require_int_keys, depth + 1) {
-                    Ok(canon_item) => out.push(canon_item),
-                    Err(e) => {
-                        for v in &mut out {
-                            zeroize_cbor_value(v);
-                        }
-                        for mut rem in iter {
-                            zeroize_cbor_value(&mut rem);
-                        }
-                        return Err(e);
-                    }
-                }
+            let mut items = ZeroizingCborVec::new(items);
+            items.reverse();
+            let mut out = ZeroizingCborVec::with_capacity(items.len());
+            while let Some(item) = items.pop() {
+                out.push(canonicalize_value_inner(item, require_int_keys, depth + 1)?);
             }
-            Ok(Value::Array(out))
+            Ok(Value::Array(out.into_inner()))
         }
         Value::Map(entries) if require_int_keys => {
-            let mut int_entries: Vec<((bool, u64), Value, Value)> =
-                Vec::with_capacity(entries.len());
-            let mut iter = entries.into_iter();
-            while let Some((mut k, mut v)) = iter.next() {
-                let sort_key = match k {
-                    Value::Integer(int) => match cbor_int_sort_key(int) {
-                        Ok(sk) => sk,
-                        Err(e) => {
-                            zeroize_cbor_value(&mut v);
-                            for (_, _, mut vc) in int_entries {
-                                zeroize_cbor_value(&mut vc);
-                            }
-                            for (mut rk, mut rv) in iter {
-                                zeroize_cbor_value(&mut rk);
-                                zeroize_cbor_value(&mut rv);
-                            }
-                            return Err(e);
-                        }
-                    },
-                    _ => {
-                        zeroize_cbor_value(&mut k);
-                        zeroize_cbor_value(&mut v);
-                        for (_, _, mut vc) in int_entries {
-                            zeroize_cbor_value(&mut vc);
-                        }
-                        for (mut rk, mut rv) in iter {
-                            zeroize_cbor_value(&mut rk);
-                            zeroize_cbor_value(&mut rv);
-                        }
-                        return Err(DagError::CanonicalCbor(
-                            "non-integer map key is forbidden in integer-keyed canonical CBOR"
-                                .to_owned(),
-                        ));
-                    }
+            let mut entries = ZeroizingPairs(entries);
+            entries.0.reverse();
+            let mut int_entries: ZeroizingKeyedEntries<(bool, u64)> =
+                ZeroizingKeyedEntries(Vec::with_capacity(entries.0.len()));
+            while let Some((k, v)) = entries.0.pop() {
+                let k = ZeroizingCborValue::new(k);
+                let v = ZeroizingCborValue::new(v);
+                let Value::Integer(int) = *k else {
+                    return Err(DagError::CanonicalCbor(
+                        "non-integer map key is forbidden in integer-keyed canonical CBOR"
+                            .to_owned(),
+                    ));
                 };
+                let sort_key = cbor_int_sort_key(int)?;
                 if depth + 1 > MAX_CBOR_DEPTH {
-                    zeroize_cbor_value(&mut v);
-                    for (_, _, mut vc) in int_entries {
-                        zeroize_cbor_value(&mut vc);
-                    }
-                    for (mut rk, mut rv) in iter {
-                        zeroize_cbor_value(&mut rk);
-                        zeroize_cbor_value(&mut rv);
-                    }
                     return Err(DagError::CanonicalCbor(format!(
                         "CBOR nesting depth exceeds maximum {MAX_CBOR_DEPTH}"
                     )));
                 }
-                let v_canon = match canonicalize_value_inner(v, true, depth + 1) {
-                    Ok(vc) => vc,
-                    Err(e) => {
-                        for (_, _, mut vc) in int_entries {
-                            zeroize_cbor_value(&mut vc);
-                        }
-                        for (mut rk, mut rv) in iter {
-                            zeroize_cbor_value(&mut rk);
-                            zeroize_cbor_value(&mut rv);
-                        }
-                        return Err(e);
-                    }
-                };
-                int_entries.push((sort_key, k, v_canon));
+                let v_canon = canonicalize_value_inner(v.into_inner(), true, depth + 1)?;
+                int_entries.0.push((sort_key, k.into_inner(), v_canon));
             }
 
             // RFC 8949 §4.2.1 bytewise order for deterministic CBOR integers.
-            int_entries.sort_by_key(|e| e.0);
-
-            for pair in int_entries.windows(2) {
-                if pair[0].0 == pair[1].0 {
-                    for (_, _, mut vc) in int_entries {
-                        zeroize_cbor_value(&mut vc);
-                    }
-                    return Err(DagError::CanonicalCbor(
-                        "duplicate map key in canonical CBOR".to_owned(),
-                    ));
-                }
+            int_entries.0.sort_by_key(|e| e.0);
+            if int_entries.0.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(DagError::CanonicalCbor(
+                    "duplicate map key in canonical CBOR".to_owned(),
+                ));
             }
 
-            let sorted = int_entries.into_iter().map(|(_, k, v)| (k, v)).collect();
+            let sorted = int_entries
+                .into_inner()
+                .into_iter()
+                .map(|(_, k, v)| (k, v))
+                .collect();
             Ok(Value::Map(sorted))
         }
         Value::Map(entries) => {
-            let mut encoded_entries: Vec<(Vec<u8>, Value, Value)> =
-                Vec::with_capacity(entries.len());
-            let mut iter = entries.into_iter();
-            while let Some((k, mut v)) = iter.next() {
-                let k_canon = match canonicalize_value_inner(k, false, depth + 1) {
-                    Ok(kc) => kc,
-                    Err(e) => {
-                        zeroize_cbor_value(&mut v);
-                        for (mut kb, mut kc, mut vc) in encoded_entries {
-                            kb.zeroize();
-                            zeroize_cbor_value(&mut kc);
-                            zeroize_cbor_value(&mut vc);
-                        }
-                        for (mut rk, mut rv) in iter {
-                            zeroize_cbor_value(&mut rk);
-                            zeroize_cbor_value(&mut rv);
-                        }
-                        return Err(e);
-                    }
-                };
-                let v_canon = match canonicalize_value_inner(v, false, depth + 1) {
-                    Ok(vc) => vc,
-                    Err(e) => {
-                        let mut k_canon = k_canon;
-                        zeroize_cbor_value(&mut k_canon);
-                        for (mut kb, mut kc, mut vc) in encoded_entries {
-                            kb.zeroize();
-                            zeroize_cbor_value(&mut kc);
-                            zeroize_cbor_value(&mut vc);
-                        }
-                        for (mut rk, mut rv) in iter {
-                            zeroize_cbor_value(&mut rk);
-                            zeroize_cbor_value(&mut rv);
-                        }
-                        return Err(e);
-                    }
-                };
-                let k_bytes = match serialize_raw_value(&k_canon) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let mut k_canon = k_canon;
-                        let mut v_canon = v_canon;
-                        zeroize_cbor_value(&mut k_canon);
-                        zeroize_cbor_value(&mut v_canon);
-                        for (mut kb, mut kc, mut vc) in encoded_entries {
-                            kb.zeroize();
-                            zeroize_cbor_value(&mut kc);
-                            zeroize_cbor_value(&mut vc);
-                        }
-                        for (mut rk, mut rv) in iter {
-                            zeroize_cbor_value(&mut rk);
-                            zeroize_cbor_value(&mut rv);
-                        }
-                        return Err(e);
-                    }
-                };
-                encoded_entries.push((k_bytes, k_canon, v_canon));
+            let mut entries = ZeroizingPairs(entries);
+            entries.0.reverse();
+            let mut encoded_entries: ZeroizingKeyedEntries<Zeroizing<Vec<u8>>> =
+                ZeroizingKeyedEntries(Vec::with_capacity(entries.0.len()));
+            while let Some((k, v)) = entries.0.pop() {
+                let v = ZeroizingCborValue::new(v);
+                let k_canon =
+                    ZeroizingCborValue::new(canonicalize_value_inner(k, false, depth + 1)?);
+                let v_canon = ZeroizingCborValue::new(canonicalize_value_inner(
+                    v.into_inner(),
+                    false,
+                    depth + 1,
+                )?);
+                let k_bytes = Zeroizing::new(serialize_raw_value(&k_canon)?);
+                encoded_entries
+                    .0
+                    .push((k_bytes, k_canon.into_inner(), v_canon.into_inner()));
             }
 
             // RFC 8949 §4.2.1 Core Deterministic Encoding: sort map keys in bytewise
             // lexicographic order of their deterministic encodings.
-            encoded_entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for pair in encoded_entries.windows(2) {
-                if pair[0].0 == pair[1].0 {
-                    for (mut kb, mut kc, mut vc) in encoded_entries {
-                        kb.zeroize();
-                        zeroize_cbor_value(&mut kc);
-                        zeroize_cbor_value(&mut vc);
-                    }
-                    return Err(DagError::CanonicalCbor(
-                        "duplicate map key in canonical CBOR".to_owned(),
-                    ));
-                }
+            encoded_entries.0.sort_by(|a, b| a.0.cmp(&b.0));
+            if encoded_entries
+                .0
+                .windows(2)
+                .any(|pair| pair[0].0 == pair[1].0)
+            {
+                return Err(DagError::CanonicalCbor(
+                    "duplicate map key in canonical CBOR".to_owned(),
+                ));
             }
 
             let sorted = encoded_entries
+                .into_inner()
                 .into_iter()
-                .map(|(mut kb, k, v)| {
-                    kb.zeroize();
-                    (k, v)
-                })
+                .map(|(_kb, k, v)| (k, v))
                 .collect();
             Ok(Value::Map(sorted))
         }
@@ -400,10 +573,8 @@ fn serialize_raw_value(value: &Value) -> Result<Vec<u8>> {
 /// Encodes an owned [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,
 /// consuming and zeroizing `value` without cloning.
 pub fn encode_canonical_value_owned(value: Value) -> Result<Vec<u8>> {
-    let mut canon = canonicalize_value(value, false)?;
-    let res = serialize_raw_value(&canon);
-    zeroize_cbor_value(&mut canon);
-    res
+    let canon = ZeroizingCborValue::new(canonicalize_value(value, false)?);
+    serialize_raw_value(&canon)
 }
 
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes.
@@ -415,10 +586,8 @@ pub fn encode_canonical_value(value: &Value) -> Result<Vec<u8>> {
 /// requiring every map key at every nesting level to be an integer, consuming and
 /// zeroizing `value` without cloning.
 pub fn encode_canonical_value_int_keys_owned(value: Value) -> Result<Vec<u8>> {
-    let mut canon = canonicalize_value(value, true)?;
-    let res = serialize_raw_value(&canon);
-    zeroize_cbor_value(&mut canon);
-    res
+    let canon = ZeroizingCborValue::new(canonicalize_value(value, true)?);
+    serialize_raw_value(&canon)
 }
 
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,
@@ -445,35 +614,28 @@ fn decode_canonical_value_inner(input: &[u8], require_int_keys: bool) -> Result<
     }
 
     let mut cursor = input;
-    let mut parsed: Value =
+    let parsed = ZeroizingCborValue::new(
         ciborium::de::from_reader_with_recursion_limit(&mut cursor, MAX_CBOR_DEPTH + 1)
-            .map_err(|e| DagError::CanonicalCbor(format!("CBOR parse failed: {e}")))?;
+            .map_err(|e| DagError::CanonicalCbor(format!("CBOR parse failed: {e}")))?,
+    );
 
     if !cursor.is_empty() {
-        let trailing = cursor.len();
-        zeroize_cbor_value(&mut parsed);
         return Err(DagError::CanonicalCbor(format!(
-            "trailing bytes after CBOR item ({trailing} extra byte(s))"
+            "trailing bytes after CBOR item ({} extra byte(s))",
+            cursor.len()
         )));
     }
 
-    let mut canon = canonicalize_value(parsed, require_int_keys)?;
-    let reencoded = match serialize_raw_value(&canon) {
-        Ok(bytes) => Zeroizing::new(bytes),
-        Err(e) => {
-            zeroize_cbor_value(&mut canon);
-            return Err(e);
-        }
-    };
+    let canon = ZeroizingCborValue::new(canonicalize_value(parsed.into_inner(), require_int_keys)?);
+    let reencoded = Zeroizing::new(serialize_raw_value(&canon)?);
 
     if reencoded.as_slice() != input {
-        zeroize_cbor_value(&mut canon);
         return Err(DagError::CanonicalCbor(
             "non-canonical CBOR encoding rejected by round-trip byte check".to_owned(),
         ));
     }
 
-    Ok(canon)
+    Ok(canon.into_inner())
 }
 
 /// Serializes any [`Serialize`] value into canonical RFC 8949 CBOR bytes.
@@ -554,6 +716,24 @@ impl CborMapBuilder {
         self
     }
 
+    /// Encodes `value` via [`CborField`] and inserts `(key, encoded)` into the map.
+    pub fn insert_field<T: CborField>(&mut self, key: u64, value: &T) -> Result<&mut Self> {
+        self.insert(key, value.to_cbor_field()?);
+        Ok(self)
+    }
+
+    /// Encodes `value` via [`CborField`] and inserts `(key, encoded)` only when `Some`.
+    pub fn insert_opt_field<T: CborField>(
+        &mut self,
+        key: u64,
+        value: Option<&T>,
+    ) -> Result<&mut Self> {
+        if let Some(v) = value {
+            self.insert(key, v.to_cbor_field()?);
+        }
+        Ok(self)
+    }
+
     /// Finalizes the map as a `Value::Map`.
     pub fn build(self) -> Value {
         Value::Map(self.entries)
@@ -597,6 +777,19 @@ impl<'a> CborMapReader<'a> {
         self.fields.remove(&key)
     }
 
+    /// Consumes a required integer key and decodes it via [`CborField`].
+    pub fn take_field<T: CborField>(&mut self, key: u64) -> Result<T> {
+        T::from_cbor_field(self.take_required(key)?)
+    }
+
+    /// Consumes an optional integer key if present and decodes it via [`CborField`].
+    pub fn take_opt_field<T: CborField>(&mut self, key: u64) -> Result<Option<T>> {
+        match self.take_optional(key) {
+            Some(v) => Ok(Some(T::from_cbor_field(v)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Ensures no unconsumed/unknown keys remain in the map.
     pub fn finish(self) -> Result<()> {
         if let Some((&extra, _)) = self.fields.iter().next() {
@@ -606,6 +799,318 @@ impl<'a> CborMapReader<'a> {
         }
         Ok(())
     }
+}
+
+/// Encodes an iterable of [`CborField`] items as a canonical `Value::Array`.
+pub fn cbor_encode_array<'a, T: CborField + 'a>(
+    items: impl IntoIterator<Item = &'a T>,
+) -> Result<Value> {
+    let iter = items.into_iter();
+    let mut arr = Vec::with_capacity(iter.size_hint().0);
+    for item in iter {
+        arr.push(item.to_cbor_field()?);
+    }
+    Ok(Value::Array(arr))
+}
+
+/// Decodes a `Value::Array` of [`CborField`] items with an optional hard upper bound.
+pub fn cbor_decode_array<T: CborField>(
+    value: &Value,
+    max_len: Option<usize>,
+    owner: &str,
+    field: &str,
+) -> Result<Vec<T>> {
+    let raw = expect_array(value)?;
+    if let Some(limit) = max_len
+        && raw.len() > limit
+    {
+        return Err(DagError::CanonicalCbor(format!(
+            "{owner} {field} exceeds maximum {limit} (got {})",
+            raw.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        out.push(T::from_cbor_field(item)?);
+    }
+    Ok(out)
+}
+
+/// Decodes a `Value::Array` into a `BTreeSet<T>`, failing closed unless items are strictly
+/// sorted ascending and unique.
+pub fn cbor_decode_sorted_set<T: CborField + Ord>(
+    value: &Value,
+    label: &str,
+) -> Result<BTreeSet<T>> {
+    let mut set = BTreeSet::new();
+    for item in expect_array(value)? {
+        let val = T::from_cbor_field(item)?;
+        if let Some(last) = set.last()
+            && val <= *last
+        {
+            return Err(DagError::CanonicalCbor(format!(
+                "{label} must be strictly sorted and unique"
+            )));
+        }
+        set.insert(val);
+    }
+    Ok(set)
+}
+
+/// Decodes a `Value::Array` of record values into a `BTreeMap<K, V>` keyed by `key_fn`,
+/// failing closed unless keys are strictly sorted ascending and unique.
+pub fn cbor_decode_sorted_map_by_key<K: Ord, V: CborField>(
+    value: &Value,
+    label: &str,
+    key_fn: impl Fn(&V) -> K,
+) -> Result<BTreeMap<K, V>> {
+    let mut map = BTreeMap::new();
+    for item in expect_array(value)? {
+        let rec = V::from_cbor_field(item)?;
+        let key = key_fn(&rec);
+        if let Some((last_k, _)) = map.last_key_value()
+            && key <= *last_k
+        {
+            return Err(DagError::CanonicalCbor(format!(
+                "{label} must be strictly sorted and unique"
+            )));
+        }
+        map.insert(key, rec);
+    }
+    Ok(map)
+}
+
+/// Encodes a `BTreeMap<K, V>` as a `Value::Array` of `{0: k, 1: v}` canonical maps.
+pub fn cbor_encode_sorted_pair_map<K: CborField, V: CborField>(
+    map: &BTreeMap<K, V>,
+) -> Result<Value> {
+    let mut arr = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let mut item = CborMapBuilder::new();
+        item.insert_field(0, k)?.insert_field(1, v)?;
+        arr.push(item.build());
+    }
+    Ok(Value::Array(arr))
+}
+
+/// Decodes a `Value::Array` of `{0: k, 1: v}` canonical maps into a `BTreeMap<K, V>`,
+/// failing closed unless keys are strictly sorted ascending and unique.
+pub fn cbor_decode_sorted_pair_map<K: CborField + Ord, V: CborField>(
+    value: &Value,
+    label: &str,
+    max_len: Option<usize>,
+    forbid_empty: bool,
+) -> Result<BTreeMap<K, V>> {
+    let items = expect_array(value)?;
+    if forbid_empty && items.is_empty() {
+        return Err(DagError::CanonicalCbor(format!(
+            "{label} must be omitted when empty"
+        )));
+    }
+    if let Some(limit) = max_len
+        && items.len() > limit
+    {
+        return Err(DagError::CanonicalCbor(format!(
+            "{label} exceeds maximum of {limit} entries (got {})",
+            items.len()
+        )));
+    }
+    let mut out = BTreeMap::new();
+    for item in items {
+        let mut ir = CborMapReader::new(item)?;
+        let k: K = ir.take_field(0)?;
+        let v: V = ir.take_field(1)?;
+        ir.finish()?;
+        if let Some((last_k, _)) = out.last_key_value()
+            && k <= *last_k
+        {
+            return Err(DagError::CanonicalCbor(format!(
+                "{label} must be strictly sorted and unique"
+            )));
+        }
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+/// Declaratively implements [`CanonicalCbor`] (and optional unsigned signing body helpers) for
+/// an integer-keyed canonical RFC 8949 CBOR map struct.
+///
+/// Layered strictly on top of [`CborMapBuilder`], [`CborMapReader`], and [`CborField`],
+/// preserving fail-closed `r.finish()` unknown-key rejection and RAII [`ZeroizingCborValue`]
+/// cleanup on decode.
+#[macro_export]
+macro_rules! cbor_map {
+    (@encode $self:ident, $map:ident,) => {};
+    (@encode $self:ident, $map:ident, $key:expr => opt $field:ident $(, $($rest:tt)*)?) => {
+        $map.insert_opt_field($key, $self.$field.as_ref())?;
+        $crate::cbor_map!(@encode $self, $map, $($($rest)*)?);
+    };
+    (@encode $self:ident, $map:ident, $key:expr => vec $( (max = $max_len:expr) )? $field:ident $(, $($rest:tt)*)?) => {
+        $map.insert($key, $crate::cbor::cbor_encode_array(&$self.$field)?);
+        $crate::cbor_map!(@encode $self, $map, $($($rest)*)?);
+    };
+    (@encode $self:ident, $map:ident, $key:expr => flag_true $field:ident $(, $($rest:tt)*)?) => {
+        if $self.$field {
+            $map.insert($key, $crate::cbor::CborValue::Bool(true));
+        }
+        $crate::cbor_map!(@encode $self, $map, $($($rest)*)?);
+    };
+    (@encode $self:ident, $map:ident, $key:expr => $field:ident $(, $($rest:tt)*)?) => {
+        $map.insert_field($key, &$self.$field)?;
+        $crate::cbor_map!(@encode $self, $map, $($($rest)*)?);
+    };
+
+    (@decode $ty:ident, $r:ident, [$($acc:ident,)*], [$($sig_key:expr => $sig_field:ident)?],) => {{
+        $(let $sig_field = $r.take_field($sig_key)?;)?
+        $r.finish()?;
+        $ty {
+            $($acc,)*
+            $($sig_field,)?
+        }
+    }};
+    (@decode $ty:ident, $r:ident, [$($acc:ident,)*], $sig:tt, $key:expr => opt $field:ident $(, $($rest:tt)*)?) => {{
+        let $field = $r.take_opt_field($key)?;
+        $crate::cbor_map!(@decode $ty, $r, [$($acc,)* $field,], $sig, $($($rest)*)?)
+    }};
+    (@decode $ty:ident, $r:ident, [$($acc:ident,)*], $sig:tt, $key:expr => vec(max = $max_len:expr) $field:ident $(, $($rest:tt)*)?) => {{
+        let $field = $crate::cbor::cbor_decode_array(
+            $r.take_required($key)?,
+            Some($max_len),
+            stringify!($ty),
+            stringify!($field),
+        )?;
+        $crate::cbor_map!(@decode $ty, $r, [$($acc,)* $field,], $sig, $($($rest)*)?)
+    }};
+    (@decode $ty:ident, $r:ident, [$($acc:ident,)*], $sig:tt, $key:expr => vec $field:ident $(, $($rest:tt)*)?) => {{
+        let $field = $crate::cbor::cbor_decode_array(
+            $r.take_required($key)?,
+            None,
+            stringify!($ty),
+            stringify!($field),
+        )?;
+        $crate::cbor_map!(@decode $ty, $r, [$($acc,)* $field,], $sig, $($($rest)*)?)
+    }};
+    (@decode $ty:ident, $r:ident, [$($acc:ident,)*], $sig:tt, $key:expr => flag_true $field:ident $(, $($rest:tt)*)?) => {{
+        let $field = match $r.take_optional($key) {
+            Some(v) => {
+                if !$crate::cbor::expect_bool(v)? {
+                    return Err($crate::DagError::CanonicalCbor(format!(
+                        "{} key {} ({}) must be omitted when false",
+                        stringify!($ty),
+                        $key,
+                        stringify!($field)
+                    )));
+                }
+                true
+            }
+            None => false,
+        };
+        $crate::cbor_map!(@decode $ty, $r, [$($acc,)* $field,], $sig, $($($rest)*)?)
+    }};
+    (@decode $ty:ident, $r:ident, [$($acc:ident,)*], $sig:tt, $key:expr => $field:ident $(, $($rest:tt)*)?) => {{
+        let $field = $r.take_field($key)?;
+        $crate::cbor_map!(@decode $ty, $r, [$($acc,)* $field,], $sig, $($($rest)*)?)
+    }};
+
+    (@impl_unsigned $ty:ident, [$($fields:tt)*],) => {};
+    (@impl_unsigned $ty:ident, [$($fields:tt)*], $sig_key:expr => $sig_field:ident) => {
+        impl $ty {
+            fn encode_body_map(&self, include_sig: bool) -> $crate::Result<$crate::cbor::CborValue> {
+                let mut map = $crate::cbor::CborMapBuilder::new();
+                $crate::cbor_map!(@encode self, map, $($fields)*);
+                if include_sig {
+                    map.insert_field($sig_key, &self.$sig_field)?;
+                }
+                Ok(map.build())
+            }
+
+            fn encode_unsigned_cbor(&self) -> $crate::Result<Vec<u8>> {
+                $crate::cbor::encode_canonical_value_int_keys_owned(self.encode_body_map(false)?)
+            }
+        }
+    };
+
+    (@to_cbor_body $self:ident, [$($fields:tt)*],) => {{
+        let mut map = $crate::cbor::CborMapBuilder::new();
+        $crate::cbor_map!(@encode $self, map, $($fields)*);
+        Ok(map.build())
+    }};
+    (@to_cbor_body $self:ident, [$($fields:tt)*], $sig_key:expr => $sig_field:ident) => {
+        $self.encode_body_map(true)
+    };
+
+    (
+        $ty:ident
+        $(, validate = $validate:path)?
+        $(, validate_decode = $validate_decode:path)?
+        $(, max_bytes = $max_bytes:path)?
+        $(, unsigned_sig_key = $sig_key:expr => $sig_field:ident)?
+        {
+            $($fields:tt)*
+        }
+    ) => {
+        $crate::cbor_map!(@impl_unsigned $ty, [$($fields)*], $($sig_key => $sig_field)?);
+
+        impl $crate::cbor::CanonicalCbor for $ty {
+            fn to_cbor_value(&self) -> $crate::Result<$crate::cbor::CborValue> {
+                $($validate(self)?;)?
+                $crate::cbor_map!(@to_cbor_body self, [$($fields)*], $($sig_key => $sig_field)?)
+            }
+
+            fn from_cbor_value(value: &$crate::cbor::CborValue) -> $crate::Result<Self> {
+                $(
+                    let est = $crate::cbor::estimate_cbor_size(value);
+                    if est > $max_bytes {
+                        return Err($crate::DagError::CanonicalCbor(format!(
+                            "{} ({est} bytes) exceeds maximum {}",
+                            stringify!($ty),
+                            $max_bytes
+                        )));
+                    }
+                )?
+                let mut r = $crate::cbor::CborMapReader::new(value)?;
+                let out = $crate::cbor_map!(
+                    @decode $ty, r, [], [$($sig_key => $sig_field)?], $($fields)*
+                );
+                $($validate(&out)?;)?
+                $($validate_decode(&out)?;)?
+                Ok(out)
+            }
+
+            $(
+                fn to_canonical_cbor(&self) -> $crate::Result<Vec<u8>> {
+                    let bytes = $crate::cbor::encode_canonical_value_int_keys_owned(
+                        self.to_cbor_value()?,
+                    )?;
+                    if bytes.len() > $max_bytes {
+                        return Err($crate::DagError::CanonicalCbor(format!(
+                            "{} ({} bytes) exceeds maximum {}",
+                            stringify!($ty),
+                            bytes.len(),
+                            $max_bytes
+                        )));
+                    }
+                    Ok(bytes)
+                }
+
+                fn from_canonical_cbor(bytes: &[u8]) -> $crate::Result<Self> {
+                    if bytes.len() > $max_bytes {
+                        return Err($crate::DagError::CanonicalCbor(format!(
+                            "{} ({} bytes) exceeds maximum {}",
+                            stringify!($ty),
+                            bytes.len(),
+                            $max_bytes
+                        )));
+                    }
+                    let value = $crate::cbor::ZeroizingCborValue::new(
+                        $crate::cbor::decode_canonical_value_int_keys(bytes)?,
+                    );
+                    Self::from_cbor_value(&value)
+                }
+            )?
+        }
+    };
 }
 
 /// Extracts a `u64` from a CBOR [`Value`].

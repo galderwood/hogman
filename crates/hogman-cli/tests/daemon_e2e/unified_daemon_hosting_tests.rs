@@ -5,19 +5,14 @@
 //!   `#4665 §3` opt-in gate, debounced `pens/*/shares.json` watcher, and G2 demotion isolation.
 //! - `@swinherd` `#5425` Conditions 2 & 3 + Nit 2: live `DialGuard` dynamic self-port bans,
 //!   `<state_dir>` Unix/Folder share refusal, and disabled-ALPN drop in `dispatch_connection`.
-//! - G9 / S6: cross-process `daemon.lock` exclusion, legacy `<state_dir>/acme` -> `pens/<gid>/acme`
-//!   migration, and post-cutover `hostd.key` + `hostd.json` zeroization/removal.
-//! - S1 / S2 / S3 / S7: top-of-`main()` sealed `hogman hostd` subprocess isolation (`HOME` unset
-//!   and `HOME=/nonexistent/unwritable`), `hogman hostd update` rejection, `--version`, hidden
-//!   top-level `hostd` help, and `hogman service {install,start,restart} --hostd` rejection.
+//! - G9: cross-process `daemon.lock` exclusion and release on shutdown.
 
 
-use crate::common;
+use crate::common::{self, CliHarness, wait_until};
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -38,195 +33,50 @@ use tokio_util::sync::CancellationToken;
 
 use common::mock_registry::MockRegistry;
 use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
+#[cfg(unix)]
+use hogman_cli::daemon::DaemonIpcRequest;
 use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, is_daemon_lock_held};
 use hogman_cli::ops::{
-    InitHostdConfigRequest, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    default_shares_file_path, init_hostd_config, save_local_shares_file,
+    LocalShareKind, LocalShareSpec, LocalSharesFile, default_shares_file_path,
+    save_local_shares_file,
 };
-use hogman_cli::state::{ClientStore, HotKeySlot, HotKeychainStore, open_device_keychains, open_hot_keychain_readonly};
-use hogman_dag::{ALPN_GAME, ALPN_WEB, GroupId};
+use hogman_cli::state::{
+    ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, open_hot_keychain,
+    open_hot_keychain_readonly, open_owner_vault,
+};
+use hogman_dag::test_support::TempStateDir;
+#[cfg(unix)]
+use hogman_dag::{Ed25519PublicKey, StreamProto};
+use hogman_dag::{ALPN_STREAM, ALPN_WEB, CheckpointBlob, GroupId, SignedLogEntry};
 use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
-use hogman_hostd::config::{HostdConfig, ShareConfig, ShareScope, UpstreamTarget};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::ssrf::UpstreamPolicy;
+use hogman_hostd::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::transport::PenTransport;
 
 const TEST_APEX: &str = "p.hogman-test.jp.net";
 
-fn hogman_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_hogman")
+fn new_temp_root(label: &str) -> TempStateDir {
+    hogman_net::ensure_crypto_provider();
+    TempStateDir::new(label)
 }
 
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(label: &str) -> Self {
-        hogman_net::ensure_crypto_provider();
-        let mut rnd = [0u8; 8];
-        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
-            .expect("rng");
-        let dir = std::env::temp_dir().join(format!("hm-u2a-{label}-{}", hex::encode(rnd)));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
+fn mk_dir(tmp: &TempStateDir, name: &str) -> PathBuf {
+    let dir = tmp.child(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn cli(state_dir: &Path) -> CliHarness {
+    CliHarness::new(state_dir)
+        .with_env("HOGMAN_NO_SERVICE", "1")
+        .with_env("HOGMAN_CERT_WAIT_TIMEOUT_MS", "200")
+        .with_env("NO_COLOR", "1")
 }
 
-const DEFAULT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CAPTURED_SUBPROCESS_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CAPTURED_CHILD_BYTES: usize = 256 * 1024;
-
-struct CommandOutput {
-    status: std::process::ExitStatus,
-    stdout: String,
-    stderr: String,
-}
-
-fn append_bounded_bytes(buf: &std::sync::Mutex<Vec<u8>>, chunk: &[u8], cap: usize) {
-    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-    let remaining = cap.saturating_sub(guard.len());
-    if remaining > 0 {
-        let take = chunk.len().min(remaining);
-        guard.extend_from_slice(&chunk[..take]);
-    }
-}
-
-fn spawn_pipe_drain_thread<R: std::io::Read + Send + 'static>(
-    mut reader: R,
-    buf: Arc<std::sync::Mutex<Vec<u8>>>,
-    cap: usize,
-) -> std::sync::mpsc::Receiver<()> {
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 4096];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => append_bounded_bytes(&buf, &chunk[..n], cap),
-            }
-        }
-        let _ = done_tx.send(());
-    });
-    done_rx
-}
-
-/// Runs a `std::process::Command` inside `tokio::task::spawn_blocking` using bounded
-/// `try_wait()` polling and dedicated pipe-draining OS threads — immune to Tokio's
-/// process-wide Unix `SIGCHLD` socketpair races across parallel `#[tokio::test]` runtimes
-/// (`I-158`). Kills + reaps the child and panics with partial stdout/stderr on timeout.
-async fn run_std_command_timeout(
-    phase: &str,
-    mut cmd: std::process::Command,
-    timeout: Duration,
-) -> CommandOutput {
-    let phase_owned = phase.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let started = std::time::Instant::now();
-        let deadline = started + timeout;
-        let cmd_desc = format!("{cmd:?}");
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .unwrap_or_else(|err| panic!("phase '{phase_owned}': failed spawning {cmd_desc}: {err}"));
-        let pid = child.id();
-
-        let stdout_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let stdout_done = child.stdout.take().map(|out| {
-            spawn_pipe_drain_thread(out, Arc::clone(&stdout_buf), MAX_CAPTURED_SUBPROCESS_BYTES)
-        });
-        let stderr_done = child.stderr.take().map(|err| {
-            spawn_pipe_drain_thread(err, Arc::clone(&stderr_buf), MAX_CAPTURED_SUBPROCESS_BYTES)
-        });
-
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!(
-                        "phase '{phase_owned}': try_wait failed for pid={pid} ({cmd_desc}): {err}"
-                    );
-                }
-            }
-        };
-
-        let Some(status) = status else {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(rx) = stdout_done {
-                let _ = rx.recv_timeout(Duration::from_millis(500));
-            }
-            if let Some(rx) = stderr_done {
-                let _ = rx.recv_timeout(Duration::from_millis(500));
-            }
-            let partial_stdout = String::from_utf8_lossy(
-                &stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
-            )
-            .into_owned();
-            let partial_stderr = String::from_utf8_lossy(
-                &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-            )
-            .into_owned();
-            panic!(
-                "phase '{phase_owned}': subprocess pid={pid} timed out after {:?} (limit {:?})\ncmd: {cmd_desc}\npartial stdout:\n{partial_stdout}\npartial stderr:\n{partial_stderr}",
-                started.elapsed(),
-                timeout
-            );
-        };
-
-        if let Some(rx) = stdout_done {
-            let _ = rx.recv_timeout(Duration::from_secs(2));
-        }
-        if let Some(rx) = stderr_done {
-            let _ = rx.recv_timeout(Duration::from_secs(2));
-        }
-        let stdout = String::from_utf8_lossy(
-            &stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
-        )
-        .into_owned();
-        let stderr = String::from_utf8_lossy(
-            &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-        )
-        .into_owned();
-        CommandOutput {
-            status,
-            stdout,
-            stderr,
-        }
-    })
-    .await
-    .unwrap_or_else(|err| panic!("phase '{phase}': subprocess blocking task panicked: {err}"))
-}
-
-#[allow(dead_code)]
+#[cfg(unix)]
 async fn step_timeout<T, F>(phase: &str, timeout: Duration, fut: F) -> T
 where
     F: std::future::Future<Output = T>,
@@ -236,302 +86,194 @@ where
         .unwrap_or_else(|_| panic!("phase '{phase}' timed out after {timeout:?}"))
 }
 
-/// RAII child process guard backed strictly by `std::process::Child` (never `tokio::process`).
-/// Continuously drains stdout/stderr on OS threads and unconditionally sends `SIGKILL` + `wait()`
-/// on `Drop` if still running so a panic or timeout never leaks orphaned child processes (`I-158`).
-struct TestChildGuard {
-    label: String,
-    pid: u32,
-    child: Arc<std::sync::Mutex<Option<std::process::Child>>>,
-    stdout_buf: Arc<std::sync::Mutex<Vec<u8>>>,
-    stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
-    stdout_lines_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
-}
-
-#[allow(dead_code)]
-impl TestChildGuard {
-    fn spawn(label: impl Into<String>, mut cmd: std::process::Command) -> Self {
-        let label = label.into();
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .unwrap_or_else(|err| panic!("failed spawning child '{label}': {err}"));
-        let pid = child.id();
-
-        let stdout_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let (line_tx, line_rx) = tokio::sync::mpsc::unbounded_channel();
-
-        if let Some(stdout) = child.stdout.take() {
-            let stdout_buf_clone = Arc::clone(&stdout_buf);
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let mut reader = std::io::BufReader::new(stdout);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            append_bounded_bytes(
-                                &stdout_buf_clone,
-                                line.as_bytes(),
-                                MAX_CAPTURED_CHILD_BYTES,
-                            );
-                            let trimmed = line
-                                .trim_end_matches('\n')
-                                .trim_end_matches('\r')
-                                .to_owned();
-                            let _ = line_tx.send(trimmed);
-                        }
-                    }
-                }
-            });
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let _ = spawn_pipe_drain_thread(stderr, Arc::clone(&stderr_buf), MAX_CAPTURED_CHILD_BYTES);
-        }
-
-        Self {
-            label,
-            pid,
-            child: Arc::new(std::sync::Mutex::new(Some(child))),
-            stdout_buf,
-            stderr_buf,
-            stdout_lines_rx: line_rx,
-        }
-    }
-
-    fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    fn try_status(&self) -> Option<std::process::ExitStatus> {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        let child = guard.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                *guard = None;
-                Some(st)
-            }
-            _ => None,
-        }
-    }
-
-    fn captured_stdout(&self) -> String {
-        String::from_utf8_lossy(&self.stdout_buf.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_owned()
-    }
-
-    fn captured_stderr(&self) -> String {
-        String::from_utf8_lossy(&self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_owned()
-    }
-
-    async fn read_stdout_until<F>(
-        &mut self,
-        phase: &str,
-        timeout: Duration,
-        mut on_line: F,
-    ) -> Result<bool, String>
-    where
-        F: FnMut(&str) -> bool,
-    {
-        let started = std::time::Instant::now();
-        let res = tokio::time::timeout(timeout, async {
-            while let Some(line) = self.stdout_lines_rx.recv().await {
-                if on_line(&line) {
-                    return true;
-                }
-            }
-            false
-        })
-        .await;
-        match res {
-            Ok(matched) => Ok(matched),
-            Err(_) => Err(format!(
-                "phase '{phase}': timed out after {:?} (limit {:?}) waiting for stdout from '{}' (pid={})\nstdout:\n{}\nstderr:\n{}",
-                started.elapsed(),
-                timeout,
-                self.label,
-                self.pid,
-                self.captured_stdout(),
-                self.captured_stderr()
-            )),
-        }
-    }
-
-    #[cfg(unix)]
-    async fn send_sigint(&self, phase: &str, timeout: Duration) {
-        let mut cmd = std::process::Command::new("kill");
-        cmd.args(["-INT", &self.pid.to_string()]);
-        let out = run_std_command_timeout(phase, cmd, timeout).await;
-        assert!(
-            out.status.success(),
-            "phase '{phase}': kill -INT {} for '{}' failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
-            self.pid,
-            self.label,
-            out.status,
-            out.stdout,
-            out.stderr
-        );
-    }
-
-    async fn wait_for_exit_timeout(
-        &mut self,
-        phase: &str,
-        timeout: Duration,
-    ) -> Result<std::process::ExitStatus, String> {
-        let child_arc = Arc::clone(&self.child);
-        let label = self.label.clone();
-        let pid = self.pid;
-        let phase_owned = phase.to_owned();
-        let stdout_buf = Arc::clone(&self.stdout_buf);
-        let stderr_buf = Arc::clone(&self.stderr_buf);
-
-        tokio::task::spawn_blocking(move || {
-            let started = std::time::Instant::now();
-            let deadline = started + timeout;
-            loop {
-                {
-                    let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(child) = guard.as_mut() else {
-                        return Err(format!(
-                            "phase '{phase_owned}': child '{label}' (pid={pid}) was already reaped"
-                        ));
-                    };
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            *guard = None;
-                            return Ok(status);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            return Err(format!(
-                                "phase '{phase_owned}': try_wait failed for '{label}' (pid={pid}): {err}"
-                            ));
-                        }
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    let stdout = String::from_utf8_lossy(
-                        &stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
-                    )
-                    .into_owned();
-                    let stderr = String::from_utf8_lossy(
-                        &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-                    )
-                    .into_owned();
-                    return Err(format!(
-                        "phase '{phase_owned}': child '{label}' (pid={pid}) did not exit within {:?} (elapsed {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                        timeout,
-                        started.elapsed()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        })
-        .await
-        .unwrap_or_else(|err| {
-            Err(format!(
-                "phase '{phase}': wait_for_exit_timeout task panicked for '{}' (pid={}): {err}",
-                self.label, self.pid
-            ))
-        })
-    }
-
-    async fn kill_and_wait(&mut self, phase: &str, timeout: Duration) {
-        let child_arc = Arc::clone(&self.child);
-        let label = self.label.clone();
-        let pid = self.pid;
-        let phase_owned = phase.to_owned();
-        let res = tokio::task::spawn_blocking(move || {
-            let taken = {
-                let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
-                guard.take()
-            };
-            let Some(mut child) = taken else {
-                return Ok(());
-            };
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return Ok(());
-            }
-            let _ = child.kill();
-            let deadline = std::time::Instant::now() + timeout;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return Ok(()),
-                    Ok(None) => {
-                        if std::time::Instant::now() >= deadline {
-                            let _ = child.wait();
-                            return Err(format!(
-                                "phase '{phase_owned}': child '{label}' (pid={pid}) did not reap within {timeout:?} after SIGKILL"
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(err) => {
-                        return Err(format!(
-                            "phase '{phase_owned}': try_wait after kill failed for '{label}' (pid={pid}): {err}"
-                        ));
-                    }
-                }
-            }
-        })
-        .await;
-        if let Ok(Err(msg)) = res {
-            panic!("{msg}");
-        }
-    }
-}
-
-impl Drop for TestChildGuard {
-    fn drop(&mut self) {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut child) = guard.take()
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-async fn run_hogman_timeout(
+async fn init_pen(
     state_dir: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> (bool, String, String) {
-    let mut cmd = std::process::Command::new(hogman_bin());
-    cmd.env("HOGMAN_STATE_DIR", state_dir)
-        .env("HOGMAN_NO_SERVICE", "1")
-        .env("HOGMAN_CERT_WAIT_TIMEOUT_MS", "200")
-        .env("NO_COLOR", "1")
-        .args(args);
-    let phase = format!("hogman {}", args.join(" "));
-    let out = run_std_command_timeout(&phase, cmd, timeout).await;
-    (out.status.success(), out.stdout, out.stderr)
+    pen: &str,
+    handle: &str,
+    device_name: &str,
+    reg_url: Option<&str>,
+) -> (GroupId, Value) {
+    let mut args = vec![
+        "--allow-insecure-http",
+        "--json",
+        "init",
+        "--pen",
+        pen,
+        "--apex",
+        TEST_APEX,
+        "--handle",
+        handle,
+        "--device-name",
+        device_name,
+    ];
+    if let Some(url) = reg_url {
+        args.extend(["--registry", url]);
+    } else {
+        args.push("--offline");
+    }
+    args.extend(["--no-service", "--no-browser-setup"]);
+    let out = cli(state_dir).run_json(&args).await;
+    let gid = GroupId::from_hex(out["group_id"].as_str().unwrap()).unwrap();
+    (gid, out)
 }
 
-async fn run_hogman(state_dir: &Path, args: &[&str]) -> (bool, String, String) {
-    run_hogman_timeout(state_dir, args, DEFAULT_SUBPROCESS_TIMEOUT).await
+async fn sync_pen(state_dir: &Path, pen: &str) {
+    let _ = cli(state_dir)
+        .run_json(&["--allow-insecure-http", "--json", "sync", "--pen", pen])
+        .await;
 }
 
-#[allow(dead_code)]
-async fn run_hogman_json_timeout(state_dir: &Path, args: &[&str], timeout: Duration) -> Value {
-    let (ok, stdout, stderr) = run_hogman_timeout(state_dir, args, timeout).await;
-    assert!(
-        ok,
-        "hogman {args:?} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("invalid JSON from hogman {args:?}: {e}\nstdout:\n{stdout}"))
+async fn share_web(state_dir: &Path, pen: &str, slug: &str, upstream_url: &str) {
+    let _ = cli(state_dir)
+        .run_json(&[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            slug,
+            upstream_url,
+            "--pen",
+            pen,
+            "--no-wait",
+        ])
+        .await;
 }
 
-async fn run_hogman_json(state_dir: &Path, args: &[&str]) -> Value {
-    run_hogman_json_timeout(state_dir, args, DEFAULT_SUBPROCESS_TIMEOUT).await
+#[cfg(unix)]
+async fn listen_game(state_dir: &Path, pen: &str, slug: &str, port: u16) {
+    let target = format!("127.0.0.1:{port}");
+    let _ = cli(state_dir)
+        .run_json(&[
+            "--allow-insecure-http",
+            "--json",
+            "listen",
+            slug,
+            &target,
+            "--proto",
+            "tcp_udp",
+            "--allow",
+            "all",
+            "--pen",
+            pen,
+        ])
+        .await;
+}
+
+async fn server_toggle(state_dir: &Path, pen: &str, action: &str, handle: &str, device: &str) {
+    let _ = cli(state_dir)
+        .run_json(&[
+            "--allow-insecure-http",
+            "--json",
+            "server",
+            action,
+            handle,
+            device,
+            "--pen",
+            pen,
+        ])
+        .await;
+}
+
+async fn kick_target(state_dir: &Path, pen: &str, target: &str) {
+    let _ = cli(state_dir)
+        .run_json(&[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            pen,
+            target,
+            "--yes",
+        ])
+        .await;
+}
+
+fn test_daemon_cfg(state_dir: &Path) -> DaemonConfig {
+    let mut cfg = DaemonConfig::new(state_dir.to_path_buf());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.shares_watch_interval = Duration::from_millis(50);
+    cfg
+}
+
+fn test_hostd_cfg(gid: GroupId, rec: &PenClientRecord, shares: Vec<ShareConfig>) -> HostdConfig {
+    HostdConfig {
+        group_id: gid,
+        pen_apex: TEST_APEX.to_owned(),
+        pinned_genesis_hash: Some(rec.genesis_hash),
+        pinned_pk_owner: Some(rec.genesis_pk_owner),
+        min_owner_epoch: rec.min_owner_epoch.max(1),
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        acme_storage_dir: None,
+        acme: None,
+        pen_slug_binding: None,
+        admission_voucher: None,
+        upstream_policy: UpstreamPolicy::default(),
+        shares,
+        shares_file: None,
+        cert_status_file: None,
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 5_000,
+    }
+}
+
+fn collect_owner_entries(
+    owner_dir: &Path,
+    gid: GroupId,
+) -> Vec<(SignedLogEntry, Option<CheckpointBlob>)> {
+    let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).unwrap();
+    let owner_state = owner_store
+        .load_pen_authority_log(&gid)
+        .unwrap()
+        .expect("owner authority log");
+    (1..=owner_state.head_seq())
+        .map(|seq| (owner_state.entry(seq).unwrap().clone(), None))
+        .collect()
+}
+
+#[cfg(unix)]
+fn stream_dial_req(
+    gid: GroupId,
+    service: &str,
+    target_pk: Ed25519PublicKey,
+    proto: StreamProto,
+    bind_tcp: SocketAddr,
+) -> DaemonIpcRequest {
+    DaemonIpcRequest::StreamDial {
+        group_id_hex: gid.to_hex(),
+        service: service.to_owned(),
+        target_peer_hex: target_pk.to_hex(),
+        proto,
+        bind_tcp: Some(bind_tcp),
+        bind_unix: None,
+        advisory_default_port: None,
+        http_mode: false,
+        allow_relay: false,
+        auto_reconnect: false,
+    }
+}
+
+fn build_single_cert_tls_connector(cert_der: CertificateDer<'static>) -> TlsConnector {
+    let mut roots = RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsConnector::from(Arc::new(tls_cfg))
+}
+
+fn store_pen_cert(state_dir: &Path, gid: GroupId, fqdn: &str) -> CertificateDer<'static> {
+    store_self_signed_cert_in_pen_acme(&state_dir.join("pens").join(gid.to_hex()).join("acme"), fqdn)
 }
 
 fn store_self_signed_cert_in_pen_acme(acme_dir: &Path, fqdn: &str) -> CertificateDer<'static> {
@@ -660,17 +402,7 @@ async fn connect_via_blind_proxy_tls_http1(
         return Err(format!("CONNECT rejected: {}", head.trim()));
     }
 
-    let mut roots = RootCertStore::empty();
-    roots.add(cert_der).unwrap();
-    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let connector = build_single_cert_tls_connector(cert_der);
     let server_name = ServerName::try_from(connect_fqdn.to_owned()).unwrap();
     let tls = connector
         .connect(server_name, tcp)
@@ -711,23 +443,6 @@ async fn connect_via_blind_proxy_tls_http1(
     Ok((status, headers, String::from_utf8_lossy(&body).into_owned()))
 }
 
-async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if pred().await {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
 // ============================================================================
 // 1. Multi-pen embedded hosting + G1 self-dial + remote peer + Triple-Lock +
 //    header/Set-Cookie hardening + G6 live ACL kick
@@ -735,60 +450,16 @@ where
 
 #[tokio::test]
 async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
-    let tmp = TempDirGuard::new("multi-pen");
-    let host_dir = tmp.path().join("host");
-    let peer_dir = tmp.path().join("peer");
-    std::fs::create_dir_all(&host_dir).unwrap();
-    std::fs::create_dir_all(&peer_dir).unwrap();
+    let tmp = new_temp_root("multi-pen");
+    let host_dir = mk_dir(&tmp, "host");
+    let peer_dir = mk_dir(&tmp, "peer");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
     // Init two pens on the SAME device (both default hosting enabled with 90-day RootPen CertGrant).
-    let init_a = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "penalpha",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "hostbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let init_b = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "penbeta",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "hostbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid_a = GroupId::from_hex(init_a["group_id"].as_str().unwrap()).unwrap();
-    let gid_b = GroupId::from_hex(init_b["group_id"].as_str().unwrap()).unwrap();
+    let (gid_a, init_a) = init_pen(&host_dir, "penalpha", "alice", "hostbox", Some(&reg_url)).await;
+    let (gid_b, _init_b) = init_pen(&host_dir, "penbeta", "alice", "hostbox", Some(&reg_url)).await;
     assert!(
         !host_dir.join("hostd.json").exists() && !host_dir.join("hostd.key").exists(),
         "embedded multi-pen hosting must NEVER create plaintext hostd.json or hostd.key"
@@ -803,28 +474,8 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
         &host_dir, &peer_dir, "penbeta", &reg_url, "bob", "bob-lap", false, false,
     )
     .await;
-    let _ = run_hogman_json(
-        &peer_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "penalpha",
-        ],
-    )
-    .await;
-    let _ = run_hogman_json(
-        &peer_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "penbeta",
-        ],
-    )
-    .await;
+    sync_pen(&peer_dir, "penalpha").await;
+    sync_pen(&peer_dir, "penbeta").await;
 
     // Spin up two distinct loopback HTTP backends.
     let hits_a = Arc::new(AtomicUsize::new(0));
@@ -836,54 +487,17 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
     let fqdn_b = format!("app--penbeta.{TEST_APEX}");
 
     // Store single-SAN certs inside each pen's isolated pens/<gid>/acme directory (G3).
-    let cert_der_a = store_self_signed_cert_in_pen_acme(
-        &host_dir.join("pens").join(gid_a.to_hex()).join("acme"),
-        &fqdn_a,
-    );
-    let cert_der_b = store_self_signed_cert_in_pen_acme(
-        &host_dir.join("pens").join(gid_b.to_hex()).join("acme"),
-        &fqdn_b,
-    );
+    let cert_der_a = store_pen_cert(&host_dir, gid_a, &fqdn_a);
+    let cert_der_b = store_pen_cert(&host_dir, gid_b, &fqdn_b);
 
     // Publish web shares on BOTH pens via `hogman share`!
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "app",
-            &format!("http://{addr_a}"),
-            "--pen",
-            "penalpha",
-            "--no-wait",
-        ],
-    )
-    .await;
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "app",
-            &format!("http://{addr_b}"),
-            "--pen",
-            "penbeta",
-            "--no-wait",
-        ],
-    )
-    .await;
+    share_web(&host_dir, "penalpha", "app", &format!("http://{addr_a}")).await;
+    share_web(&host_dir, "penbeta", "app", &format!("http://{addr_b}")).await;
     assert!(!host_dir.join("hostd.json").exists());
     assert!(!host_dir.join("hostd.key").exists());
 
     // Start ONE unified DaemonRuntime on host_dir hosting BOTH pens simultaneously!
-    let mut host_cfg = DaemonConfig::new(host_dir.clone());
-    host_cfg.allow_insecure_http = true;
-    host_cfg.allow_relay_disabled = true;
-    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    host_cfg.shares_watch_interval = Duration::from_millis(50);
-    let host_daemon = DaemonRuntime::start(host_cfg)
+    let host_daemon = DaemonRuntime::start(test_daemon_cfg(&host_dir))
         .await
         .expect("host DaemonRuntime starts");
 
@@ -893,8 +507,8 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
         let alpns = host_daemon.pen_endpoint_alpns(&gid).await.unwrap();
         assert!(alpns.contains(&ALPN_WEB.to_vec()));
         assert!(
-            !alpns.contains(&ALPN_GAME.to_vec()),
-            "web-only host must NOT advertise ALPN_GAME"
+            !alpns.contains(&ALPN_STREAM.to_vec()),
+            "web-only host must NOT advertise ALPN_STREAM"
         );
         assert!(alpns.contains(&ALPN_REVOCATION_PUSH.to_vec()));
     }
@@ -978,10 +592,7 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
         gid_b,
         HashMap::from([(host_pk_b, host_addr_b.direct_addrs.clone())]),
     );
-    let mut peer_cfg = DaemonConfig::new(peer_dir.clone());
-    peer_cfg.allow_insecure_http = true;
-    peer_cfg.allow_relay_disabled = true;
-    peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let mut peer_cfg = test_daemon_cfg(&peer_dir);
     peer_cfg.direct_addrs = direct_addrs;
     let peer_daemon = DaemonRuntime::start(peer_cfg)
         .await
@@ -1007,19 +618,7 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
     // 4. Live ACL kick (G6): kick remote peer from penalpha -> host_daemon.trigger_sync pushes
     //    updated AuthorityState to embedded HostdServer; peer is rejected on penalpha while
     //    penbeta & host self-dial on penalpha continue working!
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "kick",
-            "--pen",
-            "penalpha",
-            &peer_pk_a.to_hex(),
-            "--yes",
-        ],
-    )
-    .await;
+    kick_target(&host_dir, "penalpha", &peer_pk_a.to_hex()).await;
     host_daemon
         .trigger_sync("penalpha")
         .await
@@ -1064,38 +663,15 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
 
 #[tokio::test]
 async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
-    let tmp = TempDirGuard::new("opt-in-g2");
-    let owner_dir = tmp.path().join("owner");
-    let host_dir = tmp.path().join("host");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    std::fs::create_dir_all(&host_dir).unwrap();
+    let tmp = new_temp_root("opt-in-g2");
+    let owner_dir = mk_dir(&tmp, "owner");
+    let host_dir = mk_dir(&tmp, "host");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
     // Owner creates pen (also hosts `ownershare` so host_dir can verify outbound proxy stays alive).
-    let init = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "optpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "owner",
-            "--device-name",
-            "owner-box",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&owner_dir, "optpen", "owner", "owner-box", Some(&reg_url)).await;
 
     // Enroll host_dir with is_host=true + 90-day CertGrant, and sync (ZERO shares.json yet!).
     let (_host_pk, _) = common::enroll_direct_for_e2e(
@@ -1109,11 +685,7 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
         false,
     )
     .await;
-    let _ = run_hogman_json(
-        &host_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "optpen"],
-    )
-    .await;
+    sync_pen(&host_dir, "optpen").await;
 
     // Spin up backends for owner and host_dir.
     let owner_hits = Arc::new(AtomicUsize::new(0));
@@ -1125,47 +697,19 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
 
     let owner_fqdn = format!("ownershare--optpen.{TEST_APEX}");
     let local_fqdn = format!("localshare--optpen.{TEST_APEX}");
-    let owner_cert_der = store_self_signed_cert_in_pen_acme(
-        &owner_dir.join("pens").join(gid.to_hex()).join("acme"),
-        &owner_fqdn,
-    );
-    let local_cert_der = store_self_signed_cert_in_pen_acme(
-        &host_dir.join("pens").join(gid.to_hex()).join("acme"),
-        &local_fqdn,
-    );
+    let owner_cert_der = store_pen_cert(&owner_dir, gid, &owner_fqdn);
+    let local_cert_der = store_pen_cert(&host_dir, gid, &local_fqdn);
 
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "ownershare",
-            &format!("http://{owner_backend}"),
-            "--pen",
-            "optpen",
-            "--no-wait",
-        ],
-    )
-    .await;
+    share_web(&owner_dir, "optpen", "ownershare", &format!("http://{owner_backend}")).await;
 
-    let mut owner_cfg = DaemonConfig::new(owner_dir.clone());
-    owner_cfg.allow_insecure_http = true;
-    owner_cfg.allow_relay_disabled = true;
-    owner_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    owner_cfg.shares_watch_interval = Duration::from_millis(50);
-    let owner_daemon = DaemonRuntime::start(owner_cfg)
+    let owner_daemon = DaemonRuntime::start(test_daemon_cfg(&owner_dir))
         .await
         .expect("owner daemon starts");
     assert!(owner_daemon.is_pen_hosting(&gid).await);
 
     let owner_ep_addr = owner_daemon.pen_local_addr(&gid).await.unwrap();
     let owner_pk = hogman_dag::Ed25519PublicKey(owner_ep_addr.peer_id);
-    let mut host_cfg = DaemonConfig::new(host_dir.clone());
-    host_cfg.allow_insecure_http = true;
-    host_cfg.allow_relay_disabled = true;
-    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    host_cfg.shares_watch_interval = Duration::from_millis(50);
+    let mut host_cfg = test_daemon_cfg(&host_dir);
     host_cfg.direct_addrs = HashMap::from([(
         gid,
         HashMap::from([(owner_pk, owner_ep_addr.direct_addrs.clone())]),
@@ -1200,20 +744,7 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
     assert_eq!(body_out, "from-owner-host");
 
     // 2. Writing shares.json (via `hogman share`) triggers debounced watcher to start embedded hosting!
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "localshare",
-            &format!("http://{host_backend}"),
-            "--pen",
-            "optpen",
-            "--no-wait",
-        ],
-    )
-    .await;
+    share_web(&host_dir, "optpen", "localshare", &format!("http://{host_backend}")).await;
 
     assert!(
         wait_until(Duration::from_secs(5), || async {
@@ -1244,18 +775,16 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
 
     // 3. Removing all shares via `hogman unshare` stops embedded hosting and resets alpns=[]
     //    while keeping outbound BlindConnectProxy alive!
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
+    let _ = cli(&host_dir)
+        .run_json(&[
             "--allow-insecure-http",
             "--json",
             "unshare",
             "localshare",
             "--pen",
             "optpen",
-        ],
-    )
-    .await;
+        ])
+        .await;
 
     assert!(
         wait_until(Duration::from_secs(5), || async {
@@ -1278,20 +807,7 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
     assert_eq!(body_out2, "from-owner-host");
 
     // 4. Re-publish share, confirm hosting resumes, THEN demote host via SetDeviceHost(false) (G2)!
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "localshare",
-            &format!("http://{host_backend}"),
-            "--pen",
-            "optpen",
-            "--no-wait",
-        ],
-    )
-    .await;
+    share_web(&host_dir, "optpen", "localshare", &format!("http://{host_backend}")).await;
     assert!(
         wait_until(Duration::from_secs(5), || async {
             host_daemon.is_pen_hosting(&gid).await
@@ -1300,20 +816,7 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
         "re-sharing must re-activate embedded hosting"
     );
 
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            "disable",
-            "alice",
-            "alice-host",
-            "--pen",
-            "optpen",
-        ],
-    )
-    .await;
+    server_toggle(&owner_dir, "optpen", "disable", "alice", "alice-host").await;
     host_daemon
         .trigger_sync("optpen")
         .await
@@ -1365,69 +868,28 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
 
 #[tokio::test]
 async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports_and_state_dir() {
-    let tmp = TempDirGuard::new("cond23");
-    let state_dir = tmp.path().join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
+    let tmp = new_temp_root("cond23");
+    let state_dir = mk_dir(&tmp, "state");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
-    let init_a = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "guardpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "devbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid_a = GroupId::from_hex(init_a["group_id"].as_str().unwrap()).unwrap();
+    let (gid_a, _) = init_pen(&state_dir, "guardpen", "alice", "devbox", Some(&reg_url)).await;
 
     let hits = Arc::new(AtomicUsize::new(0));
     let (backend_addr, cancel_be) =
         spawn_test_http_backend("pivot-target", Arc::clone(&hits)).await;
     let fqdn = format!("app--guardpen.{TEST_APEX}");
-    let cert_der = store_self_signed_cert_in_pen_acme(
-        &state_dir.join("pens").join(gid_a.to_hex()).join("acme"),
-        &fqdn,
-    );
+    let cert_der = store_pen_cert(&state_dir, gid_a, &fqdn);
 
-    let _ = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "app",
-            &format!("http://{backend_addr}"),
-            "--pen",
-            "guardpen",
-            "--no-wait",
-        ],
-    )
-    .await;
+    share_web(&state_dir, "guardpen", "app", &format!("http://{backend_addr}")).await;
 
-    let mut cfg = DaemonConfig::new(state_dir.clone());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cfg = test_daemon_cfg(&state_dir);
     #[cfg(unix)]
     {
         cfg.socket_path = Some(state_dir.join("daemon.sock"));
     }
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    cfg.shares_watch_interval = Duration::from_millis(50);
     let daemon = DaemonRuntime::start(cfg).await.expect("daemon starts");
     assert!(daemon.is_pen_hosting(&gid_a).await);
 
@@ -1443,28 +905,7 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
 
     // Condition 2B: Dynamically bind a NEW pen (`penb`) AFTER the share is registered ->
     // its new BlindConnectProxy port AND endpoint port are automatically added to live DialGuard!
-    let init_b = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "laterpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "devbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid_b = GroupId::from_hex(init_b["group_id"].as_str().unwrap()).unwrap();
+    let (gid_b, _) = init_pen(&state_dir, "laterpen", "alice", "devbox", Some(&reg_url)).await;
     daemon
         .refresh_from_store()
         .await
@@ -1553,57 +994,28 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
     let rec_b = store.get_pen(&gid_b).unwrap().clone();
     let state_b = store.load_pen_authority_log(&gid_b).unwrap().unwrap();
-    let kc = open_device_keychains(&state_dir).unwrap();
-    let master_seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
+    let hot = open_hot_keychain(&state_dir).unwrap();
+    let master_seed = hogman_cli::ops::load_or_init_master_seed(&hot).unwrap();
     let sk_b = hogman_dag::derive_pen_transport_key(&master_seed, &gid_b);
     let mut ep_cfg = PenEndpointConfig::new(*gid_b.as_bytes(), *sk_b.as_bytes(), Vec::new());
     ep_cfg.allow_relay_disabled = true;
     ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let test_ep = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&test_ep));
+    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&test_ep), sk_b);
     opts.dial_guard = daemon.dial_guard().clone();
-    opts.host_secret_key = Some(sk_b);
-    let unix_cfg = HostdConfig {
-        group_id: gid_b,
-        pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(rec_b.genesis_hash),
-        pinned_pk_owner: Some(rec_b.genesis_pk_owner),
-        min_owner_epoch: rec_b.min_owner_epoch,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: true,
-        bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: vec![ShareConfig {
+    let unix_cfg = test_hostd_cfg(
+        gid_b,
+        &rec_b,
+        vec![ShareConfig {
             fqdn: format!("sock--laterpen.{TEST_APEX}"),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+                peer_cred_policy: UnixPeerCredPolicy::exact_uid(0),
             },
             direct_only: false,
         }],
-        config_path: None,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 5_000,
-    };
+    );
     let unix_err = HostdServer::start_embedded(unix_cfg, state_b, ShareCertResolver::new(), opts)
         .await
         .expect_err("Condition 3: UnixSocket targeting <state_dir>/daemon.sock must be refused");
@@ -1624,58 +1036,25 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
 
 #[tokio::test]
 async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
-    let tmp = TempDirGuard::new("nit2-alpn");
-    let host_dir = tmp.path().join("host");
-    let peer_dir = tmp.path().join("peer");
-    std::fs::create_dir_all(&host_dir).unwrap();
-    std::fs::create_dir_all(&peer_dir).unwrap();
+    let tmp = new_temp_root("nit2-alpn");
+    let host_dir = mk_dir(&tmp, "host");
+    let peer_dir = mk_dir(&tmp, "peer");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
-    let init = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "alpnpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "hostbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&host_dir, "alpnpen", "alice", "hostbox", Some(&reg_url)).await;
     let _ = common::enroll_direct_for_e2e(
         &host_dir, &peer_dir, "alpnpen", &reg_url, "bob", "bob-lap", false, false,
     )
     .await;
-    let _ = run_hogman_json(
-        &peer_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "alpnpen",
-        ],
-    )
-    .await;
+    sync_pen(&peer_dir, "alpnpen").await;
 
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
     let rec = host_store.get_pen(&gid).unwrap().clone();
     let state = host_store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let host_kc = open_device_keychains(&host_dir).unwrap();
-    let host_seed = hogman_cli::ops::load_or_init_master_seed(&host_kc).unwrap();
+    let host_hot = open_hot_keychain(&host_dir).unwrap();
+    let host_seed = hogman_cli::ops::load_or_init_master_seed(&host_hot).unwrap();
     let host_sk = hogman_dag::derive_pen_transport_key(&host_seed, &gid);
 
     let mut srv_ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *host_sk.as_bytes(), Vec::new());
@@ -1683,40 +1062,8 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
     srv_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let srv_ep = ManagedPenEndpoint::bind(srv_ep_cfg).await.unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&srv_ep));
-    opts.host_secret_key = Some(host_sk);
-    let hostd_cfg = HostdConfig {
-        group_id: gid,
-        pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(rec.genesis_hash),
-        pinned_pk_owner: Some(rec.genesis_pk_owner),
-        min_owner_epoch: rec.min_owner_epoch,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: true,
-        bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        config_path: None,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 5_000,
-    };
+    let opts = EmbeddedHostdOptions::new(Arc::clone(&srv_ep), host_sk);
+    let hostd_cfg = test_hostd_cfg(gid, &rec, Vec::new());
     let hostd = HostdServer::start_embedded(hostd_cfg, state, ShareCertResolver::new(), opts)
         .await
         .expect("start_embedded");
@@ -1732,8 +1079,8 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
         .set_alpns(vec![ALPN_REVOCATION_PUSH.to_vec()])
         .expect("disable ALPN_WEB");
 
-    let peer_kc = open_device_keychains(&peer_dir).unwrap();
-    let peer_seed = hogman_cli::ops::load_or_init_master_seed(&peer_kc).unwrap();
+    let peer_hot = open_hot_keychain(&peer_dir).unwrap();
+    let peer_seed = hogman_cli::ops::load_or_init_master_seed(&peer_hot).unwrap();
     let peer_sk = hogman_dag::derive_pen_transport_key(&peer_seed, &gid);
     let mut cli_ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *peer_sk.as_bytes(), Vec::new());
     cli_ep_cfg.allow_relay_disabled = true;
@@ -1760,117 +1107,22 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
 }
 
 // ============================================================================
-// 5. G9: Cross-process daemon.lock + live DaemonRuntime legacy acme/key cutover
+// 5. G9: Cross-process daemon.lock exclusion & release on shutdown
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_g9_daemon_lock_and_live_legacy_hostd_cutover_migration() {
-    let tmp = TempDirGuard::new("g9-live");
-    let state_dir = tmp.path().join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
+async fn e2e_daemon_lock_rejects_duplicate_daemon_and_releases_on_shutdown() {
+    let tmp = new_temp_root("g9-daemon-lock");
+    let state_dir = mk_dir(&tmp, "state");
 
-    let registry = MockRegistry::start_with_relays(Vec::new()).await;
-    let reg_url = registry.url_str();
+    let _ = init_pen(&state_dir, "lockpen", "alice", "macmini", None).await;
 
-    let init = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "cutpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "macmini",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    let hits = Arc::new(AtomicUsize::new(0));
-    let (backend_addr, cancel_be) = spawn_test_http_backend("cutover-ok", Arc::clone(&hits)).await;
-    let fqdn = format!("app--cutpen.{TEST_APEX}");
-
-    let _ = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "app",
-            &format!("http://{backend_addr}"),
-            "--pen",
-            "cutpen",
-            "--no-wait",
-        ],
-    )
-    .await;
-
-    // Seed legacy workstation layout: <state_dir>/hostd.json, <state_dir>/hostd.key, and
-    // <state_dir>/acme/ containing the cached single-SAN cert!
-    let legacy_hostd_json = state_dir.join("hostd.json");
-    let legacy_hostd_key = state_dir.join("hostd.key");
-    let legacy_acme = state_dir.join("acme");
-    let cert_der = store_self_signed_cert_in_pen_acme(&legacy_acme, &fqdn);
-    std::fs::write(
-        &legacy_hostd_json,
-        serde_json::json!({ "group_id": gid.to_hex() }).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        &legacy_hostd_key,
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-    )
-    .unwrap();
-
-    // Start DaemonRuntime: must migrate <state_dir>/acme -> pens/<gid>/acme, start embedded
-    // HostdServer using the migrated cert, and zeroize+unlink hostd.key & hostd.json!
-    let mut cfg = DaemonConfig::new(state_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let cfg = test_daemon_cfg(&state_dir);
     let daemon = DaemonRuntime::start(cfg.clone())
         .await
-        .expect("first DaemonRuntime starts and completes legacy cutover");
+        .expect("first DaemonRuntime starts and acquires daemon.lock");
 
     assert!(is_daemon_lock_held(&state_dir));
-    assert!(
-        !legacy_acme.exists(),
-        "legacy <state_dir>/acme must be moved"
-    );
-    assert!(
-        state_dir
-            .join("pens")
-            .join(gid.to_hex())
-            .join("acme")
-            .is_dir(),
-        "migrated per-pen acme directory must exist"
-    );
-    assert!(
-        !legacy_hostd_key.exists(),
-        "legacy hostd.key must be zeroized & unlinked after cutover"
-    );
-    assert!(
-        !legacy_hostd_json.exists(),
-        "legacy hostd.json must be unlinked after cutover"
-    );
-
-    // Migrated cert works immediately on G1 self-dial!
-    let proxy_addr = daemon.pen_proxy_addr(&gid).await.unwrap();
-    let (st, _, body) =
-        connect_via_blind_proxy_tls_http1(proxy_addr, &fqdn, &fqdn, cert_der, false)
-            .await
-            .expect("self-dial must succeed using migrated per-pen ACME cert");
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, "cutover-ok");
 
     // Second DaemonRuntime::start on the SAME state_dir MUST fail closed on daemon.lock!
     let dup_err = DaemonRuntime::start(cfg)
@@ -1888,264 +1140,24 @@ async fn e2e_g9_daemon_lock_and_live_legacy_hostd_cutover_migration() {
         !is_daemon_lock_held(&state_dir),
         "daemon.lock must be released after shutdown"
     );
-
-    cancel_be.cancel();
-    registry.shutdown().await;
 }
 
 // ============================================================================
-// 6. S1 / S2 / S3 / S7: Sealed top-of-main() `hogman hostd` binary subprocess tests
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_s1_s2_s3_s7_sealed_hogman_hostd_subprocess_isolation() {
-    let tmp = TempDirGuard::new("sealed-bin");
-
-    // S7: Top-level `hogman --help` hides `hostd` from casual pen sharing help.
-    let mut help_cmd = std::process::Command::new(hogman_bin());
-    help_cmd.arg("--help").env("NO_COLOR", "1");
-    let help_out = run_std_command_timeout(
-        "s7 hogman --help",
-        help_cmd,
-        DEFAULT_SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    assert!(help_out.status.success());
-    let help_text = &help_out.stdout;
-    assert!(
-        !help_text
-            .lines()
-            .any(|l| l.trim_start().starts_with("hostd")),
-        "S7: top-level `hogman --help` must hide `hostd`:\n{help_text}"
-    );
-
-    // S3: `hogman hostd update` exits non-zero without touching client/updater code.
-    let mut update_cmd = std::process::Command::new(hogman_bin());
-    update_cmd.args(["hostd", "update"]).env_clear();
-    let update_out = run_std_command_timeout(
-        "s3 hogman hostd update",
-        update_cmd,
-        DEFAULT_SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    assert!(
-        !update_out.status.success(),
-        "S3: `hogman hostd update` must exit non-zero"
-    );
-
-    // `hogman hostd --version` exits 0 with crate version (with env cleared!).
-    let mut ver_cmd = std::process::Command::new(hogman_bin());
-    ver_cmd.args(["hostd", "--version"]).env_clear();
-    let ver_out = run_std_command_timeout(
-        "hogman hostd --version",
-        ver_cmd,
-        DEFAULT_SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    assert!(ver_out.status.success());
-    let ver_text = &ver_out.stdout;
-    assert!(
-        ver_text.contains(env!("CARGO_PKG_VERSION")),
-        "expected crate version in `hogman hostd --version`, got: {ver_text}"
-    );
-
-    // `hogman service {install,start,restart} --hostd` fail clearly explaining unification.
-    let svc_state = tmp.path().join("svc-state");
-    for subcmd in ["install", "start", "restart"] {
-        let (ok, _stdout, stderr) = run_hogman(&svc_state, &["service", subcmd, "--hostd"]).await;
-        assert!(!ok, "`hogman service {subcmd} --hostd` must exit non-zero");
-        assert!(
-            stderr.contains("unified into `hogman daemon`")
-                && stderr.contains("hogman hostd serve"),
-            "unexpected error for `hogman service {subcmd} --hostd`: {stderr}"
-        );
-    }
-
-    // S1 / S2: Generate a valid standalone hostd.json + hostd.key, then run
-    // `hogman hostd serve --config ...` with:
-    //   (a) HOME, XDG_STATE_HOME, XDG_CONFIG_HOME, HOGMAN_STATE_DIR completely unset
-    //   (b) HOME=/nonexistent/unwritable
-    // verifying it boots cleanly, writes hostd.pid, and creates ZERO client state files!
-    let setup_dir = tmp.path().join("setup");
-    std::fs::create_dir_all(&setup_dir).unwrap();
-    let init = run_hogman_json(
-        &setup_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "sealedpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "ops",
-            "--device-name",
-            "sealed-srv",
-            "--offline",
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    let sealed_dir = tmp.path().join("sealed-run");
-    std::fs::create_dir_all(&sealed_dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let hostd_cfg_path = sealed_dir.join("hostd.json");
-    let hostd_key_path = sealed_dir.join("hostd.key");
-    let pid_path = sealed_dir.join("hostd.pid");
-    let log_copy_path = sealed_dir.join("authority.json");
-    std::fs::copy(
-        setup_dir
-            .join("logs")
-            .join(format!("{}.json", gid.to_hex())),
-        &log_copy_path,
-    )
-    .unwrap();
-
-    let mut store = ClientStore::open(setup_dir.clone()).unwrap();
-    let kc = open_device_keychains(&setup_dir).unwrap();
-    init_hostd_config(
-        &mut store,
-        &kc,
-        InitHostdConfigRequest {
-            pen: gid.to_hex(),
-            out_path: hostd_cfg_path.clone(),
-            key_out_path: hostd_key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            allow_insecure_http: true,
-            force: false,
-        },
-    )
-    .expect("init_hostd_config for sealed test");
-
-    // Patch config to point strictly inside sealed_dir (no reference to setup_dir or client state).
-    let mut cfg_doc: Value =
-        serde_json::from_slice(&std::fs::read(&hostd_cfg_path).unwrap()).unwrap();
-    cfg_doc["authority_log_path"] = Value::String(log_copy_path.display().to_string());
-    cfg_doc["shares_file"] = Value::Null;
-    cfg_doc["pid_file"] = Value::String(pid_path.display().to_string());
-    cfg_doc["registry_watch"] = Value::Null;
-    cfg_doc["allowed_relay_urls"] = Value::Array(Vec::new());
-    cfg_doc["allow_relay_disabled"] = Value::Bool(true);
-    std::fs::write(
-        &hostd_cfg_path,
-        serde_json::to_vec_pretty(&cfg_doc).unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hostd_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    for (label, home_val) in [
-        ("unset-env", None),
-        (
-            "unwritable-home",
-            Some("/nonexistent/unwritable-hogman-home"),
-        ),
-    ] {
-        let _ = std::fs::remove_file(&pid_path);
-        let mut cmd = std::process::Command::new(hogman_bin());
-        cmd.env_clear().args([
-            "hostd",
-            "serve",
-            "--config",
-            hostd_cfg_path.to_str().unwrap(),
-            "--allow-insecure-http",
-        ]);
-        if let Some(h) = home_val {
-            cmd.env("HOME", h);
-        }
-        let mut child = TestChildGuard::spawn(format!("sealed-hostd-{label}"), cmd);
-
-        let started = wait_until(Duration::from_secs(12), || async { pid_path.is_file() }).await;
-        if !started {
-            child
-                .kill_and_wait(
-                    &format!("kill sealed hostd after startup timeout ({label})"),
-                    Duration::from_secs(10),
-                )
-                .await;
-            panic!(
-                "S1/S2 ({label}): sealed `hogman hostd serve` failed to write pid_file:\nstdout:\n{}\nstderr:\n{}",
-                child.captured_stdout(),
-                child.captured_stderr(),
-            );
-        }
-
-        child
-            .kill_and_wait(
-                &format!("stop sealed hostd ({label})"),
-                Duration::from_secs(10),
-            )
-            .await;
-
-        // Verify ZERO client state artifacts were created in sealed_dir!
-        for forbidden in [
-            "client_state.json",
-            "daemon.lock",
-            "daemon.log",
-            "keys",
-            "config.json",
-        ] {
-            assert!(
-                !sealed_dir.join(forbidden).exists(),
-                "S2 ({label}): sealed `hogman hostd serve` must NEVER create client file {forbidden}"
-            );
-        }
-    }
-}
-
-// ============================================================================
-// 7. Adversarial Red-Team Regression Tests (P1-1, P1-2, P1-3, P2-2, P2-3, P2-4)
+// 6. Adversarial Red-Team Regression Tests (P1-1, P1-2, P1-3, P2-3, P2-4)
 // ============================================================================
 
 #[tokio::test]
 async fn e2e_p1_1_empty_bind_addrs_bound_sockets_immediately_forbidden_ipv4_and_ipv6() {
     use std::net::Ipv6Addr;
 
-    let tmp = TempDirGuard::new("p1-1-bound-sockets");
-    let state_dir = tmp.path().join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
+    let tmp = new_temp_root("p1-1-bound-sockets");
+    let state_dir = mk_dir(&tmp, "state");
 
-    let init = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "bindpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "box1",
-            "--offline",
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&state_dir, "bindpen", "alice", "box1", None).await;
 
     // Start DaemonRuntime with EMPTY bind_addrs (default OS wildcard IPv4 + IPv6 bind).
-    let mut cfg = DaemonConfig::new(state_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cfg = test_daemon_cfg(&state_dir);
     cfg.bind_addrs = Vec::new();
     let daemon = DaemonRuntime::start(cfg)
         .await
@@ -2192,69 +1204,6 @@ async fn e2e_p1_1_empty_bind_addrs_bound_sockets_immediately_forbidden_ipv4_and_
     }
 
     daemon.shutdown().await;
-
-    // Also verify standalone HostdServer::start with empty bind_addrs registers all bound_sockets().
-    let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let rec = store.get_pen(&gid).unwrap().clone();
-    let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let kc = open_device_keychains(&state_dir).unwrap();
-    let seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
-    let sk = hogman_dag::derive_pen_transport_key(&seed, &gid);
-
-    let standalone_cfg = HostdConfig {
-        group_id: gid,
-        pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(rec.genesis_hash),
-        pinned_pk_owner: Some(rec.genesis_pk_owner),
-        min_owner_epoch: rec.min_owner_epoch.max(1),
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: true,
-        bind_addrs: Vec::new(),
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        config_path: None,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 5_000,
-    };
-    let hostd = HostdServer::start(standalone_cfg, state, ShareCertResolver::new())
-        .await
-        .expect("standalone HostdServer::start with empty bind_addrs");
-    let hostd_bound = hostd.endpoint().bound_sockets();
-    assert!(!hostd_bound.is_empty());
-    let hostd_forbidden = hostd.dial_guard().snapshot_forbidden_ports();
-    let policy_forbidden = hostd.forbidden_self_ports();
-    for addr in &hostd_bound {
-        let port = addr.port();
-        assert!(hostd_forbidden.contains(&port));
-        assert!(policy_forbidden.contains(&port));
-        assert!(matches!(
-            hostd.dial_guard().validate_dial_addrs(
-                "::1",
-                vec![SocketAddr::from((Ipv6Addr::LOCALHOST, port))],
-                &UpstreamPolicy::default(),
-                Some(port),
-            ),
-            Err(HostdError::Ssrf(_))
-        ));
-    }
-    hostd.endpoint().shutdown().await;
 }
 
 #[tokio::test]
@@ -2264,31 +1213,10 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
     use hogman_net::transport::PeerEndpointAddr;
     use tokio::sync::Notify;
 
-    let tmp = TempDirGuard::new("p1-2-drop-guard");
-    let state_dir = tmp.path().join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
+    let tmp = new_temp_root("p1-2-drop-guard");
+    let state_dir = mk_dir(&tmp, "state");
 
-    let init = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "hungpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "box1",
-            "--offline",
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&state_dir, "hungpen", "alice", "box1", None).await;
 
     // Spawn a local HTTP backend where `/hang` holds the response open indefinitely
     // and `/fast` responds immediately with 200 OK.
@@ -2339,8 +1267,8 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
     let rec = store.get_pen(&gid).unwrap().clone();
     let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let kc = open_device_keychains(&state_dir).unwrap();
-    let seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
+    let hot = open_hot_keychain(&state_dir).unwrap();
+    let seed = hogman_cli::ops::load_or_init_master_seed(&hot).unwrap();
     let sk = hogman_dag::derive_pen_transport_key(&seed, &gid);
 
     let mut ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *sk.as_bytes(), Vec::new());
@@ -2361,47 +1289,19 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
 
     // Configure strict caps: max_streams_per_peer = 1, max_requests_per_share = 1!
     // Any leaked permit would immediately self-DoS the next request!
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
-    opts.host_secret_key = Some(hogman_dag::Ed25519SecretKey::from_bytes(*sk.as_bytes()));
-    let hostd_cfg = HostdConfig {
-        group_id: gid,
-        pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(rec.genesis_hash),
-        pinned_pk_owner: Some(rec.genesis_pk_owner),
-        min_owner_epoch: rec.min_owner_epoch.max(1),
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: true,
-        bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        config_path: None,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        max_streams_per_peer: 1,
-        max_requests_per_share: 1,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 5_000,
-    };
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        hogman_dag::Ed25519SecretKey::from_bytes(*sk.as_bytes()),
+    );
+    let mut hostd_cfg = test_hostd_cfg(gid, &rec, Vec::new());
+    hostd_cfg.max_streams_per_peer = 1;
+    hostd_cfg.max_requests_per_share = 1;
     let hostd = HostdServer::start_embedded(hostd_cfg, state, cert_resolver, opts)
         .await
         .expect("start_embedded");
     hostd
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: url::Url::parse(&format!("http://{backend_addr}")).unwrap(),
             },
@@ -2434,19 +1334,6 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
     }));
 
     let label = ShareLabel::parse_fqdn(&fqdn, TEST_APEX).unwrap();
-    let build_tls_connector = |cert: CertificateDer<'static>| {
-        let mut roots = RootCertStore::empty();
-        roots.add(cert).unwrap();
-        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        TlsConnector::from(Arc::new(tls_cfg))
-    };
 
     // 1. Open self-dial stream to `/hang`, wait until backend holds response open, then drop
     //    the client stream -> `stream_cancel` MUST fire immediately and release BOTH share
@@ -2456,7 +1343,7 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
             .dial_share(label.clone(), fqdn.clone())
             .await
             .expect("dial self-dial stream");
-        let tls = build_tls_connector(cert_der.clone())
+        let tls = build_single_cert_tls_connector(cert_der.clone())
             .connect(ServerName::try_from(fqdn.clone()).unwrap(), client_stream)
             .await
             .expect("TLS connect over self-dial");
@@ -2519,7 +1406,7 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
             .dial_share(label.clone(), fqdn.clone())
             .await
             .expect("second self-dial stream must succeed");
-        let tls = build_tls_connector(cert_der)
+        let tls = build_single_cert_tls_connector(cert_der)
             .connect(ServerName::try_from(fqdn.clone()).unwrap(), client_stream)
             .await
             .expect("second TLS handshake");
@@ -2579,38 +1466,15 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
 
 #[tokio::test]
 async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_revoke() {
-    let tmp = TempDirGuard::new("p1-3-acme-cleanup");
-    let owner_dir = tmp.path().join("owner");
-    let member_dir = tmp.path().join("member");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    std::fs::create_dir_all(&member_dir).unwrap();
+    let tmp = new_temp_root("p1-3-acme-cleanup");
+    let owner_dir = mk_dir(&tmp, "owner");
+    let member_dir = mk_dir(&tmp, "member");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
     // Owner initializes pen.
-    let init = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "certpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "ownerbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&owner_dir, "certpen", "alice", "ownerbox", Some(&reg_url)).await;
 
     // Enroll member as a host (`is_host=true`) and sync.
     let (member_pk, _) = common::enroll_direct_for_e2e(
@@ -2624,17 +1488,7 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
         false,
     )
     .await;
-    let _ = run_hogman_json(
-        &member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "certpen",
-        ],
-    )
-    .await;
+    sync_pen(&member_dir, "certpen").await;
 
     let hits = Arc::new(AtomicUsize::new(0));
     let (backend_addr, cancel_be) = spawn_test_http_backend("cert-ok", Arc::clone(&hits)).await;
@@ -2642,20 +1496,7 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
     let member_acme_dir = member_dir.join("pens").join(gid.to_hex()).join("acme");
 
     // Configure local share + cached cert on member_dir so embedded HostdServer starts live.
-    let _ = run_hogman_json(
-        &member_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "app",
-            &format!("http://{backend_addr}"),
-            "--pen",
-            "certpen",
-            "--no-wait",
-        ],
-    )
-    .await;
+    share_web(&member_dir, "certpen", "app", &format!("http://{backend_addr}")).await;
     let _ = store_self_signed_cert_in_pen_acme(&member_acme_dir, &fqdn);
     assert!(
         AcmeStorage::open(&member_acme_dir)
@@ -2666,11 +1507,7 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
         "cached cert must exist before demotion"
     );
 
-    let mut member_cfg = DaemonConfig::new(member_dir.clone());
-    member_cfg.allow_insecure_http = true;
-    member_cfg.allow_relay_disabled = true;
-    member_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let member_daemon = DaemonRuntime::start(member_cfg.clone())
+    let member_daemon = DaemonRuntime::start(test_daemon_cfg(&member_dir))
         .await
         .expect("start member daemon");
     assert!(
@@ -2679,20 +1516,7 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
     );
 
     // Case 1: Live embedded host demotion (`SetDeviceHost(false)`).
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            "disable",
-            "bob",
-            "bobhost",
-            "--pen",
-            "certpen",
-        ],
-    )
-    .await;
+    server_toggle(&owner_dir, "certpen", "disable", "bob", "bobhost").await;
     member_daemon
         .trigger_sync("certpen")
         .await
@@ -2738,20 +1562,7 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
 
     // Case 3: Confirmed `RevokeDevice(self)` deletes cached ACME cert/key files on teardown.
     // Re-promote member briefly so it has a live cert, then revoke it (`hogman kick`).
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            "enable",
-            "bob",
-            "bobhost",
-            "--pen",
-            "certpen",
-        ],
-    )
-    .await;
+    server_toggle(&owner_dir, "certpen", "enable", "bob", "bobhost").await;
     let _ = store_self_signed_cert_in_pen_acme(&member_acme_dir, &fqdn);
     member_daemon
         .trigger_sync("certpen")
@@ -2766,31 +1577,10 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
             .is_some()
     );
 
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "kick",
-            "--pen",
-            "certpen",
-            &member_pk.to_hex(),
-            "--yes",
-        ],
-    )
-    .await;
+    kick_target(&owner_dir, "certpen", &member_pk.to_hex()).await;
     // Deliver the verified owner-signed Layer-0 entries (including RevokeDevice(member_pk))
     // so member confirms self-revocation cryptographically (zero unsigned-403 cloud kill-switch).
-    let owner_entries = {
-        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-        let owner_state = owner_store
-            .load_pen_authority_log(&gid)
-            .unwrap()
-            .expect("owner authority log");
-        (1..=owner_state.head_seq())
-            .map(|seq| (owner_state.entry(seq).unwrap().clone(), None))
-            .collect::<Vec<_>>()
-    };
+    let owner_entries = collect_owner_entries(&owner_dir, gid);
     let rev_out = member_daemon
         .ingest_verified_layer0_entries(&gid, owner_entries)
         .await
@@ -2812,167 +1602,34 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
 }
 
 #[tokio::test]
-async fn e2e_p2_2_failed_embedded_host_startup_preserves_legacy_hostd_files_for_rollback() {
-    let tmp = TempDirGuard::new("p2-2-rollback-safe");
-    let state_dir = tmp.path().join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-
-    let init = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "rollpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "box1",
-            "--offline",
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    // Write a corrupt `pens/<gid>/shares.json` (mode 0600) so embedded HostdServer fails to start.
-    let shares_path = default_shares_file_path(&state_dir, &gid);
-    std::fs::create_dir_all(shares_path.parent().unwrap()).unwrap();
-    std::fs::write(&shares_path, b"{ this is not valid json").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    // Seed legacy hostd.json and hostd.key for this pen.
-    let legacy_json_path = state_dir.join("hostd.json");
-    let legacy_key_path = state_dir.join("hostd.key");
-    let legacy_json_body = serde_json::json!({ "group_id": gid.to_hex() }).to_string();
-    let legacy_key_body = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
-    std::fs::write(&legacy_json_path, &legacy_json_body).unwrap();
-    std::fs::write(&legacy_key_path, legacy_key_body).unwrap();
-
-    let mut cfg = DaemonConfig::new(state_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let daemon = DaemonRuntime::start(cfg)
-        .await
-        .expect("daemon starts even when embedded hosting fails for corrupt shares.json");
-
-    assert!(
-        daemon.pen_proxy_addr(&gid).await.is_some(),
-        "outbound pen proxy should still be running"
-    );
-    assert!(
-        !daemon.is_pen_hosting(&gid).await,
-        "embedded HostdServer must NOT have started with corrupt shares.json"
-    );
-    assert!(
-        legacy_key_path.is_file(),
-        "P2-2: legacy hostd.key MUST remain intact for rollback when embedded host fails to start"
-    );
-    assert!(
-        legacy_json_path.is_file(),
-        "P2-2: legacy hostd.json MUST remain intact for rollback when embedded host fails to start"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&legacy_key_path).unwrap(),
-        legacy_key_body
-    );
-    assert_eq!(
-        std::fs::read_to_string(&legacy_json_path).unwrap(),
-        legacy_json_body
-    );
-
-    daemon.shutdown().await;
-}
-
-#[tokio::test]
 async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_down_pen() {
-    use hogman_cli::state::{KeychainSlot, KeychainStore, PenLifecycleStatus};
+    use hogman_cli::state::PenLifecycleStatus;
     use hogman_dag::{LogOp, PROTOCOL_VERSION, SetDeviceHostOp, SigAlg, UnsignedLogEntry};
     use hogman_hostd::acl::{LogPushItem, send_direct_log_push};
-    use hogman_net::transport::PeerConnection;
 
-    let tmp = TempDirGuard::new("p2-3-equiv-push");
-    let host_dir = tmp.path().join("host");
-    let peer_dir = tmp.path().join("peer");
-    std::fs::create_dir_all(&host_dir).unwrap();
-    std::fs::create_dir_all(&peer_dir).unwrap();
+    let tmp = new_temp_root("p2-3-equiv-push");
+    let host_dir = mk_dir(&tmp, "host");
+    let peer_dir = mk_dir(&tmp, "peer");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
-    let init = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "equivpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "hostbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&host_dir, "equivpen", "alice", "hostbox", Some(&reg_url)).await;
 
     // Enroll a remote peer (creating seq 2 authored by pk_owner in owner_epoch 1).
     let (peer_pk, _) = common::enroll_direct_for_e2e(
         &host_dir, &peer_dir, "equivpen", &reg_url, "bob", "bobbox", false, false,
     )
     .await;
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "equivpen",
-        ],
-    )
-    .await;
+    sync_pen(&host_dir, "equivpen").await;
 
     // Configure a local share on host_dir so embedded HostdServer starts listening on
     // ALPN_REVOCATION_PUSH!
     let hits = Arc::new(AtomicUsize::new(0));
     let (backend_addr, cancel_be) = spawn_test_http_backend("equiv-ok", Arc::clone(&hits)).await;
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "app",
-            &format!("http://{backend_addr}"),
-            "--pen",
-            "equivpen",
-            "--no-wait",
-        ],
-    )
-    .await;
+    share_web(&host_dir, "equivpen", "app", &format!("http://{backend_addr}")).await;
 
-    let mut cfg = DaemonConfig::new(host_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let daemon = DaemonRuntime::start(cfg)
+    let daemon = DaemonRuntime::start(test_daemon_cfg(&host_dir))
         .await
         .expect("start host daemon with embedded hostd");
     assert!(daemon.is_pen_hosting(&gid).await);
@@ -2985,8 +1642,8 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
         let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
         assert!(state.head_seq() >= 2);
         let genesis_hash = state.genesis_hash();
-        let host_kc = open_device_keychains(&host_dir).unwrap();
-        let owner_sk = hogman_cli::ops::load_owner_secret_key(&host_kc, gid).unwrap();
+        let host_vault = open_owner_vault(&host_dir).unwrap();
+        let owner_sk = hogman_cli::ops::load_owner_secret_key(&host_vault, gid).unwrap();
         UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: gid,
@@ -3008,8 +1665,8 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
     };
 
     // Connect as the authorized peer over live ALPN_REVOCATION_PUSH and push the conflicting entry!
-    let peer_kc = open_device_keychains(&peer_dir).unwrap();
-    let peer_seed = hogman_cli::ops::load_or_init_master_seed(&peer_kc).unwrap();
+    let peer_hot = open_hot_keychain(&peer_dir).unwrap();
+    let peer_seed = hogman_cli::ops::load_or_init_master_seed(&peer_hot).unwrap();
     let peer_sk = hogman_dag::derive_pen_transport_key(&peer_seed, &gid);
     let mut cli_ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *peer_sk.as_bytes(), Vec::new());
     cli_ep_cfg.allow_relay_disabled = true;
@@ -3133,10 +1790,10 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
         reloaded_state.is_frozen() && reloaded_state.equiv_seq() == Some(2),
         "reloaded logs/<gid>.json must retain cryptographic equivocation freeze proof"
     );
-    let post_kc = open_device_keychains(&host_dir).unwrap();
+    let post_hot = open_hot_keychain(&host_dir).unwrap();
     assert!(
-        post_kc
-            .load_secret(&KeychainSlot::pen_gmk(gid))
+        post_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid))
             .unwrap()
             .is_none(),
         "pen GMK must be wiped on equivocation freeze"
@@ -3158,48 +1815,21 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
 async fn e2e_p2_4_shares_watcher_reloads_after_chmod_0600_fixes_0644_file() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDirGuard::new("p2-4-chmod-reload");
-    let state_dir = tmp.path().join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
+    let tmp = new_temp_root("p2-4-chmod-reload");
+    let state_dir = mk_dir(&tmp, "state");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
-    let init = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "chmodpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "box1",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&state_dir, "chmodpen", "alice", "box1", Some(&reg_url)).await;
 
     let hits = Arc::new(AtomicUsize::new(0));
     let (backend_addr, cancel_be) = spawn_test_http_backend("chmod-ok", Arc::clone(&hits)).await;
     let fqdn = format!("app--chmodpen.{TEST_APEX}");
-    let cert_der = store_self_signed_cert_in_pen_acme(
-        &state_dir.join("pens").join(gid.to_hex()).join("acme"),
-        &fqdn,
-    );
+    let cert_der = store_pen_cert(&state_dir, gid, &fqdn);
 
-    let mut cfg = DaemonConfig::new(state_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cfg = test_daemon_cfg(&state_dir);
     cfg.shares_watch_interval = Duration::from_millis(30);
     let daemon = DaemonRuntime::start(cfg)
         .await
@@ -3259,163 +1889,6 @@ async fn e2e_p2_4_shares_watcher_reloads_after_chmod_0600_fixes_0644_file() {
 
     daemon.shutdown().await;
     cancel_be.cancel();
-    registry.shutdown().await;
-}
-
-// ============================================================================
-// B1 (S6/I-151): DaemonRuntime::start refuses to activate pen endpoints when
-// legacy hostd.json's pid_file names a live standalone hogman-hostd process.
-// ============================================================================
-
-#[cfg(unix)]
-#[tokio::test]
-async fn e2e_b1_daemon_refuses_to_activate_endpoints_when_legacy_hostd_pid_file_is_live() {
-    let tmp = TempDirGuard::new("b1-live-legacy-hostd-pid");
-    let owner_dir = tmp.path().join("owner");
-    let registry = MockRegistry::start_with_relays(Vec::new()).await;
-    let reg_url = registry.url_str();
-
-    let init = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "b1pen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "box1",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    // Seed legacy <state_dir>/acme, hostd.key, and hostd.json referencing a pid_file.
-    let legacy_acme = owner_dir.join("acme");
-    std::fs::create_dir_all(&legacy_acme).unwrap();
-    std::fs::write(legacy_acme.join("sentinel.txt"), b"untouched").unwrap();
-    let hostd_key = owner_dir.join("hostd.key");
-    std::fs::write(&hostd_key, b"0".repeat(64)).unwrap();
-    let pid_path = owner_dir.join("hostd.pid");
-    let hostd_json = owner_dir.join("hostd.json");
-    std::fs::write(
-        &hostd_json,
-        serde_json::json!({
-            "group_id": gid.to_hex(),
-            "pid_file": pid_path,
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let mut cfg = DaemonConfig::new(owner_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-
-    // Case 0: World/group-readable 0644 hostd.pid -> DaemonRuntime::start MUST fail closed
-    // before migrating ACME or activating ANY endpoints!
-    let mut sleep_cmd = std::process::Command::new("/bin/sleep");
-    sleep_cmd.arg("30");
-    let mut child = TestChildGuard::spawn("b1-legacy-sleep", sleep_cmd);
-    let child_pid = child.pid();
-    std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
-
-    let mode_err = match DaemonRuntime::start(cfg.clone()).await {
-        Ok(_) => panic!("DaemonRuntime::start must refuse unsafe 0644 legacy hostd.pid"),
-        Err(err) => err,
-    };
-    assert!(
-        mode_err.to_string().contains("unsafe permissions")
-            && mode_err.to_string().contains("0644"),
-        "expected unsafe permissions refusal for 0644 hostd.pid, got: {mode_err:#}"
-    );
-    assert!(
-        legacy_acme.join("sentinel.txt").is_file(),
-        "ACME directory must NOT be migrated on unsafe-mode hostd.pid refusal"
-    );
-    assert!(
-        hostd_json.is_file() && hostd_key.is_file(),
-        "legacy hostd.json and hostd.key must remain untouched on unsafe-mode refusal"
-    );
-
-    // Case 1: 0600 live hand-started process PID in hostd.pid (NO .lock file) ->
-    // DaemonRuntime::start MUST refuse before migrating ACME or activating ANY endpoints!
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    let err = match DaemonRuntime::start(cfg.clone()).await {
-        Ok(_) => {
-            panic!("DaemonRuntime::start must refuse while legacy hostd.pid names a live process")
-        }
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string()
-            .contains("refusing to activate pen endpoints")
-            && err.to_string().contains(&child_pid.to_string()),
-        "unexpected error: {err:#}"
-    );
-    assert!(
-        legacy_acme.join("sentinel.txt").is_file(),
-        "ACME directory must NOT be migrated while legacy hostd is live"
-    );
-    assert!(
-        hostd_json.is_file() && hostd_key.is_file(),
-        "legacy hostd.json and hostd.key must remain untouched on startup refusal"
-    );
-
-    // Stop the hand-started child process.
-    child
-        .kill_and_wait("b1 stop legacy sleep child", Duration::from_secs(10))
-        .await;
-
-    // Case 2: Active `hogman_hostd::config::write_pid_file` guard holding `<pid>.lock` ->
-    // DaemonRuntime::start MUST also refuse!
-    let _ = std::fs::remove_file(&pid_path);
-    let pid_guard = hogman_hostd::config::write_pid_file(&pid_path).expect("write_pid_file");
-    let lock_err = match DaemonRuntime::start(cfg.clone()).await {
-        Ok(_) => panic!("DaemonRuntime::start must refuse while hostd.pid.lock is held"),
-        Err(err) => err,
-    };
-    assert!(
-        lock_err.to_string().contains("active lock"),
-        "unexpected flock refusal error: {lock_err:#}"
-    );
-    drop(pid_guard);
-
-    // Case 3: Once legacy hostd exits, DaemonRuntime::start succeeds, activates the pen endpoint,
-    // migrates legacy ACME storage, and finalizes hostd.key/hostd.json cleanup!
-    let daemon = DaemonRuntime::start(cfg)
-        .await
-        .expect("DaemonRuntime::start must succeed once legacy hostd exited");
-    assert!(daemon.pen_proxy_addr(&gid).await.is_some());
-    assert!(
-        owner_dir
-            .join("pens")
-            .join(gid.to_hex())
-            .join("acme")
-            .join("sentinel.txt")
-            .is_file(),
-        "legacy ACME storage should migrate once legacy hostd is stopped"
-    );
-    assert!(!hostd_key.exists() && !hostd_json.exists());
-
-    daemon.shutdown().await;
     registry.shutdown().await;
 }
 
@@ -3496,42 +1969,17 @@ async fn spawn_tcp_udp_game_echo_backend() -> (u16, CancellationToken) {
 async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_refcount() {
     use std::os::unix::fs::PermissionsExt;
 
-    use hogman_cli::daemon::{
-        DaemonIpcRequest, GameProtocolIpc, connect_game_via_daemon_ipc, default_ipc_socket_path,
-    };
+    use hogman_cli::daemon::{connect_stream_dial_bind_via_daemon_ipc, default_ipc_socket_path};
 
-    let tmp = TempDirGuard::new("g3a");
-    let host_dir = tmp.path().join("h");
-    let client_dir = tmp.path().join("c");
-    std::fs::create_dir_all(&host_dir).unwrap();
-    std::fs::create_dir_all(&client_dir).unwrap();
+    let tmp = new_temp_root("g3a");
+    let host_dir = mk_dir(&tmp, "h");
+    let client_dir = mk_dir(&tmp, "c");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
     // 1. Initialize game pen on host (default hosting enabled) and enroll client peer.
-    let init_game = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "gamepen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "gamehost",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let game_gid = GroupId::from_hex(init_game["group_id"].as_str().unwrap()).unwrap();
+    let (game_gid, _) = init_pen(&host_dir, "gamepen", "alice", "gamehost", Some(&reg_url)).await;
 
     let (_client_pk, _) = common::enroll_direct_for_e2e(
         &host_dir,
@@ -3547,37 +1995,9 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
 
     // 2. Host publishes a real TCP+UDP Direct-Only listener on a local echo backend.
     let (game_be_port, cancel_game_be) = spawn_tcp_udp_game_echo_backend().await;
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "listen",
-            "valheim",
-            &format!("127.0.0.1:{game_be_port}"),
-            "--proto",
-            "tcp_udp",
-            "--allow",
-            "all",
-            "--pen",
-            "gamepen",
-        ],
-    )
-    .await;
-    let game_fqdn = format!("valheim--gamepen.{TEST_APEX}");
-
+    listen_game(&host_dir, "gamepen", "valheim", game_be_port).await;
     // Sync client so it has verified Layer-0 authority state + SignedHostShares.
-    let _ = run_hogman_json(
-        &client_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "gamepen",
-        ],
-    )
-    .await;
+    sync_pen(&client_dir, "gamepen").await;
 
     // 3. Also give client_dir its own hosted pen (`pivotpen`) with an HTTP share pointing to a
     //    reserved loopback port (`shared_game_port`) so we can prove live embedded HTTP SSRF
@@ -3586,58 +2006,20 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
     drop(probe_tcp);
     drop(probe_udp);
 
-    let init_pivot = run_hogman_json(
-        &client_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "pivotpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "bob",
-            "--device-name",
-            "bob-pc",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let pivot_gid = GroupId::from_hex(init_pivot["group_id"].as_str().unwrap()).unwrap();
+    let (pivot_gid, _) = init_pen(&client_dir, "pivotpen", "bob", "bob-pc", Some(&reg_url)).await;
     let pivot_fqdn = format!("pivot--pivotpen.{TEST_APEX}");
-    let pivot_cert_der = store_self_signed_cert_in_pen_acme(
-        &client_dir
-            .join("pens")
-            .join(pivot_gid.to_hex())
-            .join("acme"),
-        &pivot_fqdn,
-    );
-    let _ = run_hogman_json(
+    let pivot_cert_der = store_pen_cert(&client_dir, pivot_gid, &pivot_fqdn);
+    share_web(
         &client_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "share",
-            "pivot",
-            &format!("http://127.0.0.1:{shared_game_port}"),
-            "--pen",
-            "pivotpen",
-            "--no-wait",
-        ],
+        "pivotpen",
+        "pivot",
+        &format!("http://127.0.0.1:{shared_game_port}"),
     )
     .await;
 
     // 4. Start host daemon (embedded HostdServer hosting `valheim--gamepen`) and client daemon
     //    (with both `daemon.sock` and `ipc.sock`).
-    let mut host_cfg = DaemonConfig::new(host_dir.clone());
-    host_cfg.allow_insecure_http = true;
-    host_cfg.allow_relay_disabled = true;
-    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let host_daemon = DaemonRuntime::start(host_cfg)
+    let host_daemon = DaemonRuntime::start(test_daemon_cfg(&host_dir))
         .await
         .expect("start host daemon");
     assert!(
@@ -3648,15 +2030,12 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         .pen_local_addr(&game_gid)
         .await
         .expect("host local addr");
-    let host_pk = hogman_dag::Ed25519PublicKey(host_ep_addr.peer_id);
+    let host_pk = Ed25519PublicKey(host_ep_addr.peer_id);
 
     let client_ipc_sock = default_ipc_socket_path(&client_dir);
-    let mut client_cfg = DaemonConfig::new(client_dir.clone());
+    let mut client_cfg = test_daemon_cfg(&client_dir);
     client_cfg.socket_path = Some(client_dir.join("daemon.sock"));
     client_cfg.ipc_socket_path = Some(client_ipc_sock.clone());
-    client_cfg.allow_insecure_http = true;
-    client_cfg.allow_relay_disabled = true;
-    client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let client_daemon = DaemonRuntime::start(client_cfg)
         .await
         .expect("start client daemon with ipc.sock");
@@ -3694,21 +2073,17 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         .await
         .expect("client pen bound sockets");
 
-    // 5. Phase A: Connect TCP+UDP over `ipc.sock` with ephemeral ports.
-    let req_ephemeral = DaemonIpcRequest::GameConnect {
-        group_id_hex: game_gid.to_hex(),
-        share_fqdn: game_fqdn.clone(),
-        host_pubkey_hex: host_pk.to_hex(),
-        direct_addrs: Vec::new(),
-        protocol: GameProtocolIpc::TcpAndUdp,
-        local_tcp_port: 0,
-        local_udp_port: 0,
-        advisory_default_port: None,
-        client_addr: None,
-    };
-    let session = connect_game_via_daemon_ipc(&client_ipc_sock, &req_ephemeral)
+    // 5. Phase A: Connect TCP+UDP over `ipc.sock` (`StreamDial` over unified `ALPN_STREAM`) with ephemeral ports.
+    let req_ephemeral = stream_dial_req(
+        game_gid,
+        "valheim",
+        host_pk,
+        StreamProto::TcpUdp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    );
+    let session = connect_stream_dial_bind_via_daemon_ipc(&client_ipc_sock, &req_ephemeral)
         .await
-        .expect("connect_game_via_daemon_ipc succeeds");
+        .expect("connect_stream_dial_bind_via_daemon_ipc succeeds");
 
     // Verify ZERO second ManagedPenEndpoint was opened!
     assert_eq!(
@@ -3826,20 +2201,16 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
             .is_forbidden_loopback_port(shared_game_port),
         "shared_game_port should not be forbidden before game tunnel binds it"
     );
-    let req_shared_port = DaemonIpcRequest::GameConnect {
-        group_id_hex: game_gid.to_hex(),
-        share_fqdn: game_fqdn,
-        host_pubkey_hex: host_pk.to_hex(),
-        direct_addrs: host_ep_addr.direct_addrs.clone(),
-        protocol: GameProtocolIpc::TcpAndUdp,
-        local_tcp_port: shared_game_port,
-        local_udp_port: shared_game_port,
-        advisory_default_port: None,
-        client_addr: None,
-    };
-    let session2 = connect_game_via_daemon_ipc(&client_ipc_sock, &req_shared_port)
+    let req_shared_port = stream_dial_req(
+        game_gid,
+        "valheim",
+        host_pk,
+        StreamProto::TcpUdp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, shared_game_port)),
+    );
+    let session2 = connect_stream_dial_bind_via_daemon_ipc(&client_ipc_sock, &req_shared_port)
         .await
-        .expect("connect_game_via_daemon_ipc on shared TCP+UDP port");
+        .expect("connect_stream_dial_bind_via_daemon_ipc on shared TCP+UDP port");
     assert_eq!(
         session2.local_tcp_addr(),
         Some(SocketAddr::from((Ipv4Addr::LOCALHOST, shared_game_port)))
@@ -3885,19 +2256,17 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
 
     // 7. Phase C: Real `hogman --json connect` subprocess + `SIGKILL` crash-proof tether teardown!
     {
-        let mut cmd = std::process::Command::new(hogman_bin());
-        cmd.env("HOGMAN_STATE_DIR", &client_dir)
-            .env("HOGMAN_NO_SERVICE", "1")
-            .env("NO_COLOR", "1")
-            .args([
+        let mut child = cli(&client_dir).spawn_child(
+            "connect-valheim",
+            &[
                 "--allow-insecure-http",
                 "--json",
                 "connect",
                 "valheim",
                 "--pen",
                 "gamepen",
-            ]);
-        let mut child = TestChildGuard::spawn("connect-valheim", cmd);
+            ],
+        );
 
         let mut cli_tcp: Option<SocketAddr> = None;
         let mut cli_udp: Option<SocketAddr> = None;
@@ -3955,9 +2324,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         }
 
         // SIGKILL the child process -> daemon must detect EOF on ipc.sock immediately and clean up!
-        child
-            .kill_and_wait("phase-c SIGKILL hogman game connect", Duration::from_secs(15))
-            .await;
+        child.kill_and_wait();
         assert!(
             wait_until(Duration::from_secs(5), || async {
                 !client_daemon
@@ -3975,9 +2342,9 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
 
     // 8. Phase D: Daemon shutdown while a game tunnel is active cancels the task, sends a close
     //    notice, releases DialGuard ports, and unlinks `ipc.sock`.
-    let mut session3 = connect_game_via_daemon_ipc(&client_ipc_sock, &req_ephemeral)
+    let mut session3 = connect_stream_dial_bind_via_daemon_ipc(&client_ipc_sock, &req_ephemeral)
         .await
-        .expect("connect_game_via_daemon_ipc before daemon shutdown");
+        .expect("connect_stream_dial_bind_via_daemon_ipc before daemon shutdown");
     let s3_tcp = session3.local_tcp_addr().unwrap();
     let s3_udp = session3.local_udp_addr().unwrap();
     let dial_guard_handle = client_daemon.dial_guard().clone();
@@ -4006,44 +2373,18 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
 #[cfg(unix)]
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation() {
-    use hogman_cli::daemon::{
-        DaemonIpcRequest, GameProtocolIpc, connect_game_via_daemon_ipc, default_ipc_socket_path,
-    };
+    use hogman_cli::daemon::{connect_stream_dial_bind_via_daemon_ipc, default_ipc_socket_path};
 
-    let tmp = TempDirGuard::new("g3b");
-    let owner_dir = tmp.path().join("o");
-    let server_dir = tmp.path().join("s");
-    let client_dir = tmp.path().join("c");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    std::fs::create_dir_all(&server_dir).unwrap();
-    std::fs::create_dir_all(&client_dir).unwrap();
+    let tmp = new_temp_root("g3b");
+    let owner_dir = mk_dir(&tmp, "o");
+    let server_dir = mk_dir(&tmp, "s");
+    let client_dir = mk_dir(&tmp, "c");
 
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
     // Owner initializes pen (is_host=true), enrolls a second server (is_host=true) and a client.
-    let init = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "revgame",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "ownerbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&owner_dir, "revgame", "alice", "ownerbox", Some(&reg_url)).await;
 
     let (_srv_pk, _) = common::enroll_direct_for_e2e(
         &owner_dir,
@@ -4069,109 +2410,52 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
     .await;
 
     // Sync `server_dir` so it unwraps the pen GMK before publishing SignedHostShares.
-    let _ = run_hogman_json(
-        &server_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "revgame",
-        ],
-    )
-    .await;
+    sync_pen(&server_dir, "revgame").await;
 
     // Publish one TCP+UDP listener on `server_dir` and one on `owner_dir`.
     let (be_srv_port, cancel_be_srv) = spawn_tcp_udp_game_echo_backend().await;
     let (be_owner_port, cancel_be_owner) = spawn_tcp_udp_game_echo_backend().await;
-    let _ = run_hogman_json(
-        &server_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "listen",
-            "arena",
-            &format!("127.0.0.1:{be_srv_port}"),
-            "--proto",
-            "tcp_udp",
-            "--allow",
-            "all",
-            "--pen",
-            "revgame",
-        ],
-    )
-    .await;
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "listen",
-            "lobby",
-            &format!("127.0.0.1:{be_owner_port}"),
-            "--proto",
-            "tcp_udp",
-            "--allow",
-            "all",
-            "--pen",
-            "revgame",
-        ],
-    )
-    .await;
+    listen_game(&server_dir, "revgame", "arena", be_srv_port).await;
+    listen_game(&owner_dir, "revgame", "lobby", be_owner_port).await;
 
     for dir in [&owner_dir, &server_dir, &client_dir] {
-        let _ = run_hogman_json(
-            dir,
-            &[
-                "--allow-insecure-http",
-                "--json",
-                "sync",
-                "--pen",
-                "revgame",
-            ],
-        )
-        .await;
+        sync_pen(dir, "revgame").await;
     }
 
-    let mut owner_cfg = DaemonConfig::new(owner_dir.clone());
-    owner_cfg.allow_insecure_http = true;
-    owner_cfg.allow_relay_disabled = true;
-    owner_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let owner_daemon = DaemonRuntime::start(owner_cfg).await.unwrap();
+    let owner_daemon = DaemonRuntime::start(test_daemon_cfg(&owner_dir))
+        .await
+        .unwrap();
     assert!(owner_daemon.is_pen_hosting(&gid).await);
     let owner_ep_addr = owner_daemon.pen_local_addr(&gid).await.unwrap();
-    let owner_pk = hogman_dag::Ed25519PublicKey(owner_ep_addr.peer_id);
+    let owner_pk = Ed25519PublicKey(owner_ep_addr.peer_id);
 
-    let mut srv_cfg = DaemonConfig::new(server_dir.clone());
-    srv_cfg.allow_insecure_http = true;
-    srv_cfg.allow_relay_disabled = true;
-    srv_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let srv_daemon = DaemonRuntime::start(srv_cfg).await.unwrap();
+    let srv_daemon = DaemonRuntime::start(test_daemon_cfg(&server_dir))
+        .await
+        .unwrap();
     assert!(srv_daemon.is_pen_hosting(&gid).await);
     let srv_ep_addr = srv_daemon.pen_local_addr(&gid).await.unwrap();
-    let srv_pk = hogman_dag::Ed25519PublicKey(srv_ep_addr.peer_id);
+    let srv_pk = Ed25519PublicKey(srv_ep_addr.peer_id);
 
     let client_ipc_sock = default_ipc_socket_path(&client_dir);
-    let mut cli_cfg = DaemonConfig::new(client_dir.clone());
+    let mut cli_cfg = test_daemon_cfg(&client_dir);
     cli_cfg.ipc_socket_path = Some(client_ipc_sock.clone());
-    cli_cfg.allow_insecure_http = true;
-    cli_cfg.allow_relay_disabled = true;
-    cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let client_daemon = DaemonRuntime::start(cli_cfg).await.unwrap();
+    client_daemon
+        .set_host_direct_addrs(gid, srv_pk, srv_ep_addr.direct_addrs.clone())
+        .await;
+    client_daemon
+        .set_host_direct_addrs(gid, owner_pk, owner_ep_addr.direct_addrs.clone())
+        .await;
 
     // --- Subcase A: Remote host demotion (`SetDeviceHost(false)`) ---
-    let req_srv = DaemonIpcRequest::GameConnect {
-        group_id_hex: gid.to_hex(),
-        share_fqdn: format!("arena--revgame.{TEST_APEX}"),
-        host_pubkey_hex: srv_pk.to_hex(),
-        direct_addrs: srv_ep_addr.direct_addrs.clone(),
-        protocol: GameProtocolIpc::TcpAndUdp,
-        local_tcp_port: 0,
-        local_udp_port: 0,
-        advisory_default_port: None,
-        client_addr: None,
-    };
-    let mut sess_srv = connect_game_via_daemon_ipc(&client_ipc_sock, &req_srv)
+    let req_srv = stream_dial_req(
+        gid,
+        "arena",
+        srv_pk,
+        StreamProto::TcpUdp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    );
+    let mut sess_srv = connect_stream_dial_bind_via_daemon_ipc(&client_ipc_sock, &req_srv)
         .await
         .expect("connect to remote server game share");
     let srv_tcp = sess_srv.local_tcp_addr().unwrap();
@@ -4197,20 +2481,7 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
     }
 
     // Owner demotes `charlie/gamebox` (`SetDeviceHost(false)`) and client syncs Layer-0!
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            "disable",
-            "charlie",
-            "gamebox",
-            "--pen",
-            "revgame",
-        ],
-    )
-    .await;
+    server_toggle(&owner_dir, "revgame", "disable", "charlie", "gamebox").await;
     client_daemon
         .trigger_sync("revgame")
         .await
@@ -4238,7 +2509,7 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
     assert!(TcpStream::connect(srv_tcp).await.is_err());
 
     // Subsequent dial to the demoted host MUST fail closed!
-    let redial_err = connect_game_via_daemon_ipc(&client_ipc_sock, &req_srv)
+    let redial_err = connect_stream_dial_bind_via_daemon_ipc(&client_ipc_sock, &req_srv)
         .await
         .expect_err("demoted host must fail closed on ipc.sock");
     assert!(
@@ -4247,18 +2518,14 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
     );
 
     // --- Subcase B: Pen teardown via RevokeDevice (`hogman kick`) ---
-    let req_owner = DaemonIpcRequest::GameConnect {
-        group_id_hex: gid.to_hex(),
-        share_fqdn: format!("lobby--revgame.{TEST_APEX}"),
-        host_pubkey_hex: owner_pk.to_hex(),
-        direct_addrs: owner_ep_addr.direct_addrs.clone(),
-        protocol: GameProtocolIpc::TcpAndUdp,
-        local_tcp_port: 0,
-        local_udp_port: 0,
-        advisory_default_port: None,
-        client_addr: None,
-    };
-    let mut sess_owner = connect_game_via_daemon_ipc(&client_ipc_sock, &req_owner)
+    let req_owner = stream_dial_req(
+        gid,
+        "lobby",
+        owner_pk,
+        StreamProto::TcpUdp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    );
+    let mut sess_owner = connect_stream_dial_bind_via_daemon_ipc(&client_ipc_sock, &req_owner)
         .await
         .expect("connect to owner game share");
     let own_tcp = sess_owner.local_tcp_addr().unwrap();
@@ -4274,31 +2541,10 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
             .is_forbidden_loopback_port(own_udp.port())
     );
 
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "kick",
-            "bob",
-            "--pen",
-            "revgame",
-            "--yes",
-        ],
-    )
-    .await;
+    kick_target(&owner_dir, "revgame", "bob").await;
     // Deliver verified owner-signed Layer-0 entries (including RevokeDevice(bob)) so
     // client_daemon cryptographically confirms revocation and tears down the pen.
-    let owner_entries = {
-        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-        let owner_state = owner_store
-            .load_pen_authority_log(&gid)
-            .unwrap()
-            .expect("owner authority log");
-        (1..=owner_state.head_seq())
-            .map(|seq| (owner_state.entry(seq).unwrap().clone(), None))
-            .collect::<Vec<_>>()
-    };
+    let owner_entries = collect_owner_entries(&owner_dir, gid);
     let outcome = client_daemon
         .ingest_verified_layer0_entries(&gid, owner_entries)
         .await
@@ -4338,19 +2584,16 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     use hogman_cli::daemon::{
-        DaemonIpcRequest, DaemonIpcResponse, GameProtocolIpc,
-        MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_IPC_REQUEST_BYTES,
-        connect_game_via_daemon_ipc, connect_stream_listen_via_daemon_ipc, default_ipc_socket_path,
+        DaemonIpcResponse, MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_IPC_REQUEST_BYTES,
+        connect_stream_dial_bind_via_daemon_ipc, connect_stream_listen_via_daemon_ipc,
+        default_ipc_socket_path,
     };
     use hogman_cli::native_host::NativeHostSnapshot;
 
-    let tmp = TempDirGuard::new("g3c");
-    let host_dir = tmp.path().join("h");
-    let peer_dir = tmp.path().join("p");
-    let custom_sock_dir = tmp.path().join("x");
-    std::fs::create_dir_all(&host_dir).unwrap();
-    std::fs::create_dir_all(&peer_dir).unwrap();
-    std::fs::create_dir_all(&custom_sock_dir).unwrap();
+    let tmp = new_temp_root("g3c");
+    let host_dir = mk_dir(&tmp, "h");
+    let peer_dir = mk_dir(&tmp, "p");
+    let custom_sock_dir = mk_dir(&tmp, "x");
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&custom_sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4359,80 +2602,29 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
-    let init = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "secgame",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "hostbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&host_dir, "secgame", "alice", "hostbox", Some(&reg_url)).await;
     let (peer_pk, _) = common::enroll_direct_for_e2e(
         &host_dir, &peer_dir, "secgame", &reg_url, "bob", "bob-dev", false, false,
     )
     .await;
 
     let (be_port, cancel_be) = spawn_tcp_udp_game_echo_backend().await;
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "listen",
-            "craft",
-            &format!("127.0.0.1:{be_port}"),
-            "--proto",
-            "tcp_udp",
-            "--allow",
-            "all",
-            "--pen",
-            "secgame",
-        ],
-    )
-    .await;
-    let _ = run_hogman_json(
-        &peer_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "secgame",
-        ],
-    )
-    .await;
-    let mc_fqdn = format!("craft--secgame.{TEST_APEX}");
+    listen_game(&host_dir, "secgame", "craft", be_port).await;
+    sync_pen(&peer_dir, "secgame").await;
 
     // 1. Start host daemon with BOTH `daemon.sock` AND a custom `ipc_socket_path` outside
     //    `host_dir` so we can verify custom `ipc_socket_path` enters DialGuard AND test all
     //    server-side fail-closed checks + read-only `daemon.sock` (`G8`).
     let host_daemon_sock = host_dir.join("daemon.sock");
     let custom_ipc_sock = custom_sock_dir.join("ipc.sock");
-    let mut host_cfg = DaemonConfig::new(host_dir.clone());
+    let mut host_cfg = test_daemon_cfg(&host_dir);
     host_cfg.socket_path = Some(host_daemon_sock.clone());
     host_cfg.ipc_socket_path = Some(custom_ipc_sock.clone());
-    host_cfg.allow_insecure_http = true;
-    host_cfg.allow_relay_disabled = true;
-    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let host_daemon = DaemonRuntime::start(host_cfg)
         .await
         .expect("start host daemon with custom ipc.sock");
     let host_ep_addr = host_daemon.pen_local_addr(&gid).await.unwrap();
-    let host_pk = hogman_dag::Ed25519PublicKey(host_ep_addr.peer_id);
+    let host_pk = Ed25519PublicKey(host_ep_addr.peer_id);
 
     // Custom `ipc_socket_path` outside `state_dir` MUST be in DialGuard's forbidden prefixes!
     assert!(
@@ -4446,58 +2638,46 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     );
 
     // 1a. Self-dial rejected fail-closed!
-    let self_dial_req = DaemonIpcRequest::GameConnect {
-        group_id_hex: gid.to_hex(),
-        share_fqdn: mc_fqdn.clone(),
-        host_pubkey_hex: host_pk.to_hex(),
-        direct_addrs: host_ep_addr.direct_addrs.clone(),
-        protocol: GameProtocolIpc::Tcp,
-        local_tcp_port: 0,
-        local_udp_port: 0,
-        advisory_default_port: None,
-        client_addr: None,
-    };
-    let self_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &self_dial_req)
+    let self_dial_req = stream_dial_req(
+        gid,
+        "craft",
+        host_pk,
+        StreamProto::TcpUdp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    );
+    let self_err = connect_stream_dial_bind_via_daemon_ipc(&custom_ipc_sock, &self_dial_req)
         .await
         .expect_err("self-dial must be rejected on ipc.sock");
     assert!(
-        self_err.to_string().contains("hosted locally"),
+        self_err.to_string().contains("self-dial"),
         "unexpected self-dial error: {self_err:#}"
     );
 
-    // 1b. Non-loopback client_addr rejected fail-closed!
-    let non_loopback_req = DaemonIpcRequest::GameConnect {
-        group_id_hex: gid.to_hex(),
-        share_fqdn: mc_fqdn.clone(),
-        host_pubkey_hex: peer_pk.to_hex(),
-        direct_addrs: Vec::new(),
-        protocol: GameProtocolIpc::Udp,
-        local_tcp_port: 0,
-        local_udp_port: 0,
-        advisory_default_port: None,
-        client_addr: Some("10.0.0.9:55555".parse().unwrap()),
-    };
-    let nl_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &non_loopback_req)
+    // 1b. Non-loopback bind_tcp rejected fail-closed!
+    let non_loopback_req = stream_dial_req(
+        gid,
+        "craft",
+        peer_pk,
+        StreamProto::Udp,
+        "10.0.0.9:55555".parse().unwrap(),
+    );
+    let nl_err = connect_stream_dial_bind_via_daemon_ipc(&custom_ipc_sock, &non_loopback_req)
         .await
-        .expect_err("non-loopback client_addr must be rejected");
+        .expect_err("non-loopback bind_tcp must be rejected");
     assert!(
         nl_err.to_string().contains("non-loopback"),
         "unexpected non-loopback error: {nl_err:#}"
     );
 
     // 1c. Inactive personal device (`is_host=false`) AND unknown host rejected fail-closed!
-    let inactive_host_req = DaemonIpcRequest::GameConnect {
-        group_id_hex: gid.to_hex(),
-        share_fqdn: mc_fqdn.clone(),
-        host_pubkey_hex: peer_pk.to_hex(),
-        direct_addrs: Vec::new(),
-        protocol: GameProtocolIpc::Tcp,
-        local_tcp_port: 0,
-        local_udp_port: 0,
-        advisory_default_port: None,
-        client_addr: None,
-    };
-    let inactive_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &inactive_host_req)
+    let inactive_host_req = stream_dial_req(
+        gid,
+        "craft",
+        peer_pk,
+        StreamProto::Tcp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    );
+    let inactive_err = connect_stream_dial_bind_via_daemon_ipc(&custom_ipc_sock, &inactive_host_req)
         .await
         .expect_err("is_host=false device must be rejected on ipc.sock");
     assert!(
@@ -4508,19 +2688,15 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     let unknown_pk = hogman_dag::Ed25519SecretKey::generate()
         .unwrap()
         .public_key();
-    let unknown_host_req = DaemonIpcRequest::GameConnect {
-        group_id_hex: gid.to_hex(),
-        share_fqdn: mc_fqdn.clone(),
-        host_pubkey_hex: unknown_pk.to_hex(),
-        direct_addrs: Vec::new(),
-        protocol: GameProtocolIpc::Tcp,
-        local_tcp_port: 0,
-        local_udp_port: 0,
-        advisory_default_port: None,
-        client_addr: None,
-    };
+    let unknown_host_req = stream_dial_req(
+        gid,
+        "craft",
+        unknown_pk,
+        StreamProto::Tcp,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    );
     assert!(
-        connect_game_via_daemon_ipc(&custom_ipc_sock, &unknown_host_req)
+        connect_stream_dial_bind_via_daemon_ipc(&custom_ipc_sock, &unknown_host_req)
             .await
             .is_err(),
         "unknown host pubkey must be rejected on ipc.sock"
@@ -4545,27 +2721,30 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             .expect("oversize read");
         let resp: DaemonIpcResponse = serde_json::from_str(&resp_line)
             .unwrap_or_else(|e| panic!("invalid JSON response {resp_line:?}: {e}"));
-        assert!(!resp.ok);
-        assert!(
-            resp.error
-                .as_deref()
-                .is_some_and(|m| m.contains(&MAX_IPC_REQUEST_BYTES.to_string())),
-            "unexpected oversize error: {:?}",
-            resp.error
-        );
+        match resp {
+            DaemonIpcResponse::Err { error, .. } => {
+                assert!(
+                    error.contains(&MAX_IPC_REQUEST_BYTES.to_string()),
+                    "unexpected oversize error: {error:?}"
+                );
+            }
+            DaemonIpcResponse::Ok { .. } => {
+                panic!("oversize IPC request must return Err, got: {resp:?}");
+            }
+        }
     }
 
     // 1e. Partitioned concurrency pools: saturating `stream_listen` (16 permits) rejects the
-    //     17th `stream_listen` while NEVER starving `game_connect`!
+    //     17th `stream_listen` while NEVER starving `stream_dial`!
     {
         let mut held_listeners = Vec::with_capacity(MAX_CONCURRENT_DAEMON_STREAM_LISTENERS);
         for i in 0..MAX_CONCURRENT_DAEMON_STREAM_LISTENERS {
             let req = DaemonIpcRequest::StreamListen {
                 group_id_hex: gid.to_hex(),
                 service: format!("svc-{i:02}"),
-                target_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
+                target_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
                 target_unix: None,
-                proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+                proto: StreamProto::Tcp,
                 allow_all: false,
                 allowed_peer_ids_hex: vec![peer_pk.to_hex()],
                 direct_only: true,
@@ -4581,9 +2760,9 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         let overflow_req = DaemonIpcRequest::StreamListen {
             group_id_hex: gid.to_hex(),
             service: "svc-overflow".to_owned(),
-            target_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
+            target_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
             target_unix: None,
-            proto: hogman_cli::daemon::GameProtocolIpc::Tcp,
+            proto: StreamProto::Tcp,
             allow_all: false,
             allowed_peer_ids_hex: vec![peer_pk.to_hex()],
             direct_only: true,
@@ -4597,13 +2776,13 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             "maximum concurrent daemon stream listeners reached (16)"
         );
 
-        // Meanwhile `game_connect` pool is partitioned and NOT starved by saturated `stream_listen`!
-        let game_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &self_dial_req)
+        // Meanwhile `stream_dial` pool is partitioned and NOT starved by saturated `stream_listen`!
+        let dial_err = connect_stream_dial_bind_via_daemon_ipc(&custom_ipc_sock, &self_dial_req)
             .await
             .expect_err("self-dial should be processed normally, not saturated");
         assert!(
-            game_err.to_string().contains("hosted locally"),
-            "saturated stream_listen pool must not starve game_connect (got: {game_err:#})"
+            dial_err.to_string().contains("self-dial"),
+            "saturated stream_listen pool must not starve stream_dial (got: {dial_err:#})"
         );
 
         // Release all 16 listeners -> `stream_listen` pool recovers cleanly!
@@ -4650,12 +2829,9 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     // 2. Peer daemon running WITH `daemon.lock` held (`is_daemon_lock_held == true`) and NO
     //    `ipc.sock`: running the real `hogman game connect` CLI MUST fail closed WITHOUT
     //    opening a second ManagedPenEndpoint!
-    let mut peer_cfg = DaemonConfig::new(peer_dir.clone());
+    let mut peer_cfg = test_daemon_cfg(&peer_dir);
     peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
     peer_cfg.ipc_socket_path = None;
-    peer_cfg.allow_insecure_http = true;
-    peer_cfg.allow_relay_disabled = true;
-    peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let peer_daemon = DaemonRuntime::start(peer_cfg)
         .await
         .expect("start peer daemon without ipc.sock");
@@ -4666,9 +2842,8 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     let peer_sockets_before = peer_daemon.pen_bound_sockets(&gid).await.unwrap();
 
     let host_direct_arg = host_ep_addr.direct_addrs[0].to_string();
-    let (ok, _stdout, stderr) = run_hogman(
-        &peer_dir,
-        &[
+    let out = cli(&peer_dir)
+        .run(&[
             "--allow-insecure-http",
             "connect",
             "craft",
@@ -4676,16 +2851,16 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             "secgame",
             "--addr",
             &host_direct_arg,
-        ],
-    )
-    .await;
+        ])
+        .await;
     assert!(
-        !ok,
+        !out.success(),
         "hogman connect MUST fail closed when daemon.lock is held and ipc.sock is missing"
     );
     assert!(
-        stderr.contains("ipc.sock") && stderr.contains("refusing to bind a conflicting second"),
-        "expected fail-closed ipc.sock refusal, got stderr:\n{stderr}"
+        out.stderr.contains("ipc.sock") && out.stderr.contains("daemon"),
+        "expected fail-closed ipc.sock refusal, got stderr:\n{}",
+        out.stderr
     );
     assert_eq!(
         peer_daemon.pen_local_addr(&gid).await,
@@ -4720,9 +2895,9 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     );
     assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
 
-    let sym_cli_err = connect_game_via_daemon_ipc(&sym_ipc_sock, &self_dial_req)
+    let sym_cli_err = connect_stream_dial_bind_via_daemon_ipc(&sym_ipc_sock, &self_dial_req)
         .await
-        .expect_err("connect_game_via_daemon_ipc must refuse symlink ipc.sock");
+        .expect_err("connect_stream_dial_bind_via_daemon_ipc must refuse symlink ipc.sock");
     assert!(sym_cli_err.to_string().contains("symlink"));
 
     peer_daemon.shutdown().await;
@@ -4732,24 +2907,20 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
 }
 
 /// Regression test for B1 (reverse race -> `I-151`): verifies mutual exclusion on `daemon.lock`
-/// in BOTH startup orders:
-/// 1. Standalone `hogman game connect` starts FIRST (holding `daemon.lock`) -> subsequent
-///    `DaemonRuntime::start` fails closed naming the standalone game session (and a second
-///    standalone `hogman game connect` also fails closed), while the active standalone tunnel
-///    stays intact; after standalone exits, `DaemonRuntime::start` succeeds cleanly.
-/// 2. `DaemonRuntime::start` starts FIRST (holding `daemon.lock` + `ipc.sock`) -> subsequent
-///    `hogman game connect` observes the held lock and coordinates cleanly over `ipc.sock`
-///    reusing the daemon's single `ManagedPenEndpoint` and registering `DialGuard` ports.
+/// End-to-end daemon-required connect check:
+/// 1. Without a running `hogman daemon`, `hogman connect` fails closed with an actionable
+///    `"hogman daemon is not running"` error without grabbing `daemon.lock`.
+/// 2. Once `DaemonRuntime::start` runs (holding `daemon.lock` + `ipc.sock`), `hogman connect`
+///    coordinates cleanly over `ipc.sock`, reuses the daemon's single `ManagedPenEndpoint`,
+///    registers its loopback TCP port in `DialGuard`, relays live traffic, and cleans up on exit.
 #[cfg(unix)]
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     use hogman_cli::daemon::default_ipc_socket_path;
 
-    let tmp = TempDirGuard::new("g3d");
-    let host_dir = tmp.path().join("h");
-    let peer_dir = tmp.path().join("p");
-    std::fs::create_dir_all(&host_dir).unwrap();
-    std::fs::create_dir_all(&peer_dir).unwrap();
+    let tmp = new_temp_root("g3d");
+    let host_dir = mk_dir(&tmp, "h");
+    let peer_dir = mk_dir(&tmp, "p");
 
     let registry = step_timeout(
         "mutual-exclusion start mock registry",
@@ -4759,29 +2930,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     .await;
     let reg_url = registry.url_str();
 
-    let init = run_hogman_json_timeout(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "lockgame",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "hostbox",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-        Duration::from_secs(20),
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (gid, _) = init_pen(&host_dir, "lockgame", "alice", "hostbox", Some(&reg_url)).await;
     let _ = step_timeout(
         "mutual-exclusion enroll peer",
         Duration::from_secs(15),
@@ -4797,43 +2946,12 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         spawn_tcp_udp_game_echo_backend(),
     )
     .await;
-    let _ = run_hogman_json_timeout(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "listen",
-            "craft",
-            &format!("127.0.0.1:{be_port}"),
-            "--proto",
-            "tcp_udp",
-            "--allow",
-            "all",
-            "--pen",
-            "lockgame",
-        ],
-        Duration::from_secs(20),
-    )
-    .await;
-    let _ = run_hogman_json_timeout(
-        &peer_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "sync",
-            "--pen",
-            "lockgame",
-        ],
-        Duration::from_secs(20),
-    )
-    .await;
+    listen_game(&host_dir, "lockgame", "craft", be_port).await;
+    sync_pen(&peer_dir, "lockgame").await;
 
-    let mut host_cfg = DaemonConfig::new(host_dir.clone());
+    let mut host_cfg = test_daemon_cfg(&host_dir);
     host_cfg.socket_path = None;
     host_cfg.ipc_socket_path = None;
-    host_cfg.allow_insecure_http = true;
-    host_cfg.allow_relay_disabled = true;
-    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let host_daemon = step_timeout(
         "mutual-exclusion start host_daemon",
         Duration::from_secs(20),
@@ -4844,92 +2962,13 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     let host_ep_addr = host_daemon.pen_local_addr(&gid).await.unwrap();
     let host_direct_arg = host_ep_addr.direct_addrs[0].to_string();
 
-    // --- Order 1: Standalone `hogman connect` FIRST, then `DaemonRuntime::start` ---
+    // --- Step 1: Without `hogman daemon`, `hogman connect` fails closed cleanly ---
     assert!(!is_daemon_lock_held(&peer_dir));
     assert!(!default_ipc_socket_path(&peer_dir).exists());
 
-    let mut standalone_cmd = std::process::Command::new(hogman_bin());
-    standalone_cmd
-        .env("HOGMAN_STATE_DIR", &peer_dir)
-        .env("HOGMAN_NO_SERVICE", "1")
-        .env("NO_COLOR", "1")
-        .args([
-            "--allow-insecure-http",
-            "--json",
-            "connect",
-            "craft",
-            "--pen",
-            "lockgame",
-            "--addr",
-            &host_direct_arg,
-        ]);
-    let mut standalone_child =
-        TestChildGuard::spawn("standalone-connect", standalone_cmd);
-
-    let mut standalone_tcp: Option<SocketAddr> = None;
-    let standalone_ready = standalone_child
-        .read_stdout_until(
-            "order1 standalone connect startup",
-            Duration::from_secs(15),
-            |line| {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
-                    && let Some(t) = v["tcp_addr"].as_str()
-                {
-                    standalone_tcp = Some(t.parse().expect("parse standalone TCP addr"));
-                    return true;
-                }
-                false
-            },
-        )
-        .await
-        .unwrap_or_else(|err| panic!("{err}"));
-    let standalone_tcp = standalone_tcp.unwrap_or_else(|| {
-        panic!(
-            "order1 standalone TCP addr not reported (ready={standalone_ready})\nstdout:\n{}\nstderr:\n{}",
-            standalone_child.captured_stdout(),
-            standalone_child.captured_stderr()
-        )
-    });
-
-    assert!(
-        is_daemon_lock_held(&peer_dir),
-        "standalone hogman connect must hold daemon.lock for the entire session"
-    );
-
-    // Mid-session `hogman daemon` start MUST fail closed naming the standalone tunnel session!
-    let mut blocked_peer_cfg = DaemonConfig::new(peer_dir.clone());
-    blocked_peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
-    blocked_peer_cfg.ipc_socket_path = Some(default_ipc_socket_path(&peer_dir));
-    blocked_peer_cfg.allow_insecure_http = true;
-    blocked_peer_cfg.allow_relay_disabled = true;
-    blocked_peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let daemon_err = match step_timeout(
-        "order1 blocked DaemonRuntime::start",
-        Duration::from_secs(15),
-        DaemonRuntime::start(blocked_peer_cfg),
-    )
-    .await
-    {
-        Ok(d) => {
-            d.shutdown().await;
-            panic!("DaemonRuntime::start must fail closed while standalone connect runs");
-        }
-        Err(err) => err,
-    };
-    let daemon_err_msg = daemon_err.to_string();
-    assert!(
-        daemon_err_msg.contains("standalone `hogman listen` or `hogman connect` session"),
-        "daemon startup error must name the standalone session, got: {daemon_err_msg}"
-    );
-
-    // A second standalone `hogman connect` MUST also fail closed (no second endpoint)!
-    let mut second_cmd = std::process::Command::new(hogman_bin());
-    second_cmd
-        .env("HOGMAN_STATE_DIR", &peer_dir)
-        .env("HOGMAN_NO_SERVICE", "1")
-        .env("HOGMAN_CERT_WAIT_TIMEOUT_MS", "200")
-        .env("NO_COLOR", "1")
-        .args([
+    let mut no_daemon_child = cli(&peer_dir).spawn_child(
+        "no-daemon-connect",
+        &[
             "--allow-insecure-http",
             "connect",
             "craft",
@@ -4937,92 +2976,30 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "lockgame",
             "--addr",
             &host_direct_arg,
-        ]);
-    let mut second_child = TestChildGuard::spawn("second-standalone-game-connect", second_cmd);
-    let second_status = match second_child
-        .wait_for_exit_timeout("order1 second standalone fail-closed", Duration::from_secs(15))
-        .await
-    {
-        Ok(st) => st,
-        Err(err) => {
-            let standalone_exit = standalone_child.try_status();
-            let lock_held = is_daemon_lock_held(&peer_dir);
-            let host_hosting = host_daemon.is_pen_hosting(&gid).await;
-            let host_addr_now = host_daemon.pen_local_addr(&gid).await;
-            let lock_contents = std::fs::read_to_string(peer_dir.join("daemon.lock")).ok();
-            panic!(
-                "order1 second standalone `hogman game connect` failed to exit fail-closed: {err}\n--- DIAGNOSTICS ---\nstandalone_child pid={} exited={standalone_exit:?}\nstandalone_stdout:\n{}\nstandalone_stderr:\n{}\nis_daemon_lock_held={lock_held} daemon.lock={lock_contents:?}\nhost_hosting={host_hosting} host_local_addr={host_addr_now:?}",
-                standalone_child.pid(),
-                standalone_child.captured_stdout(),
-                standalone_child.captured_stderr()
-            );
-        }
-    };
-    let ok_second = second_status.success();
-    let stderr2 = second_child.captured_stderr();
-    assert!(
-        !ok_second,
-        "second standalone hogman game connect must fail closed while first holds daemon.lock"
+        ],
     );
+    let no_daemon_status = no_daemon_child
+        .wait_for_exit_timeout("no-daemon connect fail-closed", Duration::from_secs(15))
+        .await
+        .expect("no-daemon connect must exit promptly");
     assert!(
-        stderr2.contains("ipc.sock") && stderr2.contains("refusing to bind a conflicting second"),
-        "expected fail-closed refusal for second standalone session, got stderr:\n{stderr2}"
+        !no_daemon_status.success(),
+        "hogman connect without running daemon must fail closed"
     );
-
-    // Original standalone tunnel still works cleanly over its single endpoint!
-    {
-        let mut s = step_timeout(
-            "order1 standalone tcp connect",
-            Duration::from_secs(15),
-            TcpStream::connect(standalone_tcp),
-        )
-        .await
-        .expect("connect standalone TCP after blocked daemon start");
-        step_timeout(
-            "order1 standalone tcp write",
-            Duration::from_secs(15),
-            s.write_all(b"standalone-ok"),
-        )
-        .await
-        .unwrap();
-        let mut reply = [0u8; 13];
-        step_timeout(
-            "order1 standalone tcp echo read",
-            Duration::from_secs(15),
-            s.read_exact(&mut reply),
-        )
-        .await
-        .expect("standalone tcp echo read");
-        assert_eq!(&reply, b"standalone-ok");
-    }
-
-    // Gracefully stop standalone session (SIGINT / Ctrl-C) -> verifies `endpoint.shutdown().await`
-    // runs BEFORE releasing `daemon.lock` -> `DaemonRuntime::start` now succeeds cleanly!
-    standalone_child
-        .send_sigint("order1 standalone SIGINT", Duration::from_secs(15))
-        .await;
-    let exit_status = standalone_child
-        .wait_for_exit_timeout("order1 standalone wait exit", Duration::from_secs(15))
-        .await
-        .unwrap_or_else(|err| panic!("standalone game connect must exit promptly on SIGINT: {err}"));
+    let stderr_no_daemon = no_daemon_child.captured_stderr();
     assert!(
-        exit_status.success(),
-        "standalone game connect should exit cleanly on SIGINT (got {exit_status:?})\nstdout:\n{}\nstderr:\n{}",
-        standalone_child.captured_stdout(),
-        standalone_child.captured_stderr()
+        stderr_no_daemon.contains("hogman daemon is not running"),
+        "expected daemon-not-running error, got stderr:\n{stderr_no_daemon}"
     );
     assert!(
         !is_daemon_lock_held(&peer_dir),
-        "daemon.lock must be released once standalone game connect exits"
+        "failed hogman connect must not hold daemon.lock"
     );
 
-    // --- Order 2: `DaemonRuntime::start` FIRST, then `hogman game connect` coordinates via ipc.sock ---
-    let mut peer_cfg = DaemonConfig::new(peer_dir.clone());
+    // --- Step 2: `DaemonRuntime::start` FIRST, then `hogman connect` coordinates via ipc.sock ---
+    let mut peer_cfg = test_daemon_cfg(&peer_dir);
     peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
     peer_cfg.ipc_socket_path = Some(default_ipc_socket_path(&peer_dir));
-    peer_cfg.allow_insecure_http = true;
-    peer_cfg.allow_relay_disabled = true;
-    peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let peer_daemon = step_timeout(
         "order2 start peer_daemon",
         Duration::from_secs(20),
@@ -5031,15 +3008,19 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     .await
     .expect("start peer daemon after standalone game connect exited");
     assert!(is_daemon_lock_held(&peer_dir));
+    peer_daemon
+        .set_host_direct_addrs(
+            gid,
+            Ed25519PublicKey(host_ep_addr.peer_id),
+            host_ep_addr.direct_addrs.clone(),
+        )
+        .await;
     let ep_before = peer_daemon.pen_local_addr(&gid).await.unwrap();
     let sockets_before = peer_daemon.pen_bound_sockets(&gid).await.unwrap();
 
-    let mut coord_cmd = std::process::Command::new(hogman_bin());
-    coord_cmd
-        .env("HOGMAN_STATE_DIR", &peer_dir)
-        .env("HOGMAN_NO_SERVICE", "1")
-        .env("NO_COLOR", "1")
-        .args([
+    let mut coord_child = cli(&peer_dir).spawn_child(
+        "coord-connect",
+        &[
             "--allow-insecure-http",
             "--json",
             "connect",
@@ -5048,8 +3029,8 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "lockgame",
             "--addr",
             &host_direct_arg,
-        ]);
-    let mut coord_child = TestChildGuard::spawn("coord-connect", coord_cmd);
+        ],
+    );
 
     let mut coord_tcp: Option<SocketAddr> = None;
     let coord_ready = coord_child
@@ -5120,9 +3101,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         assert_eq!(&reply, b"coord-ok");
     }
 
-    coord_child
-        .kill_and_wait("order2 stop coord game connect", Duration::from_secs(15))
-        .await;
+    coord_child.kill_and_wait();
     assert!(
         wait_until(Duration::from_secs(15), || async {
             !peer_daemon

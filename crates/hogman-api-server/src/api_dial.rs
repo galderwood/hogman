@@ -50,13 +50,13 @@ use hogman_client_core::unix_sock::{
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::Ed25519PublicKey;
 #[cfg(unix)]
-use hogman_net::stream::splice_quic_and_stream;
-use hogman_net::stream::validate_stream_service_slug;
+use hogman_net::stream::{graceful_ephemeral_drain_and_close, splice_quic_and_stream};
+use hogman_net::stream::{EphemeralStreamToken, validate_stream_service_slug};
 
 #[cfg(unix)]
 use crate::api_server::verify_api_peer_uid;
 use crate::api_server::default_api_socket_dir;
-pub use crate::api_traits::{ApiDialParams, ApiStreamDialer, OpenedApiStream};
+pub use crate::api_traits::{ApiDialParams, ApiDialTarget, ApiStreamDialer, OpenedApiStream};
 use crate::developer_api_config::DeveloperApiConfig;
 
 /// Filename of the opt-in programmatic stream dial socket inside `<state_dir>/api/`.
@@ -285,12 +285,18 @@ impl ApiDialError {
 }
 
 /// Wire JSON request sent as a single `\n`-terminated UTF-8 line over `dial.sock`.
+///
+/// Exactly one of `service` or `ephemeral_token` MUST be provided (`ephemeral_token` requires
+/// `allow_ephemeral_streams = true` in `developer_api.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiDialRequest {
     pub pen: String,
     pub peer_id: String,
-    pub service: String,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub ephemeral_token: Option<String>,
     #[serde(default)]
     pub allow_relay: bool,
     #[serde(default)]
@@ -304,7 +310,10 @@ struct ApiDialSuccessResponse {
     pen: String,
     group_id: String,
     peer_id: String,
-    service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ephemeral: bool,
     relayed: bool,
 }
 
@@ -317,7 +326,7 @@ struct ApiDialErrorResponse {
     retry_after_ms: Option<u64>,
 }
 
-fn is_lower_hex_64(raw: &str) -> bool {
+pub(crate) fn is_lower_hex_64(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -343,22 +352,56 @@ pub fn validate_api_dial_request(
         .validate()
         .map_err(|_| ApiDialError::bad_request("invalid `peer_id`: invalid Ed25519 public key"))?;
 
-    if validate_stream_service_slug(&req.service).is_err() {
-        return Err(ApiDialError::bad_request(
-            "invalid `service`: expected 3..=32 lowercase ASCII [a-z0-9-] slug",
-        ));
-    }
-
     if !config.is_dial_enabled() {
         return Err(ApiDialError::forbidden(
             "dial.sock is disabled in developer_api.json",
         ));
     }
-    if !config.is_dial_service_allowed(&req.service) {
-        return Err(ApiDialError::forbidden(
-            "service is not permitted by developer_api.json allowed_dial_services",
-        ));
-    }
+
+    let target = match (req.service, req.ephemeral_token) {
+        (Some(service), None) => {
+            if validate_stream_service_slug(&service).is_err() {
+                return Err(ApiDialError::bad_request(
+                    "invalid `service`: expected 3..=32 lowercase ASCII [a-z0-9-] slug",
+                ));
+            }
+            if !config.is_dial_service_allowed(&service) {
+                return Err(ApiDialError::forbidden(
+                    "service is not permitted by developer_api.json allowed_dial_services",
+                ));
+            }
+            ApiDialTarget::Service(service)
+        }
+        (None, Some(raw_token)) => {
+            if !config.is_ephemeral_streams_enabled() {
+                return Err(ApiDialError::forbidden(
+                    "ephemeral streams are disabled in developer_api.json (set allow_ephemeral_streams: true)",
+                ));
+            }
+            if !is_lower_hex_64(&raw_token) {
+                return Err(ApiDialError::bad_request(
+                    "invalid `ephemeral_token`: expected 64 lowercase hex chars",
+                ));
+            }
+            let token = EphemeralStreamToken::from_hex(&raw_token).map_err(|_| {
+                ApiDialError::bad_request(
+                    "invalid `ephemeral_token`: expected 64 lowercase hex chars",
+                )
+            })?;
+            ApiDialTarget::Ephemeral(token)
+        }
+        (Some(_), Some(_)) => {
+            return Err(ApiDialError::bad_request(
+                "dial request must specify exactly one of `service` or `ephemeral_token`, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(ApiDialError::bad_request(
+                "dial request must specify either `service` or `ephemeral_token`",
+            ));
+        }
+    };
+
     if req.allow_relay && !config.allow_dial_relay {
         return Err(ApiDialError::forbidden(
             "relayed dial is not permitted by developer_api.json allow_dial_relay",
@@ -378,7 +421,7 @@ pub fn validate_api_dial_request(
     Ok(ApiDialParams {
         pen: req.pen,
         peer_id,
-        service: req.service,
+        target,
         allow_relay: req.allow_relay,
         timeout: Duration::from_millis(clamped_ms),
     })
@@ -503,7 +546,7 @@ impl Drop for PerPeerStreamPermit {
 
 #[cfg(unix)]
 #[derive(Debug)]
-enum ReadLineError {
+pub(crate) enum ReadLineError {
     Eof,
     UnexpectedEof,
     TooLarge,
@@ -516,7 +559,7 @@ enum ReadLineError {
 /// (NEVER `AsyncBufReadExt::read_line()`, preserving any trailing bytes in `reader.buffer()`
 /// so pre-ack pipelining is detected deterministically).
 #[cfg(unix)]
-async fn read_bounded_dial_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_bounded_dial_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
     timeout: Duration,
@@ -573,7 +616,7 @@ async fn read_bounded_dial_line<R: AsyncBufRead + Unpin>(
 /// bounded unread input briefly so `ECONNRESET` never discards the JSON error before the client
 /// reads it (`DX P0-4`).
 #[cfg(unix)]
-async fn send_dial_error_and_drain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(crate) async fn send_dial_error_and_drain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer: &mut W,
     reader: &mut R,
     err: ApiDialError,
@@ -872,12 +915,14 @@ async fn handle_api_dial_connection(
         return;
     }
 
+    let is_ephemeral = opened.service.is_none();
     let ok_resp = ApiDialSuccessResponse {
         ok: true,
         pen: opened.pen_slug,
         group_id: opened.group_id.to_hex(),
         peer_id: opened.peer_id.to_hex(),
         service: opened.service,
+        ephemeral: is_ephemeral,
         relayed: opened.relayed,
     };
     let mut wire = match serde_json::to_vec(&ok_resp) {
@@ -916,6 +961,7 @@ async fn handle_api_dial_connection(
     let splice_done = CancellationToken::new();
     let peer_cancel = opened.cancel;
     let direct_loss_cancel = opened.direct_loss_cancel;
+    let ephemeral_conn = opened.ephemeral_conn;
     let _stream_guard = opened._guard;
 
     let cancel_bridge = async {
@@ -928,7 +974,7 @@ async fn handle_api_dial_connection(
         }
     };
     let run_splice = async {
-        splice_quic_and_stream(
+        let completed_cleanly = splice_quic_and_stream(
             opened.send,
             opened.recv,
             reader.into_inner(),
@@ -937,6 +983,9 @@ async fn handle_api_dial_connection(
             splice_cancel.clone(),
         )
         .await;
+        if let Some(ref conn) = ephemeral_conn {
+            graceful_ephemeral_drain_and_close(conn, completed_cleanly, &splice_cancel).await;
+        }
         splice_done.cancel();
     };
     tokio::join!(run_splice, cancel_bridge);
@@ -1111,6 +1160,7 @@ mod tests {
             allowed_pens: vec!["lab".to_owned()],
             allowed_dial_services: vec!["ollama".to_owned()],
             allow_dial_relay: false,
+            allow_ephemeral_streams: false,
         };
 
         // Direct request with small timeout_ms clamps up to 500 ms.
@@ -1118,7 +1168,8 @@ mod tests {
             ApiDialRequest {
                 pen: "lab".to_owned(),
                 peer_id: peer.to_hex(),
-                service: "ollama".to_owned(),
+                service: Some("ollama".to_owned()),
+                ephemeral_token: None,
                 allow_relay: false,
                 timeout_ms: Some(10),
             },
@@ -1132,7 +1183,8 @@ mod tests {
             ApiDialRequest {
                 pen: "lab".to_owned(),
                 peer_id: peer.to_hex(),
-                service: "ollama".to_owned(),
+                service: Some("ollama".to_owned()),
+                ephemeral_token: None,
                 allow_relay: false,
                 timeout_ms: Some(999_999),
             },
@@ -1149,7 +1201,8 @@ mod tests {
             ApiDialRequest {
                 pen: "lab".to_owned(),
                 peer_id: peer.to_hex(),
-                service: "ollama".to_owned(),
+                service: Some("ollama".to_owned()),
+                ephemeral_token: None,
                 allow_relay: false,
                 timeout_ms: None,
             },
@@ -1166,7 +1219,8 @@ mod tests {
             ApiDialRequest {
                 pen: "lab".to_owned(),
                 peer_id: peer.to_hex(),
-                service: "whisper".to_owned(),
+                service: Some("whisper".to_owned()),
+                ephemeral_token: None,
                 allow_relay: false,
                 timeout_ms: None,
             },
@@ -1175,12 +1229,74 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_svc.code, ApiDialErrorCode::Forbidden);
 
+        // Ephemeral token rejected fail-closed when allow_ephemeral_streams == false.
+        let tok_hex = "ab".repeat(32);
+        let err_eph_off = validate_api_dial_request(
+            ApiDialRequest {
+                pen: "lab".to_owned(),
+                peer_id: peer.to_hex(),
+                service: None,
+                ephemeral_token: Some(tok_hex.clone()),
+                allow_relay: false,
+                timeout_ms: None,
+            },
+            &cfg,
+        )
+        .unwrap_err();
+        assert_eq!(err_eph_off.code, ApiDialErrorCode::Forbidden);
+
+        // Ephemeral token accepted when allow_ephemeral_streams == true, while service XOR token enforced.
+        let mut eph_cfg = cfg.clone();
+        eph_cfg.allow_ephemeral_streams = true;
+        let ok_eph = validate_api_dial_request(
+            ApiDialRequest {
+                pen: "lab".to_owned(),
+                peer_id: peer.to_hex(),
+                service: None,
+                ephemeral_token: Some(tok_hex.clone()),
+                allow_relay: false,
+                timeout_ms: None,
+            },
+            &eph_cfg,
+        )
+        .unwrap();
+        assert!(matches!(ok_eph.target, ApiDialTarget::Ephemeral(_)));
+
+        let err_both = validate_api_dial_request(
+            ApiDialRequest {
+                pen: "lab".to_owned(),
+                peer_id: peer.to_hex(),
+                service: Some("ollama".to_owned()),
+                ephemeral_token: Some(tok_hex),
+                allow_relay: false,
+                timeout_ms: None,
+            },
+            &eph_cfg,
+        )
+        .unwrap_err();
+        assert_eq!(err_both.code, ApiDialErrorCode::BadRequest);
+
+        let err_neither = validate_api_dial_request(
+            ApiDialRequest {
+                pen: "lab".to_owned(),
+                peer_id: peer.to_hex(),
+                service: None,
+                ephemeral_token: None,
+                allow_relay: false,
+                timeout_ms: None,
+            },
+            &eph_cfg,
+        )
+        .unwrap_err();
+        assert_eq!(err_neither.code, ApiDialErrorCode::BadRequest);
+
         // allow_relay: true with allow_dial_relay: false -> forbidden.
         let err_relay = validate_api_dial_request(
             ApiDialRequest {
                 pen: "lab".to_owned(),
                 peer_id: peer.to_hex(),
-                service: "ollama".to_owned(),
+                service: Some("ollama".to_owned()),
+                ephemeral_token: None,
                 allow_relay: true,
                 timeout_ms: None,
             },
@@ -1196,7 +1312,8 @@ mod tests {
             ApiDialRequest {
                 pen: "lab".to_owned(),
                 peer_id: peer.to_hex(),
-                service: "ollama".to_owned(),
+                service: Some("ollama".to_owned()),
+                ephemeral_token: None,
                 allow_relay: true,
                 timeout_ms: None,
             },
@@ -1250,6 +1367,7 @@ mod tests {
                 allowed_pens: vec!["lab".to_owned()],
                 allowed_dial_services: vec!["ollama".to_owned()],
                 allow_dial_relay: false,
+                allow_ephemeral_streams: false,
             },
             Arc::new(RejectDialer),
             ApiDialServerLimits {

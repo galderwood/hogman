@@ -10,27 +10,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
-use hogman_dag::pobox::DoorKind;
+use hogman_dag::pobox::{DoorKind, POBOX_APP_DM, POBOX_APP_SHOUT};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::client_config::HogmanConfig;
 use crate::daemon::{
-    AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView, AdminPenView, AdminShareView,
-    DaemonEvent, build_admin_dashboard_snapshot,
+    AdminDashboardSnapshot, AdminEnvelopeView, AdminMemberView, AdminPenView, AdminShareView,
+    build_admin_dashboard_snapshot,
 };
-use crate::send::{PendingOfferSummary, TransferIpcStreamEvent};
 use crate::native_host::{check_daemon_socket_status, daemon_snapshot_source};
 use crate::service::{
-    CommandRunner, ServiceEnv, ServiceKind, ServicePlatform, ServiceStatus, SystemCommandRunner,
-    launchd, service_status, systemd,
+    CommandRunner, ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status,
 };
 use crate::client_state::{
-    ClientStore, MAX_OWNER_PASSWORD_BYTES, OwnerUnlockCache, PenLifecycleStatus, SentDmEntry,
-    list_door_index, list_sent_dm_entries, strip_single_trailing_newline,
+    ClientStore, EnvelopeLane, MAX_OWNER_PASSWORD_BYTES, OwnerUnlockCache, PenLifecycleStatus,
+    PoboxEnvelopeStore, SentEnvelopeMeta, list_door_index, strip_single_trailing_newline,
 };
 
 use super::config::Vt100Config;
@@ -308,29 +306,117 @@ pub enum ModalInputInsert {
     SaturatedRepeat,
 }
 
-/// Reusable single-line UTF-8 modal text input enforcing [`MAX_INPUT_BYTES`], single saturation
-/// warning, and fail-closed bracketed paste protection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Reusable single-line UTF-8 modal text input backed by [`Zeroizing<String>`].
+///
+/// Supports both plain text (`masked == false`, bounded to [`MAX_INPUT_BYTES`]) and password entry
+/// (`masked == true`, bounded to [`MAX_OWNER_PASSWORD_BYTES`]):
+/// - Always zeroizes buffer contents on clear and drop.
+/// - When `masked == true`, redacts both contents and length in `Debug`, preserves leading/trailing
+///   spaces verbatim, rejects control characters on paste, and tracks a wrapping `activity_tick`
+///   for fixed-width non-length-leaking UI feedback (`Crypto P2-2`).
+#[derive(Clone)]
 pub struct ModalInput {
-    pub text: String,
+    text: Zeroizing<String>,
     pub cursor: usize,
+    masked: bool,
     cap_warned: bool,
+    activity_tick: u8,
 }
+
+impl Default for ModalInput {
+    fn default() -> Self {
+        Self {
+            text: Zeroizing::new(String::new()),
+            cursor: 0,
+            masked: false,
+            cap_warned: false,
+            activity_tick: 0,
+        }
+    }
+}
+
+impl fmt::Debug for ModalInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.masked {
+            f.debug_struct("ModalInput")
+                .field("text", &"[REDACTED]")
+                .field("non_empty", &!self.text.is_empty())
+                .finish()
+        } else {
+            f.debug_struct("ModalInput")
+                .field("text", &self.text.as_str())
+                .field("cursor", &self.cursor)
+                .finish()
+        }
+    }
+}
+
+impl PartialEq for ModalInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.text.as_str() == other.text.as_str()
+            && self.cursor == other.cursor
+            && self.masked == other.masked
+    }
+}
+
+impl Eq for ModalInput {}
 
 impl ModalInput {
     pub fn new(initial: impl Into<String>) -> Self {
         let text = initial.into();
         let cursor = text.len();
         Self {
-            text,
+            text: Zeroizing::new(text),
             cursor,
+            masked: false,
             cap_warned: false,
+            activity_tick: 0,
         }
     }
 
-    /// Inserts `ch` at `self.cursor` (UTF-8 safe), enforcing [`MAX_INPUT_BYTES`].
+    /// Creates a masked, non-length-leaking secret input backed by [`Zeroizing<String>`].
+    pub fn masked() -> Self {
+        Self {
+            masked: true,
+            ..Self::default()
+        }
+    }
+
+    pub const fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    pub const fn max_bytes(&self) -> usize {
+        if self.masked {
+            MAX_OWNER_PASSWORD_BYTES
+        } else {
+            MAX_INPUT_BYTES
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub const fn activity_tick(&self) -> u8 {
+        self.activity_tick
+    }
+
+    pub fn to_zeroizing(&self) -> Zeroizing<String> {
+        Zeroizing::new((*self.text).clone())
+    }
+
+    /// Inserts `ch` at `self.cursor` (UTF-8 safe), enforcing `self.max_bytes()`.
     pub fn insert_char(&mut self, ch: char) -> ModalInputInsert {
-        if self.text.len().saturating_add(ch.len_utf8()) > MAX_INPUT_BYTES {
+        if self.text.len().saturating_add(ch.len_utf8()) > self.max_bytes() {
             if !self.cap_warned {
                 self.cap_warned = true;
                 return ModalInputInsert::SaturatedFirst;
@@ -341,6 +427,7 @@ impl ModalInput {
         self.text.insert(idx, ch);
         self.cursor = idx + ch.len_utf8();
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
         ModalInputInsert::Inserted
     }
 
@@ -356,6 +443,7 @@ impl ModalInput {
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
     }
 
     /// Deletes the UTF-8 character at `self.cursor`.
@@ -369,6 +457,7 @@ impl ModalInput {
             .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
         self.text.replace_range(self.cursor..next, "");
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
     }
 
     pub fn move_left(&mut self) {
@@ -399,17 +488,40 @@ impl ModalInput {
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
+        self.text.zeroize();
         self.cursor = 0;
         self.cap_warned = false;
+        self.activity_tick = 0;
     }
 
     /// Inserts a bracketed paste fail-closed:
-    /// - Rejects any paste containing `\r` or `\n` (prevents newline injection / auto-submit).
-    /// - Rejects `raw.len() > MAX_INPUT_BYTES` or pre-sanitize overflow BEFORE allocating via
-    ///   [`sanitize_single_line`].
-    /// - Re-checks post-sanitize byte length to block Unicode escape expansion bombs (e.g. U+200B).
+    /// - Masked inputs strip at most ONE trailing `\r?\n` (preserving leading/trailing spaces),
+    ///   reject control characters / multi-line pastes, and enforce [`MAX_OWNER_PASSWORD_BYTES`].
+    /// - Plain inputs reject `\r`/`\n`, sanitize via [`sanitize_single_line`], and enforce
+    ///   [`MAX_INPUT_BYTES`] both before and after sanitization.
     pub fn paste(&mut self, raw: &str) -> Result<(), String> {
+        if self.masked {
+            let stripped = strip_single_trailing_newline(raw);
+            if stripped.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(
+                    "Password paste rejected: control characters or multiple lines are not allowed."
+                        .to_owned(),
+                );
+            }
+            if self.text.len().saturating_add(stripped.len()) > MAX_OWNER_PASSWORD_BYTES {
+                return Err(format!(
+                    "Password paste rejected: exceeds {MAX_OWNER_PASSWORD_BYTES}-byte limit."
+                ));
+            }
+            let idx = self.cursor.min(self.text.len());
+            self.text.insert_str(idx, stripped);
+            self.cursor = idx + stripped.len();
+            self.cap_warned = false;
+            if !stripped.is_empty() {
+                self.activity_tick = self.activity_tick.wrapping_add(1);
+            }
+            return Ok(());
+        }
         if raw.contains('\r') || raw.contains('\n') {
             return Err("Multi-line paste rejected — paste one line at a time.".to_owned());
         }
@@ -482,213 +594,7 @@ impl std::fmt::Debug for ActiveDoorView {
     }
 }
 
-/// Maximum finalized transfer IDs retained in the short-lived dedup ring so a transfer
-/// completed via both `ReceiveAccept` stream and `DaemonEvent::TransferCompleted` never double-toasts.
-const MAX_COMPLETED_TRANSFER_DEDUP: usize = 32;
-
-/// Formats a byte count cleanly for `[SND]` rows, modals, and transfer progress views.
-pub fn format_transfer_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if b < MIB {
-        format!("{:.1} KiB", b / KIB)
-    } else if b < GIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b < TIB {
-        format!("{:.2} GiB", b / GIB)
-    } else {
-        format!("{:.2} TiB", b / TIB)
-    }
-}
-
-/// Formats a sanitized sender/peer display label (`@handle/device`, `@handle`, or `<device>`).
-pub fn format_send_peer_label(handle: &str, device: &str) -> String {
-    let h = sanitize_single_line(handle);
-    let d = sanitize_single_line(device);
-    match (!h.is_empty(), !d.is_empty()) {
-        (true, true) => format!("@{h}/{d}"),
-        (true, false) => format!("@{h}"),
-        (false, true) => d,
-        (false, false) => "unknown".to_owned(),
-    }
-}
-
-/// Derives an uppercase `XXXX-XXXX` short fingerprint from a 64-hex peer pubkey string.
-fn short_fingerprint_from_hex(peer_hex: &str) -> String {
-    let hex_chars: String = peer_hex
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .take(8)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if hex_chars.len() == 8 {
-        format!("{}-{}", &hex_chars[0..4], &hex_chars[4..8])
-    } else if !hex_chars.is_empty() {
-        hex_chars
-    } else {
-        "????-????".to_owned()
-    }
-}
-
-fn format_home_short_dir(path: &Path) -> String {
-    #[cfg(windows)]
-    let home_opt = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    #[cfg(not(windows))]
-    let home_opt = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(home) = home_opt
-        && let Ok(rel) = path.strip_prefix(&home)
-    {
-        if rel.as_os_str().is_empty() {
-            return "~".to_owned();
-        }
-        return format!("~/{}", sanitize_single_line(&rel.display().to_string()));
-    }
-    sanitize_single_line(&path.display().to_string())
-}
-
-/// Resolves the explicit default download destination preview (`~/Downloads/<name>` or collision
-/// preview `~/Downloads/<name> (1)... (existing file kept)`) plus validated `dest_dir` or
-/// confinement error for `ModalState::AcceptIncomingSend`.
-pub fn resolve_send_dest_preview(
-    state_dir: &Path,
-    root_name: &str,
-    kind_str: &str,
-) -> (String, Option<PathBuf>, Option<String>) {
-    let safe_root = sanitize_single_line(root_name);
-    let kind = crate::send::parse_transfer_kind_str(kind_str)
-        .unwrap_or(hogman_net::send::TransferKind::File);
-    let dir_path = match crate::send::resolve_default_receive_dir_path() {
-        Ok(p) => p,
-        Err(err) => {
-            let msg = sanitize_single_line(&err.to_string());
-            return (
-                format!("~/Downloads/{safe_root} (unavailable)"),
-                None,
-                Some(msg),
-            );
-        }
-    };
-    let display_dir = format_home_short_dir(&dir_path);
-    if std::fs::symlink_metadata(&dir_path).is_err() {
-        return (
-            format!("{display_dir}/{safe_root} (unavailable)"),
-            None,
-            Some(format!(
-                "Default download directory {display_dir} does not exist; create it or use CLI --dir."
-            )),
-        );
-    }
-    match crate::send::open_validated_receive_dir(&dir_path, state_dir) {
-        Ok(confined_dir) => {
-            let (candidate, collided) =
-                crate::send::predict_collision_free_name(&confined_dir, root_name, kind);
-            let safe_cand = sanitize_single_line(&candidate);
-            let preview = if collided {
-                let noun = match kind {
-                    hogman_net::send::TransferKind::Folder => "folder",
-                    hogman_net::send::TransferKind::File => "file",
-                };
-                format!("{display_dir}/{safe_cand} (existing {noun} kept)")
-            } else {
-                format!("{display_dir}/{safe_cand}")
-            };
-            (preview, Some(dir_path), None)
-        }
-        Err(err) => {
-            let msg = sanitize_single_line(&err.to_string());
-            (
-                format!("{display_dir}/{safe_root} (unavailable)"),
-                None,
-                Some(msg),
-            )
-        }
-    }
-}
-
-/// Live incoming direct-only P2P file/folder send offer tracked in `TuiState` via `ipc.sock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncomingSendOfferView {
-    pub transfer_id_hex: String,
-    pub short_id: String,
-    pub pen_slug: String,
-    pub group_id_hex: String,
-    pub sender_peer_id: String,
-    pub sender_handle: String,
-    pub sender_device: String,
-    pub sender_fingerprint: String,
-    pub root_name: String,
-    /// `"file" | "folder"`
-    pub kind: String,
-    pub file_count: u32,
-    pub total_bytes: u64,
-    pub dest_preview: String,
-    pub dest_dir: Option<PathBuf>,
-    pub dest_error: Option<String>,
-    pub expires_at_unix: i64,
-}
-
-impl IncomingSendOfferView {
-    pub fn to_pending_request_item(&self) -> PendingRequestItem {
-        PendingRequestItem::IncomingSend {
-            transfer_id_hex: self.transfer_id_hex.clone(),
-            short_id: self.short_id.clone(),
-            pen_slug: self.pen_slug.clone(),
-            group_id_hex: self.group_id_hex.clone(),
-            sender_handle: self.sender_handle.clone(),
-            sender_device: self.sender_device.clone(),
-            sender_fingerprint: self.sender_fingerprint.clone(),
-            root_name: self.root_name.clone(),
-            kind: self.kind.clone(),
-            file_count: self.file_count,
-            total_bytes: self.total_bytes,
-            dest_preview: self.dest_preview.clone(),
-            expires_at_unix: self.expires_at_unix,
-        }
-    }
-}
-
-/// Live progress for an active direct-only P2P file/folder transfer surfaced via `ipc.sock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveTransferView {
-    pub pen_slug: String,
-    pub group_id_hex: String,
-    pub transfer_id_hex: String,
-    pub short_id: String,
-    /// `"inbound" | "outbound"`
-    pub direction: String,
-    pub peer_label: String,
-    pub root_name: String,
-    pub files_done: u32,
-    pub file_count: u32,
-    pub bytes_done: u64,
-    pub total_bytes: u64,
-    pub status_note: Option<String>,
-}
-
-impl ActiveTransferView {
-    /// Returns integer progress percentage in `0..=100`.
-    pub fn percent(&self) -> u8 {
-        if self.total_bytes == 0 {
-            if self.file_count > 0 && self.files_done >= self.file_count {
-                100
-            } else {
-                0
-            }
-        } else {
-            ((self.bytes_done.min(self.total_bytes) as u128 * 100) / self.total_bytes as u128)
-                .min(100) as u8
-        }
-    }
-}
-
-/// One of the pending approval / transfer request types surfaced in `[4] Doors & Requests`.
+/// One of the pending approval request types surfaced in `[4] Doors & Requests`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingRequestItem {
     JoinDrop {
@@ -736,21 +642,6 @@ pub enum PendingRequestItem {
         new_device_name: String,
         fingerprint: String,
     },
-    IncomingSend {
-        transfer_id_hex: String,
-        short_id: String,
-        pen_slug: String,
-        group_id_hex: String,
-        sender_handle: String,
-        sender_device: String,
-        sender_fingerprint: String,
-        root_name: String,
-        kind: String,
-        file_count: u32,
-        total_bytes: u64,
-        dest_preview: String,
-        expires_at_unix: i64,
-    },
 }
 
 impl PendingRequestItem {
@@ -778,9 +669,6 @@ impl PendingRequestItem {
                 ..
             } => format!("req:addownbf:{door_id_hex}:{knock_id}"),
             Self::OwnerDeviceAdd { msg_id_hex, .. } => format!("req:owneradd:{msg_id_hex}"),
-            Self::IncomingSend {
-                transfer_id_hex, ..
-            } => format!("req:send:{transfer_id_hex}"),
         }
     }
 
@@ -791,173 +679,8 @@ impl PendingRequestItem {
             | Self::JoinBackfill { fingerprint, .. }
             | Self::AddOwnDrop { fingerprint, .. }
             | Self::AddOwnBackfill { fingerprint, .. }
-            | Self::OwnerDeviceAdd { fingerprint, .. }
-            | Self::IncomingSend {
-                sender_fingerprint: fingerprint,
-                ..
-            } => fingerprint,
+            | Self::OwnerDeviceAdd { fingerprint, .. } => fingerprint,
         }
-    }
-}
-
-/// Zeroizing single-line secret input used exclusively by [`ModalState::UnlockOwnerVault`].
-///
-/// Always redacts its contents and length in `Debug` output, preserves leading and trailing spaces
-/// verbatim (never `.trim()`), bounds input strictly to [`MAX_OWNER_PASSWORD_BYTES`] without
-/// silent truncation, tracks a wrapping `activity_tick` for fixed-width non-length-leaking UI
-/// feedback, and zeroizes on clear/drop (`Crypto P2-2`).
-#[derive(Clone, Default)]
-pub struct SecretModalInput {
-    text: Zeroizing<String>,
-    pub cursor: usize,
-    cap_warned: bool,
-    activity_tick: u8,
-}
-
-impl fmt::Debug for SecretModalInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecretModalInput")
-            .field("text", &"[REDACTED]")
-            .field("non_empty", &!self.text.is_empty())
-            .finish()
-    }
-}
-
-impl PartialEq for SecretModalInput {
-    fn eq(&self, other: &Self) -> bool {
-        self.text.as_str() == other.text.as_str() && self.cursor == other.cursor
-    }
-}
-
-impl Eq for SecretModalInput {}
-
-impl SecretModalInput {
-    pub fn as_str(&self) -> &str {
-        self.text.as_str()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
-    pub fn activity_tick(&self) -> u8 {
-        self.activity_tick
-    }
-
-    pub fn to_zeroizing(&self) -> Zeroizing<String> {
-        Zeroizing::new((*self.text).clone())
-    }
-
-    pub fn char_len(&self) -> usize {
-        self.text.chars().count()
-    }
-
-    pub fn cursor_char_index(&self) -> usize {
-        let byte_idx = self.cursor.min(self.text.len());
-        self.text[..byte_idx].chars().count()
-    }
-
-    pub fn insert_char(&mut self, ch: char) -> ModalInputInsert {
-        if self.text.len().saturating_add(ch.len_utf8()) > MAX_OWNER_PASSWORD_BYTES {
-            if !self.cap_warned {
-                self.cap_warned = true;
-                return ModalInputInsert::SaturatedFirst;
-            }
-            return ModalInputInsert::SaturatedRepeat;
-        }
-        let idx = self.cursor.min(self.text.len());
-        self.text.insert(idx, ch);
-        self.cursor = idx + ch.len_utf8();
-        self.cap_warned = false;
-        self.activity_tick = self.activity_tick.wrapping_add(1);
-        ModalInputInsert::Inserted
-    }
-
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i);
-        self.text.replace_range(prev..self.cursor, "");
-        self.cursor = prev;
-        self.cap_warned = false;
-        self.activity_tick = self.activity_tick.wrapping_add(1);
-    }
-
-    pub fn delete_char(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        let next = self.text[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
-        self.text.replace_range(self.cursor..next, "");
-        self.cap_warned = false;
-        self.activity_tick = self.activity_tick.wrapping_add(1);
-    }
-
-    pub fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        self.cursor = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i);
-    }
-
-    pub fn move_right(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        self.cursor = self.text[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
-    }
-
-    pub fn move_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_end(&mut self) {
-        self.cursor = self.text.len();
-    }
-
-    pub fn clear(&mut self) {
-        self.text.zeroize();
-        self.cursor = 0;
-        self.cap_warned = false;
-        self.activity_tick = 0;
-    }
-
-    /// Pastes a single password line (stripping at most ONE trailing `\r?\n` without trimming
-    /// spaces), rejecting control characters or oversized payloads fail-closed.
-    pub fn paste(&mut self, raw: &str) -> Result<(), String> {
-        let stripped = strip_single_trailing_newline(raw);
-        if stripped.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(
-                "Password paste rejected: control characters or multiple lines are not allowed."
-                    .to_owned(),
-            );
-        }
-        if self.text.len().saturating_add(stripped.len()) > MAX_OWNER_PASSWORD_BYTES {
-            return Err(format!(
-                "Password paste rejected: exceeds {MAX_OWNER_PASSWORD_BYTES}-byte limit."
-            ));
-        }
-        let idx = self.cursor.min(self.text.len());
-        self.text.insert_str(idx, stripped);
-        self.cursor = idx + stripped.len();
-        self.cap_warned = false;
-        if !stripped.is_empty() {
-            self.activity_tick = self.activity_tick.wrapping_add(1);
-        }
-        Ok(())
     }
 }
 
@@ -1006,7 +729,6 @@ pub enum DoorPanelRow {
     PersistedDoor(PersistedDoorBanner),
     NoDoor,
     Request(PendingRequestItem),
-    ActiveTransfer(ActiveTransferView),
 }
 
 impl DoorPanelRow {
@@ -1016,7 +738,6 @@ impl DoorPanelRow {
             Self::PersistedDoor(d) => format!("door:{}", d.door_id_hex),
             Self::NoDoor => "door:none".to_owned(),
             Self::Request(r) => r.key(),
-            Self::ActiveTransfer(x) => format!("xfr:{}", x.transfer_id_hex),
         }
     }
 }
@@ -1070,23 +791,13 @@ impl DoorTtlPreset {
 pub enum NewShareField {
     Slug,
     Target,
-    DisplayName,
 }
 
 impl NewShareField {
-    pub const fn next(self) -> Self {
+    pub const fn toggle(self) -> Self {
         match self {
             Self::Slug => Self::Target,
-            Self::Target => Self::DisplayName,
-            Self::DisplayName => Self::Slug,
-        }
-    }
-
-    pub const fn prev(self) -> Self {
-        match self {
-            Self::Slug => Self::DisplayName,
             Self::Target => Self::Slug,
-            Self::DisplayName => Self::Target,
         }
     }
 }
@@ -1224,7 +935,6 @@ pub enum ModalState {
         active_field: NewShareField,
         slug: ModalInput,
         target: ModalInput,
-        display_name: ModalInput,
         error: Option<String>,
     },
     RemoveShare {
@@ -1247,29 +957,9 @@ pub enum ModalState {
     UnlockOwnerVault {
         pen_slug: String,
         group_id_hex: String,
-        input: SecretModalInput,
+        input: ModalInput,
         error: Option<String>,
         has_pending_action: bool,
-    },
-    /// Strictly zero-text-input confirmation modal for incoming direct-only P2P file/folder
-    /// sends (`hogman send` / `hogman receive`, `#6178`).
-    AcceptIncomingSend {
-        pen_slug: String,
-        group_id_hex: String,
-        transfer_id_hex: String,
-        short_id: String,
-        sender_handle: String,
-        sender_device: String,
-        sender_fingerprint: String,
-        root_name: String,
-        kind: String,
-        file_count: u32,
-        total_bytes: u64,
-        dest_preview: String,
-        dest_dir: Option<PathBuf>,
-        dest_error: Option<String>,
-        expires_at_unix: i64,
-        error: Option<String>,
     },
     Help,
 }
@@ -1288,12 +978,10 @@ impl ModalState {
                 | Self::KickDevice { .. }
                 | Self::KickMember { .. }
                 | Self::RemoveShare { .. }
-                | Self::AcceptIncomingSend { .. }
         )
     }
 
-    /// Returns a mutable reference to the currently focused [`ModalInput`], if this modal accepts
-    /// free-text typing.
+    /// Returns a mutable reference to the currently focused [`ModalInput`] (plain or masked).
     pub fn active_input_mut(&mut self) -> Option<&mut ModalInput> {
         match self {
             Self::ApproveKnock { input, .. }
@@ -1303,17 +991,16 @@ impl ModalState {
             | Self::ApproveOwnDeviceBackfill { input, .. }
             | Self::KickDevice { input, .. }
             | Self::KickMember { input, .. }
-            | Self::RemoveShare { input, .. } => Some(input),
+            | Self::RemoveShare { input, .. }
+            | Self::UnlockOwnerVault { input, .. } => Some(input),
             Self::NewShare {
                 active_field,
                 slug,
                 target,
-                display_name,
                 ..
             } => Some(match active_field {
                 NewShareField::Slug => slug,
                 NewShareField::Target => target,
-                NewShareField::DisplayName => display_name,
             }),
             Self::ComposeMessage {
                 mode,
@@ -1328,17 +1015,7 @@ impl ModalState {
             Self::OpenDoorConfig { .. }
             | Self::OpenDoorAlreadyExists { .. }
             | Self::OpenDoorLive { .. }
-            | Self::UnlockOwnerVault { .. }
-            | Self::AcceptIncomingSend { .. }
             | Self::Help => None,
-        }
-    }
-
-    /// Returns a mutable reference to the masked [`SecretModalInput`] when the unlock modal is active.
-    pub fn active_secret_input_mut(&mut self) -> Option<&mut SecretModalInput> {
-        match self {
-            Self::UnlockOwnerVault { input, .. } => Some(input),
-            _ => None,
         }
     }
 
@@ -1356,8 +1033,7 @@ impl ModalState {
             | Self::NewShare { error, .. }
             | Self::RemoveShare { error, .. }
             | Self::ComposeMessage { error, .. }
-            | Self::UnlockOwnerVault { error, .. }
-            | Self::AcceptIncomingSend { error, .. } => *error = err,
+            | Self::UnlockOwnerVault { error, .. } => *error = err,
             Self::OpenDoorAlreadyExists { .. } | Self::OpenDoorLive { .. } | Self::Help => {}
         }
     }
@@ -1367,10 +1043,6 @@ impl ModalState {
 #[derive(Debug, Clone, Default)]
 pub struct ServiceHealthSummary {
     pub daemon: Option<ServiceStatus>,
-    /// Populated ONLY when a retired legacy per-user `ServiceKind::Hostd` unit is still
-    /// installed or running (matching `hogman doctor` semantics; `None` on normal unified-daemon
-    /// workstations).
-    pub legacy_hostd: Option<ServiceStatus>,
 }
 
 /// Locally tracked unexpired PO Box door for a pen (read from `pobox_doors.json` without
@@ -1390,8 +1062,8 @@ pub struct TuiSnapshot {
     pub services: ServiceHealthSummary,
     /// Unexpired locally tracked PO Box doors keyed by pen slug.
     pub open_doors_by_pen: BTreeMap<String, PersistedDoorBanner>,
-    /// Locally persisted sent DM echo entries keyed by pen slug (`sent_dms.json`).
-    pub sent_dms_by_pen: BTreeMap<String, Vec<SentDmEntry>>,
+    /// Locally persisted sent DM echo entries keyed by pen slug (`sent_envelopes.json`).
+    pub sent_dms_by_pen: BTreeMap<String, Vec<SentEnvelopeMeta>>,
     /// Fatal local state load error (e.g. corrupt/incompatible `client_state.json`), surfaced
     /// prominently in the TUI instead of falling back to `(no pen)`.
     pub state_error: Option<String>,
@@ -1422,11 +1094,6 @@ pub struct TuiState {
     pub unread_activity_warn: bool,
     pending_bell: bool,
     pub pending_approvals: BTreeMap<String, PenPendingApprovals>,
-    /// Live incoming direct-only P2P send offers synced from `hogman daemon` over `ipc.sock`.
-    pub incoming_send_offers: Vec<IncomingSendOfferView>,
-    /// Active in-progress P2P file/folder transfers tracked via `ipc.sock`.
-    pub active_transfers: Vec<ActiveTransferView>,
-    completed_transfer_ids: VecDeque<String>,
     pub log_lines: Vec<LogLine>,
     pub toast: Option<(LogLevel, String, Instant)>,
     pub modal: Option<ModalState>,
@@ -1450,7 +1117,7 @@ impl TuiState {
 
     /// Creates a new [`TuiState`] initialized from `snapshot`, optional explicit pen slug, and
     /// validated [`Vt100Config`] preferences (`default_panel`, `default_tab`,
-    /// `show_agent_results`, `bell_on_message`, `muted_pens`, etc.).
+    /// `show_app_envelopes`, `bell_on_message`, `muted_pens`, etc.).
     pub fn new_with_config(
         requested_pen: Option<String>,
         snapshot: TuiSnapshot,
@@ -1462,7 +1129,7 @@ impl TuiState {
         for pen in &snapshot.dashboard.pens {
             seen_message_counts.insert(
                 pen.pen_slug.clone(),
-                pen_total_message_items(pen, config.show_agent_results),
+                pen_total_message_items(pen, config.show_app_envelopes),
             );
             seen_shout_counts.insert(pen.pen_slug.clone(), pen_total_shouts(pen));
         }
@@ -1492,9 +1159,6 @@ impl TuiState {
             unread_activity_warn: false,
             pending_bell: false,
             pending_approvals: BTreeMap::new(),
-            incoming_send_offers: Vec::new(),
-            active_transfers: Vec::new(),
-            completed_transfer_ids: VecDeque::new(),
             log_lines: Vec::new(),
             toast: None,
             modal: None,
@@ -1623,7 +1287,7 @@ impl TuiState {
     /// unread message/shout arrivals without prematurely clearing unseen pens, logging newly
     /// surfaced state errors/warnings once per transition, and reconciling all 4 panel cursors.
     pub fn apply_snapshot(&mut self, snapshot: TuiSnapshot) {
-        let show_agent_results = self.config.show_agent_results;
+        let show_app_envelopes = self.config.show_app_envelopes;
         let prev_state_error = self.snapshot.state_error.clone();
         let prev_warnings = self.snapshot.snapshot_warnings.clone();
         let prev_shout_totals: BTreeMap<String, usize> = self
@@ -1633,7 +1297,7 @@ impl TuiState {
             .iter()
             .map(|p| (p.pen_slug.clone(), pen_total_shouts(p)))
             .collect();
-        let prev_bell_state: BTreeMap<String, (usize, HashSet<(u8, String)>)> = self
+        let prev_bell_state: BTreeMap<String, (usize, HashSet<(String, String)>)> = self
             .snapshot
             .dashboard
             .pens
@@ -1642,8 +1306,8 @@ impl TuiState {
                 (
                     p.pen_slug.clone(),
                     (
-                        pen_total_message_items(p, show_agent_results),
-                        pen_message_item_ids(p, show_agent_results),
+                        pen_total_message_items(p, show_app_envelopes),
+                        pen_message_item_ids(p, show_app_envelopes),
                     ),
                 )
             })
@@ -1654,12 +1318,12 @@ impl TuiState {
         // Track unread message & shout counts per pen. Only mark a pen's messages as seen when
         // the operator is actively viewing `RightTab::Messages` on that pen and not paused.
         for pen in &snapshot.dashboard.pens {
-            let new_total = pen_total_message_items(pen, show_agent_results);
+            let new_total = pen_total_message_items(pen, show_app_envelopes);
             let new_shouts = pen_total_shouts(pen);
             let has_new_bell_item = match prev_bell_state.get(&pen.pen_slug) {
                 Some((prev_total, prev_ids)) => {
                     new_total > *prev_total
-                        || pen_message_item_ids(pen, show_agent_results)
+                        || pen_message_item_ids(pen, show_app_envelopes)
                             .iter()
                             .any(|id| !prev_ids.contains(id))
                 }
@@ -1692,14 +1356,15 @@ impl TuiState {
                 let prev_shouts = prev_shout_totals.get(&pen.pen_slug).copied().unwrap_or(0);
                 if new_shouts > prev_shouts
                     && let Some(latest_shout) = pen
-                        .inbox_messages
+                        .pobox_envelopes
                         .iter()
                         .rev()
-                        .find(|m| is_shout_message(m))
+                        .find(|e| is_human_shout(e))
                 {
                     let sender = sanitize_single_line(&latest_shout.sender_handle);
                     let pen_clean = sanitize_single_line(&pen.pen_slug);
-                    let body_clean = sanitize_single_line(&latest_shout.body_text);
+                    let body_clean =
+                        sanitize_single_line(latest_shout.body_text.as_deref().unwrap_or(""));
                     let snippet = if body_clean.chars().count() > 48 {
                         let mut s: String = body_clean.chars().take(47).collect();
                         s.push('…');
@@ -1721,10 +1386,6 @@ impl TuiState {
             .collect();
         self.pending_approvals
             .retain(|slug, _| live_slugs.contains(slug.as_str()));
-        self.incoming_send_offers
-            .retain(|offer| live_slugs.contains(offer.pen_slug.as_str()));
-        self.active_transfers
-            .retain(|xfr| live_slugs.contains(xfr.pen_slug.as_str()));
         self.seen_message_counts
             .retain(|slug, _| live_slugs.contains(slug.as_str()));
         self.seen_shout_counts
@@ -1740,26 +1401,6 @@ impl TuiState {
         }
 
         self.snapshot = snapshot;
-        // Backfill sender handle/device/fingerprint on any live incoming send offer whose member
-        // profile was not yet hydrated when the offer event arrived.
-        for offer in &mut self.incoming_send_offers {
-            if offer.sender_handle.is_empty()
-                && let Some(pen) = self
-                    .snapshot
-                    .dashboard
-                    .pens
-                    .iter()
-                    .find(|p| p.pen_slug == offer.pen_slug || p.group_id_hex == offer.group_id_hex)
-                && let Some(member) = pen
-                    .members
-                    .iter()
-                    .find(|m| m.device_pubkey_hex.eq_ignore_ascii_case(&offer.sender_peer_id))
-            {
-                offer.sender_handle = member.handle.clone();
-                offer.sender_device = member.device_name.clone();
-                offer.sender_fingerprint = member.fingerprint.clone();
-            }
-        }
         let live_member_handles: HashSet<String> = self
             .member_groups()
             .into_iter()
@@ -1787,8 +1428,8 @@ impl TuiState {
         self.sync_all_panel_selections();
     }
 
-    /// Returns the number of unread received messages/secrets (and agents when
-    /// `show_agent_results` is enabled) for `pen_slug` (never counting locally sent DMs as unread).
+    /// Returns the number of unread received human messages (and custom app envelopes when
+    /// `show_app_envelopes` is enabled) for `pen_slug` (never counting locally sent DMs as unread).
     pub fn unread_messages_for_pen(&self, pen_slug: &str) -> usize {
         let Some(pen) = self
             .snapshot
@@ -1799,7 +1440,7 @@ impl TuiState {
         else {
             return 0;
         };
-        let total = pen_total_message_items(pen, self.config.show_agent_results);
+        let total = pen_total_message_items(pen, self.config.show_app_envelopes);
         let seen = self
             .seen_message_counts
             .get(pen_slug)
@@ -1849,10 +1490,10 @@ impl TuiState {
     /// Marks all currently loaded messages and shouts on the active pen as seen.
     fn mark_active_pen_messages_seen(&mut self) {
         self.unread_messages = 0;
-        let show_agent_results = self.config.show_agent_results;
+        let show_app_envelopes = self.config.show_app_envelopes;
         if let Some(pen) = self.active_pen_view() {
             let slug = pen.pen_slug.clone();
-            let total = pen_total_message_items(pen, show_agent_results);
+            let total = pen_total_message_items(pen, show_app_envelopes);
             let shouts = pen_total_shouts(pen);
             self.seen_message_counts.insert(slug.clone(), total);
             self.seen_shout_counts.insert(slug, shouts);
@@ -2071,706 +1712,10 @@ impl TuiState {
                 PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. } => {
                     msg_id_hex != knock_or_msg_id
                 }
-                PendingRequestItem::IncomingSend {
-                    transfer_id_hex, ..
-                } => transfer_id_hex != knock_or_msg_id,
             });
         }
         let door_keys = self.door_panel_keys();
         self.panel_lists[FocusPanel::DoorsRequests.index()].sync_keys(&door_keys);
-    }
-
-    /// Looks up a live pending incoming send offer by exact `transfer_id_hex`.
-    pub fn incoming_send_offer_by_id(&self, transfer_id_hex: &str) -> Option<&IncomingSendOfferView> {
-        self.incoming_send_offers
-            .iter()
-            .find(|o| o.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex))
-    }
-
-    /// Returns all active transfers currently associated with `pen_slug`.
-    pub fn active_transfers_for_pen(&self, pen_slug: &str) -> Vec<&ActiveTransferView> {
-        self.active_transfers
-            .iter()
-            .filter(|x| x.pen_slug == pen_slug)
-            .collect()
-    }
-
-    fn resolve_peer_display(
-        &self,
-        pen_slug: &str,
-        group_id_hex: &str,
-        peer_pubkey_hex: &str,
-    ) -> (String, String, String) {
-        if let Some(pen) = self
-            .snapshot
-            .dashboard
-            .pens
-            .iter()
-            .find(|p| p.pen_slug == pen_slug || p.group_id_hex.eq_ignore_ascii_case(group_id_hex))
-            && let Some(m) = pen
-                .members
-                .iter()
-                .find(|m| m.device_pubkey_hex.eq_ignore_ascii_case(peer_pubkey_hex))
-        {
-            return (
-                m.handle.clone(),
-                m.device_name.clone(),
-                m.fingerprint.clone(),
-            );
-        }
-        let fp = short_fingerprint_from_hex(peer_pubkey_hex);
-        let fallback_dev: String = sanitize_single_line(peer_pubkey_hex)
-            .chars()
-            .take(12)
-            .collect();
-        (String::new(), fallback_dev, fp)
-    }
-
-    fn record_finalized_transfer(&mut self, transfer_id_hex: &str) -> bool {
-        if self
-            .completed_transfer_ids
-            .iter()
-            .any(|id| id.eq_ignore_ascii_case(transfer_id_hex))
-        {
-            return false;
-        }
-        self.completed_transfer_ids
-            .push_back(transfer_id_hex.to_ascii_lowercase());
-        while self.completed_transfer_ids.len() > MAX_COMPLETED_TRANSFER_DEDUP {
-            self.completed_transfer_ids.pop_front();
-        }
-        true
-    }
-
-    fn close_send_modal_if_matching(&mut self, transfer_id_hex: &str) {
-        if matches!(
-            self.modal.as_ref(),
-            Some(ModalState::AcceptIncomingSend {
-                transfer_id_hex: mid,
-                ..
-            }) if mid.eq_ignore_ascii_case(transfer_id_hex)
-        ) {
-            self.close_modal();
-        }
-    }
-
-    /// Synchronizes live pending incoming send offers fetched via `ReceiveList` over `ipc.sock`.
-    pub fn sync_incoming_send_offers_with<F>(
-        &mut self,
-        offers: Vec<PendingOfferSummary>,
-        ring_on_new: bool,
-        dest_resolver: F,
-        now: Instant,
-    ) where
-        F: Fn(&str, &str) -> (String, Option<PathBuf>, Option<String>),
-    {
-        let prev_ids: HashSet<String> = self
-            .incoming_send_offers
-            .iter()
-            .map(|o| o.transfer_id_hex.to_ascii_lowercase())
-            .collect();
-        let mut next = Vec::with_capacity(offers.len());
-        let mut new_bell_pens: Vec<String> = Vec::new();
-        for summary in offers {
-            let tid_norm = summary.transfer_id.to_ascii_lowercase();
-            // Do not re-add an offer whose acceptance is already actively transferring.
-            if self
-                .active_transfers
-                .iter()
-                .any(|x| x.transfer_id_hex.eq_ignore_ascii_case(&tid_norm))
-            {
-                continue;
-            }
-            let (fallback_h, fallback_d, fallback_fp) = self.resolve_peer_display(
-                &summary.pen_slug,
-                &summary.group_id,
-                &summary.sender_peer_id,
-            );
-            let sender_handle = summary.sender_handle.unwrap_or(fallback_h);
-            let sender_device = summary.sender_device_name.unwrap_or(fallback_d);
-            let sender_fingerprint = if summary.sender_fingerprint.is_empty() {
-                fallback_fp
-            } else {
-                summary.sender_fingerprint
-            };
-            let short_id: String = summary.transfer_id.chars().take(8).collect();
-            let (dest_preview, dest_dir, dest_error) =
-                dest_resolver(&summary.root_name, &summary.kind);
-            if ring_on_new && !prev_ids.contains(&tid_norm) {
-                new_bell_pens.push(summary.pen_slug.clone());
-                let peer_lbl = format_send_peer_label(&sender_handle, &sender_device);
-                let safe_root = sanitize_single_line(&summary.root_name);
-                let size_str = format_transfer_bytes(summary.total_bytes);
-                self.push_log(
-                    LogLevel::Warn,
-                    format!(
-                        "Incoming send [{short_id}] on '{}' from {peer_lbl} · {safe_root} ({size_str}) — review in [4] Doors & Requests.",
-                        sanitize_single_line(&summary.pen_slug),
-                    ),
-                );
-                self.set_toast(
-                    LogLevel::Warn,
-                    format!("Incoming send from {peer_lbl}: {safe_root} — review in [4]"),
-                    now,
-                );
-            }
-            next.push(IncomingSendOfferView {
-                transfer_id_hex: summary.transfer_id,
-                short_id,
-                pen_slug: summary.pen_slug,
-                group_id_hex: summary.group_id,
-                sender_peer_id: summary.sender_peer_id,
-                sender_handle,
-                sender_device,
-                sender_fingerprint,
-                root_name: summary.root_name,
-                kind: summary.kind,
-                file_count: summary.file_count,
-                total_bytes: summary.total_bytes,
-                dest_preview,
-                dest_dir,
-                dest_error,
-                expires_at_unix: summary.expires_at_unix,
-            });
-        }
-        let live_ids: HashSet<String> = next
-            .iter()
-            .map(|o| o.transfer_id_hex.to_ascii_lowercase())
-            .collect();
-        if let Some(ModalState::AcceptIncomingSend {
-            transfer_id_hex, ..
-        }) = self.modal.as_ref()
-            && !live_ids.contains(&transfer_id_hex.to_ascii_lowercase())
-        {
-            self.close_modal();
-        }
-        self.incoming_send_offers = next;
-        for pen_slug in new_bell_pens {
-            self.trigger_bell_for_pen(&pen_slug);
-        }
-        self.sync_all_panel_selections();
-    }
-
-    /// Processes a host-only `DaemonEvent::Transfer*` event from `ipc.sock`, updating pending
-    /// `[SND]` offers, live transfer progress, logs/toasts, and terminal bell cleanly.
-    pub fn apply_daemon_transfer_event(
-        &mut self,
-        event: DaemonEvent,
-        state_dir: &Path,
-        now: Instant,
-    ) {
-        self.apply_daemon_transfer_event_with(
-            event,
-            |root_name, kind| resolve_send_dest_preview(state_dir, root_name, kind),
-            now,
-        );
-    }
-
-    /// Testable variant of [`Self::apply_daemon_transfer_event`] accepting an explicit destination
-    /// resolver closure.
-    pub fn apply_daemon_transfer_event_with<F>(
-        &mut self,
-        event: DaemonEvent,
-        dest_resolver: F,
-        now: Instant,
-    ) where
-        F: Fn(&str, &str) -> (String, Option<PathBuf>, Option<String>),
-    {
-        match event {
-            DaemonEvent::TransferOfferReceived {
-                pen,
-                group_id,
-                transfer_id,
-                sender_peer_id,
-                kind,
-                root_name,
-                file_count,
-                total_bytes,
-                expires_at_unix,
-            } => {
-                let (sender_handle, sender_device, sender_fingerprint) =
-                    self.resolve_peer_display(&pen, &group_id, &sender_peer_id);
-                let short_id: String = transfer_id.chars().take(8).collect();
-                let (dest_preview, dest_dir, dest_error) = dest_resolver(&root_name, &kind);
-                let is_new = !self
-                    .incoming_send_offers
-                    .iter()
-                    .any(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
-                let offer = IncomingSendOfferView {
-                    transfer_id_hex: transfer_id.clone(),
-                    short_id: short_id.clone(),
-                    pen_slug: pen.clone(),
-                    group_id_hex: group_id,
-                    sender_peer_id,
-                    sender_handle: sender_handle.clone(),
-                    sender_device: sender_device.clone(),
-                    sender_fingerprint,
-                    root_name: root_name.clone(),
-                    kind,
-                    file_count,
-                    total_bytes,
-                    dest_preview,
-                    dest_dir,
-                    dest_error,
-                    expires_at_unix,
-                };
-                if let Some(slot) = self
-                    .incoming_send_offers
-                    .iter_mut()
-                    .find(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                {
-                    *slot = offer;
-                } else {
-                    self.incoming_send_offers.push(offer);
-                }
-                if is_new {
-                    let peer_lbl = format_send_peer_label(&sender_handle, &sender_device);
-                    let safe_root = sanitize_single_line(&root_name);
-                    let size_str = format_transfer_bytes(total_bytes);
-                    self.push_log(
-                        LogLevel::Warn,
-                        format!(
-                            "Incoming send [{short_id}] on '{}' from {peer_lbl} · {safe_root} ({size_str}) — review in [4] Doors & Requests.",
-                            sanitize_single_line(&pen),
-                        ),
-                    );
-                    self.set_toast(
-                        LogLevel::Warn,
-                        format!("Incoming send from {peer_lbl}: {safe_root} — review in [4]"),
-                        now,
-                    );
-                    self.trigger_bell_for_pen(&pen);
-                }
-                self.sync_all_panel_selections();
-            }
-            DaemonEvent::TransferProgress {
-                pen,
-                group_id,
-                transfer_id,
-                direction,
-                files_done,
-                file_count,
-                bytes_done,
-                total_bytes,
-            } => {
-                // Moving into active transfer: remove from pending offers if still present.
-                let removed_offer = self
-                    .incoming_send_offers
-                    .iter()
-                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.incoming_send_offers.remove(idx));
-                self.close_send_modal_if_matching(&transfer_id);
-
-                if let Some(existing) = self
-                    .active_transfers
-                    .iter_mut()
-                    .find(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                {
-                    existing.files_done = files_done;
-                    existing.file_count = file_count.max(existing.file_count);
-                    existing.bytes_done = bytes_done;
-                    existing.total_bytes = total_bytes.max(existing.total_bytes);
-                    existing.status_note = None;
-                } else {
-                    let short_id: String = transfer_id.chars().take(8).collect();
-                    let (peer_label, root_name) = match removed_offer {
-                        Some(o) => (
-                            format_send_peer_label(&o.sender_handle, &o.sender_device),
-                            o.root_name,
-                        ),
-                        None => (direction.clone(), format!("transfer {short_id}")),
-                    };
-                    self.active_transfers.push(ActiveTransferView {
-                        pen_slug: pen,
-                        group_id_hex: group_id,
-                        transfer_id_hex: transfer_id,
-                        short_id,
-                        direction,
-                        peer_label,
-                        root_name,
-                        files_done,
-                        file_count,
-                        bytes_done,
-                        total_bytes,
-                        status_note: None,
-                    });
-                }
-                self.sync_all_panel_selections();
-            }
-            DaemonEvent::TransferCompleted {
-                pen: _,
-                group_id: _,
-                transfer_id,
-                direction: _,
-                files_verified,
-                bytes_verified,
-            } => {
-                let removed_offer = self
-                    .incoming_send_offers
-                    .iter()
-                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.incoming_send_offers.remove(idx));
-                let removed_active = self
-                    .active_transfers
-                    .iter()
-                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.active_transfers.remove(idx));
-                self.close_send_modal_if_matching(&transfer_id);
-
-                if self.record_finalized_transfer(&transfer_id) {
-                    let short_id: String = transfer_id.chars().take(8).collect();
-                    let name = removed_active
-                        .as_ref()
-                        .map(|x| x.root_name.as_str())
-                        .or_else(|| removed_offer.as_ref().map(|o| o.root_name.as_str()))
-                        .unwrap_or(&short_id);
-                    let msg = format!(
-                        "Transfer [{short_id}] completed: {} ({files_verified} file(s), {} verified).",
-                        sanitize_single_line(name),
-                        format_transfer_bytes(bytes_verified),
-                    );
-                    self.push_log(LogLevel::Ok, &msg);
-                    self.set_toast(LogLevel::Ok, msg, now);
-                }
-                self.sync_all_panel_selections();
-            }
-            DaemonEvent::TransferFailed {
-                pen: _,
-                group_id: _,
-                transfer_id,
-                direction: _,
-                reason,
-            } => {
-                let removed_offer = self
-                    .incoming_send_offers
-                    .iter()
-                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.incoming_send_offers.remove(idx));
-                let removed_active = self
-                    .active_transfers
-                    .iter()
-                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.active_transfers.remove(idx));
-                self.close_send_modal_if_matching(&transfer_id);
-
-                if self.record_finalized_transfer(&transfer_id) {
-                    let short_id: String = transfer_id.chars().take(8).collect();
-                    let name = removed_active
-                        .as_ref()
-                        .map(|x| x.root_name.as_str())
-                        .or_else(|| removed_offer.as_ref().map(|o| o.root_name.as_str()))
-                        .unwrap_or(&short_id);
-                    let msg = format!(
-                        "Transfer [{short_id}] failed for {}: {}",
-                        sanitize_single_line(name),
-                        sanitize_single_line(&reason),
-                    );
-                    self.push_log(LogLevel::Error, &msg);
-                    self.set_toast(LogLevel::Error, msg, now);
-                }
-                self.sync_all_panel_selections();
-            }
-            DaemonEvent::TransferDeclined {
-                pen: _,
-                group_id: _,
-                transfer_id,
-                direction: _,
-                reason,
-            } => {
-                let removed_offer = self
-                    .incoming_send_offers
-                    .iter()
-                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.incoming_send_offers.remove(idx));
-                self.active_transfers
-                    .retain(|x| !x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
-                self.close_send_modal_if_matching(&transfer_id);
-
-                if self.record_finalized_transfer(&transfer_id) {
-                    let short_id: String = transfer_id.chars().take(8).collect();
-                    let name = removed_offer
-                        .as_ref()
-                        .map(|o| o.root_name.as_str())
-                        .unwrap_or(&short_id);
-                    let safe_reason = sanitize_single_line(&reason);
-                    let msg = if safe_reason == "expired" {
-                        format!(
-                            "Incoming send [{short_id}] ({}) expired.",
-                            sanitize_single_line(name),
-                        )
-                    } else {
-                        format!(
-                            "Incoming send [{short_id}] ({}) declined ({safe_reason}).",
-                            sanitize_single_line(name),
-                        )
-                    };
-                    self.push_log(LogLevel::Warn, &msg);
-                    self.set_toast(LogLevel::Warn, msg, now);
-                }
-                self.sync_all_panel_selections();
-            }
-            _ => {}
-        }
-    }
-
-    /// Transitions a pending incoming offer into `active_transfers` immediately when the operator
-    /// confirms acceptance in `ModalState::AcceptIncomingSend`.
-    pub fn begin_accepting_incoming_send(
-        &mut self,
-        pen_slug: &str,
-        group_id_hex: &str,
-        transfer_id_hex: &str,
-        root_name: &str,
-        peer_label: &str,
-        now: Instant,
-    ) {
-        let removed_offer = self
-            .incoming_send_offers
-            .iter()
-            .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex))
-            .map(|idx| self.incoming_send_offers.remove(idx));
-        let short_id: String = transfer_id_hex.chars().take(8).collect();
-        let (file_count, total_bytes) = removed_offer
-            .as_ref()
-            .map_or((1, 0), |o| (o.file_count, o.total_bytes));
-        if !self
-            .active_transfers
-            .iter()
-            .any(|x| x.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex))
-        {
-            self.active_transfers.push(ActiveTransferView {
-                pen_slug: pen_slug.to_owned(),
-                group_id_hex: group_id_hex.to_owned(),
-                transfer_id_hex: transfer_id_hex.to_owned(),
-                short_id: short_id.clone(),
-                direction: "inbound".to_owned(),
-                peer_label: peer_label.to_owned(),
-                root_name: root_name.to_owned(),
-                files_done: 0,
-                file_count,
-                bytes_done: 0,
-                total_bytes,
-                status_note: Some("Accepting transfer…".to_owned()),
-            });
-        }
-        let msg = format!(
-            "Accepted incoming send [{short_id}] ({}) — receiving…",
-            sanitize_single_line(root_name),
-        );
-        self.push_log(LogLevel::Info, &msg);
-        self.set_toast(LogLevel::Info, msg, now);
-        self.sync_all_panel_selections();
-    }
-
-    /// Applies an event streamed directly from an operator-initiated `ReceiveAccept` IPC stream
-    /// (carrying final `saved_path` and `collided` metadata omitted from the broadcast event bus).
-    pub fn apply_transfer_ipc_stream_event(
-        &mut self,
-        pen_slug: &str,
-        group_id_hex: &str,
-        transfer_id_hex: &str,
-        event: TransferIpcStreamEvent,
-        now: Instant,
-    ) {
-        match event {
-            TransferIpcStreamEvent::Progress {
-                transfer_id,
-                files_done,
-                file_count,
-                bytes_done,
-                total_bytes,
-            } => {
-                self.apply_daemon_transfer_event_with(
-                    DaemonEvent::TransferProgress {
-                        pen: pen_slug.to_owned(),
-                        group_id: group_id_hex.to_owned(),
-                        transfer_id,
-                        direction: "inbound".to_owned(),
-                        files_done,
-                        file_count,
-                        bytes_done,
-                        total_bytes,
-                    },
-                    |r, _| (sanitize_single_line(r), None, None),
-                    now,
-                );
-            }
-            TransferIpcStreamEvent::Completed {
-                transfer_id,
-                files_verified,
-                bytes_verified,
-                saved_path,
-                collided,
-            } => {
-                let removed_active = self
-                    .active_transfers
-                    .iter()
-                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.active_transfers.remove(idx));
-                self.incoming_send_offers
-                    .retain(|o| !o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
-                self.close_send_modal_if_matching(&transfer_id);
-
-                if self.record_finalized_transfer(&transfer_id) {
-                    let short_id: String = transfer_id.chars().take(8).collect();
-                    let name = removed_active
-                        .as_ref()
-                        .map(|x| x.root_name.as_str())
-                        .unwrap_or(&short_id);
-                    let dest_suffix = match saved_path {
-                        Some(p) => {
-                            let p_disp = format_home_short_dir(&p);
-                            let col_note = if collided {
-                                " (existing kept)"
-                            } else {
-                                ""
-                            };
-                            format!(" -> {p_disp}{col_note}")
-                        }
-                        None => String::new(),
-                    };
-                    let msg = format!(
-                        "Saved [{short_id}] {} ({files_verified} file(s), {}){dest_suffix}",
-                        sanitize_single_line(name),
-                        format_transfer_bytes(bytes_verified),
-                    );
-                    self.push_log(LogLevel::Ok, &msg);
-                    self.set_toast(LogLevel::Ok, msg, now);
-                }
-                self.sync_all_panel_selections();
-            }
-            TransferIpcStreamEvent::Failed {
-                transfer_id,
-                reason,
-                message,
-            } => {
-                self.incoming_send_offers
-                    .retain(|o| !o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
-                let removed_active = self
-                    .active_transfers
-                    .iter()
-                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
-                    .map(|idx| self.active_transfers.remove(idx));
-                self.close_send_modal_if_matching(&transfer_id);
-
-                if self.record_finalized_transfer(&transfer_id) {
-                    let short_id: String = transfer_id.chars().take(8).collect();
-                    let name = removed_active
-                        .as_ref()
-                        .map(|x| x.root_name.as_str())
-                        .unwrap_or(&short_id);
-                    let detail = if message.is_empty() {
-                        sanitize_single_line(&reason)
-                    } else {
-                        sanitize_single_line(&message)
-                    };
-                    let msg = format!(
-                        "Transfer [{short_id}] failed for {}: {detail}",
-                        sanitize_single_line(name),
-                    );
-                    self.push_log(LogLevel::Error, &msg);
-                    self.set_toast(LogLevel::Error, msg, now);
-                }
-                self.sync_all_panel_selections();
-            }
-            TransferIpcStreamEvent::Declined {
-                transfer_id,
-                reason,
-            } => {
-                self.apply_daemon_transfer_event_with(
-                    DaemonEvent::TransferDeclined {
-                        pen: pen_slug.to_owned(),
-                        group_id: group_id_hex.to_owned(),
-                        transfer_id,
-                        direction: "inbound".to_owned(),
-                        reason,
-                    },
-                    |r, _| (sanitize_single_line(r), None, None),
-                    now,
-                );
-            }
-            TransferIpcStreamEvent::OfferAccepted { .. }
-            | TransferIpcStreamEvent::OfferSent { .. }
-            | TransferIpcStreamEvent::OfferReceived { .. } => {
-                let _ = transfer_id_hex;
-            }
-        }
-    }
-
-    /// Handles a local `ipc.sock` error while accepting or streaming an inbound transfer.
-    pub fn apply_transfer_local_error(
-        &mut self,
-        transfer_id_hex: &str,
-        message: &str,
-        now: Instant,
-    ) {
-        self.active_transfers
-            .retain(|x| !x.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex));
-        let short_id: String = transfer_id_hex.chars().take(8).collect();
-        let msg = format!(
-            "Receive [{short_id}] error: {}",
-            sanitize_single_line(message)
-        );
-        self.push_log(LogLevel::Error, &msg);
-        self.set_toast(LogLevel::Error, msg, now);
-        self.sync_all_panel_selections();
-    }
-
-    /// Handles completion of an operator-initiated `ReceiveDecline` RPC.
-    pub fn apply_transfer_decline_result(
-        &mut self,
-        transfer_id_hex: &str,
-        root_name: &str,
-        result: Result<String, String>,
-        now: Instant,
-    ) {
-        let short_id: String = transfer_id_hex.chars().take(8).collect();
-        match result {
-            Ok(_) => {
-                self.incoming_send_offers
-                    .retain(|o| !o.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex));
-                self.close_send_modal_if_matching(transfer_id_hex);
-                if self.record_finalized_transfer(transfer_id_hex) {
-                    let msg = format!(
-                        "Declined incoming send [{short_id}] ({}).",
-                        sanitize_single_line(root_name),
-                    );
-                    self.push_log(LogLevel::Warn, &msg);
-                    self.set_toast(LogLevel::Warn, msg, now);
-                }
-            }
-            Err(err) => {
-                let msg = format!(
-                    "Decline [{short_id}] failed: {}",
-                    sanitize_single_line(&err)
-                );
-                self.push_log(LogLevel::Error, &msg);
-                self.set_toast(LogLevel::Error, msg, now);
-            }
-        }
-        self.sync_all_panel_selections();
-    }
-
-    /// Removes locally expired incoming send offers (defense-in-depth alongside daemon TTL).
-    pub fn prune_expired_incoming_sends(&mut self, now_unix: i64) {
-        let before = self.incoming_send_offers.len();
-        self.incoming_send_offers
-            .retain(|o| o.expires_at_unix > now_unix);
-        if self.incoming_send_offers.len() != before {
-            let live_ids: HashSet<String> = self
-                .incoming_send_offers
-                .iter()
-                .map(|o| o.transfer_id_hex.to_ascii_lowercase())
-                .collect();
-            if let Some(ModalState::AcceptIncomingSend {
-                transfer_id_hex, ..
-            }) = self.modal.as_ref()
-                && !live_ids.contains(&transfer_id_hex.to_ascii_lowercase())
-            {
-                self.close_modal();
-            }
-            self.sync_all_panel_selections();
-        }
     }
 
     /// Returns the currently selected [`AdminPenView`], if any.
@@ -2864,18 +1809,10 @@ impl TuiState {
                     }
                     PendingRequestItem::JoinBackfill { .. }
                     | PendingRequestItem::AddOwnBackfill { .. }
-                    | PendingRequestItem::OwnerDeviceAdd { .. }
-                    | PendingRequestItem::IncomingSend { .. } => {
+                    | PendingRequestItem::OwnerDeviceAdd { .. } => {
                         out.push(item.clone());
                     }
                 }
-            }
-        }
-
-        // 3. Live incoming direct-only P2P file/folder send offers (`[SND]`).
-        for offer in &self.incoming_send_offers {
-            if offer.pen_slug == pen_slug {
-                out.push(offer.to_pending_request_item());
             }
         }
 
@@ -2904,9 +1841,6 @@ impl TuiState {
         }
         for req in self.pending_requests_for_pen(slug) {
             rows.push(DoorPanelRow::Request(req));
-        }
-        for xfr in self.active_transfers_for_pen(slug) {
-            rows.push(DoorPanelRow::ActiveTransfer(xfr.clone()));
         }
         rows
     }
@@ -3029,9 +1963,9 @@ impl TuiState {
                         hogman_dag::HostShareKind::Stream => {
                             format!("stream:{}:{}", s.host_pubkey_hex, s.share_slug)
                         }
-                        hogman_dag::HostShareKind::Web
-                        | hogman_dag::HostShareKind::Folder
-                        | hogman_dag::HostShareKind::Game => format!("share:{}", s.fqdn),
+                        hogman_dag::HostShareKind::Web | hogman_dag::HostShareKind::Folder => {
+                            format!("share:{}", s.fqdn)
+                        }
                     })
                     .collect()
             })
@@ -3202,59 +2136,44 @@ impl TuiState {
         }
     }
 
-    /// Scrolls the active right-pane tab upward (older/earlier content).
-    pub fn scroll_right_up(&mut self, lines: usize) {
+    fn scroll_right(&mut self, scroll_up: bool, lines: usize) {
         let idx = self.right_tab.index();
         let measured = self.right_max_scroll_measured[idx];
         let max_scroll = self.last_right_max_scroll[idx];
-        match self.right_tab {
-            RightTab::Activity | RightTab::Messages => {
-                // Bottom-anchored tabs: scroll offset counts lines UP from the bottom.
-                if measured && max_scroll == 0 {
-                    self.right_scroll[idx] = 0;
-                    self.right_scroll_paused[idx] = false;
-                    return;
-                }
-                let next = self.right_scroll[idx].saturating_add(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
-            }
-            RightTab::Details => {
-                // Top-anchored inspector: scroll offset counts lines DOWN from the top.
-                let next = self.right_scroll[idx].saturating_sub(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] =
-                    self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
-            }
+        // Bottom-anchored tabs count lines UP from bottom; Details counts lines DOWN from top.
+        let increasing = match self.right_tab {
+            RightTab::Activity | RightTab::Messages => scroll_up,
+            RightTab::Details => !scroll_up,
+        };
+        if increasing && measured && max_scroll == 0 {
+            self.right_scroll[idx] = 0;
+            self.right_scroll_paused[idx] = false;
+            return;
         }
+        let next = if increasing {
+            self.right_scroll[idx].saturating_add(lines)
+        } else {
+            self.right_scroll[idx].saturating_sub(lines)
+        };
+        self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
+        self.right_scroll_paused[idx] =
+            self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
+        if !increasing
+            && self.right_tab == RightTab::Messages
+            && !self.right_scroll_paused[idx]
+        {
+            self.mark_active_pen_messages_seen();
+        }
+    }
+
+    /// Scrolls the active right-pane tab upward (older/earlier content).
+    pub fn scroll_right_up(&mut self, lines: usize) {
+        self.scroll_right(true, lines);
     }
 
     /// Scrolls the active right-pane tab downward (newer/later content).
     pub fn scroll_right_down(&mut self, lines: usize) {
-        let idx = self.right_tab.index();
-        let measured = self.right_max_scroll_measured[idx];
-        let max_scroll = self.last_right_max_scroll[idx];
-        match self.right_tab {
-            RightTab::Activity | RightTab::Messages => {
-                let next = self.right_scroll[idx].saturating_sub(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] =
-                    self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
-                if self.right_tab == RightTab::Messages && !self.right_scroll_paused[idx] {
-                    self.mark_active_pen_messages_seen();
-                }
-            }
-            RightTab::Details => {
-                if measured && max_scroll == 0 {
-                    self.right_scroll[idx] = 0;
-                    self.right_scroll_paused[idx] = false;
-                    return;
-                }
-                let next = self.right_scroll[idx].saturating_add(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
-            }
-        }
+        self.scroll_right(false, lines);
     }
 
     /// Appends a sanitized (possibly multi-line) entry to the bounded `Activity` ring buffer,
@@ -3331,43 +2250,37 @@ fn live_knock_to_request(k: &PendingDoorKnockView) -> PendingRequestItem {
     }
 }
 
-fn is_shout_message(msg: &AdminInboxMessageView) -> bool {
-    msg.pinned || matches!(msg.kind_label.as_str(), "shout" | "pinned_shout")
+fn is_human_shout(env: &AdminEnvelopeView) -> bool {
+    env.lane == EnvelopeLane::Shout && env.app == POBOX_APP_SHOUT
+}
+
+fn is_human_envelope(env: &AdminEnvelopeView) -> bool {
+    env.app == POBOX_APP_DM || env.app == POBOX_APP_SHOUT
 }
 
 fn pen_total_shouts(pen: &AdminPenView) -> usize {
-    pen.inbox_messages
+    pen.pobox_envelopes
         .iter()
-        .filter(|m| is_shout_message(m))
+        .filter(|e| is_human_shout(e))
         .count()
 }
 
-pub(crate) fn pen_total_message_items(pen: &AdminPenView, show_agent_results: bool) -> usize {
-    let base = pen
-        .inbox_messages
-        .len()
-        .saturating_add(pen.sealed_secrets.len());
-    if show_agent_results {
-        base.saturating_add(pen.agent_results.len())
-    } else {
-        base
-    }
+pub(crate) fn pen_total_message_items(pen: &AdminPenView, show_app_envelopes: bool) -> usize {
+    pen.pobox_envelopes
+        .iter()
+        .filter(|e| show_app_envelopes || is_human_envelope(e))
+        .count()
 }
 
-fn pen_message_item_ids(pen: &AdminPenView, show_agent_results: bool) -> HashSet<(u8, String)> {
-    let mut ids = HashSet::new();
-    for msg in &pen.inbox_messages {
-        ids.insert((0, msg.msg_id_hex.clone()));
-    }
-    for sec in &pen.sealed_secrets {
-        ids.insert((1, sec.msg_id_hex.clone()));
-    }
-    if show_agent_results {
-        for ar in &pen.agent_results {
-            ids.insert((2, ar.msg_id_hex.clone()));
-        }
-    }
-    ids
+fn pen_message_item_ids(
+    pen: &AdminPenView,
+    show_app_envelopes: bool,
+) -> HashSet<(String, String)> {
+    pen.pobox_envelopes
+        .iter()
+        .filter(|e| show_app_envelopes || is_human_envelope(e))
+        .map(|e| (e.sender_pubkey_hex.clone(), e.msg_id_hex.clone()))
+        .collect()
 }
 
 fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot) -> Option<String> {
@@ -3391,31 +2304,10 @@ fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot)
     snapshot.dashboard.pens.first().map(|p| p.pen_slug.clone())
 }
 
-fn legacy_hostd_unit_file_exists(env: &ServiceEnv) -> bool {
-    match env.platform {
-        ServicePlatform::Launchd => launchd::plist_path(env, ServiceKind::Hostd)
-            .ok()
-            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok()),
-        ServicePlatform::Systemd => {
-            systemd::unit_path(env, ServiceKind::Hostd)
-                .ok()
-                .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
-                || systemd::wants_symlink_path(env, ServiceKind::Hostd)
-                    .ok()
-                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
-        }
-        ServicePlatform::Windows => false,
-    }
-}
-
-/// Probes unified `ServiceKind::Daemon` status and only checks retired `ServiceKind::Hostd`
-/// when a legacy unit file is present on disk (or when `probe_legacy_hostd_without_file` is
-/// explicitly set on startup / while a legacy unit is still active), matching `doctor/checks.rs`
-/// semantics without spamming `launchctl`/`systemctl`/`schtasks` on periodic refreshes.
+/// Probes unified `ServiceKind::Daemon` status.
 pub(crate) fn probe_service_health(
     env: &ServiceEnv,
     runner: &dyn CommandRunner,
-    probe_legacy_hostd_without_file: bool,
 ) -> (ServiceHealthSummary, Vec<String>) {
     let mut warnings = Vec::new();
     let daemon = match service_status(env, runner, ServiceKind::Daemon) {
@@ -3428,31 +2320,7 @@ pub(crate) fn probe_service_health(
         }
     };
 
-    let should_probe_legacy = probe_legacy_hostd_without_file || legacy_hostd_unit_file_exists(env);
-    let legacy_hostd = if should_probe_legacy {
-        match service_status(env, runner, ServiceKind::Hostd) {
-            Ok(h) if h.installed || h.running => {
-                warnings.push(format!(
-                    "legacy per-user {} service ({}) is still {} — hosting is now unified into hogman-daemon; run `hogman service install` to cut over or `hogman service uninstall --hostd`",
-                    h.label,
-                    h.unit_path,
-                    if h.running { "running" } else { "installed" }
-                ));
-                Some(h)
-            }
-            Ok(_) | Err(_) => None,
-        }
-    } else {
-        None
-    };
-
-    (
-        ServiceHealthSummary {
-            daemon,
-            legacy_hostd,
-        },
-        warnings,
-    )
+    (ServiceHealthSummary { daemon }, warnings)
 }
 
 fn unix_now_secs() -> i64 {
@@ -3473,18 +2341,6 @@ pub async fn load_tui_snapshot(
     using_default_state_dir: bool,
     config: &HogmanConfig,
 ) -> TuiSnapshot {
-    load_tui_snapshot_with_legacy_probe(state_dir, using_default_state_dir, config, false).await
-}
-
-/// Like [`load_tui_snapshot`], allowing the caller to opt into probing retired
-/// `ServiceKind::Hostd` even when no legacy unit file is present on disk (used once on startup
-/// or while a previously detected legacy unit is still active).
-pub(crate) async fn load_tui_snapshot_with_legacy_probe(
-    state_dir: &Path,
-    using_default_state_dir: bool,
-    config: &HogmanConfig,
-    probe_legacy_hostd_without_file: bool,
-) -> TuiSnapshot {
     let sock_path = config.resolved_daemon_socket_path(state_dir);
     let mut snapshot_warnings: Vec<String> = Vec::new();
     let mut push_warning = |msg: String| {
@@ -3502,8 +2358,7 @@ pub(crate) async fn load_tui_snapshot_with_legacy_probe(
     let services = if using_default_state_dir {
         let env = ServiceEnv::from_system(state_dir.to_path_buf());
         let runner = SystemCommandRunner::new();
-        let (summary, svc_warnings) =
-            probe_service_health(&env, &runner, probe_legacy_hostd_without_file);
+        let (summary, svc_warnings) = probe_service_health(&env, &runner);
         for w in svc_warnings {
             push_warning(w);
         }
@@ -3597,7 +2452,7 @@ pub(crate) async fn load_tui_snapshot_with_legacy_probe(
             }
             for pen in &snap.pens {
                 if let Ok(gid) = hogman_dag::GroupId::from_hex(&pen.group_id_hex) {
-                    match list_sent_dm_entries(&store, &gid) {
+                    match PoboxEnvelopeStore::for_store(&store, gid).list_sent() {
                         Ok(entries) if !entries.is_empty() => {
                             sent_dms_by_pen.insert(pen.pen_slug.clone(), entries);
                         }

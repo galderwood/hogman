@@ -9,23 +9,22 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use hogman_dag::names::ShareLabel;
+use hogman_dag::pobox::{POBOX_APP_DM, POBOX_APP_SHOUT};
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519PublicKey, GameProtocol, GroupId, HostShareKind,
-    LogOp, normalize_member_handle,
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, GroupId, HostShareKind, LogOp,
+    StreamProto, normalize_member_handle,
 };
 
 use crate::native_host::{
     MAX_DAEMON_IPC_BYTES, MAX_NATIVE_SHARES_PER_PEN, MAX_OUTGOING_NATIVE_FRAME_BYTES,
     NativeHostSnapshot, NativePenEntry, NativeShareEntry,
 };
-use crate::ops;
+use crate::ops::{self, collect_expiring_cert_grants};
+use crate::ops::pobox::parse_msg_id_hex;
 use crate::state::{
-    ClientStore, InboxKind, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus, PendingNotice,
-    ValidatedAuthorityCache, list_agent_results, list_inbox_entries, list_sealed_secrets,
-    open_owner_vault_readonly,
+    ClientStore, EnvelopeLane, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus,
+    PendingNotice, PoboxEnvelopeStore, ValidatedAuthorityCache, open_owner_vault_readonly,
 };
-
-use super::autorenew::collect_expiring_cert_grants;
 
 /// Read-only dashboard snapshot of live pen state and membership.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,17 +68,10 @@ pub struct AdminPenView {
     pub members: Vec<AdminMemberView>,
     pub shares: Vec<AdminShareView>,
     #[serde(default)]
-    pub inbox_messages: Vec<AdminInboxMessageView>,
-    #[serde(default)]
-    pub sealed_secrets: Vec<AdminSealedSecretView>,
-    #[serde(default)]
-    pub agent_results: Vec<AdminAgentResultView>,
+    pub pobox_envelopes: Vec<AdminEnvelopeView>,
     /// Active host `CertGrant`s expiring within `<= 14d` (`#4416`).
     #[serde(default)]
     pub expiring_cert_grants: Vec<AdminExpiringGrantView>,
-    /// Recent local automatic `CertGrant` renewal audit entries (`#4416`).
-    #[serde(default)]
-    pub auto_renew_audit: Vec<AdminAutoRenewAuditView>,
 }
 
 /// Safe read-only projection of a persisted [`PendingNotice`] (`#4665` §2):
@@ -98,43 +90,28 @@ pub struct AdminPendingNoticeView {
     pub overflow_count: Option<u64>,
 }
 
-/// Local verified PO Box text message (`direct_text`, `shout`, or `pinned_shout`).
+/// Unified read-only PO Box envelope view included in [`AdminPenView`].
+///
+/// For human-readable `"dm"` and `"shout"` envelopes, `body_text` carries UTF-8 text.
+/// For all other app namespaces (e.g. `"hogman.send"`, custom apps), `body_text` is strictly
+/// `None` so raw application bytes are never loaded into snapshots or rendered raw to a TTY.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminInboxMessageView {
-    pub kind_label: String,
+pub struct AdminEnvelopeView {
+    pub lane: EnvelopeLane,
+    pub app: String,
     pub sender_handle: String,
     pub sender_pubkey_hex: String,
     pub msg_id_hex: String,
     pub sent_at_unix: i64,
+    pub received_at_unix: i64,
+    pub expires_at_unix: u64,
+    pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shout_seq: Option<u64>,
-    pub body_text: String,
     #[serde(default)]
     pub pinned: bool,
-}
-
-/// Metadata-only summary of a local sealed-at-rest `SecretDrop` (NEVER opens or reads
-/// secret ciphertext or plaintext).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminSealedSecretView {
-    pub msg_id_hex: String,
-    pub sender_handle: String,
-    pub sender_pubkey_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_at_unix: Option<i64>,
-    pub expires_at_unix: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size_bytes: Option<u64>,
-}
-
-/// Metadata-only summary of a local raw `AgentResult` blob (NEVER reads raw `.bin` bytes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminAgentResultView {
-    pub msg_id_hex: String,
-    pub sender_handle: String,
-    pub sender_pubkey_hex: String,
-    pub sent_at_unix: i64,
-    pub size_bytes: u64,
+    pub body_text: Option<String>,
 }
 
 /// Soon-expiring (`<= 14d`) active host `CertGrant` entry (`#4416`).
@@ -145,17 +122,6 @@ pub struct AdminExpiringGrantView {
     pub scope: String,
     pub expires_at_unix: i64,
     pub remaining_secs: i64,
-}
-
-/// Recent automatic `CertGrant` renewal audit entry (`#4416`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminAutoRenewAuditView {
-    pub timestamp_unix: i64,
-    pub old_grant_id_hex: String,
-    pub new_grant_id_hex: String,
-    pub host_pubkey_hex: String,
-    pub scope: String,
-    pub expires_at_unix: i64,
 }
 
 /// Member summary included in [`AdminPenView`].
@@ -173,8 +139,6 @@ pub struct AdminMemberView {
     pub is_owner_handle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_cert_grant_expires_at_unix: Option<i64>,
-    #[serde(default)]
-    pub auto_renew_enabled: bool,
     #[serde(default)]
     pub share_count: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -202,7 +166,7 @@ pub struct AdminShareView {
     #[serde(default = "default_share_kind")]
     pub kind: HostShareKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_proto: Option<GameProtocol>,
+    pub stream_proto: Option<StreamProto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_port: Option<u16>,
     /// Display-only hint for [`HostShareKind::Stream`].
@@ -315,29 +279,6 @@ fn format_local_share_upstream(spec: &ops::LocalShareSpec) -> Option<String> {
         ops::LocalShareKind::Web => spec.upstream_url.clone(),
         ops::LocalShareKind::Folder => spec.root_dir.as_ref().map(|p| p.display().to_string()),
     }
-}
-
-fn is_lower_hex_of_len(raw: &str, expected_len: usize) -> bool {
-    raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn sealed_secret_size_bytes_metadata_only(
-    state_dir: &Path,
-    group_id: &GroupId,
-    sender_pubkey_hex: &str,
-    msg_id_hex: &str,
-) -> Option<u64> {
-    if !is_lower_hex_of_len(sender_pubkey_hex, 64) || !is_lower_hex_of_len(msg_id_hex, 32) {
-        return None;
-    }
-    let path = state_dir
-        .join("pobox")
-        .join(group_id.to_hex())
-        .join("sealed_secrets")
-        .join(format!("{sender_pubkey_hex}_{msg_id_hex}.cbor"));
-    // Strictly `lstat` (`symlink_metadata`) ONLY — never opens or reads ciphertext/plaintext.
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    meta.file_type().is_file().then_some(meta.len())
 }
 
 /// Builds a populated [`AdminDashboardSnapshot`] from `store` in a single pass per pen,
@@ -512,7 +453,7 @@ fn build_admin_pen_view(
             .as_ref()
             .and_then(|f| f.streams.iter().find(|s| s.service == slug))
             .and_then(|s| {
-                s.target_tcp
+                s.target_addr
                     .map(|a| a.to_string())
                     .or_else(|| s.target_unix.clone())
             })
@@ -537,7 +478,7 @@ fn build_admin_pen_view(
                 fqdn: route.fqdn,
                 display_name: route.display_name,
                 kind: route.kind,
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -555,17 +496,13 @@ fn build_admin_pen_view(
             } else {
                 None
             };
-            let kind = match svc.alpn {
-                ops::ConnectAlpn::Stream => HostShareKind::Stream,
-                ops::ConnectAlpn::Game => HostShareKind::Game,
-            };
             shares.push(AdminShareView {
                 share_slug: svc.slug.clone(),
                 // Listener services NEVER have an HTTPS URL (`RT-4`, `RT-9`).
                 fqdn: String::new(),
                 display_name: svc.slug,
-                kind,
-                game_proto: Some(svc.proto),
+                kind: HostShareKind::Stream,
+                stream_proto: Some(svc.proto),
                 default_port: svc.default_port,
                 stream_http_identity: svc.http_identity,
                 stream_allow_relay: !svc.direct_only,
@@ -597,8 +534,8 @@ fn build_admin_pen_view(
                                 && e.validate().is_ok()
                         })
                     });
-            let (kind, game_proto, default_port) = match matching_host_entry {
-                Some(e) => (e.kind, e.game_proto, e.default_port),
+            let (kind, stream_proto, default_port) = match matching_host_entry {
+                Some(e) => (e.kind, e.stream_proto, e.default_port),
                 None => (HostShareKind::Web, None, None),
             };
             let hosted_by_this_device = def.host_pubkey == rec.device_pubkey;
@@ -617,7 +554,7 @@ fn build_admin_pen_view(
                 fqdn,
                 display_name: def.display_name.clone(),
                 kind,
-                game_proto,
+                stream_proto,
                 default_port,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -630,8 +567,8 @@ fn build_admin_pen_view(
         }
     }
     shares.sort_by(|a, b| {
-        matches!(a.kind, HostShareKind::Stream | HostShareKind::Game)
-            .cmp(&matches!(b.kind, HostShareKind::Stream | HostShareKind::Game))
+        matches!(a.kind, HostShareKind::Stream)
+            .cmp(&matches!(b.kind, HostShareKind::Stream))
             .then_with(|| a.fqdn.cmp(&b.fqdn))
             .then_with(|| a.share_slug.cmp(&b.share_slug))
             .then_with(|| a.host_pubkey_hex.cmp(&b.host_pubkey_hex))
@@ -640,7 +577,7 @@ fn build_admin_pen_view(
     let mut shares_by_host: HashMap<&str, usize> = HashMap::new();
     let mut streams_by_host: HashMap<&str, usize> = HashMap::new();
     for share in &shares {
-        if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
+        if matches!(share.kind, HostShareKind::Stream) {
             *streams_by_host
                 .entry(share.host_pubkey_hex.as_str())
                 .or_insert(0) += 1;
@@ -714,14 +651,6 @@ fn build_admin_pen_view(
             } else {
                 None
             };
-            let auto_renew_enabled = grants_allowed
-                && is_host
-                && rec.auto_renew_grants.iter().any(|g| {
-                    g.host_pubkey == *pk
-                        && state.active_grants().get(&g.grant_id).is_some_and(|live| {
-                            state.is_grant_valid(live) && live.host_pubkey == *pk
-                        })
-                });
             let share_count = shares_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
             let stream_service_count = streams_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
             members.push(AdminMemberView {
@@ -733,7 +662,6 @@ fn build_admin_pen_view(
                 is_this_device,
                 is_owner_handle,
                 active_cert_grant_expires_at_unix,
-                auto_renew_enabled,
                 share_count,
                 stream_service_count,
             });
@@ -757,7 +685,6 @@ fn build_admin_pen_view(
                 is_this_device,
                 is_owner_handle,
                 active_cert_grant_expires_at_unix: None,
-                auto_renew_enabled: false,
                 share_count,
                 stream_service_count,
             });
@@ -769,38 +696,51 @@ fn build_admin_pen_view(
             .then_with(|| a.device_pubkey_hex.cmp(&b.device_pubkey_hex))
     });
 
-    // 3. Local PO Box inbox messages + strictly metadata-only sealed secrets & agent results.
-    let mut inbox_messages = match list_inbox_entries(store, &rec.group_id) {
+    // 3. Unified local PO Box envelopes (body_text loaded ONLY for "dm" / "shout").
+    let env_store = PoboxEnvelopeStore::for_store(store, rec.group_id);
+    let mut pobox_envelopes = match env_store.list() {
         Ok(entries) => entries
             .into_iter()
             .map(|entry| {
-                let (kind_label, pinned) = match entry.kind {
-                    InboxKind::DirectText => ("direct_text".to_owned(), false),
-                    InboxKind::Shout => ("shout".to_owned(), false),
-                    InboxKind::PinnedShout => ("pinned_shout".to_owned(), true),
-                };
                 let sender_handle = resolve_sender_handle(dir, &entry.sender_pubkey_hex);
-                AdminInboxMessageView {
-                    kind_label,
+                let body_text = if entry.app == POBOX_APP_DM || entry.app == POBOX_APP_SHOUT {
+                    parse_msg_id_hex(&entry.msg_id_hex)
+                        .ok()
+                        .and_then(|id| {
+                            env_store
+                                .load_payload(&entry.sender_pubkey_hex, &id)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|raw| String::from_utf8(raw.to_vec()).ok())
+                } else {
+                    None
+                };
+                AdminEnvelopeView {
+                    lane: entry.lane,
+                    app: entry.app,
                     sender_handle,
                     sender_pubkey_hex: entry.sender_pubkey_hex,
                     msg_id_hex: entry.msg_id_hex,
                     sent_at_unix: entry.sent_at_unix,
+                    received_at_unix: entry.received_at_unix,
+                    expires_at_unix: entry.expires_at_unix,
+                    size_bytes: u64::try_from(entry.byte_len).unwrap_or(u64::MAX),
                     shout_seq: entry.shout_seq,
-                    body_text: entry.body_text,
-                    pinned,
+                    pinned: entry.pinned,
+                    body_text,
                 }
             })
             .collect::<Vec<_>>(),
         Err(err) => {
             warnings.push(format!(
-                "pen '{}': failed loading local PO Box inbox ({err})",
+                "pen '{}': failed loading local PO Box envelopes ({err})",
                 rec.pen_slug
             ));
             Vec::new()
         }
     };
-    inbox_messages.sort_by(|a, b| {
+    pobox_envelopes.sort_by(|a, b| {
         a.sent_at_unix
             .cmp(&b.sent_at_unix)
             .then_with(|| a.shout_seq.cmp(&b.shout_seq))
@@ -808,72 +748,7 @@ fn build_admin_pen_view(
             .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
     });
 
-    let mut sealed_secrets = match list_sealed_secrets(store, &rec.group_id) {
-        Ok(entries) => entries
-            .into_iter()
-            .map(|entry| {
-                let sender_handle = resolve_sender_handle(dir, &entry.sender_pubkey_hex);
-                let size_bytes = sealed_secret_size_bytes_metadata_only(
-                    state_dir,
-                    &rec.group_id,
-                    &entry.sender_pubkey_hex,
-                    &entry.msg_id_hex,
-                );
-                AdminSealedSecretView {
-                    msg_id_hex: entry.msg_id_hex,
-                    sender_handle,
-                    sender_pubkey_hex: entry.sender_pubkey_hex,
-                    sent_at_unix: None,
-                    expires_at_unix: entry.expires_at_unix,
-                    size_bytes,
-                }
-            })
-            .collect::<Vec<_>>(),
-        Err(err) => {
-            warnings.push(format!(
-                "pen '{}': failed loading local sealed secrets index ({err})",
-                rec.pen_slug
-            ));
-            Vec::new()
-        }
-    };
-    sealed_secrets.sort_by(|a, b| {
-        a.expires_at_unix
-            .cmp(&b.expires_at_unix)
-            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
-            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
-    });
-
-    let mut agent_results = match list_agent_results(store, &rec.group_id) {
-        Ok(entries) => entries
-            .into_iter()
-            .map(|entry| {
-                let sender_handle = resolve_sender_handle(dir, &entry.sender_pubkey_hex);
-                AdminAgentResultView {
-                    msg_id_hex: entry.msg_id_hex,
-                    sender_handle,
-                    sender_pubkey_hex: entry.sender_pubkey_hex,
-                    sent_at_unix: entry.sent_at_unix,
-                    size_bytes: u64::try_from(entry.byte_len).unwrap_or(u64::MAX),
-                }
-            })
-            .collect::<Vec<_>>(),
-        Err(err) => {
-            warnings.push(format!(
-                "pen '{}': failed loading local agent results index ({err})",
-                rec.pen_slug
-            ));
-            Vec::new()
-        }
-    };
-    agent_results.sort_by(|a, b| {
-        a.sent_at_unix
-            .cmp(&b.sent_at_unix)
-            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
-            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
-    });
-
-    // 4. Expiring CertGrants (<= 14d remaining) & recent auto-renew audit entries (#4416).
+    // 4. Expiring CertGrants (<= 14d remaining) (#4416).
     let expiring_cert_grants = authority
         .map(|st| {
             collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix)
@@ -888,19 +763,6 @@ fn build_admin_pen_view(
                 .collect()
         })
         .unwrap_or_default();
-
-    let auto_renew_audit: Vec<AdminAutoRenewAuditView> = rec
-        .auto_renew_audit
-        .iter()
-        .map(|entry| AdminAutoRenewAuditView {
-            timestamp_unix: entry.timestamp_unix,
-            old_grant_id_hex: entry.old_grant_id.to_hex(),
-            new_grant_id_hex: entry.new_grant_id.to_hex(),
-            host_pubkey_hex: entry.host_pubkey.to_hex(),
-            scope: entry.scope_label.clone(),
-            expires_at_unix: entry.expires_at_unix,
-        })
-        .collect();
 
     let self_revokes_since_gmk_rotation = if local_is_owner {
         authority.map_or(0, ops::count_self_revokes_since_last_gmk_rotation)
@@ -958,11 +820,8 @@ fn build_admin_pen_view(
         revoked_device_count,
         members,
         shares,
-        inbox_messages,
-        sealed_secrets,
-        agent_results,
+        pobox_envelopes,
         expiring_cert_grants,
-        auto_renew_audit,
     }
 }
 

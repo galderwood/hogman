@@ -1,7 +1,7 @@
 //! Pure-Rust ACME DNS-01 client (`instant-acme` + `rustls` + `aws-lc-rs`):
 //! single-SAN certificates, Let's Encrypt primary with lazy Google Trust
 //! Services EAB failover, directory-checked ARI `replaces`, and atomic
-//! certificate storage with NFS/SMB lockfile fallback.
+//! certificate storage with safe `std::fs::File::try_lock()` locking.
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +11,10 @@ pub mod fqdn;
 pub mod ns1;
 pub mod storage;
 pub mod x509;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -34,8 +38,8 @@ pub use crate::ns1::{
     compute_chain_pem_digest, sign_host_pop, sign_host_pop_with_nonce, verify_host_pop,
 };
 pub use crate::storage::{
-    AcmeStorage, CertMetadata, LockMode, RetryEntry, RetryStateFile, STALE_LOCK_TIMEOUT,
-    StorageLockGuard, StoragePersistenceStatus, StoredAccount, StoredCertificate,
+    AcmeStorage, CertMetadata, RetryEntry, RetryStateFile, StorageLockGuard,
+    StoragePersistenceStatus, StoredAccount, StoredCertificate,
 };
 
 /// Crate semantic version.

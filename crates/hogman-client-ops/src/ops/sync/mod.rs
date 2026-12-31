@@ -3,7 +3,6 @@
 
 mod apply;
 mod fetch;
-mod owner_ek;
 #[cfg(test)]
 mod tests;
 
@@ -21,12 +20,9 @@ use hogman_dag::{
 
 use crate::registry_client::{EntriesMeta, RegistryClientError};
 use crate::state::{
-    ClientStore, HotKeychainStore, KeychainStore, OwnerKeyAccess, PenClientRecord,
-    PenLifecycleStatus, PendingNotice, RevokedPublishedWaker, ValidatedAuthorityCache,
-    validate_control_plane_url,
+    ClientStore, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
+    PenLifecycleStatus, PendingNotice, ValidatedAuthorityCache, validate_control_plane_url,
 };
-
-use owner_ek::maybe_upgrade_legacy_owner_ek;
 
 pub use super::sync_reconstruct::{
     NEWER_FORMAT_UPGRADE_MSG, PHASE_B_IDENTITY_UPGRADE_MSG, decrypt_latest_directory,
@@ -35,8 +31,8 @@ pub use super::sync_reconstruct::{
     sync_owner_log_or_local,
 };
 use super::{load_device_hybrid_kem_opt, load_master_seed_readonly, load_pen_gmk, resolve_pen};
-pub use apply::{apply_pen_sync_result, apply_pen_sync_result_split};
-pub use fetch::fetch_pen_sync_network_with_owner_fallback;
+pub use apply::apply_pen_sync_result;
+pub use fetch::{fetch_pen_sync_network, fetch_pen_sync_network_with_owner_fallback};
 
 /// Newly enrolled active device discovered under this device's own member handle during sync
 /// (`#4665` §2 stolen-device visibility notice).
@@ -78,18 +74,10 @@ pub struct SyncPenOutcome {
     /// and previously queued by background daemon syncs, `#4665` §2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_notices: Vec<PendingNotice>,
-    /// True iff this Owner sync automatically upgraded a legacy pre-v0.2.2 pen by committing
-    /// `CommitOwnerEk` and publishing `DirectorySnapshot.owner_ek`.
-    #[serde(default)]
-    pub committed_owner_ek: bool,
     /// Number of `SelfRevokeDevice` entries since the last `GMK`-rotating Layer-0 op
     /// (populated for the active pen owner only).
     #[serde(default)]
     pub self_revokes_since_gmk_rotation: usize,
-    /// Previously authorized wakers recorded in `published_wakers` that are no longer active
-    /// in verified Layer-0 state and require wake-hook credential rotation (Design v2.1 §4.2).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoked_published_wakers: Vec<RevokedPublishedWaker>,
     #[serde(skip_serializing)]
     pub directory: Option<DirectorySnapshot>,
 }
@@ -126,6 +114,10 @@ pub struct PreparedPenSync {
     pub sk_transport: Ed25519SecretKey,
     pub kem_kp: Option<HybridKemKeyPair>,
     pub has_local_gmk: bool,
+    /// Locally cached `PenGmk` (`ZeroizeOnDrop`) loaded from [`HotKeychainStore`] during Stage 1.
+    /// Verified against `state.key_commit()` in Stage 2 to skip redundant `GET /wraps/...` and
+    /// ML-KEM-768 decapsulation when `(owner_epoch, gmk_epoch)` is unchanged (`RUN-035`).
+    pub cached_gmk: Option<Gmk>,
     pub local_authority_state: Option<AuthorityState>,
 }
 
@@ -152,6 +144,9 @@ pub struct FetchedActivePenSync {
     pub authority_log_changed: bool,
     pub gmk: Gmk,
     pub wrapped_gmk_bytes: usize,
+    /// `true` iff `gmk` was reused from [`PreparedPenSync::cached_gmk`] after constant-time
+    /// verification against `state.key_commit()` (zero `GET /wraps/...` network fetch).
+    pub gmk_from_cache: bool,
     pub resolved_dir: Option<DirectorySnapshot>,
     pub new_dir_seq: u64,
     pub from_signed_directory: bool,
@@ -165,6 +160,7 @@ impl fmt::Debug for FetchedActivePenSync {
             .field("head_seq", &self.state.head_seq())
             .field("authority_log_changed", &self.authority_log_changed)
             .field("wrapped_gmk_bytes", &self.wrapped_gmk_bytes)
+            .field("gmk_from_cache", &self.gmk_from_cache)
             .field("new_dir_seq", &self.new_dir_seq)
             .field("allowed_relays", &self.allowed_relays)
             .finish_non_exhaustive()
@@ -283,7 +279,8 @@ fn prepare_pen_sync_inner(
         );
     }
     let kem_kp = load_device_hybrid_kem_opt(keychain, rec.group_id)?;
-    let has_local_gmk = load_pen_gmk(keychain, rec.group_id)?.is_some();
+    let cached_gmk = load_pen_gmk(keychain, rec.group_id)?;
+    let has_local_gmk = cached_gmk.is_some();
     let proxy_url = crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?;
     let local_authority_state = if matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq > 0
     {
@@ -310,6 +307,7 @@ fn prepare_pen_sync_inner(
         sk_transport,
         kem_kp,
         has_local_gmk,
+        cached_gmk,
         local_authority_state,
     })
 }
@@ -321,7 +319,8 @@ fn prepare_pen_sync_inner(
 /// - Fetches, verifies, decrypts, and rollback-pins `GET /v2/pens/{group_id}/directory`.
 pub async fn sync_pen_once(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
     pen_or_group_id: &str,
     registry_override: Option<Url>,
     save_registry: bool,
@@ -329,7 +328,7 @@ pub async fn sync_pen_once(
 ) -> anyhow::Result<SyncPenOutcome> {
     let prepared = prepare_pen_sync(
         store,
-        keychain,
+        hot,
         pen_or_group_id,
         registry_override,
         allow_insecure_http,
@@ -337,7 +336,7 @@ pub async fn sync_pen_once(
     let group_id = prepared.rec.group_id;
     let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
         &prepared,
-        || match keychain.try_load_unattended(group_id) {
+        || match owner.try_load_unattended(group_id) {
             Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
             Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
             Err(err) => {
@@ -351,58 +350,56 @@ pub async fn sync_pen_once(
         },
     ))
     .await?;
-    let (mut outcome, state_opt) =
-        apply_pen_sync_result(store, keychain, &prepared, fetched, save_registry, false)?;
-    if let Some(mut state) = state_opt {
-        Box::pin(maybe_upgrade_legacy_owner_ek(
+    let (outcome, state_opt) = apply_pen_sync_result(
+        store,
+        hot,
+        Some(owner),
+        &prepared,
+        fetched,
+        save_registry,
+        false,
+    )?;
+    if let Some(state) = state_opt
+        && !outcome.revoked
+        && !outcome.frozen
+        && !outcome.pending_delete
+        && !outcome.registry_access_denied
+        && outcome.gmk_unwrap_ok
+    {
+        // Synchronous immediate republish (zero jitter) when this active host holds
+        // unpublished local `shares.json`/`streams.json` for `state.gmk_epoch()` (`#6481`, `#6485`).
+        // Uses strictly `&dyn HotKeychainStore` (ZERO `sk_owner` access) and sanitized logs.
+        match crate::ops::auto_republish_local_host_shares_for_sync(
             store,
-            keychain,
-            &prepared,
-            &mut outcome,
-            &mut state,
-        ))
-        .await;
-        if !outcome.revoked
-            && !outcome.frozen
-            && !outcome.pending_delete
-            && !outcome.registry_access_denied
-            && outcome.gmk_unwrap_ok
+            hot,
+            &state,
+            &prepared.target_registry,
+            prepared.proxy_url.as_ref(),
+            prepared.allow_insecure_http,
+        )
+        .await
         {
-            // Synchronous immediate republish (zero jitter) when this active host holds
-            // unpublished local `shares.json`/`streams.json` for `state.gmk_epoch()` (`#6481`, `#6485`).
-            // Uses strictly `&dyn HotKeychainStore` (ZERO `sk_owner` access) and sanitized logs.
-            match crate::ops::auto_republish_local_host_shares_for_sync(
-                store,
-                keychain,
-                &state,
-                &prepared.target_registry,
-                prepared.proxy_url.as_ref(),
-                prepared.allow_insecure_http,
-            )
-            .await
-            {
-                Ok(crate::ops::AutoRepublishHostSharesOutcome::Republished {
+            Ok(crate::ops::AutoRepublishHostSharesOutcome::Republished {
+                gmk_epoch,
+                entry_count,
+                ..
+            }) => {
+                tracing::info!(
+                    group_id = %outcome.group_id.to_hex(),
+                    pen_slug = %outcome.pen_slug,
                     gmk_epoch,
                     entry_count,
-                    ..
-                }) => {
-                    tracing::info!(
-                        group_id = %outcome.group_id.to_hex(),
-                        pen_slug = %outcome.pen_slug,
-                        gmk_epoch,
-                        entry_count,
-                        "republished local host shares for current GMK epoch during sync"
-                    );
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    tracing::warn!(
-                        group_id = %outcome.group_id.to_hex(),
-                        pen_slug = %outcome.pen_slug,
-                        gmk_epoch = state.gmk_epoch(),
-                        "deferred automatic host-shares republish during sync"
-                    );
-                }
+                    "republished local host shares for current GMK epoch during sync"
+                );
+            }
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!(
+                    group_id = %outcome.group_id.to_hex(),
+                    pen_slug = %outcome.pen_slug,
+                    gmk_epoch = state.gmk_epoch(),
+                    "deferred automatic host-shares republish during sync"
+                );
             }
         }
     }

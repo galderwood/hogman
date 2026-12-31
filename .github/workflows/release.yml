@@ -5,18 +5,15 @@
 #
 # Builds release binaries for darwin-{arm64,amd64}, linux-{amd64,arm64} (static
 # musl), and windows-amd64, packages the signed V2 one-line installers
-# (`install.sh`, `install.ps1`), builds the native multi-arch FROM scratch
-# sidecar image (`deploy/sidecar/Dockerfile.sidecar`) without QEMU emulation,
-# generates verified SHA256SUMS + stamped hogman-SHA256SUMS, dual-signs with
-# detached Ed25519 (`hogman-SHA256SUMS.sig`) + FIPS 204 ML-DSA-87
-# (`hogman-SHA256SUMS.mldsa87.sig`), attaches Sigstore SLSA build provenance
-# attestations to both release assets and the OCI sidecar image, and ALWAYS
-# publishes strictly as a GitHub Prerelease (`--prerelease --latest=false`)
-# with GHCR sidecar tagged `:${TAG}` only (never `:latest`).
+# (`install.sh`, `install.ps1`), generates verified SHA256SUMS + stamped
+# hogman-SHA256SUMS, dual-signs with detached Ed25519 (`hogman-SHA256SUMS.sig`)
+# + FIPS 204 ML-DSA-87 (`hogman-SHA256SUMS.mldsa87.sig`), attaches Sigstore
+# SLSA build provenance attestations to all release assets, and ALWAYS
+# publishes strictly as a GitHub Prerelease (`--prerelease --latest=false`).
 #
-# Production promotion to `releases/latest` and GHCR `:latest` happens
-# exclusively via `.github/workflows/promote.yml` after staging verification
-# and `#52` governance sign-off (`decision_ref` + `staging_signoff_ref`).
+# Production promotion to `releases/latest` happens exclusively via
+# `.github/workflows/promote.yml` after staging verification and `#52`
+# governance sign-off (`decision_ref` + `staging_signoff_ref`).
 name: release
 
 on:
@@ -52,7 +49,6 @@ jobs:
       tag: ${{ steps.gate.outputs.tag }}
       ver: ${{ steps.gate.outputs.ver }}
       commit: ${{ steps.gate.outputs.commit }}
-      image: ${{ steps.gate.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -132,15 +128,12 @@ jobs:
             exit 1
           fi
 
-          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
-          image="ghcr.io/${owner_lc}/hogman-sidecar"
           {
             echo "tag=$tag"
             echo "ver=$ver"
             echo "commit=$full"
-            echo "image=$image"
           } >> "$GITHUB_OUTPUT"
-          echo "verified prerelease tag $tag ($full, image=$image)"
+          echo "verified prerelease tag $tag ($full)"
 
   build:
     name: build (${{ matrix.label }})
@@ -206,9 +199,6 @@ jobs:
               echo "RT-12b violation: release binary unexpectedly built with dev-client feature: $got" >&2
               exit 1
             fi
-            got_hostd="$("$dst" hostd --version)"
-            echo "$got_hostd"
-            grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
           fi
           ls -lh "$out"
 
@@ -250,9 +240,6 @@ jobs:
             echo "RT-12b violation: release binary unexpectedly built with dev-client feature: $got" >&2
             exit 1
           fi
-          got_hostd="$("$dst" hostd --version)"
-          echo "$got_hostd"
-          grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
           ls -lh "$out"
 
       - name: Compile Windows release binary
@@ -292,12 +279,6 @@ jobs:
           if ($got -match '(?i)dev-client|hogman-dev|-dev\b') {
             throw "RT-12b violation: release binary unexpectedly built with dev-client feature: $got"
           }
-          $gotHostd = & $dst hostd --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Output $gotHostd
-          if ($gotHostd -notmatch [regex]::Escape($env:VER)) {
-            throw "$dst hostd --version mismatch: $gotHostd (want $($env:VER))"
-          }
           Get-ChildItem $out
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -307,62 +288,9 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  sidecar-build:
-    name: sidecar image (${{ matrix.arch }})
-    needs: verify
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: amd64
-            os: ubuntu-24.04
-          - arch: arm64
-            os: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ needs.verify.outputs.commit }}
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build and verify native FROM scratch sidecar image
-        env:
-          ARCH: ${{ matrix.arch }}
-          VER: ${{ needs.verify.outputs.ver }}
-        run: |
-          set -euo pipefail
-          img="hogman-sidecar-release:${ARCH}"
-          docker buildx build \
-            --platform "linux/${ARCH}" \
-            --provenance=false \
-            --sbom=false \
-            --load \
-            -f deploy/sidecar/Dockerfile.sidecar \
-            -t "$img" .
-          img_user="$(docker inspect -f '{{.Config.User}}' "$img")"
-          [ "$img_user" = "65532:65532" ] || { echo "unexpected sidecar User: $img_user" >&2; exit 1; }
-          if docker run --rm --entrypoint /bin/sh "$img" -c true >/dev/null 2>&1; then
-            echo "sidecar image unexpectedly contains /bin/sh" >&2
-            exit 1
-          fi
-          got_ver="$(docker run --rm "$img" --version)"
-          echo "$got_ver"
-          grep -qF "$VER" <<<"$got_ver" || { echo "sidecar --version mismatch: $got_ver (want $VER)" >&2; exit 1; }
-          mkdir -p "$RUNNER_TEMP/sidecar"
-          docker save -o "$RUNNER_TEMP/sidecar/sidecar-${ARCH}.tar" "$img"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-sidecar-${{ matrix.arch }}
-          path: ${{ runner.temp }}/sidecar/sidecar-${{ matrix.arch }}.tar
-          retention-days: 1
-          if-no-files-found: error
-
   publish:
     name: sign, attest, and publish prerelease
-    needs: [verify, build, sidecar-build]
+    needs: [verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -370,7 +298,6 @@ jobs:
       contents: write
       attestations: write
       id-token: write
-      packages: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -383,16 +310,10 @@ jobs:
         with:
           go-version: "1.27.5"
           cache: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-bin-*
           path: ${{ runner.temp }}/release-assets
-          merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-sidecar-*
-          path: ${{ runner.temp }}/sidecar-tars
           merge-multiple: true
 
       - name: Generate SHA256SUMS, latest marker, and stamped hogman-SHA256SUMS
@@ -453,7 +374,7 @@ jobs:
           echo "serial=$serial" >> "$GITHUB_OUTPUT"
           cat hogman-SHA256SUMS
 
-      # Signing secrets are isolated strictly to this step; sidecar push,
+      # Signing secrets are isolated strictly to this step; attestation,
       # provenance attestations, and GitHub Release upload never see them.
       - name: Dual-sign release manifest (Ed25519 + ML-DSA-87)
         env:
@@ -700,45 +621,6 @@ jobs:
           rm -rf "$tool"
           ls -lh "$RUNNER_TEMP/release-assets/hogman-SHA256SUMS"*
 
-      - name: Push multi-arch sidecar image to GHCR (version tag only, never latest)
-        id: sidecar
-        env:
-          TAG: ${{ needs.verify.outputs.tag }}
-          IMAGE: ${{ needs.verify.outputs.image }}
-          ACTOR: ${{ github.actor }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          if docker buildx imagetools inspect "${IMAGE}:${TAG}" >/dev/null 2>&1; then
-            echo "release: sidecar image ${IMAGE}:${TAG} already exists in GHCR" >&2
-            exit 1
-          fi
-          digests=()
-          for arch in amd64 arm64; do
-            docker load -i "$RUNNER_TEMP/sidecar-tars/sidecar-${arch}.tar"
-            arch_ref="${IMAGE}:${TAG}-${arch}"
-            docker tag "hogman-sidecar-release:${arch}" "$arch_ref"
-            docker push "$arch_ref"
-            dig="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$arch_ref" | jq -r .)"
-            [[ "$dig" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest for $arch_ref: $dig" >&2; exit 1; }
-            digests+=("${IMAGE}@${dig}")
-          done
-          docker buildx imagetools create -t "${IMAGE}:${TAG}" "${digests[@]}"
-          index_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${IMAGE}:${TAG}" | jq -r .)"
-          [[ "$index_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected multi-arch index digest: $index_digest" >&2; exit 1; }
-          insp="$(docker buildx imagetools inspect "${IMAGE}@${index_digest}")"
-          grep -q 'linux/amd64' <<<"$insp" || { echo "manifest list missing linux/amd64" >&2; exit 1; }
-          grep -q 'linux/arm64' <<<"$insp" || { echo "manifest list missing linux/arm64" >&2; exit 1; }
-          echo "digest=${index_digest}" >> "$GITHUB_OUTPUT"
-          echo "pushed multi-arch sidecar ${IMAGE}:${TAG} (${index_digest}); :latest untouched until promote.yml"
-
-      - name: Attest sidecar image provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ${{ needs.verify.outputs.image }}
-          subject-digest: ${{ steps.sidecar.outputs.digest }}
-          push-to-registry: true
-
       - name: Attest release binaries, checksums, and detached signatures
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -750,16 +632,13 @@ jobs:
           TAG: ${{ needs.verify.outputs.tag }}
           COMMIT: ${{ needs.verify.outputs.commit }}
           SERIAL: ${{ steps.manifest.outputs.serial }}
-          IMAGE: ${{ needs.verify.outputs.image }}
-          SIDECAR_DIGEST: ${{ steps.sidecar.outputs.digest }}
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
           {
             printf '## Hogman %s\n\n' "$TAG"
             printf 'Commit: `%s`\n' "$COMMIT"
-            printf 'Release serial: `%s`\n' "$SERIAL"
-            printf 'Sidecar image: `%s:%s@%s`\n\n' "$IMAGE" "$TAG" "$SIDECAR_DIGEST"
+            printf 'Release serial: `%s`\n\n' "$SERIAL"
             printf 'Published as a staging prerelease. Promote to `latest` only via `.github/workflows/promote.yml` after staging verification.\n\n'
             if [ "$TAG" = "v0.2.0" ]; then
               printf '> **Upgrade note:** `2.0.0-alpha.x` prerelease installs must reinstall with the installer (`install.sh` / `install.ps1`); `hogman update` fails closed and refuses `0.2.0` as a SemVer downgrade.\n\n'
@@ -793,7 +672,3 @@ jobs:
               sys.exit(f"release: expected published prerelease, got {d}")
           ' <<<"$state"
           echo "published prerelease $TAG (releases/latest unchanged)"
-
-      - name: Log out of GHCR
-        if: always()
-        run: docker logout ghcr.io >/dev/null 2>&1 || true

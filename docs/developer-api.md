@@ -24,7 +24,7 @@ Key fields per entry in `pens[]`:
 - `owner_handle`: pen owner's member handle when determinable from verified local state (`null` otherwise)
 - `owner_peer_id`: 64-hex device `peer_id` of the pen owner when determinable (`null` otherwise)
 - `head_seq`, `owner_epoch`, `gmk_epoch`, `dir_seq`, `directory_etag`, `member_ids_active`, `members_can_host`
-- `stream_service_count`: total advertised `ALPN_STREAM` / `ALPN_GAME` connect services across active hosts in this pen (present including `0` once authority state is synced)
+- `stream_service_count`: total advertised `ALPN_STREAM` connect services across active hosts in this pen (present including `0` once authority state is synced)
 - `members[].devices[]`:
   - `device_name`, `fingerprint` (`XXXX-XXXX`), `peer_id` (64-hex)
   - `role`: `"SERVER"` or `"personal"`
@@ -60,16 +60,17 @@ Headers injected on loopback and Unix-socket web upstreams:
 
 Layer-1 Phase-B fail-closed rules:
 
-- `X-Hogman-Handle` and `X-Hogman-Member-Id` are injected **strictly together** by the unified `hogman daemon` only when `member_ids_active == true` for the pen (enabled automatically on new v0.2.15+ pens, or after `hogman pen upgrade-format` on older pens) and the active device has a verified handle and non-zero `member_id`.
-- Pre-upgrade pens and GMK-free standalone/sealed `hogman-hostd` sidecars omit both `X-Hogman-Handle` and `X-Hogman-Member-Id` fail-closed while preserving the three Layer-0 headers.
+- `X-Hogman-Handle` and `X-Hogman-Member-Id` are injected **strictly together** by the unified `hogman daemon` only when `member_ids_active == true` for the pen (enabled automatically on new v0.2.15+ pens) and the active device has a verified handle and non-zero `member_id`.
+- Pre-upgrade pens (where `member_ids_active == false`) omit both `X-Hogman-Handle` and `X-Hogman-Member-Id` fail-closed while preserving the three Layer-0 headers.
 - Key application accounts on `X-Hogman-Member-Id` rather than `X-Hogman-Handle` when you want accounts to survive member handle renames (`X-Hogman-Member-Id` stays constant across device adds/replaces and renames, and retired handles cannot be reused without explicit `hogman member restore`).
 - **Local-process spoofing boundary on loopback TCP:** any local process on the same host can connect directly to `127.0.0.1` / `[::1]` and send forged `X-Hogman-*` headers bypassing `hogman-hostd`. Backends that trust `X-Hogman-*` headers must listen **only** on loopback or a `0600` Unix domain socket (never `0.0.0.0`), and should prefer a `0600` owner-only Unix socket inside a `0700` directory on multi-user machines (the same trust-boundary principle as `E2` for `ALPN_STREAM` listeners).
+- **`ALPN_WEB` vs. `ALPN_STREAM` identity headers:** HTTPS Web shares (`ALPN_WEB`) inject identity headers **automatically** on loopback and Unix-socket upstreams (up to 5 headers: `X-Hogman-Peer-Id`, `X-Hogman-Scope`, `X-Hogman-Share`, plus Phase-B `X-Hogman-Handle` and `X-Hogman-Member-Id`) and never on LAN IPs. Raw `ALPN_STREAM` listeners (`hogman listen` / `[pens.<pen>.listeners.*]`) do **not** parse HTTP or inject headers unless `http_identity = true` is explicitly opted in inside `hogman.toml`, in which case they inject 4 GMK-free Layer-0 headers (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`, `X-Hogman-Service`, `X-Hogman-Scope` — no `X-Hogman-Handle`, `X-Hogman-Member-Id`, or `X-Hogman-Share`).
 
 ---
 
 ## 2. Exposing Local Services (`hogman listen` and `hogman.toml`)
 
-`hogman listen` exposes a local loopback TCP, UDP, TCP+UDP, or Unix domain socket service to explicitly allowlisted pen peers (`ALPN_STREAM` for TCP; direct-only `ALPN_GAME` for UDP and TCP+UDP).
+`hogman listen` exposes a local loopback TCP, UDP, TCP+UDP, or Unix domain socket service to explicitly allowlisted pen peers over `ALPN_STREAM` (with UDP and TCP+UDP strictly direct-only).
 
 ### Hosting requirement (`is_host=true`)
 
@@ -147,7 +148,7 @@ JSON output includes `daemon_running` and `services[]` entries with `pen_slug`, 
 
 ### Verified HTTP/1.1 identity bridge (`http_identity = true` in `hogman.toml`)
 
-When `http_identity = true` is set on a TCP `[pens.<pen>.listeners.<name>]` entry (with explicit `allow = [...]`; forbidden with `allow = "all"`), `hogman-hostd` terminates HTTP/1.1 on each QUIC bi-stream, strips all hop-by-hop and untrusted ingress headers (`X-Hogman-*`, `X_Hogman_*`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`, `X-WEBAUTH-*`, etc.), and injects exactly **four** GMK-free verified headers:
+When `http_identity = true` is set on a TCP `[pens.<pen>.listeners.<name>]` entry (with explicit `allow = [...]`; forbidden with `allow = "all"`), `hogman-hostd` terminates HTTP/1.1 on each QUIC bi-stream, strips all hop-by-hop and untrusted ingress headers (`X-Hogman-*`, `X_Hogman_*`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`, `X-WEBAUTH-*`, etc.), and injects exactly **four** GMK-free Layer-0 headers (unlike `ALPN_WEB` HTTPS Web shares, which auto-inject up to 5 headers — `X-Hogman-Peer-Id`, `X-Hogman-Scope`, `X-Hogman-Share`, `X-Hogman-Handle`, and `X-Hogman-Member-Id` — on loopback/UDS upstreams without an opt-in flag):
 
 | Header | Value |
 | --- | --- |
@@ -172,7 +173,7 @@ Protocol rules enforced by `http_identity = true`:
 
 ## 3. Connecting to Remote Services (`hogman connect` and `hogman.toml`)
 
-`hogman connect` connects to a remote active server (`is_host=true`) that has allowlisted this device, automatically detecting TCP (`ALPN_STREAM`) vs. UDP/TCP+UDP (`ALPN_GAME`), HTTP/1.1 framing (`http_identity`), `direct_only`, and advisory default port from verified `SignedHostShares`.
+`hogman connect` connects to a remote active server (`is_host=true`) that has allowlisted this device over `ALPN_STREAM`, automatically detecting TCP vs. UDP/TCP+UDP, HTTP/1.1 framing (`http_identity`), `direct_only`, and advisory default port from verified `SignedHostShares`.
 
 ```sh
 # Foreground local loopback forwarder (auto-discovers host and TOFU-pins on first connect)
@@ -285,40 +286,40 @@ Privacy notes:
 
 ## 4. PO Box Messaging & Inbox CLI
 
-PO Box messages are end-to-end encrypted and stored in the pen's local state directory after daemon sync.
+PO Box envelopes (`hogman msg`, `hogman shout`, `hogman inbox`, `/v1/pens/{pen}/messages`) are end-to-end encrypted in transit and stored locally in `PoboxEnvelopeStore` (`envelopes/index.json` + `0600` `.bin` payloads) after daemon sync.
+
+**Not for raw secrets:** Decrypted PO Box payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.
 
 ### Sending messages (`hogman msg`, `hogman shout`)
 
-- **Typed single-device `AgentResult` (`--peer` + `--app`):**
+- **Typed single-device app envelopes (`--peer` + `--app`):**
 
 ```sh
-hogman msg --pen <slug> --peer <64-hex|@handle/device> --app <namespace> [--content-type <type/subtype>] '{"ok":true}'
+hogman msg --pen <slug> --peer <64-hex|@handle/device> --app <namespace> '{"ok":true}'
 hogman msg --pen <slug> --peer @bob/worker --app ci/v1 --stdin < result.json
 hogman msg --pen <slug> --peer @bob/worker --app ci/v1 --file ./result.json
 ```
 
-  - `--app`: `^[a-z0-9][a-z0-9._/-]{0,63}$`.
-  - `--content-type` (visible on `hogman msg --help`): MIME `<type>/<subtype>`, default `application/json` (e.g. `text/plain` or `application/octet-stream`; JSON nesting depth `<= 32` is enforced on send for `application/json`).
-  - Canonical CBOR envelope limit is `44 KiB` (`D-56` reject-don't-truncate).
-  - `--peer` targets strictly one verified active device (never fans out to a multi-device handle).
-- **Direct messages & shouts:** `hogman msg <handle> "<text>"`, `hogman msg <handle> --secret-file <path>`, and `hogman shout [--pen <slug>] [--pin] "<text>"` (`--pin` is owner-only).
+  - `--app`: `^[a-z0-9][a-z0-9._/-]{0,63}$` (defaults to `"dm"` on `hogman msg` and `"shout"` on `hogman shout`).
+  - Payloads are opaque bytes (`<= 44 KiB` direct, `<= 16 KiB` shout; `D-56` reject-don't-truncate).
+  - `--peer` targets strictly one verified active device (required for all non-`"dm"` apps; never fans out to a multi-device handle).
+- **Direct messages & shouts:** `hogman msg <handle> "<text>"` (fans out `app = "dm"` to every active non-revoked device of `<handle>`) and `hogman shout [--pen <slug>] [--app <namespace>] [--pin] "<text>"` (`--pin` is owner-only).
 
 ### Reading, deleting, and watching (`hogman inbox`)
 
-- **One-shot inbox summary (`hogman inbox [--pen <slug>] [--json]`):**
-  - Syncs local PO Box state and returns the raw local summary object: `{"pen", "messages": [...], "sealed_secrets": [...], "agent_results": [...]}` (plus `"warnings"` if a sync step warned).
-  - Note that this raw summary uses local store field names — `messages[]` items carry `kind` (`"direct_text" | "shout" | "pinned_shout"`), `sender_pubkey_hex`, `msg_id_hex`, `sent_at_unix`, `received_at_unix`, optional `shout_seq`, and `body_text`; `sealed_secrets[]` carries metadata only (`sender_pubkey_hex`, `msg_id_hex`, `expires_at_unix`); `agent_results[]` carries metadata only (`sender_pubkey_hex`, `msg_id_hex`, `sent_at_unix`, `received_at_unix`, `expires_at_unix`, `byte_len`, optional `app`/`content_type`).
-  - By contrast, `inbox --watch --json`, `inbox --shouts --json`, `inbox read-result --json`, and `api.sock` (`GET /messages`, `GET /shouts`) all emit the unified `UnifiedMessageView` schema: `kind` (`"dm" | "shout" | "secret_drop" | "agent_result"`), `pen`, `msg_id`, `sender_peer_id`, optional `sender_handle`, optional `sender_device_name`, `received_at_unix`, optional `sent_at_unix`/`shout_seq`/`pinned`/`app`/`content_type`/`envelope_valid`/`byte_len`/`expires_at_unix`, `body` or `body_b64`, and `cursor`.
-- **Read one stored `AgentResult` without deleting it:**
+- **One-shot inbox summary (`hogman inbox [--pen <slug>] [--app <namespace>] [--json]`):**
+  - Syncs local PO Box state and returns `{"pen", "messages": [EnvelopeView...]}` (plus `"warnings"` if a sync step warned).
+  - `hogman inbox --json`, `inbox --watch --json`, `inbox --shouts --json`, `inbox read --json`, and `api.sock` (`GET /messages`, `GET /shouts`) all emit the unified `EnvelopeView` schema: `lane` (`"direct" | "shout"`), `pen`, `app`, `msg_id`, `sender_peer_id`, optional `sender_handle`, optional `sender_device_name`, `sent_at_unix`, `received_at_unix`, `expires_at_unix`, optional `shout_seq`, optional `pinned`, `byte_len`, optional `text` (when payload bytes are valid UTF-8), optional `payload_b64`, and `cursor`.
+- **Read one stored envelope without deleting it:**
 
 ```sh
-hogman inbox read-result --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--json]
+hogman inbox read --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--out <path>] [--json]
 ```
 
-  - Reads strictly from the local `agent_results/` store (never decrypts `SecretDrop`s).
-  - Fault-isolated: malformed CBOR or invalid/deeply-nested JSON returns `envelope_valid: false` with `body_b64` in `--json` mode, or `<binary N bytes; pass --json for body_b64>` in human mode.
+  - Reads from the local `envelopes/` store without deleting it; optional `--out <path>` writes raw payload bytes to a `0600` file (refusing to overwrite an existing file unless hidden `--force` is passed).
+  - Non-UTF-8 payloads print `<binary N bytes; pass --json for payload_b64 or --out <path>>` in human mode and carry `payload_b64` in `--json` mode.
   - `--sender` accepts a 64-hex `peer_id` or an unambiguous `@handle/device` (bare or ambiguous handles fail closed).
-- **Delete a consumed `AgentResult`:**
+- **Delete a consumed envelope:**
 
 ```sh
 hogman inbox delete --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--json]
@@ -329,81 +330,15 @@ hogman inbox delete --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--
 
 ```sh
 hogman inbox --watch [--pen <slug>] [--app <namespace>] [--from-start | --since <cursor>] --json
-hogman inbox --watch --shouts [--pen <slug>] [--from-start | --since <cursor>] --json
+hogman inbox --watch --shouts [--pen <slug>] [--app <namespace>] [--from-start | --since <cursor>] --json
 ```
 
   - Streams indefinitely until interrupted (`SIGINT`/`SIGTERM`), the daemon disconnects, or the pen is revoked (for bounded snapshots, use `hogman inbox --json` or `hogman inbox --shouts --json`).
   - Connects to the running daemon over `<state_dir>/ipc.sock` (`op: "events"`, zero polling; does not require `api.sock` to be enabled).
-  - Emits compact single-line NDJSON (`UnifiedMessageView`) flushed per line when `--json` is set.
+  - Emits compact single-line NDJSON (`EnvelopeView`) flushed per line when `--json` is set.
   - Default cold-start streams only newly arriving messages after startup; pass `--from-start` to replay existing local history first, or `--since <cursor>` to resume after a prior cursor (`<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or numeric shout sequence for `--shouts`).
   - Combining `--watch --shouts` filters both initial replay and live events strictly to `#pen` shouts.
-  - Running `hogman inbox --shouts [--since <seq>] [--json]` without `--watch` returns local shout history one-shot (`{"pen", "shouts": [UnifiedMessageView...], "next_cursor": "<seq>" | null}`).
-
-### Content-blind wake hooks (`hogman wake`)
-
-Sleeping bots and serverless agents can publish a bot-signed HTTPS wake webhook to explicit authorized waker devices over per-waker encrypted PO Box direct mail (`MailBody::WakeConfig`, tag `5`). Outbound wake POSTs always send only the static JSON body configured in the hook — message text and `AgentResult` payloads never leave the pen.
-
-#### `--config-file` JSON schema
-
-Both `hogman wake publish` and `hogman wake set` accept `--config-file <path>` (owner-only mode `0600`/`0400` on Unix, `<= 8 KiB`) or `--config-file -` (stdin). Unknown fields are rejected fail-closed (`#[serde(deny_unknown_fields)]`). Omit `--config-file` in an interactive TTY to enter secrets without terminal echo.
-
-| Field | Type | Required | Constraints & Default |
-| --- | --- | --- | --- |
-| `target_url` | `string` | yes | Public `https://` URL targeting an ASCII/punycode domain (`>= 2` labels, port omitted or `443`, no IP literals, userinfo, fragments, dot segments, or local/internal/metadata hosts; `1..=1024` bytes) |
-| `authorization` | `string` | no | Printable ASCII HTTP `Authorization` header (`1..=512` bytes, no leading/trailing spaces or control chars) |
-| `accept` | `string` | no | Printable ASCII HTTP `Accept` header (`1..=128` bytes, no leading/trailing spaces or control chars) |
-| `static_body` | `object` | no | Static JSON object sent as the POST body (default `{}`, `2..=512` serialized bytes, nesting depth `<= 16`) |
-| `min_interval_secs` | `integer` | no | Cooldown floor between wake POSTs in seconds (`30..=86400`, default `60`) |
-| `max_per_day` | `integer` | no | Daily wake cap (`1..=500`, default `100`) |
-| `expires_in_days` | `integer` | no | Relative expiry in days (`1..=365`; mutually exclusive with `expires_at_unix`) |
-| `expires_at_unix` | `integer` | no | Absolute Unix timestamp in the future (`<= 365` days ahead; defaults to `now + 365d` when both expiry fields are omitted) |
-
-Minimal valid config file:
-
-```json
-{
-  "target_url": "https://hooks.example.com/v1/wake",
-  "static_body": {}
-}
-```
-
-#### Host-to-waker workflow
-
-1. **Bot publishes hook to explicit waker device(s)** (bare `@handle` is rejected; target `@handle/device` or 64-hex `peer_id`):
-
-```sh
-chmod 600 ./wake.json
-hogman wake publish --pen dev-lab --to @alice/laptop --config-file ./wake.json
-```
-
-   On the publishing bot, `hogman wake list [--json]` shows outbound targets under `Published wake targets:` (`published_to[]` in `--json`, containing only secret-free metadata: `waker_peer_id`, `waker_prefix`, optional `handle`/`device_name`, `url_host`, `config_seq`, and `published_at_unix`). Use `hogman wake revoke [--to <peer>]` to send a signed `Clear` and rotate credentials at your webhook provider.
-
-2. **Waker ingests the direct-mail config and explicitly pins the host:**
-   - When `hogman daemon` is running on the waker, tag-5 `WakeConfig` direct mail is ingested automatically in the background.
-   - **Standalone bots / wakers without `hogman daemon`:** run `hogman inbox [--pen <slug>]` (one-shot direct sync) or `hogman inbox --watch --standalone [--pen <slug>]` to ingest pending tag-5 wake configs. Both `hogman wake list --json` and `hogman wake status --json` expose `last_inbox_poll_unix` (Unix timestamp of the last successful direct-inbox sync, or `null` if never polled) so automation can confirm whether direct mail has been synced.
-   - Inspect bindings and pin the ASCII webhook host before any outbound HTTPS wake can fire:
-
-```sh
-hogman wake list --pen dev-lab --json
-hogman wake trust @bot/worker --pen dev-lab --host hooks.example.com --yes
-hogman wake test @bot/worker --pen dev-lab
-hogman wake status --pen dev-lab --json
-```
-
-   Wakers can also bind a local manual hook directly with `hogman wake set @bot/worker --pen dev-lab --config-file ./wake.json --yes` or wipe local bindings with `hogman wake remove <peer|--all>`.
-
-#### Windows PowerShell quoting tip
-
-On Windows, avoid passing raw JSON inline or writing config files with Windows PowerShell 5.1's `>` redirection operator (which writes UTF-16LE with a BOM that strict UTF-8 JSON parsing rejects). Write UTF-8 without BOM to a file and pass `--config-file <path>`, or pipe UTF-8 bytes into `--config-file -`:
-
-```powershell
-$json = '{"target_url":"https://hooks.example.com/v1/wake","static_body":{}}'
-[System.IO.File]::WriteAllText("$PWD\wake.json", $json, (New-Object System.Text.UTF8Encoding($false)))
-hogman wake publish --pen dev-lab --to @alice/laptop --config-file .\wake.json
-
-# Or pipe UTF-8 JSON via stdin:
-$json | hogman wake publish --pen dev-lab --to @alice/laptop --config-file -
-```
+  - Running `hogman inbox --shouts [--app <namespace>] [--since <seq>] [--json]` without `--watch` returns local shout history one-shot (`{"pen", "shouts": [EnvelopeView...], "next_cursor": "<seq>" | null}`).
 
 ---
 
@@ -456,7 +391,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 - `allow_dial_relay` (optional `bool`, default `false`): fail-closed opt-in allowing `allow_relay: true` requests on `dial.sock`.
 - Bad permissions (anything wider than `0600`/`0400`), symlinks, invalid JSON, unknown fields, or invalid entries fail closed with both sockets disabled (and never break normal daemon sync or `hogman kick`).
 - Both sockets live in the isolated `0700` `<state_dir>/api/` directory and are replaced via `0600` atomic rename on daemon restart, so mounting `<state_dir>/api:/run/hogman-api:ro` into a trusted same-UID Linux container survives daemon restarts without exposing keys or state files.
-  - **Security warning (`api.sock` + `dial.sock` co-location):** mounting `<state_dir>/api/` exposes **both** `api.sock` **and** `dial.sock` whenever `allowed_dial_services` is configured, granting the container stream egress to every service in `allowed_dial_services` across every allowed pen. **Never** mount `<state_dir>/api/` into sealed or prompt-injectable containers; instead, bind-mount a dedicated per-agent `:ro` directory containing only that agent's static `bind_unix` socket(s) (see `deploy/sidecar/compose.sealed-agent.yml`).
+  - **Security warning (`api.sock` + `dial.sock` co-location):** mounting `<state_dir>/api/` exposes **both** `api.sock` **and** `dial.sock` whenever `allowed_dial_services` is configured, granting the container stream egress to every service in `allowed_dial_services` across every allowed pen. **Never** mount `<state_dir>/api/` into sealed or prompt-injectable containers; instead, bind-mount a dedicated per-agent `:ro` directory containing only that agent's static `bind_unix` socket(s).
 - Every connection is verified with Unix `SO_PEERCRED` UID equality (permitting Linux cross-PID-namespace `pid == 0` on matching UID).
 
 ### Endpoints
@@ -465,42 +400,44 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 | --- | --- |
 | `GET /v1/status` | Daemon status (`version`, `healthy`, `dial_socket_available`, `allowed_active_pens`, and allowed active pen summaries) |
 | `GET /v1/pens` | Allowed active pens (`role`, `is_host`, epochs, `directory_etag`, `proxy_url`, `unread_count`) |
-| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed`, wake events, and `transfer_*` P2P file-send events) |
+| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed` and `transfer_*` P2P file-send events) |
 | `GET /v1/pens/{pen}/members` | Active verified devices (`handle`, `device_name`, `peer_id`, `fingerprint`, `is_host`, `is_self`) |
 | `GET /v1/pens/{pen}/shares` | Verified `Web`/`Folder`/`Game` shares (`shares[]`: `share_slug`, `fqdn`, `kind`, `host_peer_id`, `cert_ready`, `local_owned`) and discovered `ALPN_STREAM` services (`stream_services[]`: `slug`, `host_peer_id`, `host_handle`, `host_device_name`, `http_identity`, `allow_relay`, `local_owned`) |
-| `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local DMs, `AgentResult`s, and metadata-only `SecretDrop` entries |
-| `POST /v1/pens/{pen}/messages` | Send a text DM (`peer_id` or `recipient` + `text`) or typed `AgentResult` (`peer_id` + `app` + `body`/`body_b64`) |
-| `GET /v1/pens/{pen}/shouts[?since=&limit=]` | Local `#pen` shout history |
-| `POST /v1/pens/{pen}/shouts` | Post a non-pinned `#pen` shout (`{"text":"..."}`) |
-| `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` | Zero-wipe and tombstone a local `AgentResult` (non-idempotent: repeat `DELETE` returns `404`) |
+| `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local direct PO Box envelopes (DMs and custom `--app` envelopes; returns decrypted payloads — not for raw secrets) |
+| `POST /v1/pens/{pen}/messages` | Send a direct PO Box envelope (`recipient` or `peer_id` for `app="dm"`, or exact `peer_id` + `app` + `text`/`payload_b64`) |
+| `GET /v1/pens/{pen}/shouts[?app=&since=&limit=]` | Local `#pen` shout envelopes |
+| `POST /v1/pens/{pen}/shouts` | Post a non-pinned `#pen` shout envelope (`{"text":"..."}` or `{"app":"...","payload_b64":"..."}`) |
+| `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` | Zero-wipe and tombstone a local PO Box envelope (non-idempotent: repeat `DELETE` returns `404`) |
 
 ### Key request/response shapes
 
-- **Shouts write/read asymmetry:** `POST /v1/pens/{pen}/shouts` accepts `{"text":"..."}` (passing `"pin":true` returns `403 Forbidden`) and returns `200 OK` with `seq`:
+- **Shouts write/read shape:** `POST /v1/pens/{pen}/shouts` accepts `{"text":"..."}` (or `{"app":"...","text":"..."}` / `{"app":"...","payload_b64":"..."}`; passing `"pin":true` returns `403 Forbidden`) and returns `200 OK` with `seq`:
 
 ```json
-{"pen":"dev-lab","msg_id":"<32-hex>","gmk_epoch":1,"pinned":false,"seq":42}
+{"pen":"dev-lab","app":"shout","msg_id":"<32-hex>","gmk_epoch":1,"pinned":false,"seq":42}
 ```
 
-  Whereas `GET /v1/pens/{pen}/shouts` returns `200 OK` with `UnifiedMessageView` items in `shouts[]` whose message content is in `body` (not `text`), alongside `shout_seq`, `cursor`, and top-level `next_cursor` (`null` when `shouts` is empty):
+  `GET /v1/pens/{pen}/shouts[?app=&since=&limit=]` returns `200 OK` with `EnvelopeView` items in `shouts[]`, alongside `shout_seq`, `cursor`, and top-level `next_cursor` (`null` when `shouts` is empty):
 
 ```json
 {
   "pen": "dev-lab",
   "shouts": [
     {
-      "kind": "shout",
+      "lane": "shout",
       "pen": "dev-lab",
+      "app": "shout",
       "msg_id": "<32-hex>",
       "sender_peer_id": "<64-hex>",
       "sender_handle": "alice",
       "sender_device_name": "laptop",
       "sent_at_unix": 1750000000,
       "received_at_unix": 1750000001,
+      "expires_at_unix": 1750604801,
       "shout_seq": 42,
-      "pinned": false,
-      "body": "deploy complete",
       "byte_len": 15,
+      "text": "deploy complete",
+      "payload_b64": "ZGVwbG95IGNvbXBsZXRl",
       "cursor": "42"
     }
   ],
@@ -509,13 +446,13 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 ```
 
 - **Messages read/write/delete:**
-  - `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` returns `{"pen":"<slug>","messages":[<UnifiedMessageView>...],"next_cursor":"<cursor>"|null}` (DMs, `AgentResult`s, and metadata-only `SecretDrop`s; shouts are served separately by `GET /shouts`).
-  - `POST /v1/pens/{pen}/messages` returns `{"pen":"<slug>","target_devices":1,"accepted":["<32-hex>"],"rejected":[]}` (each `rejected[]` item contains `recipient_device_pubkey`, `msg_id`, and `reason`).
-  - `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` (64-hex `sender_peer_id`, 32-hex `msg_id`) returns `200 OK` with `{"deleted":true,"pen":"<slug>","sender_peer_id":"<64-hex>","msg_id":"<32-hex>"}` on first deletion, and `404 Not Found` (`{"error":"agent result not found"}`) on any repeat `DELETE` once deleted.
+  - `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` returns `{"pen":"<slug>","messages":[<EnvelopeView>...],"next_cursor":"<cursor>"|null}` (direct PO Box envelopes across `"dm"` and custom `--app` namespaces; shouts are served separately by `GET /shouts`). Because decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`, PO Box envelopes are **not** for raw secrets — use `hogman send` for sensitive file transfers (direct-only, pull-only P2P) or encrypt secrets at the app layer before sending over `hogman msg --app`.
+  - `POST /v1/pens/{pen}/messages` returns `{"pen":"<slug>","app":"<ns>","target_devices":1,"accepted":["<32-hex>"],"rejected":[]}` (each `rejected[]` item contains `recipient_device_pubkey`, `msg_id`, and `reason`).
+  - `DELETE /v1/pens/{pen}/messages/{sender_peer_id}/{msg_id}` (64-hex `sender_peer_id`, 32-hex `msg_id`) returns `200 OK` with `{"deleted":true,"pen":"<slug>","sender_peer_id":"<64-hex>","msg_id":"<32-hex>"}` on first deletion, and `404 Not Found` (`{"error":"message not found"}`) on any repeat `DELETE` once deleted.
 
 ### Compile-time `sk_owner` exclusion and read/send separation
 
-- **Compile-time `sk_owner` exclusion & host-only P2P send isolation:** `api.sock` never opens or touches `sk_owner`. Owner-only operations (approving knocks, kicking devices, rotating keys, enabling/disabling servers, pinning shouts), `SecretDrop` decryption, and host-filesystem P2P file transfers (`hogman send` / `hogman receive`, `transfer_*` events) do not exist on `api.sock` — containers attached to `api.sock` cannot inspect, trigger, accept, or decline host file transfers.
+- **Compile-time `sk_owner` exclusion & host-only P2P send isolation:** `api.sock` never opens or touches `sk_owner`. Owner-only operations (approving knocks, kicking devices, rotating keys, enabling/disabling servers, pinning shouts) and host-filesystem P2P file transfers (`hogman send` / `hogman receive`, `transfer_*` events) do not exist on `api.sock` — containers attached to `api.sock` cannot inspect, trigger, accept, or decline host file transfers. Because `GET /v1/pens/{pen}/messages` exposes decrypted PO Box envelope payloads, never send raw secrets over PO Box envelopes; use `hogman send` for sensitive file transfers or encrypt secrets at the app layer before sending over `hogman msg --app`.
 - **Lethal Trifecta note (reads + sends on one socket):** `api.sock` exposes both read endpoints (`GET`) and outbound send endpoints (`POST /v1/pens/{pen}/messages`, `POST /v1/pens/{pen}/shouts`) on a single socket. If an agent or worker processes untrusted external input alongside private pen data and should only have read access, do **not** mount `api.sock` directly into that worker — place a small external `GET`-only Unix socket proxy in front of `api.sock` (blocking `POST` and `DELETE`) so prompt injection cannot exfiltrate data through outbound messages.
 
 ---
@@ -561,7 +498,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 - **Connection pool isolation:** QUIC connections are pooled per pen by `(peer_id, service, allow_relay)` (cap `64` per pen, LRU-idle eviction only among idle slots, `5 min` idle close; if all 64 slots are busy, an uncached one-shot connection is opened). Two services with different `allow_relay` policies on the same host never share or poison a pooled QUIC connection.
 - **Bounds:** `32` concurrent handshakes (`5 s` request read timeout), `256` global active streams, `32` active streams per `peer_id`, `128`-burst / `100/sec` global token bucket, single-flight per-key connects (`16` waiters/peer; one caller's short `timeout_ms` never aborts another caller's holepunch).
 - **Immediate revocation teardown:** `hogman kick`, `hogman server disable`, pen revocation, or direct-path loss aborts both in-flight connects and active spliced streams immediately.
-- **Sealed agent boundary:** never mount `<state_dir>/api/` (`api.sock` or `dial.sock`) into untrusted or prompt-injectable containers; use per-agent static `bind_unix` sockets instead (see `deploy/sidecar/compose.sealed-agent.yml`).
+- **Sealed agent boundary:** never mount `<state_dir>/api/` (`api.sock` or `dial.sock`) into untrusted or prompt-injectable containers; use per-agent static `bind_unix` sockets instead.
 
 ### Coalescing-safe stdlib client helpers
 
@@ -669,7 +606,7 @@ pub async fn dial_hogman(
 
 External routers (`hogpool`, Olla/LiteLLM connectors, MCP aggregators) compose cleanly outside Hogman core with zero custom QUIC ALPNs:
 
-1. **Discover workers via `api.sock`:** call `GET /v1/pens/{pen}/shares` (`stream_services[]` matching e.g. `"ollama"`), cross-check `GET /v1/pens/{pen}/members` (`is_host: true`), and subscribe to `GET /v1/events` (`stream_share_updated`, `member_revoked`, `directory_updated` — emitted even when `hogman server disable` demotes an unpublished worker — and `pen_revoked`). Support optional static worker `peer_id` overrides for GMK-free `hogman hostd sidecar` nodes so routing keeps working across `gmk_epoch` rotations before an operator re-runs `publish-shares`.
+1. **Discover workers via `api.sock`:** call `GET /v1/pens/{pen}/shares` (`stream_services[]` matching e.g. `"ollama"`), cross-check `GET /v1/pens/{pen}/members` (`is_host: true`), and subscribe to `GET /v1/events` (`stream_share_updated`, `member_revoked`, `directory_updated` — emitted even when `hogman server disable` demotes an unpublished worker — and `pen_revoked`).
 2. **Probe real application health over `dial.sock`:** open short streams (`timeout_ms: 1500`) to each worker and query real endpoints (`GET /api/tags`, `GET /api/ps`, `GET /health`) to route by loaded model, VRAM, and latency.
 3. **Declare pool workers in `hogman.toml`** (each listener supports up to `8` concurrent streams per peer and `32` concurrent streams total, with a `30 s` response header timeout; loopback TCP with `http_identity = true` triggers the `hogman apply` elevation gate, so prefer a `0600` Unix socket when available) and apply with `hogman apply hogman.toml --yes --allow-unsafe`:
    ```toml

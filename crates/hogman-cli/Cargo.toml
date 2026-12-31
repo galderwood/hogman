@@ -18,6 +18,8 @@ default = []
 # background service names, disables prod self-update, and fails closed on
 # any prod state directory, prod endpoint, prod apex, or prod identity.
 dev-client = ["hogman-client-core/dev-client"]
+# Dev-only CLI test helpers (`ScriptedIo`); never enabled in production builds.
+test-support = []
 
 [[bin]]
 name = "hogman"
@@ -38,6 +40,7 @@ hogman-dag.workspace = true
 hogman-hostd = { path = "../hogman-hostd" }
 hogman-net = { workspace = true, features = ["portmapper"] }
 hogman-owner-keys.workspace = true
+hogman-send.workspace = true
 hogman-tui.workspace = true
 http.workspace = true
 iroh.workspace = true
@@ -66,8 +69,7 @@ bytes.workspace = true
 ciborium.workspace = true
 futures-util.workspace = true
 hogman-acme.workspace = true
-hogman-client-ops = { workspace = true, features = ["test-support"] }
-hogman-daemon = { workspace = true, features = ["test-support"] }
+hogman-cli = { path = ".", features = ["test-support"] }
 hogman-test-support.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -75,3 +77,4 @@ hyper-util.workspace = true
 rcgen.workspace = true
 rustls-pki-types.workspace = true
 tokio-rustls.workspace = true
+hogman-dag = { workspace = true, features = ["test-support"] }

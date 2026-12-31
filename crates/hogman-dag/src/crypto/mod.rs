@@ -25,15 +25,14 @@ pub use directory::{
     decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes,
     format_device_name_for_render, is_forbidden_display_char, is_safe_device_name_display,
     normalize_and_validate_device_name, propose_default_device_name_from_hostname,
-    sanitize_default_device_name_from_hostname, sanitize_device_name_for_render,
-    validate_directory_display_str, validate_relay_url,
+    sanitize_device_name_for_render, validate_directory_display_str, validate_relay_url,
 };
 pub use host_shares::{
-    GameProtocol, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,
+    HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,
     HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS,
     HOST_SHARES_SIGNING_CONTEXT, HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind,
-    HostSharesPayload, SignedHostShares, derive_host_shares_key, encrypt_and_sign_host_shares,
-    verify_and_decrypt_host_shares,
+    HostSharesPayload, SignedHostShares, StreamProto, derive_host_shares_key,
+    encrypt_and_sign_host_shares, verify_and_decrypt_host_shares,
 };
 pub use hybrid_kem::{
     HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, compute_owner_ek_hash,
@@ -54,6 +53,7 @@ pub use types::{
     Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, KeyCommit,
     MlKem768EncapsulationKey, SigAlg, WrapAlg, X25519PublicKey,
 };
+pub(crate) use types::define_secret_bytes;
 pub use wrap::{Gmk, WRAPPED_GMK_CT_LEN, WrappedGmk, compute_key_commit, unwrap_gmk, wrap_gmk};
 
 /// Fills a fixed-size byte array from the OS CSPRNG (`aws-lc-rs::rand::SystemRandom`).

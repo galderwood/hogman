@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hogman_net::game::{DirectOnlyDenied, DirectOnlyGuard, DirectPathMonitor};
+use hogman_net::direct::{DirectOnlyDenied, DirectOnlyGuard, DirectPathMonitor};
 use tokio_util::sync::CancellationToken;
 
 /// Per-connection `ALPN_WEB` direct-path context shared across every multiplexed stream

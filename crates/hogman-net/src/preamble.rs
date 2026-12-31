@@ -4,24 +4,17 @@
 //! - `ALPN_WEB` [`WebStreamPreamble`]:
 //!   `b"HGM2" || u16_be(fqdn_len) || fqdn_utf8 || u16_be(gossip_count) || [u32_be(entry_len) || entry_cbor]...`
 //!   Sent at the head of every `ALPN_WEB` bi-stream before the raw TLS `ClientHello`.
-//! - `ALPN_GAME` [`GameBindPreamble`]:
-//!   `b"HGMG" || u16_be(fqdn_len) || fqdn_utf8`
-//!   Sent on the initial control bi-stream of every `ALPN_GAME` connection; the host
-//!   replies with a 1-byte [`GameBindStatus`] (`0x00` authorized, `0x01` unknown share,
-//!   `0x02` forbidden).
+//! - `ALPN_STREAM` [`StreamBindPreamble`] / [`StreamBindAck`] (re-exported from `stream::preamble`):
+//!   `b"HGMS" || u16_be(cbor_len) || canonical_cbor_map` (`TcpStream` and `UdpDatagram` bind modes).
 
 use std::time::Duration;
 
-use iroh::endpoint::Connection;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{NetError, Result};
 
 /// 4-byte framing magic for explicit `ALPN_WEB` stream target preambles.
 pub const WEB_STREAM_PREAMBLE_MAGIC: &[u8; 4] = b"HGM2";
-
-/// 4-byte framing magic for explicit `ALPN_GAME` share binding on the control stream.
-pub const GAME_BIND_MAGIC: &[u8; 4] = b"HGMG";
 
 /// Maximum share FQDN length accepted in a stream preamble (RFC 1035).
 pub const MAX_PREAMBLE_FQDN_LEN: usize = 253;
@@ -39,11 +32,13 @@ pub const MAX_PREAMBLE_TOTAL_BYTES: usize = 512 * 1024;
 pub const DEFAULT_PREAMBLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use crate::stream::preamble::{
+    EPHEMERAL_STREAM_TOKEN_LEN, EPHEMERAL_STREAM_TOKEN_LOOKUP_CONTEXT, EphemeralStreamToken,
     MAX_STREAM_ACK_BYTES, MAX_STREAM_ACK_CBOR_BYTES, MAX_STREAM_PREAMBLE_BYTES,
-    MAX_STREAM_PREAMBLE_CBOR_BYTES, MAX_STREAM_PREAMBLE_GOSSIP_COUNT,
-    MAX_STREAM_SERVICE_SLUG_LEN, MIN_STREAM_SERVICE_SLUG_LEN, STREAM_BIND_ACK_MAGIC,
-    STREAM_BIND_MAGIC, StreamBindAck, StreamBindPreamble, StreamBindStatus, exchange_stream_bind,
-    exchange_stream_bind_with_timeout, validate_stream_service_slug,
+    MAX_STREAM_PREAMBLE_CBOR_BYTES, MAX_STREAM_PREAMBLE_GOSSIP_COUNT, MAX_STREAM_SERVICE_SLUG_LEN,
+    MIN_STREAM_SERVICE_SLUG_LEN, STREAM_BIND_ACK_MAGIC, STREAM_BIND_MAGIC, StreamBindAck,
+    StreamBindMode, StreamBindPreamble, StreamBindStatus, StreamBindTarget, exchange_stream_bind,
+    exchange_stream_bind_with_timeout, send_stream_udp_bind_control,
+    send_stream_udp_bind_control_with_timeout, validate_stream_service_slug,
 };
 
 /// Decoded `ALPN_WEB` stream target preamble sent before the TLS `ClientHello`.
@@ -209,164 +204,6 @@ impl WebStreamPreamble {
     }
 }
 
-/// 1-byte authorization status returned by `hogman-hostd` on the `ALPN_GAME` bind stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum GameBindStatus {
-    Authorized = 0x00,
-    UnknownShare = 0x01,
-    Forbidden = 0x02,
-}
-
-impl GameBindStatus {
-    pub const fn as_byte(self) -> u8 {
-        self as u8
-    }
-
-    pub const fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0x00 => Some(Self::Authorized),
-            0x01 => Some(Self::UnknownShare),
-            0x02 => Some(Self::Forbidden),
-            _ => None,
-        }
-    }
-}
-
-/// Decoded `ALPN_GAME` initial control-stream preamble binding a connection to one game share.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GameBindPreamble {
-    pub share_fqdn: String,
-}
-
-impl GameBindPreamble {
-    /// Creates a canonical lowercase `GameBindPreamble`.
-    pub fn new(share_fqdn: impl AsRef<str>) -> Self {
-        Self {
-            share_fqdn: share_fqdn.as_ref().trim().to_ascii_lowercase(),
-        }
-    }
-
-    /// Writes `b"HGMG" || u16_be(len) || fqdn_utf8`.
-    pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
-        let normalized = self.share_fqdn.trim().to_ascii_lowercase();
-        let fqdn_bytes = normalized.as_bytes();
-        if fqdn_bytes.is_empty() || fqdn_bytes.len() > MAX_PREAMBLE_FQDN_LEN {
-            return Err(NetError::Framing(
-                "ALPN_GAME share_fqdn length out of bounds".to_owned(),
-            ));
-        }
-        writer.write_all(GAME_BIND_MAGIC).await?;
-        writer
-            .write_all(&(fqdn_bytes.len() as u16).to_be_bytes())
-            .await?;
-        writer.write_all(fqdn_bytes).await?;
-        writer.flush().await?;
-        Ok(())
-    }
-
-    /// Reads and validates `b"HGMG" || u16_be(len) || fqdn_utf8` with [`DEFAULT_PREAMBLE_READ_TIMEOUT`].
-    pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-        Self::read_from_with_timeout(reader, DEFAULT_PREAMBLE_READ_TIMEOUT).await
-    }
-
-    /// Reads and validates `b"HGMG" || u16_be(len) || fqdn_utf8` with an explicit timeout.
-    pub async fn read_from_with_timeout<R: AsyncRead + Unpin>(
-        reader: &mut R,
-        timeout: Duration,
-    ) -> Result<Self> {
-        tokio::time::timeout(timeout, Self::read_from_inner(reader))
-            .await
-            .map_err(|_| {
-                NetError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "ALPN_GAME bind preamble read timed out",
-                ))
-            })?
-    }
-
-    async fn read_from_inner<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic).await?;
-        if &magic != GAME_BIND_MAGIC {
-            return Err(NetError::Framing(
-                "invalid ALPN_GAME bind preamble magic".to_owned(),
-            ));
-        }
-        let mut len_buf = [0u8; 2];
-        reader.read_exact(&mut len_buf).await?;
-        let fqdn_len = u16::from_be_bytes(len_buf) as usize;
-        if fqdn_len == 0 || fqdn_len > MAX_PREAMBLE_FQDN_LEN {
-            return Err(NetError::Framing(format!(
-                "invalid ALPN_GAME share FQDN length {fqdn_len}"
-            )));
-        }
-        let mut fqdn_buf = vec![0u8; fqdn_len];
-        reader.read_exact(&mut fqdn_buf).await?;
-        let fqdn = String::from_utf8(fqdn_buf)
-            .map_err(|_| NetError::Framing("ALPN_GAME share FQDN is not UTF-8".to_owned()))?;
-        Ok(Self {
-            share_fqdn: fqdn.trim().to_ascii_lowercase(),
-        })
-    }
-}
-
-/// Opens the initial `ALPN_GAME` bind control bi-stream on `conn`, writes [`GameBindPreamble`],
-/// and awaits the host's 1-byte [`GameBindStatus`] authorization ack (`0x00` = authorized),
-/// bounded by [`DEFAULT_PREAMBLE_READ_TIMEOUT`].
-pub async fn send_game_bind_control(conn: &Connection, share_fqdn: &str) -> Result<()> {
-    send_game_bind_control_with_timeout(conn, share_fqdn, DEFAULT_PREAMBLE_READ_TIMEOUT).await
-}
-
-/// Like [`send_game_bind_control`], with an explicit overall timeout covering `open_bi`,
-/// preamble transmission, and the 1-byte authorization status read.
-pub async fn send_game_bind_control_with_timeout(
-    conn: &Connection,
-    share_fqdn: &str,
-    timeout: Duration,
-) -> Result<()> {
-    let preamble = GameBindPreamble::new(share_fqdn);
-    if preamble.share_fqdn.is_empty() || preamble.share_fqdn.len() > MAX_PREAMBLE_FQDN_LEN {
-        return Err(NetError::Framing("invalid game share FQDN".to_owned()));
-    }
-
-    tokio::time::timeout(timeout, async {
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|err| NetError::Connection(format!("ALPN_GAME bind open_bi failed: {err}")))?;
-        preamble.write_to(&mut send).await?;
-        send.finish()
-            .map_err(|err| NetError::Connection(format!("ALPN_GAME bind finish failed: {err}")))?;
-
-        let mut status = [0u8; 1];
-        recv.read_exact(&mut status).await.map_err(|err| {
-            NetError::Connection(format!("ALPN_GAME bind ack read failed: {err}"))
-        })?;
-        match GameBindStatus::from_byte(status[0]) {
-            Some(GameBindStatus::Authorized) => Ok(()),
-            Some(GameBindStatus::UnknownShare) => Err(NetError::Connection(format!(
-                "remote host does not serve game share {:?}",
-                preamble.share_fqdn
-            ))),
-            Some(GameBindStatus::Forbidden) => Err(NetError::Revoked {
-                reason: format!("access denied to game share {:?}", preamble.share_fqdn),
-            }),
-            None => Err(NetError::Framing(format!(
-                "unexpected ALPN_GAME bind status byte 0x{:02x}",
-                status[0]
-            ))),
-        }
-    })
-    .await
-    .map_err(|_| {
-        NetError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "ALPN_GAME bind control timed out",
-        ))
-    })?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,27 +222,6 @@ mod tests {
         let decoded = WebStreamPreamble::read_from(&mut slice).await.unwrap();
         assert_eq!(decoded, orig);
         assert!(slice.is_empty());
-    }
-
-    #[tokio::test]
-    async fn game_bind_preamble_round_trip_and_bad_magic_rejected() {
-        let orig = GameBindPreamble::new("VALHEIM--MYFARM.HOGMANPENS.EXAMPLE");
-        assert_eq!(orig.share_fqdn, "valheim--myfarm.hogmanpens.example");
-
-        let mut buf = Vec::new();
-        orig.write_to(&mut buf).await.unwrap();
-        assert_eq!(&buf[..4], b"HGMG");
-
-        let mut slice = buf.as_slice();
-        let decoded = GameBindPreamble::read_from(&mut slice).await.unwrap();
-        assert_eq!(decoded, orig);
-
-        let bad = b"XXXX\x00\x04test";
-        assert!(
-            GameBindPreamble::read_from(&mut bad.as_slice())
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]
@@ -451,70 +267,5 @@ mod tests {
             err,
             NetError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
         ));
-    }
-
-    #[tokio::test]
-    async fn send_game_bind_control_times_out_when_host_stalls_without_ack() {
-        use crate::ALPN_GAME;
-        use crate::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-        use crate::transport::PenTransport;
-
-        crate::ensure_crypto_provider();
-        let pen_id = [0x55u8; 32];
-
-        let mut host_cfg = PenEndpointConfig::new(pen_id, [0x11u8; 32], Vec::new());
-        host_cfg.allow_relay_disabled = true;
-        host_cfg.https_probes = false;
-        host_cfg.alpns = vec![ALPN_GAME.to_vec()];
-        host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-        let host_ep = ManagedPenEndpoint::bind(host_cfg).await.expect("bind host");
-
-        let mut cli_cfg = PenEndpointConfig::new(pen_id, [0x22u8; 32], Vec::new());
-        cli_cfg.allow_relay_disabled = true;
-        cli_cfg.https_probes = false;
-        cli_cfg.alpns = Vec::new();
-        cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-        let cli_ep = ManagedPenEndpoint::bind(cli_cfg)
-            .await
-            .expect("bind client");
-
-        // Host accepts the QUIC connection and bi-stream, reads the preamble, then stalls
-        // forever without sending the 1-byte GameBindStatus ack.
-        let host_bg = host_ep.clone();
-        let host_task = tokio::spawn(async move {
-            let incoming = host_bg.endpoint().accept().await.expect("incoming");
-            let conn = incoming.await.expect("accept conn");
-            let (_send, mut recv) = conn.accept_bi().await.expect("accept_bi");
-            let _ = GameBindPreamble::read_from(&mut recv).await;
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        });
-
-        let cli_conn = cli_ep
-            .endpoint()
-            .connect(host_ep.local_addr().to_iroh_addr().unwrap(), ALPN_GAME)
-            .await
-            .expect("connect ALPN_GAME");
-
-        let start = std::time::Instant::now();
-        let err = send_game_bind_control_with_timeout(
-            &cli_conn,
-            "mc--mypen.pens.example",
-            Duration::from_millis(120),
-        )
-        .await
-        .expect_err("stalled game bind control must time out");
-        assert!(
-            matches!(err, NetError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut),
-            "expected TimedOut error, got {err:?}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "bind control timeout took too long: {:?}",
-            start.elapsed()
-        );
-
-        host_task.abort();
-        cli_ep.shutdown().await;
-        host_ep.shutdown().await;
     }
 }

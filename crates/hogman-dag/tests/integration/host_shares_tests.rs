@@ -9,11 +9,12 @@ use hogman_dag::cbor::{
     decode_canonical_value_int_keys, encode_canonical_value_int_keys,
 };
 use hogman_dag::{
-    Ed25519SecretKey, GameProtocol, Gmk, GroupId, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_MAX_BYTES,
+    Ed25519SecretKey, Gmk, GroupId, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_MAX_BYTES,
     HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS,
     HOST_SHARES_SIGNING_CONTEXT, HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind,
-    HostSharesPayload, SignedHostShares, derive_host_shares_key, encrypt_and_sign_host_shares,
-    pad_to_buckets, unpad_from_buckets, verify_and_decrypt_host_shares,
+    HostSharesPayload, SignedHostShares, StreamProto, derive_host_shares_key,
+    encrypt_and_sign_host_shares, pad_to_buckets, unpad_from_buckets,
+    verify_and_decrypt_host_shares,
 };
 
 #[test]
@@ -101,25 +102,25 @@ fn sample_payload(group_id: GroupId, host_sk: &Ed25519SecretKey) -> HostSharesPa
                 slug: "files".to_owned(),
                 kind: HostShareKind::Folder,
                 display_name: Some("Shared Photos".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "mc-server".to_owned(),
-                kind: HostShareKind::Game,
+                kind: HostShareKind::Stream,
                 display_name: Some("Survival World".to_owned()),
-                game_proto: Some(GameProtocol::Tcp),
+                stream_proto: None,
                 default_port: Some(25565),
                 stream_http_identity: false,
                 stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "valheim".to_owned(),
-                kind: HostShareKind::Game,
+                kind: HostShareKind::Stream,
                 display_name: None,
-                game_proto: Some(GameProtocol::TcpUdp),
+                stream_proto: Some(StreamProto::TcpUdp),
                 default_port: Some(HOST_SHARES_MIN_GAME_PORT),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -128,7 +129,7 @@ fn sample_payload(group_id: GroupId, host_sk: &Ed25519SecretKey) -> HostSharesPa
                 slug: "web".to_owned(),
                 kind: HostShareKind::Web,
                 display_name: Some("Home Dashboard".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -322,26 +323,34 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     let host_sk = Ed25519SecretKey::generate().unwrap();
     let host_pk = host_sk.public_key();
 
-    // 1. Game requires game_proto.
-    let missing_proto = HostShareEntry {
-        slug: "minecraft".to_owned(),
-        kind: HostShareKind::Game,
-        display_name: None,
-        game_proto: None,
-        default_port: Some(25565),
-        stream_http_identity: false,
-        stream_allow_relay: false,
-    };
-    assert!(missing_proto.validate().is_err());
-    assert!(missing_proto.to_canonical_cbor().is_err());
+    // 1. Legacy HostShareKind tag 3 (retired Game) MUST fail closed!
+    assert!(
+        HostShareKind::from_u8(3).is_err(),
+        "retired HostShareKind tag 3 must fail closed"
+    );
+    assert!(
+        HostShareKind::parse_strict("game").is_err(),
+        "retired HostShareKind::parse_strict(\"game\") must fail closed"
+    );
+    let mut legacy_game_map = CborMapBuilder::new();
+    legacy_game_map
+        .insert(0, cbor_text("minecraft"))
+        .insert(2, cbor_u64(3))
+        .insert(4, cbor_u64(2))
+        .insert(5, cbor_u16(25565));
+    let legacy_game_cbor = encode_canonical_value_int_keys(&legacy_game_map.build()).unwrap();
+    assert!(
+        HostShareEntry::from_canonical_cbor(&legacy_game_cbor).is_err(),
+        "CBOR HostShareKind tag 3 (retired Game) must fail closed on decode"
+    );
 
-    // 2. Game default_port < 1024 rejected; >= 1024 accepted; None accepted.
+    // 2. Stream default_port < 1024 rejected; >= 1024 accepted; None accepted.
     for bad_port in [0u16, 22, 80, 443, 1023] {
         let entry = HostShareEntry {
             slug: "minecraft".to_owned(),
-            kind: HostShareKind::Game,
+            kind: HostShareKind::Stream,
             display_name: None,
-            game_proto: Some(GameProtocol::Udp),
+            stream_proto: Some(StreamProto::Udp),
             default_port: Some(bad_port),
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -354,30 +363,31 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
         let mut raw_map = CborMapBuilder::new();
         raw_map
             .insert(0, cbor_text("minecraft"))
-            .insert(2, cbor_u64(3))
+            .insert(2, cbor_u64(4))
             .insert(4, cbor_u64(2))
             .insert(5, cbor_u16(bad_port));
         let raw_cbor = encode_canonical_value_int_keys(&raw_map.build()).unwrap();
         assert!(HostShareEntry::from_canonical_cbor(&raw_cbor).is_err());
     }
-    let game_no_port = HostShareEntry {
+    let udp_no_port = HostShareEntry {
         slug: "minecraft".to_owned(),
-        kind: HostShareKind::Game,
+        kind: HostShareKind::Stream,
         display_name: None,
-        game_proto: Some(GameProtocol::Udp),
+        stream_proto: Some(StreamProto::Udp),
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
     };
-    game_no_port.validate().unwrap();
+    udp_no_port.validate().unwrap();
+    assert_eq!(udp_no_port.effective_stream_proto(), Some(StreamProto::Udp));
 
-    // 3. Non-Game (Web, Folder) rejects game_proto and default_port.
+    // 3. Non-Stream (Web, Folder) rejects stream_proto and default_port.
     for kind in [HostShareKind::Web, HostShareKind::Folder] {
         let with_proto = HostShareEntry {
             slug: "photos".to_owned(),
             kind,
             display_name: None,
-            game_proto: Some(GameProtocol::Tcp),
+            stream_proto: Some(StreamProto::Udp),
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -388,7 +398,7 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
             slug: "photos".to_owned(),
             kind,
             display_name: None,
-            game_proto: None,
+            stream_proto: None,
             default_port: Some(8080),
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -398,13 +408,20 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
 
     // 4. Unknown enum tags & strings strictly rejected (never coerced).
     assert!(HostShareKind::from_u8(0).is_err());
+    assert!(HostShareKind::from_u8(3).is_err());
     assert_eq!(HostShareKind::from_u8(4).unwrap(), HostShareKind::Stream);
     assert_eq!(HostShareKind::parse_strict("stream").unwrap(), HostShareKind::Stream);
     assert!(HostShareKind::from_u8(5).is_err());
     assert!(HostShareKind::parse_strict("http").is_err());
-    assert!(GameProtocol::from_u8(0).is_err());
-    assert!(GameProtocol::from_u8(4).is_err());
-    assert!(GameProtocol::parse_strict("quic").is_err());
+    assert!(StreamProto::from_u8(0).is_err());
+    assert_eq!(StreamProto::from_u8(1).unwrap(), StreamProto::Tcp);
+    assert_eq!(StreamProto::from_u8(2).unwrap(), StreamProto::Udp);
+    assert_eq!(StreamProto::from_u8(3).unwrap(), StreamProto::TcpUdp);
+    assert!(StreamProto::from_u8(4).is_err());
+    assert!(StreamProto::parse_strict("quic").is_err());
+    assert!(StreamProto::Tcp.allows_tcp() && !StreamProto::Tcp.allows_udp());
+    assert!(!StreamProto::Udp.allows_tcp() && StreamProto::Udp.allows_udp());
+    assert!(StreamProto::TcpUdp.allows_tcp() && StreamProto::TcpUdp.allows_udp());
 
     let mut bad_kind_map = CborMapBuilder::new();
     bad_kind_map
@@ -416,7 +433,7 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
     let mut bad_proto_map = CborMapBuilder::new();
     bad_proto_map
         .insert(0, cbor_text("minecraft"))
-        .insert(2, cbor_u64(3))
+        .insert(2, cbor_u64(4))
         .insert(4, cbor_u64(77));
     let bad_proto_cbor = encode_canonical_value_int_keys(&bad_proto_map.build()).unwrap();
     assert!(HostShareEntry::from_canonical_cbor(&bad_proto_cbor).is_err());
@@ -426,7 +443,7 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
         slug: "admin".to_owned(),
         kind: HostShareKind::Web,
         display_name: None,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -437,7 +454,7 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
         slug: "photos".to_owned(),
         kind: HostShareKind::Web,
         display_name: Some("Bad\u{202E}Name".to_owned()),
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -449,7 +466,7 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
         slug: "alpha".to_owned(),
         kind: HostShareKind::Web,
         display_name: None,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -458,7 +475,7 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
         slug: "bravo".to_owned(),
         kind: HostShareKind::Web,
         display_name: None,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -488,7 +505,7 @@ fn host_share_entry_and_payload_validation_enforces_game_ports_sorting_and_unkno
             slug: format!("s{i:04}"),
             kind: HostShareKind::Web,
             display_name: None,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -550,11 +567,9 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
     // 1. Explicit helper methods cover every variant cleanly.
     assert!(HostShareKind::Web.requires_cert_grant());
     assert!(HostShareKind::Folder.requires_cert_grant());
-    assert!(!HostShareKind::Game.requires_cert_grant());
     assert!(!HostShareKind::Stream.requires_cert_grant());
     assert!(HostShareKind::Web.has_https_url());
     assert!(HostShareKind::Folder.has_https_url());
-    assert!(!HostShareKind::Game.has_https_url());
     assert!(!HostShareKind::Stream.has_https_url());
     assert_eq!(HostShareKind::Stream.as_u8(), 4);
     assert_eq!(HostShareKind::Stream.as_str(), "stream");
@@ -574,11 +589,12 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
             slug: format!("svc-{idx}"),
             kind: HostShareKind::Stream,
             display_name: None,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: http_id,
             stream_allow_relay: allow_relay,
         };
+        assert_eq!(entry.effective_stream_proto(), Some(StreamProto::Tcp));
         let bytes = entry.to_canonical_cbor().unwrap();
         let decoded = HostShareEntry::from_canonical_cbor(&bytes).unwrap();
         assert_eq!(decoded, entry);
@@ -621,6 +637,30 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
         assert_eq!(decrypted, payload);
     }
 
+    // 2b. Canonical CBOR roundtrip for Udp (key 4 = 2) and TcpUdp (key 4 = 3) streams!
+    for (proto, expected_tag) in [(StreamProto::Udp, 2u64), (StreamProto::TcpUdp, 3u64)] {
+        let entry = HostShareEntry {
+            slug: "valheim".to_owned(),
+            kind: HostShareKind::Stream,
+            display_name: Some("Valheim".to_owned()),
+            stream_proto: Some(proto),
+            default_port: Some(2456),
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        };
+        assert_eq!(entry.effective_stream_proto(), Some(proto));
+        let bytes = entry.to_canonical_cbor().unwrap();
+        let decoded = HostShareEntry::from_canonical_cbor(&bytes).unwrap();
+        assert_eq!(decoded, entry);
+        let val = decode_canonical_value_int_keys(&bytes).unwrap();
+        let map = val.as_map().expect("CBOR map");
+        let proto_val = map
+            .iter()
+            .find(|(k, _)| k.as_integer().and_then(|i| u64::try_from(i).ok()) == Some(4))
+            .map(|(_, v)| v.clone());
+        assert_eq!(proto_val, Some(cbor_u64(expected_tag)));
+    }
+
     // 3. RT-9 strict canonical CBOR bijection: explicitly encoding Bool(false) on key 6 or key 7
     //    MUST be rejected fail-closed on decode!
     for bad_key in [6u64, 7u64] {
@@ -647,25 +687,26 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
         assert!(HostShareEntry::from_canonical_cbor(&non_bool_cbor).is_err());
     }
 
-    // 4. Keys 6 & 7 are rejected fail-closed on Web, Folder, and Game (both validate() and CBOR decode).
-    for (kind, tag, game_proto) in [
+    // 4. Keys 6 & 7 are rejected fail-closed on Web, Folder, AND non-TCP Stream (Udp, TcpUdp).
+    for (kind, tag, stream_proto) in [
         (HostShareKind::Web, 1u64, None),
         (HostShareKind::Folder, 2u64, None),
-        (HostShareKind::Game, 3u64, Some(GameProtocol::Tcp)),
+        (HostShareKind::Stream, 4u64, Some(StreamProto::Udp)),
+        (HostShareKind::Stream, 4u64, Some(StreamProto::TcpUdp)),
     ] {
         for (http_id, allow_relay, bad_key) in [(true, false, 6u64), (false, true, 7u64)] {
             let entry = HostShareEntry {
                 slug: "app".to_owned(),
                 kind,
                 display_name: None,
-                game_proto,
+                stream_proto,
                 default_port: None,
                 stream_http_identity: http_id,
                 stream_allow_relay: allow_relay,
             };
             assert!(
                 entry.validate().is_err(),
-                "kind={kind:?} must reject stream hints ({http_id}, {allow_relay})"
+                "kind={kind:?} proto={stream_proto:?} must reject stream hints ({http_id}, {allow_relay})"
             );
             assert!(entry.to_canonical_cbor().is_err());
 
@@ -673,28 +714,28 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
             raw_map
                 .insert(0, cbor_text("app"))
                 .insert(2, cbor_u64(tag))
-                .insert_opt(4, game_proto.map(|p| cbor_u64(u64::from(p.as_u8()))))
+                .insert_opt(4, stream_proto.map(|p| cbor_u64(u64::from(p.as_u8()))))
                 .insert(bad_key, Value::Bool(true));
             let raw_cbor = encode_canonical_value_int_keys(&raw_map.build()).unwrap();
             assert!(
                 HostShareEntry::from_canonical_cbor(&raw_cbor).is_err(),
-                "CBOR decode must reject key {bad_key} on kind={kind:?}"
+                "CBOR decode must reject key {bad_key} on kind={kind:?} proto={stream_proto:?}"
             );
         }
     }
 
-    // 5. `game_proto` is still rejected fail-closed on `HostShareKind::Stream`, while
-    //    `default_port` is accepted for unprivileged ports (>= 1024) and rejected for < 1024.
-    let stream_with_proto = HostShareEntry {
+    // 5. Explicit `stream_proto = Tcp (1)` is rejected fail-closed for canonical uniqueness,
+    //    while `default_port` is accepted for unprivileged ports (>= 1024) and rejected for < 1024.
+    let stream_with_explicit_tcp = HostShareEntry {
         slug: "tickets".to_owned(),
         kind: HostShareKind::Stream,
         display_name: None,
-        game_proto: Some(GameProtocol::Tcp),
+        stream_proto: Some(StreamProto::Tcp),
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
     };
-    assert!(stream_with_proto.validate().is_err());
+    assert!(stream_with_explicit_tcp.validate().is_err());
     let mut raw_stream_proto = CborMapBuilder::new();
     raw_stream_proto
         .insert(0, cbor_text("tickets"))
@@ -704,14 +745,15 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
         HostShareEntry::from_canonical_cbor(
             &encode_canonical_value_int_keys(&raw_stream_proto.build()).unwrap()
         )
-        .is_err()
+        .is_err(),
+        "explicit CBOR stream_proto = 1 (tcp) must fail closed"
     );
 
     let stream_with_privileged_port = HostShareEntry {
         slug: "tickets".to_owned(),
         kind: HostShareKind::Stream,
         display_name: None,
-        game_proto: None,
+        stream_proto: None,
         default_port: Some(80),
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -737,12 +779,12 @@ fn host_share_kind_stream_optional_default_port_reader_compat() {
     let host_sk = Ed25519SecretKey::generate().unwrap();
     let host_pk = host_sk.public_key();
 
-    // 1. Stream with default_port: None matches exact v0.2.14 CBOR bytes (no key 5).
+    // 1. Stream with default_port: None matches exact v0.2.14 CBOR bytes (no key 4 or 5).
     let stream_no_port = HostShareEntry {
         slug: "minecraft".to_owned(),
         kind: HostShareKind::Stream,
         display_name: None,
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -769,7 +811,7 @@ fn host_share_kind_stream_optional_default_port_reader_compat() {
             slug: "minecraft".to_owned(),
             kind: HostShareKind::Stream,
             display_name: Some("Survival".to_owned()),
-            game_proto: None,
+            stream_proto: None,
             default_port: Some(port),
             stream_http_identity: true,
             stream_allow_relay: true,
@@ -807,7 +849,7 @@ fn host_share_kind_stream_optional_default_port_reader_compat() {
             slug: "minecraft".to_owned(),
             kind: HostShareKind::Stream,
             display_name: None,
-            game_proto: None,
+            stream_proto: None,
             default_port: Some(bad_port),
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -830,12 +872,12 @@ fn host_share_kind_stream_optional_default_port_reader_compat() {
         );
     }
 
-    // 4. Stream with game_proto: Some(...) still fails validation even with valid default_port.
+    // 4. Stream with explicit stream_proto: Some(StreamProto::Tcp) fails validation even with valid default_port.
     let stream_proto_and_port = HostShareEntry {
         slug: "minecraft".to_owned(),
         kind: HostShareKind::Stream,
         display_name: None,
-        game_proto: Some(GameProtocol::Tcp),
+        stream_proto: Some(StreamProto::Tcp),
         default_port: Some(25565),
         stream_http_identity: false,
         stream_allow_relay: false,

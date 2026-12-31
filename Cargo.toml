@@ -11,15 +11,15 @@ members = [
     "crates/hogman-client-ops",
     "crates/hogman-api-server",
     "crates/hogman-daemon",
+    "crates/hogman-send",
     "crates/hogman-tui",
     "crates/hogman-test-support",
     "crates/hogman-cli",
     "crates/hogman-hostd",
-    "crates/hogman-mobile",
 ]
 
 [workspace.package]
-version = "0.2.14"
+version = "0.2.15"
 edition = "2024"
 rust-version = "1.91"
 license = "AGPL-3.0-only"
@@ -45,12 +45,13 @@ hogman-owner-keys = { path = "crates/hogman-owner-keys" }
 hogman-client-ops = { path = "crates/hogman-client-ops" }
 hogman-api-server = { path = "crates/hogman-api-server" }
 hogman-daemon = { path = "crates/hogman-daemon" }
+hogman-send = { path = "crates/hogman-send" }
 hogman-tui = { path = "crates/hogman-tui" }
 hogman-test-support = { path = "crates/hogman-test-support" }
 
 # Direct-first QUIC transport & relay (aligned 1.7.0 family, single noq stack)
 # Note: `fast-apple-datapath` is enabled strictly on `target_os = "macos"` inside `hogman-net`
-# (never iOS, avoiding private `sendmsg_x`/`recvmsg_x` symbols in `hogman-mobile`).
+# (never iOS, avoiding private `sendmsg_x`/`recvmsg_x` symbols on non-macOS Apple targets).
 iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "metrics"] }
 iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "metrics"] }
 noq = { version = "1.7.0", default-features = false, features = ["aws-lc-rs", "rustls", "runtime-tokio", "platform-verifier"] }
@@ -98,6 +99,7 @@ socket2 = "0.6.7"
 
 # ACME, concurrency, sandboxing, CLI & observability
 instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
+x509-parser = { version = "0.18.1", default-features = false }
 cap-std = "4.0.3"
 rustix = { version = "1.1.6", default-features = false, features = ["fs"] }
 dashmap = "6.2.1"

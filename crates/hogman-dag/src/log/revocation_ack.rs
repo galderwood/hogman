@@ -1,12 +1,8 @@
-use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u64, expect_fixed_bytes,
-    expect_u64,
-};
+use crate::cbor::CanonicalCbor;
 use crate::crypto::{Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId};
-use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, REVOCATION_ACK_DOMAIN, Result};
+use crate::{DagError, REVOCATION_ACK_DOMAIN, Result};
 
 /// Unsigned body of an out-of-log [`RevocationAck`] receipt overwritten per
 /// `(group_id, host_pubkey)` on `hogman-registry`.
@@ -46,38 +42,14 @@ impl RevocationAckBody {
     }
 }
 
-impl CanonicalCbor for RevocationAckBody {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(1, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
-            .insert(2, cbor_u64(self.owner_epoch))
-            .insert(3, cbor_u64(self.acked_seq))
-            .insert(4, cbor_bytes(self.acked_entry_hash.as_bytes().as_slice()))
-            .insert(5, cbor_u64(self.timestamp_unix));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
-        let host_pubkey =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(1)?)?);
-        let owner_epoch = expect_u64(r.take_required(2)?)?;
-        let acked_seq = expect_u64(r.take_required(3)?)?;
-        let acked_entry_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(4)?)?);
-        let timestamp_unix = expect_u64(r.take_required(5)?)?;
-        r.finish()?;
-        Ok(Self {
-            group_id,
-            host_pubkey,
-            owner_epoch,
-            acked_seq,
-            acked_entry_hash,
-            timestamp_unix,
-        })
-    }
-}
+crate::cbor_map!(RevocationAckBody {
+    0 => group_id,
+    1 => host_pubkey,
+    2 => owner_epoch,
+    3 => acked_seq,
+    4 => acked_entry_hash,
+    5 => timestamp_unix,
+});
 
 /// Signed receipt emitted by `hostd` confirming local enforcement of Layer-0
 /// revocations up to `acked_seq`. Stored outside the Layer-0 hash chain.
@@ -97,20 +69,7 @@ impl RevocationAck {
     }
 }
 
-impl CanonicalCbor for RevocationAck {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, self.body.to_cbor_value()?)
-            .insert(1, cbor_bytes(self.signature.as_bytes().as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let body = RevocationAckBody::from_cbor_value(r.take_required(0)?)?;
-        let signature =
-            Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(1)?)?);
-        r.finish()?;
-        Ok(Self { body, signature })
-    }
-}
+crate::cbor_map!(RevocationAck {
+    0 => body,
+    1 => signature,
+});

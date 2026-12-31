@@ -17,10 +17,13 @@ blake3.workspace = true
 ciborium.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+hogman-client-core.workspace = true
 hogman-dag.workspace = true
+hogman-owner-keys.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true
 url.workspace = true
+zeroize.workspace = true

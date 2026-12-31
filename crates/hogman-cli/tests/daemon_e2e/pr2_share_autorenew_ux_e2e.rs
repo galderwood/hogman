@@ -15,29 +15,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::process::Command;
-use tokio_util::sync::CancellationToken;
 
 use hogman_cli::cli::{ApprovePromptIo, execute_kick_with_io};
-use hogman_cli::daemon::{
-    AUTO_RENEW_THRESHOLD_SECS, build_admin_dashboard_snapshot, run_autorenew_pass_for_pen,
-};
+use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, build_admin_dashboard_snapshot};
+#[cfg(unix)]
+use hogman_cli::daemon::default_ipc_socket_path;
 use hogman_cli::doctor::{DoctorConfig, run_doctor};
-use hogman_cli::game_client::{
-    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
-    LiveHostActivityMonitor, bind_loopback_tcp_with_advisory, bind_loopback_udp_with_advisory,
+use hogman_cli::stream_forward::{
+    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, LiveHostActivityMonitor, StreamUdpTunnel,
+    StreamUdpTunnelConfig, bind_loopback_tcp_with_advisory, bind_loopback_udp_with_advisory,
 };
 #[cfg(unix)]
 use hogman_cli::ops::load_cert_status_file_optional;
 use hogman_cli::ops::{
-    default_cert_status_path, default_shares_file_path, resolve_connect_target_with_tofu,
+    default_cert_status_path, default_shares_file_path, load_local_shares_file_optional,
+    resolve_connect_target_with_tofu,
 };
-use hogman_cli::state::{ClientStore, open_device_keychains};
-use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
-use hogman_hostd::HostdServer;
-use hogman_hostd::config::{
-    CertStatusFile, HostdConfig, ShareCertStatus, save_cert_status_file,
-};
-use hogman_hostd::http_proxy::ShareCertResolver;
+use hogman_cli::state::{ClientStore, open_hot_keychain, open_owner_vault};
+use hogman_dag::{Ed25519PublicKey, GroupId, StreamProto, derive_pen_transport_key};
+use hogman_hostd::config::{CertStatusFile, ShareCertStatus, save_cert_status_file};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
 
@@ -163,7 +159,6 @@ async fn enroll_member(
         "approved_device_pubkey": pk.to_hex(),
         "is_host": is_server,
         "auto_cert_grant_id": grant_id.map(|g| g.to_hex()),
-        "auto_renew_enabled": is_server && !no_auto_renew,
     });
     (approved, String::new())
 }
@@ -199,17 +194,18 @@ async fn enroll_device_add(
 }
 
 // ============================================================================
-// 1. 1-command `hogman share` (Web, Folder, Game) + `hostd` SIGHUP + `cert_status.json`
-//    (`Ready` & `RateLimited` with real Retry-After) + `share list` + `doctor` + `unshare`
+// 1. 1-command `hogman share` (Web, Folder, Game) + live `DaemonRuntime` reload +
+//    `cert_status.json` (`Ready` & `RateLimited` with real Retry-After) +
+//    `share list` + `doctor` + `unshare`
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare() {
-    let tmp = make_temp_dir("onecmd-share");
-    let owner_dir = tmp.join("owner");
-    let host_dir = tmp.join("host");
-    let client_dir = tmp.join("client");
-    let folder_root = tmp.join("shared-photos");
+async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare() {
+    let tmp = make_temp_dir("s1");
+    let owner_dir = tmp.join("o");
+    let host_dir = tmp.join("h");
+    let client_dir = tmp.join("c");
+    let folder_root = tmp.join("photos");
     std::fs::create_dir_all(&folder_root).unwrap();
     std::fs::write(folder_root.join("index.html"), b"<h1>Photos</h1>").unwrap();
 
@@ -254,46 +250,19 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     )
     .await;
 
-    // 2. Generate `hostd.json` + start a live `HostdServer` (starts cleanly with 0 shares, writes 0600 hostd.pid).
-    let hostd_cfg_dir = tmp.join("hostd-cfg");
-    std::fs::create_dir_all(&hostd_cfg_dir).unwrap();
-    let hostd_cfg_path = hostd_cfg_dir.join("hostd.json");
-    let hostd_key_path = hostd_cfg_dir.join("hostd.key");
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "hostd",
-            "init-config",
-            "--pen",
-            "homelab",
-            "--out",
-            hostd_cfg_path.to_str().unwrap(),
-            "--key-out",
-            hostd_key_path.to_str().unwrap(),
-            "--bind-addr",
-            "127.0.0.1:0",
-        ],
-    )
-    .await;
-
-    let hostd_cfg = HostdConfig::load_from_file(&hostd_cfg_path).unwrap();
-    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_state = host_store
-        .load_pen_authority_log(&group_id)
-        .unwrap()
-        .unwrap();
-    let cert_resolver = ShareCertResolver::new();
-    let hostd = HostdServer::start(hostd_cfg, host_state, Arc::clone(&cert_resolver))
+    // 2. Start a live host `DaemonRuntime` (starts cleanly with 0 shares; reloads via IPC/watcher
+    //    as `hogman share` / `hogman unshare` mutate `pens/<gid>/shares.json`).
+    let mut host_dcfg = DaemonConfig::new(host_dir.clone());
+    host_dcfg.allow_insecure_http = true;
+    host_dcfg.allow_relay_disabled = true;
+    host_dcfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    #[cfg(unix)]
+    {
+        host_dcfg.ipc_socket_path = Some(default_ipc_socket_path(&host_dir));
+    }
+    let host_daemon = DaemonRuntime::start(host_dcfg)
         .await
-        .expect("HostdServer starts cleanly with missing shares.json");
-    let cancel_hostd = CancellationToken::new();
-    let hostd_run = {
-        let srv = Arc::clone(&hostd);
-        let c = cancel_hostd.clone();
-        tokio::spawn(async move { srv.run(c).await })
-    };
+        .expect("host DaemonRuntime starts cleanly with missing shares.json");
 
     let shares_path = default_shares_file_path(&host_dir, &group_id);
     let cert_status_path = default_cert_status_path(&shares_path);
@@ -333,7 +302,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         "expected Ready URL, got:\n{out_web}"
     );
 
-    // Verify 0600 shares.json + live SIGHUP reload on hostd!
+    // Verify 0600 shares.json + live embedded host activation on DaemonRuntime!
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -345,12 +314,12 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         assert_eq!(mode, 0o600, "shares.json must be 0600");
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !hostd.http_proxy().has_route(&immich_fqdn) {
+        while !host_daemon.is_pen_hosting(&group_id).await {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("hostd must live-reload immich route via SIGHUP");
+    .expect("host daemon must live-reload embedded HostdServer for immich share");
 
     // 4. 1-command Folder share with RateLimited (real Retry-After + scope, NO guessed wait time!).
     let retry_after_unix = unix_now() + 18 * 60;
@@ -385,13 +354,14 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     );
     assert!(out_folder.contains("hogman share list"));
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !hostd.http_proxy().has_route(&photos_fqdn) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("hostd must live-reload photos folder route via SIGHUP");
+    let shares_after_photos = load_local_shares_file_optional(&shares_path)
+        .unwrap()
+        .expect("shares.json must exist after folder share");
+    assert!(
+        shares_after_photos.shares.iter().any(|s| s.slug == "photos"),
+        "shares.json must include photos folder share"
+    );
+    assert!(host_daemon.is_pen_hosting(&group_id).await);
 
     // 5. 1-command UDP+TCP listener via `hogman listen` NEVER waits for a cert and prints `hogman connect`!
     let (ok_game, out_game, err_game) = run_hogman(
@@ -499,23 +469,26 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
             .unwrap();
     }
 
-    // 7. `hogman unshare immich` removes route live from hostd + updates SignedHostShares!
+    // 7. `hogman unshare immich` removes route live from host daemon + updates SignedHostShares!
     let unshared = run_hogman_json(
         &host_dir,
         &["--allow-insecure-http", "--json", "unshare", "immich"],
     )
     .await;
     assert_eq!(unshared["slug"], "immich");
-    assert_eq!(unshared["hostd_signaled"], true);
     assert_eq!(unshared["registry_synced"], true);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd.http_proxy().has_route(&immich_fqdn) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("unshare SIGHUP must remove immich route from hostd");
+    let shares_after_unshare = load_local_shares_file_optional(&shares_path)
+        .unwrap()
+        .expect("shares.json must remain with photos share");
+    assert!(
+        !shares_after_unshare.shares.iter().any(|s| s.slug == "immich"),
+        "unshare must remove immich from shares.json"
+    );
+    assert!(
+        shares_after_unshare.shares.iter().any(|s| s.slug == "photos"),
+        "unshare must preserve remaining photos share"
+    );
 
     let _ = run_hogman_json(
         &client_dir,
@@ -535,23 +508,22 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     .await;
     assert_eq!(bob_after["shares"].as_array().unwrap().len(), 1);
 
-    cancel_hostd.cancel();
-    let _ = hostd_run.await;
+    host_daemon.shutdown().await;
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
 // ============================================================================
-// 2. Auto 90-day Root-Pen CertGrant on `--server` approve (verifying prompt) +
-//    owner daemon auto-renew at <= 30d + doctor warning at <= 14d + `--no-auto-renew`
+// 2. Auto 90-day Root-Pen CertGrant on `--server` approve + `hogman grant renew`
+//    at <= 30d (default 90d & custom `--ttl-days`) + `hogman doctor` warning at <= 14d
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_opt_out() {
-    let tmp = make_temp_dir("autorenew");
+async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
+    let tmp = make_temp_dir("grant-renew");
     let owner_dir = tmp.join("owner");
-    let srv_auto_dir = tmp.join("srv-auto");
-    let srv_optout_dir = tmp.join("srv-optout");
+    let srv1_dir = tmp.join("srv1");
+    let srv2_dir = tmp.join("srv2");
 
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
@@ -574,9 +546,9 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
     .await;
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
 
-    let _ = enroll_member(
+    let (srv1_approved, _) = enroll_member(
         &owner_dir,
-        &srv_auto_dir,
+        &srv1_dir,
         "renewpen",
         &reg_url,
         "srv1",
@@ -586,27 +558,27 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         false,
     )
     .await;
-
-    // Second server approved with `--no-auto-renew` opt-out!
-    let (optout_approved, _) = enroll_member(
+    let (srv2_approved, _) = enroll_member(
         &owner_dir,
-        &srv_optout_dir,
+        &srv2_dir,
         "renewpen",
         &reg_url,
         "srv2",
         "srv2-box",
         true,
         None,
-        true, // --no-auto-renew
+        false,
     )
     .await;
-    assert_eq!(optout_approved["auto_renew_enabled"], false);
+    let srv1_pk =
+        Ed25519PublicKey::from_hex(srv1_approved["approved_device_pubkey"].as_str().unwrap())
+            .unwrap();
     let srv2_pk =
-        Ed25519PublicKey::from_hex(optout_approved["approved_device_pubkey"].as_str().unwrap())
+        Ed25519PublicKey::from_hex(srv2_approved["approved_device_pubkey"].as_str().unwrap())
             .unwrap();
 
-    // Assign one active HTTPS share to each host so `v0.2.15` active-HTTPS-only auto-renewal
-    // and doctor expiry monitoring treat `srv1` and `srv2` as active HTTPS hosts (not idle).
+    // Assign one active HTTPS share to each host so `v0.2.15` active-HTTPS-only expiry
+    // monitoring and `hogman grant renew` treat `srv1` and `srv2` as active HTTPS hosts.
     let _ = run_hogman_json(
         &owner_dir,
         &[
@@ -638,42 +610,34 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
     )
     .await;
 
-    // Verify owner has auto_renew_grants ONLY for srv1 (not srv2!).
-    let owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let rec = owner_store.get_pen(&gid).unwrap().clone();
-    assert_eq!(rec.auto_renew_grants.len(), 1);
-    let srv1_pk = rec.auto_renew_grants[0].host_pubkey;
-    assert_ne!(srv1_pk, srv2_pk);
-    let orig_exp = rec.auto_renew_grants[0].expires_at_unix;
+    // Fresh 90-day grants: `hogman grant renew` reports 0 due renewals and skips both hosts.
+    let early_renew = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "grant",
+            "renew",
+            "--pen",
+            "renewpen",
+        ],
+    )
+    .await;
+    assert_eq!(early_renew["renewed"].as_array().unwrap().len(), 0);
+    assert_eq!(early_renew["skipped_not_due"], 2);
 
-    // Trigger owner auto-renew pass at `orig_exp - 20 days` (<= 30d threshold!):
-    // srv1's grant MUST be automatically renewed (+90d), while srv2 is untouched!
-    let store_lock = tokio::sync::Mutex::new(());
-    let simulated_now = orig_exp - (AUTO_RENEW_THRESHOLD_SECS - 10 * 86_400);
-    let pass_report = run_autorenew_pass_for_pen(&owner_dir, gid, &store_lock, true, simulated_now)
-        .await
-        .expect("autorenew pass should succeed");
-    assert_eq!(
-        pass_report.renewed.len(),
-        1,
-        "srv1 grant must auto-renew at <= 30d"
-    );
-
-    // Issue a short 7-day CertGrant for srv2 (<= 14d threshold!)
-    // WITHOUT `--auto-renew` (default is opt-in, B-M1!): verify zero `auto_renew_grants` entry
-    // is recorded for srv2, `run_autorenew_pass_for_pen` NEVER widens it to 90 days, and
-    // `hogman doctor` emits a `cert_grants` warning!
-    // First revoke srv2's auto-issued 90d grant so only the explicit 7d grant below exists.
+    // Replace srv2's 90d grant with an explicit 7-day CertGrant (<= 14d threshold):
+    // verify `hogman doctor` emits a `cert_grants` `<= 14d` warning!
     {
         let mut s = ClientStore::open(owner_dir.clone()).unwrap();
-        let kc = open_device_keychains(&owner_dir).unwrap();
-        let gid_hex_to_revoke = optout_approved["auto_cert_grant_id"]
+        let owner_vault = open_owner_vault(&owner_dir).unwrap();
+        let gid_hex_to_revoke = srv2_approved["auto_cert_grant_id"]
             .as_str()
             .unwrap()
             .to_owned();
         let _ = hogman_cli::ops::revoke_cert_grant(
             &mut s,
-            &kc,
+            &owner_vault,
             "renewpen",
             &gid_hex_to_revoke,
             false,
@@ -682,7 +646,7 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         .await
         .unwrap();
     }
-    let short_default = run_hogman_json(
+    let _short_grant = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
@@ -697,35 +661,6 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         ],
     )
     .await;
-    assert_eq!(
-        short_default["auto_renew_enabled"], false,
-        "B-M1: issue-grant without --auto-renew must default auto_renew_enabled=false"
-    );
-    let short_default_exp = short_default["expires_at_unix"].as_i64().unwrap();
-    {
-        let s = ClientStore::open(owner_dir.clone()).unwrap();
-        let r = s.get_pen(&gid).unwrap();
-        assert!(
-            !r.auto_renew_grants.iter().any(|g| g.host_pubkey == srv2_pk),
-            "B-M1: default issue-grant --ttl-days 7 must record ZERO auto_renew_grants entry for srv2"
-        );
-    }
-    let no_widen_pass = run_autorenew_pass_for_pen(
-        &owner_dir,
-        gid,
-        &store_lock,
-        true,
-        short_default_exp - 86_400,
-    )
-    .await
-    .expect("autorenew pass should succeed");
-    assert!(
-        !no_widen_pass
-            .renewed
-            .iter()
-            .any(|a| a.host_pubkey == srv2_pk),
-        "B-M1: default 7-day issue-grant must NEVER be auto-renewed or widened to 90 days"
-    );
 
     let doc_report = run_doctor(&DoctorConfig {
         state_dir: Some(owner_dir.clone()),
@@ -743,63 +678,67 @@ async fn e2e_server_auto_90d_grant_autorenew_doctor_warning_and_no_auto_renew_op
         grant_check.detail
     );
 
-    // B-M1 opt-in: `hogman issue-grant --ttl-days 7 --auto-renew` records `ttl_days: 7`,
-    // does NOT renew on day 1 (> 1/3 TTL remaining), and once <= 1/3 TTL remains (~2 days left)
-    // renews ONLY for 7 days (never 90 days!).
-    let short_optin = run_hogman_json(
+    // Run `hogman grant renew --pen renewpen --ttl-days 21`: MUST renew ONLY srv2 (expiring in 7d <= 30d)
+    // with exact 21d TTL, leaving srv1 (still ~90d remaining) untouched!
+    let custom_renew = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "issue-grant",
+            "grant",
+            "renew",
             "--pen",
             "renewpen",
-            "--server",
-            "srv2",
             "--ttl-days",
-            "7",
-            "--auto-renew",
+            "21",
         ],
     )
     .await;
-    assert_eq!(short_optin["auto_renew_enabled"], true);
-    let short_optin_exp = short_optin["expires_at_unix"].as_i64().unwrap();
-    {
-        let s = ClientStore::open(owner_dir.clone()).unwrap();
-        let r = s.get_pen(&gid).unwrap();
-        let srv2_ar = r
-            .auto_renew_grants
-            .iter()
-            .find(|g| g.host_pubkey == srv2_pk)
-            .expect("opt-in --auto-renew must record AutoRenewGrantRecord");
-        assert_eq!(srv2_ar.ttl_days, 7);
-    }
-    let day1_pass = run_autorenew_pass_for_pen(
+    let renewed_arr = custom_renew["renewed"].as_array().unwrap();
+    assert_eq!(renewed_arr.len(), 1, "only srv2 (7d <= 30d) must renew");
+    assert_eq!(renewed_arr[0]["host_pubkey"], srv2_pk.to_hex());
+    assert_eq!(renewed_arr[0]["ttl_days"], 21);
+    assert_eq!(custom_renew["skipped_not_due"], 1);
+    assert_ne!(srv1_pk, srv2_pk);
+
+    // Now run default `hogman grant renew --pen renewpen` (default 90d TTL): srv2 now has 21d <= 30d
+    // remaining, so it renews up to 90d and clears the `<= 14d` doctor warning!
+    let default_renew = run_hogman_json(
         &owner_dir,
-        gid,
-        &store_lock,
-        true,
-        short_optin_exp - 6 * 86_400,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "grant",
+            "renew",
+            "--pen",
+            "renewpen",
+        ],
     )
-    .await
-    .unwrap();
+    .await;
+    let renewed_default = default_renew["renewed"].as_array().unwrap();
+    assert_eq!(renewed_default.len(), 1);
+    assert_eq!(renewed_default[0]["host_pubkey"], srv2_pk.to_hex());
+    assert_eq!(renewed_default[0]["ttl_days"], 90);
     assert!(
-        !day1_pass.renewed.iter().any(|a| a.host_pubkey == srv2_pk),
-        "7-day --auto-renew grant MUST NOT renew on day 1 (> 1/3 TTL left)"
+        registry
+            .authority_state(gid)
+            .unwrap()
+            .effective_active_grants()
+            .any(|(_, g)| g.host_pubkey == srv2_pk && g.expires_at_unix > unix_now() + 80 * 86_400),
+        "default grant renew must commit fresh 90d CertGrant to Layer-0"
     );
-    let due_7d_now = short_optin_exp - 2 * 86_400;
-    let due_7d_pass = run_autorenew_pass_for_pen(&owner_dir, gid, &store_lock, true, due_7d_now)
-        .await
-        .unwrap();
-    let srv2_renewed = due_7d_pass
-        .renewed
-        .iter()
-        .find(|a| a.host_pubkey == srv2_pk)
-        .expect("7-day --auto-renew grant must renew at <= 1/3 TTL remaining");
-    assert_eq!(
-        srv2_renewed.expires_at_unix,
-        due_7d_now + 7 * 86_400,
-        "B-M1: renewed 7-day grant MUST keep 7-day TTL and NEVER widen to 90 days"
+
+    let doc_after = run_doctor(&DoctorConfig {
+        state_dir: Some(owner_dir.clone()),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        !doc_after
+            .checks
+            .iter()
+            .any(|c| c.name == "cert_grants" && c.detail.contains("<= 14d")),
+        "doctor cert_grants warning must clear after grant renew"
     );
 
     registry.shutdown().await;
@@ -989,7 +928,6 @@ async fn e2e_kick_handle_and_issue_grant() {
     )
     .await;
     assert_eq!(grant["host_pubkey"], nas_pk.to_hex());
-    assert_eq!(grant["auto_renew_enabled"], false);
 
     // `hogman kick --pen opsfarm alice` MUST exclude owner's own device on handle match!
     let (self_kick_ok, _, _) = run_hogman(
@@ -1197,40 +1135,22 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     .await;
     assert_eq!(apply_game["ok"], true, "apply listener failed: {apply_game}");
 
-    // Start live `HostdServer` reading `streams.json`!
-    let hostd_cfg_path = tmp.join("hostd.json");
-    let hostd_key_path = tmp.join("hostd.key");
-    let _ = run_hogman_json(
-        &host_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "hostd",
-            "init-config",
-            "--pen",
-            "gamepen",
-            "--out",
-            hostd_cfg_path.to_str().unwrap(),
-            "--key-out",
-            hostd_key_path.to_str().unwrap(),
-            "--bind-addr",
-            "127.0.0.1:0",
-        ],
-    )
-    .await;
-    let hostd_cfg = HostdConfig::load_from_file(&hostd_cfg_path).unwrap();
-    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_state = host_store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let hostd = HostdServer::start(hostd_cfg, host_state, ShareCertResolver::new())
+    // Start live host `DaemonRuntime` reading `pens/<gid>/streams.json`!
+    let mut host_dcfg = DaemonConfig::new(host_dir.clone());
+    host_dcfg.allow_insecure_http = true;
+    host_dcfg.allow_relay_disabled = true;
+    host_dcfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let host_daemon = DaemonRuntime::start(host_dcfg)
         .await
-        .unwrap();
-    let host_endpoint_addr = hostd.local_addr();
-    let cancel_hostd = CancellationToken::new();
-    let hostd_task = {
-        let srv = Arc::clone(&hostd);
-        let c = cancel_hostd.clone();
-        tokio::spawn(async move { srv.run(c).await })
-    };
+        .expect("start host DaemonRuntime reading streams.json");
+    assert!(
+        host_daemon.is_pen_hosting(&gid).await,
+        "host daemon must activate embedded HostdServer for streams.json listener"
+    );
+    let host_endpoint_addr = host_daemon
+        .pen_local_addr(&gid)
+        .await
+        .expect("host pen local addr");
 
     // Player syncs and resolves `mcsrv` via TOFU `resolve_connect_target_with_tofu`!
     let _ = run_hogman_json(
@@ -1256,17 +1176,13 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     )
     .expect("player must resolve verified listener mcsrv");
     assert_eq!(resolved.service.host_peer_id, host_pk);
-    let resolved_fqdn = resolved.service.game_fqdn.clone().expect("game fqdn");
-    assert_eq!(
-        resolved_fqdn,
-        format!("mcsrv--gamepen.{}", hogman_cli::cli::DEFAULT_PEN_APEX)
-    );
+    assert_eq!(resolved.service.proto, StreamProto::TcpUdp);
     assert_eq!(resolved.service.default_port, Some(backend_port));
 
-    // Start `GameClientTunnel` with busy advisory_default_port (`backend_port` is already bound by
+    // Start `StreamUdpTunnel` with busy advisory_default_port (`backend_port` is already bound by
     // `backend_tcp`!) -> binds ephemeral 127.0.0.1 cleanly!
-    let client_kc = open_device_keychains(&client_dir).unwrap();
-    let seed = hogman_cli::ops::load_or_init_master_seed(&client_kc).unwrap();
+    let client_hot = open_hot_keychain(&client_dir).unwrap();
+    let seed = hogman_cli::ops::load_or_init_master_seed(&client_hot).unwrap();
     let client_sk = derive_pen_transport_key(&seed, &gid);
     let mut ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *client_sk.as_bytes(), Vec::new());
     ep_cfg.allow_relay_disabled = true;
@@ -1278,12 +1194,13 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     }
 
     // Reject non-loopback `client_addr` fail-closed (#4420)!
-    let bad_tunnel = GameClientTunnel::start_verified(
+    let bad_tunnel = StreamUdpTunnel::start_verified(
         client_ep.clone(),
-        GameTunnelConfig {
-            share_fqdn: resolved_fqdn.clone(),
+        StreamUdpTunnelConfig {
+            service: "mcsrv".to_owned(),
+            gossip_entries_cbor: Vec::new(),
             host_addr: dial_addr.clone(),
-            protocol: GameProtocol::Tcp,
+            proto: StreamProto::TcpUdp,
             local_tcp_port: 0,
             local_udp_port: 0,
             advisory_default_port: resolved.service.default_port,
@@ -1302,12 +1219,13 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
 
     let active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let flag_mon = Arc::clone(&active_flag);
-    let tunnel = GameClientTunnel::start_verified(
+    let tunnel = StreamUdpTunnel::start_verified(
         client_ep.clone(),
-        GameTunnelConfig {
-            share_fqdn: resolved_fqdn.clone(),
+        StreamUdpTunnelConfig {
+            service: "mcsrv".to_owned(),
+            gossip_entries_cbor: Vec::new(),
             host_addr: dial_addr,
-            protocol: GameProtocol::Tcp,
+            proto: StreamProto::TcpUdp,
             local_tcp_port: 0,
             local_udp_port: 0,
             advisory_default_port: resolved.service.default_port,
@@ -1324,7 +1242,7 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
         }),
     )
     .await
-    .expect("GameClientTunnel must start and fall back cleanly when advisory port is busy");
+    .expect("StreamUdpTunnel must start and fall back cleanly when advisory port is busy");
     let bound_tcp = tunnel.local_tcp_addr().unwrap();
     assert!(
         bound_tcp.ip().is_loopback(),
@@ -1344,8 +1262,7 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
 
     tunnel.shutdown().await;
     client_ep.shutdown().await;
-    cancel_hostd.cancel();
-    let _ = hostd_task.await;
+    host_daemon.shutdown().await;
     drop(backend_tcp);
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);

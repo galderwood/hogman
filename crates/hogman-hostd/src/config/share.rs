@@ -4,54 +4,11 @@ use hogman_acme::ShareFqdn;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode, validate_unix_socket_path};
+use crate::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode, validate_unix_socket_path};
 use crate::ssrf::{UpstreamPolicy, validate_upstream_hostname, validate_upstream_ip};
 use crate::{HostdError, Result};
 
 pub use hogman_net::target_validation::{GAME_PORT_DENYLIST, GAME_PORT_MIN, is_denied_game_port};
-
-/// Transport protocol for a hosted TCP (`ALPN_STREAM`) or Direct-Only UDP/TCP+UDP (`ALPN_GAME`)
-/// listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GameProtocol {
-    #[default]
-    Tcp,
-    Udp,
-    TcpUdp,
-}
-
-impl GameProtocol {
-    /// Returns `true` if TCP streams are enabled for this listener.
-    #[inline]
-    pub const fn allows_tcp(self) -> bool {
-        matches!(self, Self::Tcp | Self::TcpUdp)
-    }
-
-    /// Returns `true` if 6-byte framed UDP datagrams are enabled for this listener.
-    #[inline]
-    pub const fn allows_udp(self) -> bool {
-        matches!(self, Self::Udp | Self::TcpUdp)
-    }
-
-    /// Returns the canonical lowercase string label (`"tcp"`, `"udp"`, or `"tcp_udp"`).
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-            Self::TcpUdp => "tcp_udp",
-        }
-    }
-}
-
-/// Authority scope required for a peer to access a configured share.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ShareScope {
-    /// Accessible to all active, non-revoked members of the pen (`<share>--<pen>.<apex>`).
-    RootPen,
-}
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -72,14 +29,13 @@ pub enum UpstreamTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls_pin: Option<String>,
     },
-    /// Local Unix domain socket upstream (default in 3-container sealed sidecar mode).
+    /// Local Unix domain socket upstream.
     UnixSocket {
         path: PathBuf,
         /// Filesystem permission mode expected for the socket parent directory.
         #[serde(default)]
         access_mode: UnixSocketAccessMode,
-        /// `SO_PEERCRED` peer credential verification policy for the bridge/app socket.
-        #[serde(default)]
+        /// `SO_PEERCRED` peer credential verification policy for the local Unix socket.
         peer_cred_policy: UnixPeerCredPolicy,
     },
     /// Confined static folder served via `cap-std` (never follows symlinks outside root).
@@ -101,8 +57,6 @@ pub enum UpstreamTarget {
 pub struct ShareConfig {
     /// Canonical lowercase V2 FQDN (`<share>--<pen>.<apex>`).
     pub fqdn: String,
-    /// Authority scope enforced by `AclController` before dispatching any stream/request.
-    pub scope: ShareScope,
     /// Strictly local upstream target.
     pub target: UpstreamTarget,
     /// Host-local direct-P2P-only enforcement for Web and Folder shares (default `false`).

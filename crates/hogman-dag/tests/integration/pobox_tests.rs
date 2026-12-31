@@ -5,9 +5,9 @@ use hogman_dag::cbor::{
     CanonicalCbor, cbor_u64, decode_canonical_value_int_keys, encode_canonical_value_int_keys,
 };
 use hogman_dag::pobox::{
-    DeviceAddBody, DirectEnvelope, DoorKind, DoorOpenPayload, DoorSecret, KnockPayload,
-    MAX_DOOR_DROP_BYTES, MAX_POBOX_ENVELOPE_BYTES, MAX_SECRET_DROP_BYTES, MAX_SEND_DECISION_BYTES,
-    MAX_SEND_OFFER_BYTES, MAX_TEXT_MESSAGE_BYTES, MailBody, MailScope, OwnerEnvelope,
+    AppEnvelope, DeviceAddBody, DirectEnvelope, DoorKind, DoorOpenPayload, DoorSecret,
+    KnockPayload, MAX_DIRECT_ENVELOPE_BYTES, MAX_DOOR_DROP_BYTES, MAX_POBOX_ENVELOPE_BYTES,
+    MAX_SHOUT_ENVELOPE_BYTES, MailBody, MailScope, OwnerEnvelope, POBOX_APP_DM, POBOX_APP_SHOUT,
     POBOX_CLOCK_SKEW_SECS, POBOX_DEFAULT_MAX_DROPS, POBOX_MAX_DROPS_LIMIT,
     POBOX_SHOUT_PAD_BUCKETS, POBOX_TTL_SECS, POBOX_VERSION, ShoutEnvelope, SignedMailPayload,
     compute_door_drop_id, compute_door_sas, open_direct_mail, open_door_drop, open_owner_mail,
@@ -340,14 +340,15 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
 }
 
 #[test]
-fn direct_mail_max_secret_drop_fits_under_56k_and_checks_bindings() {
+fn direct_mail_max_envelope_fits_under_56k_and_checks_bindings() {
     let sender_sk = Ed25519SecretKey::generate().unwrap();
     let recip_sk = Ed25519SecretKey::generate().unwrap();
     let recip_kp = HybridKemKeyPair::generate().unwrap();
     let recip_ek = recip_kp.public_key().unwrap();
     let group_id = GroupId([0x10; 32]);
 
-    let max_secret = vec![0x5Au8; MAX_SECRET_DROP_BYTES];
+    let max_app = format!("a{}", "b".repeat(63));
+    let max_payload = vec![0x5Au8; MAX_DIRECT_ENVELOPE_BYTES];
     let mut payload = SignedMailPayload {
         version: POBOX_VERSION,
         group_id,
@@ -357,7 +358,7 @@ fn direct_mail_max_secret_drop_fits_under_56k_and_checks_bindings() {
         scope: MailScope::Direct {
             recipient_device_pubkey: recip_sk.public_key(),
         },
-        body: MailBody::SecretDrop(max_secret),
+        body: MailBody::Envelope(AppEnvelope::new(max_app, max_payload).unwrap()),
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     payload.sign(&sender_sk).unwrap();
@@ -377,7 +378,7 @@ fn direct_mail_max_secret_drop_fits_under_56k_and_checks_bindings() {
     let env_wire = env.to_canonical_cbor().unwrap();
     assert!(
         env_wire.len() <= MAX_POBOX_ENVELOPE_BYTES,
-        "max SecretDrop DirectEnvelope {} bytes exceeded {MAX_POBOX_ENVELOPE_BYTES}",
+        "max 44 KiB AppEnvelope DirectEnvelope {} bytes exceeded {MAX_POBOX_ENVELOPE_BYTES}",
         env_wire.len()
     );
     let opened =
@@ -401,11 +402,17 @@ fn direct_mail_max_secret_drop_fits_under_56k_and_checks_bindings() {
     bad_ct.sealed.ciphertext.resize(5000 + 16, 0);
     assert!(bad_ct.validate().is_err());
 
-    // Oversized SecretDrop and TextMessage must fail closed.
+    // Oversized (> 44 KiB) Direct AppEnvelope and invalid app namespace must fail closed.
     let mut too_big = payload.clone();
-    too_big.body = MailBody::SecretDrop(vec![0u8; MAX_SECRET_DROP_BYTES + 1]);
+    too_big.body = MailBody::Envelope(AppEnvelope {
+        app: POBOX_APP_DM.to_owned(),
+        payload: vec![0u8; MAX_DIRECT_ENVELOPE_BYTES + 1],
+    });
     assert!(too_big.validate().is_err());
-    too_big.body = MailBody::TextMessage("a".repeat(MAX_TEXT_MESSAGE_BYTES + 1));
+    too_big.body = MailBody::Envelope(AppEnvelope {
+        app: "INVALID_UPPER".to_owned(),
+        payload: b"ok".to_vec(),
+    });
     assert!(too_big.validate().is_err());
 
     // Zero/negative sent_at_unix must fail closed.
@@ -510,14 +517,14 @@ fn owner_lane_device_add_roundtrip_and_spoofing_rejection() {
 }
 
 #[test]
-fn shout_roundtrip_pinned_binding_epoch_zero_and_secret_drop_forbidden() {
+fn shout_roundtrip_pinned_binding_epoch_zero_and_size_bound() {
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let member_sk = Ed25519SecretKey::generate().unwrap();
     let gmk = Gmk::generate().unwrap();
     let next_gmk = Gmk::generate().unwrap();
     let group_id = GroupId([0x99; 32]);
 
-    // SecretDrop and AgentResult are strictly forbidden in #pen shouts.
+    // Envelopes > 16 KiB are strictly forbidden in #pen shouts (Direct allows up to 44 KiB).
     let bad_shout = SignedMailPayload {
         version: POBOX_VERSION,
         group_id,
@@ -528,25 +535,12 @@ fn shout_roundtrip_pinned_binding_epoch_zero_and_secret_drop_forbidden() {
             gmk_epoch: 1,
             pinned: false,
         },
-        body: MailBody::SecretDrop(b"nope".to_vec()),
+        body: MailBody::Envelope(
+            AppEnvelope::new(POBOX_APP_SHOUT, vec![0x42; MAX_SHOUT_ENVELOPE_BYTES + 1]).unwrap(),
+        ),
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     assert!(bad_shout.validate().is_err());
-
-    let bad_agent_shout = SignedMailPayload {
-        version: POBOX_VERSION,
-        group_id,
-        msg_id: [0x04; 16],
-        sent_at_unix: NOW_UNIX,
-        sender_pubkey: member_sk.public_key(),
-        scope: MailScope::Shout {
-            gmk_epoch: 1,
-            pinned: false,
-        },
-        body: MailBody::AgentResult(b"nope".to_vec()),
-        sig: Ed25519Signature::from_bytes([0u8; 64]),
-    };
-    assert!(bad_agent_shout.validate().is_err());
 
     // gmk_epoch == 0 must fail closed.
     let epoch0 = SignedMailPayload {
@@ -559,7 +553,9 @@ fn shout_roundtrip_pinned_binding_epoch_zero_and_secret_drop_forbidden() {
             gmk_epoch: 0,
             pinned: false,
         },
-        body: MailBody::TextMessage("invalid epoch".to_owned()),
+        body: MailBody::Envelope(
+            AppEnvelope::new(POBOX_APP_SHOUT, b"invalid epoch".to_vec()).unwrap(),
+        ),
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     assert!(epoch0.validate().is_err());
@@ -574,7 +570,10 @@ fn shout_roundtrip_pinned_binding_epoch_zero_and_secret_drop_forbidden() {
             gmk_epoch: 1,
             pinned: true,
         },
-        body: MailBody::TextMessage("maintenance tonight at 22:00 UTC".to_owned()),
+        body: MailBody::Envelope(
+            AppEnvelope::new(POBOX_APP_SHOUT, b"maintenance tonight at 22:00 UTC".to_vec())
+                .unwrap(),
+        ),
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     pinned.sign(&owner_sk).unwrap();
@@ -660,21 +659,17 @@ fn redacted_debug_never_leaks_plaintext_or_secret() {
     assert!(!secret_dbg.contains("171")); // 0xAB
     assert!(!secret_dbg.to_ascii_lowercase().contains("ab"));
 
-    let secret_body = MailBody::SecretDrop(b"TOPSECRET".to_vec());
-    let secret_body_dbg = format!("{secret_body:?}");
-    assert_eq!(secret_body_dbg, "SecretDrop(len=9)");
-    assert!(!secret_body_dbg.contains("TOPSECRET"));
-    assert!(!secret_body_dbg.contains("84")); // b'T'
+    let env_raw = AppEnvelope::new("bot/v1", b"TOPSECRET".to_vec()).unwrap();
+    let env_raw_dbg = format!("{env_raw:?}");
+    assert!(env_raw_dbg.contains("bot/v1"));
+    assert!(env_raw_dbg.contains("payload_len: 9"));
+    assert!(!env_raw_dbg.contains("TOPSECRET"));
+    assert!(!env_raw_dbg.contains("84")); // b'T'
 
-    let agent_body = MailBody::AgentResult(b"TOPSECRET".to_vec());
-    let agent_body_dbg = format!("{agent_body:?}");
-    assert_eq!(agent_body_dbg, "AgentResult(len=9)");
-    assert!(!agent_body_dbg.contains("TOPSECRET"));
-
-    let text_body = MailBody::TextMessage("TOPSECRET".to_owned());
-    let text_body_dbg = format!("{text_body:?}");
-    assert_eq!(text_body_dbg, "TextMessage(len=9)");
-    assert!(!text_body_dbg.contains("TOPSECRET"));
+    let env_body = MailBody::Envelope(env_raw);
+    let env_body_dbg = format!("{env_body:?}");
+    assert_eq!(env_body_dbg, "Envelope(app=\"bot/v1\", len=9)");
+    assert!(!env_body_dbg.contains("TOPSECRET"));
 
     let sender_sk = Ed25519SecretKey::from_bytes([0x12; 32]);
     let recip_sk = Ed25519SecretKey::from_bytes([0x34; 32]);
@@ -687,11 +682,11 @@ fn redacted_debug_never_leaks_plaintext_or_secret() {
         scope: MailScope::Direct {
             recipient_device_pubkey: recip_sk.public_key(),
         },
-        body: MailBody::SecretDrop(b"TOPSECRET".to_vec()),
+        body: MailBody::Envelope(AppEnvelope::new("dm", b"TOPSECRET".to_vec()).unwrap()),
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     let payload_dbg = format!("{payload:?}");
-    assert!(payload_dbg.contains("SecretDrop(len=9)"));
+    assert!(payload_dbg.contains("Envelope(app=\"dm\", len=9)"));
     assert!(!payload_dbg.contains("TOPSECRET"));
 }
 
@@ -769,7 +764,7 @@ fn unknown_key_99_rejected_on_all_wire_types() {
             .is_err()
     );
 
-    let body = MailBody::TextMessage("hello".to_owned());
+    let body = MailBody::Envelope(AppEnvelope::new(POBOX_APP_DM, b"hello".to_vec()).unwrap());
     assert!(
         MailBody::from_canonical_cbor(&with_extra_key_99(&body.to_canonical_cbor().unwrap()))
             .is_err()
@@ -836,7 +831,7 @@ fn unknown_key_99_rejected_on_all_wire_types() {
             gmk_epoch: 1,
             pinned: false,
         },
-        body: MailBody::TextMessage("shout".to_owned()),
+        body: MailBody::Envelope(AppEnvelope::new(POBOX_APP_SHOUT, b"shout".to_vec()).unwrap()),
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     shout_payload.sign(&owner_sk).unwrap();
@@ -914,11 +909,12 @@ fn compute_door_sas_known_answer_and_mismatch_rejection() {
 }
 
 #[test]
-fn shout_bucket_cap_max_text_and_reject_oversized_bucket() {
+fn shout_bucket_cap_max_envelope_and_reject_oversized_bucket() {
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let gmk = Gmk::generate().unwrap();
     let group_id = GroupId([0x61; 32]);
 
+    let max_app = format!("s{}", "x".repeat(63));
     let mut max_shout = SignedMailPayload {
         version: POBOX_VERSION,
         group_id,
@@ -929,14 +925,16 @@ fn shout_bucket_cap_max_text_and_reject_oversized_bucket() {
             gmk_epoch: 1,
             pinned: true,
         },
-        body: MailBody::TextMessage("x".repeat(MAX_TEXT_MESSAGE_BYTES)),
+        body: MailBody::Envelope(
+            AppEnvelope::new(max_app, vec![b'x'; MAX_SHOUT_ENVELOPE_BYTES]).unwrap(),
+        ),
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     max_shout.sign(&owner_sk).unwrap();
     let raw_len = max_shout.to_canonical_cbor().unwrap().len();
     let env = seal_shout_mail(&gmk, &max_shout).unwrap();
     let pt_len = env.ciphertext.len() - AEAD_TAG_LEN;
-    assert_eq!(raw_len, 16_564);
+    assert!(raw_len < *POBOX_SHOUT_PAD_BUCKETS.last().unwrap());
     assert_eq!(pt_len, *POBOX_SHOUT_PAD_BUCKETS.last().unwrap());
     assert_eq!(pt_len, 20_480);
 
@@ -950,155 +948,19 @@ fn shout_bucket_cap_max_text_and_reject_oversized_bucket() {
 }
 
 #[test]
-fn mail_body_send_offer_and_send_decision_cbor_bounds_scope_zeroize_and_redacted_debug() {
-    use hogman_dag::DagError;
-    use zeroize::Zeroize;
-
-    assert_eq!(MAX_SEND_OFFER_BYTES, 16 * 1024);
-    assert_eq!(MAX_SEND_DECISION_BYTES, 4 * 1024);
-
-    let sender_sk = Ed25519SecretKey::generate().unwrap();
-    let recip_sk = Ed25519SecretKey::generate().unwrap();
-    let recip_kp = HybridKemKeyPair::generate().unwrap();
-    let recip_ek = recip_kp.public_key().unwrap();
-    let group_id = GroupId([0x84; 32]);
-
-    // 1. Canonical CBOR encode/decode (exact tags 6 and 7) at boundary sizes (1 byte and max).
-    let offer_min = MailBody::SendOffer(vec![0xA1]);
-    let offer_max = MailBody::SendOffer(vec![0x5Au8; MAX_SEND_OFFER_BYTES]);
-    let decision_min = MailBody::SendDecision(vec![0xB2]);
-    let decision_max = MailBody::SendDecision(vec![0x3Cu8; MAX_SEND_DECISION_BYTES]);
-
-    for (body, expected_tag) in [
-        (&offer_min, 6u64),
-        (&offer_max, 6u64),
-        (&decision_min, 7u64),
-        (&decision_max, 7u64),
-    ] {
-        let cbor = body.to_canonical_cbor().unwrap();
-        let val = decode_canonical_value_int_keys(&cbor).unwrap();
-        let map = val.as_map().expect("MailBody CBOR map");
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[0].0, cbor_u64(0));
-        assert_eq!(map[0].1, cbor_u64(expected_tag));
-        let decoded = MailBody::from_canonical_cbor(&cbor).unwrap();
-        assert_eq!(&decoded, body);
-        assert!(
-            MailBody::from_canonical_cbor(&with_extra_key_99(&cbor)).is_err(),
-            "extra CBOR key must be rejected for tag {expected_tag}"
-        );
-    }
-
-    // 2. Empty and oversized payloads fail validation and CBOR decode fail-closed.
-    assert!(MailBody::SendOffer(vec![]).validate().is_err());
-    assert!(MailBody::SendOffer(vec![]).to_canonical_cbor().is_err());
-    assert!(
-        MailBody::SendOffer(vec![0x11; MAX_SEND_OFFER_BYTES + 1])
-            .validate()
-            .is_err()
-    );
-    assert!(MailBody::SendDecision(vec![]).validate().is_err());
-    assert!(MailBody::SendDecision(vec![]).to_canonical_cbor().is_err());
-    assert!(
-        MailBody::SendDecision(vec![0x22; MAX_SEND_DECISION_BYTES + 1])
-            .validate()
-            .is_err()
-    );
-
-    // Raw CBOR empty / oversize payloads also fail decode.
-    for (tag, bad_bytes) in [
-        (6u64, vec![]),
-        (6u64, vec![0xAA; MAX_SEND_OFFER_BYTES + 1]),
-        (7u64, vec![]),
-        (7u64, vec![0xBB; MAX_SEND_DECISION_BYTES + 1]),
-    ] {
+fn mail_body_retired_tags_1_2_3_5_6_and_7_fail_closed_in_canonical_cbor() {
+    for tag in [1u64, 2u64, 3u64, 5u64, 6u64, 7u64] {
         let raw = Value::Map(vec![
             (cbor_u64(0), cbor_u64(tag)),
-            (cbor_u64(1), Value::Bytes(bad_bytes)),
+            (cbor_u64(1), Value::Bytes(vec![0xA1, 0x01, 0x02])),
         ]);
         let bytes = encode_canonical_value_int_keys(&raw).unwrap();
+        let err = MailBody::from_canonical_cbor(&bytes)
+            .expect_err("retired PO Box MailBody tag must fail closed")
+            .to_string();
         assert!(
-            MailBody::from_canonical_cbor(&bytes).is_err(),
-            "raw CBOR tag {tag} with invalid length must fail decode"
+            err.contains(&format!("invalid PO Box MailBody tag {tag}")),
+            "retired tag {tag} must fail closed with invalid tag error, got: {err}"
         );
     }
-
-    // 3. Direct lane round-trip (sign, seal_direct_mail, open_direct_mail) works at max sizes.
-    for (idx, body) in [offer_max, decision_max].into_iter().enumerate() {
-        let mut payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id,
-            msg_id: [0xC0 + idx as u8; 16],
-            sent_at_unix: NOW_UNIX,
-            sender_pubkey: sender_sk.public_key(),
-            scope: MailScope::Direct {
-                recipient_device_pubkey: recip_sk.public_key(),
-            },
-            body,
-            sig: Ed25519Signature::from_bytes([0u8; 64]),
-        };
-        payload.sign(&sender_sk).unwrap();
-        let env = seal_direct_mail(&recip_ek, &payload).unwrap();
-        let wire = env.to_canonical_cbor().unwrap();
-        assert!(wire.len() <= MAX_POBOX_ENVELOPE_BYTES);
-        let opened =
-            open_direct_mail(&recip_kp, &group_id, &recip_sk.public_key(), &env, NOW_UNIX).unwrap();
-        assert_eq!(opened, payload);
-    }
-
-    // 4. Owner and Shout scopes MUST reject SendOffer and SendDecision fail-closed.
-    for body in [
-        MailBody::SendOffer(b"offer-cbor".to_vec()),
-        MailBody::SendDecision(b"decision-cbor".to_vec()),
-    ] {
-        let owner_payload = SignedMailPayload {
-            version: POBOX_VERSION,
-            group_id,
-            msg_id: [0xD1; 16],
-            sent_at_unix: NOW_UNIX,
-            sender_pubkey: sender_sk.public_key(),
-            scope: MailScope::Owner { owner_epoch: 1 },
-            body: body.clone(),
-            sig: Ed25519Signature::from_bytes([0u8; 64]),
-        };
-        assert!(matches!(
-            owner_payload.validate(),
-            Err(DagError::Unauthorized(_))
-        ));
-
-        for pinned in [false, true] {
-            let shout_payload = SignedMailPayload {
-                version: POBOX_VERSION,
-                group_id,
-                msg_id: [0xD2; 16],
-                sent_at_unix: NOW_UNIX,
-                sender_pubkey: sender_sk.public_key(),
-                scope: MailScope::Shout {
-                    gmk_epoch: 1,
-                    pinned,
-                },
-                body: body.clone(),
-                sig: Ed25519Signature::from_bytes([0u8; 64]),
-            };
-            assert!(matches!(
-                shout_payload.validate(),
-                Err(DagError::Unauthorized(_))
-            ));
-        }
-    }
-
-    // 5. Redacted Debug and Zeroize invariants.
-    let mut dbg_offer = MailBody::SendOffer(b"OFFER-SENSITIVE-FILENAME".to_vec());
-    let dbg_offer_str = format!("{dbg_offer:?}");
-    assert_eq!(dbg_offer_str, "SendOffer(len=24)");
-    assert!(!dbg_offer_str.contains("OFFER-SENSITIVE-FILENAME"));
-    dbg_offer.zeroize();
-    assert!(matches!(&dbg_offer, MailBody::SendOffer(b) if b.is_empty()));
-
-    let mut dbg_decision = MailBody::SendDecision(b"DECISION-SENSITIVE-NOTE".to_vec());
-    let dbg_decision_str = format!("{dbg_decision:?}");
-    assert_eq!(dbg_decision_str, "SendDecision(len=23)");
-    assert!(!dbg_decision_str.contains("DECISION-SENSITIVE-NOTE"));
-    dbg_decision.zeroize();
-    assert!(matches!(&dbg_decision, MailBody::SendDecision(b) if b.is_empty()));
 }

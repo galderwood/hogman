@@ -3,17 +3,18 @@
 //! - `LocalSharesFile` JSON parity with `hogman-hostd` + SSRF/D-92/symlink validation
 //! - 1-command `publish_host_share` / `remove_host_share` + sync + `resolve_game_share`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use url::Url;
 
+use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GameProtocol, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind,
-    HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
-    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant,
-    sign_device_pop, wrap_gmk,
+    CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, Gmk, GrantId, HostShareKind,
+    HybridKemKeyPair, MemberProfile, StreamProto, derive_pen_transport_key,
 };
+use hogman_test_support::spawn_selective_fault_proxy;
 
 use crate::mock_registry::MockRegistry;
 
@@ -21,195 +22,119 @@ use crate::ops::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget,
     PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch,
     TargetValidationPolicy, load_or_init_master_seed, load_verified_pen_gmk, parse_pen_target,
-    publish_host_share, resolve_target_devices, store_device_hybrid_kem,
-    store_owner_kem_keypair, store_pen_gmk, sync_pen_once, unix_now_secs, validate_folder_target,
+    publish_host_share, resolve_target_devices, store_device_hybrid_kem, store_owner_kem_keypair,
+    store_owner_secret_key, store_pen_gmk, sync_pen_once, validate_folder_target,
     validate_game_target, validate_web_target,
 };
-use crate::registry_client::RegistryClient;
+use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    open_device_keychains, PenClientRecord,
+    ClientStore, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, open_hot_keychain,
+    open_owner_vault,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
-struct ApproveCommitOptions {
-    no_auto_renew: bool,
-}
+struct ApproveCommitOptions {}
 
 #[derive(Debug, Clone)]
 struct ApproveInviteOutcome {
     auto_cert_grant_id: Option<GrantId>,
-    auto_renew_enabled: bool,
-}
-
-fn unique_tmp_dir(prefix: &str) -> PathBuf {
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 struct LivePenFixture {
-    _root: PathBuf,
+    _root: TempStateDir,
     reg_url: Url,
     registry: MockRegistry,
+    dag: Mutex<DagFixture>,
     group_id: hogman_dag::GroupId,
     owner_dir: PathBuf,
     owner_sk: Ed25519SecretKey,
-    owner_dev_pk: hogman_dag::Ed25519PublicKey,
+    owner_dev_pk: Ed25519PublicKey,
     gmk: Gmk,
     recovery_phrase: hogman_dag::RecoveryPhrase,
 }
 
 impl LivePenFixture {
     async fn setup(initial_device_is_host: bool) -> Self {
-        let root = unique_tmp_dir("hm-ops-b1");
-        let owner_dir = root.join("owner");
+        Self::setup_with_slug("myfarm", initial_device_is_host).await
+    }
+
+    async fn setup_with_slug(slug: &str, initial_device_is_host: bool) -> Self {
+        hogman_net::ensure_crypto_provider();
+        let root = TempStateDir::new("hm-ops-b1");
+        let owner_dir = root.child("owner");
         std::fs::create_dir_all(&owner_dir).unwrap();
         let registry = MockRegistry::start().await;
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-        let keychain = open_device_keychains(&owner_dir).unwrap();
-        let owner_sk = Ed25519SecretKey::generate().unwrap();
-        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-            &owner_sk.public_key(),
-            WrapAlg::X25519MlKem768,
-        )
-        .unwrap();
-        keychain
-            .store_secret(
-                &KeychainSlot::owner_key(group_id),
-                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                owner_sk.as_bytes(),
-            )
-            .unwrap();
+        let hot = open_hot_keychain(&owner_dir).unwrap();
+        let owner = open_owner_vault(&owner_dir).unwrap();
+        let seed = load_or_init_master_seed(&hot).unwrap();
 
-        let seed = load_or_init_master_seed(&keychain).unwrap();
-        let owner_dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
-        let owner_dev_pk = owner_dev_sk.public_key();
-        let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&keychain, group_id, &owner_kem).unwrap();
-        let owner_ek = owner_kem.public_key().unwrap();
-        let owner_pop = sign_device_pop(&owner_dev_sk, &group_id, &owner_ek).unwrap();
-
-        let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&keychain, group_id, &gmk).unwrap();
-        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-        let dev_wrap = wrap_gmk(&gmk, &owner_ek, &group_id, 1, 1, &owner_dev_pk).unwrap();
-        let rec_wrap = wrap_gmk(
-            &gmk,
-            &rec_bundle.ek_recovery,
-            &group_id,
-            1,
-            1,
-            &rec_bundle.pk_recovery,
-        )
-        .unwrap();
-
-        let owner_kem_for_pen = HybridKemKeyPair::generate().unwrap();
-        store_owner_kem_keypair(&keychain, group_id, &owner_kem_for_pen).unwrap();
-        let owner_pen_ek = owner_kem_for_pen.public_key().unwrap();
-        let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_pen_ek).unwrap();
-
-        let mut dir = DirectorySnapshot {
-            pen_name: "My Farm".to_owned(),
-            pen_slug: "myfarm".to_owned(),
-            owner_ek: Some(owner_pen_ek),
-            ..Default::default()
-        };
-        dir.members.insert(
-            owner_dev_pk,
-            MemberProfile {
-                handle: "owner".to_owned(),
-                device_name: "owner-box".to_owned(),
-                member_id: None,
+        let dag = DagFixture::new_pen_with_builder(
+            slug,
+            initial_device_is_host,
+            true,
+            |gid| derive_pen_transport_key(&seed, gid),
+            |dir, _, _, dev_pk| {
+                dir.pen_name = "My Farm".to_owned();
+                dir.members.insert(
+                    *dev_pk,
+                    MemberProfile {
+                        handle: "owner".to_owned(),
+                        device_name: "owner-box".to_owned(),
+                        member_id: None,
+                    },
+                );
             },
         );
-        let enc_dir =
-            encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_sk.public_key(),
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery,
-                enc_dk_recovery: rec_bundle.enc_dk_recovery,
-                initial_device_pubkey: owner_dev_pk,
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: owner_ek,
-                initial_device_pop: owner_pop,
-                initial_device_is_host,
-                initial_device_wrap: dev_wrap,
-                recovery_wrap: rec_wrap,
-                key_commit,
-                directory: enc_dir,
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs() as i64
-                        - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: Some(owner_ek_hash),
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
+        let group_id = dag.group_id;
+        store_owner_secret_key(&owner, group_id, &dag.owner_sk).unwrap();
+        store_owner_kem_keypair(&owner, group_id, dag.owner_kem.as_ref().unwrap()).unwrap();
+        store_device_hybrid_kem(&hot, group_id, &dag.initial_device_kem).unwrap();
+        store_pen_gmk(&hot, group_id, &dag.gmk).unwrap();
 
         let client = RegistryClient::new(reg_url.clone(), true).unwrap();
         client
-            .create_pen(&owner_sk, &genesis, &[], None)
+            .create_pen(&dag.owner_sk, dag.genesis_entry(), &[], None)
             .await
             .unwrap();
-        let state = AuthorityState::from_genesis(genesis).unwrap();
+
         let rec = PenClientRecord::new_active(
             group_id,
-            state.genesis_hash(),
-            "myfarm".to_owned(),
+            dag.genesis_hash(),
+            slug.to_owned(),
             "pens.example".to_owned(),
-            owner_dev_pk,
-            owner_sk.public_key(),
-            rec_bundle.pk_recovery,
+            dag.initial_device_pk,
+            dag.owner_pk,
+            dag.rec_bundle.pk_recovery,
             1,
             1,
             1,
             1,
-            state.head_hash(),
+            dag.state.head_hash(),
             reg_url.clone(),
             vec![Url::parse("https://relay.example.net").unwrap()],
-            Some(dir),
+            Some(dag.directory.clone()),
         );
         store.upsert_pen(rec).unwrap();
-        store.save_pen_authority_log(&state).unwrap();
+        store.save_pen_authority_log(&dag.state).unwrap();
 
+        let owner_sk = dag.owner_sk.clone();
+        let owner_dev_pk = dag.initial_device_pk;
+        let gmk = dag.gmk.clone();
+        let recovery_phrase = dag.rec_bundle.phrase.clone();
         Self {
             _root: root,
             reg_url,
             registry,
+            dag: Mutex::new(dag),
             group_id,
             owner_dir,
             owner_sk,
             owner_dev_pk,
             gmk,
-            recovery_phrase: rec_bundle.phrase,
+            recovery_phrase,
         }
     }
 
@@ -220,140 +145,55 @@ impl LivePenFixture {
         device_name: &str,
         is_server: bool,
         _for_handle: Option<&str>,
-        opts: ApproveCommitOptions,
-    ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ApproveInviteOutcome) {
-        let dev_dir = self._root.join(name);
+        _opts: ApproveCommitOptions,
+    ) -> (PathBuf, Ed25519PublicKey, ApproveInviteOutcome) {
+        let dev_dir = self._root.child(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
-        let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = open_device_keychains(&self.owner_dir).unwrap();
-        let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
-        let mut state = owner_store
-            .load_pen_authority_log(&self.group_id)
-            .unwrap()
-            .unwrap();
-        let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
+        let dev_hot = open_hot_keychain(&dev_dir).unwrap();
+        let dev_owner = open_owner_vault(&dev_dir).unwrap();
+        let dev_seed = load_or_init_master_seed(&dev_hot).unwrap();
+        let dev_sk = derive_pen_transport_key(&dev_seed, &self.group_id);
 
-        let dev_kc = open_device_keychains(&dev_dir).unwrap();
-        let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
-        let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &self.group_id);
-        let dev_pk = dev_sk.public_key();
-        let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&dev_kc, self.group_id, &dev_kem).unwrap();
-        let dev_ek = dev_kem.public_key().unwrap();
-        let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
-        let wrap = wrap_gmk(
-            &gmk,
-            &dev_ek,
-            &self.group_id,
-            state.owner_epoch(),
-            state.gmk_epoch(),
-            &dev_pk,
-        )
-        .unwrap();
+        let (added, grant_opt, signed_dir, state_snap, dir_snap, dir_seq, genesis_hash, slug) = {
+            let mut dag = self.dag.lock().unwrap();
+            let added = dag.add_device_with_key(dev_sk, is_server);
+            let grant_opt = is_server
+                .then(|| dag.issue_grant(added.pk, AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400));
+            dag.directory.members.insert(
+                added.pk,
+                MemberProfile {
+                    handle: handle.to_owned(),
+                    device_name: device_name.to_owned(),
+                    member_id: None,
+                },
+            );
+            let signed_dir = dag.signed_directory();
+            (
+                added,
+                grant_opt,
+                signed_dir,
+                dag.state.clone(),
+                dag.directory.clone(),
+                dag.directory_seq,
+                dag.genesis_hash(),
+                dag.pen_slug.clone(),
+            )
+        };
+        store_device_hybrid_kem(&dev_hot, self.group_id, &added.kem).unwrap();
+
         let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
-        let add = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: self.group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: self.owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: dev_pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: dev_ek,
-                device_pop: pop,
-                is_host: is_server,
-                device_wrap: wrap,
-            })),
-        }
-        .sign(&self.owner_sk)
-        .unwrap();
-        state.apply_entry(add.clone(), None).unwrap();
         client
-            .append_entry(&self.owner_sk, &self.group_id, &add, None, &[])
+            .append_entry(&self.owner_sk, &self.group_id, &added.entry, None, &[])
             .await
             .unwrap();
-
         let mut auto_cert_grant_id = None;
-        let mut auto_renew_enabled = false;
-        let mut new_auto_grant = None;
-        if is_server {
-            let now_unix = unix_now_secs();
-            let grant_id = GrantId::generate().unwrap();
-            let expires_at_unix =
-                now_unix.saturating_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400));
-            let ns1_grant_sig = sign_acme_root_grant(
-                &self.owner_sk,
-                &self.group_id,
-                state.owner_epoch(),
-                &grant_id,
-                &dev_pk,
-                expires_at_unix,
-            );
-            let grant = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id: self.group_id,
-                seq: state.head_seq() + 1,
-                prev_hash: state.head_hash(),
-                owner_epoch: state.owner_epoch(),
-                recovery_epoch: state.recovery_epoch(),
-                author: self.owner_sk.public_key(),
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: None,
-                op: LogOp::IssueCertGrant(IssueCertGrantOp {
-                    grant_id,
-                    host_pubkey: dev_pk,
-                    expires_at_unix,
-                    ns1_grant_sig,
-                }),
-            }
-            .sign(&self.owner_sk)
-            .unwrap();
-            state.apply_entry(grant.clone(), None).unwrap();
+        if let Some((grant_id, grant_entry)) = grant_opt {
             client
-                .append_entry(&self.owner_sk, &self.group_id, &grant, None, &[])
+                .append_entry(&self.owner_sk, &self.group_id, &grant_entry, None, &[])
                 .await
                 .unwrap();
             auto_cert_grant_id = Some(grant_id);
-            if !opts.no_auto_renew {
-                auto_renew_enabled = true;
-                new_auto_grant = Some(AutoRenewGrantRecord {
-                    grant_id,
-                    host_pubkey: dev_pk,
-                    scope: AutoRenewScope::RootPen,
-                    ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
-                    last_renewed_at_unix: now_unix,
-                    expires_at_unix,
-                });
-            }
         }
-
-        let mut dir = owner_rec.directory.clone().unwrap();
-        dir.members.insert(
-            dev_pk,
-            MemberProfile {
-                handle: handle.to_owned(),
-                device_name: device_name.to_owned(),
-                member_id: None,
-            },
-        );
-        let dir_seq = owner_rec.directory_seq + 1;
-        let signed_dir = hogman_dag::SignedDirectorySnapshot::sign(
-            &self.owner_sk,
-            self.group_id,
-            state.owner_epoch(),
-            state.gmk_epoch(),
-            dir_seq,
-            &gmk,
-            &dir,
-        )
-        .unwrap();
         client
             .put_directory(
                 &self.group_id,
@@ -362,15 +202,14 @@ impl LivePenFixture {
             )
             .await
             .unwrap();
-        owner_store.save_pen_authority_log(&state).unwrap();
+
+        let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
+        owner_store.save_pen_authority_log(&state_snap).unwrap();
         owner_store
             .mutate_pen_atomic(&self.group_id, |r| {
-                r.record_verified_authority_head(&state);
-                r.directory = Some(dir);
+                r.record_verified_authority_head(&state_snap);
+                r.directory = Some(dir_snap);
                 r.directory_seq = dir_seq;
-                if let Some(g) = new_auto_grant.clone() {
-                    r.auto_renew_grants.push(g);
-                }
                 Ok(())
             })
             .unwrap();
@@ -378,32 +217,36 @@ impl LivePenFixture {
         let mut dev_store = ClientStore::open(dev_dir.clone()).unwrap();
         let mut dev_rec = PenClientRecord::new_joined_pin(
             self.group_id,
-            owner_rec.genesis_hash,
+            genesis_hash,
             self.owner_sk.public_key(),
-            dev_pk,
+            added.pk,
         );
         dev_rec.registry_url = self.reg_url.clone();
-        dev_rec.pen_slug = "myfarm".to_owned();
+        dev_rec.pen_slug = slug.clone();
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
 
-        sync_pen_once(&mut dev_store, &dev_kc, "myfarm", None, false, true)
-            .await
-            .unwrap();
+        sync_pen_once(
+            &mut dev_store,
+            &dev_hot,
+            &dev_owner,
+            &slug,
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
 
         (
             dev_dir,
-            dev_pk,
-            ApproveInviteOutcome {
-                auto_cert_grant_id,
-                auto_renew_enabled,
-            },
+            added.pk,
+            ApproveInviteOutcome { auto_cert_grant_id },
         )
     }
 
     async fn shutdown(self) {
         self.registry.shutdown().await;
-        let _ = std::fs::remove_dir_all(&self._root);
     }
 }
 
@@ -435,188 +278,55 @@ fn parse_pen_target_validates_pen_and_rejects_malformed() {
 
 #[test]
 fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambiguity() {
-    let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &sk_owner.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let gmk = Gmk::generate().unwrap();
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-
-    let owner_dev = Ed25519SecretKey::generate().unwrap();
-    let alice_1 = Ed25519SecretKey::generate().unwrap();
-    let alice_2 = Ed25519SecretKey::generate().unwrap();
-    let nas_1 = Ed25519SecretKey::generate().unwrap();
+    let mut dag = DagFixture::new_pen("myfarm");
+    let owner_dev_pk = dag.initial_device_pk;
+    let alice_1 = dag.add_device(false);
+    let alice_2 = dag.add_device(false);
+    let nas_1 = dag.add_device(true);
     let ghost_pk = Ed25519SecretKey::generate().unwrap().public_key();
 
-    let mk_dev = |sk: &Ed25519SecretKey| {
-        let kem = HybridKemKeyPair::generate().unwrap();
-        let ek = kem.public_key().unwrap();
-        let pop = sign_device_pop(sk, &group_id, &ek).unwrap();
-        let wrap = wrap_gmk(&gmk, &ek, &group_id, 1, 1, &sk.public_key()).unwrap();
-        (ek, pop, wrap)
-    };
-    let (o_ek, o_pop, o_wrap) = mk_dev(&owner_dev);
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )
-    .unwrap();
-
-    let mut dir = DirectorySnapshot {
-        pen_name: "Farm".to_owned(),
-        pen_slug: "myfarm".to_owned(),
-        ..Default::default()
-    };
-    dir.members.insert(
-        owner_dev.public_key(),
-        MemberProfile {
-            handle: "owner".to_owned(),
-            device_name: "owner-mac".to_owned(),
-            member_id: None,
-        },
-    );
-    dir.members.insert(
-        alice_1.public_key(),
-        MemberProfile {
-            handle: "alice".to_owned(),
-            device_name: "workstation".to_owned(),
-            member_id: None,
-        },
-    );
-    dir.members.insert(
-        alice_2.public_key(),
-        MemberProfile {
-            handle: "alice".to_owned(),
-            device_name: "alice-phone".to_owned(),
-            member_id: None,
-        },
-    );
-    dir.members.insert(
-        nas_1.public_key(),
-        MemberProfile {
-            handle: "nas".to_owned(),
-            device_name: "workstation".to_owned(), // intentional machine-name collision with alice_1!,
-            member_id: None,
-        },
-    );
-    // Directory-only ghost device (NOT in Layer-0 active_devices!)
-    dir.members.insert(
-        ghost_pk,
-        MemberProfile {
-            handle: "ghost".to_owned(),
-            device_name: "ghost-box".to_owned(),
-            member_id: None,
-        },
-    );
-
-    let enc_dir =
-        encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: sk_owner.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery,
-            enc_dk_recovery: rec_bundle.enc_dk_recovery,
-            initial_device_pubkey: owner_dev.public_key(),
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: o_ek,
-            initial_device_pop: o_pop,
-            initial_device_is_host: false,
-            initial_device_wrap: o_wrap,
-            recovery_wrap: rec_wrap,
-            key_commit,
-            directory: enc_dir,
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
+    dag.directory.pen_name = "Farm".to_owned();
+    for (pk, handle, dev) in [
+        (owner_dev_pk, "owner", "owner-mac"),
+        (alice_1.pk, "alice", "workstation"),
+        (alice_2.pk, "alice", "alice-phone"),
+        (nas_1.pk, "nas", "workstation"), // intentional machine-name collision with alice_1!
+        (ghost_pk, "ghost", "ghost-box"), // directory-only ghost device (NOT in Layer-0 active_devices!)
+    ] {
+        dag.directory.members.insert(
+            pk,
+            MemberProfile {
+                handle: handle.to_owned(),
+                device_name: dev.to_owned(),
+                member_id: None,
+            },
+        );
     }
-    .sign(&sk_owner)
-    .unwrap();
-    let mut state = AuthorityState::from_genesis(genesis).unwrap();
-
-    for (sk, is_host) in [(&alice_1, false), (&alice_2, false), (&nas_1, true)] {
-        let (ek, pop, wrap) = mk_dev(sk);
-        let e = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: sk.public_key(),
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: ek,
-                device_pop: pop,
-                is_host,
-                device_wrap: wrap,
-            })),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-        state.apply_entry(e, None).unwrap();
-    }
+    let state = &dag.state;
+    let dir = &dag.directory;
 
     // 1. Directory-only ghost device MUST be ignored fail-closed.
-    assert!(resolve_target_devices(&state, &dir, "ghost", ResolveDeviceOpts::default()).is_err());
+    assert!(resolve_target_devices(state, dir, "ghost", ResolveDeviceOpts::default()).is_err());
     assert!(
-        resolve_target_devices(
-            &state,
-            &dir,
-            &ghost_pk.to_hex(),
-            ResolveDeviceOpts::default()
-        )
-        .is_err()
+        resolve_target_devices(state, dir, &ghost_pk.to_hex(), ResolveDeviceOpts::default())
+            .is_err()
     );
 
     // 2. Handle-based kick excludes owner's own device, while exact 64-hex bypasses `exclude_device` (#4416).
     let kick_opts = ResolveDeviceOpts {
         require_host: false,
-        exclude_device: Some(owner_dev.public_key()),
+        exclude_device: Some(owner_dev_pk),
     };
-    assert!(resolve_target_devices(&state, &dir, "owner", kick_opts).is_err());
+    assert!(resolve_target_devices(state, dir, "owner", kick_opts).is_err());
     let explicit_self =
-        resolve_target_devices(&state, &dir, &owner_dev.public_key().to_hex(), kick_opts).unwrap();
+        resolve_target_devices(state, dir, &owner_dev_pk.to_hex(), kick_opts).unwrap();
     assert!(
-        matches!(explicit_self, ResolvedDeviceMatch::ExactPubkey(c) if c.device_pubkey == owner_dev.public_key())
+        matches!(explicit_self, ResolvedDeviceMatch::ExactPubkey(c) if c.device_pubkey == owner_dev_pk)
     );
 
     // 3. Handle resolves all Layer-0-active devices for alice.
     let alice_match =
-        resolve_target_devices(&state, &dir, "ALICE", ResolveDeviceOpts::default()).unwrap();
+        resolve_target_devices(state, dir, "ALICE", ResolveDeviceOpts::default()).unwrap();
     match alice_match {
         ResolvedDeviceMatch::Handle { handle, devices } => {
             assert_eq!(handle, "alice");
@@ -627,13 +337,13 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
 
     // 4. Unique case-insensitive machine name resolves cleanly; duplicate returns Ambiguous (#4429).
     let uniq =
-        resolve_target_devices(&state, &dir, "ALICE-PHONE", ResolveDeviceOpts::default()).unwrap();
+        resolve_target_devices(state, dir, "ALICE-PHONE", ResolveDeviceOpts::default()).unwrap();
     assert!(
-        matches!(uniq, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == alice_2.public_key())
+        matches!(uniq, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == alice_2.pk)
     );
 
     let ambig =
-        resolve_target_devices(&state, &dir, "workstation", ResolveDeviceOpts::default()).unwrap();
+        resolve_target_devices(state, dir, "workstation", ResolveDeviceOpts::default()).unwrap();
     assert!(matches!(ambig, ResolvedDeviceMatch::Ambiguous(ref v) if v.len() == 2));
     assert!(ambig.into_unambiguous_devices("workstation").is_err());
 
@@ -642,17 +352,17 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         require_host: true,
         exclude_device: None,
     };
-    assert!(resolve_target_devices(&state, &dir, "alice", host_opts).is_err());
-    let host_ws = resolve_target_devices(&state, &dir, "workstation", host_opts).unwrap();
+    assert!(resolve_target_devices(state, dir, "alice", host_opts).is_err());
+    let host_ws = resolve_target_devices(state, dir, "workstation", host_opts).unwrap();
     assert!(
-        matches!(host_ws, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == nas_1.public_key() && c.is_host)
+        matches!(host_ws, ResolvedDeviceMatch::UniqueDeviceName(c) if c.device_pubkey == nas_1.pk && c.is_host)
     );
 }
 
 #[test]
 fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symlinks() {
-    let tmp = unique_tmp_dir("hm-share-val");
-    let real_folder = tmp.join("docs");
+    let tmp = TempStateDir::new("share-val");
+    let real_folder = tmp.child("docs");
     std::fs::create_dir_all(&real_folder).unwrap();
 
     // 1. JSON schema parity with hogman_hostd::config::LocalSharesFile (v2: Web | Folder only).
@@ -720,14 +430,14 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
         );
     }
 
-    // 3. Game target D-92 validation.
-    assert!(validate_game_target(GameProtocol::Udp, "127.0.0.1:25565", &policy).is_ok());
-    assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:443", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:5432", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Udp, "127.0.0.1:6379", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Udp, "169.254.1.1:25565", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Tcp, "8.8.8.8:25565", &policy).is_err());
-    assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:9443", &policy).is_err());
+    // 3. Stream/Game target D-92 validation.
+    assert!(validate_game_target(StreamProto::Udp, "127.0.0.1:25565", &policy).is_ok());
+    assert!(validate_game_target(StreamProto::Tcp, "127.0.0.1:443", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Tcp, "127.0.0.1:5432", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Udp, "127.0.0.1:6379", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Udp, "169.254.1.1:25565", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Tcp, "8.8.8.8:25565", &policy).is_err());
+    assert!(validate_game_target(StreamProto::Tcp, "127.0.0.1:9443", &policy).is_err());
 
     // 4. Folder target symlink/junction/UNC rejection (Unix + Windows) and fail-closed fallback.
     #[cfg(unix)]
@@ -784,7 +494,6 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
             "unexpected unsupported-platform folder target error: {err}"
         );
     }
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
@@ -801,14 +510,14 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         )
         .await;
     assert!(approve_srv.auto_cert_grant_id.is_some());
-    assert!(approve_srv.auto_renew_enabled);
 
     // 1. Personal device (owner_dir has is_host=false) MUST be rejected from publish_host_share!
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
     let personal_err = publish_host_share(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
         PublishHostShareRequest {
             pen_target: parse_pen_target("myfarm").unwrap(),
             slug: "bad".to_owned(),
@@ -817,7 +526,6 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
@@ -835,9 +543,9 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     );
 
     // 2. Server publishes a Web share, a Folder share (cross-platform Unix+Windows `#6472`),
-    //    and a UDP listener (`streams.json` v2 -> `HostShareKind::Game`).
+    //    and a UDP listener (`streams.json` v2 -> unified `HostShareKind::Stream`).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
-    let srv_kc = open_device_keychains(&server_dir).unwrap();
+    let srv_kc = open_hot_keychain(&server_dir).unwrap();
     let web_out = publish_host_share(
         &mut srv_store,
         &srv_kc,
@@ -849,7 +557,6 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
@@ -863,7 +570,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     assert!(web_out.shares_file.exists());
 
     // Cross-platform valid folder publish (`#6472` Windows + Unix parity).
-    let shared_folder = unique_tmp_dir("hm-pub-folder");
+    let shared_folder = TempStateDir::new("pub-folder");
     let folder_out = publish_host_share(
         &mut srv_store,
         &srv_kc,
@@ -871,10 +578,9 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             pen_target: parse_pen_target("myfarm").unwrap(),
             slug: "photos".to_owned(),
             target: PublishShareTarget::Folder {
-                root_dir: shared_folder.clone(),
+                root_dir: shared_folder.path().to_path_buf(),
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
@@ -907,7 +613,15 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     assert_eq!(game_out.service, "minecraft");
 
     // 3. Owner syncs -> receives verified SignedHostShares, pins host, and resolves UDP listener!
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     let owner_rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
@@ -925,12 +639,9 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         None,
     )
     .unwrap();
-    assert_eq!(
-        resolved_game.service.game_fqdn.as_deref(),
-        Some("minecraft--myfarm.pens.example")
-    );
+    assert_eq!(resolved_game.service.slug, "minecraft");
     assert_eq!(resolved_game.service.host_peer_id, server_pk);
-    assert_eq!(resolved_game.service.proto, GameProtocol::Udp);
+    assert_eq!(resolved_game.service.proto, StreamProto::Udp);
     assert_eq!(resolved_game.service.default_port, Some(25565));
 
     // Attempting connect resolution on Web share `plex` MUST fail closed!
@@ -953,9 +664,17 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
     assert_eq!(rm.shares_seq, 4);
     assert!(rm.registry_synced);
 
-    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    sync_pen_once(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let owner_rec2 = owner_store.get_pen(&fx.group_id).unwrap().clone();
     let state2 = owner_store
         .load_pen_authority_log(&fx.group_id)
@@ -965,7 +684,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         crate::ops::resolve_connect_target_with_tofu(None, &state2, &owner_rec2, "minecraft", None)
             .is_err()
     );
-    let _ = std::fs::remove_dir_all(&shared_folder);
+    drop(shared_folder);
 
     // 5. CC-10 #3: Failed registry `put_host_shares` upload MUST leave local `shares.json` AND
     //    `local_host_shares_seq` completely untouched on disk!
@@ -990,7 +709,6 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
@@ -1049,107 +767,75 @@ fn wildcard_self_listener_blocks_rfc1918_and_ula_targets_in_cli_validation() {
     }
     for blocked_game in ["192.168.1.50:7842", "[fd00::1]:7842", "192.168.1.50:7843"] {
         assert!(
-            validate_game_target(GameProtocol::Udp, blocked_game, &policy).is_err(),
+            validate_game_target(StreamProto::Udp, blocked_game, &policy).is_err(),
             "CLI wildcard self-listener MUST block game target {blocked_game}"
         );
     }
     assert!(validate_web_target("http://192.168.1.50:8080", &policy).is_ok());
-    assert!(validate_game_target(GameProtocol::Udp, "192.168.1.50:25565", &policy).is_ok());
+    assert!(validate_game_target(StreamProto::Udp, "192.168.1.50:25565", &policy).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
-fn signal_hostd_sighup_rejects_pid_overflow_and_self_pid_and_save_preserves_existing_parent_mode() {
-    #[cfg(unix)]
+fn save_local_shares_file_preserves_existing_parent_mode_and_hardens_new_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+
     use crate::ops::save_local_shares_file;
-    use crate::ops::signal_hostd_sighup;
 
-    let tmp = unique_tmp_dir("hm-sighup-pid-bounds");
-    let pid_file = tmp.join("hostd.pid");
+    let tmp = TempStateDir::new("shares-pm");
+    let existing_parent = tmp.child("existing-parent");
+    std::fs::create_dir_all(&existing_parent).unwrap();
+    std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    for bad_pid in [
-        0u32,
-        1u32,
-        (i32::MAX as u32) + 1,
-        u32::MAX,
-        std::process::id(),
-    ] {
-        std::fs::write(&pid_file, format!("{bad_pid}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let err = signal_hostd_sighup(&pid_file).expect_err(&format!(
-            "unsafe PID {bad_pid} MUST be refused before /bin/kill"
-        ));
-        assert!(
-            err.to_string().contains("refusing to signal unsafe PID"),
-            "unexpected error for PID {bad_pid}: {err}"
-        );
-    }
+    let direct_shares = existing_parent.join("shares.json");
+    save_local_shares_file(
+        &direct_shares,
+        &LocalSharesFile::empty(Some("myfarm".to_owned())),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "save_local_shares_file MUST NOT chmod pre-existing parent directory"
+    );
+    assert_eq!(
+        std::fs::metadata(&direct_shares)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
 
-    // Verify save_local_shares_file does NOT chmod pre-existing parent directories, while
-    // newly created subdirectories receive 0700.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let existing_parent = tmp.join("existing-parent");
-        std::fs::create_dir_all(&existing_parent).unwrap();
-        std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let direct_shares = existing_parent.join("shares.json");
-        save_local_shares_file(
-            &direct_shares,
-            &LocalSharesFile::empty(Some("myfarm".to_owned())),
-        )
-        .unwrap();
-        assert_eq!(
-            std::fs::metadata(&existing_parent)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755,
-            "save_local_shares_file MUST NOT chmod pre-existing parent directory"
-        );
-        assert_eq!(
-            std::fs::metadata(&direct_shares)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-
-        let created_sub = existing_parent.join("newly-created");
-        let nested_shares = created_sub.join("shares.json");
-        save_local_shares_file(
-            &nested_shares,
-            &LocalSharesFile::empty(Some("myfarm".to_owned())),
-        )
-        .unwrap();
-        assert_eq!(
-            std::fs::metadata(&created_sub)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700,
-            "newly created directory must be chmod 0700"
-        );
-        assert_eq!(
-            std::fs::metadata(&existing_parent)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755,
-            "pre-existing ancestor mode must remain untouched"
-        );
-    }
-
-    let _ = std::fs::remove_dir_all(&tmp);
+    let created_sub = existing_parent.join("newly-created");
+    let nested_shares = created_sub.join("shares.json");
+    save_local_shares_file(
+        &nested_shares,
+        &LocalSharesFile::empty(Some("myfarm".to_owned())),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::metadata(&created_sub)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "newly created directory must be chmod 0700"
+    );
+    assert_eq!(
+        std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "pre-existing ancestor mode must remain untouched"
+    );
 }
 
 #[cfg(unix)]
@@ -1159,8 +845,8 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
 
     use super::share_target_validation::validate_folder_target_with_home;
 
-    let tmp = unique_tmp_dir("hm-cli-sensitive-folders");
-    let fake_home = tmp.join("fake-home");
+    let tmp = TempStateDir::new("sens-fold");
+    let fake_home = tmp.child("fake-home");
     let home_hogman = fake_home.join(".hogman");
     let home_ssh = fake_home.join(".ssh");
     let home_media_photos = fake_home.join("Media").join("Photos");
@@ -1255,12 +941,12 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
     let state_child = state_dir.join("pens");
     std::fs::create_dir_all(&state_child).unwrap();
     for forbidden in [
-        &tmp,         // ancestor containing state_dir / keys / shares / pid
-        &state_dir,   // state_dir itself
-        &state_child, // inside state_dir
-        &keys_dir,    // keychain dir
-        &shares_dir,  // shares_file & cert_status_file parent
-        &pid_dir,     // pid_file parent
+        tmp.path(),            // ancestor containing state_dir / keys / shares / pid
+        state_dir.as_path(),   // state_dir itself
+        state_child.as_path(), // inside state_dir
+        keys_dir.as_path(),    // keychain dir
+        shares_dir.as_path(),  // shares_file & cert_status_file parent
+        pid_dir.as_path(),     // pid_file parent
     ] {
         assert!(
             validate_folder_target_with_home(forbidden, &policy, Some(&fake_home)).is_err(),
@@ -1283,7 +969,7 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
         )
         .await;
     let mut srv_store = ClientStore::open(srv_dir.clone()).unwrap();
-    let srv_kc = open_device_keychains(&srv_dir).unwrap();
+    let srv_kc = open_hot_keychain(&srv_dir).unwrap();
 
     for bad_root in [
         srv_dir.clone(),
@@ -1301,7 +987,6 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
                     root_dir: bad_root.clone(),
                 },
                 shares_file_override: None,
-                pid_file_override: None,
                 forbidden_self_ports: Vec::new(),
                 offline: true,
                 allow_insecure_http: true,
@@ -1317,164 +1002,6 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
     }
 
     fx.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[cfg(unix)]
-#[test]
-fn signal_hostd_sighup_requires_live_flock_and_refuses_stale_recycled_pid() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
-
-    use crate::ops::{pid_lock_path, signal_hostd_sighup};
-
-    let tmp = unique_tmp_dir("hm-sighup-flock");
-    let pid_file = tmp.join("hostd.pid");
-    let lock_file_path = pid_lock_path(&pid_file);
-
-    // Spawn a harmless same-UID child process simulating a recycled PID.
-    let mut child = Command::new("/bin/sleep")
-        .arg("30")
-        .spawn()
-        .expect("spawn /bin/sleep child");
-    let child_pid = child.id();
-
-    std::fs::write(&pid_file, format!("{child_pid}\n")).unwrap();
-    std::fs::set_permissions(&pid_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    // 1. Stale hostd.pid with MISSING hostd.pid.lock -> MUST NOT send SIGHUP!
-    let missing_res = signal_hostd_sighup(&pid_file).expect("missing lock returns Ok(false)");
-    assert!(
-        !missing_res.signaled,
-        "stale PID without hostd.pid.lock MUST NEVER be signaled"
-    );
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "child process MUST remain untouched when hostd.pid.lock is missing"
-    );
-
-    // 2. Stale hostd.pid with UNLOCKED 0600 hostd.pid.lock -> MUST NOT send SIGHUP!
-    std::fs::write(&lock_file_path, b"").unwrap();
-    std::fs::set_permissions(&lock_file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let unlocked_res = signal_hostd_sighup(&pid_file).expect("unlocked lock returns Ok(false)");
-    assert!(
-        !unlocked_res.signaled,
-        "stale PID with unlocked hostd.pid.lock MUST NEVER be signaled"
-    );
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "child process MUST remain untouched when hostd.pid.lock is not held"
-    );
-
-    // 3. Symlinked hostd.pid.lock -> MUST fail closed via O_NOFOLLOW without signaling!
-    std::fs::remove_file(&lock_file_path).unwrap();
-    let dummy_target = tmp.join("dummy.lock");
-    std::fs::write(&dummy_target, b"").unwrap();
-    std::fs::set_permissions(&dummy_target, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::os::unix::fs::symlink(&dummy_target, &lock_file_path).unwrap();
-    assert!(
-        signal_hostd_sighup(&pid_file).is_err(),
-        "symlinked hostd.pid.lock MUST fail closed"
-    );
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "child process MUST remain untouched on symlinked lock file"
-    );
-    std::fs::remove_file(&lock_file_path).unwrap();
-
-    // 4. Held exclusive flock on 0600 hostd.pid.lock -> proves live hostd, sends SIGHUP!
-    let held_lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_file_path)
-        .unwrap();
-    std::fs::set_permissions(&lock_file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    held_lock.lock().expect("acquire exclusive flock");
-
-    let live_res = signal_hostd_sighup(&pid_file).expect("live locked PID should be signaled");
-    assert!(
-        live_res.signaled,
-        "held exclusive flock on hostd.pid.lock MUST allow SIGHUP"
-    );
-    assert_eq!(live_res.pid, Some(child_pid));
-
-    drop(held_lock);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn fric034_missing_hostd_pid_reports_daemon_auto_reload_when_daemon_lock_held() {
-    use crate::lock_log::DaemonLockGuard;
-    use crate::ops::{DAEMON_AUTO_RELOAD_NOTE, signal_hostd_sighup_with_state_dir};
-
-    let state_dir = unique_tmp_dir("hm-fric034-daemon-reload");
-    let pid_file = state_dir.join("pens").join("deadbeef").join("hostd.pid");
-
-    // 1. Neither hostd.pid nor daemon lock present -> prompts to start hogman daemon.
-    let no_daemon = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
-        .expect("missing pid without daemon returns Ok");
-    assert!(!no_daemon.signaled);
-    assert_eq!(no_daemon.pid, None);
-    let no_daemon_note = no_daemon.note.as_deref().unwrap_or("");
-    assert!(
-        no_daemon_note.contains("no local hostd.pid found")
-            && no_daemon_note.contains("start hogman daemon"),
-        "expected missing-daemon guidance, got: {no_daemon_note}"
-    );
-
-    // 2. Live `hogman daemon` lock held without hostd.pid -> `signaled: false` stays truthful,
-    //    note MUST NOT say "start hogman daemon" and MUST state automatic reload.
-    let daemon_guard = DaemonLockGuard::acquire(&state_dir).expect("acquire daemon lock");
-    let with_daemon = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
-        .expect("missing pid with live daemon returns Ok");
-    assert!(!with_daemon.signaled);
-    assert_eq!(with_daemon.pid, None);
-    assert_eq!(
-        with_daemon.note.as_deref(),
-        Some(DAEMON_AUTO_RELOAD_NOTE),
-        "live daemon lock must yield truthful auto-reload note"
-    );
-    assert!(
-        !with_daemon
-            .note
-            .as_deref()
-            .unwrap_or("")
-            .contains("start hogman daemon"),
-        "note must never tell user to start hogman daemon while daemon is running"
-    );
-    drop(daemon_guard);
-
-    // 3. Standalone `hogman game connect` lock (not `Daemon`) MUST NOT claim daemon auto-reload.
-    #[cfg(unix)]
-    {
-        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&state_dir)
-            .expect("acquire standalone game lock")
-            .expect("lock free");
-        let with_game = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
-            .expect("missing pid with standalone game lock returns Ok");
-        assert!(!with_game.signaled);
-        assert_ne!(
-            with_game.note.as_deref(),
-            Some(DAEMON_AUTO_RELOAD_NOTE),
-            "standalone game connect lock must NOT claim hogman daemon auto-reload"
-        );
-        assert!(
-            with_game
-                .note
-                .as_deref()
-                .unwrap_or("")
-                .contains("no local hostd.pid found"),
-            "standalone game connect should keep missing-daemon note: {:?}",
-            with_game.note
-        );
-        drop(game_guard);
-    }
-
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 impl LivePenFixture {
@@ -1524,28 +1051,12 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
         .await;
 
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
 
     // Manually commit ONLY `SetDeviceHost(true)` without `IssueCertGrant` (half-failure!).
     let mut state = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
-    let set_host_only = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: fx.group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: fx.owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::SetDeviceHost(hogman_dag::SetDeviceHostOp {
-            device_pubkey: dev_pk,
-            is_host: true,
-        }),
-    }
-    .sign(&fx.owner_sk)
-    .unwrap();
+    let set_host_only = fx.dag.lock().unwrap().set_device_host(dev_pk, true);
     state.apply_entry(set_host_only.clone(), None).unwrap();
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
     client
@@ -1562,12 +1073,14 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
     let seq_after_half_fail = state.head_seq();
 
     // Retry `server_enable`: MUST skip SetDeviceHost(true) and issue ONLY the missing 90-day grant!
-    let retry_out = crate::ops::server_enable(&mut store, &kc, "myfarm", dev_pk, false, true)
-        .await
-        .expect("S7: retrying server_enable after half-failure must issue missing Root-Pen grant");
+    let retry_out =
+        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, true)
+            .await
+            .expect(
+                "S7: retrying server_enable after half-failure must issue missing Root-Pen grant",
+            );
     assert_eq!(retry_out.set_host_seq, seq_after_half_fail);
     assert_eq!(retry_out.cert_grant_seq, seq_after_half_fail + 1);
-    assert!(retry_out.auto_renew_enabled);
 
     let st_after = fx.registry.authority_state(fx.group_id).unwrap();
     assert_eq!(
@@ -1580,17 +1093,10 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
             .effective_active_grants()
             .any(|(id, _)| *id == retry_out.cert_grant_id)
     );
-    assert!(
-        store
-            .get_pen(&fx.group_id)
-            .unwrap()
-            .auto_renew_grants
-            .iter()
-            .any(|g| g.grant_id == retry_out.cert_grant_id)
-    );
 
     // Calling `server_enable` again when BOTH `is_host` AND valid Root-Pen grant exist must report already enabled!
-    let already_err = crate::ops::server_enable(&mut store, &kc, "myfarm", dev_pk, false, true)
+    let already_err =
+        crate::ops::server_enable(&mut store, &hot, &owner, "myfarm", dev_pk, true)
         .await
         .expect_err(
             "server_enable with active host + valid Root-Pen grant must report already enabled",
@@ -1598,355 +1104,6 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
     assert!(already_err.to_string().contains("already enabled"));
 
     fx.shutdown().await;
-}
-
-/// Spawns a local TCP reverse proxy that intercepts requests matching `intercept_substr` (in the
-/// HTTP request line) and returns `status_line`, forwarding all other requests to `upstream_addr`.
-async fn spawn_selective_fault_proxy(
-    upstream_addr: std::net::SocketAddr,
-    intercept_substr: &'static str,
-    status_line: &'static str,
-    fault_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> (Url, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        while let Ok((mut client_sock, _)) = listener.accept().await {
-            let fault = fault_enabled.clone();
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let header_end = loop {
-                    let Ok(n) = client_sock.read(&mut tmp).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                };
-                let headers_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                let content_len: usize = headers_str
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        if k.eq_ignore_ascii_case("content-length") {
-                            v.trim().parse().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                while buf.len() < header_end + content_len {
-                    let Ok(n) = client_sock.read(&mut tmp).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                }
-                let first_line = headers_str.lines().next().unwrap_or("");
-                if fault.load(std::sync::atomic::Ordering::SeqCst)
-                    && first_line.contains(intercept_substr)
-                {
-                    let resp = format!(
-                        "{status_line}\r\nContent-Length: 17\r\nConnection: close\r\n\r\ninjected failure\n"
-                    );
-                    let _ = client_sock.write_all(resp.as_bytes()).await;
-                    let _ = client_sock.shutdown().await;
-                    return;
-                }
-                let Ok(mut upstream) = TcpStream::connect(upstream_addr).await else {
-                    return;
-                };
-                let rewritten = headers_str.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
-                let _ = upstream.write_all(rewritten.as_bytes()).await;
-                let _ = upstream.write_all(&buf[header_end..]).await;
-                let _ = tokio::io::copy(&mut upstream, &mut client_sock).await;
-                let _ = client_sock.shutdown().await;
-            });
-        }
-    });
-    (Url::parse(&format!("http://{proxy_addr}")).unwrap(), handle)
-}
-
-/// Helper to create a legacy pen (Genesis with `owner_ek_hash: None` and no `owner_kem_key`).
-async fn setup_legacy_pen_without_owner_ek() -> (
-    PathBuf,
-    MockRegistry,
-    Url,
-    hogman_dag::GroupId,
-    Ed25519SecretKey,
-    AuthorityState,
-) {
-    let root = unique_tmp_dir("hm-ops-s8-legacy");
-    let owner_dir = root.join("owner");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&owner_dir).unwrap();
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    keychain
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
-            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-            owner_sk.as_bytes(),
-        )
-        .unwrap();
-    let seed = load_or_init_master_seed(&keychain).unwrap();
-    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
-    let dev_pk = dev_sk.public_key();
-    let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&keychain, group_id, &dev_kem).unwrap();
-    let dev_ek = dev_kem.public_key().unwrap();
-    let dev_pop = sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap();
-    let gmk = Gmk::generate().unwrap();
-    store_pen_gmk(&keychain, group_id, &gmk).unwrap();
-    let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )
-    .unwrap();
-    let mut dir = DirectorySnapshot {
-        pen_name: "Legacy Pen".to_owned(),
-        pen_slug: "legacypen".to_owned(),
-        owner_ek: None,
-        ..Default::default()
-    };
-    dir.members.insert(
-        dev_pk,
-        MemberProfile {
-            handle: "owner".to_owned(),
-            device_name: "owner-box".to_owned(),
-            member_id: None,
-        },
-    );
-    let enc_dir =
-        encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner_sk.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery,
-            enc_dk_recovery: rec_bundle.enc_dk_recovery,
-            initial_device_pubkey: dev_pk,
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: dev_ek,
-            initial_device_pop: dev_pop,
-            initial_device_is_host: false,
-            initial_device_wrap: dev_wrap,
-            recovery_wrap: rec_wrap,
-            key_commit,
-            directory: enc_dir,
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                unix_now_secs() - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    let client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    client
-        .create_pen(&owner_sk, &genesis, &[], None)
-        .await
-        .unwrap();
-    let state = AuthorityState::from_genesis(genesis).unwrap();
-    let rec = PenClientRecord::new_active(
-        group_id,
-        state.genesis_hash(),
-        "legacypen".to_owned(),
-        "pens.example".to_owned(),
-        dev_pk,
-        owner_sk.public_key(),
-        rec_bundle.pk_recovery,
-        1,
-        1,
-        1,
-        1,
-        state.head_hash(),
-        reg_url.clone(),
-        vec![Url::parse("https://relay.example.net").unwrap()],
-        Some(dir),
-    );
-    store.upsert_pen(rec).unwrap();
-    store.save_pen_authority_log(&state).unwrap();
-    (owner_dir, registry, reg_url, group_id, owner_sk, state)
-}
-
-/// S8: Legacy `CommitOwnerEk` upgrade:
-/// 1. Transient registry failure (HTTP 402/503) warns and NEVER fails `sync_pen_once`; stages key
-///    ONLY in `pending_owner_kem_key` leaving active `owner_kem_key` absent.
-/// 2. Retry reuses the staged key, commits `CommitOwnerEk`, promotes to `owner_kem_key`, and
-///    deletes `pending_owner_kem_key`.
-/// 3. Concurrent conflict (HTTP 409): re-syncs, verifies `state.owner_ek_hash()` matches staged
-///    key, promotes to `owner_kem_key`, and deletes `pending_owner_kem_key`.
-#[tokio::test]
-async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_warn_only() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // Part A + B: transient append failure -> staged pending key + warn-only sync -> retry promotes!
-    let (owner_dir, registry, reg_url, group_id, _owner_sk, _st) =
-        setup_legacy_pen_without_owner_ek().await;
-    let upstream_addr: std::net::SocketAddr = format!(
-        "{}:{}",
-        reg_url.host_str().unwrap(),
-        reg_url.port_or_known_default().unwrap()
-    )
-    .parse()
-    .unwrap();
-    let fault_on = Arc::new(AtomicBool::new(true));
-    let (proxy_url, proxy_task) = spawn_selective_fault_proxy(
-        upstream_addr,
-        "POST /v2/pens/",
-        "HTTP/1.1 402 Payment Required",
-        fault_on.clone(),
-    )
-    .await;
-
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
-    store
-        .mutate_pen_atomic(&group_id, |r| {
-            r.registry_url = proxy_url;
-            Ok(())
-        })
-        .unwrap();
-
-    // Sync MUST succeed (warn-only!) even when CommitOwnerEk returns HTTP 402!
-    let sync_fail_upgrade = sync_pen_once(&mut store, &kc, "legacypen", None, false, true)
-        .await
-        .expect("S8: legacy CommitOwnerEk failure must be warn-only and never fail sync");
-    assert_eq!(sync_fail_upgrade.head_seq, 1);
-
-    let (staged_epoch, staged_kem) = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
-        .unwrap()
-        .expect("S8: KEM key must be staged in pending_owner_kem_key before CommitOwnerEk");
-    assert_eq!(staged_epoch, 1);
-    let staged_hash = hogman_dag::compute_owner_ek_hash(&staged_kem.public_key().unwrap()).unwrap();
-    assert!(
-        crate::ops::load_owner_kem_keypair_opt(&kc, group_id)
-            .unwrap()
-            .is_none(),
-        "S8: active owner_kem_key must remain absent until CommitOwnerEk is accepted"
-    );
-
-    // Now heal the proxy and retry sync -> reuses exact staged KEM key, promotes, deletes pending!
-    fault_on.store(false, Ordering::SeqCst);
-    let sync_retry = sync_pen_once(&mut store, &kc, "legacypen", None, false, true)
-        .await
-        .unwrap();
-    assert_eq!(sync_retry.head_seq, 2);
-    let active_kem = crate::ops::load_owner_kem_keypair_opt(&kc, group_id)
-        .unwrap()
-        .expect("S8: owner_kem_key must be promoted after CommitOwnerEk succeeds");
-    assert_eq!(
-        hogman_dag::compute_owner_ek_hash(&active_kem.public_key().unwrap()).unwrap(),
-        staged_hash,
-        "S8: retry must reuse exact staged pending_owner_kem_key"
-    );
-    assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
-            .unwrap()
-            .is_none(),
-        "S8: pending_owner_kem_key must be deleted after promotion"
-    );
-    assert_eq!(
-        registry.authority_state(group_id).unwrap().owner_ek_hash(),
-        Some(&staged_hash)
-    );
-    proxy_task.abort();
-    registry.shutdown().await;
-
-    // Part C: HTTP 409 conflict recovery when concurrent sync already committed `CommitOwnerEk`!
-    let (owner_dir2, registry2, reg_url2, group_id2, owner_sk2, st2) =
-        setup_legacy_pen_without_owner_ek().await;
-    let mut store2 = ClientStore::open(owner_dir2.clone()).unwrap();
-    let kc2 = open_device_keychains(&owner_dir2).unwrap();
-
-    // Stage a pending KEM key locally, AND commit that same CommitOwnerEk directly on the registry!
-    let pre_staged = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc2, group_id2, 1, &pre_staged).unwrap();
-    let pre_hash = hogman_dag::compute_owner_ek_hash(&pre_staged.public_key().unwrap()).unwrap();
-    let commit_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: group_id2,
-        seq: 2,
-        prev_hash: st2.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk2.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
-            owner_ek_hash: pre_hash,
-        }),
-    }
-    .sign(&owner_sk2)
-    .unwrap();
-    RegistryClient::new(reg_url2.clone(), true)
-        .unwrap()
-        .append_entry(&owner_sk2, &group_id2, &commit_entry, None, &[])
-        .await
-        .unwrap();
-
-    // Force `sync_pen_once` to recover from the already-committed entry cleanly and promote!
-    let sync2 = sync_pen_once(&mut store2, &kc2, "legacypen", None, false, true)
-        .await
-        .expect("S8: sync after concurrent CommitOwnerEk must succeed and promote staged key");
-    assert_eq!(sync2.head_seq, 2);
-    let promoted = crate::ops::load_owner_kem_keypair_opt(&kc2, group_id2)
-        .unwrap()
-        .expect("S8: conflict/re-sync path must promote matching pending_owner_kem_key");
-    assert_eq!(
-        hogman_dag::compute_owner_ek_hash(&promoted.public_key().unwrap()).unwrap(),
-        pre_hash
-    );
-    assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc2, group_id2)
-            .unwrap()
-            .is_none()
-    );
-    registry2.shutdown().await;
 }
 
 /// Low: `recover_rotate_owner` stages `sk_owner_new` and `owner_kem_new` in pending keychain slots
@@ -1957,132 +1114,21 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let root = unique_tmp_dir("hm-ops-recover-stage");
-    let owner_dir = root.join("owner");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let phrase = rec_bundle.phrase.clone();
-    kc.store_secret(
-        &KeychainSlot::owner_key(group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        owner_sk.as_bytes(),
-    )
-    .unwrap();
-    let seed = load_or_init_master_seed(&kc).unwrap();
-    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
-    let dev_pk = dev_sk.public_key();
-    let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
-    let dev_ek = dev_kem.public_key().unwrap();
-    let dev_pop = sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap();
-    let gmk = Gmk::generate().unwrap();
-    store_pen_gmk(&kc, group_id, &gmk).unwrap();
-    let owner_kem = HybridKemKeyPair::generate().unwrap();
-    store_owner_kem_keypair(&kc, group_id, &owner_kem).unwrap();
-    let orig_owner_ek_hash =
-        hogman_dag::compute_owner_ek_hash(&owner_kem.public_key().unwrap()).unwrap();
-    let mut dir = DirectorySnapshot {
-        pen_name: "Rec Pen".to_owned(),
-        pen_slug: "recpen".to_owned(),
-        owner_ek: Some(owner_kem.public_key().unwrap()),
-        ..Default::default()
-    };
-    dir.members.insert(
-        dev_pk,
-        MemberProfile {
-            handle: "owner".to_owned(),
-            device_name: "owner-box".to_owned(),
-            member_id: None,
-        },
-    );
-    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
-    let rec_wrap = wrap_gmk(
-        &gmk,
-        &rec_bundle.ek_recovery,
-        &group_id,
-        1,
-        1,
-        &rec_bundle.pk_recovery,
-    )
-    .unwrap();
-    let enc_dir =
-        encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner_sk.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery,
-            enc_dk_recovery: rec_bundle.enc_dk_recovery,
-            initial_device_pubkey: dev_pk,
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: dev_ek,
-            initial_device_pop: dev_pop,
-            initial_device_is_host: false,
-            initial_device_wrap: dev_wrap,
-            recovery_wrap: rec_wrap,
-            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
-            directory: enc_dir,
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                unix_now_secs() - 60,
-            )
+    let fx = LivePenFixture::setup_with_slug("recpen", false).await;
+    let group_id = fx.group_id;
+    let reg_url = fx.reg_url.clone();
+    let owner_sk = fx.owner_sk.clone();
+    let phrase = fx.recovery_phrase.clone();
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
+    let orig_owner_ek_hash = hogman_dag::compute_owner_ek_hash(
+        &crate::ops::load_owner_kem_keypair(&owner, group_id)
+            .unwrap()
+            .public_key()
             .unwrap(),
-            owner_ek_hash: Some(orig_owner_ek_hash),
-        })),
-    }
-    .sign(&owner_sk)
+    )
     .unwrap();
-    RegistryClient::new(reg_url.clone(), true)
-        .unwrap()
-        .create_pen(&owner_sk, &genesis, &[], None)
-        .await
-        .unwrap();
-    let state = AuthorityState::from_genesis(genesis).unwrap();
-    store
-        .upsert_pen(PenClientRecord::new_active(
-            group_id,
-            state.genesis_hash(),
-            "recpen".to_owned(),
-            "pens.example".to_owned(),
-            dev_pk,
-            owner_sk.public_key(),
-            rec_bundle.pk_recovery,
-            1,
-            1,
-            1,
-            1,
-            state.head_hash(),
-            reg_url.clone(),
-            vec![Url::parse("https://relay.example.net").unwrap()],
-            Some(dir),
-        ))
-        .unwrap();
-    store.save_pen_authority_log(&state).unwrap();
 
     // 1. Point registry at a 503 fault proxy -> RotateOwner POST fails, active keys MUST stay intact,
     //    pending keys MUST be staged!
@@ -2110,7 +1156,8 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
 
     let fail_err = crate::ops::recover_rotate_owner(
         &mut store,
-        &kc,
+        &hot,
+        &owner,
         "recpen",
         &phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -2124,26 +1171,27 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
 
     // Active owner_key and owner_kem_key MUST be completely untouched!
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         owner_sk.public_key(),
         "active owner_key must NOT be overwritten before RotateOwner is accepted"
     );
-    let active_kem_after_fail = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
+    let active_kem_after_fail = crate::ops::load_owner_kem_keypair(&owner, group_id).unwrap();
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(&active_kem_after_fail.public_key().unwrap()).unwrap(),
         orig_owner_ek_hash,
         "active owner_kem_key must NOT be overwritten before RotateOwner is accepted"
     );
     assert!(
-        kc.load_secret(&KeychainSlot::pending_owner_key(group_id))
+        owner
+            .load_owner_secret(&OwnerKeySlot::PendingOwnerSigningKey(group_id))
             .unwrap()
             .is_some(),
         "pending_owner_key must be staged before POST"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_some(),
         "pending_owner_kem_key must be staged before POST"
@@ -2153,7 +1201,8 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     fault_on.store(false, Ordering::SeqCst);
     let rec_out = crate::ops::recover_rotate_owner(
         &mut store,
-        &kc,
+        &hot,
+        &owner,
         "recpen",
         &phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -2165,29 +1214,30 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     .expect("RotateOwner must succeed once registry is reachable");
     assert_eq!(rec_out.new_owner_epoch, 2);
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         rec_out.pk_owner_new
     );
-    let promoted_kem = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
-    let reg_st = registry.authority_state(group_id).unwrap();
+    let promoted_kem = crate::ops::load_owner_kem_keypair(&owner, group_id).unwrap();
+    let reg_st = fx.registry.authority_state(group_id).unwrap();
     let promoted_hash =
         hogman_dag::compute_owner_ek_hash(&promoted_kem.public_key().unwrap()).unwrap();
     assert_eq!(reg_st.owner_ek_hash(), Some(&promoted_hash));
     assert!(
-        kc.load_secret(&KeychainSlot::pending_owner_key(group_id))
+        owner
+            .load_owner_secret(&OwnerKeySlot::PendingOwnerSigningKey(group_id))
             .unwrap()
             .is_none()
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none()
     );
 
     proxy_task.abort();
-    registry.shutdown().await;
+    fx.shutdown().await;
 }
 
 /// Low: Daemon/sync Layer-0 self-revocation quarantine clears matching `default_pen` in
@@ -2208,8 +1258,9 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
     // Sync alice initially.
     {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
-        let kc = open_device_keychains(&alice_dir).unwrap();
-        let _ = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
+        let hot = open_hot_keychain(&alice_dir).unwrap();
+        let owner = open_owner_vault(&alice_dir).unwrap();
+        let _ = sync_pen_once(&mut s, &hot, &owner, "myfarm", None, false, true)
             .await
             .unwrap();
     }
@@ -2228,8 +1279,9 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
     // Owner kicks alice.
     {
         let mut os = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let okc = open_device_keychains(&fx.owner_dir).unwrap();
-        let _ = crate::ops::kick_devices(&mut os, &okc, "myfarm", &[alice_pk], true)
+        let ohot = open_hot_keychain(&fx.owner_dir).unwrap();
+        let oowner = open_owner_vault(&fx.owner_dir).unwrap();
+        let _ = crate::ops::kick_devices(&mut os, &ohot, &oowner, "myfarm", &[alice_pk], true)
             .await
             .unwrap();
     }
@@ -2245,8 +1297,9 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
         let verified_st = s.verify_and_sync_entries(&fx.group_id, entries).unwrap();
         s.save_pen_authority_log(&verified_st).unwrap();
-        let kc = open_device_keychains(&alice_dir).unwrap();
-        let out = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
+        let hot = open_hot_keychain(&alice_dir).unwrap();
+        let owner = open_owner_vault(&alice_dir).unwrap();
+        let out = sync_pen_once(&mut s, &hot, &owner, "myfarm", None, false, true)
             .await
             .unwrap();
         assert!(out.layer0_revocation_confirmed);
@@ -2290,180 +1343,37 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
 ///    recovery adding a new device under our handle, syncing detects and enqueues the notice!
 #[tokio::test]
 async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen_recovery() {
-    use hogman_dag::{CanonicalCbor, RotateOwnerOp, SignedDirectorySnapshot};
-
-    let root = unique_tmp_dir("hm-ops-n4");
-    let owner_dir = root.join("owner");
-    let alice1_dir = root.join("alice1");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    std::fs::create_dir_all(&alice1_dir).unwrap();
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-    let client = RegistryClient::new(reg_url.clone(), true).unwrap();
-
-    // Bootstrap pen with known RecoveryBundle so we can test RotateOwner after Frozen too!
-    let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&owner_dir).unwrap();
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    owner_kc
-        .store_secret(
-            &KeychainSlot::owner_key(group_id),
-            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-            owner_sk.as_bytes(),
-        )
-        .unwrap();
-    let owner_seed = load_or_init_master_seed(&owner_kc).unwrap();
-    let owner_dev_sk = hogman_dag::derive_pen_transport_key(&owner_seed, &group_id);
-    let owner_dev_pk = owner_dev_sk.public_key();
-    let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&owner_kc, group_id, &owner_dev_kem).unwrap();
-    let owner_dev_ek = owner_dev_kem.public_key().unwrap();
-    let gmk1 = Gmk::generate().unwrap();
-    store_pen_gmk(&owner_kc, group_id, &gmk1).unwrap();
-
-    let mut dir1 = DirectorySnapshot {
-        pen_name: "N4 Pen".to_owned(),
-        pen_slug: "n4pen".to_owned(),
-        ..Default::default()
-    };
-    dir1.members.insert(
-        owner_dev_pk,
-        MemberProfile {
-            handle: "owner".to_owned(),
-            device_name: "owner-box".to_owned(),
-            member_id: None,
-        },
-    );
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner_sk.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery.clone(),
-            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-            initial_device_pubkey: owner_dev_pk,
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: owner_dev_ek.clone(),
-            initial_device_pop: sign_device_pop(&owner_dev_sk, &group_id, &owner_dev_ek).unwrap(),
-            initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(&gmk1, &owner_dev_ek, &group_id, 1, 1, &owner_dev_pk)
-                .unwrap(),
-            recovery_wrap: wrap_gmk(
-                &gmk1,
-                &rec_bundle.ek_recovery,
-                &group_id,
-                1,
-                1,
-                &rec_bundle.pk_recovery,
-            )
-            .unwrap(),
-            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
-            directory: encrypt_directory(&gmk1, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir1)
-                .unwrap(),
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                unix_now_secs() - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    client
-        .create_pen(&owner_sk, &genesis, &[], None)
-        .await
-        .unwrap();
-    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let fx = LivePenFixture::setup_with_slug("n4pen", false).await;
+    let group_id = fx.group_id;
+    let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
     // Add alice1 (seq=2) and publish dir_seq=1 containing {owner, alice1}.
-    let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let alice1_kc = open_device_keychains(&alice1_dir).unwrap();
-    let alice1_seed = load_or_init_master_seed(&alice1_kc).unwrap();
-    let alice1_sk = hogman_dag::derive_pen_transport_key(&alice1_seed, &group_id);
-    let alice1_pk = alice1_sk.public_key();
-    let alice1_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&alice1_kc, group_id, &alice1_kem).unwrap();
-    let alice1_ek = alice1_kem.public_key().unwrap();
-    let add_a1 = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 2,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: alice1_pk,
-            device_key_alg: SigAlg::Ed25519,
-            device_ek: alice1_ek.clone(),
-            device_pop: sign_device_pop(&alice1_sk, &group_id, &alice1_ek).unwrap(),
-            is_host: false,
-            device_wrap: wrap_gmk(&gmk1, &alice1_ek, &group_id, 1, 1, &alice1_pk).unwrap(),
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(add_a1.clone(), None).unwrap();
-    client
-        .append_entry(&owner_sk, &group_id, &add_a1, None, &[])
-        .await
-        .unwrap();
-    dir1.members.insert(
-        alice1_pk,
-        MemberProfile {
-            handle: "alice".to_owned(),
-            device_name: "alice-laptop".to_owned(),
-            member_id: None,
-        },
-    );
-    let signed_dir1 =
-        SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 1, &gmk1, &dir1).unwrap();
-    client
-        .put_directory(
-            &group_id,
-            &owner_sk,
-            &signed_dir1.to_canonical_cbor().unwrap(),
+    let (alice1_dir, alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
         )
-        .await
-        .unwrap();
-
-    let mut alice1_pin = PenClientRecord::new_joined_pin(
-        group_id,
-        state.genesis_hash(),
-        owner_sk.public_key(),
-        alice1_pk,
-    );
-    alice1_pin.pen_slug = "n4pen".to_owned();
-    alice1_pin.registry_url = reg_url.clone();
-    alice1_store.upsert_pen(alice1_pin).unwrap();
+        .await;
+    let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
+    let alice1_hot = open_hot_keychain(&alice1_dir).unwrap();
+    let alice1_owner = open_owner_vault(&alice1_dir).unwrap();
 
     // Baseline sync for alice1: seeds `notified_member_devices = {alice1}` with 0 notices.
-    let base_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
-        .await
-        .unwrap();
+    let base_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert!(base_out.pending_notices.is_empty());
     let rec_base = alice1_store.get_pen(&group_id).unwrap();
     assert!(rec_base.notified_member_devices_seeded);
@@ -2472,23 +1382,22 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
     // PART 1: Publish dir_seq=2 ALREADY containing `alice2_pk` BEFORE `AddDevice(alice2_pk)` is in the log!
     let alice2_sk = Ed25519SecretKey::generate().unwrap();
     let alice2_pk = alice2_sk.public_key();
-    let alice2_kem = HybridKemKeyPair::generate().unwrap();
-    let alice2_ek = alice2_kem.public_key().unwrap();
-    let mut dir2 = dir1.clone();
-    dir2.members.insert(
-        alice2_pk,
-        MemberProfile {
-            handle: "alice".to_owned(),
-            device_name: "alice-early-dir".to_owned(),
-            member_id: None,
-        },
-    );
-    let signed_dir2 =
-        SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 2, &gmk1, &dir2).unwrap();
+    let signed_dir2 = {
+        let mut dag = fx.dag.lock().unwrap();
+        dag.directory.members.insert(
+            alice2_pk,
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-early-dir".to_owned(),
+                member_id: None,
+            },
+        );
+        dag.signed_directory()
+    };
     client
         .put_directory(
             &group_id,
-            &owner_sk,
+            &fx.owner_sk,
             &signed_dir2.to_canonical_cbor().unwrap(),
         )
         .await
@@ -2496,9 +1405,17 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
 
     // Sync #1 while log is 1 entry behind: directory saved with alice2_pk, ZERO notice yet,
     // and alice2_pk is NOT recorded in `notified_member_devices`!
-    let behind_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
-        .await
-        .unwrap();
+    let behind_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert!(
         behind_out.pending_notices.is_empty(),
         "N4: device not yet active in Layer-0 log must NOT trigger notice early"
@@ -2519,38 +1436,24 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
     );
 
     // Now advance the authority log by 1 entry (`AddDevice(alice2_pk)`, seq=3) — directory unchanged!
-    let add_a2 = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 3,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: alice2_pk,
-            device_key_alg: SigAlg::Ed25519,
-            device_ek: alice2_ek.clone(),
-            device_pop: sign_device_pop(&alice2_sk, &group_id, &alice2_ek).unwrap(),
-            is_host: false,
-            device_wrap: wrap_gmk(&gmk1, &alice2_ek, &group_id, 1, 1, &alice2_pk).unwrap(),
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    state.apply_entry(add_a2.clone(), None).unwrap();
+    let add_a2 = fx.dag.lock().unwrap().add_device_with_key(alice2_sk, false);
     client
-        .append_entry(&owner_sk, &group_id, &add_a2, None, &[])
+        .append_entry(&fx.owner_sk, &group_id, &add_a2.entry, None, &[])
         .await
         .unwrap();
 
     // Sync #2: log caught up -> MUST detect and enqueue NewMemberDevice for alice2_pk!
-    let caught_up_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
-        .await
-        .unwrap();
+    let caught_up_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         caught_up_out.new_member_devices.len(),
         1,
@@ -2587,137 +1490,36 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
     );
 
     let owner_sk_v2 = Ed25519SecretKey::generate().unwrap();
-    let gmk2 = Gmk::generate().unwrap();
-    let anchor_hash = state.entry_hash(3).unwrap();
-    let now_unix = unix_now_secs();
-    let alice3_sk = Ed25519SecretKey::generate().unwrap();
-    let alice3_pk = alice3_sk.public_key();
-    let alice3_kem = HybridKemKeyPair::generate().unwrap();
-    let alice3_ek = alice3_kem.public_key().unwrap();
-    let mut dir3 = dir2.clone();
-    dir3.members.insert(
-        alice3_pk,
-        MemberProfile {
-            handle: "alice".to_owned(),
-            device_name: "alice-after-freeze".to_owned(),
-            member_id: None,
-        },
-    );
-    let rotate_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 4,
-        prev_hash: anchor_hash,
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: rec_bundle.pk_recovery,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 2,
-            pk_owner_new: owner_sk_v2.public_key(),
-            pk_owner_new_alg: SigAlg::Ed25519,
-            revoked_device_pubkeys: std::collections::BTreeSet::new(),
-            gmk_epoch: 2,
-            key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
-            recovery_wrap: wrap_gmk(
-                &gmk2,
-                &rec_bundle.ek_recovery,
-                &group_id,
-                2,
-                2,
-                &rec_bundle.pk_recovery,
-            )
-            .unwrap(),
-            directory: encrypt_directory(&gmk2, &group_id, 2, 2, 4, &rec_bundle.pk_recovery, &dir3)
-                .unwrap(),
-            ns1_rotate_sig: hogman_dag::sign_acme_owner_rotate(
-                &rec_bundle.sk_recovery,
-                &group_id,
-                2,
-                &owner_sk_v2.public_key(),
-            ),
-            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                2,
-                1,
-                3,
-                anchor_hash.0,
-                now_unix,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(&rec_bundle.sk_recovery)
-    .unwrap();
-    state.apply_entry(rotate_entry.clone(), None).unwrap();
-    let wraps = vec![
-        crate::registry_client::WrapUpload::from_wrapped_gmk(
-            2,
-            2,
-            &owner_dev_pk,
-            &wrap_gmk(&gmk2, &owner_dev_ek, &group_id, 2, 2, &owner_dev_pk).unwrap(),
-        )
-        .unwrap(),
-        crate::registry_client::WrapUpload::from_wrapped_gmk(
-            2,
-            2,
-            &alice1_pk,
-            &wrap_gmk(&gmk2, &alice1_ek, &group_id, 2, 2, &alice1_pk).unwrap(),
-        )
-        .unwrap(),
-        crate::registry_client::WrapUpload::from_wrapped_gmk(
-            2,
-            2,
-            &alice2_pk,
-            &wrap_gmk(&gmk2, &alice2_ek, &group_id, 2, 2, &alice2_pk).unwrap(),
-        )
-        .unwrap(),
-    ];
+    let (sk_rec, rotate_entry, wraps, add_a3, signed_dir3) = {
+        let mut dag = fx.dag.lock().unwrap();
+        let sk_rec = dag.rec_bundle.sk_recovery.clone();
+        let rotate_entry = dag.rotate_owner(owner_sk_v2.clone());
+        let wraps: Vec<WrapUpload> = dag
+            .last_wraps
+            .iter()
+            .map(|(pk, w)| WrapUpload::from_wrapped_gmk(2, 2, pk, w).unwrap())
+            .collect();
+        let add_a3 = dag.add_device(false);
+        dag.directory.members.insert(
+            add_a3.pk,
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-after-freeze".to_owned(),
+                member_id: None,
+            },
+        );
+        let signed_dir3 = dag.signed_directory();
+        (sk_rec, rotate_entry, wraps, add_a3, signed_dir3)
+    };
+    let alice3_pk = add_a3.pk;
     client
-        .append_entry(
-            &rec_bundle.sk_recovery,
-            &group_id,
-            &rotate_entry,
-            None,
-            &wraps,
-        )
+        .append_entry(&sk_rec, &group_id, &rotate_entry, None, &wraps)
         .await
         .unwrap();
-
-    // Add alice3 in epoch 2 (seq=5) and publish epoch 2 directory.
-    let add_a3 = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 5,
-        prev_hash: state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: owner_sk_v2.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: alice3_pk,
-            device_key_alg: SigAlg::Ed25519,
-            device_ek: alice3_ek.clone(),
-            device_pop: sign_device_pop(&alice3_sk, &group_id, &alice3_ek).unwrap(),
-            is_host: false,
-            device_wrap: wrap_gmk(&gmk2, &alice3_ek, &group_id, 2, 2, &alice3_pk).unwrap(),
-        })),
-    }
-    .sign(&owner_sk_v2)
-    .unwrap();
-    state.apply_entry(add_a3.clone(), None).unwrap();
     client
-        .append_entry(&owner_sk_v2, &group_id, &add_a3, None, &[])
+        .append_entry(&owner_sk_v2, &group_id, &add_a3.entry, None, &[])
         .await
         .unwrap();
-    let signed_dir3 =
-        SignedDirectorySnapshot::sign(&owner_sk_v2, group_id, 2, 2, 1, &gmk2, &dir3).unwrap();
     client
         .put_directory(
             &group_id,
@@ -2728,9 +1530,17 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         .unwrap();
 
     // Sync alice1 after Frozen recovery: MUST detect ONLY `alice3_pk` (not already-notified `alice2_pk`)!
-    let recovered_out = sync_pen_once(&mut alice1_store, &alice1_kc, "n4pen", None, false, true)
-        .await
-        .unwrap();
+    let recovered_out = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "n4pen",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(recovered_out.owner_epoch, 2);
     assert_eq!(
         recovered_out.new_member_devices.len(),
@@ -2744,9 +1554,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
             if *device_pubkey_hex == alice3_pk.to_hex()
     )));
 
-    let _ = owner_store.reload();
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&root);
+    fx.shutdown().await;
 }
 
 /// N5 regression: when `recover_rotate_owner` submits `RotateOwner`, the registry COMMITS it,
@@ -2759,129 +1567,14 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    let root = unique_tmp_dir("hm-ops-n5");
-    let owner_dir = root.join("owner");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let phrase = rec_bundle.phrase.clone();
-    kc.store_secret(
-        &KeychainSlot::owner_key(group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        owner_sk.as_bytes(),
-    )
-    .unwrap();
-    let owner_kem = HybridKemKeyPair::generate().unwrap();
-    store_owner_kem_keypair(&kc, group_id, &owner_kem).unwrap();
-    let owner_ek = owner_kem.public_key().unwrap();
-    let orig_owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_ek).unwrap();
-
-    let seed = load_or_init_master_seed(&kc).unwrap();
-    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
-    let dev_pk = dev_sk.public_key();
-    let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
-    let dev_ek = dev_kem.public_key().unwrap();
-    let gmk = Gmk::generate().unwrap();
-    store_pen_gmk(&kc, group_id, &gmk).unwrap();
-
-    let mut dir = DirectorySnapshot {
-        pen_name: "N5 Pen".to_owned(),
-        pen_slug: "n5pen".to_owned(),
-        owner_ek: Some(owner_ek),
-        ..Default::default()
-    };
-    dir.members.insert(
-        dev_pk,
-        MemberProfile {
-            handle: "owner".to_owned(),
-            device_name: "owner-box".to_owned(),
-            member_id: None,
-        },
-    );
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner_sk.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery.clone(),
-            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-            initial_device_pubkey: dev_pk,
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: dev_ek.clone(),
-            initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
-            initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap(),
-            recovery_wrap: wrap_gmk(
-                &gmk,
-                &rec_bundle.ek_recovery,
-                &group_id,
-                1,
-                1,
-                &rec_bundle.pk_recovery,
-            )
-            .unwrap(),
-            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
-            directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir)
-                .unwrap(),
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                unix_now_secs() - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: Some(orig_owner_ek_hash),
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    reg_client
-        .create_pen(&owner_sk, &genesis, &[], None)
-        .await
-        .unwrap();
-    let state = AuthorityState::from_genesis(genesis).unwrap();
-    let rec = PenClientRecord::new_active(
-        group_id,
-        state.genesis_hash(),
-        "n5pen".to_owned(),
-        "pens.example".to_owned(),
-        dev_pk,
-        owner_sk.public_key(),
-        rec_bundle.pk_recovery,
-        1,
-        1,
-        1,
-        1,
-        state.head_hash(),
-        reg_url.clone(),
-        vec![Url::parse("https://relay.example.net").unwrap()],
-        Some(dir),
-    );
-    store.upsert_pen(rec).unwrap();
-    store.save_pen_authority_log(&state).unwrap();
+    let fx = LivePenFixture::setup_with_slug("n5pen", false).await;
+    let group_id = fx.group_id;
+    let reg_url = fx.reg_url.clone();
+    let owner_sk = fx.owner_sk.clone();
+    let phrase = fx.recovery_phrase.clone();
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
 
     // Spawn a commit-then-drop proxy: forwards `POST /v2/pens/.../entries` to MockRegistry,
     // reads the full upstream commit response, then drops the client TCP socket without replying!
@@ -2963,7 +1656,8 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     // 1. Run `recover_rotate_owner` -> registry commits epoch 2, client sees dropped HTTP error!
     let _drop_err = crate::ops::recover_rotate_owner(
         &mut store,
-        &kc,
+        &hot,
+        &owner,
         "n5pen",
         &phrase,
         crate::ops::RecoveryRevocationPolicy::default(),
@@ -2975,26 +1669,27 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     .expect_err("dropped HTTP response after commit must surface error to recover_rotate_owner");
 
     // Verify registry committed epoch 2 while local active keys are still epoch 1 and pending keys staged!
-    let reg_st = registry.authority_state(group_id).unwrap();
+    let reg_st = fx.registry.authority_state(group_id).unwrap();
     assert_eq!(reg_st.owner_epoch(), 2);
     let expected_new_pk = reg_st.pk_owner();
     let expected_new_ek_hash = *reg_st
         .owner_ek_hash()
         .expect("RotateOwner committed owner_ek_hash");
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         owner_sk.public_key(),
         "active owner_key must still be epoch 1 before sync promotion"
     );
-    let (staged_sk_epoch, staged_sk) = crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
-        .unwrap()
-        .expect("pending_owner_key must be staged");
+    let (staged_sk_epoch, staged_sk) =
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
+            .unwrap()
+            .expect("pending_owner_key must be staged");
     assert_eq!(staged_sk_epoch, 2);
     assert_eq!(staged_sk.public_key(), expected_new_pk);
     let (staged_kem_epoch, _staged_kem) =
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .expect("pending_owner_kem_key must be staged");
     assert_eq!(staged_kem_epoch, 2);
@@ -3007,31 +1702,31 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
             Ok(())
         })
         .unwrap();
-    let sync_out = sync_pen_once(&mut store, &kc, "n5pen", None, false, true)
+    let sync_out = sync_pen_once(&mut store, &hot, &owner, "n5pen", None, false, true)
         .await
         .expect("sync after dropped RotateOwner response must succeed");
     assert_eq!(sync_out.owner_epoch, 2);
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         expected_new_pk,
         "N5: sync must promote pending_owner_key -> owner_key"
     );
-    let promoted_kem = crate::ops::load_owner_kem_keypair(&kc, group_id).unwrap();
+    let promoted_kem = crate::ops::load_owner_kem_keypair(&owner, group_id).unwrap();
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(&promoted_kem.public_key().unwrap()).unwrap(),
         expected_new_ek_hash,
         "N5: sync must promote pending_owner_kem_key -> owner_kem_key"
     );
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: pending_owner_key must be cleared after promotion"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: pending_owner_kem_key must be cleared after promotion"
@@ -3040,29 +1735,27 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     // 3. Definitively stale pending keys (mismatched with active epoch 2) are deleted on sync!
     let stale_sk = Ed25519SecretKey::generate().unwrap();
     let stale_kem = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_secret_key(&kc, group_id, 2, &stale_sk).unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 2, &stale_kem).unwrap();
-    let _ = sync_pen_once(&mut store, &kc, "n5pen", None, false, true)
+    crate::ops::store_pending_owner_secret_key(&owner, group_id, 2, &stale_sk).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 2, &stale_kem).unwrap();
+    let _ = sync_pen_once(&mut store, &hot, &owner, "n5pen", None, false, true)
         .await
         .unwrap();
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: stale pending_owner_key must be deleted when active owner_key already matches state"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "N5: stale pending_owner_kem_key must be deleted when current epoch committed a different owner_ek_hash"
     );
 
     proxy_task.abort();
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&root);
+    fx.shutdown().await;
 }
-
 
 /// SF1 regression: `reconcile_staged_pending_owner_keys` stores target `owner_epoch` inside
 /// pending slots so:
@@ -3074,147 +1767,35 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
 ///    pending slots ARE deleted.
 #[tokio::test]
 async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_delete_on_mismatch() {
-    use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation};
-
-    let root = unique_tmp_dir("hm-ops-sf1");
-    let owner_dir = root.join("owner");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
-    let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-        &owner_sk.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    crate::ops::store_owner_secret_key(&kc, group_id, &owner_sk).unwrap();
-    let orig_owner_kem = HybridKemKeyPair::generate().unwrap();
-    let orig_owner_ek = orig_owner_kem.public_key().unwrap();
-    let orig_owner_ek_hash = hogman_dag::compute_owner_ek_hash(&orig_owner_ek).unwrap();
-    store_owner_kem_keypair(&kc, group_id, &orig_owner_kem).unwrap();
-
-    let seed = load_or_init_master_seed(&kc).unwrap();
-    let dev_sk = hogman_dag::derive_pen_transport_key(&seed, &group_id);
-    let dev_pk = dev_sk.public_key();
-    let dev_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
-    let dev_ek = dev_kem.public_key().unwrap();
-    let gmk1 = Gmk::generate().unwrap();
-    store_pen_gmk(&kc, group_id, &gmk1).unwrap();
-
-    let mut dir1 = DirectorySnapshot {
-        pen_name: "SF1 Pen".to_owned(),
-        pen_slug: "sf1pen".to_owned(),
-        owner_ek: Some(orig_owner_ek),
-        ..Default::default()
-    };
-    dir1.members.insert(
-        dev_pk,
-        MemberProfile {
-            handle: "owner".to_owned(),
-            device_name: "owner-box".to_owned(),
-            member_id: None,
-        },
-    );
-    let genesis = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 1,
-        prev_hash: EntryHash::ZERO,
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: owner_sk.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Genesis(Box::new(GenesisOp {
-            pk_owner: owner_sk.public_key(),
-            owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: rec_bundle.pk_recovery,
-            recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery.clone(),
-            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-            initial_device_pubkey: dev_pk,
-            initial_device_key_alg: SigAlg::Ed25519,
-            initial_device_ek: dev_ek.clone(),
-            initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
-            initial_device_is_host: false,
-            initial_device_wrap: wrap_gmk(&gmk1, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap(),
-            recovery_wrap: wrap_gmk(
-                &gmk1,
-                &rec_bundle.ek_recovery,
-                &group_id,
-                1,
-                1,
-                &rec_bundle.pk_recovery,
-            )
-            .unwrap(),
-            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
-            directory: encrypt_directory(&gmk1, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir1)
-                .unwrap(),
-            min_sig_alg: SigAlg::Ed25519,
-            min_wrap_alg: WrapAlg::X25519MlKem768,
-            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                unix_now_secs() - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: Some(orig_owner_ek_hash),
-        })),
-    }
-    .sign(&owner_sk)
-    .unwrap();
-    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
-    reg_client
-        .create_pen(&owner_sk, &genesis, &[], None)
-        .await
-        .unwrap();
-    let state = AuthorityState::from_genesis(genesis).unwrap();
-    let rec = PenClientRecord::new_active(
-        group_id,
-        state.genesis_hash(),
-        "sf1pen".to_owned(),
-        "pens.example".to_owned(),
-        dev_pk,
-        owner_sk.public_key(),
-        rec_bundle.pk_recovery,
-        1,
-        1,
-        1,
-        1,
-        state.head_hash(),
-        reg_url.clone(),
-        vec![Url::parse("https://relay.example.net").unwrap()],
-        Some(dir1.clone()),
-    );
-    store.upsert_pen(rec).unwrap();
-    store.save_pen_authority_log(&state).unwrap();
+    let fx = LivePenFixture::setup_with_slug("sf1pen", false).await;
+    let group_id = fx.group_id;
+    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
 
     // 1. Stage pending keys for `staged_epoch = 2` while active epoch = 1 matches active keys.
     let staged_sk_e2 = Ed25519SecretKey::generate().unwrap();
     let staged_kem_e2 = HybridKemKeyPair::generate().unwrap();
-    let staged_ek_e2 = staged_kem_e2.public_key().unwrap();
-    let staged_ek_hash_e2 = hogman_dag::compute_owner_ek_hash(&staged_ek_e2).unwrap();
-    crate::ops::store_pending_owner_secret_key(&kc, group_id, 2, &staged_sk_e2).unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 2, &staged_kem_e2).unwrap();
+    let staged_ek_hash_e2 =
+        hogman_dag::compute_owner_ek_hash(&staged_kem_e2.public_key().unwrap()).unwrap();
+    crate::ops::store_pending_owner_secret_key(&owner, group_id, 2, &staged_sk_e2).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 2, &staged_kem_e2).unwrap();
 
     // 2. Sync against pre-rotate state (`owner_epoch = 1`) -> BOTH pending slots MUST survive!
-    let pre_sync = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+    let pre_sync = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("pre-rotate sync must succeed");
     assert_eq!(pre_sync.owner_epoch, 1);
-    let (surv_sk_epoch, surv_sk) = crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+    let (surv_sk_epoch, surv_sk) = crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
         .unwrap()
         .expect("SF1: pending_owner_key for future epoch 2 must survive pre-rotate sync");
     assert_eq!(surv_sk_epoch, 2);
     assert_eq!(surv_sk.public_key(), staged_sk_e2.public_key());
-    let (surv_kem_epoch, surv_kem) = crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
-        .unwrap()
-        .expect("SF1: pending_owner_kem_key for future epoch 2 must survive pre-rotate sync");
+    let (surv_kem_epoch, surv_kem) =
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
+            .unwrap()
+            .expect("SF1: pending_owner_kem_key for future epoch 2 must survive pre-rotate sync");
     assert_eq!(surv_kem_epoch, 2);
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(&surv_kem.public_key().unwrap()).unwrap(),
@@ -3222,84 +1803,32 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     );
 
     // 3. Apply matching `RotateOwner` (`owner_epoch = 2`) on registry and sync -> BOTH promote!
-    let gmk2 = Gmk::generate().unwrap();
-    let now_unix = unix_now_secs();
-    let mut dir2 = dir1.clone();
-    dir2.owner_ek = Some(staged_ek_e2);
-    let rotate_e2 = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 2,
-        prev_hash: state.head_hash(),
-        owner_epoch: 2,
-        recovery_epoch: 1,
-        author: rec_bundle.pk_recovery,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 2,
-            pk_owner_new: staged_sk_e2.public_key(),
-            pk_owner_new_alg: SigAlg::Ed25519,
-            revoked_device_pubkeys: std::collections::BTreeSet::new(),
-            gmk_epoch: 2,
-            key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
-            recovery_wrap: wrap_gmk(
-                &gmk2,
-                &rec_bundle.ek_recovery,
-                &group_id,
-                2,
-                2,
-                &rec_bundle.pk_recovery,
-            )
-            .unwrap(),
-            directory: encrypt_directory(&gmk2, &group_id, 2, 2, 2, &rec_bundle.pk_recovery, &dir2)
-                .unwrap(),
-            ns1_rotate_sig: sign_acme_owner_rotate(
-                &rec_bundle.sk_recovery,
-                &group_id,
-                2,
-                &staged_sk_e2.public_key(),
-            ),
-            freshness_attestation: sign_epoch_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                2,
-                1,
-                1,
-                state.head_hash().0,
-                now_unix,
-            )
-            .unwrap(),
-            owner_ek_hash: Some(staged_ek_hash_e2),
-        })),
-    }
-    .sign(&rec_bundle.sk_recovery)
-    .unwrap();
-    let wrap_e2 = crate::registry_client::WrapUpload::from_wrapped_gmk(
-        2,
-        2,
-        &dev_pk,
-        &wrap_gmk(&gmk2, &dev_ek, &group_id, 2, 2, &dev_pk).unwrap(),
-    )
-    .unwrap();
+    let (sk_rec, rotate_e2, wraps_e2) = {
+        let mut dag = fx.dag.lock().unwrap();
+        let sk_rec = dag.rec_bundle.sk_recovery.clone();
+        let entry = dag.rotate_owner_with_options(
+            staged_sk_e2.clone(),
+            BTreeSet::new(),
+            Some(staged_ek_hash_e2),
+        );
+        let wraps: Vec<WrapUpload> = dag
+            .last_wraps
+            .iter()
+            .map(|(pk, w)| WrapUpload::from_wrapped_gmk(2, 2, pk, w).unwrap())
+            .collect();
+        (sk_rec, entry, wraps)
+    };
     reg_client
-        .append_entry(
-            &rec_bundle.sk_recovery,
-            &group_id,
-            &rotate_e2,
-            None,
-            &[wrap_e2],
-        )
+        .append_entry(&sk_rec, &group_id, &rotate_e2, None, &wraps_e2)
         .await
         .unwrap();
 
-    let post_e2 = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+    let post_e2 = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("sync after matching RotateOwner must succeed");
     assert_eq!(post_e2.owner_epoch, 2);
     assert_eq!(
-        crate::ops::load_owner_secret_key(&kc, group_id)
+        crate::ops::load_owner_secret_key(&owner, group_id)
             .unwrap()
             .public_key(),
         staged_sk_e2.public_key(),
@@ -3307,7 +1836,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     );
     assert_eq!(
         hogman_dag::compute_owner_ek_hash(
-            &crate::ops::load_owner_kem_keypair(&kc, group_id)
+            &crate::ops::load_owner_kem_keypair(&owner, group_id)
                 .unwrap()
                 .public_key()
                 .unwrap()
@@ -3317,12 +1846,12 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         "SF1: pending_owner_kem_key must promote when RotateOwner(2) matches"
     );
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none()
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none()
     );
@@ -3331,104 +1860,50 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     //    BOTH mismatched pending slots MUST be deleted on sync!
     let wrong_sk_e3 = Ed25519SecretKey::generate().unwrap();
     let wrong_kem_e3 = HybridKemKeyPair::generate().unwrap();
-    crate::ops::store_pending_owner_secret_key(&kc, group_id, 3, &wrong_sk_e3).unwrap();
-    crate::ops::store_pending_owner_kem_keypair(&kc, group_id, 3, &wrong_kem_e3).unwrap();
+    crate::ops::store_pending_owner_secret_key(&owner, group_id, 3, &wrong_sk_e3).unwrap();
+    crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 3, &wrong_kem_e3).unwrap();
 
     let actual_sk_e3 = Ed25519SecretKey::generate().unwrap();
     let actual_kem_e3 = HybridKemKeyPair::generate().unwrap();
-    let actual_ek_e3 = actual_kem_e3.public_key().unwrap();
-    let actual_ek_hash_e3 = hogman_dag::compute_owner_ek_hash(&actual_ek_e3).unwrap();
-    let gmk3 = Gmk::generate().unwrap();
-    let st_e2 = registry.authority_state(group_id).unwrap();
-    let mut dir3 = dir2.clone();
-    dir3.owner_ek = Some(actual_ek_e3);
-    let rotate_e3 = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 3,
-        prev_hash: st_e2.head_hash(),
-        owner_epoch: 3,
-        recovery_epoch: 1,
-        author: rec_bundle.pk_recovery,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 3,
-            pk_owner_new: actual_sk_e3.public_key(),
-            pk_owner_new_alg: SigAlg::Ed25519,
-            revoked_device_pubkeys: std::collections::BTreeSet::new(),
-            gmk_epoch: 3,
-            key_commit: compute_key_commit(&group_id, 3, 3, &gmk3),
-            recovery_wrap: wrap_gmk(
-                &gmk3,
-                &rec_bundle.ek_recovery,
-                &group_id,
-                3,
-                3,
-                &rec_bundle.pk_recovery,
-            )
-            .unwrap(),
-            directory: encrypt_directory(&gmk3, &group_id, 3, 3, 3, &rec_bundle.pk_recovery, &dir3)
-                .unwrap(),
-            ns1_rotate_sig: sign_acme_owner_rotate(
-                &rec_bundle.sk_recovery,
-                &group_id,
-                3,
-                &actual_sk_e3.public_key(),
-            ),
-            freshness_attestation: sign_epoch_freshness_attestation(
-                &rec_bundle.sk_recovery,
-                group_id,
-                3,
-                1,
-                2,
-                st_e2.head_hash().0,
-                now_unix,
-            )
-            .unwrap(),
-            owner_ek_hash: Some(actual_ek_hash_e3),
-        })),
-    }
-    .sign(&rec_bundle.sk_recovery)
-    .unwrap();
-    let wrap_e3 = crate::registry_client::WrapUpload::from_wrapped_gmk(
-        3,
-        3,
-        &dev_pk,
-        &wrap_gmk(&gmk3, &dev_ek, &group_id, 3, 3, &dev_pk).unwrap(),
-    )
-    .unwrap();
+    let actual_ek_hash_e3 =
+        hogman_dag::compute_owner_ek_hash(&actual_kem_e3.public_key().unwrap()).unwrap();
+    let (rotate_e3, wraps_e3) = {
+        let mut dag = fx.dag.lock().unwrap();
+        let entry = dag.rotate_owner_with_options(
+            actual_sk_e3.clone(),
+            BTreeSet::new(),
+            Some(actual_ek_hash_e3),
+        );
+        let wraps: Vec<WrapUpload> = dag
+            .last_wraps
+            .iter()
+            .map(|(pk, w)| WrapUpload::from_wrapped_gmk(3, 3, pk, w).unwrap())
+            .collect();
+        (entry, wraps)
+    };
     reg_client
-        .append_entry(
-            &rec_bundle.sk_recovery,
-            &group_id,
-            &rotate_e3,
-            None,
-            &[wrap_e3],
-        )
+        .append_entry(&sk_rec, &group_id, &rotate_e3, None, &wraps_e3)
         .await
         .unwrap();
 
-    let post_e3 = sync_pen_once(&mut store, &kc, "sf1pen", None, false, true)
+    let post_e3 = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("sync after mismatched RotateOwner(3) must succeed");
     assert_eq!(post_e3.owner_epoch, 3);
     assert!(
-        crate::ops::load_pending_owner_secret_key_opt(&kc, group_id)
+        crate::ops::load_pending_owner_secret_key_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "SF1: mismatched pending_owner_key must be deleted once staged_epoch is reached"
     );
     assert!(
-        crate::ops::load_pending_owner_kem_keypair_opt(&kc, group_id)
+        crate::ops::load_pending_owner_kem_keypair_opt(&owner, group_id)
             .unwrap()
             .is_none(),
         "SF1: mismatched pending_owner_kem_key must be deleted once staged_epoch committed a different hash"
     );
 
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&root);
+    fx.shutdown().await;
 }
 
 /// Low 1 regression:
@@ -3451,10 +1926,19 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         .await;
 
     let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let alice1_kc = open_device_keychains(&alice1_dir).unwrap();
-    let _ = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    let alice1_hot = open_hot_keychain(&alice1_dir).unwrap();
+    let alice1_owner = open_owner_vault(&alice1_dir).unwrap();
+    let _ = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
 
     // Simulate a pre-v0.2.2 ClientStore upgrade: existing `directory` (`prev_dir`) is present,
     // while `notified_member_devices` is empty and `notified_member_devices_seeded` is `false`.
@@ -3474,9 +1958,17 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         .await;
 
     // First v0.2.2 sync on `alice1` MUST seed from `prev_dir` and announce `alice2_pk`!
-    let upgrade_sync = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
+    let upgrade_sync = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         upgrade_sync.new_member_devices.len(),
         1,
@@ -3503,10 +1995,12 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
 
     // Now revoke `alice2_pk` and sync `alice1` -> `alice2_pk` MUST be pruned from `notified_member_devices`!
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
     let _ = crate::ops::kick_device(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &alice2_pk.to_hex(),
         true,
@@ -3514,7 +2008,15 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
     .await
     .unwrap();
 
-    let _ = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
+    let _ = sync_pen_once(
+        &mut alice1_store,
+        &alice1_hot,
+        &alice1_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
         .await
         .unwrap();
     let rec_after_kick = alice1_store.get_pen(&fx.group_id).unwrap();
@@ -3530,1155 +2032,6 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
     fx.shutdown().await;
 }
 
-
-
-fn write_private_0600_bytes(path: &std::path::Path, bytes: &[u8]) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(path, bytes).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
-
-fn make_unix_socket_share(fqdn: &str, sock_path: &str, gid: u32) -> hogman_hostd::config::ShareConfig {
-    hogman_hostd::config::ShareConfig {
-        fqdn: fqdn.to_owned(),
-        scope: hogman_hostd::config::ShareScope::RootPen,
-        target: hogman_hostd::config::UpstreamTarget::UnixSocket {
-            path: PathBuf::from(sock_path),
-            access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid },
-            peer_cred_policy: hogman_hostd::sidecar::UnixPeerCredPolicy::shared_gid(
-                Some(hogman_hostd::sidecar::SIDECAR_UID),
-                gid,
-            ),
-        },
-        direct_only: false,
-    }
-}
-
-#[tokio::test]
-async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync() {
-    use axum::http::StatusCode;
-    use crate::ops::{
-        InitHostdConfigRequest, PublishHostdSharesRequest, default_hostd_pid_path,
-        default_shares_file_path, init_hostd_config, list_effective_shares, publish_hostd_shares,
-    };
-
-    let fx = LivePenFixture::setup(true).await;
-
-    // Enroll a dedicated server host (auto-receives a 90-day RootPen CertGrant) and a second
-    // member client that will verify published shares after sync.
-    let (host_dir, host_pk, host_approve) = fx
-        .enroll_device(
-            "sealed-host",
-            "ops",
-            "sealed-box",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    assert!(host_approve.auto_cert_grant_id.is_some());
-
-    let (member_dir, _member_pk, _) = fx
-        .enroll_device(
-            "member-client",
-            "bob",
-            "bob-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = open_device_keychains(&host_dir).unwrap();
-
-    // Generate 0600 hostd.json and hostd.key, then patch hostd.json with an inline sealed
-    // UnixSocket share (shared_gid + peer_cred_policy) and sealed_sidecar = true.
-    let cfg_path = host_dir.join("hostd.json");
-    let key_path = host_dir.join("hostd.key");
-    init_hostd_config(
-        &mut host_store,
-        &host_kc,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: cfg_path.clone(),
-            key_out_path: key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: true,
-            force: false,
-        },
-    )
-    .expect("init_hostd_config for sealed host");
-
-    let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
-    hostd_cfg.sealed_sidecar = true;
-    hostd_cfg.shares.push(make_unix_socket_share(
-        "fleet--myfarm.pens.example",
-        "/run/hogman-in/fleet.sock",
-        999,
-    ));
-    let before_bytes = serde_json::to_vec_pretty(&hostd_cfg).unwrap();
-    write_private_0600_bytes(&cfg_path, &before_bytes);
-
-    let shares_file_path = default_shares_file_path(&host_dir, &fx.group_id);
-    let pid_file_path = default_hostd_pid_path(&shares_file_path);
-    assert!(
-        !shares_file_path.exists(),
-        "shares.json must not exist prior to publish_hostd_shares"
-    );
-
-    // 1. First publish (omitting --pen so pen resolves strictly via cfg.group_id).
-    let out1 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("first publish_hostd_shares must succeed");
-
-    assert!(out1.changed);
-    assert!(out1.registry_synced);
-    assert_eq!(out1.group_id, fx.group_id);
-    assert_eq!(out1.pen_slug, "myfarm");
-    assert_eq!(out1.host_pubkey, host_pk);
-    assert_eq!(out1.shares_seq, 1);
-    assert_eq!(out1.gmk_epoch, 1);
-    assert_eq!(out1.shares.len(), 1);
-    assert_eq!(out1.shares[0].slug, "fleet");
-    assert_eq!(out1.shares[0].fqdn, "fleet--myfarm.pens.example");
-    assert_eq!(out1.shares[0].url, "https://fleet--myfarm.pens.example/");
-    assert_eq!(out1.shares[0].kind, HostShareKind::Web);
-    assert_eq!(out1.shares[0].game_proto, None);
-    assert_eq!(out1.shares[0].default_port, None);
-
-    // Verify strictly read-only on hostd files: hostd.json byte-for-byte identical,
-    // shares.json and hostd.pid NOT created.
-    assert_eq!(
-        std::fs::read(&cfg_path).unwrap(),
-        before_bytes,
-        "hostd.json must remain byte-for-byte identical"
-    );
-    assert!(
-        !shares_file_path.exists(),
-        "publish_hostd_shares must NOT create shares.json"
-    );
-    assert!(
-        !pid_file_path.exists(),
-        "publish_hostd_shares must NOT create hostd.pid"
-    );
-
-    // 2. Second member client syncs the pen and sees `fleet` (HostShareKind::Web) in list_effective_shares!
-    let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = open_device_keychains(&member_dir).unwrap();
-    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
-        .await
-        .expect("member sync must succeed");
-    let member_shares = list_effective_shares(&mut member_store, "myfarm").unwrap();
-    assert_eq!(member_shares.len(), 1);
-    assert_eq!(member_shares[0].share_slug, "fleet");
-    assert_eq!(member_shares[0].fqdn, "fleet--myfarm.pens.example");
-    assert_eq!(member_shares[0].kind, HostShareKind::Web);
-    assert_eq!(member_shares[0].host_pubkey, host_pk);
-
-    // 3. Idempotency: re-running with unchanged hostd.json MUST NOT issue a PUT or bump shares_seq!
-    //    Inject a 500 fault on PUT /hosts/{pk}/shares to prove zero PUT traffic happens.
-    fx.registry.set_put_host_shares_status(Some((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "must not PUT when shares are unchanged".to_owned(),
-    )));
-    let out2 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: Some("myfarm".to_owned()),
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("idempotent second publish_hostd_shares must succeed without calling PUT");
-    assert!(!out2.changed, "unchanged publish must report changed=false");
-    assert!(out2.registry_synced);
-    assert_eq!(out2.shares_seq, 1, "unchanged publish must not bump shares_seq");
-    assert_eq!(out2.shares, out1.shares);
-    fx.registry.set_put_host_shares_status(None);
-
-    // 4. Modifying hostd.json (adding a second UnixSocket share) bumps shares_seq -> 2 (changed=true),
-    //    and preserves an existing display_name override from cached_host_shares.
-    host_store
-        .mutate_pen_atomic(&fx.group_id, |r| {
-            if let Some(entries) = r.cached_host_shares.get_mut(&host_pk)
-                && let Some(fleet) = entries.iter_mut().find(|e| e.slug == "fleet")
-            {
-                fleet.display_name = Some("Fleet Console".to_owned());
-            }
-            Ok(())
-        })
-        .unwrap();
-    hostd_cfg.shares.push(make_unix_socket_share(
-        "status--myfarm.pens.example",
-        "/run/hogman-in/status.sock",
-        999,
-    ));
-    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
-
-    let out3 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("modified publish_hostd_shares must succeed");
-    assert!(out3.changed);
-    assert_eq!(out3.shares_seq, 2);
-    assert_eq!(out3.shares.len(), 2);
-    assert_eq!(out3.shares[0].slug, "fleet");
-    assert_eq!(
-        out3.shares[0].display_name, None,
-        "v0.2.15 retires display_name; slug is the display name"
-    );
-    assert_eq!(out3.shares[1].slug, "status");
-
-    // 5. Re-publishing with empty `shares: []` cleanly clears published shares at shares_seq = 3.
-    hostd_cfg.shares.clear();
-    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
-
-    let out4 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("empty shares publish_hostd_shares must clear published shares");
-    assert!(out4.changed);
-    assert_eq!(out4.shares_seq, 3);
-    assert!(out4.shares.is_empty());
-
-    // Member sync observes 0 effective shares after clear.
-    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
-        .await
-        .expect("member sync after clear");
-    assert!(
-        list_effective_shares(&mut member_store, "myfarm")
-            .unwrap()
-            .is_empty()
-    );
-
-    // Re-running with empty shares is also idempotent (no PUT, stays at shares_seq = 3).
-    fx.registry.set_put_host_shares_status(Some((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "must not PUT when empty shares unchanged".to_owned(),
-    )));
-    let out5 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path,
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("idempotent empty publish_hostd_shares must succeed");
-    assert!(!out5.changed);
-    assert_eq!(out5.shares_seq, 3);
-    fx.registry.set_put_host_shares_status(None);
-
-    fx.shutdown().await;
-}
-
-#[tokio::test]
-async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_duplicates() {
-    use crate::ops::{
-        InitHostdConfigRequest, PublishHostdSharesRequest, init_hostd_config, publish_hostd_shares,
-    };
-
-    let fx = LivePenFixture::setup(true).await;
-    let (host_dir, _host_pk, _) = fx
-        .enroll_device(
-            "merge-host",
-            "ops",
-            "merge-box",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = open_device_keychains(&host_dir).unwrap();
-
-    let cfg_path = host_dir.join("hostd.json");
-    let key_path = host_dir.join("hostd.key");
-    init_hostd_config(
-        &mut host_store,
-        &host_kc,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: cfg_path.clone(),
-            key_out_path: key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: true,
-            force: false,
-        },
-    )
-    .unwrap();
-
-    // Inline hostd.json shares: UnixSocket (`fleet`) + StaticFolder (`files`).
-    let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
-    hostd_cfg.shares.push(make_unix_socket_share(
-        "fleet--myfarm.pens.example",
-        "/run/hogman-in/fleet.sock",
-        999,
-    ));
-
-    struct TempDirCleanup(PathBuf);
-    impl Drop for TempDirCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let folder_root = {
-        let dir = unique_tmp_dir("hm-i160-folder");
-        // On Windows `std::fs::canonicalize` yields a `\\?\` verbatim path, which
-        // `hogman-hostd` intentionally rejects (matching `cli/share.rs`).
-        #[cfg(windows)]
-        {
-            dir
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::canonicalize(&dir).unwrap_or(dir)
-        }
-    };
-    let _folder_root_cleanup = TempDirCleanup(folder_root.clone());
-    hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
-        fqdn: "files--myfarm.pens.example".to_owned(),
-        scope: hogman_hostd::config::ShareScope::RootPen,
-        target: hogman_hostd::config::UpstreamTarget::StaticFolder {
-            root_dir: folder_root.clone(),
-        },
-        direct_only: false,
-    });
-    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
-
-    // Local 0600 shares.json with a Web share (`docs`) + streams.json v2 with UDP listener (`arena`).
-    let custom_shares_path = host_dir.join("custom-shares.json");
-    let mut local_shares = LocalSharesFile::empty(Some("myfarm".to_owned()));
-    local_shares.upsert_share(LocalShareSpec {
-        slug: "docs".to_owned(),
-        fqdn: Some("docs--myfarm.pens.example".to_owned()),
-        kind: LocalShareKind::Web,
-        upstream_url: Some("http://127.0.0.1:8080".to_owned()),
-        tls_pin: None,
-        root_dir: None,
-        direct_only: false,
-    });
-    let shares_before = serde_json::to_vec_pretty(&local_shares).unwrap();
-    write_private_0600_bytes(&custom_shares_path, &shares_before);
-
-    let custom_streams_path = host_dir.join("custom-streams.json");
-    let mut local_streams = hogman_hostd::config::LocalStreamsFile::new(vec![
-        hogman_hostd::config::LocalStreamSpec::udp(
-            "arena",
-            "127.0.0.1:27015".parse().unwrap(),
-            hogman_hostd::config::LocalAllowedPeers::All,
-        ),
-    ]);
-    local_streams.pen_slug = Some("myfarm".to_owned());
-    local_streams.save_to_file(&custom_streams_path).unwrap();
-
-    let out = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: Some(custom_shares_path.clone()),
-            streams_file_override: Some(custom_streams_path.clone()),
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("merged inline + shares_file + streams_file publish must succeed");
-
-    assert!(out.changed);
-    assert_eq!(out.shares_seq, 1);
-    assert_eq!(
-        std::fs::read(&custom_shares_path).unwrap(),
-        shares_before,
-        "shares_file must not be modified by publish_hostd_shares"
-    );
-
-    let slugs: Vec<&str> = out.shares.iter().map(|s| s.slug.as_str()).collect();
-    assert_eq!(slugs, vec!["arena", "docs", "files", "fleet"]);
-
-    let arena = out.shares.iter().find(|s| s.slug == "arena").unwrap();
-    assert_eq!(arena.kind, HostShareKind::Game);
-    assert_eq!(arena.game_proto, Some(GameProtocol::Udp));
-    assert_eq!(arena.default_port, Some(27015));
-
-    let docs = out.shares.iter().find(|s| s.slug == "docs").unwrap();
-    assert_eq!(docs.kind, HostShareKind::Web);
-
-    let fleet = out.shares.iter().find(|s| s.slug == "fleet").unwrap();
-    assert_eq!(fleet.kind, HostShareKind::Web);
-
-    let files = out.shares.iter().find(|s| s.slug == "files").unwrap();
-    assert_eq!(files.kind, HostShareKind::Folder);
-
-    // Duplicate FQDN across hostd.json and shares_file MUST fail closed!
-    local_shares.upsert_share(LocalShareSpec {
-        slug: "fleet".to_owned(),
-        fqdn: Some("fleet--myfarm.pens.example".to_owned()),
-        kind: LocalShareKind::Web,
-        upstream_url: Some("http://127.0.0.1:9090".to_owned()),
-        tls_pin: None,
-        root_dir: None,
-        direct_only: false,
-    });
-    write_private_0600_bytes(
-        &custom_shares_path,
-        &serde_json::to_vec_pretty(&local_shares).unwrap(),
-    );
-
-    let dup_err = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: Some(custom_shares_path),
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("duplicate FQDN across hostd.json and shares_file must fail closed");
-    assert!(
-        format!("{dup_err:#}").contains("duplicate share FQDN"),
-        "unexpected duplicate error: {dup_err:#}"
-    );
-
-    // Folder share pointing inside ClientStore root_dir must fail closed!
-    {
-        let mut bad_folder_cfg = hostd_cfg.clone();
-        #[cfg(windows)]
-        let bad_folder_root = host_dir.clone();
-        #[cfg(not(windows))]
-        let bad_folder_root = std::fs::canonicalize(&host_dir).unwrap_or_else(|_| host_dir.clone());
-        bad_folder_cfg.shares = vec![hogman_hostd::config::ShareConfig {
-            fqdn: "leak--myfarm.pens.example".to_owned(),
-            scope: hogman_hostd::config::ShareScope::RootPen,
-            target: hogman_hostd::config::UpstreamTarget::StaticFolder {
-                root_dir: bad_folder_root,
-            },
-            direct_only: false,
-        }];
-        let bad_folder_cfg_path = host_dir.join("bad-folder-hostd.json");
-        write_private_0600_bytes(
-            &bad_folder_cfg_path,
-            &serde_json::to_vec_pretty(&bad_folder_cfg).unwrap(),
-        );
-        let bad_err = publish_hostd_shares(
-            &mut host_store,
-            &host_kc,
-            PublishHostdSharesRequest {
-                config_path: bad_folder_cfg_path,
-                pen: None,
-                key_file_override: None,
-                shares_file_override: None,
-                streams_file_override: None,
-                offline: true,
-                allow_insecure_http: true,
-            },
-        )
-        .await
-        .expect_err("folder share exposing ClientStore state_dir must fail closed");
-        assert!(
-            format!("{bad_err:#}").contains("overlaps forbidden host/state directory"),
-            "unexpected forbidden state_dir error: {bad_err:#}"
-        );
-    }
-
-    fx.shutdown().await;
-}
-
-#[tokio::test]
-async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency() {
-    use axum::http::StatusCode;
-    use crate::ops::{
-        InitHostdConfigRequest, PublishHostdSharesRequest, init_hostd_config, publish_hostd_shares,
-    };
-
-    let fx = LivePenFixture::setup(true).await;
-
-    // Host device (is_host = true) and non-host device (is_host = false).
-    let (host_dir, host_pk, _) = fx
-        .enroll_device(
-            "guard-host",
-            "ops",
-            "guard-box",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    let (client_only_dir, _client_pk, _) = fx
-        .enroll_device(
-            "client-only",
-            "carol",
-            "carol-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = open_device_keychains(&host_dir).unwrap();
-
-    let cfg_path = host_dir.join("hostd.json");
-    let key_path = host_dir.join("hostd.key");
-    init_hostd_config(
-        &mut host_store,
-        &host_kc,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: cfg_path.clone(),
-            key_out_path: key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: true,
-            force: false,
-        },
-    )
-    .unwrap();
-
-    let mut base_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
-    base_cfg.shares.push(make_unix_socket_share(
-        "fleet--myfarm.pens.example",
-        "/run/hogman-in/fleet.sock",
-        999,
-    ));
-    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&base_cfg).unwrap());
-
-    // 1. Mismatched hostd.key (via --key-file override for an unregistered key) MUST fail closed.
-    let wrong_sk = Ed25519SecretKey::generate().unwrap();
-    let wrong_key_path = host_dir.join("wrong.key");
-    write_private_0600_bytes(
-        &wrong_key_path,
-        format!("{}\n", hex::encode(wrong_sk.as_bytes())).as_bytes(),
-    );
-    let err_key = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: Some(wrong_key_path.clone()),
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("unregistered --key-file must fail closed");
-    assert!(
-        err_key.to_string().contains("not an active server"),
-        "unexpected error: {err_key:#}"
-    );
-
-    // 1b. Mismatched hostd.key in hostd.json WITHOUT --key-file MUST also fail closed.
-    let mut wrong_cfg = base_cfg.clone();
-    wrong_cfg.host_secret_key_file = Some(wrong_key_path);
-    let wrong_cfg_path = host_dir.join("wrong-key-hostd.json");
-    write_private_0600_bytes(
-        &wrong_cfg_path,
-        &serde_json::to_vec_pretty(&wrong_cfg).unwrap(),
-    );
-    let err_cfg_key = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: wrong_cfg_path,
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("mismatched hostd.key in config without --key-file must fail closed");
-    assert!(
-        err_cfg_key.to_string().contains("does not match local pen"),
-        "unexpected error: {err_cfg_key:#}"
-    );
-
-    // 2. Mismatched --pen (different pen in ClientStore) vs cfg.group_id MUST fail closed.
-    let other_gid = hogman_dag::GroupId::generate().unwrap();
-    let other_owner = Ed25519SecretKey::generate().unwrap();
-    let other_rec = PenClientRecord::new_joined_pin(
-        other_gid,
-        EntryHash([0x22; 32]),
-        other_owner.public_key(),
-        host_pk,
-    );
-    let mut other_rec = other_rec;
-    other_rec.pen_slug = "otherpen".to_owned();
-    other_rec.pen_apex = "pens.example".to_owned();
-    host_store.upsert_pen(other_rec).unwrap();
-
-    let err_pen = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: Some("otherpen".to_owned()),
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("mismatched --pen vs cfg.group_id must fail closed");
-    assert!(
-        err_pen.to_string().contains("does not match hostd config group_id"),
-        "unexpected error: {err_pen:#}"
-    );
-
-    // 3. Mismatched pinned_genesis_hash MUST fail closed.
-    let mut bad_gen_cfg = base_cfg.clone();
-    bad_gen_cfg.pinned_genesis_hash = Some(EntryHash([0x99; 32]));
-    let bad_gen_path = host_dir.join("bad-genesis.json");
-    write_private_0600_bytes(
-        &bad_gen_path,
-        &serde_json::to_vec_pretty(&bad_gen_cfg).unwrap(),
-    );
-    let err_gen = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: bad_gen_path,
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("mismatched pinned_genesis_hash must fail closed");
-    assert!(
-        err_gen.to_string().contains("pinned_genesis_hash"),
-        "unexpected error: {err_gen:#}"
-    );
-
-    // 4. Mismatched pinned_pk_owner MUST fail closed.
-    let mut bad_owner_cfg = base_cfg.clone();
-    bad_owner_cfg.pinned_pk_owner = Some(Ed25519SecretKey::generate().unwrap().public_key());
-    let bad_owner_path = host_dir.join("bad-owner.json");
-    write_private_0600_bytes(
-        &bad_owner_path,
-        &serde_json::to_vec_pretty(&bad_owner_cfg).unwrap(),
-    );
-    let err_owner = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: bad_owner_path,
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("mismatched pinned_pk_owner must fail closed");
-    assert!(
-        err_owner.to_string().contains("pinned_pk_owner"),
-        "unexpected error: {err_owner:#}"
-    );
-
-    // 5. Share FQDN with wrong pen slug MUST fail closed.
-    let mut wrong_pen_share_cfg = base_cfg.clone();
-    wrong_pen_share_cfg.shares = vec![make_unix_socket_share(
-        "fleet--wrongpen.pens.example",
-        "/run/hogman-in/fleet.sock",
-        999,
-    )];
-    let wrong_pen_share_path = host_dir.join("wrong-pen-share.json");
-    write_private_0600_bytes(
-        &wrong_pen_share_path,
-        &serde_json::to_vec_pretty(&wrong_pen_share_cfg).unwrap(),
-    );
-    let err_fqdn_pen = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: wrong_pen_share_path,
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("share FQDN with wrong pen slug must fail closed");
-    assert!(
-        err_fqdn_pen.to_string().contains("targets pen"),
-        "unexpected error: {err_fqdn_pen:#}"
-    );
-
-    // 6. Non-0600 hostd.json and symlink hostd.json MUST fail closed (Unix).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let world_readable_path = host_dir.join("insecure-hostd.json");
-        std::fs::write(
-            &world_readable_path,
-            serde_json::to_vec_pretty(&base_cfg).unwrap(),
-        )
-        .unwrap();
-        std::fs::set_permissions(&world_readable_path, std::fs::Permissions::from_mode(0o644))
-            .unwrap();
-        assert!(
-            publish_hostd_shares(
-                &mut host_store,
-                &host_kc,
-                PublishHostdSharesRequest {
-                    config_path: world_readable_path,
-                    pen: None,
-                    key_file_override: None,
-                    shares_file_override: None,
-                    streams_file_override: None,
-                    offline: true,
-                    allow_insecure_http: true,
-                },
-            )
-            .await
-            .is_err(),
-            "0644 hostd.json must fail closed"
-        );
-
-        let symlink_path = host_dir.join("symlink-hostd.json");
-        std::os::unix::fs::symlink(&cfg_path, &symlink_path).unwrap();
-        assert!(
-            publish_hostd_shares(
-                &mut host_store,
-                &host_kc,
-                PublishHostdSharesRequest {
-                    config_path: symlink_path,
-                    pen: None,
-                    key_file_override: None,
-                    shares_file_override: None,
-                    streams_file_override: None,
-                    offline: true,
-                    allow_insecure_http: true,
-                },
-            )
-            .await
-            .is_err(),
-            "symlink hostd.json must fail closed"
-        );
-    }
-
-    // 7. Non-host device (is_host = false) MUST fail closed even with --force generated hostd.json.
-    let mut non_host_store = ClientStore::open(client_only_dir.clone()).unwrap();
-    let non_host_kc = open_device_keychains(&client_only_dir).unwrap();
-    let non_host_cfg_path = client_only_dir.join("hostd.json");
-    let non_host_key_path = client_only_dir.join("hostd.key");
-    init_hostd_config(
-        &mut non_host_store,
-        &non_host_kc,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: non_host_cfg_path.clone(),
-            key_out_path: non_host_key_path,
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: true,
-            force: true,
-        },
-    )
-    .unwrap();
-    let err_non_host = publish_hostd_shares(
-        &mut non_host_store,
-        &non_host_kc,
-        PublishHostdSharesRequest {
-            config_path: non_host_cfg_path,
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("non-host device must fail closed");
-    assert!(
-        err_non_host.to_string().contains("Hosting is not enabled"),
-        "unexpected error: {err_non_host:#}"
-    );
-
-    // 8. CC-10: failed registry PUT MUST fail closed AND leave local_host_shares_seq and
-    //    cached_host_shares completely untouched!
-    fx.registry.set_put_host_shares_status(Some((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "simulated registry PUT failure".to_owned(),
-    )));
-    assert!(
-        publish_hostd_shares(
-            &mut host_store,
-            &host_kc,
-            PublishHostdSharesRequest {
-                config_path: cfg_path.clone(),
-                pen: None,
-                key_file_override: None,
-                shares_file_override: None,
-                streams_file_override: None,
-                offline: false,
-                allow_insecure_http: true,
-            },
-        )
-        .await
-        .is_err(),
-        "failed registry PUT must return Err"
-    );
-    fx.registry.set_put_host_shares_status(None);
-
-    host_store.reload().unwrap();
-    let rec_after_fail = host_store.get_pen(&fx.group_id).unwrap();
-    assert_eq!(
-        rec_after_fail.local_host_shares_seq, 0,
-        "CC-10: failed PUT must NOT advance local_host_shares_seq"
-    );
-    assert!(
-        !rec_after_fail.cached_host_shares.contains_key(&host_pk),
-        "CC-10: failed PUT must NOT populate cached_host_shares"
-    );
-
-    // 9. Offline mode + offline idempotency:
-    //    1st offline call -> changed=true, shares_seq=1, registry_synced=false.
-    //    2nd offline call (unchanged) -> changed=false, shares_seq=1, registry_synced=false.
-    //    3rd offline call (modified) -> changed=true, shares_seq=2, registry_synced=false.
-    let off1 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("first offline publish must succeed");
-    assert!(off1.changed);
-    assert!(!off1.registry_synced);
-    assert_eq!(off1.shares_seq, 1);
-
-    let off2 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("second offline publish (unchanged) must succeed");
-    assert!(
-        !off2.changed,
-        "unchanged offline publish must report changed=false"
-    );
-    assert!(!off2.registry_synced);
-    assert_eq!(
-        off2.shares_seq, 1,
-        "unchanged offline publish must NOT bump shares_seq"
-    );
-
-    base_cfg.shares.push(make_unix_socket_share(
-        "metrics--myfarm.pens.example",
-        "/run/hogman-in/metrics.sock",
-        999,
-    ));
-    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&base_cfg).unwrap());
-
-    let off3 = publish_hostd_shares(
-        &mut host_store,
-        &host_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path,
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: true,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("modified offline publish must succeed");
-    assert!(off3.changed);
-    assert!(!off3.registry_synced);
-    assert_eq!(off3.shares_seq, 2);
-    assert_eq!(off3.shares.len(), 2);
-
-    fx.shutdown().await;
-}
-
-
-#[tokio::test]
-async fn pr1_publish_hostd_shares_supports_streams_file_lexical_sidecar_and_key_file_signing() {
-    use crate::ops::{
-        InitHostdConfigRequest, LocalStreamSpec, LocalStreamsFile, PublishHostdSharesRequest,
-        init_hostd_config, publish_hostd_shares,
-    };
-
-    let fx = LivePenFixture::setup(true).await;
-
-    // 1. Enroll a GMK-free sealed worker (`is_host = true`) AND a separate operator workstation
-    //    (`is_host = false`, holding the pen GMK) plus a third member who will discover streams.
-    let (worker_dir, worker_pk, _) = fx
-        .enroll_device(
-            "gpu-worker",
-            "ops",
-            "gpu-box",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    let (op_dir, _op_pk, _) = fx
-        .enroll_device(
-            "operator-ws",
-            "alice",
-            "alice-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    let (member_dir, member_pk, _) = fx
-        .enroll_device(
-            "member-client",
-            "bob",
-            "bob-laptop",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-
-    // Generate worker's 0600 hostd.json and hostd.key, mark sealed_sidecar = true.
-    let mut worker_store = ClientStore::open(worker_dir.clone()).unwrap();
-    let worker_kc = open_device_keychains(&worker_dir).unwrap();
-    let cfg_path = worker_dir.join("hostd.json");
-    let key_path = worker_dir.join("hostd.key");
-    init_hostd_config(
-        &mut worker_store,
-        &worker_kc,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: cfg_path.clone(),
-            key_out_path: key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: true,
-            force: false,
-        },
-    )
-    .expect("init_hostd_config for gpu worker");
-
-    let mut worker_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
-    worker_cfg.sealed_sidecar = true;
-    worker_cfg.shares_file = None;
-    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&worker_cfg).unwrap());
-
-    // Create a sealed sidecar streams.json pointing to a container-only UDS path that does NOT
-    // exist on the operator's workstation!
-    let streams_path = worker_dir.join("streams.json");
-    let mut streams_file = LocalStreamsFile::empty();
-    let mut ollama_spec = LocalStreamSpec::unix(
-        "ollama",
-        "/run/hogman-in/nonexistent-container-worker.sock",
-        hogman_hostd::config::LocalAllowedPeers::Explicit(vec![member_pk.to_hex()]),
-    );
-    ollama_spec.http_identity = true;
-    streams_file.upsert_stream(ollama_spec);
-    streams_file.save_to_file(&streams_path).unwrap();
-
-    // 2. Operator workstation (`is_host=false`, distinct device_pubkey!) WITHOUT `--key-file`
-    //    MUST fail closed (hostd key != local device_pubkey).
-    let mut op_store = ClientStore::open(op_dir.clone()).unwrap();
-    let op_kc = open_device_keychains(&op_dir).unwrap();
-    let err_no_keyfile = publish_hostd_shares(
-        &mut op_store,
-        &op_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: Some(streams_path.clone()),
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect_err("publishing another host's config without --key-file must fail closed");
-    assert!(
-        err_no_keyfile.to_string().contains("--key-file"),
-        "unexpected error: {err_no_keyfile:#}"
-    );
-
-    // 3. Operator workstation WITH `--key-file` + `--streams-file` publishes the GMK-free
-    //    sidecar's stream catalog cleanly using lexical-only UDS validation!
-    let out = publish_hostd_shares(
-        &mut op_store,
-        &op_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: Some(key_path.clone()),
-            shares_file_override: None,
-            streams_file_override: Some(streams_path.clone()),
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("operator publish-shares --key-file --streams-file for sealed sidecar must succeed");
-    assert!(out.changed);
-    assert!(out.registry_synced);
-    assert_eq!(out.host_pubkey, worker_pk);
-    assert_eq!(out.shares.len(), 1);
-    assert_eq!(out.shares[0].slug, "ollama");
-    assert_eq!(out.shares[0].kind, hogman_dag::HostShareKind::Stream);
-
-    // Operator's own local_host_shares_seq must NOT be bumped when signing with delegated key!
-    let op_rec = op_store.get_pen(&fx.group_id).unwrap();
-    assert_eq!(op_rec.local_host_shares_seq, 0);
-
-    // 4. Third member syncs and discovers the sidecar's `ollama` stream service!
-    let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = open_device_keychains(&member_dir).unwrap();
-    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
-        .await
-        .expect("member sync must decrypt sidecar SignedHostShares");
-    let member_rec = member_store.get_pen(&fx.group_id).unwrap();
-    let worker_shares = member_rec
-        .cached_host_shares
-        .get(&worker_pk)
-        .expect("worker host shares cached");
-    assert_eq!(worker_shares.len(), 1);
-    assert_eq!(worker_shares[0].slug, "ollama");
-    assert_eq!(worker_shares[0].kind, hogman_dag::HostShareKind::Stream);
-    assert!(worker_shares[0].stream_http_identity);
-    assert!(!worker_shares[0].stream_allow_relay);
-
-    // 5. Idempotency check: re-running with unchanged streams_file returns changed=false.
-    let out2 = publish_hostd_shares(
-        &mut op_store,
-        &op_kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path,
-            pen: None,
-            key_file_override: Some(key_path),
-            shares_file_override: None,
-            streams_file_override: Some(streams_path),
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .expect("idempotent re-publish must succeed");
-    assert!(!out2.changed);
-    assert_eq!(out2.shares_seq, out.shares_seq);
-
-    fx.shutdown().await;
-}
 
 
 #[tokio::test]
@@ -4733,7 +2086,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     let mid_former = [0x44u8; MEMBER_ID_LEN];
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
     let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
     let st1 = fx.registry.authority_state(fx.group_id).unwrap();
@@ -4782,7 +2136,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
 
     let out1 = Box::pin(recover_rotate_owner(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
         RecoveryRevocationPolicy::RevokeAllOthers {
@@ -4798,8 +2153,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     assert_eq!(out1.new_owner_epoch, 2);
 
     let st2 = fx.registry.authority_state(fx.group_id).unwrap();
-    let gmk2 = load_verified_pen_gmk(&owner_kc, &st2).unwrap();
-    let owner_sk_2 = crate::ops::load_owner_secret_key(&owner_kc, fx.group_id).unwrap();
+    let gmk2 = load_verified_pen_gmk(&owner_hot, &st2).unwrap();
+    let owner_sk_2 = crate::ops::load_owner_secret_key(&owner_vault, fx.group_id).unwrap();
     let inline_dir_2 = decrypt_latest_directory(&st2, &gmk2)
         .unwrap()
         .expect("inline RotateOwner directory must decrypt");
@@ -4909,7 +2264,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
 
     let out2 = Box::pin(recover_rotate_owner(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
         RecoveryRevocationPolicy::default(), // strips alice1_pk, keeps owner_dev_pk
@@ -4941,7 +2297,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     // Subsequent recover preserves both the 512 retired_handles AND exact handles_exhausted_at_unix!
     let out3 = Box::pin(recover_rotate_owner(
         &mut owner_store,
-        &owner_kc,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
         RecoveryRevocationPolicy::default(),
@@ -5019,11 +2376,13 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     // 1. Open JoinPen door and submit two default desktop knocks (`alice`, `bob`) + one
     //    `--client-only` knock (`carol`).
     let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let o_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let o_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let o_owner = open_owner_vault(&fx.owner_dir).unwrap();
     let o_rec = o_store.get_pen(&fx.group_id).unwrap().clone();
     let join_door = open_pobox_door_with_client(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &o_rec,
         3600,
@@ -5036,7 +2395,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let alice_dir = fx._root.join("alice-default");
     std::fs::create_dir_all(&alice_dir).unwrap();
     let mut alice_store = ClientStore::open(alice_dir.clone()).unwrap();
-    let alice_kc = open_device_keychains(&alice_dir).unwrap();
+    let alice_kc = open_hot_keychain(&alice_dir).unwrap();
     let alice_sub = submit_pobox_knock(
         &mut alice_store,
         &alice_kc,
@@ -5054,7 +2413,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let bob_dir = fx._root.join("bob-client-only-approve");
     std::fs::create_dir_all(&bob_dir).unwrap();
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
+    let bob_kc = open_hot_keychain(&bob_dir).unwrap();
     let bob_sub = submit_pobox_knock(
         &mut bob_store,
         &bob_kc,
@@ -5071,7 +2430,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let carol_dir = fx._root.join("carol-client-only-knock");
     std::fs::create_dir_all(&carol_dir).unwrap();
     let mut carol_store = ClientStore::open(carol_dir.clone()).unwrap();
-    let carol_kc = open_device_keychains(&carol_dir).unwrap();
+    let carol_kc = open_hot_keychain(&carol_dir).unwrap();
     let carol_sub = submit_pobox_knock(
         &mut carol_store,
         &carol_kc,
@@ -5086,7 +2445,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     .unwrap();
     assert!(!carol_sub.wants_host);
 
-    let batch = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     assert_eq!(batch.drops.len(), 3);
@@ -5099,7 +2458,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let alice_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         alice_drop,
@@ -5109,13 +2469,11 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         false,
-        false,
     )
     .await
     .unwrap();
     assert!(alice_appr.is_host);
     assert!(alice_appr.auto_cert_grant_id.is_some());
-    assert!(alice_appr.auto_renew_enabled);
 
     // Approve bob with owner `--client-only` -> is_host=false + zero CertGrant!
     let bob_drop = batch
@@ -5125,7 +2483,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let bob_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         bob_drop,
@@ -5134,7 +2493,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         None,
         false,
         None,
-        false,
         false,
     )
     .await
@@ -5150,7 +2508,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let carol_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol_drop,
@@ -5160,7 +2519,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         false,
-        false,
     )
     .await
     .unwrap();
@@ -5168,9 +2526,10 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     assert!(carol_appr.auto_cert_grant_id.is_none());
 
     // 2. Flip `members_can_host = false` via `set_pen_members_can_host`.
-    let off_out = set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", false, false, true)
-        .await
-        .unwrap();
+    let off_out =
+        set_pen_members_can_host(&mut o_store, &o_hot, &o_owner, "myfarm", false, false, true)
+            .await
+            .unwrap();
     assert!(!off_out.members_can_host);
     assert_eq!(off_out.existing_non_owner_hosts.len(), 1);
     assert_eq!(off_out.existing_non_owner_hosts[0].handle, "alice");
@@ -5194,7 +2553,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let dave_dir = fx._root.join("dave-policy-off");
     std::fs::create_dir_all(&dave_dir).unwrap();
     let mut dave_store = ClientStore::open(dave_dir.clone()).unwrap();
-    let dave_kc = open_device_keychains(&dave_dir).unwrap();
+    let dave_kc = open_hot_keychain(&dave_dir).unwrap();
     let dave_sub = submit_pobox_knock(
         &mut dave_store,
         &dave_kc,
@@ -5207,7 +2566,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     )
     .await
     .unwrap();
-    let batch2 = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch2 = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     let dave_drop = batch2
@@ -5217,7 +2576,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         .unwrap();
     let dave_appr = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         dave_drop,
@@ -5227,7 +2587,6 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         true,
-        false,
     )
     .await
     .unwrap();
@@ -5241,7 +2600,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let o_rec_now = o_store.get_pen(&fx.group_id).unwrap().clone();
     let owner_own_door = open_pobox_door_with_client(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &o_rec_now,
         3600,
@@ -5253,7 +2613,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     let owner2_dir = fx._root.join("owner2-desktop");
     std::fs::create_dir_all(&owner2_dir).unwrap();
     let mut owner2_store = ClientStore::open(owner2_dir.clone()).unwrap();
-    let owner2_kc = open_device_keychains(&owner2_dir).unwrap();
+    let owner2_kc = open_hot_keychain(&owner2_dir).unwrap();
     let _owner2_sub = submit_pobox_knock(
         &mut owner2_store,
         &owner2_kc,
@@ -5266,20 +2626,21 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     )
     .await
     .unwrap();
-    let sk_opener = resolve_door_opener_key(&o_kc, fx.group_id, &owner_own_door.door_id).unwrap();
+    let sk_opener =
+        resolve_door_opener_key(&o_hot, &o_owner, fx.group_id, &owner_own_door.door_id).unwrap();
     let o2_batch =
-        fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &owner_own_door.door_id)
+        fetch_and_verify_door_drops(&o_hot, &client, &sk_opener, &owner_own_door.door_id)
             .await
             .unwrap();
     let owner2_appr = approve_pobox_owner_own_device_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         &sk_opener,
         &o2_batch.drops[0],
         true,
-        false,
         false,
     )
     .await
@@ -5293,10 +2654,10 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     // 6. Explicit `server_enable` while `members_can_host=false` succeeds and reports `pen_members_can_host=false`.
     let en_out = server_enable(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         "myfarm",
         bob_sub.device_pubkey,
-        false,
         true,
     )
     .await
@@ -5304,7 +2665,8 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     assert!(!en_out.pen_members_can_host);
 
     // 7. Flip `members_can_host = true` back on -> CBOR key `10` omitted again!
-    let on_out = set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", true, false, true)
+    let on_out =
+        set_pen_members_can_host(&mut o_store, &o_hot, &o_owner, "myfarm", true, false, true)
         .await
         .unwrap();
     assert!(on_out.members_can_host);
@@ -5322,40 +2684,38 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
     fx.shutdown().await;
 }
 
-/// End-to-end Layer-1 Phase-B Activation test (`v0.2.15` §4 + Layer-1 Identity v1.1):
-/// 1. Pre-upgrade Phase-A pen stays Phase-A across `approve`, `rename`, `kick` (zero silent auto-upgrade).
-/// 2. `plan_upgrade_pen_format` + `upgrade_pen_format` upgrades atomically & idempotently, assigning
-///    one shared non-zero 16-byte `member_id` per normalized handle across multi-device members.
-/// 3. Phase-B `rename_member` preserves `member_id`, retires `(old, mid)`, blocks reusing retired handles.
-/// 4. Phase-B `JoinPen` approve mints unique `member_id`, rejects retired handles with `hogman member restore`
+/// End-to-end Layer-1 Phase-B Identity test (`v0.2.15` §4 + Layer-1 Identity v1.1):
+/// 1. Phase-B pen assigns a shared non-zero 16-byte `member_id` across multi-device members.
+/// 2. Phase-B `rename_member` preserves `member_id`, retires `(old, mid)`, blocks reusing retired handles.
+/// 3. Phase-B `JoinPen` approve mints unique `member_id`, rejects retired handles with `hogman member restore`
 ///    guidance, rejects unseen handles when `handles_exhausted()`.
-/// 5. Kicking a member retires `(handle, mid)`; `plan_restore_member` + `restore_member` restores that
+/// 4. Kicking a member retires `(handle, mid)`; `plan_restore_member` + `restore_member` restores that
 ///    exact `original_member_id` upon re-enrollment (even when `handles_exhausted() == true`), and
 ///    refuses restoring a renamed alias whose `original_member_id` is still active!
-/// 6. Self-revoking a member's last device is retired into `retired_handles` by
+/// 5. Self-revoking a member's last device is retired into `retired_handles` by
 ///    `reconcile_retired_handles_with_state` on next owner directory publish (and latches
 ///    `handles_exhausted_at_unix` at 512 without failing).
-/// 7. `recover_rotate_owner` with `clear_retired_handles=true` clears `retired_handles`,
+/// 6. `recover_rotate_owner` with `clear_retired_handles=true` clears `retired_handles`,
 ///    `handles_exhausted_at_unix`, and `pending_restored_member_ids`.
 #[tokio::test]
-async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_recover_clear() {
+async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     use crate::ops::pobox_door::{
         approve_pobox_join_drop, fetch_and_verify_door_drops, open_pobox_door_with_client,
         submit_pobox_knock,
     };
     use crate::ops::{
         RecoveryRevocationPolicy, execute_leave_pen, execute_recover_rotate_owner, kick_devices,
-        plan_recover_rotate_owner_with_options, plan_restore_member, plan_upgrade_pen_format,
+        plan_recover_rotate_owner_with_options, plan_restore_member, publish_directory,
         reconcile_retired_handles_with_state, rename_member, restore_member,
-        set_pen_members_can_host, sync_pen_once, upgrade_pen_format,
+        set_pen_members_can_host, sync_pen_once,
     };
     use hogman_dag::{MAX_RETIRED_HANDLES, MemberProfile};
 
-    // Start with a pre-upgrade Phase-A fixture (`LivePenFixture::setup` creates `member_id: None`).
     let fx = LivePenFixture::setup(true).await;
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
-    // Enroll Alice (2 devices) and Bob (1 device) while still Phase-A.
+    // Enroll Alice (2 devices) and Bobby (1 device), then publish a Phase-B directory with
+    // distinct non-zero `member_id`s per member (shared across Alice's 2 devices).
     let (alice1_dir, alice1_pk, _) = fx
         .enroll_device("a1", "alice", "alice-mac", false, None, ApproveCommitOptions::default())
         .await;
@@ -5363,51 +2723,31 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         .enroll_additional_device(&alice1_dir, "a2", "alice-phone")
         .await;
     let (bob_dir, bob_pk, _) = fx
-        .enroll_device("b1", "bob", "bob-linux", false, None, ApproveCommitOptions::default())
+        .enroll_device("b1", "bobby", "bob-linux", false, None, ApproveCommitOptions::default())
         .await;
 
     let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let o_kc = open_device_keychains(&fx.owner_dir).unwrap();
-
-    // 1. Pre-upgrade pen stays Phase-A after rename!
-    rename_member(&mut o_store, &o_kc, "myfarm", "bob", "bobby", false, true)
-        .await
-        .unwrap();
-    assert!(
-        !o_store
+    let o_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let o_owner = open_owner_vault(&fx.owner_dir).unwrap();
+    {
+        let mut dir0 = o_store
             .get_pen(&fx.group_id)
             .unwrap()
             .directory
-            .as_ref()
-            .unwrap()
-            .uses_phase_b_identity(),
-        "pre-upgrade Phase-A pen must NOT auto-upgrade on rename"
-    );
-
-    // 2. Explicit `plan_upgrade_pen_format` + `upgrade_pen_format`!
-    let plan = plan_upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
-        .await
-        .unwrap();
-    assert!(!plan.already_active);
-    assert_eq!(plan.member_groups.len(), 3); // owner, alice (2), bobby (1)
-    assert!(
-        plan.member_groups
-            .iter()
-            .any(|g| g.handle == "alice" && g.device_count == 2)
-    );
-
-    let up = upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
-        .await
-        .unwrap();
-    assert!(!up.already_active);
-    assert_eq!(up.upgraded_member_count, 3);
-    assert_eq!(up.upgraded_device_count, 4);
-
-    // Idempotent second call!
-    let up2 = upgrade_pen_format(&mut o_store, &o_kc, "myfarm", false, true)
-        .await
-        .unwrap();
-    assert!(up2.already_active);
+            .clone()
+            .unwrap();
+        for profile in dir0.members.values_mut() {
+            profile.member_id = Some(match profile.handle.as_str() {
+                "owner" => [0x01; 16],
+                "alice" => [0x02; 16],
+                "bobby" => [0x03; 16],
+                other => panic!("unexpected handle in fixture: {other}"),
+            });
+        }
+        publish_directory(&mut o_store, &o_hot, &o_owner, "myfarm", dir0, false, true)
+            .await
+            .unwrap();
+    }
 
     let dir_b = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
     assert!(dir_b.is_phase_b_identity_active());
@@ -5415,15 +2755,24 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     assert_eq!(
         dir_b.members[&alice2_pk].member_id,
         Some(alice_mid),
-        "multi-device member must share one member_id after upgrade-format"
+        "multi-device member must share one member_id in Phase-B"
     );
     let bobby_mid = dir_b.members[&bob_pk].member_id.expect("bobby mid");
     assert_ne!(alice_mid, bobby_mid);
 
     // 3. Phase-B `rename_member` preserves member_id across BOTH alice devices and retires `"alice"`.
-    rename_member(&mut o_store, &o_kc, "myfarm", "alice", "alicia", false, true)
-        .await
-        .unwrap();
+    rename_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "alice",
+        "alicia",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     let dir_ren = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
     assert_eq!(dir_ren.members[&alice1_pk].handle, "alicia");
     assert_eq!(dir_ren.members[&alice2_pk].handle, "alicia");
@@ -5432,22 +2781,40 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     assert_eq!(dir_ren.retired_handles.get("alice"), Some(&alice_mid));
 
     // Reusing retired handle `"alice"` via rename fails closed!
-    let ren_retired_err = rename_member(&mut o_store, &o_kc, "myfarm", "bobby", "alice", false, true)
-        .await
-        .expect_err("renaming into retired handle must fail closed");
+    let ren_retired_err = rename_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "bobby",
+        "alice",
+        false,
+        true,
+    )
+    .await
+    .expect_err("renaming into retired handle must fail closed");
     assert!(ren_retired_err.to_string().contains("previously retired"));
 
     // Restoring renamed alias `"alice"` (whose `alice_mid` is STILL active under `"alicia"`) MUST fail closed!
-    let split_err = plan_restore_member(&mut o_store, &o_kc, "myfarm", "alice", false, true)
-        .await
-        .expect_err("restoring renamed alias whose member_id is still active must fail closed");
+    let split_err = plan_restore_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "alice",
+        false,
+        true,
+    )
+    .await
+    .expect_err("restoring renamed alias whose member_id is still active must fail closed");
     assert!(split_err.to_string().contains("currently active under handle '@alicia'"));
 
     // 4. Phase-B `JoinPen` approve mints a fresh unique `member_id` for `carol`, and rejects retired `"alice"`.
     let o_rec_pb = o_store.get_pen(&fx.group_id).unwrap().clone();
     let join_door = open_pobox_door_with_client(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &o_rec_pb,
         3600,
@@ -5460,7 +2827,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     let carol_dir = fx._root.join("pb-carol");
     std::fs::create_dir_all(&carol_dir).unwrap();
     let mut carol_store = ClientStore::open(carol_dir.clone()).unwrap();
-    let carol_kc = open_device_keychains(&carol_dir).unwrap();
+    let carol_kc = open_hot_keychain(&carol_dir).unwrap();
     let carol_sub = submit_pobox_knock(
         &mut carol_store,
         &carol_kc,
@@ -5477,7 +2844,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     let imposter_dir = fx._root.join("pb-imposter-alice");
     std::fs::create_dir_all(&imposter_dir).unwrap();
     let mut imp_store = ClientStore::open(imposter_dir.clone()).unwrap();
-    let imp_kc = open_device_keychains(&imposter_dir).unwrap();
+    let imp_kc = open_hot_keychain(&imposter_dir).unwrap();
     let imp_sub = submit_pobox_knock(
         &mut imp_store,
         &imp_kc,
@@ -5491,7 +2858,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     .await
     .unwrap();
 
-    let batch = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     let carol_drop = batch
@@ -5501,7 +2868,8 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         .unwrap();
     approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol_drop,
@@ -5510,7 +2878,6 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         None,
         false,
         None,
-        false,
         false,
     )
     .await
@@ -5530,7 +2897,8 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         .unwrap();
     let retired_join_err = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         imp_drop,
@@ -5539,7 +2907,6 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         None,
         false,
         None,
-        false,
         false,
     )
     .await
@@ -5552,7 +2919,8 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     // 5. Kick `carol` (single device) -> retires `("carol", carol_mid)`!
     kick_devices(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         "myfarm",
         &[carol_sub.device_pubkey],
         true,
@@ -5564,15 +2932,32 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
 
     // 6. Self-revoke `bobby`'s last device -> next owner directory publish reconciles & retires `("bobby", bobby_mid)`!
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_kc = open_device_keychains(&bob_dir).unwrap();
-    sync_pen_once(&mut bob_store, &bob_kc, "myfarm", None, false, true)
-        .await
-        .unwrap();
-    execute_leave_pen(&mut bob_store, &bob_kc, "myfarm", false, false, true)
-        .await
-        .unwrap();
+    let bob_hot = open_hot_keychain(&bob_dir).unwrap();
+    let bob_owner = open_owner_vault(&bob_dir).unwrap();
+    sync_pen_once(
+        &mut bob_store,
+        &bob_hot,
+        &bob_owner,
+        "myfarm",
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    execute_leave_pen(
+        &mut bob_store,
+        &bob_hot,
+        &bob_owner,
+        "myfarm",
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     // Trigger any owner directory publish (toggling members_can_host=true is a no-op publish).
-    set_pen_members_can_host(&mut o_store, &o_kc, "myfarm", true, false, true)
+    set_pen_members_can_host(&mut o_store, &o_hot, &o_owner, "myfarm", true, false, true)
         .await
         .unwrap();
     let dir_after_sr = o_store.get_pen(&fx.group_id).unwrap().directory.clone().unwrap();
@@ -5585,13 +2970,29 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     // 7. Restore `carol` via `restore_member`: keeps `"carol"` inside `dir.retired_handles` while
     //    pending, requires explicit handle confirmation at approve, and atomically removes `"carol"`
     //    from `dir.retired_handles` + binds exact `carol_mid` + deletes pending entry!
-    let rest_plan = plan_restore_member(&mut o_store, &o_kc, "myfarm", "carol", false, true)
-        .await
-        .unwrap();
+    let rest_plan = plan_restore_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "carol",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(rest_plan.original_member_id, hex::encode(carol_mid));
-    let rest_out = restore_member(&mut o_store, &o_kc, "myfarm", "carol", false, true)
-        .await
-        .unwrap();
+    let rest_out = restore_member(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        "myfarm",
+        "carol",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(rest_out.original_member_id, hex::encode(carol_mid));
     assert_eq!(
         rest_out.expires_at_unix - rest_out.created_at_unix,
@@ -5613,7 +3014,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     let carol2_dir = fx._root.join("pb-carol-returned");
     std::fs::create_dir_all(&carol2_dir).unwrap();
     let mut carol2_store = ClientStore::open(carol2_dir.clone()).unwrap();
-    let carol2_kc = open_device_keychains(&carol2_dir).unwrap();
+    let carol2_kc = open_hot_keychain(&carol2_dir).unwrap();
     let carol2_sub = submit_pobox_knock(
         &mut carol2_store,
         &carol2_kc,
@@ -5626,7 +3027,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     )
     .await
     .unwrap();
-    let batch_ret = fetch_and_verify_door_drops(&o_kc, &client, &fx.owner_sk, &join_door.door_id)
+    let batch_ret = fetch_and_verify_door_drops(&o_hot, &client, &fx.owner_sk, &join_door.door_id)
         .await
         .unwrap();
     let carol2_drop = batch_ret
@@ -5637,7 +3038,8 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     // Approving without explicit handle confirmation fails closed!
     let unconfirmed_err = approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol2_drop,
@@ -5646,7 +3048,6 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         None,
         false,
         None,
-        false,
         false,
     )
     .await
@@ -5659,7 +3060,8 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     );
     approve_pobox_join_drop(
         &mut o_store,
-        &o_kc,
+        &o_hot,
+        &o_owner,
         &client,
         &fx.owner_sk,
         carol2_drop,
@@ -5669,7 +3071,6 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         false,
         Some("carol"),
         true,
-        false,
     )
     .await
     .unwrap();
@@ -5740,7 +3141,13 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
     assert!(rec_plan.clear_retired_handles);
     assert!(rec_plan.retired_handles_count >= 2); // alice + bobby
 
-    let rec_out = execute_recover_rotate_owner(&mut o_store, &o_kc, &fx.recovery_phrase, rec_plan)
+    let rec_out = execute_recover_rotate_owner(
+        &mut o_store,
+        &o_hot,
+        &o_owner,
+        &fx.recovery_phrase,
+        rec_plan,
+    )
         .await
         .unwrap();
     assert!(rec_out.retired_handles_cleared >= 2);

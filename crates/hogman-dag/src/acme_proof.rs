@@ -18,16 +18,13 @@ use std::collections::BTreeSet;
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
-    cbor_u64, expect_bytes, expect_fixed_bytes, expect_i64, expect_text, expect_u16, expect_u64,
-};
+use crate::cbor::{CanonicalCbor, CborMapBuilder, CborMapReader, cbor_u64, expect_u64};
 use crate::crypto::{
     Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, GrantId, GroupId, SigAlg,
 };
 use crate::log::GenesisOp;
 use crate::names::validate_pen_slug;
-use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result};
+use crate::{DagError, Result};
 
 /// Domain line (line 1) for ACME grant attestations.
 pub const ACME_GRANT_ATTESTATION_DOMAIN: &str = "hogman-v2-acme-grant";
@@ -78,46 +75,17 @@ pub struct FreshnessAttestation {
     pub signature: Vec<u8>,
 }
 
-impl CanonicalCbor for FreshnessAttestation {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(1, cbor_u64(self.owner_epoch))
-            .insert(2, cbor_u64(self.recovery_epoch))
-            .insert(3, cbor_u64(self.head_seq))
-            .insert(4, cbor_bytes(self.head_hash.as_slice()))
-            .insert(5, cbor_i64(self.issued_at_unix))
-            .insert(6, cbor_i64(self.expires_at_unix))
-            .insert(7, cbor_u16(self.sig_alg.as_u16()))
-            .insert(8, cbor_bytes(self.signature.as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
-        let owner_epoch = expect_u64(r.take_required(1)?)?;
-        let recovery_epoch = expect_u64(r.take_required(2)?)?;
-        let head_seq = expect_u64(r.take_required(3)?)?;
-        let head_hash = expect_fixed_bytes::<32>(r.take_required(4)?)?;
-        let issued_at_unix = expect_i64(r.take_required(5)?)?;
-        let expires_at_unix = expect_i64(r.take_required(6)?)?;
-        let sig_alg = SigAlg::from_u16(expect_u16(r.take_required(7)?)?)?;
-        let signature = expect_bytes(r.take_required(8)?)?.to_vec();
-        r.finish()?;
-        Ok(Self {
-            group_id,
-            owner_epoch,
-            recovery_epoch,
-            head_seq,
-            head_hash,
-            issued_at_unix,
-            expires_at_unix,
-            sig_alg,
-            signature,
-        })
-    }
-}
+crate::cbor_map!(FreshnessAttestation {
+    0 => group_id,
+    1 => owner_epoch,
+    2 => recovery_epoch,
+    3 => head_seq,
+    4 => head_hash,
+    5 => issued_at_unix,
+    6 => expires_at_unix,
+    7 => sig_alg,
+    8 => signature,
+});
 
 /// Owner-signed zero-CBOR binding tying `(group_id, owner_epoch)` to a validated `pen_slug`
 /// for `ns1` (`challenge-dns`) while keeping Layer-0 100% blind to `pen_slug` (`R3-ops-2`).
@@ -134,34 +102,13 @@ pub struct PenSlugBinding {
     pub signature: Vec<u8>,
 }
 
-impl CanonicalCbor for PenSlugBinding {
-    fn to_cbor_value(&self) -> Result<Value> {
-        let mut map = CborMapBuilder::new();
-        map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
-            .insert(1, cbor_u64(self.owner_epoch))
-            .insert(2, cbor_text(&self.pen_slug))
-            .insert(3, cbor_u16(self.sig_alg.as_u16()))
-            .insert(4, cbor_bytes(self.signature.as_slice()));
-        Ok(map.build())
-    }
-
-    fn from_cbor_value(value: &Value) -> Result<Self> {
-        let mut r = CborMapReader::new(value)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(0)?)?);
-        let owner_epoch = expect_u64(r.take_required(1)?)?;
-        let pen_slug = expect_text(r.take_required(2)?)?.to_owned();
-        let sig_alg = SigAlg::from_u16(expect_u16(r.take_required(3)?)?)?;
-        let signature = expect_bytes(r.take_required(4)?)?.to_vec();
-        r.finish()?;
-        Ok(Self {
-            group_id,
-            owner_epoch,
-            pen_slug,
-            sig_alg,
-            signature,
-        })
-    }
-}
+crate::cbor_map!(PenSlugBinding {
+    0 => group_id,
+    1 => owner_epoch,
+    2 => pen_slug,
+    3 => sig_alg,
+    4 => signature,
+});
 
 /// Verified active `(owner_epoch, recovery_epoch, pk_owner, pk_recovery)` produced by
 /// replaying an ordered [`KeyRotationProof`] chain from Genesis `(1, 1)`, plus every
@@ -345,9 +292,9 @@ impl CanonicalCbor for KeyRotationProof {
                 recovery_sig,
             } => {
                 map.insert(0, cbor_u64(0))
-                    .insert(1, cbor_u64(*owner_epoch))
-                    .insert(2, cbor_bytes(new_pk_owner.as_bytes().as_slice()))
-                    .insert(3, cbor_bytes(recovery_sig.as_bytes().as_slice()));
+                    .insert_field(1, owner_epoch)?
+                    .insert_field(2, new_pk_owner)?
+                    .insert_field(3, recovery_sig)?;
             }
             Self::Recovery {
                 owner_epoch,
@@ -357,11 +304,11 @@ impl CanonicalCbor for KeyRotationProof {
                 old_recovery_sig,
             } => {
                 map.insert(0, cbor_u64(1))
-                    .insert(1, cbor_u64(*owner_epoch))
-                    .insert(2, cbor_u64(*recovery_epoch))
-                    .insert(3, cbor_bytes(new_pk_recovery.as_bytes().as_slice()))
-                    .insert(4, cbor_bytes(owner_sig.as_bytes().as_slice()))
-                    .insert(5, cbor_bytes(old_recovery_sig.as_bytes().as_slice()));
+                    .insert_field(1, owner_epoch)?
+                    .insert_field(2, recovery_epoch)?
+                    .insert_field(3, new_pk_recovery)?
+                    .insert_field(4, owner_sig)?
+                    .insert_field(5, old_recovery_sig)?;
             }
         }
         Ok(map.build())
@@ -369,37 +316,19 @@ impl CanonicalCbor for KeyRotationProof {
 
     fn from_cbor_value(value: &Value) -> Result<Self> {
         let mut r = CborMapReader::new(value)?;
-        let kind = expect_u64(r.take_required(0)?)?;
-        let out = match kind {
-            0 => {
-                let owner_epoch = expect_u64(r.take_required(1)?)?;
-                let new_pk_owner =
-                    Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(2)?)?);
-                let recovery_sig =
-                    Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(3)?)?);
-                Self::Owner {
-                    owner_epoch,
-                    new_pk_owner,
-                    recovery_sig,
-                }
-            }
-            1 => {
-                let owner_epoch = expect_u64(r.take_required(1)?)?;
-                let recovery_epoch = expect_u64(r.take_required(2)?)?;
-                let new_pk_recovery =
-                    Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(3)?)?);
-                let owner_sig =
-                    Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(4)?)?);
-                let old_recovery_sig =
-                    Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(5)?)?);
-                Self::Recovery {
-                    owner_epoch,
-                    recovery_epoch,
-                    new_pk_recovery,
-                    owner_sig,
-                    old_recovery_sig,
-                }
-            }
+        let out = match expect_u64(r.take_required(0)?)? {
+            0 => Self::Owner {
+                owner_epoch: r.take_field(1)?,
+                new_pk_owner: r.take_field(2)?,
+                recovery_sig: r.take_field(3)?,
+            },
+            1 => Self::Recovery {
+                owner_epoch: r.take_field(1)?,
+                recovery_epoch: r.take_field(2)?,
+                new_pk_recovery: r.take_field(3)?,
+                owner_sig: r.take_field(4)?,
+                old_recovery_sig: r.take_field(5)?,
+            },
             other => {
                 return Err(DagError::CanonicalCbor(format!(
                     "unknown KeyRotationProof kind {other}"

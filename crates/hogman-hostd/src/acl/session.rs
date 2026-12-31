@@ -2,13 +2,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use hogman_dag::{Ed25519PublicKey, EntryHash, RevocationAck};
-use hogman_net::transport::{IrohPeerConnection, PeerConnection};
+use hogman_net::transport::IrohPeerConnection;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::controller::AclController;
-use crate::config::ShareScope;
-use crate::ssrf::IdentityScope;
 
 /// Application QUIC close code used when closing a revoked peer's connection or stream.
 pub const HOSTD_CLOSE_CODE_REVOKED: u32 = 0x484F_5301;
@@ -23,29 +21,6 @@ pub const HOSTD_CLOSE_CODE_PENDING_DELETE: u32 = 0x484F_5303;
 /// bi-stream after direct-path loss without closing the parent QUIC connection.
 pub const HOSTD_CLOSE_CODE_DIRECT_LOST: u32 = 0x484F_5304;
 
-/// Access scope enforced by [`AclController`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AclScope {
-    /// Root-Pen access (any active, non-revoked pen device).
-    RootPen,
-}
-
-impl From<&ShareScope> for AclScope {
-    fn from(scope: &ShareScope) -> Self {
-        match scope {
-            ShareScope::RootPen => Self::RootPen,
-        }
-    }
-}
-
-impl From<AclScope> for IdentityScope {
-    fn from(scope: AclScope) -> Self {
-        match scope {
-            AclScope::RootPen => Self::RootPen,
-        }
-    }
-}
-
 /// Abstract handle allowing [`AclController`] to immediately terminate a peer's
 /// active QUIC/`iroh` connection on Root-Pen kick or equivocation freeze.
 pub trait ConnectionCloser: fmt::Debug + Send + Sync + 'static {
@@ -54,7 +29,7 @@ pub trait ConnectionCloser: fmt::Debug + Send + Sync + 'static {
 
 impl ConnectionCloser for IrohPeerConnection {
     fn close_connection(&self, error_code: u32, reason: &[u8]) {
-        PeerConnection::close(self, error_code, reason);
+        self.close(error_code, reason);
     }
 }
 
@@ -112,15 +87,14 @@ impl RegisteredSession {
     }
 }
 
-/// RAII guard for a pre-ACL registered `(peer, scope)` session.
+/// RAII guard for a pre-ACL registered peer session.
 ///
 /// Must be kept alive for the entire lifetime of the HTTP request, upgraded `wss://`
-/// bidirectional copy task, or `ALPN_GAME` bridge. Dropping the guard cleans up the
+/// bidirectional copy task, or UDP datagram bridge. Dropping the guard cleans up the
 /// registration automatically.
 pub struct SessionCancellationGuard {
     pub(super) controller: Arc<AclController>,
     pub(super) peer: Ed25519PublicKey,
-    pub(super) scope: AclScope,
     pub(super) session_id: u64,
     pub(super) session: Arc<RegisteredSession>,
 }
@@ -129,7 +103,6 @@ impl fmt::Debug for SessionCancellationGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionCancellationGuard")
             .field("peer", &hex::encode(self.peer.as_bytes()))
-            .field("scope", &self.scope)
             .field("session_id", &self.session_id)
             .field("cancelled", &self.is_cancelled())
             .finish()
@@ -137,7 +110,7 @@ impl fmt::Debug for SessionCancellationGuard {
 }
 
 impl SessionCancellationGuard {
-    /// Returns the `CancellationToken` cancelled immediately when this `(peer, scope)` is kicked.
+    /// Returns the `CancellationToken` cancelled immediately when this peer is kicked.
     pub fn token(&self) -> CancellationToken {
         self.session.token.clone()
     }
@@ -161,11 +134,6 @@ impl SessionCancellationGuard {
     /// Returns the authenticated peer public key bound to this session.
     pub const fn peer(&self) -> Ed25519PublicKey {
         self.peer
-    }
-
-    /// Returns the ACL scope bound to this session.
-    pub const fn scope(&self) -> AclScope {
-        self.scope
     }
 
     /// Cancels this session's token and aborts all attached upstream/upgrade task handles
@@ -199,8 +167,7 @@ impl SessionCancelHandle {
 
 impl Drop for SessionCancellationGuard {
     fn drop(&mut self) {
-        self.controller
-            .unregister_session(self.peer, self.scope, self.session_id);
+        self.controller.unregister_session(self.peer, self.session_id);
     }
 }
 

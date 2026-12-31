@@ -6,13 +6,12 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use url::Url;
 
-use crate::game_client::GameProtocol;
-
 use super::DEFAULT_PEN_APEX;
 
 const SHARE_AFTER_HELP: &str = "For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
 const LISTEN_AFTER_HELP: &str = "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply";
 const CONNECT_AFTER_HELP: &str = "For persistent background connects and Unix socket binds, use hogman.toml + hogman apply";
+const MSG_AFTER_HELP: &str = "Note: PO Box envelopes are not for raw secrets — decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.";
 
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
@@ -148,16 +147,12 @@ pub enum Commands {
         /// Approve as a client-only device (`is_host=false`, no initial 90-day `CertGrant`).
         #[arg(long)]
         client_only: bool,
-
-        /// Do not record local `0600` automatic 90-day `CertGrant` renewal when hosting is enabled.
-        #[arg(long, hide = true)]
-        no_auto_renew: bool,
     },
 
-    /// Send an end-to-end encrypted direct message, sealed secret, or typed `--app` payload.
+    /// Send an end-to-end encrypted direct message or `--app` envelope (`<= 44 KiB`).
     Msg(Box<MsgArgs>),
 
-    /// Post a GMK-encrypted shout to a pen (use `--pin` as owner to pin an announcement).
+    /// Post a GMK-encrypted shout envelope (`<= 16 KiB`) to a pen (use `--pin` as owner to pin an announcement).
     Shout {
         /// Shout message text.
         text: String,
@@ -169,19 +164,14 @@ pub enum Commands {
         /// Pin this shout as the pen owner.
         #[arg(long)]
         pin: bool,
+
+        /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, defaults to `"shout"`).
+        #[arg(long)]
+        app: Option<String>,
     },
 
-    /// Inspect synced direct messages, shouts, sealed-secret metadata, and agent-result metadata.
+    /// Inspect synced direct messages, shouts, and `--app` PO Box envelopes.
     Inbox(InboxArgs),
-
-    #[command(
-        about = "Manage content-blind PO Box HTTPS wake hooks for sleeping bots.",
-        long_about = "Manage content-blind PO Box HTTPS wake hooks for sleeping bots.\n\nWaking a bot sends direct HTTPS POST requests from THIS machine to the bot's webhook host. The external webhook provider will see this machine's public egress IP address and wake timestamps (never message content)."
-    )]
-    Wake {
-        #[command(subcommand)]
-        action: WakeCommand,
-    },
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
     Sync {
@@ -229,10 +219,6 @@ pub enum Commands {
         #[arg(long, default_value_t = 90, hide = true)]
         ttl_days: u64,
 
-        /// Opt in to local `0600` automatic `CertGrant` renewal for this grant (preserving `--ttl-days`).
-        #[arg(long, hide = true)]
-        auto_renew: bool,
-
         /// Append grant locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
@@ -268,10 +254,6 @@ pub enum Commands {
         action: PenCommand,
     },
 
-    /// List locally configured pens (alias for `hogman pen list`, read-only).
-    #[command(hide = true)]
-    Pens,
-
     /// Leave a pen and securely wipe local keys, shares, and state on this device.
     Leave {
         /// Pen slug (or 64-hex `GroupID`) to leave (explicitly required).
@@ -303,13 +285,6 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Generate `hogman hostd` configuration files for dedicated servers.
-    #[command(hide = true)]
-    Hostd {
-        #[command(subcommand)]
-        action: HostdCommand,
-    },
-
     /// Expose a local loopback TCP, UDP, or TCP+UDP service over your pen (persisted by default;
     /// pass `--temp` for a foreground ephemeral listener), or list/remove listeners.
     Listen(ListenArgs),
@@ -317,6 +292,9 @@ pub enum Commands {
     /// Connect to a remote peer's TCP, UDP, or TCP+UDP listener (binds a local loopback port by
     /// default; pass `--stdio` for raw TCP piping), or manage connects and TOFU host trust pins.
     Connect(ConnectArgs),
+
+    /// Open or dial an ephemeral peer-authenticated direct byte stream (`ALPN_STREAM`).
+    Stream(StreamArgs),
 
     /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
     ///
@@ -407,6 +385,67 @@ pub enum Commands {
     Receive(ReceiveArgs),
 }
 
+/// Arguments for `hogman stream <listen|dial>`.
+#[derive(Debug, Args)]
+pub struct StreamArgs {
+    #[command(subcommand)]
+    pub action: StreamCommand,
+}
+
+/// Subcommands under `hogman stream`.
+#[derive(Debug, Subcommand)]
+pub enum StreamCommand {
+    /// Listen for one ephemeral peer-authenticated byte stream (JSON events on stderr; raw bytes on stdin/stdout).
+    Listen {
+        /// Allowed peer(s): `@handle/device` or 64-hex `peer_id` (repeatable, required).
+        #[arg(long = "allow", value_name = "PEER", required = true)]
+        allow: Vec<String>,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+
+        /// Listener lifetime in seconds (`5..=600`, default `300`).
+        #[arg(
+            long,
+            value_name = "SECS",
+            value_parser = clap::value_parser!(u64).range(5..=600)
+        )]
+        ttl: Option<u64>,
+
+        /// Permit relay fallback instead of requiring a direct P2P path.
+        #[arg(long, hide = true)]
+        allow_relay: bool,
+    },
+
+    /// Dial a peer's ephemeral byte stream using its 64-hex token (raw bytes on stdin/stdout).
+    Dial {
+        /// Target peer: `@handle/device` or 64-hex `peer_id`.
+        #[arg(value_name = "PEER")]
+        peer: String,
+
+        /// 64-hex ephemeral stream capability token printed by `hogman stream listen`.
+        #[arg(value_name = "TOKEN")]
+        token: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+
+        /// Connect/bind timeout in seconds (`1..=60`, default `10`).
+        #[arg(
+            long,
+            value_name = "SECS",
+            value_parser = clap::value_parser!(u64).range(1..=60)
+        )]
+        timeout: Option<u64>,
+
+        /// Permit relay fallback instead of requiring a direct P2P path.
+        #[arg(long, hide = true)]
+        allow_relay: bool,
+    },
+}
+
 /// Arguments for `hogman send <TARGET> <PATH> [--pen <SLUG>]`.
 #[derive(Debug, Args)]
 pub struct SendArgs {
@@ -426,7 +465,7 @@ pub struct SendArgs {
     #[arg(
         long,
         hide = true,
-        default_value_t = crate::send::DEFAULT_OFFER_TIMEOUT_SECS,
+        default_value_t = hogman_send::DEFAULT_OFFER_TIMEOUT_SECS,
         value_parser = clap::value_parser!(u64).range(5..=600)
     )]
     pub timeout: u64,
@@ -466,26 +505,12 @@ pub enum ReceiveCommand {
         dir: Option<PathBuf>,
     },
 
-    /// Explicitly decline a pending incoming transfer offer and activate a 30s sender cooldown.
+    /// Explicitly decline a pending incoming transfer offer and wipe it from the local inbox.
     Decline {
         /// 32-hex transfer ID (or unambiguous >= 8-hex prefix) to decline.
         #[arg(value_name = "TRANSFER_ID")]
         transfer_id: String,
 
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long, value_name = "SLUG")]
-        pen: Option<String>,
-    },
-
-    /// Enable persistent always-on background file receiving (`accept_incoming_sends = true`) for a pen.
-    Enable {
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long, value_name = "SLUG")]
-        pen: Option<String>,
-    },
-
-    /// Disable persistent always-on background file receiving (`accept_incoming_sends = false`) for a pen.
-    Disable {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long, value_name = "SLUG")]
         pen: Option<String>,
@@ -526,7 +551,7 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub yes: bool,
 
-    /// Authorize newly introduced or retargeted security elevations (sensitive-port listeners, loopback `http_identity`, or `accept_incoming_sends` on an owner-vault machine).
+    /// Authorize newly introduced or retargeted security elevations (sensitive-port listeners or loopback `http_identity`).
     #[arg(long, hide = true)]
     pub allow_unsafe: bool,
 
@@ -701,8 +726,9 @@ pub struct KnockArgs {
 
 /// Arguments for `hogman msg`.
 #[derive(Debug, Args)]
+#[command(after_help = MSG_AFTER_HELP)]
 pub struct MsgArgs {
-    /// Positional arguments: `<recipient> [text]` for handle DMs, or optional inline
+    /// Positional arguments: `<recipient> <text>` for handle DMs, or optional inline
     /// `<payload>` when `--peer` is set.
     #[arg(value_name = "ARGS")]
     pub args: Vec<String>,
@@ -715,25 +741,17 @@ pub struct MsgArgs {
     #[arg(long, value_name = "PEER")]
     pub peer: Option<String>,
 
-    /// Typed `AgentResult` application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, requires `--peer`).
-    #[arg(long, requires = "peer", conflicts_with = "secret_file")]
+    /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, defaults to `"dm"`, requires `--peer`).
+    #[arg(long, requires = "peer")]
     pub app: Option<String>,
 
-    /// MIME `<type>/<subtype>` for `--app` `AgentResult` payloads (default: `application/json`, e.g. `text/plain` or `application/octet-stream`).
-    #[arg(long, requires = "app")]
-    pub content_type: Option<String>,
-
-    /// Read payload bytes from stdin (mutually exclusive with `--file` and inline payload).
-    #[arg(long, conflicts_with_all = ["file", "secret_file"])]
+    /// Read payload bytes from stdin (`<= 44 KiB`, mutually exclusive with `--file` and inline payload).
+    #[arg(long, conflicts_with = "file")]
     pub stdin: bool,
 
-    /// Read payload bytes from a private file (`<= 44 KiB` CBOR envelope, mutually exclusive with `--stdin` and inline payload).
-    #[arg(long, conflicts_with_all = ["stdin", "secret_file"])]
+    /// Read payload bytes from a private file (`<= 44 KiB`, mutually exclusive with `--stdin` and inline payload).
+    #[arg(long, conflicts_with = "stdin")]
     pub file: Option<PathBuf>,
-
-    /// Path to a private file to send as a sealed `SecretDrop` (mutually exclusive with text and `--app`).
-    #[arg(long, conflicts_with_all = ["app", "stdin", "file"])]
-    pub secret_file: Option<PathBuf>,
 }
 
 /// Arguments for `hogman recover`.
@@ -861,7 +879,7 @@ pub struct BrowserSetupArgs {
     pub firefox_ids: Vec<String>,
 }
 
-/// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, `read-result`, or `delete`.
+/// Arguments for `hogman inbox [--pen <slug>] [--app <ns>]`, `--watch`, `--shouts`, `read`, or `delete`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct InboxArgs {
@@ -872,29 +890,25 @@ pub struct InboxArgs {
     #[arg(long)]
     pub pen: Option<String>,
 
-    /// Stream incoming messages (or `#pen` shouts with `--shouts`) as compact single-line NDJSON (with `--json`) via `hogman daemon`.
+    /// Stream incoming envelopes (or `#pen` shouts with `--shouts`) as compact single-line NDJSON (with `--json`) via `hogman daemon`.
     #[arg(long, conflicts_with = "reset_clock_guard")]
     pub watch: bool,
 
     /// Read non-interactive `#pen` shout history, or filter `--watch` strictly to `#pen` shouts (with `--json`, matches `GET /v1/pens/{pen}/shouts`).
-    #[arg(long, conflicts_with_all = ["app", "reset_clock_guard"])]
+    #[arg(long, conflicts_with = "reset_clock_guard")]
     pub shouts: bool,
 
-    /// Filter `--watch` output strictly to `AgentResult` messages matching this app namespace.
-    #[arg(long, requires = "watch")]
+    /// Filter inbox listing, `--shouts`, or `--watch` output strictly to envelopes matching this app namespace.
+    #[arg(long, conflicts_with = "reset_clock_guard")]
     pub app: Option<String>,
 
-    /// Replay existing local messages (or shouts with `--shouts`) before streaming new arrivals (`--watch` only).
+    /// Replay existing local envelopes (or shouts with `--shouts`) before streaming new arrivals (`--watch` only).
     #[arg(long, requires = "watch", conflicts_with = "since")]
     pub from_start: bool,
 
     /// Resume after a previously seen cursor (works with both `--watch` and `--shouts`: `<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or shout seq for `--shouts`; pass `--from-start` with `--watch` to replay from the beginning).
     #[arg(long, conflicts_with = "from_start")]
     pub since: Option<String>,
-
-    /// Explicitly run `--watch` in standalone mode (acquires `daemon.lock` and syncs directly without `hogman daemon`).
-    #[arg(long, hide = true, requires = "watch")]
-    pub standalone: bool,
 
     /// Hidden recovery flag: lower only the replay cache's `max_now_seen_unix` clock watermark
     /// to current time after fixing a backward clock jump (preserving all replay entries/floors).
@@ -904,45 +918,35 @@ pub struct InboxArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum InboxCommand {
-    /// Decrypt a sealed `SecretDrop` envelope into a `0600` file and delete it from the inbox.
-    ReadSecret {
-        /// 32-hex message ID displayed in `hogman inbox`.
-        msg_id: String,
-
-        /// Output path to write the decrypted secret bytes (created with mode `0600`).
-        #[arg(long)]
-        out: PathBuf,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Overwrite an existing output file at `--out`.
-        #[arg(long)]
-        force: bool,
-    },
-
-    /// Read a stored local `AgentResult` payload by sender and message ID without deleting it.
-    ReadResult {
+    /// Read a stored local PO Box envelope by sender and message ID without deleting it.
+    Read {
         /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
         #[arg(long, value_name = "PEER")]
         sender: String,
 
-        /// 32-hex `msg_id` of the local `AgentResult` blob to read.
+        /// 32-hex `msg_id` of the local PO Box envelope to read.
         msg_id: String,
 
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
+
+        /// Optional output path to write raw payload bytes (created with mode `0600`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Overwrite an existing output file at `--out`.
+        #[arg(long, hide = true, requires = "out")]
+        force: bool,
     },
 
-    /// Zero-wipe and delete a consumed local `AgentResult` blob and tombstone `replay.json`.
+    /// Zero-wipe and delete a consumed local PO Box envelope and tombstone `replay.json`.
     Delete {
         /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
         #[arg(long, value_name = "PEER")]
         sender: String,
 
-        /// 32-hex `msg_id` of the local `AgentResult` blob to delete.
+        /// 32-hex `msg_id` of the local PO Box envelope to delete.
         msg_id: String,
 
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
@@ -964,10 +968,6 @@ pub enum ServerCommand {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
-
-        /// Do not record local `0600` automatic 90-day `CertGrant` renewal for this host.
-        #[arg(long, hide = true)]
-        no_auto_renew: bool,
     },
 
     /// Disable hosting on a member's device (sets `is_host=false` and revokes all active ACME grants).
@@ -987,12 +987,15 @@ pub enum ServerCommand {
 /// Subcommands for `hogman grant`.
 #[derive(Debug, Subcommand)]
 pub enum GrantCommand {
-    /// Renew expiring host ACME `CertGrant`s (Owner operation; renews tracked auto-renew grants
-    /// within 14 days of expiry and untracked active hosts expiring within 30 days).
+    /// Renew active HTTPS host ACME `CertGrant`s expiring within 30 days (Owner operation).
     Renew {
         /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
         #[arg(long)]
         pen: Option<String>,
+
+        /// Validity duration in days for renewed grants (`1..=90`, default 90).
+        #[arg(long, default_value_t = 90)]
+        ttl_days: u64,
 
         /// Append renewed grants locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
@@ -1301,21 +1304,6 @@ pub enum PenCommand {
         offline: bool,
     },
 
-    /// Owner-only: upgrade this pen's directory to Layer-1 Phase-B identity format (`member_id` + permanent `retired_handles`).
-    UpgradeFormat {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Confirm format upgrade non-interactively.
-        #[arg(short = 'y', long)]
-        yes: bool,
-
-        /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
     /// Set, inspect, or clear the default pen in `~/.hogman/config.json`.
     Use {
         /// Active pen slug to set as the default pen.
@@ -1441,6 +1429,8 @@ pub struct PenRegisterArgs {
 #[derive(Debug, Subcommand)]
 pub enum ShareCommand {
     /// Validate and print a V2 single-label share URL (`https://<share>--<pen>.<apex>/`).
+    ///
+    /// Used by `hogman-ops` bot runner (`drivers.mjs` check `b1`).
     #[command(hide = true)]
     Url {
         /// Pen target (`<pen>`).
@@ -1450,57 +1440,6 @@ pub enum ShareCommand {
         share: String,
         #[arg(long, default_value = DEFAULT_PEN_APEX)]
         apex: String,
-    },
-
-    /// Generate a static 1-line PAC (`FindProxyForURL`) script for one active pen.
-    #[command(hide = true)]
-    Pac {
-        #[arg(long)]
-        pen: String,
-        #[arg(long)]
-        port: u16,
-        #[arg(long, default_value = DEFAULT_PEN_APEX)]
-        apex: String,
-        /// Do not emit fail-closed apex fallback line.
-        #[arg(long)]
-        no_fail_closed: bool,
-    },
-
-    /// Add or update an Owner-authoritative share entry in the pen's GMK-encrypted directory snapshot.
-    #[command(hide = true)]
-    Add {
-        /// Pen slug.
-        #[arg(long)]
-        pen: String,
-        /// Share slug (`3..=20` lowercase RFC 1123 chars, no `--`).
-        #[arg(long)]
-        share: String,
-        /// Active host device Ed25519 public key (64 hex chars).
-        #[arg(long)]
-        host_pubkey: String,
-        /// Optional human-readable display name (defaults to `--share`).
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Optional associated Layer-0 ACME `CertGrant` ID (32 hex chars).
-        #[arg(long)]
-        grant_id: Option<String>,
-        /// Persist updated directory locally without PUTting to `hogman-registry`.
-        #[arg(long)]
-        offline: bool,
-    },
-
-    /// Remove an Owner-authoritative share entry from the pen's GMK-encrypted directory snapshot.
-    #[command(hide = true)]
-    Remove {
-        /// Pen slug.
-        #[arg(long)]
-        pen: String,
-        /// Share slug.
-        #[arg(long)]
-        share: String,
-        /// Persist updated directory locally without PUTting to `hogman-registry`.
-        #[arg(long)]
-        offline: bool,
     },
 
     /// Assign (or reassign) a share slug to an active server via an Owner-signed directory snapshot.
@@ -1533,71 +1472,6 @@ pub enum ShareCommand {
     },
 }
 
-#[derive(Debug, Args)]
-pub struct HostdInitConfigArgs {
-    /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-    #[arg(long)]
-    pub pen: Option<String>,
-    /// Output path for the `0600` `hostd.json` config file (defaults to `<state_dir>/hostd.json`).
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-    /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout; defaults to `<state_dir>/hostd.key`).
-    #[arg(long)]
-    pub key_out: Option<PathBuf>,
-    /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance (defaults to `https://acme.hogman.network` for HTTPS registries unless `--no-acme` is set).
-    #[arg(long)]
-    pub acme_ns1: Option<Url>,
-    /// Disable automatic ACME DNS-01 configuration when `--acme-ns1` is omitted.
-    #[arg(long, conflicts_with_all = ["acme_ns1", "acme_dir", "acme_contact"])]
-    pub no_acme: bool,
-    /// Optional ACME CA directory URL (e.g. Let's Encrypt staging or Pebble).
-    #[arg(long)]
-    pub acme_dir: Option<Url>,
-    /// Optional persistent directory for ACME single-SAN certificate storage.
-    #[arg(long)]
-    pub acme_storage_dir: Option<PathBuf>,
-    /// Optional ACME contact URI (`mailto:...`).
-    #[arg(long)]
-    pub acme_contact: Option<String>,
-    /// Optional explicit socket bind address(es) (`<ip>:<port>`) for `iroh::Endpoint`.
-    #[arg(long = "bind-addr")]
-    pub bind_addrs: Vec<SocketAddr>,
-    /// Write config even if this device is not yet verified as an active host in the synced Layer-0 log.
-    #[arg(long)]
-    pub force: bool,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum HostdCommand {
-    /// Generate a ready-to-run `0600` `hostd.key` and `hostd.json` for this enrolled host device.
-    #[command(hide = true)]
-    InitConfig(Box<HostdInitConfigArgs>),
-
-    /// Publish all effective shares from a `hostd.json` (and optional `shares_file`) as a
-    /// host-signed, GMK-encrypted `SignedHostShares` blob without modifying `hostd` config files.
-    #[command(hide = true)]
-    PublishShares {
-        /// Path to local-only JSON hostd configuration file (must be 0600/0400 owned by current user).
-        #[arg(long, env = "HOGMAN_HOSTD_CONFIG")]
-        config: PathBuf,
-        /// Optional pen slug or 64-hex `GroupID` cross-checked against `hostd.json`'s `group_id`.
-        #[arg(long)]
-        pen: Option<String>,
-        /// Optional path to a 0400/0600 owner-only host secret key file override.
-        #[arg(long, env = "HOGMAN_HOSTD_KEY_FILE")]
-        key_file: Option<PathBuf>,
-        /// Optional path to a 0600/0400 local shares JSON file override.
-        #[arg(long, env = "HOGMAN_HOSTD_SHARES_FILE")]
-        shares_file: Option<PathBuf>,
-        /// Optional path to a 0600/0400 local streams JSON file override.
-        #[arg(long, env = "HOGMAN_HOSTD_STREAMS_FILE")]
-        streams_file: Option<PathBuf>,
-        /// Validate, sign, and update local state pins without uploading `SignedHostShares` to `hogman-registry`.
-        #[arg(long)]
-        offline: bool,
-    },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliGameProto {
     Tcp,
@@ -1606,17 +1480,7 @@ pub enum CliGameProto {
     TcpAndUdp,
 }
 
-impl From<CliGameProto> for GameProtocol {
-    fn from(v: CliGameProto) -> Self {
-        match v {
-            CliGameProto::Tcp => Self::Tcp,
-            CliGameProto::Udp => Self::Udp,
-            CliGameProto::TcpAndUdp => Self::TcpAndUdp,
-        }
-    }
-}
-
-impl From<CliGameProto> for hogman_dag::GameProtocol {
+impl From<CliGameProto> for hogman_dag::StreamProto {
     fn from(v: CliGameProto) -> Self {
         match v {
             CliGameProto::Tcp => Self::Tcp,
@@ -1636,188 +1500,23 @@ pub enum BrowserTarget {
 pub enum ServiceCommand {
     /// Install and start the unified per-user `hogman-daemon` background service.
     Install {
-        /// Deprecated: per-user `hogman-hostd` has been unified into `hogman daemon`.
-        #[arg(long, hide = true)]
-        hostd: bool,
-
         /// Explicit absolute path to the service binary (defaults to the current `hogman` executable).
         #[arg(long, hide = true)]
         binary: Option<PathBuf>,
     },
 
     /// Show per-user background service installation and runtime status.
-    Status {
-        /// Check legacy `hogman-hostd` service status instead of `hogman-daemon`.
-        #[arg(long)]
-        hostd: bool,
-    },
+    Status,
 
     /// Start the installed per-user `hogman-daemon` background service.
-    Start {
-        /// Deprecated: per-user `hogman-hostd` has been unified into `hogman daemon`.
-        #[arg(long, hide = true)]
-        hostd: bool,
-    },
+    Start,
 
-    /// Stop a running per-user background service.
-    Stop {
-        /// Stop a legacy `hogman-hostd` service instead of `hogman-daemon`.
-        #[arg(long)]
-        hostd: bool,
-    },
+    /// Stop the running per-user `hogman-daemon` background service.
+    Stop,
 
     /// Restart the installed per-user `hogman-daemon` background service.
-    Restart {
-        /// Deprecated: per-user `hogman-hostd` has been unified into `hogman daemon`.
-        #[arg(long, hide = true)]
-        hostd: bool,
-    },
+    Restart,
 
-    /// Stop, disable/unload, and remove installed per-user background service files.
-    Uninstall {
-        /// Uninstall a legacy `hogman-hostd` service instead of `hogman-daemon`.
-        #[arg(long, conflicts_with = "all")]
-        hostd: bool,
-
-        /// Uninstall both `hogman-daemon` and any legacy `hogman-hostd` service cleanly.
-        #[arg(long, conflicts_with = "hostd")]
-        all: bool,
-    },
-}
-
-const WAKE_CONFIG_FILE_AFTER_HELP: &str = "\
---config-file JSON schema (strict: unknown fields rejected, mode 0600/0400 on Unix, <= 8 KiB):
-  target_url         string (required)  Public https:// webhook URL (ASCII domain, port 443, no IP literals)
-  authorization      string (optional)  HTTP Authorization header value (1..=512 printable ASCII)
-  accept             string (optional)  HTTP Accept header value (1..=128 printable ASCII)
-  static_body        object (optional)  Static JSON object body (default {}, 2..=512 B, max depth 16)
-  min_interval_secs  integer (optional) Cooldown floor in seconds (30..=86400, default 60)
-  max_per_day        integer (optional) Daily wake cap (1..=500, default 100)
-  expires_in_days    integer (optional) Relative expiry in days (1..=365; mutually exclusive with expires_at_unix)
-  expires_at_unix    integer (optional) Absolute Unix expiry timestamp (<= 365d ahead; default 365d)
-
-Minimal example:
-  {\"target_url\":\"https://hooks.example.com/v1/wake\",\"static_body\":{}}";
-
-/// Subcommands for `hogman wake` (content-blind PO Box HTTPS wake hooks).
-#[derive(Debug, Subcommand)]
-pub enum WakeCommand {
-    /// Publish a bot-signed wake hook to explicit authorized waker device(s) over PO Box direct mail.
-    #[command(after_help = WAKE_CONFIG_FILE_AFTER_HELP)]
-    Publish {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Authorized waker device(s): `@handle/device` or 64-hex `peer_id` (repeatable, required; bare `@handle` forbidden).
-        #[arg(long = "to", required = true, value_name = "PEER")]
-        to: Vec<String>,
-
-        /// Path to a `0600`/`0400` JSON wake config file (`-` for stdin; omit to prompt interactively without echo).
-        #[arg(long, value_name = "PATH")]
-        config_file: Option<PathBuf>,
-    },
-
-    /// Send a signed wake `Clear` to listed `--to` wakers (or all `published_wakers`) and prune local records.
-    Revoke {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Specific waker device(s) to revoke: `@handle/device` or 64-hex `peer_id` (omit to revoke all published wakers).
-        #[arg(long = "to", value_name = "PEER")]
-        to: Vec<String>,
-    },
-
-    /// Bind a local manual wake hook (`source=local_manual`) on this waker for a target bot device.
-    #[command(after_help = WAKE_CONFIG_FILE_AFTER_HELP)]
-    Set {
-        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
-        peer: String,
-
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Path to a `0600`/`0400` JSON wake config file (`-` for stdin; omit to prompt interactively without echo).
-        #[arg(long, value_name = "PATH")]
-        config_file: Option<PathBuf>,
-
-        /// Confirm host pinning and egress-IP disclosure non-interactively (required with `--config-file -` or non-TTY).
-        #[arg(long)]
-        yes: bool,
-    },
-
-    /// List local wake bindings for a pen without revealing webhook URLs, paths, headers, or bodies.
-    List {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-    },
-
-    /// Explicitly trust a bot's wake binding, pinning its ASCII webhook host and clearing any circuit breaker.
-    Trust {
-        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
-        peer: String,
-
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Expected lowercase ASCII/punycode webhook host to pin (required when passing `--yes`).
-        #[arg(long, value_name = "HOST")]
-        host: Option<String>,
-
-        /// Confirm trusting this wake host non-interactively (strictly requires `--host <HOST>`).
-        #[arg(long)]
-        yes: bool,
-
-        /// Optional local minimum cooldown override in seconds (`30..=86400`; cannot relax bot floor).
-        #[arg(
-            long,
-            hide = true,
-            value_parser = clap::value_parser!(u32).range(30..=86_400)
-        )]
-        min_interval: Option<u32>,
-
-        /// Optional local daily wake cap override (`1..=500`; cannot exceed bot ceiling).
-        #[arg(
-            long,
-            hide = true,
-            value_parser = clap::value_parser!(u32).range(1..=500)
-        )]
-        max_per_day: Option<u32>,
-    },
-
-    /// Send one rate-limited test wake POST to a trusted, half-open, or circuit-broken bot binding.
-    Test {
-        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
-        peer: String,
-
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-    },
-
-    /// Zero-wipe and remove local wake binding(s) while preserving anti-replay sequence floors.
-    Remove {
-        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
-        peer: Option<String>,
-
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Remove all local wake bindings in this pen (preserves `published_wakers` and anti-replay floors).
-        #[arg(long, conflicts_with = "peer")]
-        all: bool,
-    },
-
-    /// Show secret-free wake binding counts, daily totals, path changes, and revoked-waker rotation warnings.
-    Status {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-    },
+    /// Stop, disable/unload, and remove the installed per-user `hogman-daemon` background service.
+    Uninstall,
 }

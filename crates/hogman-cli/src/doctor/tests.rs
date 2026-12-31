@@ -283,7 +283,7 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
             slug: "docapp".to_owned(),
             display_name: Some("DocApp".to_owned()),
             kind: hogman_dag::HostShareKind::Web,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -764,7 +764,7 @@ async fn staged_recovery_keys_passes_when_clean_and_warns_when_present() {
     use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId, HybridKemKeyPair};
     use url::Url;
 
-    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
+    use crate::state::{ClientStore, PenClientRecord, open_owner_vault};
 
     let state_dir = std::env::temp_dir().join(format!(
         "hm-doctor-staged-{}",
@@ -810,7 +810,7 @@ async fn staged_recovery_keys_passes_when_clean_and_warns_when_present() {
         .expect("expected staged_recovery_keys check");
     assert_eq!(check_clean.status, CheckStatus::Pass);
 
-    let kc = open_device_keychains(&state_dir).unwrap();
+    let kc = open_owner_vault(&state_dir).unwrap();
     let staged_sk = Ed25519SecretKey::generate().unwrap();
     let staged_kem = HybridKemKeyPair::generate().unwrap();
     crate::ops::store_pending_owner_secret_key(&kc, gid, 2, &staged_sk).unwrap();
@@ -858,7 +858,7 @@ async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
     use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
     use url::Url;
 
-    use crate::state::{ClientStore, KeychainSlot, PenClientRecord};
+    use crate::state::{ClientStore, OwnerKeySlot, PenClientRecord};
 
     let state_dir = std::env::temp_dir().join(format!(
         "hm-doctor-staged-corrupt-{}",
@@ -898,7 +898,7 @@ async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
 
     let sk_path = keys_dir.join(format!(
         "{}.key",
-        KeychainSlot::pending_owner_key(gid).slot_id()
+        OwnerKeySlot::PendingOwnerSigningKey(gid).slot_id()
     ));
     std::fs::write(&sk_path, [0x01, 0x02, 0x03]).unwrap();
     #[cfg(unix)]
@@ -911,7 +911,7 @@ async fn staged_recovery_keys_warns_on_corrupt_and_unreadable_files() {
     {
         let kem_path = keys_dir.join(format!(
             "{}.key",
-            KeychainSlot::pending_owner_kem_key(gid).slot_id()
+            OwnerKeySlot::PendingOwnerHybridKem(gid).slot_id()
         ));
         let target = state_dir.join("nonexistent-target");
         std::os::unix::fs::symlink(&target, &kem_path).unwrap();
@@ -1337,107 +1337,6 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
 }
 
 #[tokio::test]
-async fn doctor_warns_on_legacy_per_user_hostd_service_while_daemon_is_healthy() {
-    use crate::service::{
-        CmdOutput, CommandRunner, ServiceEnv, ServiceInstallRequest, ServiceKind, ServicePlatform,
-        install_service,
-    };
-
-    struct BothRunningRunner;
-    impl CommandRunner for BothRunningRunner {
-        fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
-            if args.first().map(String::as_str) == Some("print") {
-                return Ok(CmdOutput {
-                    success: true,
-                    exit_code: Some(0),
-                    stdout: "state = running\npid = 4321\n".to_owned(),
-                    stderr: String::new(),
-                });
-            }
-            Ok(CmdOutput {
-                success: true,
-                exit_code: Some(0),
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
-    }
-
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let tmp = std::env::temp_dir().join(format!("hm-doc-legacy-hostd-{}", hex::encode(rnd)));
-    let agents_dir = tmp.join("LaunchAgents");
-    let bin_dir = tmp.join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let bin = bin_dir.join("hogman");
-    std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let svc_env = ServiceEnv {
-        platform: ServicePlatform::Launchd,
-        home_dir: Some(tmp.clone()),
-        xdg_config_home: None,
-        xdg_runtime_dir: None,
-        state_dir: tmp.join("state"),
-        service_dir_override: Some(agents_dir.clone()),
-        uid: Some(501),
-    };
-    install_service(
-        &svc_env,
-        &BothRunningRunner,
-        &ServiceInstallRequest {
-            kind: ServiceKind::Daemon,
-            binary_path: bin,
-        },
-    )
-    .unwrap();
-    std::fs::write(agents_dir.join("network.hogman.hostd.plist"), b"<plist/>").unwrap();
-
-    let report = run_doctor(&DoctorConfig {
-        service_env: Some(svc_env),
-        command_runner: Arc::new(BothRunningRunner),
-        private_relay_probe: Arc::new(MockPrivateRelayProbe(
-            PrivateRelayObservation::NotApplicable,
-        )),
-        ..Default::default()
-    })
-    .await;
-
-    let bg = report
-        .checks
-        .iter()
-        .find(|c| c.name == "background_service")
-        .expect("background_service check");
-    assert_eq!(bg.status, CheckStatus::Pass);
-
-    let legacy = report
-        .checks
-        .iter()
-        .find(|c| c.name == "legacy_hostd_service")
-        .expect("legacy_hostd_service warning must be emitted");
-    assert_eq!(legacy.status, CheckStatus::Warn);
-    assert!(
-        legacy
-            .remediation
-            .as_deref()
-            .unwrap_or("")
-            .contains("hogman service uninstall --hostd")
-    );
-
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
 async fn doctor_orphaned_share_pins_passes_when_clean_and_warns_with_assign_remediation() {
     use crate::state::PenClientRecord;
     use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
@@ -1837,7 +1736,7 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
                     slug: "sealapp".to_owned(),
                     display_name: Some("SealApp".to_owned()),
                     kind: hogman_dag::HostShareKind::Web,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -1880,7 +1779,8 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             (report, grant_id)
         }
 
-        // 1. Unsealed owner pen < 7d stays Warn.
+        // 1. Unsealed owner pen < 7d stays Warn and recommends manual `hogman grant renew` without
+        //    advertising removed daemon auto-renewal (`I-179`).
         let (unsealed_3d, _) = run_case(false, 3).await;
         let c1 = unsealed_3d
             .checks
@@ -1888,6 +1788,12 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             .find(|c| c.name == "cert_grants")
             .unwrap();
         assert_eq!(c1.status, CheckStatus::Warn);
+        let c1_rem = c1.remediation.as_deref().unwrap_or("");
+        assert!(c1_rem.contains("hogman grant renew"), "c1_rem={c1_rem}");
+        assert!(
+            !c1_rem.to_ascii_lowercase().contains("auto-renew"),
+            "doctor Warn must not advertise removed auto-renewal: {c1_rem}"
+        );
 
         // 2. Sealed active-owner pen 7d..=14d stays Warn.
         let (sealed_10d, _) = run_case(true, 10).await;
@@ -1910,10 +1816,16 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
         assert!(c3.detail.contains("sealpen"));
         assert!(!c3.detail.contains(&grant_id_3d.to_hex()));
         assert!(
-            c3.remediation
-                .as_deref()
-                .unwrap_or("")
-                .contains("hogman grant renew")
+            !c3.detail.to_ascii_lowercase().contains("unattended"),
+            "doctor Fail detail must not imply unattended renewal exists: {}",
+            c3.detail
+        );
+        let c3_rem = c3.remediation.as_deref().unwrap_or("");
+        assert!(c3_rem.contains("hogman grant renew"), "c3_rem={c3_rem}");
+        assert!(
+            !c3_rem.to_ascii_lowercase().contains("auto-renew")
+                && !c3_rem.to_ascii_lowercase().contains("unattended"),
+            "doctor Fail remediation must not advertise removed auto-renewal: {c3_rem}"
         );
 
         // 4. Sealed active-owner pen already expired (-1d) also fails.
@@ -2318,8 +2230,8 @@ async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_an
         .expect("member_identity check present");
     assert_eq!(id_check1.status, CheckStatus::Pass);
     assert!(
-        id_check1.detail.contains("hogman pen upgrade-format"),
-        "expected non-failing upgrade-format hint: {:?}",
+        id_check1.detail.contains("member_ids_active=false"),
+        "expected non-failing pre-Phase-B status: {:?}",
         id_check1.detail
     );
 

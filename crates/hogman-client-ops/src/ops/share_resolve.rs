@@ -9,15 +9,15 @@ use anyhow::bail;
 use tracing::{info, warn};
 
 use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, GameProtocol, Gmk, GroupId, HostShareKind, SignedHostShares,
+    AuthorityState, Ed25519PublicKey, Gmk, GroupId, HostShareKind, SignedHostShares, StreamProto,
     verify_and_decrypt_host_shares,
 };
 use hogman_net::stream::validate_stream_service_slug;
 
 pub use hogman_client_core::share_query::{
-    ConnectAlpn, ResolvedConnectService, ResolvedShareRoute, ResolvedStreamService,
-    ShareSlugConflict, active_cert_grant_expiry_for_scope, detect_share_slug_conflicts,
-    host_add_seq, resolve_effective_connect_services, resolve_effective_pen_shares,
+    ResolvedConnectService, ResolvedShareRoute, ResolvedStreamService, ShareSlugConflict,
+    active_cert_grant_expiry_for_scope, detect_share_slug_conflicts, host_add_seq,
+    resolve_effective_connect_services, resolve_effective_pen_shares,
     resolve_effective_stream_services,
 };
 use hogman_client_core::share_query::format_host_label_for_tofu;
@@ -92,7 +92,7 @@ pub fn host_has_active_https_shares(
 }
 
 /// Verifies, decrypts, rollback-pins, and merges fetched [`SignedHostShares`] into
-/// `updated_rec`, prunes revoked/inactive entries & `auto_renew_grants`, and updates
+/// `updated_rec`, prunes revoked/inactive entries, and updates
 /// `pinned_share_hosts` without ever transferring an existing pin on host drop (`#4395`).
 pub fn apply_fetched_host_shares_and_pins(
     state: &AuthorityState,
@@ -106,10 +106,7 @@ pub fn apply_fetched_host_shares_and_pins(
     let cur_owner_epoch = state.owner_epoch();
     let cur_gmk_epoch = state.gmk_epoch();
 
-    if cur_owner_epoch > prev_owner_epoch {
-        updated_rec.auto_renew_grants.clear();
-        updated_rec.reset_host_shares_for_new_epoch();
-    } else if cur_gmk_epoch > prev_gmk_epoch {
+    if cur_owner_epoch > prev_owner_epoch || cur_gmk_epoch > prev_gmk_epoch {
         updated_rec.reset_host_shares_for_new_epoch();
     }
 
@@ -169,9 +166,6 @@ pub fn apply_fetched_host_shares_and_pins(
             .insert(signed.host_pubkey, payload.shares);
     }
 
-    // Prune local auto-renew records if grant was revoked, host demoted, or pen frozen.
-    updated_rec.prune_auto_renew_against_state(state);
-
     // Update anti-hijack share & stream/listener pins (#4395, I-155, #6354):
     // Step A: Move pins pointing to revoked/inactive hosts into `orphaned_*_slugs` (keeping
     //         pins for still-active hosts, including across GMK rotations).
@@ -186,7 +180,7 @@ pub fn apply_fetched_host_shares_and_pins(
     // - If TWO OR MORE active eligible hosts advertise the same unpinned slug, FAIL CLOSED
     //   (`#6389` #2) — do NOT auto-pin lowest `host_add_seq`; require `hogman share assign`!
     // - NEVER transfer an existing pin on host drop/grant expiry, NEVER TOFU-pin an orphaned
-    //   slug, and NEVER pin `HostShareKind::Stream` or `HostShareKind::Game` entries here!
+    //   slug, and NEVER pin `HostShareKind::Stream` entries here!
     let mut unpinned_advertisers: BTreeMap<String, BTreeSet<Ed25519PublicKey>> = BTreeMap::new();
     for (&host_pk, entries) in &updated_rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
@@ -357,9 +351,7 @@ pub fn resolve_connect_target_with_tofu(
                 host_peer_id: peer_pk,
                 host_handle: profile.map(|p| p.handle.clone()),
                 host_device_name: profile.map(|p| p.device_name.clone()),
-                proto: GameProtocol::Tcp,
-                alpn: ConnectAlpn::Stream,
-                game_fqdn: None,
+                proto: StreamProto::Tcp,
                 default_port: None,
                 http_identity: false,
                 direct_only: true,
@@ -802,7 +794,7 @@ mod tests {
                         slug: slug.to_owned(),
                         kind: HostShareKind::Web,
                         display_name: Some(slug.to_owned()),
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -988,7 +980,7 @@ mod tests {
                         slug: "app".to_owned(),
                         kind: HostShareKind::Web,
                         display_name: Some("App".to_owned()),
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -997,7 +989,7 @@ mod tests {
                         slug: "tickets".to_owned(),
                         kind: HostShareKind::Stream,
                         display_name: None,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: true,
                         stream_allow_relay: false,
@@ -1019,7 +1011,7 @@ mod tests {
                         slug: "metrics".to_owned(),
                         kind: HostShareKind::Stream,
                         display_name: None,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: true,
@@ -1028,7 +1020,7 @@ mod tests {
                         slug: "tickets".to_owned(),
                         kind: HostShareKind::Stream,
                         display_name: None,
-                        game_proto: None,
+                        stream_proto: None,
                         default_port: None,
                         stream_http_identity: false,
                         stream_allow_relay: false,
@@ -1137,8 +1129,8 @@ mod tests {
                 HostShareEntry {
                     slug: "minecraft".to_owned(),
                     display_name: None,
-                    kind: HostShareKind::Game,
-                    game_proto: Some(hogman_dag::GameProtocol::TcpUdp),
+                    kind: HostShareKind::Stream,
+                    stream_proto: Some(StreamProto::TcpUdp),
                     default_port: Some(25565),
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -1147,7 +1139,7 @@ mod tests {
                     slug: "blog".to_owned(),
                     display_name: Some("Blog".to_owned()),
                     kind: HostShareKind::Web,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -1159,8 +1151,8 @@ mod tests {
             vec![HostShareEntry {
                 slug: "valheim".to_owned(),
                 display_name: None,
-                kind: HostShareKind::Game,
-                game_proto: Some(hogman_dag::GameProtocol::Udp),
+                kind: HostShareKind::Stream,
+                stream_proto: Some(StreamProto::Udp),
                 default_port: Some(2456),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -1177,26 +1169,30 @@ mod tests {
             },
         );
 
-        // Browser HTTPS share plane (`resolve_effective_pen_shares`) strictly excludes Game shares
+        // Browser HTTPS share plane (`resolve_effective_pen_shares`) strictly excludes Stream listeners
         // and filters out Web shares without an active CertGrant!
         let routes = resolve_effective_pen_shares(&fx.state, &fx.rec, now_no_grant);
         assert!(
             routes.is_empty(),
-            "HTTPS share plane must exclude Game listeners and ungranted Web shares; got {routes:?}"
+            "HTTPS share plane must exclude Stream listeners and ungranted Web shares; got {routes:?}"
         );
 
-        // Unified `hogman connect` plane resolves BOTH Game listeners with ZERO active CertGrant!
+        // Unified `hogman connect` plane resolves BOTH UDP/TCP+UDP Stream listeners with ZERO active CertGrant!
         let connects = resolve_effective_connect_services(&fx.state, &fx.rec);
         assert_eq!(connects.len(), 2);
         assert_eq!(connects[0].slug, "minecraft");
-        assert_eq!(connects[0].alpn, ConnectAlpn::Game);
-        assert_eq!(connects[0].proto, GameProtocol::TcpUdp);
+        assert_eq!(connects[0].proto, StreamProto::TcpUdp);
         assert_eq!(connects[0].default_port, Some(25565));
         assert!(connects[0].direct_only);
         assert_eq!(connects[1].slug, "valheim");
-        assert_eq!(connects[1].alpn, ConnectAlpn::Game);
-        assert_eq!(connects[1].proto, GameProtocol::Udp);
+        assert_eq!(connects[1].proto, StreamProto::Udp);
         assert_eq!(connects[1].default_port, Some(2456));
+
+        // RT-15 split custody: `resolve_effective_stream_services` filters strictly to TCP streams!
+        assert!(
+            resolve_effective_stream_services(&fx.state, &fx.rec).is_empty(),
+            "RT-15: resolve_effective_stream_services MUST exclude UDP and TCP+UDP streams"
+        );
     }
 
     #[test]
@@ -1212,8 +1208,8 @@ mod tests {
             vec![HostShareEntry {
                 slug: "valheim".to_owned(),
                 display_name: None,
-                kind: HostShareKind::Game,
-                game_proto: Some(GameProtocol::Udp),
+                kind: HostShareKind::Stream,
+                stream_proto: Some(StreamProto::Udp),
                 default_port: Some(2456),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -1224,7 +1220,7 @@ mod tests {
         let first = resolve_connect_target_with_tofu(None, &fx.state, &fx.rec, "valheim", None)
             .expect("unique advertiser resolves cleanly");
         assert_eq!(first.service.host_peer_id, host_a_pk);
-        assert_eq!(first.service.alpn, ConnectAlpn::Game);
+        assert_eq!(first.service.proto, StreamProto::Udp);
         let notice = first.newly_pinned_notice.expect("first connect notice");
         assert!(notice.contains("Pinned 'valheim'"));
         assert!(!notice.contains("SignedHostShares"));
@@ -1239,8 +1235,8 @@ mod tests {
             vec![HostShareEntry {
                 slug: "valheim".to_owned(),
                 display_name: None,
-                kind: HostShareKind::Game,
-                game_proto: Some(GameProtocol::Udp),
+                kind: HostShareKind::Stream,
+                stream_proto: Some(StreamProto::Udp),
                 default_port: Some(2456),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -1288,7 +1284,7 @@ mod tests {
             slug: "shared-db".to_owned(),
             display_name: None,
             kind: HostShareKind::Stream,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -1318,7 +1314,7 @@ mod tests {
             slug: "plex".to_owned(),
             display_name: Some("Plex".to_owned()),
             kind: HostShareKind::Web,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -1327,7 +1323,7 @@ mod tests {
             slug: "docs".to_owned(),
             display_name: Some("Docs".to_owned()),
             kind: HostShareKind::Folder,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -1448,15 +1444,15 @@ mod tests {
         let host_a_pk = fx.host_a_sk.public_key();
         assert!(!host_has_active_https_shares(&fx.rec, None, &host_a_pk));
 
-        // Only Game + Stream -> false!
+        // Only Stream (UDP + TCP) -> false!
         fx.rec.cached_host_shares.insert(
             host_a_pk,
             vec![
                 HostShareEntry {
                     slug: "mcraft".to_owned(),
                     display_name: None,
-                    kind: HostShareKind::Game,
-                    game_proto: Some(hogman_dag::GameProtocol::Tcp),
+                    kind: HostShareKind::Stream,
+                    stream_proto: Some(StreamProto::TcpUdp),
                     default_port: Some(25565),
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -1465,8 +1461,8 @@ mod tests {
                     slug: "rpc".to_owned(),
                     display_name: None,
                     kind: HostShareKind::Stream,
-                    game_proto: None,
-                    default_port: None,
+                    stream_proto: None,
+                    default_port: Some(8080),
                     stream_http_identity: false,
                     stream_allow_relay: false,
                 },
@@ -1474,7 +1470,7 @@ mod tests {
         );
         assert!(
             !host_has_active_https_shares(&fx.rec, None, &host_a_pk),
-            "Game and Stream shares alone must not trigger HTTPS CertGrant renewal"
+            "Stream listeners (TCP, UDP, TCP+UDP) alone must not trigger HTTPS CertGrant renewal"
         );
 
         // Adding a Folder share -> true!
@@ -1486,7 +1482,7 @@ mod tests {
                 slug: "docs".to_owned(),
                 display_name: None,
                 kind: HostShareKind::Folder,
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,

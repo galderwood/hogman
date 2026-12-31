@@ -8,8 +8,8 @@ use url::Url;
 use super::secret_io::CONFIG_TMP_NONCE;
 use super::*;
 use crate::HostdError;
-use crate::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
 use crate::ssrf::UpstreamPolicy;
+use crate::unix_sock::UnixPeerCredPolicy;
 
 #[test]
 fn validates_share_fqdn_and_scope_consistency() {
@@ -17,7 +17,6 @@ fn validates_share_fqdn_and_scope_consistency() {
 
     let root_ok = ShareConfig {
         fqdn: "app--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
         },
@@ -28,7 +27,6 @@ fn validates_share_fqdn_and_scope_consistency() {
     // 3-part FQDN must fail.
     let mismatch = ShareConfig {
         fqdn: "app--team--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: root_ok.target.clone(),
         direct_only: false,
     };
@@ -37,7 +35,6 @@ fn validates_share_fqdn_and_scope_consistency() {
     // IMDS target in config is rejected immediately.
     let imds_target = ShareConfig {
         fqdn: "app--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
         },
@@ -49,7 +46,6 @@ fn validates_share_fqdn_and_scope_consistency() {
     // and rejects multi-label prefixes before `.p.hogpen.network`.
     let prod_root = ShareConfig {
         fqdn: "share--pen.p.hogpen.network".to_owned(),
-        scope: ShareScope::RootPen,
         target: root_ok.target.clone(),
         direct_only: false,
     };
@@ -57,7 +53,6 @@ fn validates_share_fqdn_and_scope_consistency() {
 
     let prod_multilabel = ShareConfig {
         fqdn: "a.share--pen.p.hogpen.network".to_owned(),
-        scope: ShareScope::RootPen,
         target: root_ok.target,
         direct_only: false,
     };
@@ -69,29 +64,35 @@ fn validates_share_fqdn_and_scope_consistency() {
 }
 
 #[test]
-fn unix_socket_peer_cred_policy_defaults_to_sealed_uid_and_rejects_none_none() {
+fn unix_socket_peer_cred_policy_requires_explicit_uid_and_rejects_none_none() {
     let policy = UpstreamPolicy::default();
 
-    // B-H2: Omitting `peer_cred_policy` in JSON deserializes to UID 65532 (sealed_default).
+    // Omitting `peer_cred_policy` in JSON fails deserialization (no hardcoded sidecar UID default).
     let omitted_json = r#"{
         "kind": "unix_socket",
         "path": "/run/hogman-in/app.sock"
     }"#;
-    let target_default: UpstreamTarget = serde_json::from_str(omitted_json).unwrap();
-    match &target_default {
+    assert!(serde_json::from_str::<UpstreamTarget>(omitted_json).is_err());
+
+    // Explicit exact_uid policy deserializes and passes validation.
+    let explicit_json = r#"{
+        "kind": "unix_socket",
+        "path": "/run/hogman-in/app.sock",
+        "peer_cred_policy": {
+            "expected_uid": 1000,
+            "allowed_gid": null
+        }
+    }"#;
+    let target_ok: UpstreamTarget = serde_json::from_str(explicit_json).unwrap();
+    match &target_ok {
         UpstreamTarget::UnixSocket {
             peer_cred_policy, ..
         } => {
-            assert_eq!(*peer_cred_policy, UnixPeerCredPolicy::sealed_default());
-            assert_eq!(
-                peer_cred_policy.expected_uid,
-                Some(crate::sidecar::SIDECAR_UID)
-            );
-            assert_eq!(peer_cred_policy.allowed_gid, None);
+            assert_eq!(*peer_cred_policy, UnixPeerCredPolicy::exact_uid(1000));
         }
         other => panic!("expected UnixSocket, got {other:?}"),
     }
-    assert!(validate_upstream_target(&target_default, &policy).is_ok());
+    assert!(validate_upstream_target(&target_ok, &policy).is_ok());
 
     // B-H2: Explicit (None, None) MUST fail closed with Forbidden!
     let open_json = r#"{
@@ -164,13 +165,11 @@ fn enforces_d92_game_port_restrictions_and_loopback_default() {
     assert!(parse_spki_sha256_pin("sha256:short").is_err());
 }
 
-fn base_test_config(key_hex: &str) -> HostdConfig {
+fn base_test_config() -> HostdConfig {
     let owner_pk = hogman_dag::Ed25519SecretKey::from_bytes([0x55u8; 32]).public_key();
     HostdConfig {
         group_id: GroupId([0x11; 32]),
         pen_apex: "pens.example".to_owned(),
-        host_secret_key_hex: key_hex.to_owned(),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(EntryHash([0xAA; 32])),
         pinned_pk_owner: Some(owner_pk),
         min_owner_epoch: 1,
@@ -178,37 +177,24 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         allow_relay_disabled: false,
         allow_insecure_http: false,
         bind_addrs: Vec::new(),
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: Some(RegistryWatchConfig {
-            registry_url: Url::parse("https://registry.example").unwrap(),
-            initial_backoff_ms: 1_000,
-            max_backoff_ms: 30_000,
-            allow_insecure_http: false,
-        }),
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
         max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
-        config_path: None,
     }
 }
 
 #[test]
 fn mandatory_genesis_pin_and_min_owner_epoch_fail_closed() {
-    let key_hex = hex::encode([0x21u8; 32]);
-    let base = base_test_config(&key_hex);
+    let base = base_test_config();
     assert!(base.validate().is_ok());
     assert!(base.pinned_genesis().is_ok());
 
@@ -245,19 +231,12 @@ fn mandatory_genesis_pin_and_min_owner_epoch_fail_closed() {
 
 #[test]
 fn refuses_plaintext_http_control_plane_urls_by_default_and_restricts_opt_in_to_loopback() {
-    let key_hex = hex::encode([0x22u8; 32]);
-    let mut cfg = base_test_config(&key_hex);
+    let mut cfg = base_test_config();
     assert!(cfg.validate().is_ok());
 
     // http:// relay rejected by default.
     cfg.allowed_relay_urls = vec![Url::parse("http://127.0.0.1:3340").unwrap()];
     assert!(cfg.validate().is_err());
-
-    // http:// registry rejected by default.
-    let mut cfg_reg = base_test_config(&key_hex);
-    cfg_reg.registry_watch.as_mut().unwrap().registry_url =
-        Url::parse("http://127.0.0.1:8080").unwrap();
-    assert!(cfg_reg.validate().is_err());
 
     // Explicit opt-in permits loopback http:// (127.0.0.1, ::1, localhost) for local tests.
     cfg.allow_insecure_http = true;
@@ -268,8 +247,6 @@ fn refuses_plaintext_http_control_plane_urls_by_default_and_restricts_opt_in_to_
         Url::parse("http://localhost:3340").unwrap(),
     ];
     assert!(cfg.validate().is_ok());
-    cfg_reg.allow_insecure_http = true;
-    assert!(cfg_reg.validate().is_ok());
 
     // Non-loopback http:// MUST STILL be rejected even when allow_insecure_http=true (#4324)!
     for non_loopback in [
@@ -279,16 +256,7 @@ fn refuses_plaintext_http_control_plane_urls_by_default_and_restricts_opt_in_to_
         "http://0.0.0.0:8080",
         "http://localhost.example.com:8080",
     ] {
-        let mut bad_reg = base_test_config(&key_hex);
-        bad_reg.allow_insecure_http = true;
-        bad_reg.registry_watch.as_mut().unwrap().allow_insecure_http = true;
-        bad_reg.registry_watch.as_mut().unwrap().registry_url = Url::parse(non_loopback).unwrap();
-        assert!(
-            bad_reg.validate().is_err(),
-            "non-loopback {non_loopback} MUST be rejected even with allow_insecure_http=true"
-        );
-
-        let mut bad_relay = base_test_config(&key_hex);
+        let mut bad_relay = base_test_config();
         bad_relay.allow_insecure_http = true;
         bad_relay.allowed_relay_urls = vec![Url::parse(non_loopback).unwrap()];
         assert!(
@@ -299,128 +267,8 @@ fn refuses_plaintext_http_control_plane_urls_by_default_and_restricts_opt_in_to_
 }
 
 #[test]
-fn sealed_sidecar_enforces_unix_socket_targets_only() {
-    let key_hex = hex::encode([0x33u8; 32]);
-    let mut cfg = base_test_config(&key_hex);
-    cfg.sealed_sidecar = true;
-
-    // UnixSocket target passes in sealed sidecar mode.
-    cfg.shares = vec![ShareConfig {
-        fqdn: "notes--mypen.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
-        target: UpstreamTarget::UnixSocket {
-            path: PathBuf::from("/run/hogman-in/app.sock"),
-            access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-            peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
-        },
-        direct_only: false,
-    }];
-    assert!(cfg.validate().is_ok());
-
-    // TCP Http, Https, and StaticFolder targets MUST all be rejected in sealed mode.
-    for bad_target in [
-        UpstreamTarget::Http {
-            url: Url::parse("http://127.0.0.1:8080").unwrap(),
-        },
-        UpstreamTarget::Https {
-            url: Url::parse("https://127.0.0.1:8443").unwrap(),
-            tls_pin: None,
-        },
-        UpstreamTarget::StaticFolder {
-            root_dir: PathBuf::from("/var/www"),
-        },
-    ] {
-        cfg.shares = vec![ShareConfig {
-            fqdn: "bad--mypen.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
-            target: bad_target,
-            direct_only: false,
-        }];
-        assert!(
-            cfg.validate().is_err(),
-            "non-UnixSocket share must be rejected when sealed_sidecar=true"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn enforces_0600_0400_and_no_symlink_on_config_and_key_file() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "hogman-hostd-perms-test-{}-{nonce}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let key_hex = hex::encode([0x44u8; 32]);
-    let key_path = dir.join("hostd_key");
-    std::fs::write(&key_path, format!("{key_hex}\n")).unwrap();
-
-    let mut cfg = base_test_config("");
-    cfg.host_secret_key_file = Some(key_path.clone());
-
-    let cfg_path = dir.join("hostd.json");
-    cfg.save_to_file(&cfg_path).unwrap();
-
-    // 0644 key file must fail closed!
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(HostdConfig::load_from_file(&cfg_path).is_err());
-
-    // 0640 key file must fail closed!
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(HostdConfig::load_from_file(&cfg_path).is_err());
-
-    // 0400 key file with 0600 hostd.json succeeds!
-    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).unwrap();
-    let loaded = HostdConfig::load_from_file(&cfg_path).expect("0400 key + 0600 config loads");
-    assert_eq!(loaded.secret_key_bytes().unwrap(), [0x44u8; 32]);
-
-    // 0644 hostd.json must fail closed!
-    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(HostdConfig::load_from_file(&cfg_path).is_err());
-
-    // Restore 0600 on hostd.json; symlink to hostd.json must fail closed via O_NOFOLLOW!
-    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let symlink_cfg = dir.join("hostd-link.json");
-    std::os::unix::fs::symlink(&cfg_path, &symlink_cfg).unwrap();
-    assert!(HostdConfig::load_from_file(&symlink_cfg).is_err());
-
-    // Symlink to key file must also fail closed via O_NOFOLLOW!
-    let symlink_key = dir.join("hostd-key-link");
-    std::os::unix::fs::symlink(&key_path, &symlink_key).unwrap();
-    assert!(read_private_secret_file(&symlink_key, MAX_HOSTD_KEY_FILE_BYTES).is_err());
-
-    // Oversized key file (> MAX_HOSTD_KEY_FILE_BYTES) must fail closed without truncation!
-    let oversized_key = dir.join("oversized_key");
-    std::fs::write(
-        &oversized_key,
-        "a".repeat((MAX_HOSTD_KEY_FILE_BYTES as usize) + 1),
-    )
-    .unwrap();
-    std::fs::set_permissions(&oversized_key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(read_private_secret_file(&oversized_key, MAX_HOSTD_KEY_FILE_BYTES).is_err());
-
-    // Directory path must fail closed (not a regular file).
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(read_private_secret_file(&dir, MAX_HOSTD_CONFIG_FILE_BYTES).is_err());
-
-    // Restore writable mode on key_path before cleanup.
-    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn validates_acme_hostd_config_https_storage_contact_timing_and_custom_pem() {
-    let key_bytes = [0x66u8; 32];
-    let key_hex = hex::encode(key_bytes);
-    let mut base = base_test_config(&key_hex);
-    assert_eq!(
-        base.load_host_secret_key().unwrap().public_key(),
-        hogman_dag::Ed25519SecretKey::from_bytes(key_bytes).public_key()
-    );
+    let mut base = base_test_config();
 
     let acme_ok = AcmeHostdConfig {
         ns1_url: Url::parse("https://ns1.example.com").unwrap(),
@@ -624,9 +472,9 @@ fn target_validation_game_protocol_parsing_and_hostd_error_mapping() {
     let policy = TargetValidationPolicy::with_forbidden_self_ports([25566]);
 
     for (proto, expected) in [
-        ("tcp", GameProtocol::Tcp),
-        ("udp", GameProtocol::Udp),
-        ("tcp_udp", GameProtocol::TcpUdp),
+        ("tcp", StreamProto::Tcp),
+        ("udp", StreamProto::Udp),
+        ("tcp_udp", StreamProto::TcpUdp),
     ] {
         let (got_proto, got_addr) = validate_game_target(proto, "localhost:25565", &policy)
             .unwrap_or_else(|e| panic!("expected game ({proto}) to pass: {e}"));
@@ -766,11 +614,8 @@ fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden
     let dot_secret = base.join(".secret");
     let dot_secret_child = dot_secret.join("nested");
     let hostd_state = base.join("hostd-state");
-    let hostd_keys = hostd_state.join("keys");
     let hostd_acme = hostd_state.join("acme");
-    let hostd_logs = hostd_state.join("logs");
     let hostd_shares_dir = hostd_state.join("shares");
-    let hostd_pid_dir = hostd_state.join("run");
     let hostd_cert_dir = hostd_state.join("certs");
     let hostd_acme_child = hostd_acme.join("inner");
     let safe_share = base.join("public-share");
@@ -781,24 +626,18 @@ fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden
         &home_ssh,
         &home_media_photos,
         &dot_secret_child,
-        &hostd_keys,
         &hostd_acme_child,
-        &hostd_logs,
         &hostd_shares_dir,
-        &hostd_pid_dir,
         &hostd_cert_dir,
         &safe_share,
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    let mut cfg = base_test_config(&"aa".repeat(32));
-    cfg.authority_log_path = Some(hostd_logs.join("authority.log"));
-    cfg.host_secret_key_file = Some(hostd_keys.join("hostd.key"));
+    let mut cfg = base_test_config();
     cfg.acme_storage_dir = Some(hostd_acme.clone());
     cfg.shares_file = Some(hostd_shares_dir.join("shares.json"));
     cfg.cert_status_file = Some(hostd_cert_dir.join("cert_status.json"));
-    cfg.pid_file = Some(hostd_pid_dir.join("hostd.pid"));
 
     let policy = cfg.target_validation_policy(std::iter::empty());
 
@@ -865,17 +704,14 @@ fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden
         );
     }
 
-    // 5. Directories equal to, inside, or containing any HostdConfig state/key/ACME/config/PID dir MUST fail closed.
+    // 5. Directories equal to, inside, or containing any HostdConfig ACME/shares/cert dir MUST fail closed.
     for forbidden_target in [
-        &hostd_state,      // ancestor containing keys/acme/logs/shares/pid/certs
+        &hostd_state,      // ancestor containing acme/shares/certs
         &base,             // ancestor containing hostd_state
-        &hostd_keys,       // host_secret_key_file parent
         &hostd_acme,       // acme_storage_dir itself
         &hostd_acme_child, // inside acme_storage_dir
-        &hostd_logs,       // authority_log_path parent
         &hostd_shares_dir, // shares_file parent
         &hostd_cert_dir,   // cert_status_file parent
-        &hostd_pid_dir,    // pid_file parent
     ] {
         assert!(
             validate_folder_target_with_home(forbidden_target, &policy, Some(&fake_home)).is_err(),
@@ -931,11 +767,8 @@ fn target_validation_folder_refuses_windows_dotfiles_home_system_and_forbidden_r
     let home_downloads = fake_home.join("Downloads");
     let home_ssh = fake_home.join(".ssh");
     let hostd_state = base.join("hostd-state");
-    let hostd_keys = hostd_state.join("keys");
     let hostd_acme = hostd_state.join("acme");
-    let hostd_logs = hostd_state.join("logs");
     let hostd_shares_dir = hostd_state.join("shares");
-    let hostd_pid_dir = hostd_state.join("run");
     let hostd_cert_dir = hostd_state.join("certs");
     let safe_share = base.join("public-share");
 
@@ -943,24 +776,18 @@ fn target_validation_folder_refuses_windows_dotfiles_home_system_and_forbidden_r
         &fake_home,
         &home_downloads,
         &home_ssh,
-        &hostd_keys,
         &hostd_acme,
-        &hostd_logs,
         &hostd_shares_dir,
-        &hostd_pid_dir,
         &hostd_cert_dir,
         &safe_share,
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    let mut cfg = base_test_config(&"aa".repeat(32));
-    cfg.authority_log_path = Some(hostd_logs.join("authority.log"));
-    cfg.host_secret_key_file = Some(hostd_keys.join("hostd.key"));
+    let mut cfg = base_test_config();
     cfg.acme_storage_dir = Some(hostd_acme.clone());
     cfg.shares_file = Some(hostd_shares_dir.join("shares.json"));
     cfg.cert_status_file = Some(hostd_cert_dir.join("cert_status.json"));
-    cfg.pid_file = Some(hostd_pid_dir.join("hostd.pid"));
 
     let policy = cfg.target_validation_policy(std::iter::empty());
 
@@ -978,12 +805,9 @@ fn target_validation_folder_refuses_windows_dotfiles_home_system_and_forbidden_r
         &home_ssh,
         &hostd_state,
         &base,
-        &hostd_keys,
         &hostd_acme,
-        &hostd_logs,
         &hostd_shares_dir,
         &hostd_cert_dir,
-        &hostd_pid_dir,
     ] {
         assert!(
             validate_folder_target_with_home(bad, &policy, Some(&fake_home)).is_err(),
@@ -1016,7 +840,7 @@ fn target_validation_folder_refuses_windows_dotfiles_home_system_and_forbidden_r
 
 #[cfg(unix)]
 #[test]
-fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps() {
+fn local_shares_file_enforces_0600_o_nofollow_symlink_and_size_caps() {
     use std::os::unix::fs::PermissionsExt;
 
     let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -1141,73 +965,6 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     );
     assert!(dup_file.to_share_configs("pens.example", &policy).is_err());
 
-    // 8. PID file write (0600), exclusive hostd.pid.lock flock, symlink rejection, and clean removal on Drop!
-    let pid_path = dir.join("hostd.pid");
-    let pid_lock = pid_lock_path(&pid_path);
-    {
-        let guard = write_pid_file(&pid_path).unwrap();
-        let pid_mode = std::fs::symlink_metadata(&pid_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(pid_mode, 0o600);
-        let lock_mode = std::fs::symlink_metadata(&pid_lock)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(lock_mode, 0o600);
-        assert_eq!(read_pid_file(&pid_path).unwrap(), std::process::id());
-        assert_eq!(guard.pid(), std::process::id());
-        assert_eq!(guard.lock_path(), pid_lock.as_path());
-
-        // Probing `<pid_path>.lock` on a fresh FD MUST report WouldBlock while guard is held.
-        let probe = std::fs::File::open(&pid_lock).unwrap();
-        assert!(
-            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-            "PidFileGuard MUST hold an exclusive flock on hostd.pid.lock"
-        );
-        // Second concurrent write_pid_file against the same path MUST fail closed instead of blocking.
-        assert!(
-            write_pid_file(&pid_path).is_err(),
-            "second write_pid_file while lock is held MUST fail closed"
-        );
-
-        let pid_link = dir.join("hostd-link.pid");
-        std::os::unix::fs::symlink(&pid_path, &pid_link).unwrap();
-        assert!(read_pid_file(&pid_link).is_err());
-        assert!(write_pid_file(&pid_link).is_err());
-        assert!(
-            !pid_lock_path(&pid_link).exists(),
-            "failed write_pid_file on symlink must not leave stray lock file behind"
-        );
-
-        // Symlink at `<pid>.lock` MUST fail closed via O_NOFOLLOW!
-        let bad_lock_pid = dir.join("bad-lock.pid");
-        std::os::unix::fs::symlink(&pid_lock, pid_lock_path(&bad_lock_pid)).unwrap();
-        assert!(
-            write_pid_file(&bad_lock_pid).is_err(),
-            "symlinked hostd.pid.lock MUST fail closed"
-        );
-    }
-    assert!(
-        !pid_path.exists(),
-        "PidFileGuard drop must remove hostd.pid cleanly"
-    );
-    assert!(
-        pid_lock.exists(),
-        "PidFileGuard drop must preserve the 0-byte 0600 hostd.pid.lock inode to prevent POSIX flock inode-swap races"
-    );
-    let post_drop_meta = std::fs::symlink_metadata(&pid_lock).unwrap();
-    assert_eq!(post_drop_meta.len(), 0);
-    assert_eq!(post_drop_meta.permissions().mode() & 0o7777, 0o600);
-    let post_drop_probe = std::fs::File::open(&pid_lock).unwrap();
-    post_drop_probe
-        .try_lock()
-        .expect("preserved hostd.pid.lock must be unlocked after PidFileGuard drops");
-    post_drop_probe.unlock().unwrap();
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1330,22 +1087,16 @@ fn cert_status_file_enforces_0600_nofollow_d56_sanitization_no_secrets_and_pruni
 }
 
 #[test]
-fn hostd_config_validates_pen_slug_binding_and_round_trips_json() {
+fn hostd_config_validates_pen_slug_binding() {
     use hogman_dag::{Ed25519SecretKey, PenSlugBinding, sign_pen_slug_binding};
 
-    let key_hex = hex::encode([0x66u8; 32]);
     let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let mut cfg = base_test_config(&key_hex);
+    let mut cfg = base_test_config();
     let binding = sign_pen_slug_binding(&owner_sk, cfg.group_id, 1, "myfarm").unwrap();
 
     cfg.pen_slug_binding = Some(binding.clone());
     cfg.validate()
         .expect("valid pen_slug_binding matching group_id must pass HostdConfig::validate");
-
-    // JSON round-trip preserves pen_slug_binding cleanly.
-    let json_str = serde_json::to_string(&cfg).unwrap();
-    let parsed: HostdConfig = serde_json::from_str(&json_str).unwrap();
-    assert_eq!(parsed.pen_slug_binding, Some(binding.clone()));
 
     // Wrong group_id fails closed.
     let mut wrong_gid = cfg.clone();
@@ -1380,11 +1131,11 @@ fn hostd_config_validates_pen_slug_binding_and_round_trips_json() {
 }
 
 #[test]
-fn hostd_config_validates_admission_voucher_and_round_trips_json() {
+fn hostd_config_validates_admission_voucher() {
     use hogman_dag::{Ed25519SecretKey, GroupId, SignupAdmissionVoucher, sign_pen_slug_binding};
 
     let owner_sk = Ed25519SecretKey::generate().unwrap();
-    let mut cfg = base_test_config(&"22".repeat(32));
+    let mut cfg = base_test_config();
     let gid = cfg.group_id;
     let binding = sign_pen_slug_binding(&owner_sk, gid, 1, "myfarm-k7m2").unwrap();
     let voucher = SignupAdmissionVoucher {
@@ -1399,14 +1150,9 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
     };
 
     cfg.pen_slug_binding = Some(binding);
-    cfg.admission_voucher = Some(voucher.clone());
+    cfg.admission_voucher = Some(voucher);
     cfg.validate()
         .expect("matching admission_voucher must pass HostdConfig::validate");
-
-    // JSON round-trip preserves admission_voucher cleanly.
-    let json_str = serde_json::to_string(&cfg).unwrap();
-    let parsed: HostdConfig = serde_json::from_str(&json_str).unwrap();
-    assert_eq!(parsed.admission_voucher, Some(voucher.clone()));
 
     // Mismatched group_id fails closed.
     let mut wrong_gid = cfg.clone();
@@ -1423,7 +1169,6 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
     wrong_share_slug.pen_slug_binding = None;
     wrong_share_slug.shares.push(ShareConfig {
         fqdn: "app--other-k7m2.pens.example".to_owned(),
-        scope: ShareScope::RootPen,
         target: UpstreamTarget::Http {
             url: Url::parse("http://127.0.0.1:8080").unwrap(),
         },

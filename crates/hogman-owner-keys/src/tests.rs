@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use url::Url;
 
 use hogman_client_core::CliError;
 use hogman_client_core::state::{
-    ClientStore, ENCODED_HYBRID_KEM_KEYPAIR_LEN, KeySyncPolicy, PenClientRecord,
-    assert_owner_transport_key_separation, atomic_write_private, decode_hybrid_kem_keypair,
-    encode_hybrid_kem_keypair,
+    ClientStore, ENCODED_HYBRID_KEM_KEYPAIR_LEN, HotKeySlot, HotKeychainStore,
+    KeySyncPolicy, PenClientRecord, assert_owner_transport_key_separation, atomic_write_private,
+    decode_hybrid_kem_keypair, encode_hybrid_kem_keypair, open_hot_keychain,
 };
 #[cfg(unix)]
 use hogman_client_core::state::{ensure_private_dir, load_authority_state_from_file_with_pin};
@@ -30,7 +31,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn keychain_enforces_non_syncable_policy_and_owner_transport_separation() {
-    let kc = InMemoryKeychain::new();
+    let dir = temp_dir("policy-sep");
+    let vault = open_owner_vault(&dir).expect("open owner vault");
     let gid = GroupId::generate().expect("gid");
     let owner_sk = Ed25519SecretKey::generate().expect("owner");
     let transport_sk = derive_pen_transport_key(&[0x77; 32], &gid);
@@ -38,17 +40,19 @@ fn keychain_enforces_non_syncable_policy_and_owner_transport_separation() {
     assert_owner_transport_key_separation(&owner_sk, &transport_sk).expect("distinct");
     assert!(assert_owner_transport_key_separation(&owner_sk, &owner_sk).is_err());
 
-    let slot = KeychainSlot::owner_key(gid);
-    kc.store_secret(
-        &slot,
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        owner_sk.as_bytes(),
-    )
-    .expect("store");
-    let loaded = kc.load_secret(&slot).expect("load").expect("present");
+    let slot = OwnerKeySlot::OwnerSigningKey(gid);
+    vault
+        .store_owner_secret(
+            &slot,
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            owner_sk.as_bytes(),
+        )
+        .expect("store");
+    let loaded = vault.load_owner_secret(&slot).expect("load").expect("present");
     assert_eq!(loaded.as_slice(), owner_sk.as_bytes());
-}
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn hybrid_kem_gmk_roundtrip_and_wipe() {
@@ -56,7 +60,7 @@ fn hybrid_kem_gmk_roundtrip_and_wipe() {
 
     let dir = temp_dir("kem-bind-gmk");
     let _store = ClientStore::open(dir.clone()).expect("open store");
-    let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
+    let hot = open_hot_keychain(&dir).expect("open hot keychain");
     let gid = GroupId::generate().expect("gid");
     let dev_sk = Ed25519SecretKey::generate().expect("dev");
     let kem = HybridKemKeyPair::generate().expect("kem");
@@ -65,14 +69,14 @@ fn hybrid_kem_gmk_roundtrip_and_wipe() {
     // Hybrid KEM keypair encode/store/load/decode + PQ unwrap_gmk proof.
     let encoded = encode_hybrid_kem_keypair(&kem).expect("encode kem");
     assert_eq!(encoded.len(), ENCODED_HYBRID_KEM_KEYPAIR_LEN);
-    kc.store_secret(
-        &KeychainSlot::device_hybrid_kem(gid),
+    hot.store_hot_secret(
+        &HotKeySlot::DeviceHybridKem(gid),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         &encoded,
     )
     .expect("store kem");
-    let loaded_bytes = kc
-        .load_secret(&KeychainSlot::device_hybrid_kem(gid))
+    let loaded_bytes = hot
+        .load_hot_secret(&HotKeySlot::DeviceHybridKem(gid))
         .expect("load kem")
         .expect("present");
     let decoded = decode_hybrid_kem_keypair(&loaded_bytes).expect("decode kem");
@@ -100,32 +104,31 @@ fn hybrid_kem_gmk_roundtrip_and_wipe() {
     assert!(decode_hybrid_kem_keypair(&[0u8; 16]).is_err());
 
     // GMK persistence + wipe.
-    let gmk_slot = KeychainSlot::pen_gmk(gid);
-    kc.store_secret(
+    let gmk_slot = HotKeySlot::PenGmk(gid);
+    hot.store_hot_secret(
         &gmk_slot,
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         gmk.as_bytes(),
     )
     .expect("store gmk");
     assert_eq!(
-        kc.load_secret(&gmk_slot)
+        hot.load_hot_secret(&gmk_slot)
             .expect("load gmk")
             .expect("present")
             .as_slice(),
         gmk.as_bytes()
     );
-    kc.delete_secret(&gmk_slot).expect("wipe gmk");
-    assert!(kc.load_secret(&gmk_slot).expect("after wipe").is_none());
+    hot.delete_hot_secret(&gmk_slot).expect("wipe gmk");
+    assert!(hot.load_hot_secret(&gmk_slot).expect("after wipe").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn keychain_delete_secret_enforces_nofollow() {
     let dir = temp_dir("l5-nofollow");
     #[cfg(unix)]
-    let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
+    let vault = open_owner_vault(&dir).expect("open owner vault");
     #[cfg(unix)]
     let gid = GroupId::generate().expect("gid");
 
@@ -137,24 +140,23 @@ fn keychain_delete_secret_enforces_nofollow() {
         let victim_bytes = [0x42u8; 32];
         atomic_write_private(&victim, &victim_bytes).unwrap();
 
-        let slot = KeychainSlot::pen_gmk(gid);
-        let slot_path = kc.slot_path(&slot);
+        let slot = OwnerKeySlot::OwnerSigningKey(gid);
+        let slot_path = vault.slot_path(&slot);
         symlink(&victim, &slot_path).unwrap();
         assert!(
-            kc.delete_secret(&slot).is_err(),
-            "LocalFileKeychain::delete_secret must refuse symlink via O_NOFOLLOW"
+            vault.delete_owner_secret(&slot).is_err(),
+            "OwnerKeyVault::delete_owner_secret must refuse symlink via O_NOFOLLOW"
         );
         assert_eq!(
             std::fs::read(&victim).unwrap(),
             victim_bytes,
-            "victim behind keychain symlink MUST NOT be wiped"
+            "victim behind owner vault symlink MUST NOT be wiped"
         );
         std::fs::remove_file(&slot_path).unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn local_file_keychain_open_readonly_returns_none_without_creating_dir() {
@@ -166,12 +168,12 @@ fn local_file_keychain_open_readonly_returns_none_without_creating_dir() {
     assert!(!nonexistent_keys.exists());
 
     let gid = GroupId::generate().unwrap();
-    let slot = KeychainSlot::owner_key(gid);
+    let slot = OwnerKeySlot::OwnerSigningKey(gid);
 
-    let ro = LocalFileKeychain::open_readonly(nonexistent_keys.clone());
+    let ro = OwnerKeyVault::open_readonly(&base);
     assert_eq!(
-        ro.load_secret(&slot)
-            .expect("open_readonly load_secret on missing dir must return Ok(None)"),
+        ro.load_owner_secret(&slot)
+            .expect("open_readonly load_owner_secret on missing dir must return Ok(None)"),
         None
     );
     assert!(
@@ -183,33 +185,31 @@ fn local_file_keychain_open_readonly_returns_none_without_creating_dir() {
         "open_readonly must NOT create parent directory on disk"
     );
 
-    // Once created via open() + store_secret(), open_readonly() reads the stored secret cleanly.
-    let rw = LocalFileKeychain::open(nonexistent_keys.clone()).unwrap();
-    rw.store_secret(
+    // Once created via open() + store_owner_secret(), open_readonly() reads the stored secret cleanly.
+    let rw = OwnerKeyVault::open(&base).unwrap();
+    rw.store_owner_secret(
         &slot,
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         b"owner-secret-test-bytes",
     )
     .unwrap();
-    let loaded = ro.load_secret(&slot).unwrap().expect("stored secret");
+    let loaded = ro.load_owner_secret(&slot).unwrap().expect("stored secret");
     assert_eq!(loaded.as_slice(), b"owner-secret-test-bytes");
 
     let _ = std::fs::remove_dir_all(&base);
 }
 
-
 #[test]
 fn cc01_single_lock_atomicity_writes_authority_log_before_client_state_without_rollback_wedge() {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    
     use hogman_dag::sign_genesis_freshness_attestation;
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
     let dir = std::env::temp_dir().join(format!("hm-cc01-atomic-{}", hex::encode(rnd)));
     let mut store = ClientStore::open(dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+    let vault = open_owner_vault(&dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (gid, bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -310,8 +310,8 @@ fn cc01_single_lock_atomicity_writes_authority_log_before_client_state_without_r
     store
         .insert_pen_with_authority_log_and_post_commit(rec, &state1, |_r, root_dir| {
             ClientStore::write_pending_op_locked(root_dir, &genesis)?;
-            kc.store_secret(
-                &KeychainSlot::owner_key(gid),
+            vault.store_owner_secret(
+                &OwnerKeySlot::OwnerSigningKey(gid),
                 KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
                 sk_owner.as_bytes(),
             )?;
@@ -400,7 +400,6 @@ fn cc01_single_lock_atomicity_writes_authority_log_before_client_state_without_r
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[cfg(unix)]
 #[test]
 fn cc10_keychain_pending_op_authority_log_and_ensure_private_dir_reject_symlinks_and_unsafe_modes()
@@ -431,27 +430,27 @@ fn cc10_keychain_pending_op_authority_log_and_ensure_private_dir_reject_symlinks
         "ensure_private_dir MUST NOT chmod symlink target directory"
     );
 
-    // 2. LocalFileKeychain::load_secret MUST reject 0644, symlinks, and >64 KiB files.
-    let keys_dir = base.join("keys");
-    let kc = LocalFileKeychain::open(keys_dir.clone()).unwrap();
+    // 2. OwnerKeyVault::load_owner_secret MUST reject 0644, symlinks, and >64 KiB files.
+    let vault = OwnerKeyVault::open(&base).unwrap();
     let gid = GroupId::generate().unwrap();
-    let slot = KeychainSlot::owner_key(gid);
-    kc.store_secret(
-        &slot,
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        b"super-secret-owner-key",
-    )
-    .unwrap();
-    let slot_path = kc.slot_path(&slot);
+    let slot = OwnerKeySlot::OwnerSigningKey(gid);
+    vault
+        .store_owner_secret(
+            &slot,
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            b"super-secret-owner-key",
+        )
+        .unwrap();
+    let slot_path = vault.slot_path(&slot);
 
     std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
-        kc.load_secret(&slot).is_err(),
-        "LocalFileKeychain::load_secret must reject 0644 key file"
+        vault.load_owner_secret(&slot).is_err(),
+        "OwnerKeyVault::load_owner_secret must reject 0644 key file"
     );
     std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o400)).unwrap();
     assert_eq!(
-        kc.load_secret(&slot).unwrap().unwrap().as_slice(),
+        vault.load_owner_secret(&slot).unwrap().unwrap().as_slice(),
         b"super-secret-owner-key"
     );
 
@@ -462,8 +461,8 @@ fn cc10_keychain_pending_op_authority_log_and_ensure_private_dir_reject_symlinks
     std::fs::remove_file(&slot_path).unwrap();
     symlink(&decoy, &slot_path).unwrap();
     assert!(
-        kc.load_secret(&slot).is_err(),
-        "LocalFileKeychain::load_secret must reject symlink key file"
+        vault.load_owner_secret(&slot).is_err(),
+        "OwnerKeyVault::load_owner_secret must reject symlink key file"
     );
     std::fs::remove_file(&slot_path).unwrap();
 
@@ -471,8 +470,8 @@ fn cc10_keychain_pending_op_authority_log_and_ensure_private_dir_reject_symlinks
     let huge = vec![0xABu8; 64 * 1024 + 1];
     atomic_write_private(&slot_path, &huge).unwrap();
     assert!(
-        kc.load_secret(&slot).is_err(),
-        "LocalFileKeychain::load_secret must enforce 64 KiB cap"
+        vault.load_owner_secret(&slot).is_err(),
+        "OwnerKeyVault::load_owner_secret must enforce 64 KiB cap"
     );
 
     // 3. load_authority_state_from_file_with_pin MUST reject 0644 authority log file.
@@ -605,7 +604,6 @@ fn cc10_keychain_pending_op_authority_log_and_ensure_private_dir_reject_symlinks
     let _ = std::fs::remove_dir_all(&base);
 }
 
-
 #[test]
 fn phase0_centralized_keychain_factory_source_audit() {
     fn visit_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -640,10 +638,7 @@ fn phase0_centralized_keychain_factory_source_audit() {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&crates_dir).expect("read crates dir").flatten() {
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|s| s.starts_with("hogman-"))
-        {
+        if name.to_str().is_some_and(|s| s.starts_with("hogman-")) {
             let crate_src = entry.path().join("src");
             if crate_src.is_dir() {
                 visit_rs_files(&crate_src, &mut files);
@@ -674,22 +669,27 @@ fn phase0_centralized_keychain_factory_source_audit() {
             .filter(|l| !l.trim().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        for forbidden in ["LocalFileKeychain::open(", "LocalFileKeychain::open_readonly("] {
+        for forbidden in [
+            "LocalFileKeychain::open(",
+            "LocalFileKeychain::open_readonly(",
+            "DeviceKeychains::open(",
+            "SessionDeviceKeychains::open(",
+        ] {
             assert!(
                 !non_comment.contains(forbidden),
-                "production file '{}' MUST use centralized keychain factories (open_hot_keychain / open_owner_vault / open_device_keychains) instead of `{forbidden}` (`I-137`)",
+                "production file '{}' MUST use centralized split factories (open_hot_keychain / open_owner_vault / open_owner_vault_with_cache) instead of `{forbidden}` (`I-137`)",
                 path.display()
             );
         }
     }
 }
 
-
 #[test]
 fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
     use super::{
         HGO1_VAULT_MAGIC, OwnerCustodyKind, OwnerKeyAccess, OwnerKeySlot, OwnerKeyVault,
-        OwnerKeyVaultStore, open_owner_vault, open_owner_vault_readonly,
+        OwnerKeyVaultStore, OwnerUnlockCache, open_owner_vault, open_owner_vault_readonly,
+        open_owner_vault_with_cache,
     };
 
     let dir = temp_dir("owner-vault-phase0");
@@ -759,9 +759,13 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
     let sealed_kem = HybridKemKeyPair::generate().unwrap();
     let sealed_ek_hash =
         hogman_dag::compute_owner_ek_hash(&sealed_kem.public_key().unwrap()).unwrap();
-    let sealed_active =
-        crate::seal_active_hgo1_bundle(gid_sealed, &sealed_sk, Some(&sealed_kem), "test-owner-password-1")
-            .unwrap();
+    let sealed_active = crate::seal_active_hgo1_bundle(
+        gid_sealed,
+        &sealed_sk,
+        Some(&sealed_kem),
+        "test-owner-password-1",
+    )
+    .unwrap();
     let sealed_pending = crate::seal_pending_hgo1_bundle(
         gid_sealed,
         2,
@@ -771,10 +775,10 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
     )
     .unwrap();
     vault
-        .write_sealed_active_vault(gid_sealed, &sealed_active)
+        .write_sealed_active_owner_vault(gid_sealed, &sealed_active)
         .unwrap();
     vault
-        .write_sealed_pending_vault(gid_sealed, &sealed_pending)
+        .write_sealed_pending_owner_vault(gid_sealed, &sealed_pending)
         .unwrap();
 
     let sealed_info = vault.inspect_owner_state(gid_sealed).unwrap();
@@ -790,11 +794,43 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
     ));
     assert!(OwnerKeyVault::discover_owned_group_ids(&dir).contains(&gid_sealed.to_hex()));
 
+    // 3b. OwnerKeyVault opened with an OwnerUnlockCache serves unlocked keys directly and
+    //     invalidates the cache on sealed-vault write/delete/wipe.
+    let cache = Arc::new(OwnerUnlockCache::new());
+    let cached_vault = open_owner_vault_with_cache(&dir, Arc::clone(&cache)).unwrap();
+    assert!(matches!(
+        cached_vault.try_load_unattended(gid_sealed).unwrap(),
+        OwnerKeyAccess::Locked(_)
+    ));
+    let unlocked_sealed = cached_vault
+        .unlock_active_vault(gid_sealed, "test-owner-password-1")
+        .unwrap()
+        .expect("sealed vault unlocks");
+    cache.insert_unlocked(gid_sealed, unlocked_sealed);
+    assert!(matches!(
+        cached_vault.try_load_unattended(gid_sealed).unwrap(),
+        OwnerKeyAccess::Unlocked(_)
+    ));
+    assert_eq!(
+        cached_vault
+            .load_owner_secret(&OwnerKeySlot::OwnerSigningKey(gid_sealed))
+            .unwrap()
+            .expect("cached sk")
+            .as_slice(),
+        sealed_sk.as_bytes()
+    );
+    cached_vault
+        .write_sealed_active_owner_vault(gid_sealed, &sealed_active)
+        .unwrap();
+    assert!(
+        !cache.is_unlocked(gid_sealed),
+        "write_sealed_active_owner_vault must invalidate cached unlock entry"
+    );
+
     // 4. Truncated/empty-map HGO1 and non-HGO1 owner-vault-<gid>.key both fail closed.
     let mut empty_hgo1 = Vec::from(HGO1_VAULT_MAGIC.as_slice());
     empty_hgo1.extend_from_slice(&[0xa0]);
-    atomic_write_private(&vault.active_vault_path(gid_sealed), &empty_hgo1)
-        .unwrap();
+    atomic_write_private(&vault.active_vault_path(gid_sealed), &empty_hgo1).unwrap();
     assert!(
         vault
             .inspect_owner_state(gid_sealed)
@@ -802,8 +838,7 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
             .matches_active_owner(&pk_owner)
             .is_err()
     );
-    atomic_write_private(&vault.active_vault_path(gid_sealed), b"BAD!data")
-        .unwrap();
+    atomic_write_private(&vault.active_vault_path(gid_sealed), b"BAD!data").unwrap();
     let corrupt_info = vault.inspect_owner_state(gid_sealed).unwrap();
     assert!(corrupt_info.matches_active_owner(&pk_owner).is_err());
 
@@ -817,19 +852,20 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[cfg(windows)]
 #[test]
 fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
     use hogman_client_core::state::{
-        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, KeySyncPolicy,
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, KeySyncPolicy, open_hot_keychain,
     };
+
     use super::{
-        HGO1_VAULT_MAGIC, OwnerCustodyKind, OwnerKeySlot, OwnerKeyVaultStore, open_device_keychains,
+        HGO1_VAULT_MAGIC, OwnerCustodyKind, OwnerKeySlot, OwnerKeyVaultStore, open_owner_vault,
     };
 
     let dir = temp_dir("win-owner-not-dpapi");
-    let keychains = open_device_keychains(&dir).expect("open device keychains");
+    let hot = open_hot_keychain(&dir).expect("open hot keychain");
+    let owner = open_owner_vault(&dir).expect("open owner vault");
 
     let gid_plain = GroupId::generate().unwrap();
     let gid_sealed = GroupId::generate().unwrap();
@@ -837,14 +873,13 @@ fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
     let sk_sealed = Ed25519SecretKey::generate().unwrap();
     let gmk = [0x77u8; 32];
 
-    // Hot slot via DeviceKeychains uses Windows DPAPI (HGDP1).
-    keychains
-        .store_hot_secret(
-            &HotKeySlot::PenGmk(gid_plain),
-            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-            &gmk,
-        )
-        .unwrap();
+    // Hot slot via HotKeychain uses Windows DPAPI (HGDP1).
+    hot.store_hot_secret(
+        &HotKeySlot::PenGmk(gid_plain),
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        &gmk,
+    )
+    .unwrap();
     let gmk_raw = std::fs::read(
         dir.join("keys")
             .join(format!("{}.key", HotKeySlot::PenGmk(gid_plain).slot_id())),
@@ -852,8 +887,7 @@ fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
     .unwrap();
     assert!(gmk_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
     assert_eq!(
-        keychains
-            .load_hot_secret(&HotKeySlot::PenGmk(gid_plain))
+        hot.load_hot_secret(&HotKeySlot::PenGmk(gid_plain))
             .unwrap()
             .unwrap()
             .as_slice(),
@@ -861,7 +895,7 @@ fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
     );
 
     // Default unsealed owner file stays raw 32-byte file under Windows protected DACL (NOT DPAPI).
-    keychains
+    owner
         .store_owner_secret(
             &OwnerKeySlot::OwnerSigningKey(gid_plain),
             KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
@@ -876,7 +910,7 @@ fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
     assert_eq!(owner_plain_raw.as_slice(), sk_plain.as_bytes());
     assert!(!owner_plain_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
     assert_eq!(
-        keychains.inspect_owner_state(gid_plain).unwrap().custody,
+        owner.inspect_owner_state(gid_plain).unwrap().custody,
         OwnerCustodyKind::PlaintextFile
     );
 
@@ -884,7 +918,7 @@ fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
     let sealed_bytes =
         crate::seal_active_hgo1_bundle(gid_sealed, &sk_sealed, None, "win-test-owner-pw-123")
             .unwrap();
-    keychains
+    owner
         .write_sealed_active_owner_vault(gid_sealed, &sealed_bytes)
         .unwrap();
     let vault_raw = std::fs::read(
@@ -894,7 +928,7 @@ fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
     .unwrap();
     assert!(vault_raw.starts_with(HGO1_VAULT_MAGIC));
     assert!(!vault_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
-    let info = keychains.inspect_owner_state(gid_sealed).unwrap();
+    let info = owner.inspect_owner_state(gid_sealed).unwrap();
     assert_eq!(info.custody, OwnerCustodyKind::PasswordSealed);
     assert_eq!(info.active_pk_owner, Some(sk_sealed.public_key()));
 

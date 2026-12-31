@@ -3,9 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod env;
+pub mod fault_proxy;
 pub mod mock_registry;
 pub mod pobox_door_mock;
 
+pub use env::{InMemoryHotKeychain, InMemoryOwnerVault, SpyHotKeychain, SpyOwnerVault};
+pub use fault_proxy::spawn_selective_fault_proxy;
 pub use mock_registry::{DEFAULT_MOCK_RELAY_URL, MockFaults, MockRegistry};
 
 #[cfg(test)]

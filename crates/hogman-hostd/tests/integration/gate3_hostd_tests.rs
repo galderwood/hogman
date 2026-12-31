@@ -23,9 +23,8 @@
 //!    `Content-Disposition: attachment` + sandbox CSP + `nosniff` + `X-Frame-Options: DENY`
 //!    on `.html`/`.svg`/`.js`, allows single-range `206`, rejects multi-range amplification
 //!    with `416`.
-//! 6. Direct-Only `ALPN_GAME` server barrier (`enforce_server_direct_only` post-`incoming.await`
-//!    and `watch_direct_only`), TCP bi-stream & 6-byte framed 4 KB UDP loopback bridge,
-//!    and live kick termination.
+//! 6. Direct-Only `ALPN_STREAM` TCP + 6-byte framed UDP bridge (Direct-Path Barrier,
+//!    `watch_direct_only`, `RT-1` live ACL revocation, and live kick termination).
 //! 7. Persistent `hogman-registry` watch stream ingestion, signed `RevocationAck` POST,
 //!    and zero cloud kill-switch offline operation.
 //! 8. End-to-end 3-container sealed sidecar topology (`HttpProxyServer` -> `O_NOFOLLOW` &
@@ -34,59 +33,34 @@
 //!    and `hyper 1.x` `wss://` upgrade permit-transfer enforcement (`max_streams_per_peer`).
 
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use hogman_acme::build_certified_key;
+use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    ALPN_WEB, AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId,
-    HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, SignedLogEntry,
+    ALPN_STREAM, ALPN_WEB, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId,
+    HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, SignedLogEntry, StreamProto,
     UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
-use hogman_hostd::HostdServer;
-use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AclController, LogPushItem, send_direct_log_push};
-
-fn test_pinned_acl(
-    state: AuthorityState,
-    host_pk: Ed25519PublicKey,
-    host_sk: Option<Ed25519SecretKey>,
-    authority_log_path: Option<PathBuf>,
-) -> Arc<AclController> {
-    let genesis_hash = state.genesis_hash();
-    let genesis_pk_owner = state.genesis_pk_owner();
-    let min_owner_epoch = state.owner_epoch().max(1);
-    AclController::with_pin_and_persistence(
-        state,
-        host_pk,
-        host_sk,
-        genesis_hash,
-        genesis_pk_owner,
-        min_owner_epoch,
-        authority_log_path,
-    )
-    .unwrap()
-}
-use hogman_hostd::acl::AllowedPeers;
-use hogman_hostd::config::{
-    GameProtocol, HostdConfig, ShareConfig, ShareScope, UpstreamTarget,
-};
+use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers, LogPushItem, send_direct_log_push};
+use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::folder::{ConfinedFolderServer, STATIC_SITE_SANDBOX_CSP};
-use hogman_hostd::game_host::{GameListenerSpec, send_game_bind_control};
 use hogman_hostd::http_proxy::{
     HttpProxyConfig, HttpProxyServer, ShareCertResolver, WebStreamPreamble, loopback_http_url,
 };
-use hogman_hostd::sidecar::CaBundleConfig;
-use hogman_hostd::ssrf::UpstreamPolicy;
-use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::game::{UdpFragmenter, UdpReassembler};
-use hogman_net::transport::{PeerConnection, PenTransport};
+use hogman_hostd::stream_host::{StreamServiceSpec, StreamTarget};
+use hogman_net::direct::DIRECT_BARRIER_TIMEOUT;
+use hogman_net::stream::{
+    StreamBindAck, StreamBindPreamble, UdpFragmenter, UdpReassembler, connect_stream_udp_direct,
+    exchange_stream_bind, send_stream_udp_bind_control,
+};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -103,221 +77,71 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use super::common::{
+    base_hostd_config, bind_loopback_endpoint, make_stored_cert, start_embedded_for_test,
+    test_pinned_acl, web_share,
+};
+
 const PEN_APEX: &str = "pens.example";
 
-/// Reusable cryptographic pen authority fixture using real Ed25519 + ML-KEM-768 + X25519.
+/// Reusable cryptographic pen authority fixture backed by [`DagFixture`].
 struct TestPen {
+    fx: DagFixture,
     group_id: GroupId,
     owner_sk: Ed25519SecretKey,
-    rec_bundle: GeneratedRecoveryBundle,
     host_sk: Ed25519SecretKey,
     host_pk: Ed25519PublicKey,
     peer_sk: Ed25519SecretKey,
     peer_pk: Ed25519PublicKey,
     peer2_sk: Ed25519SecretKey,
-    gmk: Gmk,
     state: AuthorityState,
 }
 
 impl TestPen {
     fn new() -> Self {
         hogman_net::ensure_crypto_provider();
-        let owner_sk = Ed25519SecretKey::generate().unwrap();
-        let owner_pk = owner_sk.public_key();
-        let (group_id, rec_bundle) =
-            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
-                .unwrap();
-
-        let host_sk = Ed25519SecretKey::generate().unwrap();
-        let host_pk = host_sk.public_key();
-        let host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
-        let host_ek = host_kp.public_key().unwrap();
-        let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
-
-        let gmk = Gmk::generate().unwrap();
-        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-        let host_wrap = wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap();
-        let rec_wrap = wrap_gmk(
-            &gmk,
-            &rec_bundle.ek_recovery,
-            &group_id,
-            1,
-            1,
-            &rec_bundle.pk_recovery,
-        )
-        .unwrap();
-        let dir = encrypt_directory(
-            &gmk,
-            &group_id,
-            1,
-            1,
-            1,
-            &owner_pk,
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_pk,
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_pk,
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery.clone(),
-                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
-                initial_device_pubkey: host_pk,
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: host_ek,
-                initial_device_pop: host_pop,
-                initial_device_is_host: true,
-                initial_device_wrap: host_wrap,
-                recovery_wrap: rec_wrap,
-                key_commit,
-                directory: dir,
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs() as i64
-                        - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: None,
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
-
-        let state = AuthorityState::from_genesis(genesis).unwrap();
-
-        let peer_sk = Ed25519SecretKey::generate().unwrap();
-        let peer_pk = peer_sk.public_key();
-        let peer2_sk = Ed25519SecretKey::generate().unwrap();
-
-        let mut pen = Self {
+        let mut fx = DagFixture::new_pen_with_options("mypen", true, false);
+        let peer = fx.add_device(false);
+        let peer2 = fx.add_device(false);
+        let group_id = fx.group_id;
+        let owner_sk = fx.owner_sk.clone();
+        let host_sk = fx.initial_device_sk.clone();
+        let host_pk = fx.initial_device_pk;
+        let state = fx.state.clone();
+        Self {
+            fx,
             group_id,
             owner_sk,
-            rec_bundle,
             host_sk,
             host_pk,
-            peer_sk,
-            peer_pk,
-            peer2_sk,
-            gmk,
+            peer_sk: peer.sk,
+            peer_pk: peer.pk,
+            peer2_sk: peer2.sk,
             state,
-        };
-
-        // Add peer and peer2 to the pen.
-        let e2 = pen.sign_add_device(&pen.peer_sk.clone(), false);
-        pen.state.apply_entry(e2, None).unwrap();
-        let e3 = pen.sign_add_device(&pen.peer2_sk.clone(), false);
-        pen.state.apply_entry(e3, None).unwrap();
-
-        pen
-    }
-
-    fn sign_owner_op(&self, wrap_alg: Option<WrapAlg>, op: LogOp) -> SignedLogEntry {
-        UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: self.group_id,
-            seq: self.state.head_seq() + 1,
-            prev_hash: self.state.head_hash(),
-            owner_epoch: self.state.owner_epoch(),
-            recovery_epoch: self.state.recovery_epoch(),
-            author: self.owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg,
-            op,
         }
-        .sign(&self.owner_sk)
-        .unwrap()
     }
 
-    fn sign_add_device(&self, dev_sk: &Ed25519SecretKey, is_host: bool) -> SignedLogEntry {
-        let dev_pk = dev_sk.public_key();
-        let kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
-        let ek = kp.public_key().unwrap();
-        let pop = sign_device_pop(dev_sk, &self.group_id, &ek).unwrap();
-        let wrap = wrap_gmk(
-            &self.gmk,
-            &ek,
-            &self.group_id,
-            self.state.owner_epoch(),
-            self.state.gmk_epoch(),
-            &dev_pk,
-        )
-        .unwrap();
-        self.sign_owner_op(
-            Some(WrapAlg::X25519MlKem768),
-            LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: dev_pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: ek,
-                device_pop: pop,
-                is_host,
-                device_wrap: wrap,
-            })),
-        )
+    fn apply_owner_op(&mut self, wrap_alg: Option<WrapAlg>, op: LogOp) -> SignedLogEntry {
+        let entry = self.fx.sign_owner_op(wrap_alg, op);
+        self.fx.state.apply_entry(entry.clone(), None).unwrap();
+        self.state = self.fx.state.clone();
+        entry
+    }
+
+    fn add_device_with_key(&mut self, dev_sk: &Ed25519SecretKey, is_host: bool) -> SignedLogEntry {
+        let added = self.fx.add_device_with_key(dev_sk.clone(), is_host);
+        self.state = self.fx.state.clone();
+        added.entry
     }
 
     fn sign_root_kick(&mut self, peer: Ed25519PublicKey) -> SignedLogEntry {
-        let new_gmk = Gmk::generate().unwrap();
-        let next_gmk_epoch = self.state.gmk_epoch() + 1;
-        let next_seq = self.state.head_seq() + 1;
-        let key_commit = compute_key_commit(
-            &self.group_id,
-            self.state.owner_epoch(),
-            next_gmk_epoch,
-            &new_gmk,
-        );
-        let rec_wrap = wrap_gmk(
-            &new_gmk,
-            &self.rec_bundle.ek_recovery,
-            &self.group_id,
-            self.state.owner_epoch(),
-            next_gmk_epoch,
-            &self.rec_bundle.pk_recovery,
-        )
-        .unwrap();
-        let dir = encrypt_directory(
-            &new_gmk,
-            &self.group_id,
-            self.state.owner_epoch(),
-            next_gmk_epoch,
-            next_seq,
-            &self.owner_sk.public_key(),
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-        let entry = self.sign_owner_op(
-            Some(WrapAlg::X25519MlKem768),
-            LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
-                device_pubkey: peer,
-                gmk_epoch: next_gmk_epoch,
-                key_commit,
-                recovery_wrap: rec_wrap,
-                directory: dir,
-                additional_device_pubkeys: std::collections::BTreeSet::new(),
-            })),
-        );
-        self.gmk = new_gmk;
-        self.state.apply_entry(entry.clone(), None).unwrap();
+        let entry = self.fx.revoke_device(peer);
+        self.state = self.fx.state.clone();
         entry
+    }
+
+    fn hostd_config(&self) -> HostdConfig {
+        base_hostd_config(&self.state, PEN_APEX)
     }
 }
 
@@ -583,12 +407,7 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     resolver.insert_cert(&imds_fqdn, ca.issue_single_san(&imds_fqdn));
     resolver.insert_cert(&pub_fqdn, ca.issue_single_san(&pub_fqdn));
 
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         Arc::clone(&resolver),
@@ -600,7 +419,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: app_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -611,7 +429,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: strict_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -624,7 +441,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: imds_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://169.254.169.254/latest/meta-data/").unwrap(),
             },
@@ -634,7 +450,6 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
     proxy
         .register_share(&ShareConfig {
             fqdn: pub_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: Url::parse("http://93.184.216.34/").unwrap(),
             },
@@ -856,59 +671,28 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
     resolver.insert_cert(&root_fqdn, ca.issue_single_san(&root_fqdn));
     resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
 
-    let host_cfg = HostdConfig {
-        group_id: pen.group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(pen.state.genesis_hash()),
-        pinned_pk_owner: Some(pen.owner_sk.public_key()),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: vec![
-            ShareConfig {
-                fqdn: root_fqdn.clone(),
-                scope: ShareScope::RootPen,
-                target: UpstreamTarget::Http {
-                    url: loopback_http_url(root_ws_addr),
-                },
-                direct_only: false,
+    let mut host_cfg = pen.hostd_config();
+    host_cfg.shares = vec![
+        ShareConfig {
+            fqdn: root_fqdn.clone(),
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(root_ws_addr),
             },
-            ShareConfig {
-                fqdn: app_fqdn.clone(),
-                scope: ShareScope::RootPen,
-                target: UpstreamTarget::Http {
-                    url: loopback_http_url(app_ws_addr),
-                },
-                direct_only: false,
+            direct_only: false,
+        },
+        ShareConfig {
+            fqdn: app_fqdn.clone(),
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(app_ws_addr),
             },
-        ],
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
+            direct_only: false,
+        },
+    ];
 
-    let host = HostdServer::start(host_cfg, pen.state.clone(), resolver)
-        .await
-        .unwrap();
+    let (host, _host_ep) =
+        start_embedded_for_test(host_cfg, &pen.host_sk, pen.state.clone(), resolver)
+            .await
+            .unwrap();
     let host_cancel = CancellationToken::new();
     let host_runner = {
         let host = Arc::clone(&host);
@@ -919,29 +703,8 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
     };
 
     // Bind peer1 and peer2 loopback iroh endpoints (direct loopback, zero relays needed).
-    let mut peer1_ep_cfg = PenEndpointConfig::new(
-        *pen.group_id.as_bytes(),
-        *pen.peer_sk.as_bytes(),
-        Vec::new(),
-    );
-    peer1_ep_cfg.allow_relay_disabled = true;
-    peer1_ep_cfg.ca_mode = CaRootMode::Embedded {
-        extra_roots: Vec::new(),
-    };
-    peer1_ep_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-    let peer1_ep = ManagedPenEndpoint::bind(peer1_ep_cfg).await.unwrap();
-
-    let mut peer2_ep_cfg = PenEndpointConfig::new(
-        *pen.group_id.as_bytes(),
-        *pen.peer2_sk.as_bytes(),
-        Vec::new(),
-    );
-    peer2_ep_cfg.allow_relay_disabled = true;
-    peer2_ep_cfg.ca_mode = CaRootMode::Embedded {
-        extra_roots: Vec::new(),
-    };
-    peer2_ep_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-    let peer2_ep = ManagedPenEndpoint::bind(peer2_ep_cfg).await.unwrap();
+    let peer1_ep = bind_loopback_endpoint(pen.group_id, &pen.peer_sk).await;
+    let peer2_ep = bind_loopback_endpoint(pen.group_id, &pen.peer2_sk).await;
 
     let host_addr = host.local_addr();
     let peer1_conn = peer1_ep.connect(host_addr.clone(), ALPN_WEB).await.unwrap();
@@ -965,13 +728,12 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
     assert_eq!(s1.as_text(), Some("ops:hello-ops"));
 
     // --- PHASE 1: Direct Owner->hostd LAN/QUIC Push (ALPN_REVOCATION_PUSH) with harmless op returns signed ack! ---
-    let push_entry = pen.sign_owner_op(
+    let push_entry = pen.apply_owner_op(
         None,
         LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
             owner_ek_hash: [0x12; 32],
         }),
     );
-    pen.state.apply_entry(push_entry.clone(), None).unwrap();
     let push_conn = peer2_ep
         .connect(host_addr.clone(), ALPN_REVOCATION_PUSH)
         .await
@@ -1079,14 +841,8 @@ async fn open_wss_over_iroh(
 
 #[tokio::test]
 async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
-    let base = PathBuf::from("/tmp").join(format!(
-        "hg-folder-gate3-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let root = base.join("shared");
+    let base = TempStateDir::new("folder-g3");
+    let root = base.child("shared");
     fs::create_dir_all(root.join(".git")).unwrap();
     fs::create_dir_all(root.join("sub")).unwrap();
 
@@ -1104,7 +860,7 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         b"[core]\nrepositoryformatversion = 0\n",
     )
     .unwrap();
-    let outside_secret = base.join("outside.txt");
+    let outside_secret = base.child("outside.txt");
     fs::write(&outside_secret, b"TOP_SECRET_OUTSIDE").unwrap();
 
     #[cfg(unix)]
@@ -1344,8 +1100,6 @@ async fn gate3_static_folder_cap_std_confinement_fifo_dotfiles_csp_and_range() {
         )
         .await;
     assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[tokio::test]
@@ -1405,72 +1159,40 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         }
     });
 
-    let game_tcp_fqdn = format!("mine--mypen.{PEN_APEX}");
-    let game_udp_fqdn = format!("valh--mypen.{PEN_APEX}");
+    let host_cfg = pen.hostd_config();
 
-    let host_cfg = HostdConfig {
-        group_id: pen.group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(pen.state.genesis_hash()),
-        pinned_pk_owner: Some(pen.owner_sk.public_key()),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
-
-    let host = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
-        .await
-        .unwrap();
-    // Register game listeners on GameHostServer:
+    let (host, _host_ep) = start_embedded_for_test(
+        host_cfg,
+        &pen.host_sk,
+        pen.state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .unwrap();
+    // Register unified ALPN_STREAM listeners:
     // - `mine`: explicit peer1 only (proves RT-1 per-listener allowlist blocks peer2!)
-    // - `valh`: AllPenMembers (UDP 4000B fragmented echo + live peer removal test)
+    // - `valh`: AllPenMembers (UDP 4000B fragmented echo + live peer removal & kick tests)
     let mut only_peer1 = std::collections::HashSet::new();
     only_peer1.insert(pen.peer_pk);
-    host.game_host()
-        .reconcile_persistent(vec![
-            GameListenerSpec {
-                service: "mine".to_owned(),
-                fqdn: game_tcp_fqdn.clone(),
-                protocol: if same_port {
-                    GameProtocol::TcpUdp
-                } else {
-                    GameProtocol::Tcp
-                },
-                target: tcp_addr,
-                allowed_peers: AllowedPeers::Explicit(only_peer1),
-            },
-            GameListenerSpec {
-                service: "valh".to_owned(),
-                fqdn: game_udp_fqdn.clone(),
-                protocol: GameProtocol::Udp,
-                target: udp_addr,
-                allowed_peers: AllowedPeers::AllPenMembers,
-            },
-        ])
-        .unwrap();
+    host.reload_streams(vec![
+        StreamServiceSpec::new(
+            "mine",
+            StreamTarget::LoopbackAddr(tcp_addr),
+            AllowedPeers::Explicit(only_peer1),
+        )
+        .with_proto(if same_port {
+            StreamProto::TcpUdp
+        } else {
+            StreamProto::Tcp
+        }),
+        StreamServiceSpec::new(
+            "valh",
+            StreamTarget::LoopbackAddr(udp_addr),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_proto(StreamProto::Udp),
+    ])
+    .unwrap();
     let host_cancel = CancellationToken::new();
     let host_runner = {
         let host = Arc::clone(&host);
@@ -1479,11 +1201,11 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
             let _ = host.run(c).await;
         })
     };
-    // Wait for dynamic ALPN update: UDP/Game-only host MUST advertise ALPN_GAME + ALPN_REVOCATION_PUSH ONLY (zero ALPN_WEB)!
+    // Wait for dynamic ALPN update: listener-only host MUST advertise ALPN_STREAM + ALPN_REVOCATION_PUSH ONLY (zero ALPN_WEB)!
     tokio::time::timeout(Duration::from_secs(3), async {
         while host.endpoint().alpns()
             != vec![
-                hogman_dag::ALPN_GAME.to_vec(),
+                ALPN_STREAM.to_vec(),
                 hogman_hostd::acl::ALPN_REVOCATION_PUSH.to_vec(),
             ]
         {
@@ -1491,60 +1213,94 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         }
     })
     .await
-    .expect("game-only host must advertise strictly [ALPN_GAME, ALPN_REVOCATION_PUSH]");
+    .expect("listener-only host must advertise strictly [ALPN_STREAM, ALPN_REVOCATION_PUSH]");
 
-    let mut peer1_ep_cfg = PenEndpointConfig::new(
-        *pen.group_id.as_bytes(),
-        *pen.peer_sk.as_bytes(),
-        Vec::new(),
-    );
-    peer1_ep_cfg.allow_relay_disabled = true;
-    peer1_ep_cfg.ca_mode = CaRootMode::Embedded {
-        extra_roots: Vec::new(),
-    };
-    peer1_ep_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-    let peer1_ep = ManagedPenEndpoint::bind(peer1_ep_cfg).await.unwrap();
+    let peer1_ep = bind_loopback_endpoint(pen.group_id, &pen.peer_sk).await;
+    let peer2_ep = bind_loopback_endpoint(pen.group_id, &pen.peer2_sk).await;
 
-    let mut peer2_ep_cfg = PenEndpointConfig::new(
-        *pen.group_id.as_bytes(),
-        *pen.peer2_sk.as_bytes(),
-        Vec::new(),
-    );
-    peer2_ep_cfg.allow_relay_disabled = true;
-    peer2_ep_cfg.ca_mode = CaRootMode::Embedded {
-        extra_roots: Vec::new(),
-    };
-    peer2_ep_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-    let peer2_ep = ManagedPenEndpoint::bind(peer2_ep_cfg).await.unwrap();
+    let host_addr = host.local_addr().to_iroh_addr().unwrap();
 
-    let host_addr = host.local_addr();
-
-    // 1. peer1 connects to Root-Pen TCP game share -> Direct-Path Barrier passes & TCP echoes!
-    let tcp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
-    send_game_bind_control(&tcp_conn, &game_tcp_fqdn)
-        .await
-        .unwrap();
+    // 1. peer1 connects to Root-Pen TCP/TcpUdp listener -> Direct-Path Barrier passes & TCP echoes!
+    let (tcp_conn, _tcp_guard) =
+        connect_stream_udp_direct(peer1_ep.endpoint(), host_addr.clone(), DIRECT_BARRIER_TIMEOUT)
+            .await
+            .unwrap();
     let (mut g_send, mut g_recv) = tcp_conn.open_bi().await.unwrap();
+    let ack = exchange_stream_bind(
+        &mut g_send,
+        &mut g_recv,
+        &StreamBindPreamble::new("mine").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack, StreamBindAck::ok());
     g_send.write_all(b"minecraft-chunk-packet").await.unwrap();
     let mut tcp_reply = [0u8; 22];
     g_recv.read_exact(&mut tcp_reply).await.unwrap();
     assert_eq!(&tcp_reply, b"minecraft-chunk-packet");
 
-    // 1b. RT-1: peer2 is NOT in `mine`'s AllowedPeers::Explicit -> GameBindControl MUST reject!
-    let p2_denied_conn = peer2_ep.connect_game(host_addr.clone()).await.unwrap();
-    assert!(
-        send_game_bind_control(&p2_denied_conn, &game_tcp_fqdn)
+    // 1b. RT-1: peer2 is NOT in `mine`'s AllowedPeers::Explicit -> StreamBindAck MUST be Denied!
+    let (p2_denied_conn, _p2_guard) =
+        connect_stream_udp_direct(peer2_ep.endpoint(), host_addr.clone(), DIRECT_BARRIER_TIMEOUT)
             .await
-            .is_err(),
-        "RT-1: unlisted peer2 must be rejected on AllowedPeers::Explicit game listener"
-    );
-    p2_denied_conn.close(0, b"done");
-
-    // 2. peer1 connects to UDP game share -> 6-byte fragmented 4,000 B datagram round-trip!
-    let udp_conn = peer1_ep.connect_game(host_addr.clone()).await.unwrap();
-    send_game_bind_control(&udp_conn, &game_udp_fqdn)
+            .unwrap();
+    let (mut p2_s, mut p2_r) = p2_denied_conn.open_bi().await.unwrap();
+    assert_eq!(
+        exchange_stream_bind(
+            &mut p2_s,
+            &mut p2_r,
+            &StreamBindPreamble::new("mine").unwrap(),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        StreamBindAck::denied(),
+        "RT-1: unlisted peer2 must be rejected on AllowedPeers::Explicit listener"
+    );
+    p2_denied_conn.close(0u32.into(), b"done");
+
+    // 2. peer1 connects to UDP listener -> UdpDatagram control bind + 6-byte fragmented 4,000 B echo!
+    let (udp_conn, _udp_guard) =
+        connect_stream_udp_direct(peer1_ep.endpoint(), host_addr.clone(), DIRECT_BARRIER_TIMEOUT)
+            .await
+            .unwrap();
+    assert_eq!(
+        send_stream_udp_bind_control(&udp_conn, &StreamBindPreamble::new_udp("valh").unwrap())
+            .await
+            .unwrap(),
+        StreamBindAck::ok()
+    );
+
+    // 2a. Security checks on UDP-bound connection:
+    //     - Second UdpDatagram bind on the SAME connection MUST be denied!
+    assert_eq!(
+        send_stream_udp_bind_control(&udp_conn, &StreamBindPreamble::new_udp("valh").unwrap())
+            .await
+            .unwrap(),
+        StreamBindAck::denied(),
+        "max 1 UDP bridge per QUIC connection must be enforced"
+    );
+    //     - TcpStream bind on UDP-only service `valh` MUST be denied!
+    {
+        let (mut s, mut r) = udp_conn.open_bi().await.unwrap();
+        assert_eq!(
+            exchange_stream_bind(&mut s, &mut r, &StreamBindPreamble::new("valh").unwrap())
+                .await
+                .unwrap(),
+            StreamBindAck::denied(),
+            "TcpStream bind against UDP-only service must be denied"
+        );
+    }
+    //     - Cross-service TcpStream bind (`mine`) on `valh`'s UDP-bound connection MUST be denied!
+    {
+        let (mut s, mut r) = udp_conn.open_bi().await.unwrap();
+        assert_eq!(
+            exchange_stream_bind(&mut s, &mut r, &StreamBindPreamble::new("mine").unwrap())
+                .await
+                .unwrap(),
+            StreamBindAck::denied(),
+            "cross-service TCP bind on UDP-bound QUIC connection must be denied"
+        );
+    }
 
     let big_payload: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
     let mds = udp_conn
@@ -1574,60 +1330,58 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     .expect("fragmented 4000B UDP datagram must echo back via hostd 6B bridge");
     assert_eq!(&echoed[..], &big_payload[..]);
 
-    // 2b. RT-1: Live reconcile removing peer1 from `mine` immediately terminates `tcp_conn`
+    // 2b. RT-1: Live reconcile removing peer1 from `mine` immediately aborts `g_recv`/`g_send`
     //     while leaving `udp_conn` (on `valh`, AllPenMembers) alive!
     {
         let mut only_peer2 = std::collections::HashSet::new();
         only_peer2.insert(pen.peer2_sk.public_key());
-        host.game_host()
-            .reconcile_persistent(vec![
-                GameListenerSpec {
-                    service: "mine".to_owned(),
-                    fqdn: game_tcp_fqdn.clone(),
-                    protocol: if same_port {
-                        GameProtocol::TcpUdp
-                    } else {
-                        GameProtocol::Tcp
-                    },
-                    target: tcp_addr,
-                    allowed_peers: AllowedPeers::Explicit(only_peer2),
-                },
-                GameListenerSpec {
-                    service: "valh".to_owned(),
-                    fqdn: game_udp_fqdn.clone(),
-                    protocol: GameProtocol::Udp,
-                    target: udp_addr,
-                    allowed_peers: AllowedPeers::AllPenMembers,
-                },
-            ])
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !tcp_conn.is_closed() {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .expect("RT-1: removing peer1 from game listener allowlist must close active session");
+        host.reload_streams(vec![
+            StreamServiceSpec::new(
+                "mine",
+                StreamTarget::LoopbackAddr(tcp_addr),
+                AllowedPeers::Explicit(only_peer2),
+            )
+            .with_proto(if same_port {
+                StreamProto::TcpUdp
+            } else {
+                StreamProto::Tcp
+            }),
+            StreamServiceSpec::new(
+                "valh",
+                StreamTarget::LoopbackAddr(udp_addr),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_proto(StreamProto::Udp),
+        ])
+        .unwrap();
+        let mut probe = [0u8; 8];
+        let terminated = tokio::time::timeout(Duration::from_secs(2), g_recv.read(&mut probe))
+            .await
+            .expect("RT-1: removing peer1 from stream allowlist must terminate active stream");
         assert!(
-            !udp_conn.is_closed(),
-            "unrelated game listener session must remain alive"
+            !matches!(terminated, Ok(Some(n)) if n > 0),
+            "removed peer1 stream must abort/close immediately, got {terminated:?}"
+        );
+        assert!(
+            udp_conn.close_reason().is_none(),
+            "unrelated UDP listener session must remain alive"
         );
     }
 
-    // 3. Live Root-Pen kick terminates peer1's remaining UDP game connection immediately!
+    // 3. Live Root-Pen kick terminates peer1's remaining UDP connection immediately!
     let kick = pen.sign_root_kick(pen.peer_pk);
     host.acl().apply_log_entry(kick, None).await.unwrap();
 
     let udp_closed = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if udp_conn.is_closed() && tcp_conn.is_closed() {
+            if udp_conn.close_reason().is_some() && tcp_conn.close_reason().is_some() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("ALPN_GAME connections must close immediately on Root-Pen kick");
+    .expect("ALPN_STREAM connections must close immediately on Root-Pen kick");
     assert!(udp_closed);
 
     peer1_ep.shutdown().await;
@@ -1635,252 +1389,6 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
     host_cancel.cancel();
     let _ = host_runner.await;
     game_cancel.cancel();
-}
-
-#[tokio::test]
-async fn gate3_registry_watch_stream_revocation_and_ack_delivery() {
-    use hogman_dag::RevocationAck;
-    use hogman_hostd::acl::{AclScope, spawn_registry_watch_loop};
-    use hogman_hostd::config::RegistryWatchConfig;
-
-    let mut pen = TestPen::new();
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
-
-    // Register an active Root-Pen session BEFORE revocation arrives via registry watch stream.
-    let root_guard = acl
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
-        .await
-        .unwrap();
-
-    let kick_entry = pen.sign_root_kick(pen.peer_pk);
-    let watch_line = format!(
-        "event: log_entry\ndata: {}\n\n",
-        serde_json::to_string(&LogPushItem::from_entry(&kick_entry, None).unwrap()).unwrap()
-    );
-
-    let ack_slot: Arc<Mutex<Option<RevocationAck>>> = Arc::new(Mutex::new(None));
-    let ack_slot_srv = Arc::clone(&ack_slot);
-    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<()>();
-    let ack_notify = Arc::new(Mutex::new(Some(ack_tx)));
-
-    let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let reg_addr = reg_listener.local_addr().unwrap();
-    let reg_cancel = CancellationToken::new();
-    let reg_c = reg_cancel.clone();
-
-    tokio::spawn(async move {
-        loop {
-            let acc = tokio::select! {
-                biased;
-                _ = reg_c.cancelled() => break,
-                r = reg_listener.accept() => r,
-            };
-            let Ok((tcp, _)) = acc else {
-                break;
-            };
-            let line = watch_line.clone();
-            let ack_slot_conn = Arc::clone(&ack_slot_srv);
-            let notify_conn = Arc::clone(&ack_notify);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let line = line.clone();
-                    let ack_slot_req = Arc::clone(&ack_slot_conn);
-                    let notify_req = Arc::clone(&notify_conn);
-                    async move {
-                        if req.method() == Method::GET && req.uri().path().ends_with("/watch") {
-                            assert!(req.headers().contains_key("x-hogman-pubkey"));
-                            assert!(req.headers().contains_key("x-hogman-signature"));
-                            return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header(http::header::CONTENT_TYPE, "text/event-stream")
-                                    .body(Full::new(Bytes::from(line)))
-                                    .unwrap(),
-                            );
-                        }
-                        if (req.method() == Method::PUT || req.method() == Method::POST)
-                            && req.uri().path().ends_with("/revocation-ack")
-                        {
-                            assert!(req.headers().contains_key("x-hogman-pubkey"));
-                            assert!(req.headers().contains_key("x-hogman-signature"));
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            let ack = RevocationAck::from_canonical_cbor(&body).unwrap();
-                            ack.verify().unwrap();
-                            *ack_slot_req.lock().await = Some(ack);
-                            if let Some(tx) = notify_req.lock().await.take() {
-                                let _ = tx.send(());
-                            }
-                            return Ok(Response::builder()
-                                .status(StatusCode::NO_CONTENT)
-                                .body(Full::new(Bytes::new()))
-                                .unwrap());
-                        }
-                        Ok(Response::builder()
-                            .status(StatusCode::NOT_FOUND)
-                            .body(Full::new(Bytes::new()))
-                            .unwrap())
-                    }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(tcp), svc)
-                    .await;
-            });
-        }
-    });
-
-    let watch_cancel = CancellationToken::new();
-    let watch_handle = spawn_registry_watch_loop(
-        Arc::clone(&acl),
-        RegistryWatchConfig {
-            registry_url: Url::parse(&format!("http://{reg_addr}")).unwrap(),
-            initial_backoff_ms: 100,
-            max_backoff_ms: 500,
-            allow_insecure_http: true,
-        },
-        reqwest::Client::new(),
-        watch_cancel.clone(),
-    );
-
-    // Root-Pen token MUST cancel immediately upon receiving the watch stream entry!
-    tokio::time::timeout(Duration::from_secs(3), root_guard.token().cancelled())
-        .await
-        .expect("registry watch stream must cancel kicked Root-Pen session");
-
-    // Signed RevocationAck MUST be posted back and verified!
-    tokio::time::timeout(Duration::from_secs(3), ack_rx)
-        .await
-        .expect("hostd must post signed RevocationAck to registry")
-        .unwrap();
-    let received_ack = ack_slot.lock().await.clone().unwrap();
-    assert_eq!(received_ack.body.acked_seq, kick_entry.body.seq);
-    assert_eq!(received_ack.body.host_pubkey, pen.host_pk);
-
-    // Zero cloud kill-switch: stopping the registry MUST preserve the local revocation of
-    // pen.peer_pk while continuing to serve authorized peer2 locally offline!
-    reg_cancel.cancel();
-    assert!(
-        acl.register_and_authorize(pen.peer_pk, AclScope::RootPen)
-            .await
-            .is_err(),
-        "revoked peer must stay rejected locally while registry is offline"
-    );
-    let offline_guard = acl
-        .register_and_authorize(pen.peer2_sk.public_key(), AclScope::RootPen)
-        .await
-        .expect("hostd must continue serving authorized peers locally while registry is offline");
-    assert!(!offline_guard.is_cancelled());
-
-    watch_cancel.cancel();
-    let _ = watch_handle.await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
-    use hogman_hostd::sidecar::{
-        BridgeConfig, UnixPeerCredPolicy, UnixSocketAccessMode, run_bridge,
-    };
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let pen = TestPen::new();
-    let ca = TestCa::new();
-    let app_fqdn = format!("sealed--mypen.{PEN_APEX}");
-
-    let (up_addr, _seen, up_cancel) = spawn_echo_http_upstream(Vec::new(), None).await;
-
-    let base = PathBuf::from("/tmp").join(format!(
-        "hgs-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos()
-    ));
-    let sock_dir = base.join("in");
-    fs::create_dir_all(&sock_dir).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let uid = fs::metadata(&sock_dir).unwrap().uid();
-    let sock_path = sock_dir.join("app.sock");
-
-    let bridge_cfg = BridgeConfig::new(
-        sock_path.to_str().unwrap(),
-        &up_addr.to_string(),
-        UnixSocketAccessMode::PrivateOwnerOnly,
-        UnixPeerCredPolicy::exact_uid(uid),
-        16,
-    )
-    .unwrap();
-    let bridge_cancel = CancellationToken::new();
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let bridge_task = tokio::spawn(run_bridge(
-        bridge_cfg,
-        bridge_cancel.clone(),
-        Some(ready_tx),
-    ));
-    ready_rx.await.unwrap();
-
-    let resolver = ShareCertResolver::new();
-    resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
-    let proxy = HttpProxyServer::new(
-        acl,
-        resolver,
-        HttpProxyConfig::default(),
-        RootCertStore::empty(),
-    )
-    .unwrap();
-
-    proxy
-        .register_share(&ShareConfig {
-            fqdn: app_fqdn.clone(),
-            scope: ShareScope::RootPen,
-            target: UpstreamTarget::UnixSocket {
-                path: sock_path.clone(),
-                access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                peer_cred_policy: UnixPeerCredPolicy::exact_uid(uid),
-            },
-            direct_only: false,
-        })
-        .unwrap();
-
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/sealed-check")
-        .version(Version::HTTP_11)
-        .header(header::HOST, &app_fqdn)
-        .header(
-            HeaderName::from_bytes(b"x-hogman-peer-id").unwrap(),
-            "spoofed",
-        )
-        .body(Empty::new())
-        .unwrap();
-    let resp = send_http1_over_tls(&proxy, &ca, pen.peer_pk, &app_fqdn, &app_fqdn, req).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get("origin-agent-cluster").unwrap(), "?1");
-    let body_json: BTreeMap<String, String> = serde_json::from_slice(resp.body()).unwrap();
-    assert_eq!(
-        body_json.get("host").map(String::as_str),
-        Some(app_fqdn.as_str())
-    );
-    assert_eq!(
-        body_json.get("x-hogman-peer-id").map(String::as_str),
-        Some(hex::encode(pen.peer_pk.as_bytes()).as_str())
-    );
-
-    bridge_cancel.cancel();
-    let _ = bridge_task.await;
-    up_cancel.cancel();
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[tokio::test]
@@ -1955,12 +1463,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     resolver.insert_cert(&bad_fqdn, ca.issue_single_san(&bad_fqdn));
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -1975,7 +1478,6 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     proxy
         .register_share(&ShareConfig {
             fqdn: good_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Https {
                 url: Url::parse(&format!("https://{up_addr}")).unwrap(),
                 tls_pin: Some(good_pin),
@@ -1987,7 +1489,6 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     proxy
         .register_share(&ShareConfig {
             fqdn: bad_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Https {
                 url: Url::parse(&format!("https://{up_addr}")).unwrap(),
                 tls_pin: Some(bad_pin),
@@ -1999,7 +1500,6 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
             },
@@ -2262,12 +1762,7 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
         resolver.insert_cert(fqdn, ca.issue_single_san(fqdn));
     }
 
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2279,7 +1774,6 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
     proxy
         .register_share(&ShareConfig {
             fqdn: echo_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(echo_addr),
             },
@@ -2289,7 +1783,6 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
     proxy
         .register_share(&ShareConfig {
             fqdn: h2c_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(h2c_101_addr),
             },
@@ -2299,7 +1792,6 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
     proxy
         .register_share(&ShareConfig {
             fqdn: badacc_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(bad_accept_addr),
             },
@@ -2491,12 +1983,7 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -2507,7 +1994,6 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
             },
@@ -2609,19 +2095,13 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
     // Part 2: Concurrent `ingest_log_batch` race test — overlapping batches must never abort
     // valid trailing entries when an earlier entry is concurrently applied!
     let mut pen2 = TestPen::new();
-    let acl2 = test_pinned_acl(
-        pen2.state.clone(),
-        pen2.host_pk,
-        Some(pen2.host_sk.clone()),
-        None,
-    );
-    let e4 = pen2.sign_owner_op(
+    let acl2 = test_pinned_acl(pen2.state.clone(), pen2.host_pk, Some(pen2.host_sk.clone()));
+    let e4 = pen2.apply_owner_op(
         None,
         LogOp::CommitOwnerEk(hogman_dag::CommitOwnerEkOp {
             owner_ek_hash: [0x11; 32],
         }),
     );
-    pen2.state.apply_entry(e4.clone(), None).unwrap();
     let e5 = pen2.sign_root_kick(pen2.peer2_sk.public_key());
 
     let (r1, r2) = tokio::join!(
@@ -2649,12 +2129,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
     };
 
     let pen = TestPen::new();
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
 
     // 1. Stalled 4 MiB length header: MUST time out promptly AND never allocate 4 MiB!
     let (mut client_a, mut server_a) = tokio::io::duplex(256);
@@ -2735,48 +2210,18 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
     // 4. Real HostdServer ALPN_REVOCATION_PUSH concurrency semaphore cap (16 permits):
     //    16 stalled pushes occupy all 16 permits; the 17th MUST be rejected immediately!
     assert_eq!(MAX_CONCURRENT_REVOCATION_PUSHES, 16);
-    let host_cfg = HostdConfig {
-        group_id: pen.group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(pen.state.genesis_hash()),
-        pinned_pk_owner: Some(pen.owner_sk.public_key()),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: vec![ShareConfig {
-            fqdn: "app--pen.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
-            target: UpstreamTarget::Http {
-                url: Url::parse("http://127.0.0.1:18080").unwrap(),
-            },
-            direct_only: false,
-        }],
-        max_streams_per_peer: 32,
-        max_requests_per_share: 32,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
-    let hostd = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
-        .await
-        .unwrap();
+    let mut host_cfg = pen.hostd_config();
+    host_cfg.shares = vec![web_share("app--pen.pens.example", "http://127.0.0.1:18080")];
+    host_cfg.max_streams_per_peer = 32;
+    host_cfg.max_requests_per_share = 32;
+    let (hostd, _host_ep) = start_embedded_for_test(
+        host_cfg,
+        &pen.host_sk,
+        pen.state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .unwrap();
     let host_addr = hostd.local_addr();
     let host_cancel = CancellationToken::new();
     let host_run = Arc::clone(&hostd);
@@ -2785,17 +2230,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         let _ = host_run.run(host_cancel_clone).await;
     });
 
-    let mut attacker_cfg = PenEndpointConfig::new(
-        *pen.group_id.as_bytes(),
-        *pen.peer_sk.as_bytes(),
-        Vec::new(),
-    );
-    attacker_cfg.allow_relay_disabled = true;
-    attacker_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-    attacker_cfg.ca_mode = CaRootMode::Embedded {
-        extra_roots: Vec::new(),
-    };
-    let attacker_ep = ManagedPenEndpoint::bind(attacker_cfg).await.unwrap();
+    let attacker_ep = bind_loopback_endpoint(pen.group_id, &pen.peer_sk).await;
 
     // Open 16 concurrent stalled ALPN_REVOCATION_PUSH connections holding all 16 permits.
     let mut stalled = Vec::with_capacity(MAX_CONCURRENT_REVOCATION_PUSHES);
@@ -2833,106 +2268,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
 }
 
 #[tokio::test]
-async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_offline() {
-    use hogman_hostd::acl::{
-        AclScope, load_authority_state_from_file_with_pin, save_authority_state_to_file,
-    };
-
-    let mut pen = TestPen::new();
-    let genesis_hash = pen.state.genesis_hash();
-    let genesis_pk_owner = pen.owner_sk.public_key();
-    let base = std::env::temp_dir().join(format!(
-        "hogman-bh5-persist-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&base).unwrap();
-    let log_path = base.join("authority.json");
-
-    // Persist initial state (seq 3) to authority_log_path.
-    save_authority_state_to_file(&log_path, &pen.state).unwrap();
-
-    // Load into AclController wired with durable persistence path.
-    let (initial_state, min_epoch) =
-        load_authority_state_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
-            .unwrap();
-    assert_eq!(min_epoch, 1);
-    let acl = test_pinned_acl(
-        initial_state,
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        Some(log_path.clone()),
-    );
-
-    // Peer is initially authorized.
-    assert!(
-        acl.register_and_authorize(pen.peer_pk, AclScope::RootPen)
-            .await
-            .is_ok()
-    );
-
-    // Apply a runtime Root-Pen kick via apply_log_entry!
-    let kick_entry = pen.sign_root_kick(pen.peer_pk);
-    let outcome = acl.apply_log_entry(kick_entry, None).await.unwrap();
-    assert!(
-        outcome.ack.is_some(),
-        "RevocationAck must be emitted after persistence"
-    );
-    assert_eq!(outcome.seq, 4);
-
-    // Verify file exists with strict 0600 permissions on Unix and zero leftover .tmp files!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "persisted authority log must be 0600 on Unix");
-    }
-    let leftover_tmps: Vec<_> = fs::read_dir(&base)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
-        .collect();
-    assert!(
-        leftover_tmps.is_empty(),
-        "atomic rename must leave zero temp files behind"
-    );
-
-    // Simulate an OFFLINE restart: reload fresh AuthorityState + fresh AclController from disk!
-    let (reloaded_state, _) =
-        load_authority_state_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
-            .unwrap();
-    assert_eq!(reloaded_state.head_seq(), 4);
-    let reloaded_acl = test_pinned_acl(
-        reloaded_state,
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        Some(log_path.clone()),
-    );
-
-    // Revoked peer MUST still be rejected offline after reload!
-    let denied = reloaded_acl
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
-        .await;
-    assert!(
-        denied.is_err(),
-        "reloaded AclController must still reject peer kicked at runtime offline"
-    );
-    // Unrevoked peer2 MUST still be authorized!
-    assert!(
-        reloaded_acl
-            .register_and_authorize(pen.peer2_sk.public_key(), AclScope::RootPen)
-            .await
-            .is_ok()
-    );
-
-    let _ = fs::remove_dir_all(&base);
-}
-
-#[tokio::test]
 async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pruning() {
-    use hogman_hostd::acl::AclScope;
     use tokio::sync::Semaphore;
 
     let pen = TestPen::new();
@@ -2990,12 +2326,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     resolver.insert_cert(&stream_fqdn, ca.issue_single_san(&stream_fqdn));
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
 
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
     let proxy = HttpProxyServer::new(
         Arc::clone(&acl),
         resolver,
@@ -3011,7 +2342,6 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     proxy
         .register_share(&ShareConfig {
             fqdn: stream_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(stream_addr),
             },
@@ -3021,7 +2351,6 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     proxy
         .register_share(&ShareConfig {
             fqdn: ws_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(ws_addr),
             },
@@ -3100,18 +2429,11 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
     assert_eq!(resp3.body().as_ref(), b"ok");
 
     // 2. Streaming StaticFolder file MUST hold `share_permit` in unfold state until EOF!
-    let folder_dir = std::env::temp_dir().join(format!(
-        "hogman-bh6-folder-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&folder_dir).unwrap();
+    let folder_dir = TempStateDir::new("bh6-fldr");
     let big_data = vec![b'Z'; 200 * 1024]; // > 3 x 64 KiB chunks
-    fs::write(folder_dir.join("big.bin"), &big_data).unwrap();
+    fs::write(folder_dir.child("big.bin"), &big_data).unwrap();
 
-    let folder_srv = ConfinedFolderServer::open(&folder_dir).unwrap();
+    let folder_srv = ConfinedFolderServer::open(folder_dir.path()).unwrap();
     let folder_sem = Arc::new(Semaphore::new(1));
     let folder_permit = Arc::clone(&folder_sem).try_acquire_owned().unwrap();
     let mut folder_resp = folder_srv
@@ -3140,7 +2462,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
         1,
         "stream_bounded_file must release share_permit at EOF"
     );
-    let _ = fs::remove_dir_all(&folder_dir);
+    drop(folder_dir);
 
     // 3. Normal WS close MUST immediately cancel and exit `bridge_task` (zero leaked tasks)!
     let (ws_c, ws_s) = tokio::io::duplex(64 * 1024);
@@ -3194,7 +2516,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
 
     // 4. `RegisteredSession::attach_abort` MUST prune finished handles!
     let guard = acl
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await
         .unwrap();
     for _ in 0..25 {
@@ -3221,7 +2543,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
 #[tokio::test]
 async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     use hogman_dag::{Ed25519SecretKey, EmitCheckpointOp};
-    use hogman_hostd::acl::{load_authority_log_from_file_with_pin, save_authority_state_to_file};
+    use hogman_hostd::acl::{AuthorityPinRecord, verify_state_against_pin};
 
     let pen = TestPen::new();
     let real_genesis_hash = pen.state.genesis_hash();
@@ -3326,10 +2648,10 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         op: LogOp::Genesis(Box::new(GenesisOp {
             pk_owner: real_pk_owner,
             owner_key_alg: SigAlg::Ed25519,
-            pk_recovery: pen.rec_bundle.pk_recovery,
+            pk_recovery: pen.fx.rec_bundle.pk_recovery,
             recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: pen.rec_bundle.ek_recovery.clone(),
-            enc_dk_recovery: pen.rec_bundle.enc_dk_recovery.clone(),
+            ek_recovery: pen.fx.rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: pen.fx.rec_bundle.enc_dk_recovery.clone(),
             initial_device_pubkey: pen.host_pk,
             initial_device_key_alg: SigAlg::Ed25519,
             initial_device_ek: fake_host_ek.clone(),
@@ -3346,11 +2668,11 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
             .unwrap(),
             recovery_wrap: wrap_gmk(
                 &fake_gmk,
-                &pen.rec_bundle.ek_recovery,
+                &pen.fx.rec_bundle.ek_recovery,
                 &pen.group_id,
                 1,
                 1,
-                &pen.rec_bundle.pk_recovery,
+                &pen.fx.rec_bundle.pk_recovery,
             )
             .unwrap(),
             key_commit: fake_kc,
@@ -3367,7 +2689,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
             freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                &pen.rec_bundle.sk_recovery,
+                &pen.fx.rec_bundle.sk_recovery,
                 pen.group_id,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -3384,65 +2706,36 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     let mut fake_state = AuthorityState::from_genesis(alt_genesis).unwrap();
     assert_ne!(fake_state.genesis_hash(), real_genesis_hash);
 
-    // 3. HostdServer::start rejects swapped Genesis when configured with real pin!
-    let host_cfg = HostdConfig {
-        group_id: pen.group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(real_genesis_hash),
-        pinned_pk_owner: Some(real_pk_owner),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
+    // 3. HostdServer::start_embedded rejects swapped Genesis when configured with real pin!
+    let host_cfg = pen.hostd_config();
     assert!(
-        HostdServer::start(
+        start_embedded_for_test(
             host_cfg.clone(),
+            &pen.host_sk,
             fake_state.clone(),
             ShareCertResolver::new()
         )
         .await
         .is_err(),
-        "HostdServer::start MUST fail closed when AuthorityState violates pinned (genesis_hash, pk_owner)"
+        "HostdServer::start_embedded MUST fail closed when AuthorityState violates pinned (genesis_hash, pk_owner)"
     );
 
-    // 3b. HostdServer::start also rejects serving an older owner_epoch < min_owner_epoch (#4324 #3)!
+    // 3b. HostdServer::start_embedded also rejects serving an older owner_epoch < min_owner_epoch (#4324 #3)!
     let mut higher_epoch_cfg = host_cfg;
     higher_epoch_cfg.min_owner_epoch = 2;
     assert!(
-        HostdServer::start(
+        start_embedded_for_test(
             higher_epoch_cfg,
+            &pen.host_sk,
             pen.state.clone(),
             ShareCertResolver::new()
         )
         .await
         .is_err(),
-        "HostdServer::start MUST fail closed when AuthorityState owner_epoch (1) < min_owner_epoch (2)"
+        "HostdServer::start_embedded MUST fail closed when AuthorityState owner_epoch (1) < min_owner_epoch (2)"
     );
 
-    // 4. Persisted cold-start compacted spine with swapped Genesis fails pin check!
+    // 4. Compacted spine with swapped Genesis fails in-memory AuthorityPinRecord check!
     let fake_cp_blob = fake_state.build_checkpoint_blob().unwrap();
     let fake_cp = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -3463,326 +2756,11 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     .unwrap();
     fake_state.apply_entry(fake_cp, Some(fake_cp_blob)).unwrap();
 
-    let log_path = std::env::temp_dir().join(format!(
-        "hogman-hostd-fake-pin-{}.json",
-        hex::encode(&pen.group_id.as_bytes()[..6])
-    ));
-    save_authority_state_to_file(&log_path, &fake_state).unwrap();
+    let real_pin = AuthorityPinRecord::from_state(&pen.state, 1);
     assert!(
-        load_authority_log_from_file_with_pin(&log_path, &real_genesis_hash, &real_pk_owner, 1)
-            .is_err(),
-        "swapped persisted spine MUST fail closed against expected Genesis pin"
+        verify_state_against_pin(&fake_state, &real_pin).is_err(),
+        "swapped compacted spine MUST fail closed against expected Genesis pin"
     );
-    let _ = fs::remove_file(&log_path);
-}
-
-#[tokio::test]
-async fn swinherd_4322_sse_resync_and_seq_gap_refetch_evicts_kicked_device() {
-    use hogman_dag::Ed25519Signature;
-    use hogman_hostd::acl::{AclScope, canonical_request_auth_message, spawn_registry_watch_loop};
-    use hogman_hostd::config::RegistryWatchConfig;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    // Helper: cryptographically verify the 7-line Wave-2 request-proof signature + Host header.
-    fn verify_7line_auth(
-        req: &Request<Incoming>,
-        expected_pk: &Ed25519PublicKey,
-        expected_host: &str,
-    ) {
-        let host_hdr = req
-            .headers()
-            .get(header::HOST)
-            .expect("Host header present")
-            .to_str()
-            .unwrap();
-        assert_eq!(host_hdr, expected_host);
-        let pk_hex = req
-            .headers()
-            .get("x-hogman-pubkey")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert_eq!(pk_hex, expected_pk.to_hex());
-        let ts: i64 = req
-            .headers()
-            .get("x-hogman-timestamp")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let nonce = req
-            .headers()
-            .get("x-hogman-nonce")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        let sig_hex = req
-            .headers()
-            .get("x-hogman-signature")
-            .unwrap()
-            .to_str()
-            .unwrap();
-        let sig_bytes: [u8; 64] = hex::decode(sig_hex).unwrap().try_into().unwrap();
-        let path_and_query = req
-            .uri()
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/");
-        let msg = canonical_request_auth_message(
-            host_hdr,
-            req.method().as_str(),
-            path_and_query,
-            ts,
-            nonce,
-            &[],
-        );
-        expected_pk
-            .verify_strict(msg.as_bytes(), &Ed25519Signature(sig_bytes))
-            .expect("7-line Ed25519 request-proof signature must verify strictly");
-    }
-
-    // --- Scenario A: SSE `event: resync` causes catch-up refetch of missed RevokeDevice ---
-    {
-        let mut pen = TestPen::new();
-        let acl = test_pinned_acl(
-            pen.state.clone(),
-            pen.host_pk,
-            Some(pen.host_sk.clone()),
-            None,
-        );
-        let root_guard = acl
-            .register_and_authorize(pen.peer_pk, AclScope::RootPen)
-            .await
-            .unwrap();
-
-        // Owner commits RevokeDevice(peer_pk) while SSE lagged; registry sends `event: resync`.
-        let revoke_entry = pen.sign_root_kick(pen.peer_pk);
-        let entries_json = serde_json::json!({
-            "entries": [{
-                "seq": revoke_entry.body.seq,
-                "entry_cbor_hex": hex::encode(revoke_entry.to_canonical_cbor().unwrap()),
-            }]
-        })
-        .to_string();
-
-        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let reg_addr = reg_listener.local_addr().unwrap();
-        let expected_host = reg_addr.to_string();
-        let host_pk = pen.host_pk;
-        let refetch_hits = Arc::new(AtomicUsize::new(0));
-        let refetch_hits_srv = Arc::clone(&refetch_hits);
-        let reg_cancel = CancellationToken::new();
-        let reg_c = reg_cancel.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let acc = tokio::select! {
-                    biased;
-                    _ = reg_c.cancelled() => break,
-                    r = reg_listener.accept() => r,
-                };
-                let Ok((tcp, _)) = acc else {
-                    break;
-                };
-                let entries_json = entries_json.clone();
-                let expected_host = expected_host.clone();
-                let hits = Arc::clone(&refetch_hits_srv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let entries_json = entries_json.clone();
-                        let expected_host = expected_host.clone();
-                        let hits = Arc::clone(&hits);
-                        async move {
-                            if req.method() == Method::GET && req.uri().path().ends_with("/watch") {
-                                verify_7line_auth(&req, &host_pk, &expected_host);
-                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header(header::CONTENT_TYPE, "text/event-stream")
-                                        .body(Full::new(Bytes::from(
-                                            "event: resync\ndata: {\"reason\":\"lagged\"}\n\n",
-                                        )))
-                                        .unwrap(),
-                                );
-                            }
-                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
-                            {
-                                verify_7line_auth(&req, &host_pk, &expected_host);
-                                assert!(
-                                    req.uri()
-                                        .query()
-                                        .is_some_and(|q| q.starts_with("since_seq=")),
-                                    "/entries refetch must include since_seq query"
-                                );
-                                hits.fetch_add(1, Ordering::SeqCst);
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header(header::CONTENT_TYPE, "application/json")
-                                    .body(Full::new(Bytes::from(entries_json)))
-                                    .unwrap());
-                            }
-                            Ok(Response::builder()
-                                .status(StatusCode::NO_CONTENT)
-                                .body(Full::new(Bytes::new()))
-                                .unwrap())
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(tcp), svc)
-                        .await;
-                });
-            }
-        });
-
-        let watch_cancel = CancellationToken::new();
-        let watch_handle = spawn_registry_watch_loop(
-            Arc::clone(&acl),
-            RegistryWatchConfig {
-                registry_url: Url::parse(&format!("http://{reg_addr}")).unwrap(),
-                initial_backoff_ms: 100,
-                max_backoff_ms: 500,
-                allow_insecure_http: true,
-            },
-            reqwest::Client::new(),
-            watch_cancel.clone(),
-        );
-
-        tokio::time::timeout(Duration::from_secs(3), root_guard.token().cancelled())
-            .await
-            .expect("SSE event: resync MUST refetch missed RevokeDevice and evict kicked device");
-        assert!(refetch_hits.load(Ordering::SeqCst) >= 1);
-
-        watch_cancel.cancel();
-        reg_cancel.cancel();
-        let _ = watch_handle.await;
-    }
-
-    // --- Scenario B: Silent seq gap on SSE (skipping RevokeDevice at seq=N+1, delivering seq=N+2) ---
-    {
-        let mut pen = TestPen::new();
-        let acl = test_pinned_acl(
-            pen.state.clone(),
-            pen.host_pk,
-            Some(pen.host_sk.clone()),
-            None,
-        );
-        let root_guard = acl
-            .register_and_authorize(pen.peer_pk, AclScope::RootPen)
-            .await
-            .unwrap();
-
-        // Commit seq N+1 = RevokeDevice(peer_pk) AND seq N+2 = AddDevice(extra_dev).
-        let missed_revoke = pen.sign_root_kick(pen.peer_pk);
-        let extra_sk = Ed25519SecretKey::generate().unwrap();
-        let later_add = pen.sign_add_device(&extra_sk, false);
-        pen.state.apply_entry(later_add.clone(), None).unwrap();
-
-        // SSE stream SILENTLY SKIPS missed_revoke and delivers ONLY later_add (gap of +2)!
-        let gap_sse = format!(
-            "event: log_entry\ndata: {}\n\n",
-            serde_json::to_string(&LogPushItem::from_entry(&later_add, None).unwrap()).unwrap()
-        );
-        let catchup_entries_json = serde_json::json!({
-            "entries": [
-                {
-                    "seq": missed_revoke.body.seq,
-                    "entry_cbor_hex": hex::encode(missed_revoke.to_canonical_cbor().unwrap()),
-                },
-                {
-                    "seq": later_add.body.seq,
-                    "entry_cbor_hex": hex::encode(later_add.to_canonical_cbor().unwrap()),
-                }
-            ]
-        })
-        .to_string();
-
-        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let reg_addr = reg_listener.local_addr().unwrap();
-        let expected_host = reg_addr.to_string();
-        let host_pk = pen.host_pk;
-        let refetch_hits = Arc::new(AtomicUsize::new(0));
-        let refetch_hits_srv = Arc::clone(&refetch_hits);
-        let reg_cancel = CancellationToken::new();
-        let reg_c = reg_cancel.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let acc = tokio::select! {
-                    biased;
-                    _ = reg_c.cancelled() => break,
-                    r = reg_listener.accept() => r,
-                };
-                let Ok((tcp, _)) = acc else {
-                    break;
-                };
-                let gap_sse = gap_sse.clone();
-                let catchup_entries_json = catchup_entries_json.clone();
-                let expected_host = expected_host.clone();
-                let hits = Arc::clone(&refetch_hits_srv);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let gap_sse = gap_sse.clone();
-                        let catchup_entries_json = catchup_entries_json.clone();
-                        let expected_host = expected_host.clone();
-                        let hits = Arc::clone(&hits);
-                        async move {
-                            if req.method() == Method::GET && req.uri().path().ends_with("/watch") {
-                                verify_7line_auth(&req, &host_pk, &expected_host);
-                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header(header::CONTENT_TYPE, "text/event-stream")
-                                        .body(Full::new(Bytes::from(gap_sse)))
-                                        .unwrap(),
-                                );
-                            }
-                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
-                            {
-                                verify_7line_auth(&req, &host_pk, &expected_host);
-                                hits.fetch_add(1, Ordering::SeqCst);
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header(header::CONTENT_TYPE, "application/json")
-                                    .body(Full::new(Bytes::from(catchup_entries_json)))
-                                    .unwrap());
-                            }
-                            Ok(Response::builder()
-                                .status(StatusCode::NO_CONTENT)
-                                .body(Full::new(Bytes::new()))
-                                .unwrap())
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(tcp), svc)
-                        .await;
-                });
-            }
-        });
-
-        let watch_cancel = CancellationToken::new();
-        let watch_handle = spawn_registry_watch_loop(
-            Arc::clone(&acl),
-            RegistryWatchConfig {
-                registry_url: Url::parse(&format!("http://{reg_addr}")).unwrap(),
-                initial_backoff_ms: 100,
-                max_backoff_ms: 500,
-                allow_insecure_http: true,
-            },
-            reqwest::Client::new(),
-            watch_cancel.clone(),
-        );
-
-        tokio::time::timeout(Duration::from_secs(3), root_guard.token().cancelled())
-            .await
-            .expect("silent SSE seq gap MUST trigger refetch and evict kicked device");
-        assert!(refetch_hits.load(Ordering::SeqCst) >= 1);
-        assert_eq!(acl.head_seq().await, later_add.body.seq);
-
-        watch_cancel.cancel();
-        reg_cancel.cancel();
-        let _ = watch_handle.await;
-    }
 }
 
 #[tokio::test]
@@ -3792,12 +2770,7 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
     let app_fqdn = format!("grafana--mypen.{PEN_APEX}");
     let (up_addr, seen_headers, up_cancel) = spawn_echo_http_upstream(Vec::new(), None).await;
 
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
     let proxy = HttpProxyServer::new(
@@ -3810,7 +2783,6 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
     proxy
         .register_share(&ShareConfig {
             fqdn: app_fqdn.clone(),
-            scope: ShareScope::RootPen,
             target: UpstreamTarget::Http {
                 url: loopback_http_url(up_addr),
             },
@@ -3865,48 +2837,18 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
     use hogman_hostd::acl::MAX_CONCURRENT_REVOCATION_PUSHES;
 
     let mut pen = TestPen::new();
-    let host_cfg = HostdConfig {
-        group_id: pen.group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(pen.state.genesis_hash()),
-        pinned_pk_owner: Some(pen.owner_sk.public_key()),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: vec![ShareConfig {
-            fqdn: "app--pen.pens.example".to_owned(),
-            scope: ShareScope::RootPen,
-            target: UpstreamTarget::Http {
-                url: Url::parse("http://127.0.0.1:18080").unwrap(),
-            },
-            direct_only: false,
-        }],
-        max_streams_per_peer: 32,
-        max_requests_per_share: 32,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
-    let hostd = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
-        .await
-        .unwrap();
+    let mut host_cfg = pen.hostd_config();
+    host_cfg.shares = vec![web_share("app--pen.pens.example", "http://127.0.0.1:18080")];
+    host_cfg.max_streams_per_peer = 32;
+    host_cfg.max_requests_per_share = 32;
+    let (hostd, _host_ep) = start_embedded_for_test(
+        host_cfg,
+        &pen.host_sk,
+        pen.state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .unwrap();
     let host_addr = hostd.local_addr();
     let host_cancel = CancellationToken::new();
     let host_run = Arc::clone(&hostd);
@@ -3941,14 +2883,7 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
     let mut rogue_conns = Vec::new();
     for _ in 0..32 {
         let rogue_sk = Ed25519SecretKey::generate().unwrap();
-        let mut rogue_cfg =
-            PenEndpointConfig::new(*pen.group_id.as_bytes(), *rogue_sk.as_bytes(), Vec::new());
-        rogue_cfg.allow_relay_disabled = true;
-        rogue_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-        rogue_cfg.ca_mode = CaRootMode::Embedded {
-            extra_roots: Vec::new(),
-        };
-        let ep = ManagedPenEndpoint::bind(rogue_cfg).await.unwrap();
+        let ep = bind_loopback_endpoint(pen.group_id, &rogue_sk).await;
         if let Ok(conn) = ep.connect(host_addr.clone(), ALPN_REVOCATION_PUSH).await {
             rogue_conns.push(conn);
         }
@@ -3964,17 +2899,7 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
     );
 
     // Legitimate Owner pushes a real RevokeDevice over ALPN_REVOCATION_PUSH and gets a verified Ack!
-    let mut owner_cfg = PenEndpointConfig::new(
-        *pen.group_id.as_bytes(),
-        *pen.owner_sk.as_bytes(),
-        Vec::new(),
-    );
-    owner_cfg.allow_relay_disabled = true;
-    owner_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
-    owner_cfg.ca_mode = CaRootMode::Embedded {
-        extra_roots: Vec::new(),
-    };
-    let owner_ep = ManagedPenEndpoint::bind(owner_cfg).await.unwrap();
+    let owner_ep = bind_loopback_endpoint(pen.group_id, &pen.owner_sk).await;
     let owner_conn = owner_ep
         .connect(host_addr, ALPN_REVOCATION_PUSH)
         .await
@@ -4011,53 +2936,18 @@ async fn hostd_start_refuses_personal_non_server_unknown_and_revoked_keys_fail_c
     use hogman_hostd::HostdError;
 
     let mut pen = TestPen::new();
-    let group_id = pen.group_id;
-    let genesis_hash = pen.state.genesis_hash();
-    let owner_pk = pen.owner_sk.public_key();
-
-    let make_cfg = |sk: &Ed25519SecretKey| HostdConfig {
-        group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(genesis_hash),
-        pinned_pk_owner: Some(owner_pk),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
 
     // 1. Personal (non-server, is_host=false) enrolled device MUST fail closed!
     assert!(pen.state.active_devices().contains_key(&pen.peer_pk));
     assert!(!pen.state.is_host_active(&pen.peer_pk));
-    let personal_err = HostdServer::start(
-        make_cfg(&pen.peer_sk),
+    let personal_err = start_embedded_for_test(
+        pen.hostd_config(),
+        &pen.peer_sk,
         pen.state.clone(),
         ShareCertResolver::new(),
     )
     .await
-    .expect_err("HostdServer::start MUST refuse personal (is_host=false) device key");
+    .expect_err("HostdServer::start_embedded MUST refuse personal (is_host=false) device key");
     assert!(
         matches!(personal_err, HostdError::Forbidden(_)),
         "expected Forbidden error for personal device, got: {personal_err}"
@@ -4070,40 +2960,36 @@ async fn hostd_start_refuses_personal_non_server_unknown_and_revoked_keys_fail_c
 
     // 2. Unenrolled unknown device key MUST fail closed!
     let unknown_sk = Ed25519SecretKey::generate().unwrap();
-    let unknown_err = HostdServer::start(
-        make_cfg(&unknown_sk),
+    let unknown_err = start_embedded_for_test(
+        pen.hostd_config(),
+        &unknown_sk,
         pen.state.clone(),
         ShareCertResolver::new(),
     )
     .await
-    .expect_err("HostdServer::start MUST refuse unknown unenrolled device key");
+    .expect_err("HostdServer::start_embedded MUST refuse unknown unenrolled device key");
     assert!(matches!(unknown_err, HostdError::Forbidden(_)));
 
     // 3. Previously active server key that was revoked MUST fail closed!
     let host2_sk = Ed25519SecretKey::generate().unwrap();
-    let add_host2 = pen.sign_add_device(&host2_sk, true);
-    pen.state.apply_entry(add_host2, None).unwrap();
+    let _add_host2 = pen.add_device_with_key(&host2_sk, true);
     assert!(pen.state.is_host_active(&host2_sk.public_key()));
     let _revoke_host2 = pen.sign_root_kick(host2_sk.public_key());
     assert!(!pen.state.is_host_active(&host2_sk.public_key()));
 
-    let revoked_err = HostdServer::start(
-        make_cfg(&host2_sk),
+    let revoked_err = start_embedded_for_test(
+        pen.hostd_config(),
+        &host2_sk,
         pen.state.clone(),
         ShareCertResolver::new(),
     )
     .await
-    .expect_err("HostdServer::start MUST refuse revoked server key");
+    .expect_err("HostdServer::start_embedded MUST refuse revoked server key");
     assert!(matches!(revoked_err, HostdError::Forbidden(_)));
 }
 
 #[tokio::test]
 async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_clear_certs() {
-    use std::collections::BTreeSet;
-
-    use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
-    use hogman_hostd::acl::AclScope;
-
     let mut pen = TestPen::new();
     let ca = TestCa::new();
     let fqdn1 = format!("app1--mypen.{PEN_APEX}");
@@ -4112,45 +2998,8 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     // Enroll a second active server host2 at seq = head_seq + 1.
     let host2_sk = Ed25519SecretKey::generate().unwrap();
     let host2_pk = host2_sk.public_key();
-    let add_host2 = pen.sign_add_device(&host2_sk, true);
-    pen.state.apply_entry(add_host2, None).unwrap();
+    let _add_host2 = pen.add_device_with_key(&host2_sk, true);
     assert!(pen.state.is_host_active(&host2_pk));
-
-    let group_id = pen.group_id;
-    let genesis_hash = pen.state.genesis_hash();
-    let owner_pk = pen.owner_sk.public_key();
-    let make_cfg = |sk: &Ed25519SecretKey| HostdConfig {
-        group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(genesis_hash),
-        pinned_pk_owner: Some(owner_pk),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
 
     // --- Case A: Forward-only RotateOwner revokes host2 explicitly ---
     let resolver2 = ShareCertResolver::new();
@@ -4158,8 +3007,9 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     resolver2.insert_cert(&fqdn2, ca.issue_single_san(&fqdn2));
     assert_eq!(resolver2.len(), 2);
 
-    let hostd2 = HostdServer::start(
-        make_cfg(&host2_sk),
+    let (hostd2, ep2) = start_embedded_for_test(
+        pen.hostd_config(),
+        &host2_sk,
         pen.state.clone(),
         Arc::clone(&resolver2),
     )
@@ -4167,7 +3017,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     .expect("active server host2 must start cleanly");
     let session_guard2 = hostd2
         .acl()
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await
         .expect("authorized peer session before RotateOwner");
     let cancel2 = CancellationToken::new();
@@ -4179,75 +3029,13 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let owner2_sk = Ed25519SecretKey::generate().unwrap();
-    let rec_secrets = pen.rec_bundle.phrase.derive_secrets();
-    let rec_sk = rec_secrets.sk_recovery();
-    let gmk2 = Gmk::generate().unwrap();
-    let next_gmk_epoch = pen.state.gmk_epoch() + 1;
-    let head_seq = pen.state.head_seq();
-    let rotate_seq = head_seq + 1;
-    let head_hash = pen.state.head_hash();
-    let rotate_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: pen.group_id,
-        seq: rotate_seq,
-        prev_hash: head_hash,
-        owner_epoch: 2,
-        recovery_epoch: pen.state.recovery_epoch(),
-        author: pen.rec_bundle.pk_recovery,
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
-            new_owner_epoch: 2,
-            pk_owner_new: owner2_sk.public_key(),
-            pk_owner_new_alg: SigAlg::Ed25519,
-            revoked_device_pubkeys: BTreeSet::from([host2_pk]),
-            gmk_epoch: next_gmk_epoch,
-            key_commit: compute_key_commit(&pen.group_id, 2, next_gmk_epoch, &gmk2),
-            recovery_wrap: wrap_gmk(
-                &gmk2,
-                &pen.rec_bundle.ek_recovery,
-                &pen.group_id,
-                2,
-                next_gmk_epoch,
-                &pen.rec_bundle.pk_recovery,
-            )
-            .unwrap(),
-            directory: encrypt_directory(
-                &gmk2,
-                &pen.group_id,
-                2,
-                next_gmk_epoch,
-                rotate_seq,
-                &owner2_sk.public_key(),
-                &DirectorySnapshot::default(),
-            )
-            .unwrap(),
-            ns1_rotate_sig: sign_acme_owner_rotate(
-                rec_sk,
-                &pen.group_id,
-                2,
-                &owner2_sk.public_key(),
-            ),
-            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
-                rec_sk,
-                pen.group_id,
-                2,
-                1,
-                head_seq,
-                *head_hash.as_bytes(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64
-                    - 60,
-            )
-            .unwrap(),
-            owner_ek_hash: None,
-        })),
-    }
-    .sign(rec_sk)
-    .unwrap();
+    let (rotate_entry, _new_gmk) = pen.fx.build_rotate_owner_at(
+        pen.state.head_seq(),
+        pen.state.head_hash(),
+        owner2_sk.public_key(),
+        BTreeSet::from([host2_pk]),
+        None,
+    );
 
     let outcome = hostd2
         .acl()
@@ -4273,14 +3061,16 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
         .expect("HostdServer::run must stop listeners cleanly after RotateOwner rollback")
         .unwrap()
         .unwrap();
+    ep2.shutdown().await;
 
     // --- Case B: Live RevokeDevice against running host1 clears certs and shuts down ---
     let resolver1 = ShareCertResolver::new();
     resolver1.insert_cert(&fqdn1, ca.issue_single_san(&fqdn1));
     assert!(resolver1.has_cert(&fqdn1));
 
-    let hostd1 = HostdServer::start(
-        make_cfg(&pen.host_sk),
+    let (hostd1, ep1) = start_embedded_for_test(
+        pen.hostd_config(),
+        &pen.host_sk,
         pen.state.clone(),
         Arc::clone(&resolver1),
     )
@@ -4310,24 +3100,20 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
         .expect("HostdServer::run must exit cleanly when host1 is revoked")
         .unwrap()
         .unwrap();
+    ep1.shutdown().await;
 }
 
 #[tokio::test]
 async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts() {
-    use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
+    use hogman_acme::AcmeStorage;
 
     let mut pen = TestPen::new();
     let ca = TestCa::new();
     let fqdn1 = format!("diskcert1--mypen.{PEN_APEX}");
     let fqdn2 = format!("diskcert2--mypen.{PEN_APEX}");
 
-    let mut rnd = [0u8; 6];
-    rustls::crypto::aws_lc_rs::default_provider()
-        .secure_random
-        .fill(&mut rnd)
-        .unwrap();
-    let tmp_dir = std::env::temp_dir().join(format!("hogman-h2-disk-certs-{}", hex::encode(rnd)));
-    let acme_dir = tmp_dir.join("acme-storage");
+    let tmp_dir = TempStateDir::new("h2-disk");
+    let acme_dir = tmp_dir.child("acme-storage");
     let storage = AcmeStorage::open(&acme_dir).unwrap();
 
     // Populate disk certs under certs/, retry.json, and CA account files (account-le.json + accounts/).
@@ -4336,30 +3122,17 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
         .unwrap()
         .as_secs() as i64;
     for fqdn in [&fqdn1, &fqdn2] {
-        let cert = StoredCertificate {
-            cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
-            key_pem: concat!(
+        let cert = make_stored_cert(
+            fqdn,
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
+            concat!(
                 "-----BEGIN ",
                 "PRIVATE KEY-----\nMIIB\n-----END ",
                 "PRIVATE KEY-----\n"
             )
             .to_owned(),
-            meta: CertMetadata {
-                fqdn: fqdn.clone(),
-                provider: AcmeProvider::LetsEncrypt,
-                ca_directory_url: "https://acme.example/directory".to_owned(),
-                account_id: "acct-1".to_owned(),
-                ari_cert_id: None,
-                not_before_unix: now_unix - 3600,
-                not_after_unix: now_unix + 86_400 * 60,
-                issued_at_unix: now_unix - 3600,
-                ari_next_check_unix: None,
-                ari_window_start_unix: None,
-                ari_window_end_unix: None,
-                ari_selected_renew_unix: None,
-                ari_explanation_url: None,
-            },
-        };
+            now_unix,
+        );
         storage.save_cert(&cert).unwrap();
         let _ = storage.record_failure(fqdn, "transient", None);
     }
@@ -4380,42 +3153,13 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
 
     // Configure acme_storage_dir WITHOUT an active config.acme worker: HostdServer::run
     // MUST STILL synchronously clear all disk certs on live revocation/demotion!
-    let cfg = HostdConfig {
-        group_id: pen.group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(pen.state.genesis_hash()),
-        pinned_pk_owner: Some(pen.owner_sk.public_key()),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: Some(acme_dir.clone()),
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
-    };
+    let mut cfg = pen.hostd_config();
+    cfg.acme_storage_dir = Some(acme_dir.clone());
 
-    let hostd = HostdServer::start(cfg, pen.state.clone(), Arc::clone(&resolver))
-        .await
-        .expect("start hostd");
+    let (hostd, ep) =
+        start_embedded_for_test(cfg, &pen.host_sk, pen.state.clone(), Arc::clone(&resolver))
+            .await
+            .expect("start hostd");
     let cancel = CancellationToken::new();
     let run_task = {
         let srv = Arc::clone(&hostd);
@@ -4462,15 +3206,14 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
         "H2: CA account keys MUST remain intact after clearing share certs"
     );
 
-    let _ = fs::remove_dir_all(&tmp_dir);
+    ep.shutdown().await;
 }
 
 #[tokio::test]
 async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_without_revoke_grant()
 {
-    use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
-    use hogman_dag::{GrantId, IssueCertGrantOp, SetDeviceHostOp, sign_acme_root_grant};
-    use hogman_hostd::acl::AclScope;
+    use hogman_acme::AcmeStorage;
+    use hogman_dag::SetDeviceHostOp;
 
     let mut pen = TestPen::new();
     let ca = TestCa::new();
@@ -4480,60 +3223,25 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let grant_id = GrantId([0xD1; 16]);
-    let exp = now_unix + 86_400;
-    let issue_grant = pen.sign_owner_op(
-        None,
-        LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id,
-            host_pubkey: pen.host_pk,
-            expires_at_unix: exp,
-            ns1_grant_sig: sign_acme_root_grant(
-                &pen.owner_sk,
-                &pen.group_id,
-                pen.state.owner_epoch(),
-                &grant_id,
-                &pen.host_pk,
-                exp,
-            ),
-        }),
-    );
-    pen.state.apply_entry(issue_grant, None).unwrap();
+    pen.fx
+        .issue_grant_with_id(pen.host_pk, GrantId([0xD1; 16]), now_unix + 86_400);
+    pen.state = pen.fx.state.clone();
 
-    let mut rnd = [0u8; 6];
-    rustls::crypto::aws_lc_rs::default_provider()
-        .secure_random
-        .fill(&mut rnd)
-        .unwrap();
-    let tmp_dir =
-        std::env::temp_dir().join(format!("hogman-v022-set-device-host-{}", hex::encode(rnd)));
-    let acme_dir = tmp_dir.join("acme-storage");
+    let tmp_dir = TempStateDir::new("v022-dem");
+    let acme_dir = tmp_dir.child("acme-storage");
     let storage = AcmeStorage::open(&acme_dir).unwrap();
     storage
-        .save_cert(&StoredCertificate {
-            cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
-            key_pem: concat!(
+        .save_cert(&make_stored_cert(
+            &fqdn,
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_owned(),
+            concat!(
                 "-----BEGIN ",
                 "PRIVATE KEY-----\nMIIB\n-----END ",
                 "PRIVATE KEY-----\n"
             )
             .to_owned(),
-            meta: CertMetadata {
-                fqdn: fqdn.clone(),
-                provider: AcmeProvider::LetsEncrypt,
-                ca_directory_url: "https://acme.example/directory".to_owned(),
-                account_id: "acct-1".to_owned(),
-                ari_cert_id: None,
-                not_before_unix: now_unix - 3600,
-                not_after_unix: now_unix + 86_400 * 60,
-                issued_at_unix: now_unix - 3600,
-                ari_next_check_unix: None,
-                ari_window_start_unix: None,
-                ari_window_end_unix: None,
-                ari_selected_renew_unix: None,
-                ari_explanation_url: None,
-            },
-        })
+            now_unix,
+        ))
         .unwrap();
     assert!(storage.load_cert(&fqdn).unwrap().is_some());
 
@@ -4541,49 +3249,23 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
     resolver.insert_cert(&fqdn, ca.issue_single_san(&fqdn));
     assert_eq!(resolver.len(), 1);
 
-    let group_id = pen.group_id;
-    let host_sk_hex = hex::encode(pen.host_sk.as_bytes());
-    let genesis_hash = pen.state.genesis_hash();
-    let owner_pk = pen.owner_sk.public_key();
-    let make_cfg = || HostdConfig {
-        group_id,
-        pen_apex: PEN_APEX.to_owned(),
-        host_secret_key_hex: host_sk_hex.clone(),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(genesis_hash),
-        pinned_pk_owner: Some(owner_pk),
-        min_owner_epoch: 1,
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: false,
-        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
-        acme_storage_dir: Some(acme_dir.clone()),
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 10_000,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        config_path: None,
+    let make_cfg = |pen: &TestPen| {
+        let mut cfg = pen.hostd_config();
+        cfg.acme_storage_dir = Some(acme_dir.clone());
+        cfg
     };
 
-    let hostd = HostdServer::start(make_cfg(), pen.state.clone(), Arc::clone(&resolver))
-        .await
-        .expect("start hostd");
+    let (hostd, ep) = start_embedded_for_test(
+        make_cfg(&pen),
+        &pen.host_sk,
+        pen.state.clone(),
+        Arc::clone(&resolver),
+    )
+    .await
+    .expect("start hostd");
     let session_guard = hostd
         .acl()
-        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .register_and_authorize(pen.peer_pk)
         .await
         .expect("authorized peer session before SetDeviceHost(false)");
 
@@ -4596,14 +3278,13 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Apply ONLY SetDeviceHost(host_pk, false) — NO separate RevokeGrant or RevokeDevice!
-    let disable_host = pen.sign_owner_op(
+    let disable_host = pen.apply_owner_op(
         None,
         LogOp::SetDeviceHost(SetDeviceHostOp {
             device_pubkey: pen.host_pk,
             is_host: false,
         }),
     );
-    pen.state.apply_entry(disable_host.clone(), None).unwrap();
 
     let outcome = hostd
         .acl()
@@ -4626,15 +3307,22 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
     );
 
     // Restarting HostdServer with the demoted (is_host=false) device must fail closed!
-    let restart_err = HostdServer::start(make_cfg(), pen.state.clone(), ShareCertResolver::new())
-        .await
-        .expect_err("HostdServer::start must refuse device disabled via SetDeviceHost(false)");
+    let restart_err = start_embedded_for_test(
+        make_cfg(&pen),
+        &pen.host_sk,
+        pen.state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .expect_err(
+        "HostdServer::start_embedded must refuse device disabled via SetDeviceHost(false)",
+    );
     assert!(matches!(
         restart_err,
         hogman_hostd::HostdError::Forbidden(_)
     ));
 
-    let _ = fs::remove_dir_all(&tmp_dir);
+    ep.shutdown().await;
 }
 
 #[tokio::test]
@@ -4741,12 +3429,7 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
         }
     });
 
-    let acl = test_pinned_acl(
-        pen.state.clone(),
-        pen.host_pk,
-        Some(pen.host_sk.clone()),
-        None,
-    );
+    let acl = test_pinned_acl(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone()));
     let resolver = ShareCertResolver::new();
     resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
     resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
@@ -4762,7 +3445,6 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
         vec![
             ShareConfig {
                 fqdn: app_fqdn.clone(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(http_addr),
                 },
@@ -4770,7 +3452,6 @@ async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
             },
             ShareConfig {
                 fqdn: ws_fqdn.clone(),
-                scope: ShareScope::RootPen,
                 target: UpstreamTarget::Http {
                     url: loopback_http_url(ws_addr),
                 },

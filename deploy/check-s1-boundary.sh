@@ -14,6 +14,7 @@ match_forbidden_client_crate() {
     -e hogman-api-server \
     -e hogman-daemon \
     -e hogman-tui \
+    -e hogman-send \
     -e hogman-test-support
 }
 

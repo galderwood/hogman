@@ -1,7 +1,6 @@
 //! 1-command host share publishing (`hogman share <name> <target>`), `hogman unshare`,
 //! share listing with validated `cert_status.json` (`#4393`, `#4434`, `#4441`, `#4442`,
-//! `#4447`, `#4450`), share URL / static PAC, Owner directory catalog commands, and `hostd`
-//! configuration CLI handlers.
+//! `#4447`, `#4450`), share URL / static PAC, and Owner directory catalog commands.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -12,24 +11,22 @@ use anyhow::bail;
 use hogman_dag::HostShareKind;
 use hogman_dag::names::ShareLabel;
 
-use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
-    InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishHostdSharesOutcome,
-    PublishHostdSharesRequest, PublishShareTarget, ShareCertStatus, add_share, assign_share,
-    compute_retry_wait_minutes, default_acme_ns1_for_init_config, default_cert_status_path,
-    default_shares_file_path, init_hostd_config, list_effective_shares, list_shares,
-    load_cert_status_file_optional, parse_pen_target, poll_share_cert_status, publish_host_share,
-    publish_hostd_shares, remove_host_share, remove_share, resolve_pen, unix_now_secs,
+    PenTarget, PublishHostShareRequest, PublishShareTarget, ShareCertStatus, assign_share,
+    compute_retry_wait_minutes, default_cert_status_path, default_shares_file_path,
+    list_effective_shares, list_shares, load_cert_status_file_optional, parse_pen_target,
+    poll_share_cert_status, publish_host_share, remove_host_share, resolve_pen, unix_now_secs,
 };
-use crate::pac::{PacPenEntry, generate_static_pac};
+use std::sync::Arc;
+
 use crate::state::{
-    ClientStore, SessionDeviceKeychains, canonical_share_scope_key, open_device_keychains,
-    open_hot_keychain,
+    ClientStore, OwnerUnlockCache, canonical_share_scope_key, open_hot_keychain,
+    open_owner_vault_with_cache,
 };
 
 use super::args::ShareArgs;
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, HostdCommand, ShareCommand, note_implicit_pen};
+use super::{CliContext, ShareCommand, note_implicit_pen};
 
 /// Default maximum time `hogman share` waits for `hogman-hostd` to report `Ready` /
 /// `RateLimited` / `Error` in `cert_status.json` (`#4441`, `#4447`).
@@ -184,7 +181,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         args.direct_only,
     );
 
-    let mut out = publish_host_share(
+    let out = publish_host_share(
         &mut store,
         &keychain,
         PublishHostShareRequest {
@@ -193,7 +190,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             target,
             direct_only: args.direct_only,
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: args.offline,
             allow_insecure_http: ctx.allow_insecure_http,
@@ -208,19 +204,15 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         emit_ct_log_notice_once(&mut store, &out.group_id, &out.fqdn, ctx.json);
     }
 
-    // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): never write plaintext workstation
-    // `hostd.json` / `hostd.key` or install `ServiceKind::Hostd`. Ensure `hogman-daemon` is
-    // installed/started instead; its debounced `pens/*/shares.json` watcher picks up the share.
+    // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): ensure `hogman-daemon` is
+    // installed/started; its debounced `pens/*/shares.json` watcher picks up the share.
     super::service::maybe_auto_setup_daemon_on_share(ctx, args.offline);
 
     let daemon_running = crate::daemon::is_daemon_running(&ctx.state_dir);
-    if daemon_running && !out.hostd_signaled && out.hostd_pid.is_none() {
-        out.hostd_signal_note = Some(crate::ops::DAEMON_AUTO_RELOAD_NOTE.to_owned());
-    }
 
     // Web / Folder shares: strictly validate `0600` + `O_NOFOLLOW` + owner-UID `cert_status.json`.
     let cert_status_path = default_cert_status_path(&out.shares_file);
-    let waited = !args.offline && (out.hostd_signaled || daemon_running) && !args.no_wait;
+    let waited = !args.offline && daemon_running && !args.no_wait;
     let cert_status: Option<ShareCertStatus> = if waited {
         if !ctx.json {
             println!("Waiting for HTTPS certificate...");
@@ -253,9 +245,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
                 "shares_seq": out.shares_seq,
                 "gmk_epoch": out.gmk_epoch,
                 "registry_synced": out.registry_synced,
-                "hostd_signaled": out.hostd_signaled,
-                "hostd_pid": out.hostd_pid,
-                "hostd_signal_note": out.hostd_signal_note,
                 "cert_status": cert_status,
             }))?
         );
@@ -318,10 +307,10 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
                 "Share '{safe_name}' saved ({}).",
                 super::style::url(&format!("https://{safe_fqdn}/"), use_color)
             );
-            if (!daemon_running || ctx.verbose)
-                && let Some(ref note) = out.hostd_signal_note
-            {
-                println!("  Note: {}", sanitize_cli_display(note));
+            if !daemon_running {
+                println!(
+                    "  Note: hogman daemon is not running; start it with `hogman daemon` (or `hogman service start`) to serve this share."
+                );
             }
         }
     }
@@ -345,7 +334,6 @@ pub(super) async fn run_unshare(
         &pen_target,
         &name,
         None,
-        None,
         offline,
         ctx.allow_insecure_http,
     )
@@ -355,17 +343,13 @@ pub(super) async fn run_unshare(
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else if ctx.verbose {
         println!(
-            "Unshared '{}' ({}) from '{}' (shares_seq={}, registry_synced={}, hostd_signaled={}).",
+            "Unshared '{}' ({}) from '{}' (shares_seq={}, registry_synced={}).",
             sanitize_cli_display(&out.slug),
             sanitize_cli_display(&out.fqdn),
             sanitize_cli_display(&pen_target.display_target()),
             out.shares_seq,
             out.registry_synced,
-            out.hostd_signaled,
         );
-        if let Some(ref note) = out.hostd_signal_note {
-            println!("  Note: {}", sanitize_cli_display(note));
-        }
     } else {
         let offline_note = if out.registry_synced {
             ""
@@ -403,138 +387,6 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             }
             Ok(())
         }
-        ShareCommand::Pac {
-            pen,
-            port,
-            apex,
-            no_fail_closed,
-        } => {
-            crate::dev_guard::reject_prod_domain_in_dev_client("apex", &apex)?;
-            let entry = PacPenEntry::new(pen, apex, port)?;
-            let script = generate_static_pac(&[entry], !no_fail_closed)?;
-            print!("{script}");
-            Ok(())
-        }
-        ShareCommand::Add {
-            pen,
-            share,
-            host_pubkey,
-            display_name,
-            grant_id,
-            offline,
-        } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            if let Ok(rec) = resolve_pen(&store, &pen) {
-                let gid = rec.group_id;
-                let pw_source = super::owner_unlock::PasswordSource::from_cli(
-                    ctx.password_file.as_deref(),
-                    ctx.json,
-                );
-                super::owner_unlock::reconcile_and_unlock_pen_record(
-                    &mut store,
-                    &keychain,
-                    gid,
-                    true,
-                    &pw_source,
-                )?;
-            }
-            let out = add_share(
-                &mut store,
-                &keychain,
-                &pen,
-                &share,
-                &host_pubkey,
-                display_name,
-                grant_id,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if ctx.verbose {
-                println!(
-                    "Added share '{}' ({}) hosted by {} (dir_seq={}, registry_synced={}).",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.url),
-                    out.host_pubkey.to_hex(),
-                    out.dir_seq,
-                    out.registry_synced,
-                );
-            } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                println!(
-                    "Added share '{}' ({}) hosted by [{}]{offline_note}.",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.url),
-                    super::style::short_hex_fingerprint(&out.host_pubkey.to_hex()),
-                );
-            }
-            Ok(())
-        }
-        ShareCommand::Remove {
-            pen,
-            share,
-            offline,
-        } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            if let Ok(rec) = resolve_pen(&store, &pen) {
-                let gid = rec.group_id;
-                let pw_source = super::owner_unlock::PasswordSource::from_cli(
-                    ctx.password_file.as_deref(),
-                    ctx.json,
-                );
-                super::owner_unlock::reconcile_and_unlock_pen_record(
-                    &mut store,
-                    &keychain,
-                    gid,
-                    true,
-                    &pw_source,
-                )?;
-            }
-            let out = remove_share(
-                &mut store,
-                &keychain,
-                &pen,
-                &share,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if ctx.verbose {
-                println!(
-                    "Removed share '{}' ({}) from pen '{}' (dir_seq={}, registry_synced={}).",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.fqdn),
-                    sanitize_cli_display(&out.pen_slug),
-                    out.dir_seq,
-                    out.registry_synced,
-                );
-            } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                println!(
-                    "Removed share '{}' ({}) from pen '{}'{offline_note}.",
-                    sanitize_cli_display(&out.share_key),
-                    sanitize_cli_display(&out.fqdn),
-                    sanitize_cli_display(&out.pen_slug),
-                );
-            }
-            Ok(())
-        }
         ShareCommand::Assign {
             slug,
             device,
@@ -543,7 +395,9 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let hot = open_hot_keychain(&ctx.state_dir)?;
+            let owner =
+                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
@@ -554,7 +408,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 );
                 super::owner_unlock::reconcile_and_unlock_pen_record(
                     &mut store,
-                    &keychain,
+                    &owner,
                     gid,
                     true,
                     &pw_source,
@@ -562,7 +416,8 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             }
             let out = assign_share(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &resolved.pen,
                 &slug,
                 &device,
@@ -771,7 +626,6 @@ fn build_share_list_json_value(
             // shares and omit completely on remote shares.
             let direct_only: Option<bool> = if local_owned {
                 match r.kind {
-                    HostShareKind::Game => Some(true),
                     HostShareKind::Web | HostShareKind::Folder => Some(
                         state
                             .local_shares_direct_only
@@ -1034,7 +888,6 @@ pub(crate) fn format_share_list_line_with_direct_only(
     local_direct_only: bool,
 ) -> String {
     let status_tag = match kind {
-        HostShareKind::Game => Some("game (direct-only)".to_owned()),
         HostShareKind::Stream => Some("stream (ALPN_STREAM)".to_owned()),
         HostShareKind::Web | HostShareKind::Folder => {
             if let Some(cs) = cert_status {
@@ -1063,182 +916,6 @@ pub(crate) fn format_share_list_line_with_direct_only(
         sanitize_cli_display(url),
         sanitize_cli_display(display_name),
     )
-}
-
-pub(crate) fn format_publish_hostd_shares_output(
-    out: &PublishHostdSharesOutcome,
-    json: bool,
-    verbose: bool,
-) -> anyhow::Result<String> {
-    if json {
-        return Ok(serde_json::to_string_pretty(out)?);
-    }
-
-    let safe_pen = sanitize_cli_display(&out.pen_slug);
-    let offline_note = if out.registry_synced {
-        ""
-    } else {
-        " (offline)"
-    };
-    let host_label = if verbose {
-        format!("host_pubkey={}", out.host_pubkey.to_hex())
-    } else {
-        format!(
-            "host [{}]",
-            super::style::short_hex_fingerprint(&out.host_pubkey.to_hex())
-        )
-    };
-    let status_verb = if out.changed {
-        if out.shares.is_empty() {
-            "Published 0 shares (cleared)"
-        } else if out.shares.len() == 1 {
-            "Published 1 share"
-        } else {
-            "Published shares"
-        }
-    } else {
-        "Shares unchanged"
-    };
-    let count_suffix = if out.changed && out.shares.len() > 1 {
-        format!(" ({})", out.shares.len())
-    } else if !out.changed {
-        format!(" ({} share(s))", out.shares.len())
-    } else {
-        String::new()
-    };
-    let trailing = if out.shares.is_empty() { "." } else { ":" };
-    let mut lines = Vec::with_capacity(out.shares.len() + 1);
-    if verbose {
-        lines.push(format!(
-            "{status_verb}{count_suffix} for pen '{safe_pen}' ({host_label}, gmk_epoch={}, shares_seq={}, changed={}, registry_synced={}){trailing}",
-            out.gmk_epoch, out.shares_seq, out.changed, out.registry_synced,
-        ));
-    } else {
-        lines.push(format!(
-            "{status_verb}{count_suffix} for pen '{safe_pen}' ({host_label}, gmk_epoch={}, shares_seq={}){offline_note}{trailing}",
-            out.gmk_epoch, out.shares_seq,
-        ));
-    }
-
-    for share in &out.shares {
-        let kind_label = match share.kind {
-            HostShareKind::Web => "web".to_owned(),
-            HostShareKind::Folder => "folder".to_owned(),
-            HostShareKind::Game => match (share.game_proto, share.default_port) {
-                (Some(proto), Some(port)) => format!("game {}:{}", proto.as_str(), port),
-                (Some(proto), None) => format!("game {}", proto.as_str()),
-                _ => "game".to_owned(),
-            },
-            HostShareKind::Stream => "stream".to_owned(),
-        };
-        lines.push(format!(
-            "  {}  [{}]",
-            sanitize_cli_display(&share.fqdn),
-            sanitize_cli_display(&kind_label),
-        ));
-    }
-
-    Ok(lines.join("\n"))
-}
-
-pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Result<()> {
-    match action {
-        HostdCommand::InitConfig(args) => {
-            let super::HostdInitConfigArgs {
-                pen,
-                out,
-                key_out,
-                acme_ns1,
-                no_acme,
-                acme_dir,
-                acme_storage_dir,
-                acme_contact,
-                bind_addrs,
-                force,
-            } = *args;
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = open_device_keychains(&ctx.state_dir)?;
-            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
-            note_implicit_pen(ctx, &resolved);
-            let resolved_pen = resolved.pen;
-            let out_path = out.unwrap_or_else(|| ctx.state_dir.join("hostd.json"));
-            let key_out_path = key_out.unwrap_or_else(|| ctx.state_dir.join("hostd.key"));
-            let effective_acme_ns1 = match (acme_ns1, no_acme) {
-                (Some(explicit), _) => Some(explicit),
-                (None, true) => None,
-                (None, false) => {
-                    let rec = resolve_pen(&store, &resolved_pen)?;
-                    default_acme_ns1_for_init_config(&rec.registry_url, ctx.allow_insecure_http)
-                }
-            };
-            let res = init_hostd_config(
-                &mut store,
-                &keychain,
-                InitHostdConfigRequest {
-                    pen: resolved_pen,
-                    out_path,
-                    key_out_path,
-                    acme_ns1: effective_acme_ns1,
-                    acme_dir,
-                    acme_storage_dir,
-                    acme_contact,
-                    bind_addrs,
-                    allow_insecure_http: ctx.allow_insecure_http,
-                    force,
-                },
-            )?;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if ctx.verbose {
-                println!(
-                    "Wrote 0600 hostd config {} and 0600 key {} for pen '{}' (host_pubkey={}).",
-                    res.config_path.display(),
-                    res.key_path.display(),
-                    sanitize_cli_display(&res.pen_slug),
-                    res.host_pubkey.to_hex(),
-                );
-            } else {
-                println!(
-                    "Initialized hostd config for pen '{}' (host [{}]):",
-                    sanitize_cli_display(&res.pen_slug),
-                    super::style::short_hex_fingerprint(&res.host_pubkey.to_hex()),
-                );
-                println!("  Config: {} (0600)", res.config_path.display());
-                println!("  Key:    {} (0600)", res.key_path.display());
-            }
-            Ok(())
-        }
-        HostdCommand::PublishShares {
-            config,
-            pen,
-            key_file,
-            shares_file,
-            streams_file,
-            offline,
-        } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = open_hot_keychain(&ctx.state_dir)?;
-            let out = publish_hostd_shares(
-                &mut store,
-                &keychain,
-                PublishHostdSharesRequest {
-                    config_path: config,
-                    pen,
-                    key_file_override: key_file,
-                    shares_file_override: shares_file,
-                    streams_file_override: streams_file,
-                    offline,
-                    allow_insecure_http: ctx.allow_insecure_http,
-                },
-            )
-            .await?;
-
-            let rendered = format_publish_hostd_shares_output(&out, ctx.json, ctx.verbose)?;
-            println!("{rendered}");
-            Ok(())
-        }
-    }
 }
 
 #[cfg(test)]

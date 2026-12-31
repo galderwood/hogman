@@ -1,7 +1,6 @@
-//! Integration tests for `hogman-hostd` local `0600` `O_NOFOLLOW` `shares_file`,
-//! `hostd.pid` lifecycle, strict target validation on startup & reload, and live
-//! `SIGHUP` / `reload_shares()` hot-reloading of Web, Folder, and Game shares
-//! (`#4393`, `#4395`, `#4402`, `#4420`).
+//! Integration tests for embedded `hogman-hostd` local `0600` `O_NOFOLLOW` `shares_file`,
+//! strict target validation on startup & live `reload_shares()`, and atomic
+//! `update_pen_admission()` hot-reloading (`#4393`, `#4395`, `#4402`, `#4420`).
 
 
 use std::fs;
@@ -16,15 +15,14 @@ use hogman_dag::{
     GenesisOp, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg,
     compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
 };
-use hogman_hostd::HostdServer;
 use hogman_hostd::config::{
     HostdConfig, LocalAllowedPeers, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
-    LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES, pid_lock_path, read_pid_file,
-    write_strict_owner_file,
+    LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES, write_strict_owner_file,
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::UpstreamPolicy;
+use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
+use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::TokioIo;
@@ -192,16 +190,12 @@ fn make_test_pen() -> (
 fn make_hostd_config(
     group_id: hogman_dag::GroupId,
     owner_sk: &Ed25519SecretKey,
-    host_sk: &Ed25519SecretKey,
     state: &AuthorityState,
     shares_file: Option<PathBuf>,
-    pid_file: Option<PathBuf>,
 ) -> HostdConfig {
     HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -209,26 +203,54 @@ fn make_hostd_config(
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file,
-        streams_file: None,
-        pid_file,
         cert_status_file: None,
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
-        config_path: None,
     }
+}
+
+async fn start_embedded_for_test(
+    cfg: HostdConfig,
+    host_sk: &Ed25519SecretKey,
+    state: AuthorityState,
+    cert_resolver: Arc<ShareCertResolver>,
+) -> (Arc<HostdServer>, Arc<ManagedPenEndpoint>) {
+    let mut ep_cfg = PenEndpointConfig::new(
+        *cfg.group_id.as_bytes(),
+        *host_sk.as_bytes(),
+        cfg.allowed_relay_urls.clone(),
+    );
+    ep_cfg.allow_relay_disabled = cfg.allow_relay_disabled;
+    ep_cfg.allow_insecure_http = cfg.allow_insecure_http;
+    ep_cfg.bind_addrs = cfg.bind_addrs.clone();
+    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+    let dial_guard = hogman_hostd::ssrf::DialGuard::new();
+    for addr in endpoint
+        .bound_sockets()
+        .into_iter()
+        .chain(cfg.bind_addrs.iter().copied())
+        .chain(endpoint.local_addr().direct_addrs)
+    {
+        dial_guard.add_forbidden_port(addr.port());
+    }
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*host_sk.as_bytes()),
+    );
+    opts.dial_guard = dial_guard;
+    let server = HostdServer::start_embedded(cfg, state, cert_resolver, opts)
+        .await
+        .expect("start_embedded");
+    (server, endpoint)
 }
 
 async fn spawn_static_http_upstream(body: &'static str) -> (SocketAddr, CancellationToken) {
@@ -308,91 +330,6 @@ async fn send_https_get(
 }
 
 #[tokio::test]
-async fn hostd_missing_shares_file_starts_cleanly_writes_pid_file_and_cleans_up_on_shutdown() {
-    let tmp = TempTestDir::new("missing-file");
-    let shares_path = tmp.0.join("shares.json");
-    let pid_path = tmp.0.join("hostd.pid");
-    let lock_path = pid_lock_path(&pid_path);
-    assert!(!shares_path.exists());
-
-    let (group_id, owner_sk, host_sk, state) = make_test_pen();
-    let cfg = make_hostd_config(
-        group_id,
-        &owner_sk,
-        &host_sk,
-        &state,
-        Some(shares_path.clone()),
-        None, // defaults to <shares_file_dir>/hostd.pid
-    );
-
-    let hostd = HostdServer::start(cfg, state, ShareCertResolver::new())
-        .await
-        .expect("hostd must start cleanly with 0 shares when shares_file does not exist yet");
-
-    assert!(hostd.active_shares().is_empty());
-    assert_eq!(hostd.http_proxy().route_count(), 0);
-    assert_eq!(hostd.game_host().share_count(), 0);
-    assert_eq!(hostd.pid_file_path().as_deref(), Some(pid_path.as_path()));
-    assert_eq!(
-        read_pid_file(&pid_path).expect("0600 hostd.pid must be written on start"),
-        std::process::id()
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::symlink_metadata(&pid_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(mode, 0o600);
-        let lock_mode = fs::symlink_metadata(&lock_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(lock_mode, 0o600);
-        let probe = fs::File::open(&lock_path).expect("open hostd.pid.lock");
-        assert!(
-            matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
-            "live HostdServer MUST hold exclusive flock on hostd.pid.lock"
-        );
-    }
-
-    let cancel = CancellationToken::new();
-    let run_task = {
-        let srv = Arc::clone(&hostd);
-        let c = cancel.clone();
-        tokio::spawn(async move { srv.run(c).await })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    cancel.cancel();
-    run_task.await.unwrap().unwrap();
-
-    assert!(
-        !pid_path.exists(),
-        "hostd.pid must be removed cleanly on shutdown"
-    );
-    assert!(
-        lock_path.exists(),
-        "hostd.pid.lock 0-byte 0600 inode must be preserved on shutdown to prevent POSIX flock inode-swap races"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let lock_meta = fs::symlink_metadata(&lock_path).unwrap();
-        assert_eq!(lock_meta.len(), 0);
-        assert_eq!(lock_meta.permissions().mode() & 0o7777, 0o600);
-        let probe = fs::File::open(&lock_path).expect("open preserved hostd.pid.lock");
-        probe
-            .try_lock()
-            .expect("hostd.pid.lock must be unlocked on shutdown");
-        probe.unlock().unwrap();
-    }
-}
-
-#[tokio::test]
 async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_on_invalid_edit() {
     let tmp = TempTestDir::new("direct-reload");
     let state_dir = tmp.0.join("hostd-state");
@@ -409,16 +346,15 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let fqdn1 = "app1--mypen.pens.example";
     let fqdn2 = "app2--mypen.pens.example";
     let fqdn_folder = "files--mypen.pens.example";
-    let fqdn_game = "mcsrv--mypen.pens.example";
 
     // Start with 1 Web share (`app1`) and empty `streams.json` v2.
     let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
     file.upsert_share(LocalShareSpec::web("app1", format!("http://{up1_addr}")));
     file.save_to_file(&shares_path).unwrap();
 
-    let mut streams_file = LocalStreamsFile::empty();
-    streams_file.pen_slug = Some("mypen".to_owned());
+    let streams_file = LocalStreamsFile::empty();
     streams_file.save_to_file(&streams_path).unwrap();
+    let mut streams_file = streams_file;
 
     let (group_id, owner_sk, host_sk, state) = make_test_pen();
     let host_pk = host_sk.public_key();
@@ -428,18 +364,9 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     cert_resolver.insert_cert(fqdn2, ca.issue_single_san(fqdn2));
     cert_resolver.insert_cert(fqdn_folder, ca.issue_single_san(fqdn_folder));
 
-    let mut cfg = make_hostd_config(
-        group_id,
-        &owner_sk,
-        &host_sk,
-        &state,
-        Some(shares_path.clone()),
-        Some(state_dir.join("custom.pid")),
-    );
-    cfg.streams_file = Some(streams_path.clone());
-    let hostd = HostdServer::start(cfg, state, Arc::clone(&cert_resolver))
-        .await
-        .expect("start hostd with initial share");
+    let cfg = make_hostd_config(group_id, &owner_sk, &state, Some(shares_path.clone()));
+    let (hostd, host_ep) =
+        start_embedded_for_test(cfg, &host_sk, state, Arc::clone(&cert_resolver)).await;
 
     // 1. Verify initial live routing: app1 -> 200, app2 -> 404.
     let (st1, body1) = send_https_get(&hostd, &ca, host_pk, fqdn1, "/").await;
@@ -447,9 +374,9 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert_eq!(body1, "from-share-one");
     let (st2_before, _) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
     assert_eq!(st2_before, StatusCode::NOT_FOUND);
-    assert!(!hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_none());
 
-    // 2. Add app2 (Web) and files (Folder) to shares.json v2, and mcsrv (tcp_udp) to streams.json v2!
+    // 2. Add app2 (Web) and files (Folder) to shares.json v2, and mcsrv (tcp_udp) via reload_streams!
     file.upsert_share(LocalShareSpec::web("app2", format!("http://{up2_addr}")));
     file.upsert_share(LocalShareSpec::folder("files", &folder_dir));
     file.save_to_file(&shares_path).unwrap();
@@ -466,10 +393,13 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
         .await
         .expect("valid reload_shares must succeed");
     assert_eq!(new_count, 3);
+    let stream_specs = LocalStreamsFile::load_from_file(&streams_path)
+        .unwrap()
+        .to_stream_service_specs(hostd.dial_guard())
+        .expect("valid streams.json");
     hostd
-        .reload_streams_from_file()
-        .await
-        .expect("valid reload_streams_from_file must succeed");
+        .reload_streams(stream_specs)
+        .expect("valid reload_streams must succeed");
 
     let (st1, body1) = send_https_get(&hostd, &ca, host_pk, fqdn1, "/").await;
     assert_eq!(st1, StatusCode::OK);
@@ -480,7 +410,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let (st_dir, body_dir) = send_https_get(&hostd, &ca, host_pk, fqdn_folder, "/hello.txt").await;
     assert_eq!(st_dir, StatusCode::OK);
     assert_eq!(body_dir, "folder-payload-v1");
-    assert!(hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_some());
 
     // 3. Invalid edits MUST fail closed WITHOUT dropping any of the existing live shares/listeners!
     let self_port = *hostd
@@ -550,7 +480,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
             "symlinked folder target must fail closed on reload"
         );
 
-        // 3g. Folder target overlapping hostd's own shares/PID state dir or dot-prefixed dir MUST fail closed!
+        // 3g. Folder target overlapping hostd's own shares state dir MUST fail closed!
         let mut bad_state_share = LocalSharesFile::empty(Some("mypen".to_owned()));
         bad_state_share.upsert_share(LocalShareSpec::folder("steal", &state_dir));
         bad_state_share.save_to_file(&shares_path).unwrap();
@@ -568,23 +498,23 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let (st2_after, body2_after) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
     assert_eq!(st2_after, StatusCode::OK);
     assert_eq!(body2_after, "from-share-two");
-    assert!(hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_some());
 
-    // 4. Remove app1 from shares.json and mcsrv from streams.json -> routes & cert unloaded!
+    // 4. Remove app1 from shares.json and mcsrv from stream_registry -> routes & cert unloaded!
     assert!(file.remove_share("app1"));
     file.save_to_file(&shares_path).unwrap();
     assert_eq!(hostd.reload_shares().await.unwrap(), 2);
 
     assert!(streams_file.remove_stream("mcsrv"));
     streams_file.save_to_file(&streams_path).unwrap();
-    hostd.reload_streams_from_file().await.unwrap();
+    hostd.reload_streams(Vec::new()).unwrap();
 
     assert!(!hostd.http_proxy().has_route(fqdn1));
     assert!(
         !cert_resolver.has_cert(fqdn1),
         "removed share cert must be unloaded from ShareCertResolver"
     );
-    assert!(!hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_none());
     assert!(hostd.http_proxy().has_route(fqdn2));
     assert!(hostd.http_proxy().has_route(fqdn_folder));
 
@@ -592,146 +522,21 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert_eq!(st2_final, StatusCode::OK);
     assert_eq!(body2_final, "from-share-two");
 
+    host_ep.shutdown().await;
     up1_cancel.cancel();
     up2_cancel.cancel();
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn hostd_live_sighup_reloads_shares_from_pid_file_and_serves_new_share_live() {
-    let tmp = TempTestDir::new("live-sighup");
-    let shares_path = tmp.0.join("shares.json");
-    let pid_path = tmp.0.join("hostd.pid");
-
-    let (up1_addr, up1_cancel) = spawn_static_http_upstream("sighup-one").await;
-    let (up2_addr, up2_cancel) = spawn_static_http_upstream("sighup-two").await;
-
-    let fqdn1 = "one--mypen.pens.example";
-    let fqdn2 = "two--mypen.pens.example";
-
-    let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
-    file.upsert_share(LocalShareSpec::web("one", format!("http://{up1_addr}")));
-    file.save_to_file(&shares_path).unwrap();
-
-    let (group_id, owner_sk, host_sk, state) = make_test_pen();
-    let host_pk = host_sk.public_key();
-    let ca = TestCa::new();
-    let cert_resolver = ShareCertResolver::new();
-    cert_resolver.insert_cert(fqdn1, ca.issue_single_san(fqdn1));
-    cert_resolver.insert_cert(fqdn2, ca.issue_single_san(fqdn2));
-
-    let cfg = make_hostd_config(
-        group_id,
-        &owner_sk,
-        &host_sk,
-        &state,
-        Some(shares_path.clone()),
-        None,
-    );
-    let hostd = HostdServer::start(cfg, state, Arc::clone(&cert_resolver))
-        .await
-        .expect("start hostd");
-
-    let cancel = CancellationToken::new();
-    let run_task = {
-        let srv = Arc::clone(&hostd);
-        let c = cancel.clone();
-        tokio::spawn(async move { srv.run(c).await })
-    };
-
-    // Initial state: one -> 200, two -> 404.
-    let (st1, body1) = send_https_get(&hostd, &ca, host_pk, fqdn1, "/").await;
-    assert_eq!(st1, StatusCode::OK);
-    assert_eq!(body1, "sighup-one");
-    let (st2_before, _) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
-    assert_eq!(st2_before, StatusCode::NOT_FOUND);
-
-    // Verify live HostdServer holds `<pid_path>.lock` before delivering SIGHUP.
-    let lock_path = pid_lock_path(&pid_path);
-    let probe = fs::File::open(&lock_path).expect("open live hostd.pid.lock");
-    assert!(
-        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
-        "live HostdServer must hold exclusive flock on hostd.pid.lock prior to SIGHUP"
-    );
-    drop(probe);
-
-    // Write 2nd share into shares.json and deliver real SIGHUP to PID from hostd.pid.
-    file.upsert_share(LocalShareSpec::web("two", format!("http://{up2_addr}")));
-    file.save_to_file(&shares_path).unwrap();
-    let pid = read_pid_file(&pid_path).expect("read hostd.pid");
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-HUP", &pid.to_string()])
-        .status()
-        .expect("send SIGHUP");
-    assert!(status.success());
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !hostd.http_proxy().has_route(fqdn2) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("SIGHUP must reload share table live");
-
-    let (st2_after, body2_after) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
-    assert_eq!(st2_after, StatusCode::OK);
-    assert_eq!(body2_after, "sighup-two");
-
-    // Invalid edit + SIGHUP must NOT drop existing valid shares!
-    let mut bad = LocalSharesFile::empty(Some("mypen".to_owned()));
-    bad.upsert_share(LocalShareSpec::web("bad", "http://example.com:8080"));
-    bad.save_to_file(&shares_path).unwrap();
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-HUP", &pid.to_string()])
-        .status()
-        .expect("send SIGHUP for invalid edit");
-    assert!(status.success());
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let (st1_kept, body1_kept) = send_https_get(&hostd, &ca, host_pk, fqdn1, "/").await;
-    assert_eq!(st1_kept, StatusCode::OK);
-    assert_eq!(body1_kept, "sighup-one");
-    let (st2_kept, body2_kept) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
-    assert_eq!(st2_kept, StatusCode::OK);
-    assert_eq!(body2_kept, "sighup-two");
-
-    cancel.cancel();
-    run_task.await.unwrap().unwrap();
-    assert!(!pid_path.exists());
-    assert!(
-        lock_path.exists(),
-        "hostd.pid.lock inode must be preserved across shutdown to prevent POSIX flock inode-swap races"
-    );
-    let post_meta = fs::symlink_metadata(&lock_path).unwrap();
-    assert_eq!(post_meta.len(), 0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(post_meta.permissions().mode() & 0o777, 0o600);
-    }
-    let post_probe = fs::File::open(&lock_path).expect("open preserved hostd.pid.lock");
-    post_probe
-        .try_lock()
-        .expect("preserved hostd.pid.lock must be unlocked after HostdServer shutdown");
-    post_probe.unlock().unwrap();
-    up1_cancel.cancel();
-    up2_cancel.cancel();
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_binding_live() {
+async fn c5_stale_pen_slug_binding_starts_cleanly_and_updates_new_epoch_binding_live() {
     use hogman_dag::{
         RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
         sign_genesis_freshness_attestation, sign_pen_slug_binding,
     };
     use std::collections::BTreeSet;
 
-    let tmp = TempTestDir::new("c5-sighup-binding");
+    let tmp = TempTestDir::new("c5-embedded-binding");
     let shares_path = tmp.0.join("shares.json");
-    let pid_path = tmp.0.join("hostd.pid");
-    let cfg_path = tmp.0.join("hostd.json");
-    let key_path = tmp.0.join("hostd.key");
 
     let (up_addr, up_cancel) = spawn_static_http_upstream("c5-share-live").await;
     let fqdn = "app--mypen.pens.example";
@@ -864,49 +669,15 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
     state.apply_entry(rot_entry, None).unwrap();
     let binding_ep2 = sign_pen_slug_binding(&owner2_sk, group_id, 2, "mypen").unwrap();
 
-    // Write 0600 hostd.key and hostd.json carrying the STALE epoch-1 pen_slug_binding.
-    write_strict_owner_file(
-        &key_path,
-        format!("{}\n", hex::encode(host_sk.as_bytes())).as_bytes(),
-        4096,
-    )
-    .unwrap();
-    let genesis_hash_hex = state.genesis_hash().to_hex();
-    let write_cfg_json = |binding: Option<&hogman_dag::PenSlugBinding>| {
-        let json = serde_json::json!({
-            "group_id": group_id.to_hex(),
-            "pen_apex": TEST_APEX,
-            "host_secret_key_file": key_path,
-            "pinned_genesis_hash": genesis_hash_hex,
-            "pinned_pk_owner": owner1_pk.to_hex(),
-            "min_owner_epoch": 1,
-            "allowed_relay_urls": [],
-            "allow_relay_disabled": true,
-            "allow_insecure_http": false,
-            "bind_addrs": ["127.0.0.1:0"],
-            "pen_slug_binding": binding,
-            "shares": [],
-            "shares_file": shares_path,
-            "pid_file": pid_path,
-        });
-        write_strict_owner_file(
-            &cfg_path,
-            serde_json::to_vec_pretty(&json).unwrap().as_slice(),
-            1024 * 1024,
-        )
-        .unwrap();
-    };
-    write_cfg_json(Some(&binding_ep1));
-
-    // 1. HostdServer::start MUST succeed with stale epoch-1 binding, dropping it to None
+    // 1. HostdServer::start_embedded MUST succeed with stale epoch-1 binding, dropping it to None
     //    while keeping shares online!
-    let loaded_cfg = HostdConfig::load_from_file(&cfg_path).expect("load hostd.json");
+    let mut cfg = make_hostd_config(group_id, &owner1_sk, &state, Some(shares_path.clone()));
+    cfg.pen_slug_binding = Some(binding_ep1);
     let ca = TestCa::new();
     let cert_resolver = ShareCertResolver::new();
     cert_resolver.insert_cert(fqdn, ca.issue_single_san(fqdn));
-    let hostd = HostdServer::start(loaded_cfg, state, Arc::clone(&cert_resolver))
-        .await
-        .expect("hostd MUST start cleanly with stale epoch-1 pen_slug_binding");
+    let (hostd, host_ep) =
+        start_embedded_for_test(cfg, &host_sk, state, Arc::clone(&cert_resolver)).await;
     assert_eq!(
         hostd.active_pen_slug_binding(),
         None,
@@ -923,64 +694,41 @@ async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_b
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, "c5-share-live");
 
-    // 2. Write fresh epoch-2 binding into hostd.json and send real SIGHUP -> reloads live!
-    write_cfg_json(Some(&binding_ep2));
-    let pid = read_pid_file(&pid_path).expect("read hostd.pid");
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-HUP", &pid.to_string()])
-        .status()
-        .expect("send SIGHUP");
-    assert!(status.success());
+    // 2. Push fresh epoch-2 binding via update_pen_admission -> activates live!
+    hostd
+        .update_pen_admission(Some(binding_ep2.clone()), None)
+        .await
+        .expect("update_pen_admission with epoch-2 binding must succeed");
+    assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_ep2));
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd.active_pen_slug_binding().as_ref() != Some(&binding_ep2) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("SIGHUP MUST reload updated epoch-2 pen_slug_binding live");
-
-    // 3. Forged binding in hostd.json on SIGHUP MUST fail closed without clearing valid binding!
+    // 3. Forged binding MUST fail closed without clearing valid binding!
     let attacker_sk = Ed25519SecretKey::generate().unwrap();
     let forged_ep2 = sign_pen_slug_binding(&attacker_sk, group_id, 2, "mypen").unwrap();
-    write_cfg_json(Some(&forged_ep2));
     assert!(
-        hostd.reload_pen_admission().await.is_err(),
-        "forged pen_slug_binding MUST fail closed on reload"
+        hostd.update_pen_admission(Some(forged_ep2), None).await.is_err(),
+        "forged pen_slug_binding MUST fail closed on update_pen_admission"
     );
     assert_eq!(
         hostd.active_pen_slug_binding().as_ref(),
         Some(&binding_ep2),
-        "forged reload MUST preserve previously active valid epoch-2 binding"
+        "forged update MUST preserve previously active valid epoch-2 binding"
     );
 
     cancel.cancel();
     run_task.await.unwrap().unwrap();
+    host_ep.shutdown().await;
     up_cancel.cancel();
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and_rejects_mismatched_pairs()
+async fn l1_update_pen_admission_reloads_binding_and_voucher_atomically_and_rejects_mismatched_pairs()
  {
     use hogman_dag::{SignupAdmissionVoucher, sign_pen_slug_binding};
 
-    let tmp = TempTestDir::new("l1-sighup-admission-pair");
+    let tmp = TempTestDir::new("l1-embedded-admission-pair");
     let shares_path = tmp.0.join("shares.json");
-    let pid_path = tmp.0.join("hostd.pid");
-    let cfg_path = tmp.0.join("hostd.json");
-    let key_path = tmp.0.join("hostd.key");
 
     let (group_id, owner_sk, host_sk, state) = make_test_pen();
-    let owner_pk = owner_sk.public_key();
-    let genesis_hash_hex = state.genesis_hash().to_hex();
-
-    write_strict_owner_file(
-        &key_path,
-        format!("{}\n", hex::encode(host_sk.as_bytes())).as_bytes(),
-        4096,
-    )
-    .unwrap();
 
     let binding_a = sign_pen_slug_binding(&owner_sk, group_id, 1, "penone").unwrap();
     let voucher_a = SignupAdmissionVoucher {
@@ -1005,39 +753,10 @@ async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and
         signature_hex: "bb".repeat(64),
     };
 
-    let write_cfg_json = |binding: Option<&hogman_dag::PenSlugBinding>,
-                          voucher: Option<&SignupAdmissionVoucher>| {
-        let json = serde_json::json!({
-            "group_id": group_id.to_hex(),
-            "pen_apex": TEST_APEX,
-            "host_secret_key_file": key_path,
-            "pinned_genesis_hash": genesis_hash_hex,
-            "pinned_pk_owner": owner_pk.to_hex(),
-            "min_owner_epoch": 1,
-            "allowed_relay_urls": [],
-            "allow_relay_disabled": true,
-            "allow_insecure_http": false,
-            "bind_addrs": ["127.0.0.1:0"],
-            "pen_slug_binding": binding,
-            "admission_voucher": voucher,
-            "shares": [],
-            "shares_file": shares_path,
-            "pid_file": pid_path,
-        });
-        write_strict_owner_file(
-            &cfg_path,
-            serde_json::to_vec_pretty(&json).unwrap().as_slice(),
-            1024 * 1024,
-        )
-        .unwrap();
-    };
-
-    // 1. Start hostd with no pen_slug_binding and no admission_voucher.
-    write_cfg_json(None, None);
-    let loaded_cfg = HostdConfig::load_from_file(&cfg_path).expect("load initial hostd.json");
-    let hostd = HostdServer::start(loaded_cfg, state, ShareCertResolver::new())
-        .await
-        .expect("start hostd");
+    // 1. Start embedded hostd with no pen_slug_binding and no admission_voucher.
+    let cfg = make_hostd_config(group_id, &owner_sk, &state, Some(shares_path));
+    let (hostd, host_ep) =
+        start_embedded_for_test(cfg, &host_sk, state, ShareCertResolver::new()).await;
     assert_eq!(hostd.active_pen_slug_binding(), None);
     assert_eq!(hostd.active_admission_voucher(), None);
 
@@ -1049,31 +768,21 @@ async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // 2. Write valid matching (binding_a, voucher_a) and send real SIGHUP -> BOTH reload atomically!
-    write_cfg_json(Some(&binding_a), Some(&voucher_a));
-    let pid = read_pid_file(&pid_path).expect("read hostd.pid");
-    assert!(
-        std::process::Command::new("/bin/kill")
-            .args(["-HUP", &pid.to_string()])
-            .status()
-            .expect("send SIGHUP")
-            .success()
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd.active_pen_slug_binding().as_ref() != Some(&binding_a)
-            || hostd.active_admission_voucher().as_ref() != Some(&voucher_a)
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("SIGHUP MUST reload both pen_slug_binding and admission_voucher atomically");
+    // 2. Push valid matching (binding_a, voucher_a) -> BOTH activate atomically!
+    hostd
+        .update_pen_admission(Some(binding_a.clone()), Some(voucher_a.clone()))
+        .await
+        .expect("valid matching (binding_a, voucher_a) must succeed");
+    assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
+    assert_eq!(hostd.active_admission_voucher().as_ref(), Some(&voucher_a));
 
     // 3a. Mismatched pen_slug between binding_b ("pentwo") and voucher_a ("penone") MUST fail closed
     //     WITHOUT mutating EITHER live pen_slug_binding OR live admission_voucher!
-    write_cfg_json(Some(&binding_b), Some(&voucher_a));
     assert!(
-        hostd.reload_pen_admission().await.is_err(),
+        hostd
+            .update_pen_admission(Some(binding_b.clone()), Some(voucher_a.clone()))
+            .await
+            .is_err(),
         "mismatched (pen_slug_binding, admission_voucher) pair MUST fail closed"
     );
     assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
@@ -1083,9 +792,11 @@ async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and
     //     WITHOUT mutating live state!
     let mut bad_voucher = voucher_b.clone();
     bad_voucher.version = "v99".to_owned();
-    write_cfg_json(Some(&binding_b), Some(&bad_voucher));
     assert!(
-        hostd.reload_pen_admission().await.is_err(),
+        hostd
+            .update_pen_admission(Some(binding_b.clone()), Some(bad_voucher))
+            .await
+            .is_err(),
         "structurally invalid admission_voucher MUST fail closed"
     );
     assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
@@ -1094,9 +805,11 @@ async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and
     // 3c. Voucher with wrong group_id paired with valid binding_b MUST fail closed!
     let mut wrong_gid_voucher = voucher_b.clone();
     wrong_gid_voucher.group_id = "ff".repeat(32);
-    write_cfg_json(Some(&binding_b), Some(&wrong_gid_voucher));
     assert!(
-        hostd.reload_pen_admission().await.is_err(),
+        hostd
+            .update_pen_admission(Some(binding_b.clone()), Some(wrong_gid_voucher))
+            .await
+            .is_err(),
         "admission_voucher with mismatched group_id MUST fail closed"
     );
     assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
@@ -1105,33 +818,25 @@ async fn l1_sighup_reloads_pen_slug_binding_and_admission_voucher_atomically_and
     // 3d. Forged pen_slug_binding paired with valid voucher_b MUST fail closed WITHOUT swapping voucher_b!
     let attacker_sk = Ed25519SecretKey::generate().unwrap();
     let forged_binding_b = sign_pen_slug_binding(&attacker_sk, group_id, 1, "pentwo").unwrap();
-    write_cfg_json(Some(&forged_binding_b), Some(&voucher_b));
     assert!(
-        hostd.reload_pen_admission().await.is_err(),
+        hostd
+            .update_pen_admission(Some(forged_binding_b), Some(voucher_b.clone()))
+            .await
+            .is_err(),
         "forged pen_slug_binding paired with valid voucher MUST fail closed atomically"
     );
     assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_a));
     assert_eq!(hostd.active_admission_voucher().as_ref(), Some(&voucher_a));
 
-    // 4. Write valid matching (binding_b, voucher_b) and send SIGHUP -> BOTH swap atomically!
-    write_cfg_json(Some(&binding_b), Some(&voucher_b));
-    assert!(
-        std::process::Command::new("/bin/kill")
-            .args(["-HUP", &pid.to_string()])
-            .status()
-            .expect("send second SIGHUP")
-            .success()
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd.active_pen_slug_binding().as_ref() != Some(&binding_b)
-            || hostd.active_admission_voucher().as_ref() != Some(&voucher_b)
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("SIGHUP MUST atomically swap updated matching (binding_b, voucher_b) pair");
+    // 4. Push valid matching (binding_b, voucher_b) -> BOTH swap atomically!
+    hostd
+        .update_pen_admission(Some(binding_b.clone()), Some(voucher_b.clone()))
+        .await
+        .expect("valid matching (binding_b, voucher_b) must swap atomically");
+    assert_eq!(hostd.active_pen_slug_binding().as_ref(), Some(&binding_b));
+    assert_eq!(hostd.active_admission_voucher().as_ref(), Some(&voucher_b));
 
     cancel.cancel();
     run_task.await.unwrap().unwrap();
+    host_ep.shutdown().await;
 }

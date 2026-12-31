@@ -17,7 +17,7 @@
 //! - Zero `\x1b` bytes are ever written into Ratatui `Buffer` cells.
 //! - Post-draw OSC 8 hyperlinks are emitted ONLY for validated Web/Folder `https://<fqdn>` URLs
 //!   when un-truncated, visible in the viewport, and `state.modal.is_none()` — NEVER for
-//!   `HostShareKind::Game`.
+//!   `HostShareKind::Stream`.
 //! - 6-digit SAS verification codes are strictly hidden in passive list & detail views (`B1`) and
 //!   rendered ONLY inside [`super::state::ModalState::ApproveKnock`].
 //! - `NO_COLOR` (`Theme::monochrome()`) emits zero `Color::Rgb` values.
@@ -207,20 +207,6 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &T
         .map_or(0, |slug| state.pending_count_for_pen(slug));
     if pending_count > 0 {
         right_spans.push((format!("[{pending_count} PENDING]"), theme.warn()));
-    }
-
-    if let Some(slug) = state.active_pen.as_deref() {
-        let active_xfrs = state.active_transfers_for_pen(slug);
-        if active_xfrs.len() == 1 {
-            right_spans.push((format!("[XFR {}%]", active_xfrs[0].percent()), theme.ok()));
-        } else if active_xfrs.len() > 1 {
-            let sum: u64 = active_xfrs.iter().map(|x| u64::from(x.percent())).sum();
-            let avg = (sum / active_xfrs.len() as u64).min(100);
-            right_spans.push((
-                format!("[{} XFR {}%]", active_xfrs.len(), avg),
-                theme.ok(),
-            ));
-        }
     }
 
     if state.any_unread_shout() {
@@ -580,6 +566,28 @@ pub(super) fn status_style(status: &str, theme: &Theme) -> Style {
     }
 }
 
+/// Formats the CLI `hogman connect` command for a stream/listener share (appending `--peer`
+/// when multiple hosts advertise the same stream slug in `pen`).
+pub(crate) fn format_stream_connect_cmd(
+    pen: &crate::daemon::AdminPenView,
+    share: &crate::daemon::AdminShareView,
+) -> String {
+    let multi_host = pen
+        .shares
+        .iter()
+        .filter(|s| s.kind == hogman_dag::HostShareKind::Stream && s.share_slug == share.share_slug)
+        .count()
+        > 1;
+    if multi_host && !share.host_pubkey_hex.is_empty() {
+        format!(
+            "hogman connect --pen {} {} --peer {}",
+            pen.pen_slug, share.share_slug, share.host_pubkey_hex
+        )
+    } else {
+        format!("hogman connect --pen {} {}", pen.pen_slug, share.share_slug)
+    }
+}
+
 pub(crate) fn kv_line(
     label: &'static str,
     value: impl Into<String>,
@@ -614,14 +622,6 @@ pub(super) const fn time_display_width(time_format: Vt100TimeFormat) -> usize {
     match time_format {
         Vt100TimeFormat::H24 => 5, // "HH:MM"
         Vt100TimeFormat::H12 => 8, // "HH:MM AM"
-    }
-}
-
-/// Returns the fixed-width placeholder for missing timestamps under `time_format`.
-pub(super) const fn missing_time_placeholder(time_format: Vt100TimeFormat) -> &'static str {
-    match time_format {
-        Vt100TimeFormat::H24 => "--:--",
-        Vt100TimeFormat::H12 => "--:-- --",
     }
 }
 

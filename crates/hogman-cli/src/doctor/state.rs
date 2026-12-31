@@ -84,54 +84,19 @@ pub struct StateResetPlan {
 /// Verifies that `state_dir` is a real directory owned by the current user (not a symlink or
 /// Windows reparse point) before planning or executing a backup-and-reset.
 fn verify_reset_source_dir(state_dir: &Path) -> anyhow::Result<()> {
-    let meta = match std::fs::symlink_metadata(state_dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    match crate::state::verify_existing_owner_dir_nofollow(state_dir) {
+        Ok(()) => Ok(()),
+        Err(crate::CliError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             bail!(
                 "state directory '{}' does not exist; nothing to back up or reset",
                 state_dir.display()
             );
         }
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed inspecting state directory '{}'",
-                    state_dir.display()
-                )
-            });
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        bail!(
-            "refusing to back up or reset non-directory/symlink state path '{}'",
+        Err(err) => Err(anyhow::anyhow!(
+            "refusing to back up or reset state directory '{}': {err}",
             state_dir.display()
-        );
+        )),
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let expected_uid = crate::peer_uid::current_uid()
-            .map_err(|err| anyhow::anyhow!("failed determining current UID: {err}"))?;
-        if meta.uid() != expected_uid {
-            bail!(
-                "refusing to back up or reset state directory '{}' owned by UID {} (expected UID {expected_uid})",
-                state_dir.display(),
-                meta.uid()
-            );
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            bail!(
-                "refusing to back up or reset reparse-point state path '{}'",
-                state_dir.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Validates `state_dir` fail-closed and constructs a collision-resistant sibling backup path
@@ -277,7 +242,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                                                 .unwrap_or(false)
                                     });
                                 let safe_slug = crate::cli::sanitize_cli_display(&pen.pen_slug);
-                                for exp in crate::daemon::collect_expiring_cert_grants(
+                                for exp in crate::ops::collect_expiring_cert_grants(
                                     &state,
                                     pen,
                                     Some(state_dir),
@@ -297,7 +262,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                                     );
                                     if is_sealed_active_owner
                                         && exp.remaining_secs
-                                            < crate::daemon::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
+                                            < crate::ops::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
                                     {
                                         sealed_expiring_failures.push(item);
                                     } else {
@@ -391,7 +356,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
 
             if !sealed_expiring_failures.is_empty() {
                 let mut detail = format!(
-                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault; unattended renewal disabled): {}",
+                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault; owner unlock required): {}",
                     sealed_expiring_failures.join("; ")
                 );
                 if !expiring_warnings.is_empty() {
@@ -405,7 +370,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                     status: CheckStatus::Fail,
                     detail,
                     remediation: Some(
-                        "Password-sealed owner vaults cannot auto-renew CertGrants unattended. Run `hogman grant renew --pen <slug>` interactively to renew before expiry."
+                        "Host CertGrants are not renewed automatically, and this owner vault is password-sealed. Run `hogman grant renew --pen <slug>` interactively to unlock the vault and renew before expiry."
                             .to_string(),
                     ),
                 });
@@ -438,14 +403,13 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                         expiring_warnings.join("; ")
                     ),
                     remediation: Some(
-                        "Ensure `hogman daemon` is running on the owner device for auto-renewal, or run `hogman grant renew`."
+                        "Host CertGrants are not renewed automatically. Run `hogman grant renew` on the owner device before expiry."
                             .to_string(),
                     ),
                 });
             }
 
             check_share_certs(state_dir, &pens, now_unix, checks);
-            check_legacy_dials_files(state_dir, &pens, checks);
             check_layer1_identity_and_share_conflicts(&store, &pens, now_unix, checks);
             check_staged_recovery_keys(state_dir, &pens, checks);
             check_owner_key_custody(state_dir, &pens, checks);
@@ -898,7 +862,7 @@ fn check_layer1_identity_and_share_conflicts(
             name: "member_identity".to_string(),
             status: CheckStatus::Pass,
             detail: format!(
-                "pre-Phase-B directory format on {} (member_ids_active=false; run `hogman pen upgrade-format --pen <slug>` after updating peers to >= v0.2.14)",
+                "pre-Phase-B directory format on {} (member_ids_active=false)",
                 pre_phase_b_pens.join(", ")
             ),
             remediation: None,
@@ -915,40 +879,6 @@ fn check_layer1_identity_and_share_conflicts(
             ),
             remediation: Some(
                 "Pen owner can resolve collisions authoritatively with `hogman share assign <slug> --device <host> --pen <slug>`."
-                    .to_string(),
-            ),
-        });
-    }
-}
-
-/// Warns when a legacy `dials.json` exists alongside an absent `connects.json` (v0.2.15 migration).
-fn check_legacy_dials_files(
-    state_dir: &Path,
-    pens: &[crate::state::PenClientRecord],
-    checks: &mut Vec<DoctorCheck>,
-) {
-    let mut legacy_pens = Vec::new();
-    for pen in pens {
-        let pen_dir = state_dir.join("pens").join(pen.group_id.to_hex());
-        let legacy_dials = pen_dir.join("dials.json");
-        let connects_path = crate::daemon::default_connects_file_path(state_dir, &pen.group_id);
-        let has_legacy = std::fs::symlink_metadata(&legacy_dials).is_ok();
-        let has_connects = std::fs::symlink_metadata(&connects_path).is_ok();
-        if has_legacy && !has_connects {
-            legacy_pens.push(crate::cli::sanitize_cli_display(&pen.pen_slug));
-        }
-    }
-    if !legacy_pens.is_empty() {
-        legacy_pens.sort();
-        checks.push(DoctorCheck {
-            name: "legacy_dials_json".to_string(),
-            status: CheckStatus::Warn,
-            detail: format!(
-                "legacy dials.json found for pen(s): {}",
-                legacy_pens.join(", ")
-            ),
-            remediation: Some(
-                "Migrate [pens.<slug>.dials] -> [pens.<slug>.connects] in hogman.toml and run 'hogman apply' (then remove the obsolete dials.json)."
                     .to_string(),
             ),
         });

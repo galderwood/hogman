@@ -1,22 +1,10 @@
-//! Strict 5-byte half-close framing for Windows named-pipe `stream_dial` stdio sessions
-//! (`I-156`, v1.1).
+//! QUIC and stdio splice helpers built on top of [`hogman_client_core::win_pipe_frame`]
+//! (`I-156`, Wave 4B-1).
 //!
-//! Why this exists:
-//! - On Unix, `UnixStream` supports kernel half-close (`shutdown(SHUT_WR)`) and `is_write_closed()`.
-//! - On Windows, Win32 Named Pipes have no half-close primitive (`NamedPipe::{poll_shutdown}` is
-//!   a no-op `poll_flush`). Without explicit EOF framing, `echo hello | hogman dial echo` hangs
-//!   forever waiting for remote FIN and remote-FIN deadlocks waiting for console `stdin`.
-//! - Therefore, strictly on Windows named-pipe `stream_dial` Mode A (stdio), both sides of the
-//!   local `hogman.exe` named pipe wrap payload chunks in a minimal 5-byte frame:
-//!     - `0x01 || u32_be(len) || payload[len]` (`DATA`, strictly `1 <= len <= 65_536`)
-//!     - `0x02 || 0u32_be` (`WRITE_EOF`, strictly `len == 0`)
-//! - The decoder enforces a strict fail-closed state machine (`eof_seen: bool`) rejecting unknown
-//!   tags, zero/oversized `DATA`, non-zero `WRITE_EOF`, any `DATA` after `WRITE_EOF`, duplicate
-//!   `WRITE_EOF`, and truncated headers/payloads with `io::ErrorKind::InvalidData`, immediately
-//!   dropping the pipe.
-//!
-//! Compiled unconditionally on ALL platforms (Linux, macOS, Windows) with `#![forbid(unsafe_code)]`
-//! so cross-platform unit and property tests exercise every path everywhere.
+//! Core 5-byte `win_stdio_v1` framing (`DATA (0x01)` / `WRITE_EOF (0x02)`),
+//! [`WinStdioFrameDecoder`], and [`hogman_client_core::win_pipe_frame::FramedWinPipeIo`] live in
+//! `hogman-client-core::win_pipe_frame` so `hogman-daemon`, `hogman-cli`, and leaf crates share
+//! one single audited implementation.
 
 #![forbid(unsafe_code)]
 
@@ -28,218 +16,19 @@ use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-/// Frame kind byte for payload data (`1 <= len <= MAX_WIN_STDIO_FRAME_BYTES`).
-pub const FRAME_DATA: u8 = 0x01;
-
-/// Frame kind byte signaling write-side EOF (equivalent to `shutdown(SHUT_WR)`, `len == 0`).
-pub const FRAME_WRITE_EOF: u8 = 0x02;
-
-/// Fixed frame header size in bytes (`1-byte kind + 4-byte big-endian u32 length`).
-pub const FRAME_HEADER_LEN: usize = 5;
-
-/// Strict maximum payload size per `DATA` frame (`64 KiB`).
-pub const MAX_WIN_STDIO_FRAME_BYTES: usize = 65_536;
+#[cfg(test)]
+pub use hogman_client_core::win_pipe_frame::{
+    FRAME_DATA, FRAME_HEADER_LEN, FRAME_WRITE_EOF, MAX_WIN_STDIO_FRAME_BYTES,
+};
+pub use hogman_client_core::win_pipe_frame::{
+    WinStdioFrame, WinStdioFrameDecoder, is_pipe_eof_err, write_data_frame, write_eof_frame,
+};
 
 /// Buffer chunk size used when reading from stdio or QUIC before framing (`32 KiB <= 64 KiB`).
 const SPLICE_CHUNK_BYTES: usize = 32 * 1024;
 
 /// QUIC application stream reset code matching `stream_forward::STREAM_ABORT_CODE`.
 const STREAM_ABORT_CODE: u32 = 1;
-
-/// Decoded frame on the Windows named-pipe stdio half-close stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WinStdioFrame {
-    /// Non-empty payload bytes (`1..=MAX_WIN_STDIO_FRAME_BYTES`).
-    Data(Vec<u8>),
-    /// Explicit write-side EOF (`len == 0`).
-    WriteEof,
-}
-
-fn is_pipe_eof_err(err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-    ) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        // ERROR_BROKEN_PIPE (109) / ERROR_NO_DATA (232)
-        if matches!(err.raw_os_error(), Some(109 | 232)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Encodes and flushes a single `DATA` frame (`1 <= payload.len() <= MAX_WIN_STDIO_FRAME_BYTES`).
-pub async fn write_data_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    payload: &[u8],
-) -> io::Result<()> {
-    if payload.is_empty() || payload.len() > MAX_WIN_STDIO_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "DATA frame length {} out of bounds (expected 1..={MAX_WIN_STDIO_FRAME_BYTES})",
-                payload.len()
-            ),
-        ));
-    }
-    let len_be = (payload.len() as u32).to_be_bytes();
-    let hdr = [FRAME_DATA, len_be[0], len_be[1], len_be[2], len_be[3]];
-    writer.write_all(&hdr).await?;
-    writer.write_all(payload).await?;
-    writer.flush().await
-}
-
-/// Encodes and flushes a single `WRITE_EOF` frame (`0x02 || 0u32_be`).
-pub async fn write_eof_frame<W: AsyncWrite + Unpin>(writer: &mut W) -> io::Result<()> {
-    const EOF_FRAME: [u8; FRAME_HEADER_LEN] = [FRAME_WRITE_EOF, 0, 0, 0, 0];
-    writer.write_all(&EOF_FRAME).await?;
-    writer.flush().await
-}
-
-/// Strict fail-closed state-machine decoder for the 5-byte Windows stdio framing protocol.
-///
-/// Tracks `eof_seen` so any `DATA` frame, duplicate `WRITE_EOF`, unknown tag, or trailing bytes
-/// after `WRITE_EOF` immediately fail closed with [`io::ErrorKind::InvalidData`].
-#[derive(Debug, Default)]
-pub struct WinStdioFrameDecoder {
-    eof_seen: bool,
-}
-
-impl WinStdioFrameDecoder {
-    /// Creates a fresh decoder expecting `DATA` frames followed by at most one `WRITE_EOF`.
-    pub fn new() -> Self {
-        Self { eof_seen: false }
-    }
-
-    /// Returns `true` once a valid `WRITE_EOF` frame has been decoded.
-    #[cfg(test)]
-    pub const fn eof_seen(&self) -> bool {
-        self.eof_seen
-    }
-
-    /// Reads and strictly validates the next frame from `reader`.
-    ///
-    /// - Returns `Ok(None)` ONLY on clean transport EOF (`0` bytes read before header byte 0, or
-    ///   `BrokenPipe`/`ConnectionReset` at header byte 0).
-    /// - Returns `Err(io::ErrorKind::InvalidData)` on any protocol violation:
-    ///   1. Unknown frame kind (`!= 0x01 && != 0x02`).
-    ///   2. `DATA` with `len == 0` or `len > 65_536`.
-    ///   3. `WRITE_EOF` with `len != 0`.
-    ///   4. Any `DATA` frame after `WRITE_EOF`.
-    ///   5. A second `WRITE_EOF` frame after `WRITE_EOF`.
-    ///   6. Truncated 1..4-byte header or truncated `DATA` payload.
-    pub async fn read_next<R: AsyncRead + Unpin>(
-        &mut self,
-        reader: &mut R,
-    ) -> io::Result<Option<WinStdioFrame>> {
-        let mut hdr = [0u8; FRAME_HEADER_LEN];
-        let mut filled = 0usize;
-        while filled < FRAME_HEADER_LEN {
-            match reader.read(&mut hdr[filled..]).await {
-                Ok(0) => {
-                    if filled == 0 {
-                        return Ok(None);
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "truncated Windows stdio frame header ({filled}/{FRAME_HEADER_LEN} bytes)"
-                        ),
-                    ));
-                }
-                Ok(n) => filled += n,
-                Err(err) if is_pipe_eof_err(&err) => {
-                    if filled == 0 {
-                        return Ok(None);
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "truncated Windows stdio frame header before pipe close ({filled}/{FRAME_HEADER_LEN} bytes)"
-                        ),
-                    ));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        let tag = hdr[0];
-        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-
-        if self.eof_seen {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                match tag {
-                    FRAME_DATA => "protocol violation: DATA frame received after WRITE_EOF",
-                    FRAME_WRITE_EOF => "protocol violation: duplicate WRITE_EOF frame",
-                    _ => "protocol violation: unknown frame tag received after WRITE_EOF",
-                },
-            ));
-        }
-
-        match tag {
-            FRAME_DATA => {
-                if len == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "protocol violation: DATA frame length must be >= 1",
-                    ));
-                }
-                if len > MAX_WIN_STDIO_FRAME_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "protocol violation: DATA frame length {len} exceeds maximum {MAX_WIN_STDIO_FRAME_BYTES}"
-                        ),
-                    ));
-                }
-                let mut payload = vec![0u8; len];
-                let mut read_so_far = 0usize;
-                while read_so_far < len {
-                    match reader.read(&mut payload[read_so_far..]).await {
-                        Ok(0) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "truncated Windows stdio DATA frame payload ({read_so_far}/{len} bytes)"
-                                ),
-                            ));
-                        }
-                        Ok(n) => read_so_far += n,
-                        Err(err) if is_pipe_eof_err(&err) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "truncated Windows stdio DATA frame payload before pipe close ({read_so_far}/{len} bytes)"
-                                ),
-                            ));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                Ok(Some(WinStdioFrame::Data(payload)))
-            }
-            FRAME_WRITE_EOF => {
-                if len != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("protocol violation: WRITE_EOF frame must have length 0 (got {len})"),
-                    ));
-                }
-                self.eof_seen = true;
-                Ok(Some(WinStdioFrame::WriteEof))
-            }
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("protocol violation: unknown Windows stdio frame tag 0x{other:02x}"),
-            )),
-        }
-    }
-}
 
 struct ResetSendOnAbort {
     send: SendStream,
@@ -277,6 +66,9 @@ impl Drop for StopRecvOnAbort {
 ///   `quic_to_pipe` finishes.
 /// - Any malformed frame (`InvalidData`) cancels the splice immediately, resets/stops QUIC, and
 ///   drops both pipe halves immediately.
+/// - Returns `true` (`completed_cleanly`) iff `quic_to_pipe` reached clean `Ok(None)` EOF and
+///   wrote/flushed `WRITE_EOF`, `pipe_to_quic` finished without fatal error, and `cancel` did not
+///   fire.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn splice_quic_and_framed_pipe<PR, PW>(
     send: SendStream,
@@ -284,7 +76,8 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
     mut pipe_read: PR,
     mut pipe_write: PW,
     cancel: CancellationToken,
-) where
+) -> bool
+where
     PR: AsyncRead + Unpin + Send,
     PW: AsyncWrite + Unpin + Send,
 {
@@ -310,27 +103,30 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
                 biased;
                 _ = io_err_a.cancelled() => {
                     quic_done_tx.cancel();
-                    return;
+                    return false;
                 }
                 res = recv_guard.recv.read(&mut buf) => res,
             };
             match read_res {
                 Ok(None) => {
-                    let _ = write_eof_frame(&mut pipe_write).await;
+                    let eof_ok = write_eof_frame(&mut pipe_write).await.is_ok();
+                    if !eof_ok {
+                        io_err_a.cancel();
+                    }
                     quic_done_tx.cancel();
-                    return;
+                    return eof_ok;
                 }
                 Ok(Some(n)) => {
                     if write_data_frame(&mut pipe_write, &buf[..n]).await.is_err() {
                         io_err_a.cancel();
                         quic_done_tx.cancel();
-                        return;
+                        return false;
                     }
                 }
                 Err(_) => {
                     io_err_a.cancel();
                     quic_done_tx.cancel();
-                    return;
+                    return false;
                 }
             }
         }
@@ -342,19 +138,22 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
         let mut decoder = WinStdioFrameDecoder::new();
         let stopped = send_guard.send.stopped();
         tokio::pin!(stopped);
-        let mut send_closed = false;
+        let mut send_finished = false;
+        let mut send_drained = false;
 
         loop {
             let frame_res = tokio::select! {
                 biased;
                 _ = io_err_b.cancelled() => return,
-                _ = quic_done_rx.cancelled(), if send_closed => return,
-                stop_res = &mut stopped, if !send_closed => {
+                _ = quic_done_rx.cancelled(), if send_drained => return,
+                stop_res = &mut stopped, if !send_drained => {
                     match stop_res {
                         Ok(_) => {
-                            // Peer sent STOP_SENDING: stop forwarding client->QUIC without
-                            // cancelling quic_to_pipe so any pending remote response drains!
-                            send_closed = true;
+                            // Peer sent STOP_SENDING OR acknowledged all FIN bytes cleanly:
+                            // stop forwarding client->QUIC without cancelling quic_to_pipe so
+                            // any pending remote response drains!
+                            send_finished = true;
+                            send_drained = true;
                             continue;
                         }
                         Err(_) => {
@@ -368,14 +167,15 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
 
             match frame_res {
                 Ok(Some(WinStdioFrame::Data(payload))) => {
-                    if send_closed {
+                    if send_finished {
                         // Peer already sent STOP_SENDING; discard remaining client payload cleanly.
                         continue;
                     }
                     match send_guard.send.write_all(&payload).await {
                         Ok(()) => {}
                         Err(iroh::endpoint::WriteError::Stopped(_)) => {
-                            send_closed = true;
+                            send_finished = true;
+                            send_drained = true;
                         }
                         Err(_) => {
                             io_err_b.cancel();
@@ -384,23 +184,44 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
                     }
                 }
                 Ok(Some(WinStdioFrame::WriteEof)) => {
-                    if !send_closed {
-                        let _ = send_guard.send.finish();
-                        send_closed = true;
+                    if !send_finished {
+                        send_finished = true;
+                        if send_guard.send.finish().is_err() {
+                            send_drained = true;
+                        }
                     }
-                    // Keep selecting on `quic_done_rx` and `decoder.read_next`:
-                    // - Normal half-close: `quic_done_rx` fires once remote finishes stdout.
-                    // - Client abrupt close: `Ok(None)` cancels `io_err_b`.
+                    // Keep selecting on `stopped` (until peer ACKs FIN), `quic_done_rx`, and
+                    // `decoder.read_next`:
+                    // - Normal half-close: `stopped` resolves once peer ACKs FIN and `quic_done_rx`
+                    //   fires once remote finishes stdout.
+                    // - Client abrupt close: `Ok(None)` handles shutdown cleanly.
                     // - Malicious post-EOF frame: `Err(InvalidData)` cancels `io_err_b`!
                 }
                 Ok(None) => {
-                    if !send_closed {
-                        let _ = send_guard.send.finish();
+                    let had_explicit_eof = send_finished;
+                    if !had_explicit_eof && send_guard.send.finish().is_err() {
+                        send_drained = true;
                     }
-                    if !quic_done_rx.is_cancelled() {
-                        // Client dropped pipe before remote finished writing.
+                    if !had_explicit_eof && !quic_done_rx.is_cancelled() {
+                        // Client abruptly dropped pipe without sending WRITE_EOF before remote
+                        // finished writing.
                         io_err_b.cancel();
+                        return;
                     }
+                    if !send_drained {
+                        let stop_res = tokio::select! {
+                            biased;
+                            _ = io_err_b.cancelled() => Ok(None),
+                            res = &mut stopped => res,
+                        };
+                        if stop_res.is_err() {
+                            io_err_b.cancel();
+                        }
+                    }
+                    // When `had_explicit_eof` is true, return cleanly without cancelling
+                    // `quic_to_pipe` (matching Unix `local_to_quic` half-close semantics): our
+                    // finished SendStream is already ACKed, and any further remote bytes will
+                    // fail cleanly on `pipe_write` while a remote FIN closes cleanly.
                     return;
                 }
                 Err(_) => {
@@ -413,20 +234,21 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
     };
 
     {
-        let copy_both = async move {
-            tokio::join!(quic_to_pipe, pipe_to_quic);
-        };
+        let copy_both = async move { tokio::join!(quic_to_pipe, pipe_to_quic) };
         tokio::pin!(copy_both);
 
         let completed_cleanly = tokio::select! {
             biased;
             _ = cancel.cancelled() => false,
-            _ = &mut copy_both => !io_err_cancel.is_cancelled(),
+            (quic_eof, ()) = &mut copy_both => {
+                quic_eof && !io_err_cancel.is_cancelled() && !cancel.is_cancelled()
+            }
         };
 
         if !completed_cleanly {
             abort_flag.store(true, Ordering::Release);
         }
+        completed_cleanly
     }
 }
 
@@ -913,5 +735,133 @@ mod tests {
             .expect("expected io::Error");
         assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
         let _ = bad_srv.await;
+    }
+
+    #[tokio::test]
+    async fn win_framed_pipe_quic_slow_reader_graceful_drain_preserves_full_12mib_payload() {
+        use hogman_client_core::win_pipe_frame::FramedWinPipeIo;
+        use hogman_dag::ALPN_STREAM;
+        use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::stream::{
+            StreamBindAck, StreamBindPreamble, connect_stream_direct, exchange_stream_bind,
+            graceful_ephemeral_drain_and_close, spawn_stream_path_window_adjuster,
+        };
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        const PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
+        let payload: Vec<u8> = (0..PAYLOAD_BYTES)
+            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 8)) as u8)
+            .collect();
+        let expected_hash = blake3::hash(&payload);
+
+        hogman_net::ensure_crypto_provider();
+        let pen_id = [0x77u8; 32];
+        let mk_ep = |key_byte: u8, alpns: Vec<Vec<u8>>| async move {
+            let mut cfg = PenEndpointConfig::new(pen_id, [key_byte; 32], Vec::new());
+            cfg.allow_relay_disabled = true;
+            cfg.https_probes = false;
+            cfg.alpns = alpns;
+            cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+            ManagedPenEndpoint::bind(cfg).await.expect("bind loopback")
+        };
+
+        let srv_ep = mk_ep(0x81, vec![ALPN_STREAM.to_vec()]).await;
+        let cli_ep = mk_ep(0x82, Vec::new()).await;
+        let srv_addr = srv_ep.local_addr().to_iroh_addr().unwrap();
+
+        let srv_ep_bg = Arc::clone(&srv_ep);
+        let send_payload = payload.clone();
+        let srv_task = tokio::spawn(async move {
+            let inc = srv_ep_bg.endpoint().accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            let adj = spawn_stream_path_window_adjuster(conn.clone());
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let _ = StreamBindPreamble::read_from(&mut recv).await.unwrap();
+            StreamBindAck::ok().write_to(&mut send).await.unwrap();
+
+            let (client_pipe, daemon_pipe) = tokio::io::duplex(256 * 1024);
+            let (dp_read, dp_write) = tokio::io::split(daemon_pipe);
+            let mut client_io = FramedWinPipeIo::new(client_pipe);
+
+            let writer_task = tokio::spawn(async move {
+                client_io.write_all(&send_payload).await.unwrap();
+                client_io.flush().await.unwrap();
+                client_io.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                client_io.read_to_end(&mut eof).await.unwrap();
+                assert!(eof.is_empty());
+            });
+
+            let cancel = CancellationToken::new();
+            let clean = splice_quic_and_framed_pipe(send, recv, dp_read, dp_write, cancel.clone()).await;
+            assert!(clean, "sender framed-pipe splice must complete cleanly");
+            graceful_ephemeral_drain_and_close(&conn, clean, &cancel).await;
+            writer_task.await.unwrap();
+            adj.abort();
+        });
+
+        let (cli_conn, _guard) =
+            connect_stream_direct(cli_ep.endpoint(), srv_addr, Duration::from_secs(5))
+                .await
+                .unwrap();
+        let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("win-drain").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+
+        let (client_pipe, daemon_pipe) = tokio::io::duplex(256 * 1024);
+        let (dp_read, dp_write) = tokio::io::split(daemon_pipe);
+        let mut client_io = FramedWinPipeIo::new(client_pipe);
+
+        let cli_conn_bg = cli_conn.clone();
+        let daemon_splice_task = tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            let clean =
+                splice_quic_and_framed_pipe(send, recv, dp_read, dp_write, cancel.clone()).await;
+            assert!(clean, "receiver framed-pipe splice must complete cleanly");
+            graceful_ephemeral_drain_and_close(&cli_conn_bg, clean, &cancel).await;
+        });
+
+        // Slow receiver immediately sends WRITE_EOF (`stdin = DEVNULL`) and sleeps 2 ms per 64 KiB!
+        client_io.shutdown().await.unwrap();
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_byte_at = tokio::time::Instant::now();
+        loop {
+            let n = client_io.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n;
+            last_byte_at = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), daemon_splice_task)
+            .await
+            .expect("receiver daemon drain must exit promptly")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv_task)
+            .await
+            .expect("sender daemon drain must exit promptly")
+            .unwrap();
+
+        assert_eq!(total, PAYLOAD_BYTES);
+        assert_eq!(hasher.finalize(), expected_hash);
+        assert!(
+            last_byte_at.elapsed() < Duration::from_millis(500),
+            "framed-pipe graceful drain teardown stalled: {:?}",
+            last_byte_at.elapsed()
+        );
+
+        cli_ep.shutdown().await;
+        srv_ep.shutdown().await;
     }
 }

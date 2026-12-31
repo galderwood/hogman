@@ -1,6 +1,6 @@
 [package]
 name = "hogman-net"
-description = "Direct-first QUIC transport traits, per-pen iroh endpoint manager, corporate proxy forwarder, and direct-only game framer for Hogman V2"
+description = "Direct-first QUIC transport, per-pen iroh endpoint manager, and direct-only game framer for Hogman V2"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,7 @@ portmapper = ["iroh/portmapper"]
 
 [dependencies]
 arc-swap.workspace = true
+aws-lc-rs.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 ciborium.workspace = true
@@ -42,7 +43,6 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-unicode-normalization.workspace = true
 url.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true

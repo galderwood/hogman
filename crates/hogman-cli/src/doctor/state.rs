@@ -356,7 +356,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
 
             if !sealed_expiring_failures.is_empty() {
                 let mut detail = format!(
-                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault; unattended renewal disabled): {}",
+                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault; owner unlock required): {}",
                     sealed_expiring_failures.join("; ")
                 );
                 if !expiring_warnings.is_empty() {
@@ -370,7 +370,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                     status: CheckStatus::Fail,
                     detail,
                     remediation: Some(
-                        "Password-sealed owner vaults cannot auto-renew CertGrants unattended. Run `hogman grant renew --pen <slug>` interactively to renew before expiry."
+                        "Host CertGrants are not renewed automatically, and this owner vault is password-sealed. Run `hogman grant renew --pen <slug>` interactively to unlock the vault and renew before expiry."
                             .to_string(),
                     ),
                 });
@@ -403,7 +403,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                         expiring_warnings.join("; ")
                     ),
                     remediation: Some(
-                        "Ensure `hogman daemon` is running on the owner device for auto-renewal, or run `hogman grant renew`."
+                        "Host CertGrants are not renewed automatically. Run `hogman grant renew` on the owner device before expiry."
                             .to_string(),
                     ),
                 });

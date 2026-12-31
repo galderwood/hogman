@@ -5,242 +5,39 @@
 
 //! Regression tests for `G5` lazy `sk_owner` loading across the Layer-0 sync pipeline.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use url::Url;
 
+use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HostShareKind, HybridKemKeyPair, LogOp,
-    MemberProfile, PROTOCOL_VERSION, RevokeDeviceOp, SelfRevokeDeviceOp, SigAlg,
-    SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
-    derive_pen_transport_key, encrypt_directory, sign_device_pop,
-    sign_genesis_freshness_attestation, wrap_gmk,
+    CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, GroupId, HostShareKind, MemberProfile,
+    derive_pen_transport_key,
 };
 
 use crate::mock_registry::MockRegistry;
 use crate::ops::{
-    load_or_init_master_seed, load_owner_secret_key, store_device_hybrid_kem,
-    store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, load_or_init_master_seed, store_device_hybrid_kem,
+    store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk, sync_pen_once, unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
-use crate::state::{
-    ClientStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord,
-    open_hot_keychain, open_owner_vault,
-};
-use hogman_test_support::{SpyHotKeychain, SpyOwnerVault};
-
-fn unique_tmp_dir(prefix: &str) -> PathBuf {
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-struct OwnerSyncFixture {
-    root: PathBuf,
-    registry: MockRegistry,
-    reg_url: Url,
-    store: ClientStore,
-    hot: SpyHotKeychain,
-    owner: SpyOwnerVault,
-    group_id: GroupId,
-    sk_owner: Ed25519SecretKey,
-    rec_ek: hogman_dag::HybridKemPublicKey,
-    pk_recovery: hogman_dag::Ed25519PublicKey,
-    state: AuthorityState,
-    gmk: Gmk,
-    dir: DirectorySnapshot,
-}
-
-impl OwnerSyncFixture {
-    async fn setup() -> Self {
-        hogman_net::ensure_crypto_provider();
-        let root = unique_tmp_dir("hm-sync-g5");
-        let registry = MockRegistry::start().await;
-        let reg_url = registry.public_url().clone();
-
-        let mut store = ClientStore::open(root.join("owner")).unwrap();
-        let hot = SpyHotKeychain::new();
-        let owner = SpyOwnerVault::new();
-
-        let sk_owner = Ed25519SecretKey::generate().unwrap();
-        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-            &sk_owner.public_key(),
-            WrapAlg::X25519MlKem768,
-        )
-        .unwrap();
-        store_owner_secret_key(&owner, group_id, &sk_owner).unwrap();
-
-        let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_owner_kem_keypair(&owner, group_id, &owner_kem).unwrap();
-        let owner_ek = owner_kem.public_key().unwrap();
-        let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
-
-        let master_seed = load_or_init_master_seed(&hot).unwrap();
-        let sk_dev = derive_pen_transport_key(&master_seed, &group_id);
-        let dev_pk = sk_dev.public_key();
-        let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&hot, group_id, &dev_kem).unwrap();
-        let dev_ek = dev_kem.public_key().unwrap();
-        let dev_pop = sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap();
-
-        let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&hot, group_id, &gmk).unwrap();
-        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-        let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
-        let rec_wrap = wrap_gmk(
-            &gmk,
-            &rec_bundle.ek_recovery,
-            &group_id,
-            1,
-            1,
-            &rec_bundle.pk_recovery,
-        )
-        .unwrap();
-
-        let mut dir = DirectorySnapshot {
-            pen_name: "Sync Test Pen".to_owned(),
-            pen_slug: "syncpen".to_owned(),
-            owner_ek: Some(owner_ek),
-            ..Default::default()
-        };
-        dir.members.insert(
-            dev_pk,
-            MemberProfile {
-                handle: "owner".to_owned(),
-                device_name: "owner-box".to_owned(),
-                member_id: None,
-            },
-        );
-        let enc_dir =
-            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
-        let now_unix = crate::ops::unix_now_secs();
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: sk_owner.public_key(),
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery.clone(),
-                enc_dk_recovery: rec_bundle.enc_dk_recovery,
-                initial_device_pubkey: dev_pk,
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: dev_ek,
-                initial_device_pop: dev_pop,
-                initial_device_is_host: false,
-                initial_device_wrap: dev_wrap,
-                recovery_wrap: rec_wrap,
-                key_commit,
-                directory: enc_dir,
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    now_unix - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: Some(owner_ek_hash),
-            })),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-
-        let client = RegistryClient::new(reg_url.clone(), true).unwrap();
-        client
-            .create_pen(&sk_owner, &genesis, &[], None)
-            .await
-            .unwrap();
-        let signed_dir =
-            SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &dir).unwrap();
-        client
-            .put_directory(
-                &group_id,
-                &sk_owner,
-                &signed_dir.to_canonical_cbor().unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let state = AuthorityState::from_genesis(genesis).unwrap();
-        let mut rec = PenClientRecord::new_active(
-            group_id,
-            state.genesis_hash(),
-            "syncpen".to_owned(),
-            "pens.example".to_owned(),
-            dev_pk,
-            sk_owner.public_key(),
-            rec_bundle.pk_recovery,
-            1,
-            1,
-            1,
-            1,
-            state.head_hash(),
-            reg_url.clone(),
-            vec![Url::parse("https://relay.example.net").unwrap()],
-            Some(dir.clone()),
-        );
-        rec.directory_seq = 1;
-        store.upsert_pen(rec).unwrap();
-        store.save_pen_authority_log(&state).unwrap();
-
-        Self {
-            root,
-            registry,
-            reg_url,
-            store,
-            hot,
-            owner,
-            group_id,
-            sk_owner,
-            rec_ek: rec_bundle.ek_recovery,
-            pk_recovery: rec_bundle.pk_recovery,
-            state,
-            gmk,
-            dir,
-        }
-    }
-
-    async fn shutdown(self) {
-        self.registry.shutdown().await;
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-
-use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, load_verified_pen_gmk, sync_pen_once, unix_now_secs,
-};
-
-#[derive(Debug, Default, Clone, Copy)]
-struct ApproveCommitOptions {}
+use crate::state::{ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault};
 
 struct LivePenFixture {
-    _root: PathBuf,
+    root: TempStateDir,
     reg_url: Url,
     registry: MockRegistry,
-    group_id: hogman_dag::GroupId,
+    dag: DagFixture,
+    group_id: GroupId,
     owner_dir: PathBuf,
     owner_sk: Ed25519SecretKey,
 }
 
 impl LivePenFixture {
-    async fn setup(initial_device_is_host: bool) -> Self {
-        let root = unique_tmp_dir("hm-daemon-ops");
-        let owner_dir = root.join("owner");
+    async fn setup_with_slug(slug: &str, initial_device_is_host: bool) -> Self {
+        hogman_net::ensure_crypto_provider();
+        let root = TempStateDir::new("hm-dops");
+        let owner_dir = root.child("owner");
         std::fs::create_dir_all(&owner_dir).unwrap();
         let registry = MockRegistry::start().await;
         let reg_url = registry.public_url().clone();
@@ -248,269 +45,115 @@ impl LivePenFixture {
         let mut store = ClientStore::open(owner_dir.clone()).unwrap();
         let hot = open_hot_keychain(&owner_dir).unwrap();
         let owner = open_owner_vault(&owner_dir).unwrap();
-        let owner_sk = Ed25519SecretKey::generate().unwrap();
-        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
-            &owner_sk.public_key(),
-            WrapAlg::X25519MlKem768,
-        )
-        .unwrap();
-        owner
-            .store_owner_secret(
-                &OwnerKeySlot::OwnerSigningKey(group_id),
-                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                owner_sk.as_bytes(),
-            )
-            .unwrap();
-
         let seed = load_or_init_master_seed(&hot).unwrap();
-        let owner_dev_sk = derive_pen_transport_key(&seed, &group_id);
-        let owner_dev_pk = owner_dev_sk.public_key();
-        let owner_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&hot, group_id, &owner_kem).unwrap();
-        let owner_ek = owner_kem.public_key().unwrap();
-        let owner_pop = sign_device_pop(&owner_dev_sk, &group_id, &owner_ek).unwrap();
 
-        let gmk = Gmk::generate().unwrap();
-        store_pen_gmk(&hot, group_id, &gmk).unwrap();
-        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
-        let dev_wrap = wrap_gmk(&gmk, &owner_ek, &group_id, 1, 1, &owner_dev_pk).unwrap();
-        let rec_wrap = wrap_gmk(
-            &gmk,
-            &rec_bundle.ek_recovery,
-            &group_id,
-            1,
-            1,
-            &rec_bundle.pk_recovery,
-        )
-        .unwrap();
-
-        let owner_kem_for_pen = HybridKemKeyPair::generate().unwrap();
-        store_owner_kem_keypair(&owner, group_id, &owner_kem_for_pen).unwrap();
-        let owner_pen_ek = owner_kem_for_pen.public_key().unwrap();
-        let owner_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_pen_ek).unwrap();
-
-        let mut dir = DirectorySnapshot {
-            pen_name: "My Farm".to_owned(),
-            pen_slug: "myfarm".to_owned(),
-            owner_ek: Some(owner_pen_ek),
-            ..Default::default()
-        };
-        dir.members.insert(
-            owner_dev_pk,
-            MemberProfile {
-                handle: "owner".to_owned(),
-                device_name: "owner-box".to_owned(),
-                member_id: None,
+        let dag = DagFixture::new_pen_with_builder(
+            slug,
+            initial_device_is_host,
+            true,
+            |gid| derive_pen_transport_key(&seed, gid),
+            |dir, _, _, dev_pk| {
+                dir.pen_name = "My Farm".to_owned();
+                dir.members.insert(
+                    *dev_pk,
+                    MemberProfile {
+                        handle: "owner".to_owned(),
+                        device_name: "owner-box".to_owned(),
+                        member_id: None,
+                    },
+                );
             },
         );
-        let enc_dir =
-            encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_sk.public_key(), &dir).unwrap();
-        let genesis = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: 1,
-            prev_hash: EntryHash::ZERO,
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::Genesis(Box::new(GenesisOp {
-                pk_owner: owner_sk.public_key(),
-                owner_key_alg: SigAlg::Ed25519,
-                pk_recovery: rec_bundle.pk_recovery,
-                recovery_key_alg: SigAlg::Ed25519,
-                ek_recovery: rec_bundle.ek_recovery,
-                enc_dk_recovery: rec_bundle.enc_dk_recovery,
-                initial_device_pubkey: owner_dev_pk,
-                initial_device_key_alg: SigAlg::Ed25519,
-                initial_device_ek: owner_ek,
-                initial_device_pop: owner_pop,
-                initial_device_is_host,
-                initial_device_wrap: dev_wrap,
-                recovery_wrap: rec_wrap,
-                key_commit,
-                directory: enc_dir,
-                min_sig_alg: SigAlg::Ed25519,
-                min_wrap_alg: WrapAlg::X25519MlKem768,
-                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
-                    &rec_bundle.sk_recovery,
-                    group_id,
-                    unix_now_secs() - 60,
-                )
-                .unwrap(),
-                owner_ek_hash: Some(owner_ek_hash),
-            })),
-        }
-        .sign(&owner_sk)
-        .unwrap();
+        let group_id = dag.group_id;
+        store_owner_secret_key(&owner, group_id, &dag.owner_sk).unwrap();
+        store_owner_kem_keypair(&owner, group_id, dag.owner_kem.as_ref().unwrap()).unwrap();
+        store_device_hybrid_kem(&hot, group_id, &dag.initial_device_kem).unwrap();
+        store_pen_gmk(&hot, group_id, &dag.gmk).unwrap();
 
         let client = RegistryClient::new(reg_url.clone(), true).unwrap();
         client
-            .create_pen(&owner_sk, &genesis, &[], None)
+            .create_pen(&dag.owner_sk, dag.genesis_entry(), &[], None)
             .await
             .unwrap();
-        let state = AuthorityState::from_genesis(genesis).unwrap();
+
         let rec = PenClientRecord::new_active(
             group_id,
-            state.genesis_hash(),
-            "myfarm".to_owned(),
+            dag.genesis_hash(),
+            slug.to_owned(),
             "pens.example".to_owned(),
-            owner_dev_pk,
-            owner_sk.public_key(),
-            rec_bundle.pk_recovery,
+            dag.initial_device_pk,
+            dag.owner_pk,
+            dag.rec_bundle.pk_recovery,
             1,
             1,
             1,
             1,
-            state.head_hash(),
+            dag.state.head_hash(),
             reg_url.clone(),
             vec![Url::parse("https://relay.example.net").unwrap()],
-            Some(dir),
+            Some(dag.directory.clone()),
         );
         store.upsert_pen(rec).unwrap();
-        store.save_pen_authority_log(&state).unwrap();
+        store.save_pen_authority_log(&dag.state).unwrap();
 
+        let owner_sk = dag.owner_sk.clone();
         Self {
-            _root: root,
+            root,
             reg_url,
             registry,
+            dag,
             group_id,
             owner_dir,
             owner_sk,
         }
     }
 
+    async fn setup(initial_device_is_host: bool) -> Self {
+        Self::setup_with_slug("myfarm", initial_device_is_host).await
+    }
+
     async fn enroll_device(
-        &self,
+        &mut self,
         name: &str,
         handle: &str,
         device_name: &str,
         is_server: bool,
-        _for_handle: Option<&str>,
-        _opts: ApproveCommitOptions,
-    ) -> (PathBuf, hogman_dag::Ed25519PublicKey, ()) {
-        use hogman_dag::{GrantId, IssueCertGrantOp, sign_acme_root_grant};
-
-        let dev_dir = self._root.join(name);
+    ) -> (PathBuf, Ed25519PublicKey) {
+        let dev_dir = self.root.child(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
-        let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_hot = open_hot_keychain(&self.owner_dir).unwrap();
-        let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
-        let mut state = owner_store
-            .load_pen_authority_log(&self.group_id)
-            .unwrap()
-            .unwrap();
-        let gmk = load_verified_pen_gmk(&owner_hot, &state).unwrap();
-
         let dev_hot = open_hot_keychain(&dev_dir).unwrap();
         let dev_owner = open_owner_vault(&dev_dir).unwrap();
         let dev_seed = load_or_init_master_seed(&dev_hot).unwrap();
         let dev_sk = derive_pen_transport_key(&dev_seed, &self.group_id);
-        let dev_pk = dev_sk.public_key();
-        let dev_kem = HybridKemKeyPair::generate().unwrap();
-        store_device_hybrid_kem(&dev_hot, self.group_id, &dev_kem).unwrap();
-        let dev_ek = dev_kem.public_key().unwrap();
-        let pop = sign_device_pop(&dev_sk, &self.group_id, &dev_ek).unwrap();
-        let wrap = wrap_gmk(
-            &gmk,
-            &dev_ek,
-            &self.group_id,
-            state.owner_epoch(),
-            state.gmk_epoch(),
-            &dev_pk,
-        )
-        .unwrap();
+
+        let added = self.dag.add_device_with_key(dev_sk, is_server);
+        store_device_hybrid_kem(&dev_hot, self.group_id, &added.kem).unwrap();
+
         let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
-        let add = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: self.group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: self.owner_sk.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: dev_pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: dev_ek,
-                device_pop: pop,
-                is_host: is_server,
-                device_wrap: wrap,
-            })),
-        }
-        .sign(&self.owner_sk)
-        .unwrap();
-        state.apply_entry(add.clone(), None).unwrap();
         client
-            .append_entry(&self.owner_sk, &self.group_id, &add, None, &[])
+            .append_entry(&self.owner_sk, &self.group_id, &added.entry, None, &[])
             .await
             .unwrap();
 
         if is_server {
-            let now_unix = unix_now_secs();
-            let grant_id = GrantId::generate().unwrap();
-            let expires_at_unix =
-                now_unix.saturating_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400));
-            let ns1_grant_sig = sign_acme_root_grant(
-                &self.owner_sk,
-                &self.group_id,
-                state.owner_epoch(),
-                &grant_id,
-                &dev_pk,
-                expires_at_unix,
-            );
-            let grant = UnsignedLogEntry {
-                protocol_version: PROTOCOL_VERSION,
-                group_id: self.group_id,
-                seq: state.head_seq() + 1,
-                prev_hash: state.head_hash(),
-                owner_epoch: state.owner_epoch(),
-                recovery_epoch: state.recovery_epoch(),
-                author: self.owner_sk.public_key(),
-                co_signer: None,
-                sig_alg: SigAlg::Ed25519,
-                wrap_alg: None,
-                op: LogOp::IssueCertGrant(IssueCertGrantOp {
-                    grant_id,
-                    host_pubkey: dev_pk,
-                    expires_at_unix,
-                    ns1_grant_sig,
-                }),
-            }
-            .sign(&self.owner_sk)
-            .unwrap();
-            state.apply_entry(grant.clone(), None).unwrap();
+            let (_, grant) = self
+                .dag
+                .issue_grant(added.pk, AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400);
             client
                 .append_entry(&self.owner_sk, &self.group_id, &grant, None, &[])
                 .await
                 .unwrap();
         }
 
-        let mut dir = owner_rec.directory.clone().unwrap();
-        dir.members.insert(
-            dev_pk,
+        self.dag.directory.members.insert(
+            added.pk,
             MemberProfile {
                 handle: handle.to_owned(),
                 device_name: device_name.to_owned(),
                 member_id: None,
             },
         );
-        let dir_seq = owner_rec.directory_seq + 1;
-        let signed_dir = hogman_dag::SignedDirectorySnapshot::sign(
-            &self.owner_sk,
-            self.group_id,
-            state.owner_epoch(),
-            state.gmk_epoch(),
-            dir_seq,
-            &gmk,
-            &dir,
-        )
-        .unwrap();
+        let signed_dir = self.dag.signed_directory();
         client
             .put_directory(
                 &self.group_id,
@@ -519,12 +162,14 @@ impl LivePenFixture {
             )
             .await
             .unwrap();
-        owner_store.save_pen_authority_log(&state).unwrap();
+
+        let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
+        owner_store.save_pen_authority_log(&self.dag.state).unwrap();
         owner_store
             .mutate_pen_atomic(&self.group_id, |r| {
-                r.record_verified_authority_head(&state);
-                r.directory = Some(dir);
-                r.directory_seq = dir_seq;
+                r.record_verified_authority_head(&self.dag.state);
+                r.directory = Some(self.dag.directory.clone());
+                r.directory_seq = self.dag.directory_seq;
                 Ok(())
             })
             .unwrap();
@@ -532,12 +177,12 @@ impl LivePenFixture {
         let mut dev_store = ClientStore::open(dev_dir.clone()).unwrap();
         let mut dev_rec = PenClientRecord::new_joined_pin(
             self.group_id,
-            owner_rec.genesis_hash,
-            self.owner_sk.public_key(),
-            dev_pk,
+            self.dag.genesis_hash(),
+            self.dag.owner_pk,
+            added.pk,
         );
         dev_rec.registry_url = self.reg_url.clone();
-        dev_rec.pen_slug = "myfarm".to_owned();
+        dev_rec.pen_slug = self.dag.pen_slug.clone();
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
 
@@ -545,20 +190,19 @@ impl LivePenFixture {
             &mut dev_store,
             &dev_hot,
             &dev_owner,
-            "myfarm",
+            &self.dag.pen_slug,
             None,
             false,
             true,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
 
-        (dev_dir, dev_pk, ())
+        (dev_dir, added.pk)
     }
 
     async fn shutdown(self) {
         self.registry.shutdown().await;
-        let _ = std::fs::remove_dir_all(&self._root);
     }
 }
 
@@ -576,27 +220,11 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
         resolve_effective_stream_services,
     };
 
-    let fx = LivePenFixture::setup(true).await;
+    let mut fx = LivePenFixture::setup(true).await;
 
-    let (host_dir, host_pk, _) = fx
-        .enroll_device(
-            "stream-host",
-            "alice",
-            "host-box",
-            true,
-            None,
-            ApproveCommitOptions::default(),
-        )
-        .await;
-    let (member_dir, member_pk, _) = fx
-        .enroll_device(
-            "stream-client",
-            "bob",
-            "bob-box",
-            false,
-            None,
-            ApproveCommitOptions::default(),
-        )
+    let (host_dir, host_pk) = fx.enroll_device("stream-host", "alice", "host-box", true).await;
+    let (member_dir, member_pk) = fx
+        .enroll_device("stream-client", "bob", "bob-box", false)
         .await;
 
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
@@ -903,7 +531,7 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
 async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     use std::time::Duration;
 
-    use hogman_dag::{GrantId, HostShareKind, IssueCertGrantOp, StreamProto, sign_acme_root_grant};
+    use hogman_dag::{HostShareKind, StreamProto};
     use hogman_hostd::config::{
         LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
         LocalStreamsFile,
@@ -911,167 +539,29 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
 
     use crate::daemon::{AutoRepublishTiming, DaemonConfig, DaemonRuntime};
     use crate::ops::{
-        default_shares_file_path, default_streams_file_path,
-        resolve_effective_connect_services, resolve_effective_pen_shares,
-        save_local_shares_file, sync_pen_once, unix_now_secs,
+        default_shares_file_path, default_streams_file_path, resolve_effective_connect_services,
+        resolve_effective_pen_shares, save_local_shares_file, sync_pen_once, unix_now_secs,
     };
-    use crate::state::{open_hot_keychain, open_owner_vault};
 
-    let mut fx = OwnerSyncFixture::setup().await;
+    let mut fx = LivePenFixture::setup_with_slug("g5pen", false).await;
     let now = unix_now_secs();
     let owner_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
-    let host_b_dir = fx.root.join("daemon_host_b");
-    let peer_d_dir = fx.root.join("daemon_peer_d");
-    std::fs::create_dir_all(&host_b_dir).unwrap();
-    std::fs::create_dir_all(&peer_d_dir).unwrap();
-
-    // Host B uses real on-disk HotKeychain (ZERO owner key!).
-    let host_b_hot = open_hot_keychain(&host_b_dir).unwrap();
-    let host_b_owner = open_owner_vault(&host_b_dir).unwrap();
-    let host_b_seed = load_or_init_master_seed(&host_b_hot).unwrap();
-    let host_b_sk = derive_pen_transport_key(&host_b_seed, &fx.group_id);
-    let host_b_pk = host_b_sk.public_key();
-    let host_b_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&host_b_hot, fx.group_id, &host_b_kem).unwrap();
-    let host_b_ek = host_b_kem.public_key().unwrap();
-
-    let victim_sk = Ed25519SecretKey::generate().unwrap();
-    let victim_pk = victim_sk.public_key();
-    let victim_kem = HybridKemKeyPair::generate().unwrap();
-    let victim_ek = victim_kem.public_key().unwrap();
-
-    let peer_d_hot = SpyHotKeychain::new();
-    let peer_d_owner = SpyOwnerVault::new();
-    let peer_d_seed = load_or_init_master_seed(&peer_d_hot).unwrap();
-    let peer_d_sk = derive_pen_transport_key(&peer_d_seed, &fx.group_id);
-    let peer_d_pk = peer_d_sk.public_key();
-    let peer_d_kem = HybridKemKeyPair::generate().unwrap();
-    store_device_hybrid_kem(&peer_d_hot, fx.group_id, &peer_d_kem).unwrap();
-    let peer_d_ek = peer_d_kem.public_key().unwrap();
-
-    for (dev_sk, dev_ek, is_host, handle, dev_name) in [
-        (&host_b_sk, &host_b_ek, true, "bob", "bob-srv"),
-        (&victim_sk, &victim_ek, false, "carol", "carol-phone"),
-        (&peer_d_sk, &peer_d_ek, false, "dave", "dave-laptop"),
-    ] {
-        let pk = dev_sk.public_key();
-        let entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id: fx.group_id,
-            seq: fx.state.head_seq() + 1,
-            prev_hash: fx.state.head_hash(),
-            owner_epoch: 1,
-            recovery_epoch: 1,
-            author: fx.sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: pk,
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: dev_ek.clone(),
-                device_pop: sign_device_pop(dev_sk, &fx.group_id, dev_ek).unwrap(),
-                is_host,
-                device_wrap: wrap_gmk(&fx.gmk, dev_ek, &fx.group_id, 1, 1, &pk).unwrap(),
-            })),
-        }
-        .sign(&fx.sk_owner)
-        .unwrap();
-        fx.state.apply_entry(entry.clone(), None).unwrap();
-        owner_client
-            .append_entry(&fx.sk_owner, &fx.group_id, &entry, None, &[])
-            .await
-            .unwrap();
-        fx.dir.members.insert(
-            pk,
-            MemberProfile {
-                handle: handle.to_owned(),
-                device_name: dev_name.to_owned(),
-                member_id: None,
-            },
-        );
-    }
-
-    let grant_id = GrantId::generate().unwrap();
-    let grant_exp = now + 90 * 86_400;
-    let grant_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: fx.group_id,
-        seq: fx.state.head_seq() + 1,
-        prev_hash: fx.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: fx.sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id,
-            host_pubkey: host_b_pk,
-            expires_at_unix: grant_exp,
-            ns1_grant_sig: sign_acme_root_grant(
-                &fx.sk_owner,
-                &fx.group_id,
-                1,
-                &grant_id,
-                &host_b_pk,
-                grant_exp,
-            ),
-        }),
-    }
-    .sign(&fx.sk_owner)
-    .unwrap();
-    fx.state.apply_entry(grant_entry.clone(), None).unwrap();
-    owner_client
-        .append_entry(&fx.sk_owner, &fx.group_id, &grant_entry, None, &[])
-        .await
-        .unwrap();
+    // Enroll Host B (real on-disk HotKeychain, ZERO owner key), Victim C, and Peer D.
+    let (host_b_dir, _host_b_pk) = fx.enroll_device("daemon_host_b", "bob", "bob-srv", true).await;
+    let (_, victim_pk) = fx
+        .enroll_device("daemon_victim_c", "carol", "carol-phone", false)
+        .await;
+    let (peer_d_dir, peer_d_pk) = fx
+        .enroll_device("daemon_peer_d", "dave", "dave-laptop", false)
+        .await;
 
     let mut host_b_store = ClientStore::open(host_b_dir.clone()).unwrap();
-    let mut host_b_rec = PenClientRecord::new_active(
-        fx.group_id,
-        fx.state.genesis_hash(),
-        "g5pen".to_owned(),
-        "pens.example".to_owned(),
-        host_b_pk,
-        fx.sk_owner.public_key(),
-        fx.pk_recovery,
-        1,
-        1,
-        1,
-        fx.state.head_seq(),
-        fx.state.head_hash(),
-        fx.reg_url.clone(),
-        Vec::new(),
-        Some(fx.dir.clone()),
-    );
-    host_b_rec.is_host = true;
-    host_b_store.upsert_pen(host_b_rec).unwrap();
-    host_b_store.save_pen_authority_log(&fx.state).unwrap();
-    store_pen_gmk(&host_b_hot, fx.group_id, &fx.gmk).unwrap();
-
+    let host_b_hot = open_hot_keychain(&host_b_dir).unwrap();
+    let host_b_owner = open_owner_vault(&host_b_dir).unwrap();
     let mut peer_d_store = ClientStore::open(peer_d_dir.clone()).unwrap();
-    let peer_d_rec = PenClientRecord::new_active(
-        fx.group_id,
-        fx.state.genesis_hash(),
-        "g5pen".to_owned(),
-        "pens.example".to_owned(),
-        peer_d_pk,
-        fx.sk_owner.public_key(),
-        fx.pk_recovery,
-        1,
-        1,
-        1,
-        fx.state.head_seq(),
-        fx.state.head_hash(),
-        fx.reg_url.clone(),
-        Vec::new(),
-        Some(fx.dir.clone()),
-    );
-    peer_d_store.upsert_pen(peer_d_rec).unwrap();
-    peer_d_store.save_pen_authority_log(&fx.state).unwrap();
-    store_pen_gmk(&peer_d_hot, fx.group_id, &fx.gmk).unwrap();
+    let peer_d_hot = open_hot_keychain(&peer_d_dir).unwrap();
+    let peer_d_owner = open_owner_vault(&peer_d_dir).unwrap();
 
     // Populate Host B's local `shares.json` + `streams.json` and pre-publish epoch 1.
     let shares_file = LocalSharesFile::new(
@@ -1114,8 +604,8 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
         false,
         true,
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     let baseline_puts = fx.registry.put_host_shares_attempts(fx.group_id);
     assert_eq!(baseline_puts, 1);
 
@@ -1137,56 +627,15 @@ async fn gmk_rotation_daemon_auto_republishes_and_is_idempotent_across_ticks() {
     );
 
     // Kick Victim C -> rotates GMK 1 -> 2 (clears registry epoch-1 host_shares).
-    let gmk2 = Gmk::generate().unwrap();
-    fx.dir.members.remove(&victim_pk);
-    let revoke_seq = fx.state.head_seq() + 1;
-    let revoke_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: fx.group_id,
-        seq: revoke_seq,
-        prev_hash: fx.state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: fx.sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
-            device_pubkey: victim_pk,
-            additional_device_pubkeys: BTreeSet::new(),
-            gmk_epoch: 2,
-            key_commit: compute_key_commit(&fx.group_id, 1, 2, &gmk2),
-            recovery_wrap: wrap_gmk(
-                &gmk2,
-                &fx.rec_ek,
-                &fx.group_id,
-                1,
-                2,
-                &fx.pk_recovery,
-            )
-            .unwrap(),
-            directory: encrypt_directory(
-                &gmk2,
-                &fx.group_id,
-                1,
-                2,
-                revoke_seq,
-                &fx.sk_owner.public_key(),
-                &fx.dir,
-            )
-            .unwrap(),
-        })),
-    }
-    .sign(&fx.sk_owner)
-    .unwrap();
-    fx.state.apply_entry(revoke_entry.clone(), None).unwrap();
-    let mut wraps2 = Vec::new();
-    for (pk, dev) in fx.state.active_devices() {
-        let w = wrap_gmk(&gmk2, &dev.ek, &fx.group_id, 1, 2, pk).unwrap();
-        wraps2.push(WrapUpload::from_wrapped_gmk(1, 2, pk, &w).unwrap());
-    }
+    let revoke_entry = fx.dag.revoke_device(victim_pk);
+    let wraps2: Vec<WrapUpload> = fx
+        .dag
+        .last_wraps
+        .iter()
+        .map(|(pk, w)| WrapUpload::from_wrapped_gmk(1, 2, pk, w).unwrap())
+        .collect();
     owner_client
-        .append_entry(&fx.sk_owner, &fx.group_id, &revoke_entry, None, &wraps2)
+        .append_entry(&fx.owner_sk, &fx.group_id, &revoke_entry, None, &wraps2)
         .await
         .unwrap();
 

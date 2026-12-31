@@ -744,7 +744,10 @@ async fn poll_knock_pickup_throttles_door_get_and_returns_approved() {
         st.approve_after_probes = Some(20);
     }
 
-    let outcome = poll_knock_pickup_with_door_recheck(
+    let clock = Arc::new(Mutex::new(tokio::time::Instant::now()));
+    let clock_now = Arc::clone(&clock);
+    let clock_sleep = Arc::clone(&clock);
+    let outcome = super::knock::poll_knock_pickup_with_clock(
         &client,
         &sk_dev,
         &fx.group_id,
@@ -752,6 +755,11 @@ async fn poll_knock_pickup_throttles_door_get_and_returns_approved() {
         Duration::from_millis(800),
         Duration::from_millis(10),
         Duration::from_millis(150),
+        move || *clock_now.lock().unwrap(),
+        move |d| {
+            *clock_sleep.lock().unwrap() += d;
+            std::future::ready(())
+        },
     )
     .await
     .unwrap();

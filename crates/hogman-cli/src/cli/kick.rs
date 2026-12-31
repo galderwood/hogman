@@ -142,10 +142,18 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     let any_owner_handle = selected
         .iter()
         .any(|c| is_owner_handle_candidate(c, prepared.owner_handle.as_deref()));
-    let require_exact_kick = any_host || any_owner_handle;
+    let require_exact_kick =
+        any_host || any_owner_handle || (expected_handle.is_some() && selected.len() > 1);
 
     if !confirm {
         if !interactive {
+            if let Some(ref handle) = expected_handle {
+                let sh = sanitize_cli_display(handle);
+                bail!(
+                    "RevokeDevice is a high-privilege Owner mutation affecting {} device(s) for @{sh}; pass --yes to proceed (or revoke a single device via 'hogman kick @{sh}/<device>')",
+                    selected.len()
+                );
+            }
             bail!(
                 "RevokeDevice is a high-privilege Owner mutation affecting {} device(s); pass --yes to proceed",
                 selected.len()
@@ -178,6 +186,12 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
                     cand,
                     is_owner_handle_candidate(cand, prepared.owner_handle.as_deref())
                 ),
+            ));
+        }
+        if let Some(ref handle) = expected_handle {
+            let sh = sanitize_cli_display(handle);
+            prompt.push_str(&format!(
+                "\nThis revokes the entire member (all {count} active {noun}). To kick a single device instead, cancel and run: hogman kick @{sh}/<device>\n",
             ));
         }
         if any_host {

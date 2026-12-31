@@ -737,12 +737,13 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
         .join("acme");
     std::fs::create_dir_all(&pen_b_acme_dir).unwrap();
     std::fs::write(pen_b_acme_dir.join("cert.pem"), b"fake-cert").unwrap();
-    // Seed PO Box state + ephemeral door slots for both pens; leaving pen-alpha MUST wipe
-    // pen-alpha's PO Box directory and door slot while preserving pen-beta's door slot.
+    // Seed PO Box state (unified envelopes/ + retired sealed_secrets/ to verify #6610 zero-wipe
+    // before pen_wipe's MAX_WIPE_ENTRIES walk) + ephemeral door slots for both pens; leaving
+    // pen-alpha MUST wipe pen-alpha's PO Box directory and door slot while preserving pen-beta's.
     let pobox_a_dir = member_dir.join("pobox").join(&pen_a.group_id_hex);
     std::fs::create_dir_all(pobox_a_dir.join("sealed_secrets")).unwrap();
-    std::fs::create_dir_all(pobox_a_dir.join("agent_results")).unwrap();
-    std::fs::write(pobox_a_dir.join("inbox.json"), b"{}").unwrap();
+    std::fs::create_dir_all(pobox_a_dir.join("envelopes")).unwrap();
+    std::fs::write(pobox_a_dir.join("envelopes").join("index.json"), b"{}").unwrap();
     std::fs::write(pobox_a_dir.join("replay.json"), b"{}").unwrap();
     let sender_hex = "ab".repeat(32);
     let msg_hex = "cd".repeat(16);
@@ -755,9 +756,9 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     .unwrap();
     std::fs::write(
         pobox_a_dir
-            .join("agent_results")
+            .join("envelopes")
             .join(format!("{sender_hex}_{msg_hex}.bin")),
-        b"agent",
+        b"envelope-payload",
     )
     .unwrap();
     let door_a_id = [0xA1u8; 16];

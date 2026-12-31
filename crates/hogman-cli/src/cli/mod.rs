@@ -470,17 +470,18 @@ fn dispatch_cli_command(
                     pen: a.pen,
                     peer: a.peer,
                     app: a.app,
-                    content_type: a.content_type,
                     stdin: a.stdin,
                     file: a.file,
-                    secret_file: a.secret_file,
                 },
             )
             .await
         }),
-        Commands::Shout { text, pen, pin } => {
-            Box::pin(async move { pobox::run_shout(&ctx, pen, pin, text).await })
-        }
+        Commands::Shout {
+            text,
+            pen,
+            pin,
+            app,
+        } => Box::pin(async move { pobox::run_shout(&ctx, pen, pin, app, text).await }),
         Commands::Inbox(args) => Box::pin(async move {
             match args.action {
                 None if args.watch => {
@@ -497,19 +498,17 @@ fn dispatch_cli_command(
                     )
                     .await
                 }
-                None if args.shouts => pobox::run_inbox_shouts(&ctx, args.pen, args.since).await,
-                None => pobox::run_inbox(&ctx, args.pen, args.reset_clock_guard).await,
-                Some(InboxCommand::ReadSecret {
-                    msg_id,
-                    out,
-                    pen,
-                    force,
-                }) => pobox::run_inbox_read_secret(&ctx, pen, msg_id, out, force).await,
-                Some(InboxCommand::ReadResult {
+                None if args.shouts => {
+                    pobox::run_inbox_shouts(&ctx, args.pen, args.app, args.since).await
+                }
+                None => pobox::run_inbox(&ctx, args.pen, args.app, args.reset_clock_guard).await,
+                Some(InboxCommand::Read {
                     sender,
                     msg_id,
                     pen,
-                }) => pobox::run_inbox_read_result(&ctx, pen, sender, msg_id).await,
+                    out,
+                    force,
+                }) => pobox::run_inbox_read(&ctx, pen, sender, msg_id, out, force).await,
                 Some(InboxCommand::Delete {
                     sender,
                     msg_id,

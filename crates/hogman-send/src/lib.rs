@@ -3,7 +3,7 @@
 //! Architecture & strict crate isolation (`#![forbid(unsafe_code)]`, zero `dev-client`):
 //! - Consumes ONLY Core Primitive #3 (ephemeral peer-authenticated `ALPN_STREAM` via
 //!   `hogman_client_core::ephemeral_stream`) and Core Primitive #4 (signed E2EE app messages
-//!   via `hogman_client_core::app_msg` + `agent_results/`).
+//!   via `hogman_client_core::app_msg` + `PoboxEnvelopeStore`).
 //! - Allowed workspace dependencies (strictly 4): `hogman-dag`, `hogman-client-core`,
 //!   `hogman-darwin-proc` (`cfg(macos)` quarantine), `hogman-win-proc` (`cfg(windows)` MOTW +
 //!   disk headroom).
@@ -122,11 +122,11 @@ pub const MAX_COLLISION_SUFFIX: u32 = 999;
 /// Direct-IP privacy disclosure displayed in `--help` and interactive prompts (`#6170` / `#6204`).
 pub const SEND_DIRECT_IP_PRIVACY_NOTE: &str = "Privacy note: Direct paths reveal each side's public IP and UDP port. `hogman send` requires a direct peer-to-peer UDP path and never falls back to a relay.";
 
-/// Formats `@marketing`'s verbatim 5 s direct-only barrier failure error (`#6270`, distinct from
-/// handshake timeout per `#222`).
+/// Formats the 5 s direct-only barrier failure error (`#6270`, distinct from handshake timeout
+/// per `#222`).
 pub fn format_direct_barrier_timeout_error(target_label: &str) -> String {
     format!(
-        "could not establish a direct peer-to-peer UDP connection to {target_label} within 5 seconds.\n`hogman send` is direct-only and never sends file data over a relay (common behind symmetric NAT or strict UDP firewalls).\nTry again on the same LAN, use `hogman share` to host a folder over HTTPS, or `hogman msg --secret-file` for small secrets (<= 44 KiB)."
+        "could not establish a direct peer-to-peer UDP connection to {target_label} within 5 seconds.\n`hogman send` is direct-only and never sends file data over a relay (common behind symmetric NAT or strict UDP firewalls).\nTry again on the same LAN or use `hogman share` to host a folder over HTTPS."
     )
 }
 

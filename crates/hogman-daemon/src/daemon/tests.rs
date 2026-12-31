@@ -2606,9 +2606,9 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         format_short_device_fingerprint, save_local_shares_file, unix_now_secs,
     };
     use crate::state::{
-        AutoRenewGrantRecord, AutoRenewScope, ClientStore, InboxEntry, InboxKind, KeySyncPolicy,
-        OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, PendingNotice, append_inbox_entries,
-        open_owner_vault, store_agent_result, store_sealed_secret,
+        AutoRenewGrantRecord, AutoRenewScope, ClientStore, EnvelopeLane, KeySyncPolicy,
+        OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, PendingEnvelope, PendingNotice,
+        PoboxEnvelopeStore, open_owner_vault,
     };
 
     let mut rnd = [0u8; 8];
@@ -3038,64 +3038,69 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     ]);
     local_streams_file.save_to_file(&streams_path).unwrap();
 
-    // Populate PO Box inbox, sealed secret, and agent result.
-    let bob_pk_hex = sk_bob_nas.public_key().to_hex();
+    // Populate unified PO Box envelopes (DM, shout, pinned shout, and custom app envelope).
+    let bob_pk = sk_bob_nas.public_key();
+    let bob_pk_hex = bob_pk.to_hex();
+    let unknown_pk_bytes = [0xfe; 32];
     let unknown_pk_hex = "fe".repeat(32);
-    append_inbox_entries(
-        &store,
-        &group_id,
-        &[
-            InboxEntry {
-                kind: InboxKind::DirectText,
-                sender_pubkey_hex: bob_pk_hex.clone(),
-                msg_id_hex: "aa".repeat(16),
+    let env_store = PoboxEnvelopeStore::for_store(&store, group_id);
+    let app_sentinel = b"RAW-APP-ENVELOPE-BYTES-DO-NOT-READ";
+    for (env, rx_ts) in [
+        (
+            PendingEnvelope {
+                lane: EnvelopeLane::Direct,
+                app: hogman_dag::pobox::POBOX_APP_DM.to_owned(),
+                sender_pk: *bob_pk.as_bytes(),
+                msg_id: [0xaa; 16],
                 sent_at_unix: now - 120,
-                received_at_unix: now - 119,
                 shout_seq: None,
-                body_text: "hello direct".to_owned(),
+                pinned: false,
+                payload: b"hello direct".to_vec(),
             },
-            InboxEntry {
-                kind: InboxKind::Shout,
-                sender_pubkey_hex: unknown_pk_hex.clone(),
-                msg_id_hex: "bb".repeat(16),
+            now - 119,
+        ),
+        (
+            PendingEnvelope {
+                lane: EnvelopeLane::Shout,
+                app: hogman_dag::pobox::POBOX_APP_SHOUT.to_owned(),
+                sender_pk: unknown_pk_bytes,
+                msg_id: [0xbb; 16],
                 sent_at_unix: now - 60,
-                received_at_unix: now - 59,
                 shout_seq: Some(4),
-                body_text: "hello shout".to_owned(),
+                pinned: false,
+                payload: b"hello shout".to_vec(),
             },
-            InboxEntry {
-                kind: InboxKind::PinnedShout,
-                sender_pubkey_hex: sk_owner_laptop.public_key().to_hex(),
-                msg_id_hex: "cc".repeat(16),
+            now - 59,
+        ),
+        (
+            PendingEnvelope {
+                lane: EnvelopeLane::Shout,
+                app: hogman_dag::pobox::POBOX_APP_SHOUT.to_owned(),
+                sender_pk: *sk_owner_laptop.public_key().as_bytes(),
+                msg_id: [0xcc; 16],
                 sent_at_unix: now - 30,
-                received_at_unix: now - 29,
                 shout_seq: Some(5),
-                body_text: "pinned notice".to_owned(),
+                pinned: true,
+                payload: b"pinned notice".to_vec(),
             },
-        ],
-    )
-    .unwrap();
-    let secret_sentinel = b"SEALED-SECRET-CIPHERTEXT-DO-NOT-READ";
-    store_sealed_secret(
-        &store,
-        &group_id,
-        &bob_pk_hex,
-        &[0xdd; 16],
-        secret_sentinel,
-        now + 7 * 86_400,
-    )
-    .unwrap();
-    let agent_sentinel = b"RAW-AGENT-BYTES-DO-NOT-READ";
-    store_agent_result(
-        &store,
-        &group_id,
-        &bob_pk_hex,
-        &[0xee; 16],
-        now - 10,
-        now - 9,
-        agent_sentinel,
-    )
-    .unwrap();
+            now - 29,
+        ),
+        (
+            PendingEnvelope {
+                lane: EnvelopeLane::Direct,
+                app: "ci-bot/v1".to_owned(),
+                sender_pk: *bob_pk.as_bytes(),
+                msg_id: [0xee; 16],
+                sent_at_unix: now - 10,
+                shout_seq: None,
+                pinned: false,
+                payload: app_sentinel.to_vec(),
+            },
+            now - 9,
+        ),
+    ] {
+        env_store.store_untracked(&env, rx_ts).unwrap();
+    }
 
     let mut proxy_ports = HashMap::new();
     proxy_ports.insert(group_id, 54321);
@@ -3228,43 +3233,44 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     assert!(!s_orphan.hosted_by_this_device);
     assert_eq!(s_orphan.upstream_target, None);
 
-    // PO Box inbox + metadata-only sealed secrets & agent results.
-    assert_eq!(pen.inbox_messages.len(), 3);
-    assert_eq!(pen.inbox_messages[0].kind_label, "direct_text");
-    assert_eq!(pen.inbox_messages[0].sender_handle, "bob");
-    assert!(!pen.inbox_messages[0].pinned);
-    assert_eq!(pen.inbox_messages[1].kind_label, "shout");
-    assert_eq!(pen.inbox_messages[1].sender_handle, &unknown_pk_hex[..12]);
-    assert_eq!(pen.inbox_messages[1].shout_seq, Some(4));
-    assert!(!pen.inbox_messages[1].pinned);
-    assert_eq!(pen.inbox_messages[2].kind_label, "pinned_shout");
-    assert_eq!(pen.inbox_messages[2].sender_handle, "alice");
-    assert_eq!(pen.inbox_messages[2].shout_seq, Some(5));
-    assert!(pen.inbox_messages[2].pinned);
+    // Unified PO Box envelopes: human DMs/shouts include body_text; custom app envelopes are metadata-only.
+    assert_eq!(pen.pobox_envelopes.len(), 4);
+    assert_eq!(pen.pobox_envelopes[0].lane, EnvelopeLane::Direct);
+    assert_eq!(pen.pobox_envelopes[0].app, "dm");
+    assert_eq!(pen.pobox_envelopes[0].sender_handle, "bob");
+    assert_eq!(pen.pobox_envelopes[0].body_text.as_deref(), Some("hello direct"));
+    assert!(!pen.pobox_envelopes[0].pinned);
 
-    assert_eq!(pen.sealed_secrets.len(), 1);
-    assert_eq!(pen.sealed_secrets[0].msg_id_hex, "dd".repeat(16));
-    assert_eq!(pen.sealed_secrets[0].sender_handle, "bob");
-    assert_eq!(pen.sealed_secrets[0].sender_pubkey_hex, bob_pk_hex);
-    assert_eq!(pen.sealed_secrets[0].sent_at_unix, None);
-    assert_eq!(pen.sealed_secrets[0].expires_at_unix, now + 7 * 86_400);
+    assert_eq!(pen.pobox_envelopes[1].lane, EnvelopeLane::Shout);
+    assert_eq!(pen.pobox_envelopes[1].app, "shout");
+    assert_eq!(pen.pobox_envelopes[1].sender_handle, &unknown_pk_hex[..12]);
+    assert_eq!(pen.pobox_envelopes[1].shout_seq, Some(4));
+    assert_eq!(pen.pobox_envelopes[1].body_text.as_deref(), Some("hello shout"));
+    assert!(!pen.pobox_envelopes[1].pinned);
+
+    assert_eq!(pen.pobox_envelopes[2].lane, EnvelopeLane::Shout);
+    assert_eq!(pen.pobox_envelopes[2].app, "shout");
+    assert_eq!(pen.pobox_envelopes[2].sender_handle, "alice");
+    assert_eq!(pen.pobox_envelopes[2].shout_seq, Some(5));
+    assert_eq!(pen.pobox_envelopes[2].body_text.as_deref(), Some("pinned notice"));
+    assert!(pen.pobox_envelopes[2].pinned);
+
+    assert_eq!(pen.pobox_envelopes[3].lane, EnvelopeLane::Direct);
+    assert_eq!(pen.pobox_envelopes[3].app, "ci-bot/v1");
+    assert_eq!(pen.pobox_envelopes[3].msg_id_hex, "ee".repeat(16));
+    assert_eq!(pen.pobox_envelopes[3].sender_handle, "bob");
+    assert_eq!(pen.pobox_envelopes[3].sender_pubkey_hex, bob_pk_hex);
+    assert_eq!(pen.pobox_envelopes[3].sent_at_unix, now - 10);
+    assert_eq!(pen.pobox_envelopes[3].size_bytes, app_sentinel.len() as u64);
     assert_eq!(
-        pen.sealed_secrets[0].size_bytes,
-        Some(secret_sentinel.len() as u64)
+        pen.pobox_envelopes[3].body_text, None,
+        "non-dm/shout app envelope MUST remain strictly metadata-only in snapshot"
     );
-
-    assert_eq!(pen.agent_results.len(), 1);
-    assert_eq!(pen.agent_results[0].msg_id_hex, "ee".repeat(16));
-    assert_eq!(pen.agent_results[0].sender_handle, "bob");
-    assert_eq!(pen.agent_results[0].sender_pubkey_hex, bob_pk_hex);
-    assert_eq!(pen.agent_results[0].sent_at_unix, now - 10);
-    assert_eq!(pen.agent_results[0].size_bytes, agent_sentinel.len() as u64);
 
     // Serialize round-trip & secret hygiene check: NO secret/key/raw-blob bytes leaked!
     let json = serde_json::to_string(&snap).unwrap();
     for forbidden in [
-        "SEALED-SECRET-CIPHERTEXT-DO-NOT-READ",
-        "RAW-AGENT-BYTES-DO-NOT-READ",
+        "RAW-APP-ENVELOPE-BYTES-DO-NOT-READ",
         "STAGED-KEY-MATERIAL-NEVER-LEAKED",
         "should-never-appear",
     ] {

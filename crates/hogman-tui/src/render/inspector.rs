@@ -2,6 +2,7 @@
 //! pre-wrapping, horizontal breathing room, scroll indicators, MUD-style newest-at-bottom
 //! `Messages`, and exact post-draw OSC 8 hyperlink placement.
 
+use hogman_dag::pobox::{POBOX_APP_DM, POBOX_APP_SHOUT};
 use hogman_dag::{HostShareKind, StreamProto};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -9,11 +10,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 
-use crate::daemon::{
-    AdminAgentResultView, AdminInboxMessageView, AdminMemberView, AdminPenView,
-    AdminSealedSecretView, AdminShareView,
-};
-use crate::client_state::SentDmEntry;
+use crate::daemon::{AdminEnvelopeView, AdminMemberView, AdminPenView, AdminShareView};
+use crate::client_state::{EnvelopeLane, SentEnvelopeMeta};
 
 use super::super::config::Vt100TimeFormat;
 use super::super::osc8::{Osc8Link, build_validated_share_https_url};
@@ -27,7 +25,7 @@ use super::super::theme::Theme;
 use super::panels::share_status_badge;
 use super::{
     RenderOutput, abbreviate_hex, display_width, format_unix_hhmm, kv_hanging_indent, kv_line,
-    missing_time_placeholder, status_style, time_display_width, wrap_annotated_lines_with_offsets,
+    status_style, time_display_width, wrap_annotated_lines_with_offsets,
 };
 
 struct PendingOsc8Candidate {
@@ -1606,10 +1604,8 @@ fn append_door_inspector_lines(
 }
 
 enum StreamItem<'a> {
-    Received(&'a AdminInboxMessageView),
-    SentDm(&'a SentDmEntry),
-    Secret(&'a AdminSealedSecretView),
-    Agent(&'a AdminAgentResultView),
+    Envelope(&'a AdminEnvelopeView),
+    SentDm(&'a SentEnvelopeMeta),
 }
 
 fn build_messages_lines(
@@ -1635,12 +1631,17 @@ fn build_messages_lines(
     };
 
     // 1. Anchored pinned owner shout banner above a clean dim horizontal rule.
-    if let Some(pinned) = pen.inbox_messages.iter().rev().find(|m| m.pinned) {
+    if let Some(pinned) = pen
+        .pobox_envelopes
+        .iter()
+        .rev()
+        .find(|e| e.pinned && e.lane == EnvelopeLane::Shout && e.app == POBOX_APP_SHOUT)
+    {
         let seq_tag = pinned
             .shout_seq
             .map_or_else(|| "PIN".to_owned(), |s| format!("PIN #{s}"));
         let sender = sanitize_single_line(&pinned.sender_handle);
-        let body = sanitize_single_line(&pinned.body_text);
+        let body = sanitize_single_line(pinned.body_text.as_deref().unwrap_or(""));
         let prefix = format!("[{seq_tag}] @{sender}: ");
         let pin_indent = display_width(&prefix).min(18);
         pinned_header.push((
@@ -1657,7 +1658,6 @@ fn build_messages_lines(
     }
 
     // 2. Unified chronological newest-at-bottom stream for the SELECTED pen only.
-    let now_unix = crate::ops::unix_now_secs();
     let tz = state.config.timezone;
     let tf = state.config.time_format;
     let msg_gutter = message_gutter_width(tf);
@@ -1665,23 +1665,16 @@ fn build_messages_lines(
     let notice_pad = " ".repeat(notice_gutter);
 
     let mut items: Vec<(i64, u8, usize, StreamItem<'_>)> = Vec::new();
-    for (idx, msg) in pen.inbox_messages.iter().enumerate() {
-        items.push((msg.sent_at_unix, 0, idx, StreamItem::Received(msg)));
+    for (idx, env) in pen.pobox_envelopes.iter().enumerate() {
+        let is_human = env.app == POBOX_APP_DM || env.app == POBOX_APP_SHOUT;
+        if !is_human && !state.config.show_app_envelopes {
+            continue;
+        }
+        items.push((env.sent_at_unix, 0, idx, StreamItem::Envelope(env)));
     }
     if let Some(sent_dms) = state.snapshot.sent_dms_by_pen.get(&pen.pen_slug) {
         for (idx, dm) in sent_dms.iter().enumerate() {
             items.push((dm.sent_at_unix, 1, idx, StreamItem::SentDm(dm)));
-        }
-    }
-    for (idx, sec) in pen.sealed_secrets.iter().enumerate() {
-        let sort_ts = sec
-            .sent_at_unix
-            .unwrap_or_else(|| sec.expires_at_unix.saturating_sub(7 * 86_400));
-        items.push((sort_ts, 2, idx, StreamItem::Secret(sec)));
-    }
-    if state.config.show_agent_results {
-        for (idx, ar) in pen.agent_results.iter().enumerate() {
-            items.push((ar.sent_at_unix, 3, idx, StreamItem::Agent(ar)));
         }
     }
     items.sort_by_key(|(ts, kind_order, idx, _)| (*ts, *kind_order, *idx));
@@ -1691,13 +1684,11 @@ fn build_messages_lines(
             lines.push((Line::from(""), 0));
         }
         match item {
-            StreamItem::Received(msg) => {
-                let ts = format_unix_hhmm(msg.sent_at_unix, tz, tf);
-                let sender = sanitize_single_line(&msg.sender_handle);
-                let body = sanitize_single_line(&msg.body_text);
-                let is_shout =
-                    msg.pinned || matches!(msg.kind_label.as_str(), "shout" | "pinned_shout");
-                if is_shout {
+            StreamItem::Envelope(env) => {
+                let ts = format_unix_hhmm(env.sent_at_unix, tz, tf);
+                let sender = sanitize_single_line(&env.sender_handle);
+                if env.lane == EnvelopeLane::Shout && env.app == POBOX_APP_SHOUT {
+                    let body = sanitize_single_line(env.body_text.as_deref().unwrap_or(""));
                     lines.push((
                         Line::from(vec![
                             Span::styled(format!("{ts}  "), theme.dim()),
@@ -1707,7 +1698,8 @@ fn build_messages_lines(
                         ]),
                         msg_gutter,
                     ));
-                } else {
+                } else if env.app == POBOX_APP_DM {
+                    let body = sanitize_single_line(env.body_text.as_deref().unwrap_or(""));
                     lines.push((
                         Line::from(vec![
                             Span::styled(format!("{ts}  "), theme.dim()),
@@ -1716,6 +1708,29 @@ fn build_messages_lines(
                             Span::styled(body, theme.base()),
                         ]),
                         msg_gutter,
+                    ));
+                } else {
+                    // Strictly metadata-only non-"dm"/"shout" app envelope (NEVER raw `.bin` bytes!).
+                    let app = sanitize_single_line(&env.app);
+                    let msg_id = sanitize_single_line(&env.msg_id_hex);
+                    let short_id: String = msg_id.chars().take(8).collect();
+                    let size_str = format_bytes_brief(env.size_bytes);
+                    lines.push((
+                        Line::from(vec![
+                            Span::styled(format!("{ts}  "), theme.dim()),
+                            Span::styled(format!("[APP {app} {short_id}] "), theme.warn()),
+                            Span::styled(format!("from @{sender} ({size_str})"), theme.base()),
+                        ]),
+                        notice_gutter,
+                    ));
+                    lines.push((
+                        Line::from(Span::styled(
+                            format!(
+                                "{notice_pad}app envelope (never rendered raw; inspect with `hogman inbox read`)"
+                            ),
+                            theme.dim(),
+                        )),
+                        notice_gutter,
                     ));
                 }
             }
@@ -1731,63 +1746,6 @@ fn build_messages_lines(
                         Span::styled(body, theme.base()),
                     ]),
                     msg_gutter,
-                ));
-            }
-            StreamItem::Secret(sec) => {
-                // Strictly metadata-only `SecretDrop` (NEVER plaintext or ciphertext!).
-                let ts_str = sec
-                    .sent_at_unix
-                    .map(|t| format_unix_hhmm(t, tz, tf))
-                    .unwrap_or_else(|| missing_time_placeholder(tf).to_owned());
-                let sender = sanitize_single_line(&sec.sender_handle);
-                let msg_id = sanitize_single_line(&sec.msg_id_hex);
-                let short_id: String = msg_id.chars().take(8).collect();
-                let size_str = sec
-                    .size_bytes
-                    .map_or_else(|| "sealed".to_owned(), format_bytes_brief);
-                let rem = format_remaining_ttl(sec.expires_at_unix, now_unix);
-                lines.push((
-                    Line::from(vec![
-                        Span::styled(format!("{ts_str}  "), theme.dim()),
-                        Span::styled(format!("[SECRET {short_id}] "), theme.warn()),
-                        Span::styled(
-                            format!("from @{sender} ({size_str}, {rem}) — sealed at rest"),
-                            theme.base(),
-                        ),
-                    ]),
-                    notice_gutter,
-                ));
-                lines.push((
-                    Line::from(Span::styled(
-                        format!(
-                            "{notice_pad}decrypt: hogman inbox read-secret {msg_id} --out <file>"
-                        ),
-                        theme.dim(),
-                    )),
-                    notice_gutter,
-                ));
-            }
-            StreamItem::Agent(ar) => {
-                // Strictly metadata-only `AgentResult` (NEVER raw `.bin` bytes!).
-                let ts = format_unix_hhmm(ar.sent_at_unix, tz, tf);
-                let sender = sanitize_single_line(&ar.sender_handle);
-                let msg_id = sanitize_single_line(&ar.msg_id_hex);
-                let short_id: String = msg_id.chars().take(8).collect();
-                let size_str = format_bytes_brief(ar.size_bytes);
-                lines.push((
-                    Line::from(vec![
-                        Span::styled(format!("{ts}  "), theme.dim()),
-                        Span::styled(format!("[AGENT {short_id}] "), theme.warn()),
-                        Span::styled(format!("from @{sender} ({size_str})"), theme.base()),
-                    ]),
-                    notice_gutter,
-                ));
-                lines.push((
-                    Line::from(Span::styled(
-                        format!("{notice_pad}isolated binary artifact (never rendered raw)"),
-                        theme.dim(),
-                    )),
-                    notice_gutter,
                 ));
             }
         }

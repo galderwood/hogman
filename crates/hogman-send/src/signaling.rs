@@ -1,11 +1,11 @@
 //! Signed E2EE offer / decline / cancel signaling over Core Primitive #4 (`msg --app hogman.send`).
 //!
 //! Security invariants:
-//! - Uses ONLY `hogman_client_core::app_msg::send_app_msg_via_ipc` and local `agent_results/`
+//! - Uses ONLY `hogman_client_core::app_msg::send_app_msg_via_ipc` and local `PoboxEnvelopeStore`
 //!   (zero key material, zero `HotKeychain`, zero `RegistryClient`, zero `hogman-net`).
 //! - Redacts `stream_token` in `Debug` and zeroizes sensitive fields on drop.
 //! - Immediately wipes & tombstones consumed, declined, cancelled, expired, revoked-sender, or
-//!   malformed `hogman.send` blobs via `delete_agent_result` (which zero-wipes `.bin`, removes
+//!   malformed `hogman.send` blobs via `PoboxEnvelopeStore::delete` (which zero-wipes `.bin`, removes
 //!   index entries, and tombstones `(sender_peer_id, msg_id)` in `replay.json`).
 
 use std::collections::{HashMap, HashSet};
@@ -21,8 +21,7 @@ use hogman_client_core::app_msg::{AppMsgSendParams, send_app_msg_via_ipc};
 use hogman_client_core::ephemeral_stream::EphemeralStreamToken;
 use hogman_client_core::pobox_query::parse_msg_id_hex;
 use hogman_client_core::state::{
-    AgentResultEnvelope, ClientStore, PenLifecycleStatus, delete_agent_result,
-    list_agent_results_filtered, load_agent_result_bytes_in_dir,
+    ClientStore, EnvelopeLane, PenLifecycleStatus, PoboxEnvelopeStore,
 };
 use hogman_dag::pobox::POBOX_ID_LEN;
 use hogman_dag::{
@@ -45,7 +44,7 @@ const BEST_EFFORT_SIGNAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Stale `decline` message cleanup threshold (`600 s`, matching max ephemeral listener TTL).
 const STALE_DECLINE_MAX_AGE_SECS: i64 = 600;
 
-/// Typed JSON signaling payload carried inside `AgentResult` (`app = "hogman.send"`).
+/// Typed JSON signaling payload carried inside `AppEnvelope` (`app = "hogman.send"`).
 ///
 /// Redacts `stream_token` in [`fmt::Debug`] and zeroizes `stream_token` on drop.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,7 +260,7 @@ pub fn is_authorized_transfer_peer(
             .is_some_and(|d| d.key_alg >= state.min_sig_alg())
 }
 
-/// Validated, live pending incoming transfer offer loaded from `agent_results/` (`hogman.send`).
+/// Validated, live pending incoming transfer offer loaded from `PoboxEnvelopeStore` (`hogman.send`).
 ///
 /// Redacts `stream_token` in [`fmt::Debug`].
 #[derive(Clone)]
@@ -319,22 +318,17 @@ impl PendingOfferRecord {
     }
 }
 
-/// Immediately zero-wipes and replay-tombstones one `agent_results` blob via `delete_agent_result`.
+/// Immediately zero-wipes and replay-tombstones one envelope blob via `PoboxEnvelopeStore::delete`.
 pub fn wipe_signal_blob(
     state_dir: &Path,
     group_id: &GroupId,
     sender_peer_id: &Ed25519PublicKey,
     msg_id: &[u8; POBOX_ID_LEN],
 ) -> anyhow::Result<bool> {
-    Ok(delete_agent_result(
-        state_dir,
-        group_id,
-        sender_peer_id,
-        msg_id,
-    )?)
+    Ok(PoboxEnvelopeStore::new(state_dir, *group_id).delete(sender_peer_id, msg_id)?)
 }
 
-/// Loads all valid, unexpired, uncancelled `hogman.send` offers from `agent_results/` across
+/// Loads all valid, unexpired, uncancelled `hogman.send` offers from `PoboxEnvelopeStore` across
 /// active pens (optionally filtered to `group_filter`), immediately wiping + tombstoning
 /// expired, cancelled, revoked-sender, and malformed blobs!
 pub fn load_and_prune_pending_offers(
@@ -354,9 +348,9 @@ pub fn load_and_prune_pending_offers(
     let mut out = Vec::new();
     for rec in pens {
         let authority = store.load_pen_authority_log(&rec.group_id)?;
-        let metas = list_agent_results_filtered(
-            state_dir,
-            &rec.group_id,
+        let env_store = PoboxEnvelopeStore::new(state_dir, rec.group_id);
+        let metas = env_store.list_filtered(
+            Some(EnvelopeLane::Direct),
             Some(SEND_SIGNALING_APP),
             None,
             None,
@@ -385,17 +379,13 @@ pub fn load_and_prune_pending_offers(
                 continue;
             }
 
-            let raw_opt =
-                load_agent_result_bytes_in_dir(state_dir, &rec.group_id, &meta.sender_pubkey_hex, &msg_id)?;
+            let raw_opt = env_store.load_payload(&meta.sender_pubkey_hex, &msg_id)?;
             let Some(raw) = raw_opt else {
                 to_wipe.push((sender_pk, msg_id));
                 continue;
             };
 
-            let parsed_msg = AgentResultEnvelope::from_canonical_cbor(&raw)
-                .ok()
-                .filter(|env| env.app == SEND_SIGNALING_APP)
-                .and_then(|env| serde_json::from_slice::<SendSignalMessage>(&env.body).ok());
+            let parsed_msg = serde_json::from_slice::<SendSignalMessage>(&raw).ok();
 
             let Some(msg) = parsed_msg else {
                 to_wipe.push((sender_pk, msg_id));
@@ -474,18 +464,18 @@ pub fn load_and_prune_pending_offers(
     Ok(out)
 }
 
-/// Checks `agent_results/` on the sender side for a `Decline` message from `expected_recipient`
-/// matching `transfer_id_hex`. If found, immediately wipes + tombstones the blob and returns
-/// `Ok(Some(reason))`.
+/// Checks `PoboxEnvelopeStore` on the sender side for a `Decline` message from
+/// `expected_recipient` matching `transfer_id_hex`. If found, immediately wipes + tombstones
+/// the blob and returns `Ok(Some(reason))`.
 pub fn consume_matching_decline(
     state_dir: &Path,
     group_id: &GroupId,
     expected_recipient: &Ed25519PublicKey,
     transfer_id_hex: &str,
 ) -> anyhow::Result<Option<String>> {
-    let metas = list_agent_results_filtered(
-        state_dir,
-        group_id,
+    let env_store = PoboxEnvelopeStore::new(state_dir, *group_id);
+    let metas = env_store.list_filtered(
+        Some(EnvelopeLane::Direct),
         Some(SEND_SIGNALING_APP),
         None,
         None,
@@ -498,16 +488,10 @@ pub fn consume_matching_decline(
         let Ok(msg_id) = parse_msg_id_hex(&meta.msg_id_hex) else {
             continue;
         };
-        let Some(raw) =
-            load_agent_result_bytes_in_dir(state_dir, group_id, &meta.sender_pubkey_hex, &msg_id)?
-        else {
+        let Some(raw) = env_store.load_payload(&meta.sender_pubkey_hex, &msg_id)? else {
             continue;
         };
-        let Some(msg) = AgentResultEnvelope::from_canonical_cbor(&raw)
-            .ok()
-            .filter(|env| env.app == SEND_SIGNALING_APP)
-            .and_then(|env| serde_json::from_slice::<SendSignalMessage>(&env.body).ok())
-        else {
+        let Some(msg) = serde_json::from_slice::<SendSignalMessage>(&raw).ok() else {
             continue;
         };
         if let SendSignalMessage::Decline {
@@ -535,7 +519,7 @@ pub async fn send_signal_message(
     msg: &SendSignalMessage,
 ) -> anyhow::Result<()> {
     let payload = serde_json::to_vec(msg)?;
-    let params = AppMsgSendParams::json(group_id, recipient_peer_id, SEND_SIGNALING_APP, payload);
+    let params = AppMsgSendParams::new(group_id, recipient_peer_id, SEND_SIGNALING_APP, payload);
     send_app_msg_via_ipc(ipc_path, &params)
         .await
         .map_err(|err| anyhow::anyhow!("failed delivering hogman.send signaling message: {err}"))?;

@@ -1,19 +1,22 @@
 //! CLI command handlers for `hogman msg`, `hogman shout`, and `hogman inbox`.
 //!
 //! Security rules (Draft v5):
-//! - **Display rule (`S2`):** EVERY peer-controlled string (`body_text`, sender handle,
-//!   `pen_slug`, rejection reason) is rendered exclusively through [`sanitize_cli_display`],
-//!   visibly escaping OSC 52, ANSI escapes, BiDi overrides, and control characters without
-//!   deleting or silently truncating.
-//! - `SecretDrop` and `AgentResult` are shown strictly as metadata; plaintext secrets and raw
-//!   agent bytes are NEVER written to a TTY or logs.
+//! - **Display rule (`S2`):** EVERY peer-controlled string (message text, app namespace, sender
+//!   handle, `pen_slug`, rejection reason) is rendered exclusively through
+//!   [`sanitize_cli_display`], visibly escaping OSC 52, ANSI escapes, BiDi overrides, and control
+//!   characters without deleting or silently truncating.
+//! - Non-`"dm"` / non-`"shout"` app envelopes are shown strictly as metadata in inbox listings
+//!   and `--watch` plain mode; raw payload bytes are NEVER dumped to a TTY or logs.
 
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use hogman_dag::pobox::{MAX_AGENT_RESULT_BYTES, MAX_TEXT_MESSAGE_BYTES, MailBody};
+use hogman_dag::pobox::{
+    MAX_DIRECT_ENVELOPE_BYTES, MAX_SHOUT_ENVELOPE_BYTES, POBOX_APP_DM, POBOX_APP_SHOUT,
+    validate_app_namespace,
+};
 use hogman_dag::{DirectorySnapshot, Ed25519PublicKey, GroupId, derive_pen_transport_key};
 use tokio_util::sync::CancellationToken;
 
@@ -23,11 +26,10 @@ use crate::daemon::{
     default_ipc_socket_path, start_standalone_pobox_sync, subscribe_events_via_daemon_ipc,
 };
 use crate::ops::pobox::{
-    RecipientTarget, SendDirectOutcome, SendShoutOutcome, UnifiedMessageView,
-    consume_secret_drop_to_file, load_or_hydrate_directory, lookup_local_message,
-    parse_msg_id_hex, project_agent_result_meta, query_local_messages, query_local_shouts,
-    read_secret_drop_file, send_agent_result, send_direct_message, send_shout, sync_direct_inbox,
-    sync_shouts, sync_shouts_with_options,
+    EnvelopeView, RecipientTarget, SendDirectOutcome, SendShoutOutcome, load_or_hydrate_directory,
+    lookup_local_envelope, parse_msg_id_hex, project_envelope_meta, query_local_envelopes,
+    send_direct_envelope, send_shout_envelope, sync_direct_inbox, sync_shouts,
+    sync_shouts_with_options,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
@@ -37,11 +39,9 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, PenLifecycleStatus,
-    SealedSecretIndexEntry, delete_agent_result, list_agent_results, list_agent_results_filtered,
-    list_inbox_entries, list_sealed_secrets, open_hot_keychain, reset_clock_watermark,
-    sweep_expired_agent_results, sweep_expired_sealed_secrets, validate_agent_result_app,
-    validate_agent_result_content_type,
+    ClientStore, EnvelopeLane, PenLifecycleStatus, PoboxEnvelopeStore,
+    atomic_write_private_user_path, open_hot_keychain, reset_clock_watermark,
+    write_private_file_exclusive,
 };
 
 use super::knock::{PromptOutcome, StdApproveIo, prompt_exact_token};
@@ -95,64 +95,73 @@ pub fn format_send_shout_summary(pen_slug: &str, outcome: &SendShoutOutcome) -> 
     )
 }
 
-/// Renders inbox text messages, sealed-secret metadata, and agent-result metadata with every
+/// Renders inbox messages (`"dm"` / `"shout"`) and custom `--app` envelope metadata with every
 /// peer-controlled string passed exclusively through [`sanitize_cli_display`].
 ///
-/// Never renders `SecretDrop` plaintext or raw `AgentResult` bytes.
+/// Never renders raw bytes for custom app envelopes.
 pub fn format_inbox_display(
     pen_slug: &str,
-    entries: &[InboxEntry],
-    secrets: &[SealedSecretIndexEntry],
-    agent_results: &[AgentResultMeta],
+    envelopes: &[EnvelopeView],
     dir: Option<&DirectorySnapshot>,
 ) -> String {
     let safe_pen = sanitize_cli_display(pen_slug);
-    if entries.is_empty() && secrets.is_empty() && agent_results.is_empty() {
+    if envelopes.is_empty() {
         return format!("Inbox — {safe_pen} (empty)");
+    }
+
+    let mut human_lines: Vec<String> = Vec::new();
+    let mut app_lines: Vec<String> = Vec::new();
+
+    for env in envelopes {
+        let sender = env
+            .sender_handle
+            .as_deref()
+            .map(|h| format!("@{}", sanitize_cli_display(h)))
+            .unwrap_or_else(|| resolve_sender_label(&env.sender_peer_id, dir));
+        let when = style::format_unix_brief(env.sent_at_unix);
+
+        if env.app == POBOX_APP_DM && env.lane == EnvelopeLane::Direct {
+            let safe_body = match env.text.as_deref() {
+                Some(t) => sanitize_cli_display(t),
+                None => format!("<binary {} bytes>", env.byte_len),
+            };
+            human_lines.push(format!("  [dm] {sender} ({when}): {safe_body}"));
+        } else if env.app == POBOX_APP_SHOUT && env.lane == EnvelopeLane::Shout {
+            let tag = match (env.pinned, env.shout_seq) {
+                (true, Some(seq)) => format!("[pinned #{seq}]"),
+                (true, None) => "[pinned]".to_owned(),
+                (false, Some(seq)) => format!("[shout #{seq}]"),
+                (false, None) => "[shout]".to_owned(),
+            };
+            let safe_body = match env.text.as_deref() {
+                Some(t) => sanitize_cli_display(t),
+                None => format!("<binary {} bytes>", env.byte_len),
+            };
+            human_lines.push(format!("  {tag} {sender} ({when}): {safe_body}"));
+        } else {
+            let safe_app = sanitize_cli_display(&env.app);
+            let safe_id = sanitize_cli_display(&env.msg_id);
+            let safe_sender_pk = sanitize_cli_display(&env.sender_peer_id);
+            app_lines.push(format!(
+                "  [{safe_app} {safe_id} — {} bytes from {sender} ({when})]\n    hogman inbox read --sender {safe_sender_pk} {safe_id}",
+                env.byte_len
+            ));
+        }
     }
 
     let mut sections: Vec<String> = Vec::new();
     let mut main_section = format!("Inbox — {safe_pen}");
-    for entry in entries {
-        let sender = resolve_sender_label(&entry.sender_pubkey_hex, dir);
-        let tag = match entry.kind {
-            InboxKind::DirectText => "[dm]".to_owned(),
-            InboxKind::Shout => match entry.shout_seq {
-                Some(seq) => format!("[shout #{seq}]"),
-                None => "[shout]".to_owned(),
-            },
-            InboxKind::PinnedShout => match entry.shout_seq {
-                Some(seq) => format!("[pinned #{seq}]"),
-                None => "[pinned]".to_owned(),
-            },
-        };
-        let safe_body = sanitize_cli_display(&entry.body_text);
-        let when = style::format_unix_brief(entry.sent_at_unix);
-        main_section.push_str(&format!("\n  {tag} {sender} ({when}): {safe_body}"));
+    for line in human_lines {
+        main_section.push('\n');
+        main_section.push_str(&line);
     }
     sections.push(main_section);
 
-    if !secrets.is_empty() {
-        let mut block = String::from("Sealed secrets:");
-        for sec in secrets {
-            let safe_id = sanitize_cli_display(&sec.msg_id_hex);
-            let exp = style::format_unix_brief(sec.expires_at_unix);
-            block.push_str(&format!(
-                "\n  [sealed secret {safe_id} — expires {exp}]\n    hogman inbox read-secret {safe_id} --out <path>"
-            ));
-        }
-        sections.push(block);
-    }
-
-    if !agent_results.is_empty() {
-        let mut block = String::from("Agent results:");
-        for ar in agent_results {
-            let safe_id = sanitize_cli_display(&ar.msg_id_hex);
-            let sender = resolve_sender_label(&ar.sender_pubkey_hex, dir);
-            block.push_str(&format!(
-                "\n  [agent result {safe_id} — {} bytes from {sender}]",
-                ar.byte_len
-            ));
+    if !app_lines.is_empty() {
+        let mut block = String::from("App envelopes:");
+        for line in app_lines {
+            block.push('\n');
+            block.push_str(&line);
         }
         sections.push(block);
     }
@@ -167,10 +176,8 @@ pub(super) struct MsgCommandArgs {
     pub pen: Option<String>,
     pub peer: Option<String>,
     pub app: Option<String>,
-    pub content_type: Option<String>,
     pub stdin: bool,
     pub file: Option<PathBuf>,
-    pub secret_file: Option<PathBuf>,
 }
 
 /// Source of raw bytes for `--peer` payloads (`inline`, `--stdin`, or `--file`).
@@ -184,46 +191,28 @@ pub(crate) enum MsgPayloadSource {
 /// Disambiguated `hogman msg` invocation mode (`DX-08`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParsedMsgInvocation {
-    HandleText {
+    HandleDm {
         recipient: String,
         text: String,
     },
-    HandleSecret {
-        recipient: String,
-        secret_file: PathBuf,
-    },
-    PeerText {
-        peer: String,
-        source: MsgPayloadSource,
-    },
-    PeerSecret {
-        peer: String,
-        secret_file: PathBuf,
-    },
-    PeerAgentResult {
+    PeerEnvelope {
         peer: String,
         app: String,
-        content_type: String,
         source: MsgPayloadSource,
     },
 }
 
 /// Resolves the `hogman msg` positional + flag grammar fail-closed (`DX-08`):
 /// - With `--peer`: accepts 0 or 1 positional payload (2+ is an error); `--stdin`, `--file`,
-///   and inline payload are mutually exclusive; `--app` defaults `--content-type` to
-///   `application/json` and rejects `--secret-file`.
-/// - Without `--peer`: `--app`, `--content-type`, `--stdin`, and `--file` are rejected;
-///   positional 0 is `<recipient>` and positional 1 is optional `<text>` (mutually exclusive
-///   with `--secret-file`).
-#[allow(clippy::too_many_arguments)]
+///   and inline payload are mutually exclusive; `--app` defaults to `"dm"`.
+/// - Without `--peer`: `--app`, `--stdin`, and `--file` are rejected; positional 0 is
+///   `<recipient>` and positional 1 is `<text>` (sent with `app = "dm"`).
 pub(crate) fn parse_msg_invocation(
     args: Vec<String>,
     peer: Option<String>,
     app: Option<String>,
-    content_type: Option<String>,
     stdin: bool,
     file: Option<PathBuf>,
-    secret_file: Option<PathBuf>,
 ) -> anyhow::Result<ParsedMsgInvocation> {
     if let Some(peer_sel) = peer {
         if args.len() > 1 {
@@ -233,38 +222,12 @@ pub(crate) fn parse_msg_invocation(
             );
         }
         let inline = args.into_iter().next();
-
-        if let Some(app_ns) = app {
-            if secret_file.is_some() {
-                bail!("--secret-file cannot be combined with --app");
-            }
-            validate_agent_result_app(&app_ns)?;
-            let ct = content_type.unwrap_or_else(|| "application/json".to_owned());
-            validate_agent_result_content_type(&ct)?;
-            let source = resolve_single_payload_source(inline, stdin, file)?;
-            return Ok(ParsedMsgInvocation::PeerAgentResult {
-                peer: peer_sel,
-                app: app_ns,
-                content_type: ct,
-                source,
-            });
-        }
-
-        if content_type.is_some() {
-            bail!("--content-type requires --app");
-        }
-        if let Some(sf) = secret_file {
-            if inline.is_some() || stdin || file.is_some() {
-                bail!("--secret-file cannot be combined with inline text, --stdin, or --file");
-            }
-            return Ok(ParsedMsgInvocation::PeerSecret {
-                peer: peer_sel,
-                secret_file: sf,
-            });
-        }
+        let app_ns = app.unwrap_or_else(|| POBOX_APP_DM.to_owned());
+        validate_app_namespace(&app_ns)?;
         let source = resolve_single_payload_source(inline, stdin, file)?;
-        return Ok(ParsedMsgInvocation::PeerText {
+        return Ok(ParsedMsgInvocation::PeerEnvelope {
             peer: peer_sel,
+            app: app_ns,
             source,
         });
     }
@@ -272,34 +235,24 @@ pub(crate) fn parse_msg_invocation(
     if app.is_some() {
         bail!("--app requires --peer <64-hex | @handle/device>");
     }
-    if content_type.is_some() {
-        bail!("--content-type requires --peer and --app");
-    }
     if stdin || file.is_some() {
         bail!("--stdin and --file require --peer");
     }
 
     let mut iter = args.into_iter();
     let Some(recipient) = iter.next() else {
-        bail!("usage: `hogman msg <recipient> (<text> | --secret-file <path>)` or `hogman msg --peer <peer> --app <ns> (<payload> | --stdin | --file <path>)`");
+        bail!(
+            "usage: `hogman msg <recipient> <text>` or `hogman msg --peer <peer> [--app <ns>] (<payload> | --stdin | --file <path>)`"
+        );
     };
-    let text = iter.next();
+    let Some(text) = iter.next() else {
+        bail!("message text is required");
+    };
     if iter.next().is_some() {
-        bail!("too many positional arguments for `hogman msg <recipient> [text]`");
+        bail!("too many positional arguments for `hogman msg <recipient> <text>`");
     }
 
-    match (text, secret_file) {
-        (Some(msg), None) => Ok(ParsedMsgInvocation::HandleText {
-            recipient,
-            text: msg,
-        }),
-        (None, Some(path)) => Ok(ParsedMsgInvocation::HandleSecret {
-            recipient,
-            secret_file: path,
-        }),
-        (Some(_), Some(_)) => bail!("specify either message text or --secret-file, not both"),
-        (None, None) => bail!("message text or --secret-file is required"),
-    }
+    Ok(ParsedMsgInvocation::HandleDm { recipient, text })
 }
 
 fn resolve_single_payload_source(
@@ -395,91 +348,46 @@ fn load_payload_bytes(source: &MsgPayloadSource, max_bytes: usize) -> anyhow::Re
     }
 }
 
-/// CLI entrypoint for `hogman msg` (handle DM / SecretDrop OR `--peer` / `--app` single-device).
+/// CLI entrypoint for `hogman msg` (handle DM OR `--peer` / `--app` single-device envelope).
 pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Result<()> {
     let reads_stdin = cmd.stdin;
-    let parsed = parse_msg_invocation(
-        cmd.args,
-        cmd.peer,
-        cmd.app,
-        cmd.content_type,
-        cmd.stdin,
-        cmd.file,
-        cmd.secret_file,
-    )?;
+    let parsed = parse_msg_invocation(cmd.args, cmd.peer, cmd.app, cmd.stdin, cmd.file)?;
 
-    // Fail-closed local payload + envelope validation BEFORE opening network connections.
+    // Fail-closed local payload + namespace validation BEFORE opening network connections.
     enum PreparedSend {
-        Handle {
+        HandleDm {
             recipient: String,
-            body: MailBody,
+            payload: Vec<u8>,
         },
-        PeerDirect {
-            peer_selector: String,
-            body: MailBody,
-        },
-        PeerAgentResult {
+        PeerEnvelope {
             peer_selector: String,
             app: String,
-            content_type: String,
-            raw_body: Vec<u8>,
+            payload: Vec<u8>,
         },
     }
 
     let prepared = match parsed {
-        ParsedMsgInvocation::HandleText { recipient, text } => {
-            if text.len() > MAX_TEXT_MESSAGE_BYTES {
+        ParsedMsgInvocation::HandleDm { recipient, text } => {
+            if text.len() > MAX_DIRECT_ENVELOPE_BYTES {
                 bail!(
-                    "message text ({} bytes) exceeds maximum {MAX_TEXT_MESSAGE_BYTES} bytes (never truncated)",
+                    "message text ({} bytes) exceeds maximum {MAX_DIRECT_ENVELOPE_BYTES} bytes (never truncated)",
                     text.len()
                 );
             }
-            PreparedSend::Handle {
+            PreparedSend::HandleDm {
                 recipient,
-                body: MailBody::TextMessage(text),
+                payload: text.into_bytes(),
             }
         }
-        ParsedMsgInvocation::HandleSecret {
-            recipient,
-            secret_file,
-        } => {
-            let mut secret = read_secret_drop_file(&secret_file)?;
-            PreparedSend::Handle {
-                recipient,
-                body: MailBody::SecretDrop(std::mem::take(&mut *secret)),
+        ParsedMsgInvocation::PeerEnvelope { peer, app, source } => {
+            let payload = load_payload_bytes(&source, MAX_DIRECT_ENVELOPE_BYTES)?;
+            if app == POBOX_APP_DM && std::str::from_utf8(&payload).is_err() {
+                bail!("message text for app '{POBOX_APP_DM}' must be valid UTF-8 (pass --app <namespace> for binary payloads)");
             }
-        }
-        ParsedMsgInvocation::PeerText { peer, source } => {
-            let bytes = load_payload_bytes(&source, MAX_TEXT_MESSAGE_BYTES)?;
-            let text = String::from_utf8(bytes)
-                .map_err(|err| anyhow::anyhow!("message text is not valid UTF-8: {err}"))?;
-            PreparedSend::PeerDirect {
-                peer_selector: peer,
-                body: MailBody::TextMessage(text),
-            }
-        }
-        ParsedMsgInvocation::PeerSecret { peer, secret_file } => {
-            let mut secret = read_secret_drop_file(&secret_file)?;
-            PreparedSend::PeerDirect {
-                peer_selector: peer,
-                body: MailBody::SecretDrop(std::mem::take(&mut *secret)),
-            }
-        }
-        ParsedMsgInvocation::PeerAgentResult {
-            peer,
-            app,
-            content_type,
-            source,
-        } => {
-            let raw_body = load_payload_bytes(&source, MAX_AGENT_RESULT_BYTES)?;
-            let env = AgentResultEnvelope::new(&app, &content_type, raw_body.clone())?;
-            env.validate_for_send()?;
-            let _ = env.to_canonical_cbor()?;
-            PreparedSend::PeerAgentResult {
+            PreparedSend::PeerEnvelope {
                 peer_selector: peer,
                 app,
-                content_type,
-                raw_body,
+                payload,
             }
         }
     };
@@ -497,13 +405,6 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     if let Err(err) = sweep_expired_doors(&store, &keychain) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before send");
     }
-    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
-        tracing::warn!(
-            pen = %rec.pen_slug,
-            %err,
-            "failed sweeping expired sealed secrets before send"
-        );
-    }
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client = RegistryClient::for_state_dir(
@@ -518,68 +419,47 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     let dir =
         load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device).await?;
 
-    let (display_recipient, app_meta, content_type_meta, outcome) = match prepared {
-        PreparedSend::Handle { recipient, body } => {
-            let out = send_direct_message(
+    let (display_recipient, app_sent, outcome) = match prepared {
+        PreparedSend::HandleDm { recipient, payload } => {
+            let out = send_direct_envelope(
                 &client,
                 &sk_device,
                 &state,
-                &dir,
+                Some(&dir),
                 RecipientTarget::Handle(recipient.clone()),
-                body,
+                POBOX_APP_DM,
+                payload,
                 now_unix,
             )
             .await?;
-            (recipient, None, None, out)
+            (recipient, POBOX_APP_DM.to_owned(), out)
         }
-        PreparedSend::PeerDirect {
-            peer_selector,
-            body,
-        } => {
-            let resolved = resolve_stream_peer_arg(&state, Some(&dir), &peer_selector, false)?;
-            let out = send_direct_message(
-                &client,
-                &sk_device,
-                &state,
-                &dir,
-                RecipientTarget::Device(resolved.peer_id),
-                body,
-                now_unix,
-            )
-            .await?;
-            (resolved.peer_id.to_hex(), None, None, out)
-        }
-        PreparedSend::PeerAgentResult {
+        PreparedSend::PeerEnvelope {
             peer_selector,
             app,
-            content_type,
-            raw_body,
+            payload,
         } => {
             let resolved = resolve_stream_peer_arg(&state, Some(&dir), &peer_selector, false)?;
-            let out = send_agent_result(
+            let out = send_direct_envelope(
                 &client,
                 &sk_device,
                 &state,
-                resolved.peer_id,
+                Some(&dir),
+                RecipientTarget::Device(resolved.peer_id),
                 &app,
-                &content_type,
-                &raw_body,
+                payload,
                 now_unix,
             )
             .await?;
-            (
-                resolved.peer_id.to_hex(),
-                Some(app),
-                Some(content_type),
-                out,
-            )
+            (resolved.peer_id.to_hex(), app, out)
         }
     };
 
     if ctx.json {
-        let mut json = serde_json::json!({
+        let json = serde_json::json!({
             "pen": rec.pen_slug,
             "recipient": display_recipient,
+            "app": app_sent,
             "target_devices": outcome.target_devices.len(),
             "accepted": outcome.accepted_msg_ids.iter().map(hex::encode).collect::<Vec<_>>(),
             "rejected": outcome.rejected.iter().map(|r| serde_json::json!({
@@ -588,14 +468,6 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
                 "reason": r.reason,
             })).collect::<Vec<_>>(),
         });
-        if let Some(obj) = json.as_object_mut() {
-            if let Some(app_val) = app_meta {
-                obj.insert("app".to_owned(), serde_json::Value::String(app_val));
-            }
-            if let Some(ct_val) = content_type_meta {
-                obj.insert("content_type".to_owned(), serde_json::Value::String(ct_val));
-            }
-        }
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
         println!("{}", format_send_direct_summary(&display_recipient, &outcome));
@@ -603,13 +475,23 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     Ok(())
 }
 
-/// CLI entrypoint for `hogman shout [--pen <pen>] [--pin] <text>`.
+/// CLI entrypoint for `hogman shout [--pen <pen>] [--pin] [--app <ns>] <text>`.
 pub(super) async fn run_shout(
     ctx: &CliContext,
     pen: Option<String>,
     pinned: bool,
+    app: Option<String>,
     text: String,
 ) -> anyhow::Result<()> {
+    let app_ns = app.unwrap_or_else(|| POBOX_APP_SHOUT.to_owned());
+    validate_app_namespace(&app_ns)?;
+    if text.len() > MAX_SHOUT_ENVELOPE_BYTES {
+        bail!(
+            "shout payload ({} bytes) exceeds maximum {MAX_SHOUT_ENVELOPE_BYTES} bytes (never truncated)",
+            text.len()
+        );
+    }
+
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
@@ -618,13 +500,6 @@ pub(super) async fn run_shout(
     let now_unix = unix_now_secs();
     if let Err(err) = sweep_expired_doors(&store, &keychain) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
-    }
-    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
-        tracing::warn!(
-            pen = %rec.pen_slug,
-            %err,
-            "failed sweeping expired sealed secrets before shout"
-        );
     }
     let sk_sender = if pinned {
         let owner = crate::state::open_owner_vault_with_cache(
@@ -662,11 +537,22 @@ pub(super) async fn run_shout(
         }
     };
 
-    let outcome = send_shout(&client, &sk_sender, &state, &gmk, &text, pinned, now_unix).await?;
+    let outcome = send_shout_envelope(
+        &client,
+        &sk_sender,
+        &state,
+        &gmk,
+        &app_ns,
+        text.into_bytes(),
+        pinned,
+        now_unix,
+    )
+    .await?;
 
     if ctx.json {
         let json = serde_json::json!({
             "pen": rec.pen_slug,
+            "app": app_ns,
             "msg_id": hex::encode(outcome.msg_id),
             "gmk_epoch": outcome.gmk_epoch,
             "pinned": outcome.pinned,
@@ -679,12 +565,17 @@ pub(super) async fn run_shout(
     Ok(())
 }
 
-/// CLI entrypoint for `hogman inbox [--pen <pen>]` (and hidden `--reset-clock-guard`).
+/// CLI entrypoint for `hogman inbox [--pen <pen>] [--app <ns>]` (and hidden `--reset-clock-guard`).
 pub(super) async fn run_inbox(
     ctx: &CliContext,
     pen: Option<String>,
+    app_filter: Option<String>,
     reset_clock_guard: bool,
 ) -> anyhow::Result<()> {
+    if let Some(ref app) = app_filter {
+        validate_app_namespace(app)?;
+    }
+
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
@@ -723,13 +614,6 @@ pub(super) async fn run_inbox(
     }
     if let Err(err) = sweep_expired_doors(&store, &keychain) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before inbox sync");
-    }
-    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
-        tracing::warn!(
-            pen = %rec.pen_slug,
-            %err,
-            "failed sweeping expired sealed secrets before inbox sync"
-        );
     }
 
     let master_seed = load_master_seed_readonly(&keychain)?;
@@ -826,9 +710,6 @@ pub(super) async fn run_inbox(
         }
     }
 
-    let entries = list_inbox_entries(&store, &rec.group_id)?;
-    let secrets = list_sealed_secrets(&store, &rec.group_id)?;
-    let agent_results = list_agent_results(&store, &rec.group_id)?;
     let display_dir = match load_or_hydrate_directory(
         &store,
         &keychain,
@@ -851,12 +732,21 @@ pub(super) async fn run_inbox(
         }
     };
 
+    let envelopes = query_local_envelopes(
+        &ctx.state_dir,
+        &rec.group_id,
+        &rec.pen_slug,
+        display_dir.as_ref(),
+        None,
+        app_filter.as_deref(),
+        None,
+        None,
+    )?;
+
     if ctx.json {
         let mut json = serde_json::json!({
             "pen": rec.pen_slug,
-            "messages": entries,
-            "sealed_secrets": secrets,
-            "agent_results": agent_results,
+            "messages": envelopes,
         });
         if !sync_warnings.is_empty()
             && let Some(obj) = json.as_object_mut()
@@ -870,79 +760,7 @@ pub(super) async fn run_inbox(
         }
         println!(
             "{}",
-            format_inbox_display(
-                &rec.pen_slug,
-                &entries,
-                &secrets,
-                &agent_results,
-                display_dir.as_ref(),
-            )
-        );
-    }
-    Ok(())
-}
-
-/// CLI entrypoint for `hogman inbox read-secret [--pen <pen>] [--force] <msg_id> --out <path>`.
-pub(super) async fn run_inbox_read_secret(
-    ctx: &CliContext,
-    pen: Option<String>,
-    msg_id_hex: String,
-    out_path: PathBuf,
-    force: bool,
-) -> anyhow::Result<()> {
-    let msg_id = parse_msg_id_hex(&msg_id_hex)?;
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-    note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
-    let now_unix = unix_now_secs();
-    if let Err(err) = sweep_expired_doors(&store, &keychain) {
-        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before read-secret");
-    }
-    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
-        tracing::warn!(
-            pen = %rec.pen_slug,
-            %err,
-            "failed sweeping expired sealed secrets before read-secret"
-        );
-    }
-    let master_seed = load_master_seed_readonly(&keychain)?;
-    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let client = RegistryClient::for_state_dir(
-        store.root_dir(),
-        rec.registry_url.clone(),
-        ctx.allow_insecure_http,
-    )?;
-    let (state, _meta) =
-        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
-    let device_kp = load_device_hybrid_kem(&keychain, rec.group_id)?;
-
-    let bytes_written = consume_secret_drop_to_file(
-        &store,
-        &state,
-        &sk_device.public_key(),
-        &device_kp,
-        &msg_id,
-        &out_path,
-        now_unix,
-        force,
-    )?;
-
-    if ctx.json {
-        let json = serde_json::json!({
-            "pen": rec.pen_slug,
-            "msg_id": hex::encode(msg_id),
-            "out_path": out_path.display().to_string(),
-            "bytes_written": bytes_written,
-            "deleted_from_inbox": true,
-        });
-        println!("{}", serde_json::to_string_pretty(&json)?);
-    } else {
-        println!(
-            "wrote {bytes_written} secret byte(s) to '{}' (mode 0600) and deleted sealed envelope {}",
-            out_path.display(),
-            hex::encode(msg_id)
+            format_inbox_display(&rec.pen_slug, &envelopes, display_dir.as_ref())
         );
     }
     Ok(())
@@ -961,7 +779,7 @@ pub(crate) struct InboxWatchArgs {
 
 fn write_watch_item<W: std::io::Write>(
     writer: &mut W,
-    view: &UnifiedMessageView,
+    view: &EnvelopeView,
     json: bool,
 ) -> anyhow::Result<()> {
     if json {
@@ -973,62 +791,32 @@ fn write_watch_item<W: std::io::Write>(
             .sender_handle
             .as_deref()
             .map(|h| format!("@{}", sanitize_cli_display(h)))
-            .unwrap_or_else(|| sanitize_cli_display(&view.sender_peer_id.chars().take(12).collect::<String>()));
-        match view.kind {
-            "dm" => {
-                let text = view
-                    .body
-                    .as_ref()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                writeln!(writer, "[dm] {sender}: {}", sanitize_cli_display(text))?;
-            }
-            "shout" => {
-                let text = view
-                    .body
-                    .as_ref()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let tag = if view.pinned == Some(true) {
-                    "[pinned]"
-                } else {
-                    "[shout]"
-                };
-                writeln!(writer, "{tag} {sender}: {}", sanitize_cli_display(text))?;
-            }
-            "secret_drop" => {
-                writeln!(
-                    writer,
-                    "[sealed secret {} from {sender} — {} bytes]",
-                    sanitize_cli_display(&view.msg_id),
-                    view.byte_len.unwrap_or(0)
-                )?;
-            }
-            "agent_result" => {
-                let app_label = view.app.as_deref().unwrap_or("unknown");
-                writeln!(
-                    writer,
-                    "[agent result {} app={} from {sender} — {} bytes]",
-                    sanitize_cli_display(&view.msg_id),
-                    sanitize_cli_display(app_label),
-                    view.byte_len.unwrap_or(0)
-                )?;
-            }
-            other => {
-                writeln!(writer, "[{other}] {}", sanitize_cli_display(&view.msg_id))?;
-            }
+            .unwrap_or_else(|| {
+                sanitize_cli_display(&view.sender_peer_id.chars().take(12).collect::<String>())
+            });
+        if view.lane == EnvelopeLane::Direct && view.app == POBOX_APP_DM {
+            let text = view.text.as_deref().unwrap_or("");
+            writeln!(writer, "[dm] {sender}: {}", sanitize_cli_display(text))?;
+        } else if view.lane == EnvelopeLane::Shout && view.app == POBOX_APP_SHOUT {
+            let text = view.text.as_deref().unwrap_or("");
+            let tag = if view.pinned { "[pinned]" } else { "[shout]" };
+            writeln!(writer, "{tag} {sender}: {}", sanitize_cli_display(text))?;
+        } else {
+            writeln!(
+                writer,
+                "[{} {} from {sender} — {} bytes]",
+                sanitize_cli_display(&view.app),
+                sanitize_cli_display(&view.msg_id),
+                view.byte_len
+            )?;
         }
     }
     writer.flush()?;
     Ok(())
 }
 
-fn dedup_key(view: &UnifiedMessageView) -> (String, String, String) {
-    (
-        view.kind.to_owned(),
-        view.sender_peer_id.clone(),
-        view.msg_id.clone(),
-    )
+fn dedup_key(view: &EnvelopeView) -> (EnvelopeLane, String, String) {
+    (view.lane, view.sender_peer_id.clone(), view.msg_id.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1043,54 +831,20 @@ fn emit_initial_watch_backlog<W: std::io::Write>(
     since: Option<&str>,
     json: bool,
     writer: &mut W,
-) -> anyhow::Result<HashSet<(String, String, String)>> {
+) -> anyhow::Result<HashSet<(EnvelopeLane, String, String)>> {
     let mut seen = HashSet::new();
-
-    if shouts_only {
-        if from_start {
-            let existing = query_local_shouts(state_dir, group_id, pen_slug, dir, None, None)?;
-            for item in existing {
-                if seen.insert(dedup_key(&item)) {
-                    write_watch_item(writer, &item, json)?;
-                }
-            }
-        } else if let Some(cursor) = since {
-            let all_existing = query_local_shouts(state_dir, group_id, pen_slug, dir, None, None)?;
-            let replay =
-                query_local_shouts(state_dir, group_id, pen_slug, dir, Some(cursor), None)
-                    .map_err(|err| {
-                        anyhow::anyhow!(
-                            "{err} (pass --from-start to replay from the beginning)"
-                        )
-                    })?;
-            for item in all_existing {
-                seen.insert(dedup_key(&item));
-            }
-            for item in replay {
-                seen.insert(dedup_key(&item));
-                write_watch_item(writer, &item, json)?;
-            }
-        } else {
-            let all_existing = query_local_shouts(state_dir, group_id, pen_slug, dir, None, None)?;
-            for item in all_existing {
-                seen.insert(dedup_key(&item));
-            }
-        }
-        return Ok(seen);
-    }
-
-    let include_shouts = app_filter.is_none();
+    let lane_filter = shouts_only.then_some(EnvelopeLane::Shout);
 
     if from_start {
-        let existing = query_local_messages(
+        let existing = query_local_envelopes(
             state_dir,
             group_id,
             pen_slug,
             dir,
+            lane_filter,
             app_filter,
             None,
             None,
-            include_shouts,
         )?;
         for item in existing {
             if seen.insert(dedup_key(&item)) {
@@ -1098,27 +852,25 @@ fn emit_initial_watch_backlog<W: std::io::Write>(
             }
         }
     } else if let Some(cursor) = since {
-        // Record all currently persisted items as seen, while emitting ONLY those strictly
-        // after `since`.
-        let all_existing = query_local_messages(
+        let all_existing = query_local_envelopes(
             state_dir,
             group_id,
             pen_slug,
             dir,
+            lane_filter,
             app_filter,
             None,
             None,
-            include_shouts,
         )?;
-        let replay = query_local_messages(
+        let replay = query_local_envelopes(
             state_dir,
             group_id,
             pen_slug,
             dir,
+            lane_filter,
             app_filter,
             Some(cursor),
             None,
-            include_shouts,
         )
         .map_err(|err| {
             anyhow::anyhow!("{err} (pass --from-start to replay from the beginning)")
@@ -1131,17 +883,17 @@ fn emit_initial_watch_backlog<W: std::io::Write>(
             write_watch_item(writer, &item, json)?;
         }
     } else {
-        // Cold-start default (§5.2): mark already-persisted items as seen without emitting so
-        // only newly arriving messages after startup are streamed.
-        let all_existing = query_local_messages(
+        // Cold-start default: mark already-persisted envelopes as seen without emitting so
+        // only newly arriving envelopes after startup are streamed.
+        let all_existing = query_local_envelopes(
             state_dir,
             group_id,
             pen_slug,
             dir,
+            lane_filter,
             app_filter,
             None,
             None,
-            include_shouts,
         )?;
         for item in all_existing {
             seen.insert(dedup_key(&item));
@@ -1159,7 +911,7 @@ fn handle_live_daemon_event<W: std::io::Write>(
     shouts_only: bool,
     json: bool,
     ev: DaemonEvent,
-    seen: &mut HashSet<(String, String, String)>,
+    seen: &mut HashSet<(EnvelopeLane, String, String)>,
     writer: &mut W,
 ) -> anyhow::Result<bool> {
     let want_gid_hex = group_id.to_hex();
@@ -1169,34 +921,32 @@ fn handle_live_daemon_event<W: std::io::Write>(
 
     match ev {
         DaemonEvent::PenRevoked { .. } => Ok(false),
-        DaemonEvent::MessageReceived {
-            kind,
+        DaemonEvent::PoboxDirectReceived {
+            app,
             msg_id,
             sender_peer_id,
-            app,
             ..
         } => {
             if shouts_only {
                 return Ok(true);
             }
             if let Some(want_app) = app_filter
-                && (kind != "agent_result" || app.as_deref() != Some(want_app))
+                && app != want_app
             {
                 return Ok(true);
             }
-            let key = (kind.clone(), sender_peer_id.clone(), msg_id.clone());
+            let key = (EnvelopeLane::Direct, sender_peer_id.clone(), msg_id.clone());
             if seen.contains(&key) {
                 return Ok(true);
             }
             let dir = ClientStore::open_readonly(state_dir.to_path_buf())
                 .ok()
                 .and_then(|s| s.get_pen(group_id).and_then(|r| r.directory.clone()));
-            if let Some(view) = lookup_local_message(
+            if let Some(view) = lookup_local_envelope(
                 state_dir,
                 group_id,
                 pen_slug,
                 dir.as_ref(),
-                &kind,
                 &sender_peer_id,
                 &msg_id,
             )? {
@@ -1206,26 +956,33 @@ fn handle_live_daemon_event<W: std::io::Write>(
             Ok(true)
         }
         DaemonEvent::ShoutReceived {
+            app,
             msg_id,
             sender_peer_id,
             ..
         } => {
-            if app_filter.is_some() {
+            let effective_app = if app.is_empty() {
+                POBOX_APP_SHOUT
+            } else {
+                app.as_str()
+            };
+            if let Some(want_app) = app_filter
+                && effective_app != want_app
+            {
                 return Ok(true);
             }
-            let key = ("shout".to_owned(), sender_peer_id.clone(), msg_id.clone());
+            let key = (EnvelopeLane::Shout, sender_peer_id.clone(), msg_id.clone());
             if seen.contains(&key) {
                 return Ok(true);
             }
             let dir = ClientStore::open_readonly(state_dir.to_path_buf())
                 .ok()
                 .and_then(|s| s.get_pen(group_id).and_then(|r| r.directory.clone()));
-            if let Some(view) = lookup_local_message(
+            if let Some(view) = lookup_local_envelope(
                 state_dir,
                 group_id,
                 pen_slug,
                 dir.as_ref(),
-                "shout",
                 &sender_peer_id,
                 &msg_id,
             )? {
@@ -1250,11 +1007,8 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
     writer: &mut W,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    if args.shouts_only && args.app.is_some() {
-        bail!("--shouts cannot be combined with --app");
-    }
     if let Some(ref app) = args.app {
-        validate_agent_result_app(app)?;
+        validate_app_namespace(app)?;
     }
 
     let store_ro = ClientStore::open_readonly(ctx.state_dir.clone())?;
@@ -1305,7 +1059,6 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
                 ev = stream.next_event() => ev?,
             };
             let Some(ev) = next else {
-                // Clean EOF from daemon (shutdown, lag disconnect, or pen_revoked close).
                 return Ok(());
             };
             if !handle_live_daemon_event(
@@ -1411,22 +1164,29 @@ pub(super) async fn run_inbox_watch(ctx: &CliContext, args: InboxWatchArgs) -> a
     res
 }
 
-/// CLI entrypoint for `hogman inbox --shouts [--json] [--since <cursor>] [--pen <slug>]`.
+/// CLI entrypoint for `hogman inbox --shouts [--json] [--app <ns>] [--since <cursor>] [--pen <slug>]`.
 pub(super) async fn run_inbox_shouts(
     ctx: &CliContext,
     pen: Option<String>,
+    app_filter: Option<String>,
     since: Option<String>,
 ) -> anyhow::Result<()> {
+    if let Some(ref app) = app_filter {
+        validate_app_namespace(app)?;
+    }
+
     let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
 
-    let shouts = query_local_shouts(
+    let shouts = query_local_envelopes(
         &ctx.state_dir,
         &rec.group_id,
         &rec.pen_slug,
         rec.directory.as_ref(),
+        Some(EnvelopeLane::Shout),
+        app_filter.as_deref(),
         since.as_deref(),
         None,
     )?;
@@ -1451,16 +1211,26 @@ pub(super) async fn run_inbox_shouts(
                 .sender_handle
                 .as_deref()
                 .map(|h| format!("@{}", sanitize_cli_display(h)))
-                .unwrap_or_else(|| sanitize_cli_display(&s.sender_peer_id.chars().take(12).collect::<String>()));
+                .unwrap_or_else(|| {
+                    sanitize_cli_display(&s.sender_peer_id.chars().take(12).collect::<String>())
+                });
             let tag = match (s.pinned, s.shout_seq) {
-                (Some(true), Some(seq)) => format!("[pinned #{seq}]"),
-                (Some(true), None) => "[pinned]".to_owned(),
-                (_, Some(seq)) => format!("[shout #{seq}]"),
-                (_, None) => "[shout]".to_owned(),
+                (true, Some(seq)) => format!("[pinned #{seq}]"),
+                (true, None) => "[pinned]".to_owned(),
+                (false, Some(seq)) => format!("[shout #{seq}]"),
+                (false, None) => "[shout]".to_owned(),
             };
-            let body = s.body.as_ref().and_then(|v| v.as_str()).unwrap_or("");
-            let when = style::format_unix_brief(s.sent_at_unix.unwrap_or(s.received_at_unix));
-            println!("  {tag} {sender} ({when}): {}", sanitize_cli_display(body));
+            let when = style::format_unix_brief(s.sent_at_unix);
+            if s.app == POBOX_APP_SHOUT {
+                let body = s.text.as_deref().unwrap_or("");
+                println!("  {tag} {sender} ({when}): {}", sanitize_cli_display(body));
+            } else {
+                println!(
+                    "  {tag} [{}] {sender} ({when}): <{} bytes; inspect with `hogman inbox read`>",
+                    sanitize_cli_display(&s.app),
+                    s.byte_len
+                );
+            }
         }
     }
     Ok(())
@@ -1497,12 +1267,12 @@ fn resolve_inbox_sender_arg(
     Ok(resolved.peer_id)
 }
 
-/// Renders one projected `AgentResult` [`UnifiedMessageView`] for human terminal output with
-/// every peer-controlled metadata field and UTF-8 body sanitized through [`sanitize_cli_display`].
+/// Renders one [`EnvelopeView`] for human terminal output with every peer-controlled metadata
+/// field and UTF-8 text body sanitized through [`sanitize_cli_display`].
 ///
-/// Binary payloads and invalid envelopes never dump raw bytes to stdout, printing
-/// `<binary N bytes; pass --json for body_b64>` instead.
-pub fn format_agent_result_display(view: &UnifiedMessageView) -> String {
+/// Non-UTF-8 payloads never dump raw bytes to stdout, printing
+/// `<binary N bytes; pass --json for payload_b64 or --out <path>>` instead.
+pub fn format_envelope_read_display(view: &EnvelopeView) -> String {
     let sender_line = match (&view.sender_handle, &view.sender_device_name) {
         (Some(h), Some(d)) => format!(
             "@{} ({}) [{}]",
@@ -1517,68 +1287,44 @@ pub fn format_agent_result_display(view: &UnifiedMessageView) -> String {
         ),
         _ => sanitize_cli_display(&view.sender_peer_id),
     };
-    let app_label = view
-        .app
-        .as_deref()
-        .map(sanitize_cli_display)
-        .unwrap_or_else(|| "(unknown)".to_owned());
-    let content_type_label = view
-        .content_type
-        .as_deref()
-        .map(sanitize_cli_display)
-        .unwrap_or_else(|| "(unknown)".to_owned());
-    let envelope_valid = view.envelope_valid.unwrap_or(false);
+    let lane_label = match view.lane {
+        EnvelopeLane::Direct => "direct",
+        EnvelopeLane::Shout => "shout",
+    };
     let received_label = style::format_unix_brief(view.received_at_unix);
-    let bytes_label = view.byte_len.unwrap_or(0);
 
-    let body_section = match (view.envelope_valid, &view.body) {
-        (Some(true), Some(serde_json::Value::String(text)))
-            if view
-                .content_type
-                .as_deref()
-                .is_some_and(|ct| ct.starts_with("text/")) =>
-        {
-            text.lines()
-                .map(sanitize_cli_display)
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        (Some(true), Some(val)) => {
-            let rendered =
-                serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
-            rendered
-                .lines()
-                .map(sanitize_cli_display)
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        _ => {
-            let binary_bytes = view
-                .body_b64
-                .as_deref()
-                .and_then(|b64| data_encoding::BASE64.decode(b64.as_bytes()).ok())
-                .map(|raw| raw.len() as u64)
-                .unwrap_or(bytes_label);
-            format!("<binary {binary_bytes} bytes; pass --json for body_b64>")
-        }
+    let body_section = match view.text.as_deref() {
+        Some(text) => text
+            .lines()
+            .map(sanitize_cli_display)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => format!(
+            "<binary {} bytes; pass --json for payload_b64 or --out <path>>",
+            view.byte_len
+        ),
     };
 
     format!(
-        "Pen:            {}\nMessage ID:     {}\nSender:         {sender_line}\nApp:            {app_label}\nContent-Type:   {content_type_label}\nEnvelope Valid: {envelope_valid}\nReceived:       {received_label}\nBytes:          {bytes_label}\n\n{body_section}",
+        "Pen:        {}\nLane:       {lane_label}\nApp:        {}\nMessage ID: {}\nSender:     {sender_line}\nReceived:   {received_label}\nBytes:      {}\n\n{body_section}",
         sanitize_cli_display(&view.pen),
+        sanitize_cli_display(&view.app),
         sanitize_cli_display(&view.msg_id),
+        view.byte_len,
     )
 }
 
-/// CLI entrypoint for `hogman inbox read-result --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--json]`.
+/// CLI entrypoint for `hogman inbox read --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--out <path>] [--json]`.
 ///
-/// Strictly reads from the local `agent_results/` store only (never decrypts `SecretDrop`s and
-/// never auto-deletes — callers explicitly run `hogman inbox delete`).
-pub(super) async fn run_inbox_read_result(
+/// Reads a locally persisted PO Box envelope without deleting it (callers explicitly run
+/// `hogman inbox delete` to zero-wipe and tombstone `replay.json`).
+pub(super) async fn run_inbox_read(
     ctx: &CliContext,
     pen: Option<String>,
     sender_arg: String,
     msg_id_hex: String,
+    out_path: Option<PathBuf>,
+    force: bool,
 ) -> anyhow::Result<()> {
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
     let msg_id_lower = hex::encode(msg_id);
@@ -1590,32 +1336,59 @@ pub(super) async fn run_inbox_read_result(
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
     let sender_lower = sender_pk.to_hex();
 
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
     let now_unix = unix_now_secs().max(0) as u64;
-    let _ = sweep_expired_agent_results(&ctx.state_dir, &rec.group_id, now_unix)?;
+    let _ = env_store.sweep_expired(now_unix)?;
 
-    let metas = list_agent_results_filtered(&ctx.state_dir, &rec.group_id, None, None, None)?;
-    let Some(meta) = metas
+    let Some(meta) = env_store
+        .list()?
         .into_iter()
         .find(|m| m.sender_pubkey_hex == sender_lower && m.msg_id_hex == msg_id_lower)
     else {
         bail!(
-            "agent result {msg_id_lower} from sender {sender_lower} not found in pen '{}'",
+            "envelope {msg_id_lower} from sender {sender_lower} not found in pen '{}'",
             sanitize_cli_display(&rec.pen_slug)
         );
     };
 
-    let view = project_agent_result_meta(
-        &ctx.state_dir,
-        &rec.group_id,
-        &rec.pen_slug,
-        rec.directory.as_ref(),
-        &meta,
-    );
+    if let Some(target_path) = out_path {
+        let raw = env_store
+            .load_payload(&sender_lower, &msg_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "payload file for envelope {msg_id_lower} from sender {sender_lower} is missing"
+                )
+            })?;
+        if force {
+            atomic_write_private_user_path(&target_path, &raw)?;
+        } else {
+            write_private_file_exclusive(&target_path, &raw)?;
+        }
+        if ctx.json {
+            let json = serde_json::json!({
+                "pen": rec.pen_slug,
+                "app": meta.app,
+                "sender_peer_id": sender_lower,
+                "msg_id": msg_id_lower,
+                "out_path": target_path.display().to_string(),
+                "bytes_written": raw.len(),
+            });
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        } else {
+            println!(
+                "Wrote {} byte(s) to '{}' (mode 0600).",
+                raw.len(),
+                target_path.display()
+            );
+        }
+        return Ok(());
+    }
 
+    let view = project_envelope_meta(&env_store, &rec.pen_slug, rec.directory.as_ref(), &meta);
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&view)?);
     } else {
-        println!("{}", format_agent_result_display(&view));
+        println!("{}", format_envelope_read_display(&view));
     }
     Ok(())
 }
@@ -1635,10 +1408,11 @@ pub(super) async fn run_inbox_delete(
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
 
-    let deleted = delete_agent_result(&ctx.state_dir, &rec.group_id, &sender_pk, &msg_id)?;
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    let deleted = env_store.delete(&sender_pk, &msg_id)?;
     if !deleted {
         bail!(
-            "agent result {} from sender {} not found in pen '{}'",
+            "envelope {} from sender {} not found in pen '{}'",
             hex::encode(msg_id),
             sender_pk.to_hex(),
             sanitize_cli_display(&rec.pen_slug)
@@ -1657,7 +1431,7 @@ pub(super) async fn run_inbox_delete(
         );
     } else {
         println!(
-            "Deleted local agent result {} from {} in pen '{}' (zero-wiped and tombstoned in replay.json).",
+            "Deleted local envelope {} from {} in pen '{}' (zero-wiped and tombstoned in replay.json).",
             hex::encode(msg_id),
             sender_pk.to_hex(),
             sanitize_cli_display(&rec.pen_slug)
@@ -1672,7 +1446,7 @@ mod tests {
     use hogman_dag::{Ed25519SecretKey, MemberProfile};
 
     #[test]
-    fn format_inbox_display_visibly_escapes_osc52_and_bidi_and_hides_raw_blobs() {
+    fn format_inbox_display_visibly_escapes_osc52_and_bidi_and_hides_raw_app_blobs() {
         let sender_sk = Ed25519SecretKey::generate().unwrap();
         let sender_hex = sender_sk.public_key().to_hex();
         let mut dir = DirectorySnapshot::default();
@@ -1685,39 +1459,46 @@ mod tests {
             },
         );
 
-        let entries = vec![InboxEntry {
-            kind: InboxKind::DirectText,
-            sender_pubkey_hex: sender_hex.clone(),
-            msg_id_hex: "01".repeat(16),
-            sent_at_unix: 1_750_000_000,
-            received_at_unix: 1_750_000_001,
-            shout_seq: None,
-            // OSC 52 clipboard injection + BiDi override
-            body_text: "hi \x1b]52;c;ZXZpbA==\x07 world \u{202e}spoof".to_owned(),
-        }];
-        let secrets = vec![SealedSecretIndexEntry {
-            sender_pubkey_hex: sender_hex.clone(),
-            msg_id_hex: "aa".repeat(16),
-            expires_at_unix: 1_750_604_800,
-        }];
-        let agent_results = vec![AgentResultMeta {
-            sender_pubkey_hex: sender_hex,
-            msg_id_hex: "bb".repeat(16),
-            sent_at_unix: 1_750_000_010,
-            received_at_unix: 1_750_000_011,
-            expires_at_unix: 1_750_604_811,
-            byte_len: 512,
-            app: None,
-            content_type: None,
-        }];
+        let envelopes = vec![
+            EnvelopeView {
+                lane: EnvelopeLane::Direct,
+                pen: "pen\x1b[31m".to_owned(),
+                app: POBOX_APP_DM.to_owned(),
+                msg_id: "01".repeat(16),
+                sender_peer_id: sender_hex.clone(),
+                sender_handle: None,
+                sender_device_name: None,
+                sent_at_unix: 1_750_000_000,
+                received_at_unix: 1_750_000_001,
+                expires_at_unix: 1_750_604_801,
+                shout_seq: None,
+                pinned: false,
+                byte_len: 42,
+                text: Some("hi \x1b]52;c;ZXZpbA==\x07 world \u{202e}spoof".to_owned()),
+                payload_b64: None,
+                cursor: "c1".to_owned(),
+            },
+            EnvelopeView {
+                lane: EnvelopeLane::Direct,
+                pen: "pen\x1b[31m".to_owned(),
+                app: "hogman.send".to_owned(),
+                msg_id: "bb".repeat(16),
+                sender_peer_id: sender_hex.clone(),
+                sender_handle: None,
+                sender_device_name: None,
+                sent_at_unix: 1_750_000_010,
+                received_at_unix: 1_750_000_011,
+                expires_at_unix: 1_750_604_811,
+                shout_seq: None,
+                pinned: false,
+                byte_len: 512,
+                text: Some("RAW_APP_SECRET_MUST_NOT_APPEAR".to_owned()),
+                payload_b64: None,
+                cursor: "c2".to_owned(),
+            },
+        ];
 
-        let rendered = format_inbox_display(
-            "pen\x1b[31m",
-            &entries,
-            &secrets,
-            &agent_results,
-            Some(&dir),
-        );
+        let rendered = format_inbox_display("pen\x1b[31m", &envelopes, Some(&dir));
 
         // Must NOT contain raw ESC, BEL, or BiDi override.
         assert!(!rendered.contains('\x1b'));
@@ -1729,16 +1510,16 @@ mod tests {
         assert!(rendered.contains("\\u{202e}"));
         assert!(rendered.contains("pen\\u{1b}[31m"));
 
-        // Must render SecretDrop and AgentResult strictly as metadata.
-        assert!(rendered.contains("[sealed secret "));
-        assert!(rendered.contains("hogman inbox read-secret "));
-        assert!(rendered.contains("[agent result "));
+        // Must render custom app envelopes strictly as metadata without raw payload or read-secret.
+        assert!(rendered.contains("[hogman.send "));
         assert!(rendered.contains("512 bytes"));
+        assert!(rendered.contains(&format!("hogman inbox read --sender {sender_hex} ")));
+        assert!(!rendered.contains("RAW_APP_SECRET_MUST_NOT_APPEAR"));
+        assert!(!rendered.contains("read-secret"));
     }
 
     #[test]
     fn cc12_resolve_sender_label_non_ascii_does_not_panic_on_truncation() {
-        // Byte offset 12 lands inside a multi-byte UTF-8 codepoint for all of these inputs.
         for non_ascii in [
             "🔥".repeat(8),
             "é".repeat(10),
@@ -1748,24 +1529,33 @@ mod tests {
             let label = resolve_sender_label(&non_ascii, None);
             assert!(!label.is_empty());
 
-            let entries = vec![InboxEntry {
-                kind: InboxKind::DirectText,
-                sender_pubkey_hex: non_ascii,
-                msg_id_hex: "01".repeat(16),
+            let envelopes = vec![EnvelopeView {
+                lane: EnvelopeLane::Direct,
+                pen: "testpen".to_owned(),
+                app: POBOX_APP_DM.to_owned(),
+                msg_id: "01".repeat(16),
+                sender_peer_id: non_ascii,
+                sender_handle: None,
+                sender_device_name: None,
                 sent_at_unix: 1_750_000_000,
                 received_at_unix: 1_750_000_001,
+                expires_at_unix: 1_750_604_801,
                 shout_seq: None,
-                body_text: "hello".to_owned(),
+                pinned: false,
+                byte_len: 5,
+                text: Some("hello".to_owned()),
+                payload_b64: None,
+                cursor: "c".to_owned(),
             }];
-            let rendered = format_inbox_display("testpen", &entries, &[], &[], None);
+            let rendered = format_inbox_display("testpen", &envelopes, None);
             assert!(rendered.contains("hello"));
         }
     }
 
     #[test]
     fn parse_msg_invocation_dx08_handles_peer_app_and_legacy_positionals_without_conflict() {
-        use clap::Parser;
         use crate::cli::{Cli, Commands};
+        use clap::Parser;
 
         // 1. `hogman msg --peer @me/box --app echo-bot/v1 '{"text":"hi"}'` parses cleanly!
         let cli = Cli::try_parse_from([
@@ -1780,22 +1570,12 @@ mod tests {
         .expect("Clap must parse --peer --app with inline payload without conflict");
         match cli.command {
             Commands::Msg(m) => {
-                let parsed = parse_msg_invocation(
-                    m.args,
-                    m.peer,
-                    m.app,
-                    m.content_type,
-                    m.stdin,
-                    m.file,
-                    m.secret_file,
-                )
-                .unwrap();
+                let parsed = parse_msg_invocation(m.args, m.peer, m.app, m.stdin, m.file).unwrap();
                 assert_eq!(
                     parsed,
-                    ParsedMsgInvocation::PeerAgentResult {
+                    ParsedMsgInvocation::PeerEnvelope {
                         peer: "@me/box".to_owned(),
                         app: "echo-bot/v1".to_owned(),
-                        content_type: "application/json".to_owned(),
                         source: MsgPayloadSource::Inline(r#"{"text":"hi"}"#.to_owned()),
                     }
                 );
@@ -1803,23 +1583,14 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // 2. Legacy `hogman msg @alice "hello"` still parses cleanly!
+        // 2. Standard `hogman msg @alice "hello"` still parses cleanly!
         let legacy = Cli::try_parse_from(["hogman", "msg", "@alice", "hello"]).unwrap();
         match legacy.command {
             Commands::Msg(m) => {
-                let parsed = parse_msg_invocation(
-                    m.args,
-                    m.peer,
-                    m.app,
-                    m.content_type,
-                    m.stdin,
-                    m.file,
-                    m.secret_file,
-                )
-                .unwrap();
+                let parsed = parse_msg_invocation(m.args, m.peer, m.app, m.stdin, m.file).unwrap();
                 assert_eq!(
                     parsed,
-                    ParsedMsgInvocation::HandleText {
+                    ParsedMsgInvocation::HandleDm {
                         recipient: "@alice".to_owned(),
                         text: "hello".to_owned(),
                     }
@@ -1828,70 +1599,70 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // 3. Conflicts fail closed:
-        //    - 2 positionals with --peer
+        // 3. Conflicts & removed flags fail closed:
+        assert!(
+            Cli::try_parse_from(["hogman", "msg", "--peer", "@me/box", "--app", "bot/v1", "--content-type", "text/plain", "hi"])
+                .is_err(),
+            "--content-type must be removed"
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "msg", "@alice", "--secret-file", "/tmp/s"]).is_err(),
+            "--secret-file must be removed"
+        );
         assert!(
             parse_msg_invocation(
                 vec!["a".to_owned(), "b".to_owned()],
                 Some("@me/box".to_owned()),
                 Some("bot/v1".to_owned()),
-                None,
                 false,
-                None,
                 None,
             )
             .is_err()
         );
-        //    - --app without --peer
-        assert!(
-            Cli::try_parse_from(["hogman", "msg", "--app", "bot/v1", r#"{"a":1}"#]).is_err()
-        );
-        //    - --stdin AND inline payload together
+        assert!(Cli::try_parse_from(["hogman", "msg", "--app", "bot/v1", r#"{"a":1}"#]).is_err());
         assert!(
             parse_msg_invocation(
                 vec![r#"{"a":1}"#.to_owned()],
                 Some("@me/box".to_owned()),
                 Some("bot/v1".to_owned()),
-                None,
                 true,
                 None,
-                None,
             )
             .is_err()
         );
-        //    - --file AND inline payload together
         assert!(
             parse_msg_invocation(
                 vec![r#"{"a":1}"#.to_owned()],
                 Some("@me/box".to_owned()),
                 Some("bot/v1".to_owned()),
-                None,
                 false,
                 Some(PathBuf::from("/tmp/p.json")),
-                None,
             )
             .is_err()
         );
-        //    - JSON nesting depth > 32 rejected fail-closed by AgentResultEnvelope::validate_for_send
-        let deep_json = format!("{}0{}", "[".repeat(33), "]".repeat(33));
-        let env = AgentResultEnvelope::new("bot/v1", "application/json", deep_json.into_bytes())
-            .unwrap();
-        assert!(
-            env.validate_for_send().is_err(),
-            "depth > 32 JSON must be rejected fail-closed on send"
-        );
 
-        //    - Oversize stdin payload rejected fail-closed without truncation (`D-56`)
-        let big = vec![b'x'; MAX_AGENT_RESULT_BYTES + 1];
+        // Oversize stdin payload rejected fail-closed without truncation (`D-56`).
+        let big = vec![b'x'; MAX_DIRECT_ENVELOPE_BYTES + 1];
         assert!(
-            read_bounded_payload_reader(big.as_slice(), MAX_AGENT_RESULT_BYTES, "stdin").is_err()
+            read_bounded_payload_reader(big.as_slice(), MAX_DIRECT_ENVELOPE_BYTES, "stdin")
+                .is_err()
         );
     }
 
     #[test]
-    fn clap_parses_inbox_watch_shouts_and_delete_subcommands() {
-        use clap::Parser;
+    fn clap_parses_inbox_watch_shouts_read_and_delete_subcommands() {
         use crate::cli::{Cli, Commands, InboxCommand};
+        use clap::Parser;
+
+        // One-shot `hogman inbox --app hogman.send` works without requiring `--watch`.
+        let filtered = Cli::try_parse_from(["hogman", "inbox", "--app", "hogman.send"]).unwrap();
+        match filtered.command {
+            Commands::Inbox(a) => {
+                assert!(!a.watch);
+                assert_eq!(a.app.as_deref(), Some("hogman.send"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
 
         let watch = Cli::try_parse_from([
             "hogman",
@@ -1938,10 +1709,10 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        let read_res = Cli::try_parse_from([
+        let read_env = Cli::try_parse_from([
             "hogman",
             "inbox",
-            "read-result",
+            "read",
             "--sender",
             &"aa".repeat(32),
             &"11".repeat(16),
@@ -1950,17 +1721,21 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(read_res.json);
-        match read_res.command {
+        assert!(read_env.json);
+        match read_env.command {
             Commands::Inbox(a) => match a.action {
-                Some(InboxCommand::ReadResult {
+                Some(InboxCommand::Read {
                     sender,
                     msg_id,
                     pen,
+                    out,
+                    force,
                 }) => {
                     assert_eq!(sender, "aa".repeat(32));
                     assert_eq!(msg_id, "11".repeat(16));
                     assert_eq!(pen.as_deref(), Some("dev-lab"));
+                    assert!(out.is_none());
+                    assert!(!force);
                 }
                 other => panic!("unexpected: {other:?}"),
             },
@@ -1994,6 +1769,24 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
+        // Retired subcommands fail closed!
+        assert!(
+            Cli::try_parse_from(["hogman", "inbox", "read-secret", &"11".repeat(16)]).is_err(),
+            "read-secret must be removed"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "inbox",
+                "read-result",
+                "--sender",
+                &"aa".repeat(32),
+                &"11".repeat(16),
+            ])
+            .is_err(),
+            "read-result must be replaced by read"
+        );
+
         // `--watch --shouts [--from-start | --since <cursor>]` parses cleanly (`FRIC-013`).
         let watch_shouts = Cli::try_parse_from([
             "hogman",
@@ -2018,13 +1811,7 @@ mod tests {
         }
 
         // Mutually exclusive flags fail closed:
-        assert!(
-            Cli::try_parse_from(["hogman", "inbox", "--watch", "--shouts", "--app", "bot/v1"])
-                .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["hogman", "inbox", "--shouts", "--from-start"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["hogman", "inbox", "--shouts", "--from-start"]).is_err());
         assert!(
             Cli::try_parse_from(["hogman", "inbox", "--watch", "--from-start", "--since", "11"])
                 .is_err()
@@ -2032,34 +1819,33 @@ mod tests {
     }
 
     #[test]
-    fn format_agent_result_display_preserves_multiline_text_newlines_and_escapes_controls() {
-        let view = UnifiedMessageView {
-            kind: "agent_result",
+    fn format_envelope_read_display_preserves_multiline_text_newlines_and_escapes_controls() {
+        let view = EnvelopeView {
+            lane: EnvelopeLane::Direct,
             pen: "dx-pen".to_owned(),
+            app: "log-bot/v1".to_owned(),
             msg_id: "ab".repeat(16),
             sender_peer_id: "cd".repeat(32),
             sender_handle: Some("bob".to_owned()),
             sender_device_name: Some("worker".to_owned()),
-            sent_at_unix: Some(1_750_000_000),
+            sent_at_unix: 1_750_000_000,
             received_at_unix: 1_750_000_001,
+            expires_at_unix: 1_750_604_801,
             shout_seq: None,
-            pinned: None,
-            app: Some("log-bot/v1".to_owned()),
-            content_type: Some("text/plain".to_owned()),
-            body: Some(serde_json::Value::String(
-                "line1 \x1b[31mred\nline2 \u{202e}spoof\nline3\roverwrite".to_owned(),
-            )),
-            body_b64: None,
-            envelope_valid: Some(true),
-            byte_len: Some(42),
-            expires_at_unix: None,
+            pinned: false,
+            byte_len: 42,
+            text: Some("line1 \x1b[31mred\nline2 \u{202e}spoof\nline3\roverwrite".to_owned()),
+            payload_b64: Some("ZHVtbXk=".to_owned()),
             cursor: "c".to_owned(),
         };
-        let rendered = format_agent_result_display(&view);
+        let rendered = format_envelope_read_display(&view);
         assert!(!rendered.contains('\x1b'));
         assert!(!rendered.contains('\u{202e}'));
         assert!(!rendered.contains('\r'));
-        assert!(!rendered.contains("\\u{a}"), "real newlines must be preserved:\n{rendered}");
+        assert!(
+            !rendered.contains("\\u{a}"),
+            "real newlines must be preserved:\n{rendered}"
+        );
         assert!(
             rendered.contains("line1 \\u{1b}[31mred\nline2 \\u{202e}spoof\nline3\\u{d}overwrite"),
             "rendered:\n{rendered}"
@@ -2141,12 +1927,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbox_shouts_and_delete_cli_roundtrip_with_replay_tombstone() {
+    async fn inbox_shouts_read_out_and_delete_cli_roundtrip_with_replay_tombstone() {
         use crate::config::HogmanConfig;
-        use crate::state::{
-            PenClientRecord, PoboxReplayCache, append_inbox_entries, list_agent_results,
-            store_agent_result,
-        };
+        use crate::state::{PenClientRecord, PendingEnvelope, PoboxReplayCache};
         use hogman_dag::{EntryHash, GroupId};
         use url::Url;
 
@@ -2178,55 +1961,64 @@ mod tests {
         );
         store.upsert_pen(rec).unwrap();
 
-        // Seed 2 shouts + 1 AgentResult.
-        append_inbox_entries(
-            &store,
-            &gid,
-            &[
-                InboxEntry {
-                    kind: InboxKind::Shout,
-                    sender_pubkey_hex: sender_pk.to_hex(),
-                    msg_id_hex: "01".repeat(16),
-                    sent_at_unix: 1_750_000_001,
-                    received_at_unix: 1_750_000_001,
-                    shout_seq: Some(1),
-                    body_text: "first shout".to_owned(),
-                },
-                InboxEntry {
-                    kind: InboxKind::PinnedShout,
-                    sender_pubkey_hex: sender_pk.to_hex(),
-                    msg_id_hex: "02".repeat(16),
-                    sent_at_unix: 1_750_000_002,
-                    received_at_unix: 1_750_000_002,
-                    shout_seq: Some(2),
-                    body_text: "second pinned shout".to_owned(),
-                },
-            ],
-        )
-        .unwrap();
-
-        let env = AgentResultEnvelope::new("ci/v1", "application/json", br#"{"ok":true}"#.to_vec())
-            .unwrap()
-            .to_canonical_cbor()
-            .unwrap();
+        let env_store = PoboxEnvelopeStore::for_store(&store, gid);
         let msg_id = [0x99u8; 16];
-        store_agent_result(
-            &store,
-            &gid,
-            &sender_pk.to_hex(),
-            &msg_id,
-            1_750_000_010,
-            1_750_000_010,
-            &env,
-        )
-        .unwrap();
+        let now = unix_now_secs();
+        env_store
+            .record_and_store_batch_atomic(
+                &[
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Shout,
+                        app: POBOX_APP_SHOUT.to_owned(),
+                        sender_pk: *sender_pk.as_bytes(),
+                        msg_id: [0x01; 16],
+                        sent_at_unix: now - 10,
+                        shout_seq: Some(1),
+                        pinned: false,
+                        payload: b"first shout".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Shout,
+                        app: POBOX_APP_SHOUT.to_owned(),
+                        sender_pk: *sender_pk.as_bytes(),
+                        msg_id: [0x02; 16],
+                        sent_at_unix: now - 5,
+                        shout_seq: Some(2),
+                        pinned: true,
+                        payload: b"second pinned shout".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: "ci/v1".to_owned(),
+                        sender_pk: *sender_pk.as_bytes(),
+                        msg_id,
+                        sent_at_unix: now - 2,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: br#"{"ok":true}"#.to_vec(),
+                    },
+                ],
+                now,
+                Some(2),
+            )
+            .unwrap();
 
         // Query shouts with `--since 1` returns only shout #2.
-        let shouts = query_local_shouts(&state_dir, &gid, "dev-lab", None, Some("1"), None).unwrap();
+        let shouts = query_local_envelopes(
+            &state_dir,
+            &gid,
+            "dev-lab",
+            None,
+            Some(EnvelopeLane::Shout),
+            None,
+            Some("1"),
+            None,
+        )
+        .unwrap();
         assert_eq!(shouts.len(), 1);
         assert_eq!(shouts[0].shout_seq, Some(2));
-        assert_eq!(shouts[0].pinned, Some(true));
-        assert_eq!(shouts[0].body, Some(serde_json::json!("second pinned shout")));
+        assert!(shouts[0].pinned);
+        assert_eq!(shouts[0].text.as_deref(), Some("second pinned shout"));
 
         let ctx = CliContext {
             state_dir: state_dir.clone(),
@@ -2239,11 +2031,25 @@ mod tests {
         };
 
         // Run `hogman inbox --shouts --json` (succeeds cleanly).
-        run_inbox_shouts(&ctx, Some("dev-lab".to_owned()), Some("1".to_owned()))
+        run_inbox_shouts(&ctx, Some("dev-lab".to_owned()), None, Some("1".to_owned()))
             .await
             .unwrap();
 
-        // Run `hogman inbox delete --sender <64-hex> <msg_id>` -> deletes + tombstones replay.json!
+        // Run `hogman inbox read --sender <64-hex> <msg_id> --out <file>` -> writes 0600 file!
+        let out_file = state_dir.join("out.json");
+        run_inbox_read(
+            &ctx,
+            Some("dev-lab".to_owned()),
+            sender_pk.to_hex(),
+            hex::encode(msg_id),
+            Some(out_file.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out_file).unwrap(), br#"{"ok":true}"#);
+
+        // Run `hogman inbox delete --sender <64-hex> <msg_id>` -> zero-wipes + tombstones replay.json!
         run_inbox_delete(
             &ctx,
             Some("dev-lab".to_owned()),
@@ -2253,13 +2059,18 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(list_agent_results(&store, &gid).unwrap().is_empty());
+        assert!(
+            env_store
+                .list_filtered(Some(EnvelopeLane::Direct), Some("ci/v1"), None, None)
+                .unwrap()
+                .is_empty()
+        );
         let mut replay = PoboxReplayCache::load(&store, &gid).unwrap();
         assert!(
             !replay
-                .check_and_record(*sender_pk.as_bytes(), msg_id, 1_750_000_010, 1_750_000_020)
+                .check_and_record(*sender_pk.as_bytes(), msg_id, now - 2, now)
                 .unwrap(),
-            "deleted AgentResult must be tombstoned in replay.json so it can never resurrect"
+            "deleted envelope must be tombstoned in replay.json so it can never resurrect"
         );
 
         // Deleting a second time fails closed (not found).
@@ -2291,7 +2102,7 @@ mod tests {
         use ciborium::Value;
         use hogman_dag::cbor::{CborMapBuilder, cbor_u64, encode_canonical_value_int_keys};
         use hogman_dag::pobox::{
-            MailBody, MailScope, POBOX_VERSION, SignedMailPayload, seal_direct_mail,
+            AppEnvelope, MailBody, MailScope, POBOX_VERSION, SignedMailPayload, seal_direct_mail,
             seal_shout_mail,
         };
         use hogman_dag::{
@@ -2514,7 +2325,9 @@ mod tests {
             scope: MailScope::Direct {
                 recipient_device_pubkey: bob_pk,
             },
-            body: MailBody::TextMessage("hello from charlie dm".to_owned()),
+            body: MailBody::Envelope(
+                AppEnvelope::new(POBOX_APP_DM, b"hello from charlie dm".to_vec()).unwrap(),
+            ),
             sig: Ed25519Signature([0u8; 64]),
         };
         dm_payload.sign(&charlie_sk).unwrap();
@@ -2533,7 +2346,9 @@ mod tests {
                 gmk_epoch: 1,
                 pinned: false,
             },
-            body: MailBody::TextMessage("hello from charlie shout".to_owned()),
+            body: MailBody::Envelope(
+                AppEnvelope::new(POBOX_APP_SHOUT, b"hello from charlie shout".to_vec()).unwrap(),
+            ),
             sig: Ed25519Signature([0u8; 64]),
         };
         shout_payload.sign(&charlie_sk).unwrap();
@@ -2893,10 +2708,10 @@ mod tests {
 
         let dm_ev = received
             .iter()
-            .find(|v| v.get("kind").and_then(|k| k.as_str()) == Some("dm"))
+            .find(|v| v.get("app").and_then(|k| k.as_str()) == Some("dm"))
             .expect("expected emitted DM event from charlie");
         assert_eq!(
-            dm_ev.get("body").and_then(|b| b.as_str()),
+            dm_ev.get("text").and_then(|b| b.as_str()),
             Some("hello from charlie dm")
         );
         assert_eq!(
@@ -2911,10 +2726,10 @@ mod tests {
 
         let shout_ev = received
             .iter()
-            .find(|v| v.get("kind").and_then(|k| k.as_str()) == Some("shout"))
+            .find(|v| v.get("app").and_then(|k| k.as_str()) == Some("shout"))
             .expect("expected emitted shout event from charlie");
         assert_eq!(
-            shout_ev.get("body").and_then(|b| b.as_str()),
+            shout_ev.get("text").and_then(|b| b.as_str()),
             Some("hello from charlie shout")
         );
         assert_eq!(

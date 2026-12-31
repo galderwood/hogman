@@ -1,9 +1,9 @@
 //! Confined `cap-std` pull-only receiver engine for `hogman-send` over Core Primitives #3
-//! (`EphemeralStreamIo`) and #4 (`msg --app hogman.send` + `agent_results/`).
+//! (`EphemeralStreamIo`) and #4 (`msg --app hogman.send` + `PoboxEnvelopeStore`).
 //!
 //! Security & confinement invariants:
 //! - Accept-time Layer-0 TOCTOU re-verification (`is_authorized_transfer_peer`, non-expired,
-//!   non-frozen, non-pending-delete) + immediate `delete_agent_result` wipe & replay tombstone.
+//!   non-frozen, non-pending-delete) + immediate `PoboxEnvelopeStore::delete` wipe & replay tombstone.
 //! - Cross-process OS advisory lockfile enforcement (`<= 4` concurrent receives, aggregate
 //!   `in_flight_reserved_bytes + 64 MiB` disk headroom, kernel auto-release on `SIGKILL`).
 //! - Strict `TransferManifest` verification (`manifest_blake3`, exact counts/sums, NFC + Unicode 17 casefold)
@@ -1402,7 +1402,7 @@ impl std::fmt::Debug for ReceiverAcceptParams {
 }
 
 /// Accepts a pending `hogman.send` offer with full accept-time TOCTOU re-checks, immediate
-/// `delete_agent_result` wipe & replay tombstone, `cap-std` + `hard_link` pre-validation,
+/// `PoboxEnvelopeStore::delete` wipe & replay tombstone, `cap-std` + `hard_link` pre-validation,
 /// cross-process OS advisory lockfile reservation, and direct-only ephemeral `ALPN_STREAM` dial.
 pub async fn run_receiver_accept(
     params: ReceiverAcceptParams,

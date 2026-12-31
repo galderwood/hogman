@@ -600,7 +600,8 @@ mod tests {
         sign_device_pop,
     };
     use crate::pobox::types::{
-        DeviceAddBody, DoorKind, POBOX_DEFAULT_MAX_DROPS, POBOX_MAIL_DOMAIN, POBOX_VERSION,
+        AppEnvelope, DeviceAddBody, DoorKind, MAX_SHOUT_ENVELOPE_BYTES, POBOX_APP_DM,
+        POBOX_APP_SHOUT, POBOX_DEFAULT_MAX_DROPS, POBOX_MAIL_DOMAIN, POBOX_VERSION,
     };
 
     const NOW_UNIX: i64 = 1_760_000_000;
@@ -808,7 +809,7 @@ mod tests {
             scope: MailScope::Direct {
                 recipient_device_pubkey: recip_sk.public_key(),
             },
-            body: MailBody::TextMessage("hello".to_owned()),
+            body: MailBody::Envelope(AppEnvelope::new(POBOX_APP_DM, b"hello".to_vec()).unwrap()),
             sig: Ed25519Signature::from_bytes([0u8; 64]),
         };
         direct_payload.sign(&sender_sk).unwrap();
@@ -884,7 +885,9 @@ mod tests {
                 gmk_epoch: 1,
                 pinned: false,
             },
-            body: MailBody::TextMessage("announcement".to_owned()),
+            body: MailBody::Envelope(
+                AppEnvelope::new(POBOX_APP_SHOUT, b"announcement".to_vec()).unwrap(),
+            ),
             sig: Ed25519Signature::from_bytes([0u8; 64]),
         };
         shout_payload.sign(&sender_sk).unwrap();
@@ -1002,15 +1005,17 @@ mod tests {
             .is_err()
         );
 
-        // 2. Owner + TextMessage
+        // 2. Owner + Envelope
         let owner_scope = MailScope::Owner { owner_epoch: 1 };
-        let text_body = MailBody::TextMessage("forbidden owner text".to_owned());
+        let env_body = MailBody::Envelope(
+            AppEnvelope::new(POBOX_APP_DM, b"forbidden owner envelope".to_vec()).unwrap(),
+        );
         let raw_owner = build_raw_signed_payload(
             group_id,
             msg_id,
             &sender_sk,
             owner_scope.to_cbor_value().unwrap(),
-            text_body.to_cbor_value().unwrap(),
+            env_body.to_cbor_value().unwrap(),
         );
         assert!(SignedMailPayload::from_canonical_cbor(&raw_owner).is_err());
         let padded_owner = pad_to_buckets(&raw_owner, POBOX_PAD_BUCKETS).unwrap();
@@ -1024,7 +1029,7 @@ mod tests {
         );
         assert!(open_owner_mail(&owner_kp, &group_id, 1, &owner_env, NOW_UNIX).is_err());
 
-        // 3. Shout + SecretDrop
+        // 3. Shout + retired tag 2 (SecretDrop) and Shout + oversized (> 16 KiB) Envelope
         let shout_scope = MailScope::Shout {
             gmk_epoch: 1,
             pinned: false,
@@ -1052,6 +1057,18 @@ mod tests {
             &padded_shout,
         );
         assert!(open_shout_mail(&gmk, &group_id, 1, &shout_env, NOW_UNIX).is_err());
+
+        let big_shout_body = MailBody::Envelope(
+            AppEnvelope::new(POBOX_APP_SHOUT, vec![0x5a; MAX_SHOUT_ENVELOPE_BYTES + 1]).unwrap(),
+        );
+        let raw_big_shout = build_raw_signed_payload(
+            group_id,
+            msg_id,
+            &sender_sk,
+            shout_scope.to_cbor_value().unwrap(),
+            big_shout_body.to_cbor_value().unwrap(),
+        );
+        assert!(SignedMailPayload::from_canonical_cbor(&raw_big_shout).is_err());
     }
 
     #[test]
@@ -1076,7 +1093,7 @@ mod tests {
             scope: MailScope::Direct {
                 recipient_device_pubkey: recip_sk.public_key(),
             },
-            body: MailBody::TextMessage("hi".to_owned()),
+            body: MailBody::Envelope(AppEnvelope::new(POBOX_APP_DM, b"hi".to_vec()).unwrap()),
             sig: Ed25519Signature::from_bytes([0u8; 64]),
         };
         direct_payload.sign(&sender_sk).unwrap();
@@ -1133,7 +1150,7 @@ mod tests {
                 gmk_epoch: 1,
                 pinned: false,
             },
-            body: MailBody::TextMessage("yo".to_owned()),
+            body: MailBody::Envelope(AppEnvelope::new(POBOX_APP_SHOUT, b"yo".to_vec()).unwrap()),
             sig: Ed25519Signature::from_bytes([0u8; 64]),
         };
         shout_payload.sign(&sender_sk).unwrap();

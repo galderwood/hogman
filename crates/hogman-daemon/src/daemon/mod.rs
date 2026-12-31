@@ -124,10 +124,9 @@ pub use resolver::{
 pub use revocation::{DEFAULT_DENY_RECHECK_COOLDOWN, Layer0RevocationVerifier};
 pub use runtime::DaemonRuntime;
 pub use snapshots::{
-    AdminAgentResultView, AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView,
-    AdminInboxMessageView, AdminMemberView, AdminPenView, AdminPendingNoticeView,
-    AdminSealedSecretView, AdminShareView, build_admin_dashboard_snapshot,
-    build_native_host_snapshot,
+    AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminEnvelopeView, AdminExpiringGrantView,
+    AdminMemberView, AdminPenView, AdminPendingNoticeView, AdminShareView,
+    build_admin_dashboard_snapshot, build_native_host_snapshot,
 };
 pub use sync_loop::{
     AUTO_REPUBLISH_BACKOFF_INITIAL, AUTO_REPUBLISH_BACKOFF_MAX, AUTO_REPUBLISH_JITTER_MAX,

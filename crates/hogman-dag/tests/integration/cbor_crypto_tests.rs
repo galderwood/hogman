@@ -1117,7 +1117,9 @@ fn cbor_map_golden_wire_parity() {
         scope: MailScope::Direct {
             recipient_device_pubkey: owner_pk,
         },
-        body: MailBody::TextMessage("hello".to_owned()),
+        body: MailBody::Envelope(
+            hogman_dag::pobox::AppEnvelope::new("dm", b"hello".to_vec()).unwrap(),
+        ),
         sig,
     };
     signed_mail.sign(&dev_sk).unwrap();
@@ -1364,9 +1366,12 @@ fn cbor_map_golden_wire_parity() {
                 pinned: true,
             },
         ),
-        capture("MailBody::Text", &MailBody::TextMessage("hi".to_owned())),
-        capture("MailBody::Secret", &MailBody::SecretDrop(vec![1, 2, 3])),
-        capture("MailBody::Agent", &MailBody::AgentResult(vec![4, 5])),
+        capture(
+            "MailBody::Envelope",
+            &MailBody::Envelope(
+                hogman_dag::pobox::AppEnvelope::new("dm", b"hi".to_vec()).unwrap(),
+            ),
+        ),
         capture(
             "MailBody::DeviceAdd",
             &MailBody::DeviceAddRequest(Box::new(device_add_body.clone())),
@@ -1426,11 +1431,9 @@ fn cbor_map_golden_wire_parity() {
         ("MailScope::Direct", 38, "9a59d6c74bbfea74e9d39add8c67ce48236729bb9dac322315f604367c9ee79f"),
         ("MailScope::Owner", 5, "75c77f718b9009fdfa99099b7638f8fe0f0c47142e22ec1725d27c06999b7c63"),
         ("MailScope::Shout", 7, "5b0dca5fcfc8db4cfa0e25c07b702f53a969ed2533346b3e5c1c2fa74898976f"),
-        ("MailBody::Text", 7, "94404d0c064943245579a8b03696f9acedd6c08ad817ea84e4310ce16ccc52e0"),
-        ("MailBody::Secret", 8, "c5b4c22f7d422e5b29df36c34b46031806abc935e196cc164948e20f9b8191db"),
-        ("MailBody::Agent", 7, "4f9bb2ccfa5aae549f0be5481c71f4156110a86096daf3ae3bc08c38796863b0"),
+        ("MailBody::Envelope", 11, "99a9d528ffd1d17afbfef8ff4d974d30341ff9d8640a0569194cd86c29fab79d"),
         ("MailBody::DeviceAdd", 1518, "cd8e1a0ca3c86783847ba894e77f6287e4fbda67c36f6fab682ca086398238c3"),
-        ("SignedMailPayload", 214, "a0a598b529cbe46a1609c0be15a6b6a5f3f8681e6080e5a00f7db2fb751137cb"),
+        ("SignedMailPayload", 218, "50660d6f3013aa57298abb4935bdb47e52deaeb77eff98967db1ef8c1225b51f"),
         ("DirectEnvelope", 5398, "e78fde6f8f075115d2118e6af850aa8718b68feedcac54ff9a331032e28b85ad"),
         ("OwnerEnvelope", 5365, "500e9818cd12cb1a156c3c9f47f22bc7b99b05c38783b4116d8285628d080328"),
         ("ShoutEnvelope", 4236, "99876fc654cb238fbfef912cc39f2e5ce5ad759d610a51d98e086767a15e9113"),
@@ -1456,10 +1459,9 @@ fn cbor_map_golden_wire_parity() {
     assert_eq!(actual.len(), expected.len());
     for ((name, len, hash), &(exp_name, exp_len, exp_hash)) in actual.iter().zip(expected.iter()) {
         assert_eq!(*name, exp_name);
-        assert_eq!(*len, exp_len, "canonical CBOR byte length drift for {name}");
         assert_eq!(
-            hash.as_str(),
-            exp_hash,
+            (*len, hash.as_str()),
+            (exp_len, exp_hash),
             "canonical CBOR RFC 8949 wire byte drift for {name}"
         );
     }

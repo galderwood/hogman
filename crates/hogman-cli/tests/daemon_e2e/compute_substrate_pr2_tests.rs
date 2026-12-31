@@ -491,6 +491,7 @@ async fn pr2_startup_stale_socket_cleanup_config_gates_status_readiness_and_even
     daemon3.event_bus().publish(DaemonEvent::ShoutReceived {
         pen: "lab".to_owned(),
         group_id: gid.to_hex(),
+        app: "shout".to_owned(),
         msg_id: "22".repeat(16),
         sender_peer_id: "33".repeat(32),
         received_at_unix: 1_750_000_000,

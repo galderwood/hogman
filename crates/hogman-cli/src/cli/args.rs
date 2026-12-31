@@ -11,6 +11,7 @@ use super::DEFAULT_PEN_APEX;
 const SHARE_AFTER_HELP: &str = "For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
 const LISTEN_AFTER_HELP: &str = "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply";
 const CONNECT_AFTER_HELP: &str = "For persistent background connects and Unix socket binds, use hogman.toml + hogman apply";
+const MSG_AFTER_HELP: &str = "Note: PO Box envelopes are not for raw secrets — decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.";
 
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
@@ -152,10 +153,10 @@ pub enum Commands {
         no_auto_renew: bool,
     },
 
-    /// Send an end-to-end encrypted direct message, sealed secret, or typed `--app` payload.
+    /// Send an end-to-end encrypted direct message or `--app` envelope (`<= 44 KiB`).
     Msg(Box<MsgArgs>),
 
-    /// Post a GMK-encrypted shout to a pen (use `--pin` as owner to pin an announcement).
+    /// Post a GMK-encrypted shout envelope (`<= 16 KiB`) to a pen (use `--pin` as owner to pin an announcement).
     Shout {
         /// Shout message text.
         text: String,
@@ -167,9 +168,13 @@ pub enum Commands {
         /// Pin this shout as the pen owner.
         #[arg(long)]
         pin: bool,
+
+        /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, defaults to `"shout"`).
+        #[arg(long)]
+        app: Option<String>,
     },
 
-    /// Inspect synced direct messages, shouts, sealed-secret metadata, and agent-result metadata.
+    /// Inspect synced direct messages, shouts, and `--app` PO Box envelopes.
     Inbox(InboxArgs),
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
@@ -729,8 +734,9 @@ pub struct KnockArgs {
 
 /// Arguments for `hogman msg`.
 #[derive(Debug, Args)]
+#[command(after_help = MSG_AFTER_HELP)]
 pub struct MsgArgs {
-    /// Positional arguments: `<recipient> [text]` for handle DMs, or optional inline
+    /// Positional arguments: `<recipient> <text>` for handle DMs, or optional inline
     /// `<payload>` when `--peer` is set.
     #[arg(value_name = "ARGS")]
     pub args: Vec<String>,
@@ -743,25 +749,17 @@ pub struct MsgArgs {
     #[arg(long, value_name = "PEER")]
     pub peer: Option<String>,
 
-    /// Typed `AgentResult` application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, requires `--peer`).
-    #[arg(long, requires = "peer", conflicts_with = "secret_file")]
+    /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, defaults to `"dm"`, requires `--peer`).
+    #[arg(long, requires = "peer")]
     pub app: Option<String>,
 
-    /// MIME `<type>/<subtype>` for `--app` `AgentResult` payloads (default: `application/json`, e.g. `text/plain` or `application/octet-stream`).
-    #[arg(long, requires = "app")]
-    pub content_type: Option<String>,
-
-    /// Read payload bytes from stdin (mutually exclusive with `--file` and inline payload).
-    #[arg(long, conflicts_with_all = ["file", "secret_file"])]
+    /// Read payload bytes from stdin (`<= 44 KiB`, mutually exclusive with `--file` and inline payload).
+    #[arg(long, conflicts_with = "file")]
     pub stdin: bool,
 
-    /// Read payload bytes from a private file (`<= 44 KiB` CBOR envelope, mutually exclusive with `--stdin` and inline payload).
-    #[arg(long, conflicts_with_all = ["stdin", "secret_file"])]
+    /// Read payload bytes from a private file (`<= 44 KiB`, mutually exclusive with `--stdin` and inline payload).
+    #[arg(long, conflicts_with = "stdin")]
     pub file: Option<PathBuf>,
-
-    /// Path to a private file to send as a sealed `SecretDrop` (mutually exclusive with text and `--app`).
-    #[arg(long, conflicts_with_all = ["app", "stdin", "file"])]
-    pub secret_file: Option<PathBuf>,
 }
 
 /// Arguments for `hogman recover`.
@@ -889,7 +887,7 @@ pub struct BrowserSetupArgs {
     pub firefox_ids: Vec<String>,
 }
 
-/// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, `read-result`, or `delete`.
+/// Arguments for `hogman inbox [--pen <slug>] [--app <ns>]`, `--watch`, `--shouts`, `read`, or `delete`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct InboxArgs {
@@ -900,19 +898,19 @@ pub struct InboxArgs {
     #[arg(long)]
     pub pen: Option<String>,
 
-    /// Stream incoming messages (or `#pen` shouts with `--shouts`) as compact single-line NDJSON (with `--json`) via `hogman daemon`.
+    /// Stream incoming envelopes (or `#pen` shouts with `--shouts`) as compact single-line NDJSON (with `--json`) via `hogman daemon`.
     #[arg(long, conflicts_with = "reset_clock_guard")]
     pub watch: bool,
 
     /// Read non-interactive `#pen` shout history, or filter `--watch` strictly to `#pen` shouts (with `--json`, matches `GET /v1/pens/{pen}/shouts`).
-    #[arg(long, conflicts_with_all = ["app", "reset_clock_guard"])]
+    #[arg(long, conflicts_with = "reset_clock_guard")]
     pub shouts: bool,
 
-    /// Filter `--watch` output strictly to `AgentResult` messages matching this app namespace.
-    #[arg(long, requires = "watch")]
+    /// Filter inbox listing, `--shouts`, or `--watch` output strictly to envelopes matching this app namespace.
+    #[arg(long, conflicts_with = "reset_clock_guard")]
     pub app: Option<String>,
 
-    /// Replay existing local messages (or shouts with `--shouts`) before streaming new arrivals (`--watch` only).
+    /// Replay existing local envelopes (or shouts with `--shouts`) before streaming new arrivals (`--watch` only).
     #[arg(long, requires = "watch", conflicts_with = "since")]
     pub from_start: bool,
 
@@ -932,45 +930,35 @@ pub struct InboxArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum InboxCommand {
-    /// Decrypt a sealed `SecretDrop` envelope into a `0600` file and delete it from the inbox.
-    ReadSecret {
-        /// 32-hex message ID displayed in `hogman inbox`.
-        msg_id: String,
-
-        /// Output path to write the decrypted secret bytes (created with mode `0600`).
-        #[arg(long)]
-        out: PathBuf,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Overwrite an existing output file at `--out`.
-        #[arg(long)]
-        force: bool,
-    },
-
-    /// Read a stored local `AgentResult` payload by sender and message ID without deleting it.
-    ReadResult {
+    /// Read a stored local PO Box envelope by sender and message ID without deleting it.
+    Read {
         /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
         #[arg(long, value_name = "PEER")]
         sender: String,
 
-        /// 32-hex `msg_id` of the local `AgentResult` blob to read.
+        /// 32-hex `msg_id` of the local PO Box envelope to read.
         msg_id: String,
 
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
+
+        /// Optional output path to write raw payload bytes (created with mode `0600`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Overwrite an existing output file at `--out`.
+        #[arg(long, hide = true, requires = "out")]
+        force: bool,
     },
 
-    /// Zero-wipe and delete a consumed local `AgentResult` blob and tombstone `replay.json`.
+    /// Zero-wipe and delete a consumed local PO Box envelope and tombstone `replay.json`.
     Delete {
         /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
         #[arg(long, value_name = "PEER")]
         sender: String,
 
-        /// 32-hex `msg_id` of the local `AgentResult` blob to delete.
+        /// 32-hex `msg_id` of the local PO Box envelope to delete.
         msg_id: String,
 
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).

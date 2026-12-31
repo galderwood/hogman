@@ -603,14 +603,6 @@ pub(super) const fn time_display_width(time_format: Vt100TimeFormat) -> usize {
     }
 }
 
-/// Returns the fixed-width placeholder for missing timestamps under `time_format`.
-pub(super) const fn missing_time_placeholder(time_format: Vt100TimeFormat) -> &'static str {
-    match time_format {
-        Vt100TimeFormat::H24 => "--:--",
-        Vt100TimeFormat::H12 => "--:-- --",
-    }
-}
-
 /// Formats a Unix timestamp in an explicit `jiff` timezone (`24h` `"HH:MM"` or `12h` `"HH:MM AM"`).
 pub(crate) fn format_unix_time_in_tz(
     ts_unix: i64,

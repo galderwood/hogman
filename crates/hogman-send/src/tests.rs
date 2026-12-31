@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use hogman_client_core::ephemeral_stream::{EphemeralStreamIo, EphemeralStreamToken};
 use hogman_client_core::state::{
-    AgentResultEnvelope, ClientStore, PenClientRecord, PoboxReplayCache,
-    record_and_store_agent_result_atomic,
+    ClientStore, EnvelopeLane, PenClientRecord, PendingEnvelope, PoboxEnvelopeStore,
+    PoboxReplayCache,
 };
 use hogman_dag::cbor::{
     CborMapBuilder, cbor_bytes, cbor_text, cbor_u16, cbor_u64, encode_canonical_value_int_keys,
@@ -973,36 +973,35 @@ fn signaling_json_round_trip_redacted_debug_and_agent_result_wipe_tombstone() {
     assert_eq!(parsed_tok.as_bytes(), tok.as_bytes());
     assert_eq!(parsed_exp, now + 300);
 
-    // Helper storing a signed hogman.send AgentResult envelope in Bob's local agent_results/.
-    let store_ar = |sender_pk: Ed25519PublicKey, msg_id: [u8; 16], payload: &[u8]| {
-        let env = AgentResultEnvelope {
-            version: 1,
-            app: SEND_SIGNALING_APP.to_owned(),
-            content_type: "application/json".to_owned(),
-            body: payload.to_vec(),
-        };
-        let cbor = env.to_canonical_cbor().unwrap();
-        record_and_store_agent_result_atomic(
-            &store,
-            &pen.gid,
-            *sender_pk.as_bytes(),
-            &sender_pk.to_hex(),
-            &msg_id,
-            now,
-            now,
-            &cbor,
-        )
-        .unwrap();
+    // Helper storing a signed hogman.send envelope in Bob's local PoboxEnvelopeStore.
+    let env_store = PoboxEnvelopeStore::for_store(&store, pen.gid);
+    let store_env = |sender_pk: Ed25519PublicKey, msg_id: [u8; 16], payload: &[u8]| {
+        env_store
+            .record_and_store_batch_atomic(
+                &[PendingEnvelope {
+                    lane: EnvelopeLane::Direct,
+                    app: SEND_SIGNALING_APP.to_owned(),
+                    sender_pk: *sender_pk.as_bytes(),
+                    msg_id,
+                    sent_at_unix: now,
+                    shout_seq: None,
+                    pinned: false,
+                    payload: payload.to_vec(),
+                }],
+                now,
+                None,
+            )
+            .unwrap();
     };
 
     // 1. Live unexpired offer + expired offer + cancelled offer + malformed blob!
     let live_msg_id = [0xA1u8; 16];
-    store_ar(pen.alice_sk.public_key(), live_msg_id, &offer_json);
+    store_env(pen.alice_sk.public_key(), live_msg_id, &offer_json);
 
     let mut expired_offer = offer.clone();
     expired_offer.transfer_id = [0xE1u8; 16];
     let exp_msg = SendSignalMessage::from_offer(&expired_offer, &tok, now - 5).unwrap();
-    store_ar(
+    store_env(
         pen.alice_sk.public_key(),
         [0xA2u8; 16],
         &serde_json::to_vec(&exp_msg).unwrap(),
@@ -1012,19 +1011,19 @@ fn signaling_json_round_trip_redacted_debug_and_agent_result_wipe_tombstone() {
     cancelled_offer.transfer_id = [0xC1u8; 16];
     let canc_offer_msg = SendSignalMessage::from_offer(&cancelled_offer, &tok, now + 300).unwrap();
     let cancel_msg = SendSignalMessage::cancel(hex::encode(cancelled_offer.transfer_id));
-    store_ar(
+    store_env(
         pen.alice_sk.public_key(),
         [0xA3u8; 16],
         &serde_json::to_vec(&canc_offer_msg).unwrap(),
     );
-    store_ar(
+    store_env(
         pen.alice_sk.public_key(),
         [0xA4u8; 16],
         &serde_json::to_vec(&cancel_msg).unwrap(),
     );
 
     // Malformed JSON blob must also be auto-wiped!
-    store_ar(pen.alice_sk.public_key(), [0xA5u8; 16], b"{not-valid-json");
+    store_env(pen.alice_sk.public_key(), [0xA5u8; 16], b"{not-valid-json");
 
     let pending = load_and_prune_pending_offers(&state_dir, Some(&pen.gid), now).unwrap();
     assert_eq!(pending.len(), 1, "only live uncancelled offer should survive");
@@ -1060,7 +1059,7 @@ fn signaling_json_round_trip_redacted_debug_and_agent_result_wipe_tombstone() {
 
     // 2. Revoking Alice causes any new offer from Alice to be auto-wiped fail-closed!
     let post_revoke_id = [0xB1u8; 16];
-    store_ar(pen.alice_sk.public_key(), post_revoke_id, &offer_json);
+    store_env(pen.alice_sk.public_key(), post_revoke_id, &offer_json);
     pen.revoke_device(pen.alice_sk.public_key());
     store.save_pen_authority_log(&pen.state).unwrap();
 

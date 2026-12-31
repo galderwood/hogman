@@ -232,9 +232,12 @@ fn clap_parses_all_v2_subcommands() {
         vec![
             "hogman",
             "msg",
-            "alice",
-            "--secret-file",
-            "/tmp/secret.bin",
+            "--peer",
+            "@alice/laptop",
+            "--app",
+            "ci-bot/v1",
+            "--file",
+            "/tmp/payload.bin",
             "--pen",
             "myfarm",
         ],
@@ -246,14 +249,26 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--pin",
         ],
+        vec![
+            "hogman",
+            "shout",
+            "deploying v2",
+            "--pen",
+            "myfarm",
+            "--app",
+            "ci-bot/v1",
+        ],
         vec!["hogman", "inbox", "--pen", "myfarm"],
+        vec!["hogman", "inbox", "--pen", "myfarm", "--app", "hogman.send"],
         vec!["hogman", "events"],
         vec!["hogman", "events", "--json"],
         vec!["hogman", "events", "--pen", "demo", "--json"],
         vec![
             "hogman",
             "inbox",
-            "read-secret",
+            "read",
+            "--sender",
+            "0000000000000000000000000000000000000000000000000000000000000000",
             "00000000000000000000000000000000",
             "--out",
             "/tmp/out.bin",
@@ -2430,7 +2445,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
-            "hogman msg" => 7,
+            "hogman msg" => 5,
             "hogman inbox" => 6,
             "hogman knock" => 5,
             "hogman init" => 4,
@@ -4169,58 +4184,71 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
 
 #[test]
 fn inbox_display_groups_sections_uses_human_dates_and_hides_dm_msg_id() {
-    use crate::state::{AgentResultMeta, InboxEntry, InboxKind, SealedSecretIndexEntry};
+    use crate::ops::pobox::EnvelopeView;
+    use crate::state::EnvelopeLane;
 
     let dm_id = "01".repeat(16);
-    let sec_id = "aa".repeat(16);
-    let ar_id = "bb".repeat(16);
+    let app_id = "bb".repeat(16);
+    let sender = "cc".repeat(32);
     let rendered = super::pobox::format_inbox_display(
         "myfarm",
-        &[InboxEntry {
-            kind: InboxKind::DirectText,
-            sender_pubkey_hex: "cc".repeat(32),
-            msg_id_hex: dm_id.clone(),
-            sent_at_unix: 1_750_000_000,
-            received_at_unix: 1_750_000_001,
-            shout_seq: None,
-            body_text: "hello there".to_owned(),
-        }],
-        &[SealedSecretIndexEntry {
-            sender_pubkey_hex: "cc".repeat(32),
-            msg_id_hex: sec_id.clone(),
-            expires_at_unix: 1_750_604_800,
-        }],
-        &[AgentResultMeta {
-            sender_pubkey_hex: "cc".repeat(32),
-            msg_id_hex: ar_id.clone(),
-            sent_at_unix: 1_750_000_010,
-            received_at_unix: 1_750_000_011,
-            expires_at_unix: 1_750_604_811,
-            byte_len: 512,
-            app: None,
-            content_type: None,
-        }],
+        &[
+            EnvelopeView {
+                lane: EnvelopeLane::Direct,
+                pen: "myfarm".to_owned(),
+                app: "dm".to_owned(),
+                msg_id: dm_id.clone(),
+                sender_peer_id: sender.clone(),
+                sender_handle: None,
+                sender_device_name: None,
+                sent_at_unix: 1_750_000_000,
+                received_at_unix: 1_750_000_001,
+                expires_at_unix: 1_750_604_801,
+                shout_seq: None,
+                pinned: false,
+                byte_len: 11,
+                text: Some("hello there".to_owned()),
+                payload_b64: Some("aGVsbG8gdGhlcmU=".to_owned()),
+                cursor: format!("1750000001:{sender}:{dm_id}"),
+            },
+            EnvelopeView {
+                lane: EnvelopeLane::Direct,
+                pen: "myfarm".to_owned(),
+                app: "hogman.send".to_owned(),
+                msg_id: app_id.clone(),
+                sender_peer_id: sender.clone(),
+                sender_handle: None,
+                sender_device_name: None,
+                sent_at_unix: 1_750_000_010,
+                received_at_unix: 1_750_000_011,
+                expires_at_unix: 1_750_604_811,
+                shout_seq: None,
+                pinned: false,
+                byte_len: 512,
+                text: None,
+                payload_b64: None,
+                cursor: format!("1750000011:{sender}:{app_id}"),
+            },
+        ],
         None,
     );
 
     assert!(rendered.starts_with("Inbox — myfarm\n"));
-    assert!(rendered.contains("\n\nSealed secrets:\n"));
-    assert!(rendered.contains("\n\nAgent results:\n"));
+    assert!(rendered.contains("\n\nApp envelopes:\n"));
     assert!(rendered.contains("2025-06-15 15:06 UTC"));
-    assert!(rendered.contains("2025-06-22 15:06 UTC"));
     assert!(!rendered.contains("ts=1750000000"));
-    assert!(!rendered.contains("expires 1750604800"));
+    assert!(!rendered.contains("read-secret"));
     assert!(
         !rendered.contains(&dm_id),
         "normal text DM line must not include raw 32-hex msg_id:\n{rendered}"
     );
     assert!(
         rendered.contains(&format!(
-            "\n    hogman inbox read-secret {sec_id} --out <path>"
+            "\n    hogman inbox read --sender {sender} {app_id}"
         )),
-        "read-secret command must be on its own indented line:\n{rendered}"
+        "inbox read command must be on its own indented line:\n{rendered}"
     );
-    assert!(rendered.contains(&format!("[agent result {ar_id}")));
+    assert!(rendered.contains(&format!("[hogman.send {app_id}")));
 }
 
 #[test]
@@ -4659,22 +4687,32 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         "connect --help missing after_help hogman.toml pointer:\n{connect_help}"
     );
 
-    // FRIC-017: `msg --content-type` is visible with MIME `<type>/<subtype>` help text.
-    let msg_help = root
-        .find_subcommand_mut("msg")
-        .unwrap()
-        .render_help()
-        .to_string();
+    // Generic PO Box envelope CLI surface: `--content-type`, `--secret-file`, and `read-secret`
+    // are removed; `msg --app` + `inbox read` + `inbox delete` are exposed cleanly, and
+    // `msg --help` warns that PO Box envelopes are not for raw secrets (D-127).
+    let msg_cmd = root.find_subcommand_mut("msg").unwrap();
+    let msg_help = msg_cmd.render_help().to_string();
+    let msg_long_help = msg_cmd.render_long_help().to_string();
     assert!(
-        msg_help.contains("--content-type"),
-        "msg --help must expose --content-type:\n{msg_help}"
+        msg_help.contains("--app") && msg_help.contains("--peer"),
+        "msg --help must expose --peer and --app:\n{msg_help}"
     );
     assert!(
-        msg_help.contains("<type>/<subtype>") && msg_help.contains("application/json"),
-        "msg --help --content-type must document MIME <type>/<subtype> and default application/json:\n{msg_help}"
+        !msg_help.contains("--content-type") && !msg_help.contains("--secret-file"),
+        "msg --help must NOT expose removed --content-type or --secret-file:\n{msg_help}"
     );
+    for rendered in [&msg_help, &msg_long_help] {
+        assert!(
+            rendered.contains("not for raw secrets")
+                && rendered.contains("hogman inbox")
+                && rendered.contains("/v1/pens/{pen}/messages")
+                && rendered.contains("hogman send")
+                && rendered.contains("hogman msg --app"),
+            "msg help must carry D-127 secret guidance:\n{rendered}"
+        );
+    }
 
-    // `inbox --standalone` stays intentionally hidden; `inbox read-result` is visible;
+    // `inbox --standalone` stays intentionally hidden; `inbox read` and `inbox delete` are visible;
     // FRIC-013: `--since` documents both `--watch` and `--shouts`.
     let inbox_help = root
         .find_subcommand_mut("inbox")
@@ -4686,8 +4724,12 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         "inbox --help must keep --standalone hidden:\n{inbox_help}"
     );
     assert!(
-        inbox_help.contains("read-result"),
-        "inbox --help must expose read-result subcommand:\n{inbox_help}"
+        inbox_help.contains("  read") && inbox_help.contains("  delete"),
+        "inbox --help must expose read and delete subcommands:\n{inbox_help}"
+    );
+    assert!(
+        !inbox_help.contains("read-secret") && !inbox_help.contains("read-result"),
+        "inbox --help must NOT expose removed read-secret or read-result subcommands:\n{inbox_help}"
     );
     assert!(
         inbox_help.contains("both `--watch` and `--shouts`"),

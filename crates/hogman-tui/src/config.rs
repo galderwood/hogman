@@ -135,7 +135,7 @@ pub struct Vt100Config {
     pub clipboard: Vt100ClipboardMode,
     pub bell_on_message: bool,
     pub muted_pens: Vec<String>,
-    pub show_agent_results: bool,
+    pub show_app_envelopes: bool,
 }
 
 impl Default for Vt100Config {
@@ -150,7 +150,7 @@ impl Default for Vt100Config {
             clipboard: Vt100ClipboardMode::Auto,
             bell_on_message: false,
             muted_pens: Vec::new(),
-            show_agent_results: false,
+            show_app_envelopes: false,
         }
     }
 }
@@ -337,7 +337,7 @@ mod tests {
                 "clipboard": "osc52",
                 "bell_on_message": true,
                 "muted_pens": ["dev-lab", "noisy-pen"],
-                "show_agent_results": true
+                "show_app_envelopes": true
             }"#,
         );
         let loaded = load_vt100_config(&dir);
@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(loaded.config.clipboard, Vt100ClipboardMode::Osc52);
         assert!(loaded.config.bell_on_message);
         assert_eq!(loaded.config.muted_pens, vec!["dev-lab", "noisy-pen"]);
-        assert!(loaded.config.show_agent_results);
+        assert!(loaded.config.show_app_envelopes);
         assert!(loaded.config.is_pen_muted("dev-lab"));
         assert!(!loaded.config.is_pen_muted("other-pen"));
 
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(partial.config.timezone, Vt100Timezone::Local);
         assert_eq!(partial.config.time_format, Vt100TimeFormat::H24);
         assert!(!partial.config.bell_on_message);
-        assert!(!partial.config.show_agent_results);
+        assert!(!partial.config.show_app_envelopes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

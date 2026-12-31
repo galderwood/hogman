@@ -12,9 +12,9 @@ use ratatui::style::Color;
 use hogman_dag::pobox::DoorKind;
 use hogman_dag::{Ed25519PublicKey, HostShareKind, StreamProto};
 
+use crate::client_state::{EnvelopeLane, SentEnvelopeMeta};
 use crate::daemon::{
-    AdminAgentResultView, AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView,
-    AdminPenView, AdminSealedSecretView, AdminShareView,
+    AdminDashboardSnapshot, AdminEnvelopeView, AdminMemberView, AdminPenView, AdminShareView,
 };
 use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
@@ -288,9 +288,7 @@ fn sample_populated_state() -> TuiState {
                         cert_status: None,
                     },
                 ],
-                inbox_messages: Vec::new(),
-                sealed_secrets: Vec::new(),
-                agent_results: Vec::new(),
+                pobox_envelopes: Vec::new(),
                 expiring_cert_grants: Vec::new(),
                 auto_renew_audit: Vec::new(),
             }],
@@ -342,9 +340,7 @@ fn sample_multi_pen_state() -> TuiState {
             stream_service_count: 0,
         }],
         shares: Vec::new(),
-        inbox_messages: Vec::new(),
-        sealed_secrets: Vec::new(),
-        agent_results: Vec::new(),
+        pobox_envelopes: Vec::new(),
         expiring_cert_grants: Vec::new(),
         auto_renew_audit: Vec::new(),
     };
@@ -513,15 +509,19 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields_and_escapes_zwsp() {
     pen.members[0].handle = bomb.to_owned();
     pen.members[0].device_name = "laptop\u{200b}".to_owned();
     pen.shares[0].display_name = bomb.to_owned();
-    pen.inbox_messages.push(AdminInboxMessageView {
-        kind_label: "direct_text".to_owned(),
+    pen.pobox_envelopes.push(AdminEnvelopeView {
+        lane: EnvelopeLane::Direct,
+        app: "dm".to_owned(),
         sender_handle: bomb.to_owned(),
         sender_pubkey_hex: "bb".repeat(32),
         msg_id_hex: "11".repeat(16),
         sent_at_unix: 1_700_000_000,
+        received_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_604_800,
+        size_bytes: bomb.len() as u64,
         shout_seq: None,
-        body_text: bomb.to_owned(),
         pinned: false,
+        body_text: Some(bomb.to_owned()),
     });
     state.push_log(LogLevel::Info, bomb);
     state.expand_member(bomb);
@@ -1929,57 +1929,63 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
     let now = Instant::now();
     let mut state = sample_populated_state();
     let pen = &mut state.snapshot.dashboard.pens[0];
-    pen.inbox_messages = vec![
-        AdminInboxMessageView {
-            kind_label: "pinned_shout".to_owned(),
+    pen.pobox_envelopes = vec![
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Shout,
+            app: "shout".to_owned(),
             sender_handle: "alice".to_owned(),
             sender_pubkey_hex: "aa".repeat(32),
             msg_id_hex: "01".repeat(16),
             sent_at_unix: 1_700_000_100,
+            received_at_unix: 1_700_000_100,
+            expires_at_unix: 1_700_604_900,
+            size_bytes: 31,
             shout_seq: Some(4),
-            body_text: "Maintenance window at 22:00 UTC".to_owned(),
             pinned: true,
+            body_text: Some("Maintenance window at 22:00 UTC".to_owned()),
         },
-        AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "02".repeat(16),
             sent_at_unix: 1_700_000_200,
+            received_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_605_000,
+            size_bytes: 19,
             shout_seq: None,
-            body_text: "NAS backup finished".to_owned(),
             pinned: false,
+            body_text: Some("NAS backup finished".to_owned()),
+        },
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "hogman.send".to_owned(),
+            sender_handle: "carol".to_owned(),
+            sender_pubkey_hex: "dd".repeat(32),
+            msg_id_hex: "cafebabe".repeat(4),
+            sent_at_unix: 1_700_000_300,
+            received_at_unix: 1_700_000_300,
+            expires_at_unix: 1_700_605_100,
+            size_bytes: 512,
+            shout_seq: None,
+            pinned: false,
+            body_text: None,
         },
     ];
-    pen.sealed_secrets = vec![AdminSealedSecretView {
-        msg_id_hex: "deadbeef".repeat(4),
-        sender_handle: "bob".to_owned(),
-        sender_pubkey_hex: "bb".repeat(32),
-        sent_at_unix: None,
-        expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
-        size_bytes: Some(2048),
-    }];
-    pen.agent_results = vec![AdminAgentResultView {
-        msg_id_hex: "cafebabe".repeat(4),
-        sender_handle: "carol".to_owned(),
-        sender_pubkey_hex: "dd".repeat(32),
-        sent_at_unix: 1_700_000_300,
-        size_bytes: 512,
-    }];
     state.set_right_tab(RightTab::Messages);
 
-    // By default (`show_agent_results == false`), AgentResult rows are hidden from Messages.
+    // By default (`show_app_envelopes == false`), custom app rows are hidden from Messages.
     let rendered_default = buffer_text(&render_to_terminal(120, 36, &state, &theme));
     assert!(rendered_default.contains("[PIN #4] @alice: Maintenance window at 22:00 UTC"));
     assert!(rendered_default.contains("DM <-   @bob: NAS backup finished"));
-    assert!(rendered_default.contains("[SECRET deadbeef]"));
-    assert!(rendered_default.contains("hogman inbox read-secret"));
-    assert!(!rendered_default.contains("[AGENT cafebabe]"));
+    assert!(!rendered_default.contains("read-secret"));
+    assert!(!rendered_default.contains("[APP hogman.send cafebabe]"));
 
-    // Opting into `show_agent_results == true` surfaces metadata-only AgentResult rows.
-    state.config.show_agent_results = true;
+    // Opting into `show_app_envelopes == true` surfaces metadata-only custom app rows.
+    state.config.show_app_envelopes = true;
     let rendered = buffer_text(&render_to_terminal(120, 36, &state, &theme));
-    assert!(rendered.contains("[AGENT cafebabe]"));
+    assert!(rendered.contains("[APP hogman.send cafebabe]"));
     assert!(rendered.contains("never rendered raw"));
 
     // Compose modal: `m` from [2] Members pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
@@ -3303,11 +3309,11 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
     );
 
     let snap_after_shout = load_tui_snapshot(&fx.state_dir, false, &owner_ctx.config).await;
-    let msgs = &snap_after_shout.dashboard.pens[0].inbox_messages;
+    let msgs = &snap_after_shout.dashboard.pens[0].pobox_envelopes;
     assert!(
         msgs.iter()
-            .any(|m| m.pinned && m.body_text == "Welcome to the farm!"),
-        "single-pass snapshot must read pinned shout from local inbox.json: {msgs:?}"
+            .any(|m| m.pinned && m.body_text.as_deref() == Some("Welcome to the farm!")),
+        "single-pass snapshot must read pinned shout from local envelopes: {msgs:?}"
     );
 
     // 2. Non-owner attempting pinned shout fails closed!
@@ -3357,11 +3363,11 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
     let member_snap = load_tui_snapshot(&fx.member_state_dir, false, &member_ctx.config).await;
     assert!(
         member_snap.dashboard.pens[0]
-            .inbox_messages
+            .pobox_envelopes
             .iter()
-            .any(|m| m.body_text == "Direct hello!" && m.sender_handle == "owner"),
+            .any(|m| m.body_text.as_deref() == Some("Direct hello!") && m.sender_handle == "owner"),
         "member snapshot should include synced DM: {:?}",
-        member_snap.dashboard.pens[0].inbox_messages
+        member_snap.dashboard.pens[0].pobox_envelopes
     );
 
     // 4. Partial/rejected DM delivery surfaces explicit Warn + rejected device reason!
@@ -3602,26 +3608,35 @@ fn p1_2_right_pane_word_wrap_exact_osc8_row_and_bottom_lines_visible_at_80x24() 
     state.set_right_tab(RightTab::Messages);
     let pen = &mut state.snapshot.dashboard.pens[0];
     for i in 0..20 {
-        pen.inbox_messages.push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        let body = format!("msg-{i:02} superlongunbrokentokenforcingwrap{i:02} tailword{i:02}");
+        pen.pobox_envelopes.push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: format!("{i:032x}"),
             sent_at_unix: 1_700_000_000 + i,
+            received_at_unix: 1_700_000_000 + i,
+            expires_at_unix: 1_700_604_800 + i as u64,
+            size_bytes: body.len() as u64,
             shout_seq: None,
-            body_text: format!("msg-{i:02} superlongunbrokentokenforcingwrap{i:02} tailword{i:02}"),
             pinned: false,
+            body_text: Some(body),
         });
     }
-    pen.inbox_messages.push(AdminInboxMessageView {
-        kind_label: "direct_text".to_owned(),
+    pen.pobox_envelopes.push(AdminEnvelopeView {
+        lane: EnvelopeLane::Direct,
+        app: "dm".to_owned(),
         sender_handle: "alice".to_owned(),
         sender_pubkey_hex: "aa".repeat(32),
         msg_id_hex: "ff".repeat(16),
         sent_at_unix: 1_700_001_000,
+        received_at_unix: 1_700_001_000,
+        expires_at_unix: 1_700_605_800,
+        size_bytes: 23,
         shout_seq: None,
-        body_text: "SENTINEL_NEWEST_MSG_999".to_owned(),
         pinned: false,
+        body_text: Some("SENTINEL_NEWEST_MSG_999".to_owned()),
     });
     let (msg_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
     let msg_text = buffer_text(&msg_term);
@@ -5710,34 +5725,43 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     let mut next_snap = state.snapshot.clone();
     next_snap.sent_dms_by_pen.insert(
         "pen-a".to_owned(),
-        vec![crate::client_state::SentDmEntry {
+        vec![SentEnvelopeMeta {
             msg_id_hex: "aa".repeat(16),
+            app: "dm".to_owned(),
             recipient: "bob".to_owned(),
             sent_at_unix: 1_700_000_250,
             body_text: "Checking backup now".to_owned(),
             delivered_devices: 1,
         }],
     );
-    next_snap.dashboard.pens[1].inbox_messages = vec![
-        AdminInboxMessageView {
-            kind_label: "pinned_shout".to_owned(),
+    next_snap.dashboard.pens[1].pobox_envelopes = vec![
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Shout,
+            app: "shout".to_owned(),
             sender_handle: "alice".to_owned(),
             sender_pubkey_hex: "aa".repeat(32),
             msg_id_hex: "01".repeat(16),
             sent_at_unix: 1_700_000_100,
+            received_at_unix: 1_700_000_100,
+            expires_at_unix: 1_700_604_900,
+            size_bytes: 19,
             shout_seq: Some(7),
-            body_text: "Pinned pen-b update".to_owned(),
             pinned: true,
+            body_text: Some("Pinned pen-b update".to_owned()),
         },
-        AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "02".repeat(16),
             sent_at_unix: 1_700_000_200,
+            received_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_605_000,
+            size_bytes: 14,
             shout_seq: None,
-            body_text: "Hello from bob".to_owned(),
             pinned: false,
+            body_text: Some("Hello from bob".to_owned()),
         },
     ];
     state.apply_snapshot(next_snap);
@@ -5802,33 +5826,35 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     assert_eq!(state.unread_messages_for_pen("pen-b"), 0);
     assert!(!state.any_unread_shout());
 
-    // Add a local sent DM echo, sealed secret, and agent result to pen-b in chronological order.
+    // Add a local sent DM echo and custom app envelope to pen-b in chronological order.
     state.snapshot.sent_dms_by_pen.insert(
         "pen-b".to_owned(),
-        vec![crate::client_state::SentDmEntry {
+        vec![SentEnvelopeMeta {
             msg_id_hex: "cc".repeat(16),
+            app: "dm".to_owned(),
             recipient: "bob".to_owned(),
             sent_at_unix: 1_700_000_250,
             body_text: "Reply from me".to_owned(),
             delivered_devices: 1,
         }],
     );
-    state.snapshot.dashboard.pens[1].sealed_secrets = vec![AdminSealedSecretView {
-        msg_id_hex: "deadbeef".repeat(4),
-        sender_handle: "bob".to_owned(),
-        sender_pubkey_hex: "bb".repeat(32),
-        sent_at_unix: Some(1_700_000_280),
-        expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
-        size_bytes: Some(1024),
-    }];
-    state.config.show_agent_results = true;
-    state.snapshot.dashboard.pens[1].agent_results = vec![AdminAgentResultView {
-        msg_id_hex: "cafebabe".repeat(4),
-        sender_handle: "carol".to_owned(),
-        sender_pubkey_hex: "dd".repeat(32),
-        sent_at_unix: 1_700_000_320,
-        size_bytes: 256,
-    }];
+    state.config.show_app_envelopes = true;
+    state.snapshot.dashboard.pens[1]
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "hogman.send".to_owned(),
+            sender_handle: "carol".to_owned(),
+            sender_pubkey_hex: "dd".repeat(32),
+            msg_id_hex: "cafebabe".repeat(4),
+            sent_at_unix: 1_700_000_320,
+            received_at_unix: 1_700_000_320,
+            expires_at_unix: 1_700_605_120,
+            size_bytes: 256,
+            shout_seq: None,
+            pinned: false,
+            body_text: None,
+        });
 
     let rows_b = buffer_rows(&render_to_terminal(120, 36, &state, &theme));
     let full_b = rows_b.join("\n");
@@ -5856,36 +5882,32 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
         .iter()
         .position(|r| r.contains("DM ->   You to @bob: Reply from me"))
         .expect("DM -> row");
-    let y_sec = rows_b
+    let y_app = rows_b
         .iter()
-        .position(|r| r.contains("[SECRET deadbeef]"))
-        .expect("SECRET row");
-    let y_agent = rows_b
-        .iter()
-        .position(|r| r.contains("[AGENT cafebabe]"))
-        .expect("AGENT row");
+        .position(|r| r.contains("[APP hogman.send cafebabe]"))
+        .expect("APP row");
     assert!(
-        y_pin < y_rule
-            && y_rule < y_shout
-            && y_shout < y_dm_in
-            && y_dm_in < y_dm_out
-            && y_dm_out < y_sec
-            && y_sec < y_agent,
+        y_pin < y_rule && y_rule < y_shout && y_shout < y_dm_in && y_dm_in < y_dm_out && y_dm_out < y_app,
         "MUD stream must be chronological newest-at-bottom below anchored pin:\n{full_b}"
     );
 
     // 5. Scroll-up pause & bottom-pinned auto-follow on Messages tab!
     let pen_b = &mut state.snapshot.dashboard.pens[1];
     for i in 0..25 {
-        pen_b.inbox_messages.push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        let body = format!("stream-history-msg-{i:02}");
+        pen_b.pobox_envelopes.push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: format!("{i:032x}"),
             sent_at_unix: 1_700_001_000 + i,
+            received_at_unix: 1_700_001_000 + i,
+            expires_at_unix: 1_700_605_800 + i as u64,
+            size_bytes: body.len() as u64,
             shout_seq: None,
-            body_text: format!("stream-history-msg-{i:02}"),
             pinned: false,
+            body_text: Some(body),
         });
     }
     let (term_bottom, out_bottom) = render_with_output_to_terminal(100, 24, &state, &theme);
@@ -6693,15 +6715,19 @@ fn step3_timezone_and_time_format_formatting_and_rendering() {
         ..Vt100Config::default()
     };
     let mut snap = sample_populated_state().snapshot;
-    snap.dashboard.pens[0].inbox_messages = vec![AdminInboxMessageView {
-        kind_label: "direct_text".to_owned(),
+    snap.dashboard.pens[0].pobox_envelopes = vec![AdminEnvelopeView {
+        lane: EnvelopeLane::Direct,
+        app: "dm".to_owned(),
         sender_handle: "bob".to_owned(),
         sender_pubkey_hex: "bb".repeat(32),
         msg_id_hex: "01".repeat(16),
         sent_at_unix: ts_evening,
+        received_at_unix: ts_evening,
+        expires_at_unix: ts_evening as u64 + 604_800,
+        size_bytes: 17,
         shout_seq: None,
-        body_text: "hello time format".to_owned(),
         pinned: false,
+        body_text: Some("hello time format".to_owned()),
     }];
     let mut state = TuiState::new_with_config(None, snap, cfg.clone());
     state.push_log_at(LogLevel::Info, "activity-time-check", ts_midnight);
@@ -6738,7 +6764,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
         clipboard: Vt100ClipboardMode::Off,
         bell_on_message: true,
         muted_pens: vec!["pen-b".to_owned()],
-        show_agent_results: false,
+        show_app_envelopes: false,
         ..Vt100Config::default()
     };
 
@@ -6749,17 +6775,24 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     assert_eq!(state.config.clipboard, Vt100ClipboardMode::Off);
     assert!(!state.take_pending_bell());
 
-    // 1. AgentResult arrives on unmuted pen-a while `show_agent_results == false`:
+    // 1. Custom app envelope arrives on unmuted pen-a while `show_app_envelopes == false`:
     //    MUST NOT increment pen_total_message_items, unread count/badges, Messages rows, or bell!
     let mut snap_agent = state.snapshot.clone();
     snap_agent.dashboard.pens[0]
-        .agent_results
-        .push(AdminAgentResultView {
-            msg_id_hex: "aa".repeat(16),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "hogman.send".to_owned(),
             sender_handle: "bot".to_owned(),
             sender_pubkey_hex: "cc".repeat(32),
+            msg_id_hex: "aa".repeat(16),
             sent_at_unix: 1_700_000_100,
+            received_at_unix: 1_700_000_100,
+            expires_at_unix: 1_700_604_900,
             size_bytes: 128,
+            shout_seq: None,
+            pinned: false,
+            body_text: None,
         });
     assert_eq!(
         pen_total_message_items(&snap_agent.dashboard.pens[0], false),
@@ -6775,7 +6808,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     assert_eq!(state.active_pen_unread_messages(), 0);
     assert!(
         !state.take_pending_bell(),
-        "AgentResult must NOT trigger bell when show_agent_results == false"
+        "custom app envelope must NOT trigger bell when show_app_envelopes == false"
     );
 
     let rendered_details = buffer_text(&render_to_terminal(120, 30, &state, &theme));
@@ -6785,22 +6818,26 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
 
     state.set_right_tab(RightTab::Messages);
     let rendered_msg = buffer_text(&render_to_terminal(120, 30, &state, &theme));
-    assert!(!rendered_msg.contains("[AGENT aaaaaaaa]"));
+    assert!(!rendered_msg.contains("[APP hogman.send aaaaaaaa]"));
     state.set_right_tab(RightTab::Details);
 
     // 2. Human DM arrives on MUTED pen-b -> updates unread count, but MUST NOT ring bell!
     let mut snap_muted_dm = state.snapshot.clone();
     snap_muted_dm.dashboard.pens[1]
-        .inbox_messages
-        .push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "bb".repeat(16),
             sent_at_unix: 1_700_000_200,
+            received_at_unix: 1_700_000_200,
+            expires_at_unix: 1_700_605_000,
+            size_bytes: 17,
             shout_seq: None,
-            body_text: "muted pen message".to_owned(),
             pinned: false,
+            body_text: Some("muted pen message".to_owned()),
         });
     state.apply_snapshot(snap_muted_dm);
     assert_eq!(state.unread_messages_for_pen("pen-b"), 1);
@@ -6812,16 +6849,20 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     // 3. Human DM arrives on unmuted pen-a -> rings bell ONCE and updates unread count!
     let mut snap_human_dm = state.snapshot.clone();
     snap_human_dm.dashboard.pens[0]
-        .inbox_messages
-        .push(AdminInboxMessageView {
-            kind_label: "direct_text".to_owned(),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Direct,
+            app: "dm".to_owned(),
             sender_handle: "bob".to_owned(),
             sender_pubkey_hex: "bb".repeat(32),
             msg_id_hex: "cc".repeat(16),
             sent_at_unix: 1_700_000_300,
+            received_at_unix: 1_700_000_300,
+            expires_at_unix: 1_700_605_100,
+            size_bytes: 7,
             shout_seq: None,
-            body_text: "wake up".to_owned(),
             pinned: false,
+            body_text: Some("wake up".to_owned()),
         });
     state.apply_snapshot(snap_human_dm);
     assert_eq!(state.unread_messages_for_pen("pen-a"), 1);
@@ -6837,16 +6878,20 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
     // 4. Human shout on unmuted pen-a -> rings bell!
     let mut snap_shout = state.snapshot.clone();
     snap_shout.dashboard.pens[0]
-        .inbox_messages
-        .push(AdminInboxMessageView {
-            kind_label: "shout".to_owned(),
+        .pobox_envelopes
+        .push(AdminEnvelopeView {
+            lane: EnvelopeLane::Shout,
+            app: "shout".to_owned(),
             sender_handle: "alice".to_owned(),
             sender_pubkey_hex: "aa".repeat(32),
             msg_id_hex: "dd".repeat(16),
             sent_at_unix: 1_700_000_400,
+            received_at_unix: 1_700_000_400,
+            expires_at_unix: 1_700_605_200,
+            size_bytes: 10,
             shout_seq: Some(1),
-            body_text: "team shout".to_owned(),
             pinned: false,
+            body_text: Some("team shout".to_owned()),
         });
     state.apply_snapshot(snap_shout);
     assert!(

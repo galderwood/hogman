@@ -1,5 +1,5 @@
-//! Cross-platform IPC client helper for sending typed E2EE app messages (`op: "app_msg_send"`)
-//! via the running `hogman daemon`'s hot-key-only PO Box sender.
+//! Cross-platform IPC client helper for sending generic E2EE app envelopes
+//! (`op: "app_msg_send"`) via the running `hogman daemon`'s hot-key-only PO Box sender.
 //!
 //! Keeps leaf crates (such as `hogman-send`) completely free of key material, `HotKeychain`,
 //! and `RegistryClient`.
@@ -20,25 +20,21 @@ use crate::ipc_transport::{
     connect_local_ipc, read_bounded_ipc_line, write_ipc_json_line,
 };
 
-/// Default MIME content type for `app_msg_send` payloads (`application/json`).
-pub const DEFAULT_APP_MSG_CONTENT_TYPE: &str = "application/json";
-
-/// Timeout waiting for the daemon to sync authority state and deliver the E2EE app message.
+/// Timeout waiting for the daemon to sync authority state and deliver the E2EE app envelope.
 const APP_MSG_SEND_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Parameters for sending one typed E2EE app message through `hogman daemon`.
+/// Parameters for sending one generic E2EE PO Box app envelope through `hogman daemon`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMsgSendParams {
     pub group_id: GroupId,
     pub recipient_peer_id: Ed25519PublicKey,
     pub app: String,
-    pub content_type: String,
     pub payload: Vec<u8>,
 }
 
 impl AppMsgSendParams {
-    /// Constructs JSON app-message parameters with `content_type = "application/json"`.
-    pub fn json(
+    /// Constructs opaque-bytes app-envelope parameters for a single recipient device.
+    pub fn new(
         group_id: GroupId,
         recipient_peer_id: Ed25519PublicKey,
         app: impl Into<String>,
@@ -48,7 +44,6 @@ impl AppMsgSendParams {
             group_id,
             recipient_peer_id,
             app: app.into(),
-            content_type: DEFAULT_APP_MSG_CONTENT_TYPE.to_owned(),
             payload,
         }
     }
@@ -67,7 +62,6 @@ struct AppMsgSendReq<'a> {
     group_id_hex: String,
     recipient_peer_id_hex: String,
     app: &'a str,
-    content_type: &'a str,
     payload_b64: String,
 }
 
@@ -84,7 +78,8 @@ struct AppMsgSendResp {
     error: Option<String>,
 }
 
-/// Sends a typed E2EE app message to a single active pen device via `hogman daemon`'s local IPC.
+/// Sends a generic E2EE PO Box app envelope to a single active pen device via `hogman daemon`'s
+/// local IPC.
 pub async fn send_app_msg_via_ipc(
     ipc_path: &Path,
     params: &AppMsgSendParams,
@@ -95,7 +90,6 @@ pub async fn send_app_msg_via_ipc(
         group_id_hex: params.group_id.to_hex(),
         recipient_peer_id_hex: params.recipient_peer_id.to_hex(),
         app: &params.app,
-        content_type: &params.content_type,
         payload_b64: BASE64.encode(&params.payload),
     };
     write_ipc_json_line(&mut stream, &req, LOCAL_IPC_CONNECT_TIMEOUT).await?;
@@ -129,15 +123,15 @@ pub async fn send_app_msg_via_ipc(
     })
 }
 
-/// Metadata-only notification emitted when a new E2EE `AgentResult` app message arrives in
-/// `hogman daemon`'s local inbox (`type: "message_received"`, `kind: "agent_result"`).
+/// Metadata-only notification emitted when a new E2EE direct envelope arrives in
+/// `hogman daemon`'s local PO Box store (`type: "pobox_direct_received"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMsgNotification {
     pub pen: String,
     pub group_id: String,
+    pub app: String,
     pub msg_id: String,
     pub sender_peer_id: String,
-    pub app: Option<String>,
     pub received_at_unix: i64,
 }
 
@@ -175,7 +169,7 @@ struct RawDaemonEventLine {
     #[serde(default)]
     group_id: Option<String>,
     #[serde(default)]
-    kind: Option<String>,
+    app: Option<String>,
     #[serde(default)]
     msg_id: Option<String>,
     #[serde(default)]
@@ -183,15 +177,13 @@ struct RawDaemonEventLine {
     #[serde(default)]
     peer_id: Option<String>,
     #[serde(default)]
-    app: Option<String>,
-    #[serde(default)]
     received_at_unix: Option<i64>,
     #[serde(default)]
     reason: Option<String>,
 }
 
 /// Live NDJSON subscription over local daemon IPC filtered strictly to matching E2EE
-/// `agent_result` app messages plus pen/member revocation events.
+/// direct envelopes plus pen/member revocation events.
 pub struct AppMsgEventStream {
     reader: BufReader<crate::ipc_transport::LocalIpcStream>,
     app_filter: Option<String>,
@@ -206,7 +198,7 @@ impl std::fmt::Debug for AppMsgEventStream {
 }
 
 impl AppMsgEventStream {
-    /// Awaits the next matching app message or revocation event, returning `Ok(None)` on EOF.
+    /// Awaits the next matching app envelope or revocation event, returning `Ok(None)` on EOF.
     pub async fn next_item(&mut self) -> Result<Option<AppMsgStreamItem>, LocalIpcClientError> {
         loop {
             let Some(raw) =
@@ -218,26 +210,23 @@ impl AppMsgEventStream {
                 LocalIpcClientError::LocalIpc(format!("invalid daemon event JSON: {err}"))
             })?;
             match ev.event_type.as_str() {
-                "message_received" => {
-                    if ev.kind.as_deref() != Some("agent_result") {
-                        continue;
-                    }
-                    if let Some(ref want_app) = self.app_filter
-                        && ev.app.as_deref() != Some(want_app.as_str())
-                    {
-                        continue;
-                    }
-                    let (Some(pen), Some(group_id), Some(msg_id), Some(sender_peer_id)) =
-                        (ev.pen, ev.group_id, ev.msg_id, ev.sender_peer_id)
+                "pobox_direct_received" => {
+                    let (Some(pen), Some(group_id), Some(app), Some(msg_id), Some(sender_peer_id)) =
+                        (ev.pen, ev.group_id, ev.app, ev.msg_id, ev.sender_peer_id)
                     else {
                         continue;
                     };
+                    if let Some(ref want_app) = self.app_filter
+                        && app != *want_app
+                    {
+                        continue;
+                    }
                     return Ok(Some(AppMsgStreamItem::AppMessage(AppMsgNotification {
                         pen,
                         group_id,
+                        app,
                         msg_id,
                         sender_peer_id,
-                        app: ev.app,
                         received_at_unix: ev.received_at_unix.unwrap_or(0),
                     })));
                 }
@@ -260,7 +249,7 @@ impl AppMsgEventStream {
     }
 }
 
-/// Subscribes to live `agent_result` app messages (and member/pen revocation events) over
+/// Subscribes to live direct PO Box app envelopes (and member/pen revocation events) over
 /// `hogman daemon`'s authenticated local IPC channel using the `inbox_watch` consumer pool.
 pub async fn subscribe_app_messages_via_ipc(
     ipc_path: &Path,

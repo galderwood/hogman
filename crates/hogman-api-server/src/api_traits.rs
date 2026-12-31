@@ -27,26 +27,19 @@ pub type ApiBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Narrow, non-owner PO Box send interface given to [`crate::api_server::ApiServerState`].
 pub trait ApiPoboxSender: Send + Sync {
-    fn send_text_dm<'a>(
+    fn send_direct_envelope<'a>(
         &'a self,
         group_id: GroupId,
         target: RecipientTarget,
-        text: String,
-    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
-
-    fn send_agent_result<'a>(
-        &'a self,
-        group_id: GroupId,
-        recipient_device: Ed25519PublicKey,
         app: String,
-        content_type: String,
-        body: Vec<u8>,
+        payload: Vec<u8>,
     ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
 
-    fn send_shout<'a>(
+    fn send_shout_envelope<'a>(
         &'a self,
         group_id: GroupId,
-        text: String,
+        app: String,
+        payload: Vec<u8>,
     ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>>;
 }
 

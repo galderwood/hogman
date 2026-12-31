@@ -633,7 +633,7 @@ async fn non_host_ephemeral_listen_dial_idle_alpns_raii_drop_and_app_msg_send() 
     let offer_json = br#"{"v":1,"type":"offer","transfer_id":"0123456789abcdef0123456789abcdef"}"#;
     let send_res = send_app_msg_via_ipc(
         &f.alice.ipc_path,
-        &AppMsgSendParams::json(f.group_id, f.bob.pk, "hogman.send", offer_json.to_vec()),
+        &AppMsgSendParams::new(f.group_id, f.bob.pk, "hogman.send", offer_json.to_vec()),
     )
     .await
     .expect("app_msg_send via daemon IPC");

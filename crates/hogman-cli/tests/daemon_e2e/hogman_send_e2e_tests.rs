@@ -7,7 +7,7 @@
 //!    strictly during the offer window and returns to `active_alpns == []` after transfer,
 //!    received files are BLAKE3-verified & committed non-clobbering (and stamped with macOS
 //!    `com.apple.quarantine` on macOS), and accepted offer blobs are immediately wiped &
-//!    replay-tombstoned in `agent_results/`.
+//!    replay-tombstoned in `envelopes/`.
 //! 2. Explicit receiver `decline_and_wipe_offer`: sends signed `decline` app message to sender,
 //!    immediately terminates sender's waiting `run_sender_session` & clears sender's `ALPN_STREAM`,
 //!    and wipes + replay-tombstones the offer blob on receiver.
@@ -320,7 +320,7 @@ async fn wait_for_offer(
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for hogman.send offer in receiver agent_results/"
+            "timed out waiting for hogman.send offer in receiver envelopes/"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -395,7 +395,7 @@ async fn hogman_send_leaf_crate_e2e_file_folder_and_decline_over_real_non_host_d
         }
     });
 
-    // Wait for signed `hogman.send` offer to sync into Bob's `agent_results/`.
+    // Wait for signed `hogman.send` offer to sync into Bob's `envelopes/`.
     let file_offer = wait_for_offer(&mesh.bob.state_dir, &mesh.group_id, Duration::from_secs(10)).await;
     assert_eq!(file_offer.offer.root_name, "notes.bin");
     assert_eq!(file_offer.offer.total_bytes, payload.len() as u64);
@@ -432,7 +432,7 @@ async fn hogman_send_leaf_crate_e2e_file_folder_and_decline_over_real_non_host_d
     assert_eq!(send_outcome.bytes_verified, payload.len() as u64);
     assert_eq!(std::fs::read(&recv_outcome.saved_path).unwrap(), payload);
 
-    // Accepted offer MUST be immediately wiped from Bob's `agent_results/`.
+    // Accepted offer MUST be immediately wiped from Bob's `envelopes/`.
     assert!(
         load_and_prune_pending_offers(&mesh.bob.state_dir, Some(&mesh.group_id), unix_now_secs())
             .unwrap()
@@ -548,7 +548,7 @@ async fn hogman_send_leaf_crate_e2e_file_folder_and_decline_over_real_non_host_d
         load_and_prune_pending_offers(&mesh.bob.state_dir, Some(&mesh.group_id), unix_now_secs())
             .unwrap()
             .is_empty(),
-        "declined offer must be wiped from receiver agent_results/"
+        "declined offer must be wiped from receiver envelopes/"
     );
     assert!(wait_alpns_eq(&alice_d, &mesh.group_id, &[]).await);
     assert!(wait_alpns_eq(&bob_d, &mesh.group_id, &[]).await);

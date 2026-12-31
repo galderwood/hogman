@@ -10,15 +10,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use hogman_dag::pobox::MailBody;
+use hogman_dag::pobox::{POBOX_APP_DM, POBOX_APP_SHOUT};
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId, derive_pen_transport_key};
 use zeroize::Zeroizing;
 
 use crate::client_config::HogmanConfig;
 use crate::daemon::AdminPenView;
 use crate::ops::pobox::{
-    load_or_hydrate_directory, send_direct_message, send_shout, sync_direct_inbox, sync_shouts,
-    sync_shouts_with_options,
+    RecipientTarget, load_or_hydrate_directory, send_direct_envelope, send_shout_envelope,
+    sync_direct_inbox, sync_shouts, sync_shouts_with_options,
 };
 use crate::ops::pobox_door::{OwnerRequestAction, sweep_expired_doors, verify_typed_sas};
 use crate::ops::{
@@ -32,9 +32,9 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::client_state::{
     ClientStore, HotKeychain, OwnerCustodyKind, OwnerKeyVault, OwnerKeyVaultStore,
-    OwnerUnlockCache, PenClientRecord, PenLifecycleStatus, SentDmEntry, UnlockedOwnerKeys,
-    append_sent_dm_entry, open_hot_keychain, open_owner_vault_with_cache, seal_active_hgo1_bundle,
-    sweep_expired_sealed_secrets, unseal_active_hgo1_bundle,
+    OwnerUnlockCache, PenClientRecord, PenLifecycleStatus, PoboxEnvelopeStore, SentEnvelopeMeta,
+    UnlockedOwnerKeys, open_hot_keychain, open_owner_vault_with_cache, seal_active_hgo1_bundle,
+    unseal_active_hgo1_bundle,
 };
 
 use super::pobox_door::{
@@ -963,7 +963,7 @@ pub async fn execute_doctor(
     }
 }
 
-/// Seals and sends a Direct Message (`TextMessage`) to `@recipient_handle`, explicitly surfacing
+/// Seals and sends a Direct Message (`app = "dm"`) to `@recipient_handle`, explicitly surfacing
 /// partial delivery (`accepted` vs `rejected` devices).
 pub async fn execute_send_dm(
     ctx: CommandContext,
@@ -999,13 +999,6 @@ pub async fn execute_send_dm(
     let now_unix = unix_now_secs();
     if let Err(err) = sweep_expired_doors(&store, &hot) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before DM");
-    }
-    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
-        tracing::warn!(
-            pen = %rec.pen_slug,
-            %err,
-            "failed sweeping expired sealed secrets before DM"
-        );
     }
     let master_seed = match load_master_seed_readonly(&hot) {
         Ok(m) => m,
@@ -1055,13 +1048,14 @@ pub async fn execute_send_dm(
     };
 
     let sent_body = body_text.clone();
-    match send_direct_message(
+    match send_direct_envelope(
         &client,
         &sk_device,
         &state,
-        &dir,
-        &recipient,
-        MailBody::TextMessage(body_text),
+        Some(&dir),
+        RecipientTarget::Handle(recipient.clone()),
+        POBOX_APP_DM,
+        body_text.into_bytes(),
         now_unix,
     )
     .await
@@ -1073,11 +1067,10 @@ pub async fn execute_send_dm(
             let mut logs = Vec::new();
             if accepted > 0
                 && let Some(first_msg_id) = out.accepted_msg_ids.first()
-                && let Err(err) = append_sent_dm_entry(
-                    &store,
-                    &rec.group_id,
-                    SentDmEntry {
+                && let Err(err) = PoboxEnvelopeStore::for_store(&store, rec.group_id).append_sent(
+                    SentEnvelopeMeta {
                         msg_id_hex: hex::encode(first_msg_id),
+                        app: POBOX_APP_DM.to_owned(),
                         recipient: recipient.clone(),
                         sent_at_unix: now_unix,
                         body_text: sent_body,
@@ -1166,13 +1159,6 @@ pub async fn execute_send_shout(
     if let Err(err) = sweep_expired_doors(&store, &hot) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
     }
-    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
-        tracing::warn!(
-            pen = %rec.pen_slug,
-            %err,
-            "failed sweeping expired sealed secrets before shout"
-        );
-    }
     let master_seed = match load_master_seed_readonly(&hot) {
         Ok(m) => m,
         Err(err) => {
@@ -1232,13 +1218,20 @@ pub async fn execute_send_shout(
         }
     };
 
-    match send_shout(
-        &client, &sk_sender, &state, &gmk, &body_text, pinned, now_unix,
+    match send_shout_envelope(
+        &client,
+        &sk_sender,
+        &state,
+        &gmk,
+        POBOX_APP_SHOUT,
+        body_text.into_bytes(),
+        pinned,
+        now_unix,
     )
     .await
     {
         Ok(out) => {
-            // Pull our own shout right back into local `inbox.json` so `Messages` updates immediately.
+            // Pull our own shout right back into local envelopes so `Messages` updates immediately.
             if let Err(err) = sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await
             {
                 tracing::warn!(
@@ -1268,8 +1261,8 @@ pub async fn execute_send_shout(
     }
 }
 
-/// Syncs direct PO Box inbox + `#pen` shouts into local `pobox/<gid>/inbox.json` and metadata
-/// indexes (never decrypting sealed secrets or reading raw agent result bytes).
+/// Syncs direct PO Box inbox + `#pen` shouts into local `pobox/<gid>/envelopes/`
+/// (never loading raw non-`"dm"`/`"shout"` application bytes into UI snapshots).
 pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> ActionReport {
     let mut logs = Vec::new();
     let (mut store, hot, _owner) = match open_store_and_keychains(&ctx) {
@@ -1286,13 +1279,6 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
         }
     };
     let now_unix = unix_now_secs();
-    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
-        tracing::warn!(
-            pen = %rec.pen_slug,
-            %err,
-            "failed sweeping expired sealed secrets before inbox sync"
-        );
-    }
     let master_seed = match load_master_seed_readonly(&hot) {
         Ok(m) => m,
         Err(err) => {
@@ -1346,17 +1332,13 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
             match sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
             {
                 Ok(out) => {
-                    let total_new =
-                        out.accepted_text + out.accepted_secrets + out.accepted_agent_results;
-                    if total_new > 0 {
+                    if out.accepted > 0 {
                         logs.push((
                             LogLevel::Info,
                             format!(
-                                "Inbox sync '{}': {total_new} new direct item(s) ({} msg, {} secret, {} agent).",
+                                "Inbox sync '{}': {} new direct envelope(s).",
                                 sanitize_single_line(&rec.pen_slug),
-                                out.accepted_text,
-                                out.accepted_secrets,
-                                out.accepted_agent_results,
+                                out.accepted,
                             ),
                         ));
                     }

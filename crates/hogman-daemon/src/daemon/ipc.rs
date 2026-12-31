@@ -52,17 +52,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use hogman_api_server::api_traits::ApiPoboxSender;
-use hogman_client_core::app_msg::DEFAULT_APP_MSG_CONTENT_TYPE;
 use hogman_client_core::ephemeral_stream::{
     EPHEMERAL_STREAM_DEFAULT_TTL_SECS, EPHEMERAL_STREAM_MAX_CONNECTIONS_CAP,
     EPHEMERAL_STREAM_MAX_TTL_SECS, EPHEMERAL_STREAM_MIN_TTL_SECS,
 };
 use hogman_client_core::ipc_transport::local_ipc_stream_framing;
-use hogman_client_core::state::{
-    AgentResultEnvelope, validate_agent_result_app, validate_agent_result_content_type,
-};
+use hogman_client_core::pobox_query::RecipientTarget;
 use hogman_dag::names::validate_pen_slug;
-use hogman_dag::pobox::MAX_AGENT_RESULT_BYTES;
+use hogman_dag::pobox::{MAX_DIRECT_ENVELOPE_BYTES, validate_app_namespace};
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId, StreamProto};
 use hogman_hostd::acl::AllowedPeers;
 use hogman_hostd::config::{LocalShareSpec, LocalStreamSpec};
@@ -375,8 +372,6 @@ pub enum DaemonIpcRequest {
         group_id_hex: String,
         recipient_peer_id_hex: String,
         app: String,
-        #[serde(default)]
-        content_type: Option<String>,
         payload_b64: String,
     },
 }
@@ -1722,7 +1717,6 @@ async fn handle_ipc_connection(
             group_id_hex,
             recipient_peer_id_hex,
             app,
-            content_type,
             payload_b64,
         } => {
             let Ok(op_permit) = Arc::clone(&pools.app_msg_send).try_acquire_owned() else {
@@ -1741,7 +1735,6 @@ async fn handle_ipc_connection(
                 group_id_hex,
                 recipient_peer_id_hex,
                 app,
-                content_type,
                 payload_b64,
                 reader,
                 write_half,
@@ -3757,7 +3750,6 @@ async fn handle_app_msg_send(
     group_id_hex: String,
     recipient_peer_id_hex: String,
     app: String,
-    content_type: Option<String>,
     payload_b64: String,
     mut reader: BufReader<IpcReadHalf>,
     mut write_half: IpcWriteHalf,
@@ -3793,23 +3785,12 @@ async fn handle_app_msg_send(
             return;
         }
     };
-    if let Err(err) = validate_agent_result_app(&app) {
+    if let Err(err) = validate_app_namespace(&app) {
         send_coded_error_and_drain(
             &mut write_half,
             &mut reader,
             "bad_request",
             &format!("invalid app namespace: {err}"),
-        )
-        .await;
-        return;
-    }
-    let content_type = content_type.unwrap_or_else(|| DEFAULT_APP_MSG_CONTENT_TYPE.to_owned());
-    if let Err(err) = validate_agent_result_content_type(&content_type) {
-        send_coded_error_and_drain(
-            &mut write_half,
-            &mut reader,
-            "bad_request",
-            &format!("invalid content_type: {err}"),
         )
         .await;
         return;
@@ -3827,41 +3808,18 @@ async fn handle_app_msg_send(
             return;
         }
     };
-    let env = match AgentResultEnvelope::new(&app, &content_type, payload.clone()) {
-        Ok(e) => e,
-        Err(err) => {
-            send_coded_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                "bad_request",
-                &err.to_string(),
-            )
-            .await;
-            return;
-        }
-    };
-    match env.to_canonical_cbor() {
-        Ok(encoded) if encoded.len() <= MAX_AGENT_RESULT_BYTES => {}
-        Ok(_) => {
-            send_coded_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                "bad_request",
-                &format!("app message CBOR exceeds maximum {MAX_AGENT_RESULT_BYTES} bytes"),
-            )
-            .await;
-            return;
-        }
-        Err(err) => {
-            send_coded_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                "bad_request",
-                &err.to_string(),
-            )
-            .await;
-            return;
-        }
+    if payload.len() > MAX_DIRECT_ENVELOPE_BYTES {
+        send_coded_error_and_drain(
+            &mut write_half,
+            &mut reader,
+            "bad_request",
+            &format!(
+                "app envelope payload ({} bytes) exceeds maximum {MAX_DIRECT_ENVELOPE_BYTES} bytes",
+                payload.len()
+            ),
+        )
+        .await;
+        return;
     }
 
     let sender = DaemonApiPoboxSender::new(
@@ -3871,7 +3829,7 @@ async fn handle_app_msg_send(
         inner.config.allow_insecure_http,
     );
     match sender
-        .send_agent_result(gid, recipient_pk, app, content_type, payload)
+        .send_direct_envelope(gid, RecipientTarget::Device(recipient_pk), app, payload)
         .await
     {
         Ok(outcome) => {
@@ -4998,6 +4956,7 @@ mod tests {
         let ev1 = DaemonEvent::ShoutReceived {
             pen: "demo".to_owned(),
             group_id: "11".repeat(32),
+            app: "shout".to_owned(),
             msg_id: "aa".repeat(16),
             sender_peer_id: "bb".repeat(32),
             received_at_unix: 1_750_000_000,

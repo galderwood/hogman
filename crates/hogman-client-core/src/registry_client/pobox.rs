@@ -839,7 +839,9 @@ mod tests {
             scope: hogman_dag::pobox::MailScope::Direct {
                 recipient_device_pubkey: sk_recip.public_key(),
             },
-            body: hogman_dag::pobox::MailBody::TextMessage("test".to_owned()),
+            body: hogman_dag::pobox::MailBody::Envelope(
+                hogman_dag::pobox::AppEnvelope::new("dm", b"test".to_vec()).unwrap(),
+            ),
             sig: hogman_dag::Ed25519Signature([0u8; 64]),
         };
         mail.sign(&sk_sender).unwrap();

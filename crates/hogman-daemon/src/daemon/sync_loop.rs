@@ -537,6 +537,82 @@ pub(super) fn sweep_retired_wakes_files_on_startup(state_dir: &std::path::Path) 
     }
 }
 
+/// Best-effort idempotent startup sweep zero-wiping any leftover retired
+/// `<state_dir>/pobox/<gid>/sealed_secrets/` directories left on disk by pre-Wave-4C-2
+/// versions (`#6610`). Never panics or crashes the daemon on error; logs warnings if a leftover
+/// entry is refused (e.g., symlink, reparse point, or non-owner-owned).
+pub(super) fn sweep_retired_sealed_secrets_on_startup(state_dir: &std::path::Path) {
+    let mut wiped = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) {
+        for pen in store.list_pens() {
+            seen.insert(pen.group_id.to_hex());
+            match crate::state::cleanup_retired_sealed_secrets_dir(state_dir, &pen.group_id) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    group_id = %pen.group_id.to_hex(),
+                    %err,
+                    "daemon startup retired sealed_secrets/ cleanup refused/failed"
+                ),
+            }
+        }
+    }
+
+    let pobox_dir = state_dir.join("pobox");
+    let pobox_meta = match std::fs::symlink_metadata(&pobox_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if wiped > 0 {
+                debug!(
+                    removed_dirs = wiped,
+                    "daemon startup cleaned up retired sealed_secrets/ directories"
+                );
+            }
+            return;
+        }
+        Err(err) => {
+            warn!(%err, "daemon startup retired sealed_secrets/ sweep failed inspecting pobox dir");
+            return;
+        }
+    };
+    if crate::state::is_symlink_or_reparse_point(&pobox_meta) || !pobox_meta.file_type().is_dir() {
+        warn!(
+            path = %pobox_dir.display(),
+            "daemon startup retired sealed_secrets/ sweep refused symlink or non-directory pobox dir"
+        );
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&pobox_dir) {
+        for entry in entries.flatten().take(1024) {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if seen.contains(name_str) {
+                continue;
+            }
+            let pobox_pen_dir = entry.path();
+            match crate::state::cleanup_retired_sealed_secrets_dir_in_pobox_dir(&pobox_pen_dir) {
+                Ok(true) => wiped += 1,
+                Ok(false) => {}
+                Err(err) => warn!(
+                    path = %pobox_pen_dir.display(),
+                    %err,
+                    "daemon startup retired sealed_secrets/ cleanup refused/failed"
+                ),
+            }
+        }
+    }
+    if wiped > 0 {
+        debug!(
+            removed_dirs = wiped,
+            "daemon startup cleaned up retired sealed_secrets/ directories"
+        );
+    }
+}
+
 /// Coalescing signal handle triggering a pen's background PO Box sync worker (`DX-07`/`RT-04`).
 #[derive(Debug, Clone)]
 pub(super) struct PoboxWakeSignal {
@@ -561,7 +637,7 @@ impl PoboxWakeSignal {
 /// Best-effort handler for coalesced PO Box SSE/startup/reconcile wakeups (`pobox_direct`,
 /// `pobox_shout`, `pobox_resync`). Runs independently of Layer-0 sync and never stalls it.
 ///
-/// Emits metadata-only [`DaemonEvent::MessageReceived`] and [`DaemonEvent::ShoutReceived`]
+/// Emits metadata-only [`DaemonEvent::PoboxDirectReceived`] and [`DaemonEvent::ShoutReceived`]
 /// events onto `event_bus` for every newly committed message/shout.
 #[cfg(test)]
 pub(super) async fn handle_pobox_wake(
@@ -865,13 +941,12 @@ async fn handle_pobox_wake_with_bus_inner(
                     Ok(out) => {
                         if let Some(bus) = event_bus {
                             for item in out.committed {
-                                bus.publish(DaemonEvent::MessageReceived {
+                                bus.publish(DaemonEvent::PoboxDirectReceived {
                                     pen: pen_slug.clone(),
                                     group_id: group_id_hex.clone(),
-                                    kind: item.kind.as_str().to_owned(),
+                                    app: item.app,
                                     msg_id: item.msg_id_hex,
                                     sender_peer_id: item.sender_peer_id,
-                                    app: item.app,
                                     received_at_unix: item.received_at_unix,
                                 });
                             }
@@ -899,6 +974,7 @@ async fn handle_pobox_wake_with_bus_inner(
                     bus.publish(DaemonEvent::ShoutReceived {
                         pen: pen_slug.clone(),
                         group_id: group_id_hex.clone(),
+                        app: item.app,
                         msg_id: item.msg_id_hex,
                         sender_peer_id: item.sender_peer_id,
                         received_at_unix: item.received_at_unix,
@@ -1577,7 +1653,7 @@ mod pobox_tests {
         use serde::Deserialize;
         use tokio::net::TcpListener;
 
-        use crate::state::{PenClientRecord, list_inbox_entries};
+        use crate::state::{PenClientRecord, PoboxEnvelopeStore};
 
         hogman_net::ensure_crypto_provider();
         let mut rnd = [0u8; 6];
@@ -1852,7 +1928,13 @@ mod pobox_tests {
                 gmk_epoch: 2,
                 pinned: false,
             },
-            body: MailBody::TextMessage("epoch-2 shout arrived".to_owned()),
+            body: MailBody::Envelope(
+                hogman_dag::pobox::AppEnvelope::new(
+                    hogman_dag::pobox::POBOX_APP_SHOUT,
+                    b"epoch-2 shout arrived".to_vec(),
+                )
+                .unwrap(),
+            ),
             sig: Ed25519Signature([0u8; 64]),
         };
         shout_payload.sign(&owner_dev_sk).unwrap();
@@ -2075,9 +2157,16 @@ mod pobox_tests {
 
         // 2. Bob's inbox decrypted the epoch-2 shout.
         let bob_store_after = ClientStore::open(bob_dir.clone()).unwrap();
-        let inbox = list_inbox_entries(&bob_store_after, &group_id).unwrap();
+        let env_store = PoboxEnvelopeStore::for_store(&bob_store_after, group_id);
+        let inbox = env_store.list().unwrap();
         assert_eq!(inbox.len(), 1, "epoch-2 shout must be decrypted into inbox");
-        assert_eq!(inbox[0].body_text, "epoch-2 shout arrived");
+        assert_eq!(inbox[0].app, hogman_dag::pobox::POBOX_APP_SHOUT);
+        let msg_id = ops::pobox::parse_msg_id_hex(&inbox[0].msg_id_hex).unwrap();
+        let payload = env_store
+            .load_payload(&inbox[0].sender_pubkey_hex, &msg_id)
+            .unwrap()
+            .expect("shout payload on disk");
+        assert_eq!(&*payload, b"epoch-2 shout arrived");
 
         // 3. CLI-1 + CLI-2: Authority log persisted at seq=4 AND stale epoch-1 directory was cleared!
         let persisted_log = bob_store_after

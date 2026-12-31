@@ -1868,7 +1868,10 @@ where
                 },
             };
             if n == 0 {
-                let _ = stdout.flush().await;
+                if let Err(err) = stdout.flush().await {
+                    fatal_out.cancel();
+                    return Err(err);
+                }
                 return Ok(());
             }
             if let Err(err) = stdout.write_all(&buf[..n]).await {
@@ -1891,7 +1894,13 @@ where
                 biased;
                 _ = cancel_in.cancelled() => return Ok::<(), io::Error>(()),
                 _ = fatal_in.cancelled() => return Ok(()),
-                res = stdin.read(&mut buf) => res?,
+                res = stdin.read(&mut buf) => match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        fatal_in.cancel();
+                        return Err(err);
+                    }
+                },
             };
             if n == 0 {
                 if let Err(err) = io_write.shutdown().await

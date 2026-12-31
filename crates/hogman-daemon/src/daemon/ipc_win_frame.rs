@@ -66,6 +66,9 @@ impl Drop for StopRecvOnAbort {
 ///   `quic_to_pipe` finishes.
 /// - Any malformed frame (`InvalidData`) cancels the splice immediately, resets/stops QUIC, and
 ///   drops both pipe halves immediately.
+/// - Returns `true` (`completed_cleanly`) iff `quic_to_pipe` reached clean `Ok(None)` EOF and
+///   wrote/flushed `WRITE_EOF`, `pipe_to_quic` finished without fatal error, and `cancel` did not
+///   fire.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn splice_quic_and_framed_pipe<PR, PW>(
     send: SendStream,
@@ -73,7 +76,8 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
     mut pipe_read: PR,
     mut pipe_write: PW,
     cancel: CancellationToken,
-) where
+) -> bool
+where
     PR: AsyncRead + Unpin + Send,
     PW: AsyncWrite + Unpin + Send,
 {
@@ -99,27 +103,30 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
                 biased;
                 _ = io_err_a.cancelled() => {
                     quic_done_tx.cancel();
-                    return;
+                    return false;
                 }
                 res = recv_guard.recv.read(&mut buf) => res,
             };
             match read_res {
                 Ok(None) => {
-                    let _ = write_eof_frame(&mut pipe_write).await;
+                    let eof_ok = write_eof_frame(&mut pipe_write).await.is_ok();
+                    if !eof_ok {
+                        io_err_a.cancel();
+                    }
                     quic_done_tx.cancel();
-                    return;
+                    return eof_ok;
                 }
                 Ok(Some(n)) => {
                     if write_data_frame(&mut pipe_write, &buf[..n]).await.is_err() {
                         io_err_a.cancel();
                         quic_done_tx.cancel();
-                        return;
+                        return false;
                     }
                 }
                 Err(_) => {
                     io_err_a.cancel();
                     quic_done_tx.cancel();
-                    return;
+                    return false;
                 }
             }
         }
@@ -150,9 +157,7 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
                             continue;
                         }
                         Err(_) => {
-                            if !send_finished {
-                                io_err_b.cancel();
-                            }
+                            io_err_b.cancel();
                             return;
                         }
                     }
@@ -193,21 +198,30 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
                     // - Malicious post-EOF frame: `Err(InvalidData)` cancels `io_err_b`!
                 }
                 Ok(None) => {
-                    if !send_finished && send_guard.send.finish().is_err() {
+                    let had_explicit_eof = send_finished;
+                    if !had_explicit_eof && send_guard.send.finish().is_err() {
                         send_drained = true;
                     }
-                    if !quic_done_rx.is_cancelled() {
-                        // Client dropped pipe before remote finished writing.
+                    if !had_explicit_eof && !quic_done_rx.is_cancelled() {
+                        // Client abruptly dropped pipe without sending WRITE_EOF before remote
+                        // finished writing.
                         io_err_b.cancel();
                         return;
                     }
                     if !send_drained {
-                        let _ = tokio::select! {
+                        let stop_res = tokio::select! {
                             biased;
                             _ = io_err_b.cancelled() => Ok(None),
                             res = &mut stopped => res,
                         };
+                        if stop_res.is_err() {
+                            io_err_b.cancel();
+                        }
                     }
+                    // When `had_explicit_eof` is true, return cleanly without cancelling
+                    // `quic_to_pipe` (matching Unix `local_to_quic` half-close semantics): our
+                    // finished SendStream is already ACKed, and any further remote bytes will
+                    // fail cleanly on `pipe_write` while a remote FIN closes cleanly.
                     return;
                 }
                 Err(_) => {
@@ -220,20 +234,21 @@ pub async fn splice_quic_and_framed_pipe<PR, PW>(
     };
 
     {
-        let copy_both = async move {
-            tokio::join!(quic_to_pipe, pipe_to_quic);
-        };
+        let copy_both = async move { tokio::join!(quic_to_pipe, pipe_to_quic) };
         tokio::pin!(copy_both);
 
         let completed_cleanly = tokio::select! {
             biased;
             _ = cancel.cancelled() => false,
-            _ = &mut copy_both => !io_err_cancel.is_cancelled(),
+            (quic_eof, ()) = &mut copy_both => {
+                quic_eof && !io_err_cancel.is_cancelled() && !cancel.is_cancelled()
+            }
         };
 
         if !completed_cleanly {
             abort_flag.store(true, Ordering::Release);
         }
+        completed_cleanly
     }
 }
 
@@ -720,5 +735,133 @@ mod tests {
             .expect("expected io::Error");
         assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
         let _ = bad_srv.await;
+    }
+
+    #[tokio::test]
+    async fn win_framed_pipe_quic_slow_reader_graceful_drain_preserves_full_12mib_payload() {
+        use hogman_client_core::win_pipe_frame::FramedWinPipeIo;
+        use hogman_dag::ALPN_STREAM;
+        use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::stream::{
+            StreamBindAck, StreamBindPreamble, connect_stream_direct, exchange_stream_bind,
+            graceful_ephemeral_drain_and_close, spawn_stream_path_window_adjuster,
+        };
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        const PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
+        let payload: Vec<u8> = (0..PAYLOAD_BYTES)
+            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 8)) as u8)
+            .collect();
+        let expected_hash = blake3::hash(&payload);
+
+        hogman_net::ensure_crypto_provider();
+        let pen_id = [0x77u8; 32];
+        let mk_ep = |key_byte: u8, alpns: Vec<Vec<u8>>| async move {
+            let mut cfg = PenEndpointConfig::new(pen_id, [key_byte; 32], Vec::new());
+            cfg.allow_relay_disabled = true;
+            cfg.https_probes = false;
+            cfg.alpns = alpns;
+            cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+            ManagedPenEndpoint::bind(cfg).await.expect("bind loopback")
+        };
+
+        let srv_ep = mk_ep(0x81, vec![ALPN_STREAM.to_vec()]).await;
+        let cli_ep = mk_ep(0x82, Vec::new()).await;
+        let srv_addr = srv_ep.local_addr().to_iroh_addr().unwrap();
+
+        let srv_ep_bg = Arc::clone(&srv_ep);
+        let send_payload = payload.clone();
+        let srv_task = tokio::spawn(async move {
+            let inc = srv_ep_bg.endpoint().accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            let adj = spawn_stream_path_window_adjuster(conn.clone());
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let _ = StreamBindPreamble::read_from(&mut recv).await.unwrap();
+            StreamBindAck::ok().write_to(&mut send).await.unwrap();
+
+            let (client_pipe, daemon_pipe) = tokio::io::duplex(256 * 1024);
+            let (dp_read, dp_write) = tokio::io::split(daemon_pipe);
+            let mut client_io = FramedWinPipeIo::new(client_pipe);
+
+            let writer_task = tokio::spawn(async move {
+                client_io.write_all(&send_payload).await.unwrap();
+                client_io.flush().await.unwrap();
+                client_io.shutdown().await.unwrap();
+                let mut eof = Vec::new();
+                client_io.read_to_end(&mut eof).await.unwrap();
+                assert!(eof.is_empty());
+            });
+
+            let cancel = CancellationToken::new();
+            let clean = splice_quic_and_framed_pipe(send, recv, dp_read, dp_write, cancel.clone()).await;
+            assert!(clean, "sender framed-pipe splice must complete cleanly");
+            graceful_ephemeral_drain_and_close(&conn, clean, &cancel).await;
+            writer_task.await.unwrap();
+            adj.abort();
+        });
+
+        let (cli_conn, _guard) =
+            connect_stream_direct(cli_ep.endpoint(), srv_addr, Duration::from_secs(5))
+                .await
+                .unwrap();
+        let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("win-drain").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+
+        let (client_pipe, daemon_pipe) = tokio::io::duplex(256 * 1024);
+        let (dp_read, dp_write) = tokio::io::split(daemon_pipe);
+        let mut client_io = FramedWinPipeIo::new(client_pipe);
+
+        let cli_conn_bg = cli_conn.clone();
+        let daemon_splice_task = tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            let clean =
+                splice_quic_and_framed_pipe(send, recv, dp_read, dp_write, cancel.clone()).await;
+            assert!(clean, "receiver framed-pipe splice must complete cleanly");
+            graceful_ephemeral_drain_and_close(&cli_conn_bg, clean, &cancel).await;
+        });
+
+        // Slow receiver immediately sends WRITE_EOF (`stdin = DEVNULL`) and sleeps 2 ms per 64 KiB!
+        client_io.shutdown().await.unwrap();
+        let mut hasher = blake3::Hasher::new();
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_byte_at = tokio::time::Instant::now();
+        loop {
+            let n = client_io.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total += n;
+            last_byte_at = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), daemon_splice_task)
+            .await
+            .expect("receiver daemon drain must exit promptly")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv_task)
+            .await
+            .expect("sender daemon drain must exit promptly")
+            .unwrap();
+
+        assert_eq!(total, PAYLOAD_BYTES);
+        assert_eq!(hasher.finalize(), expected_hash);
+        assert!(
+            last_byte_at.elapsed() < Duration::from_millis(500),
+            "framed-pipe graceful drain teardown stalled: {:?}",
+            last_byte_at.elapsed()
+        );
+
+        cli_ep.shutdown().await;
+        srv_ep.shutdown().await;
     }
 }

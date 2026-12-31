@@ -1455,6 +1455,7 @@ impl PenStreamPool {
                         relayed,
                         send,
                         recv,
+                        ephemeral_conn: None,
                         cancel: peer_cancel,
                         direct_loss_cancel,
                         _guard: Box::new(PoolStreamCompositeGuard {
@@ -1549,6 +1550,7 @@ impl PenStreamPool {
                     relayed,
                     send,
                     recv,
+                    ephemeral_conn: None,
                     cancel: peer_cancel,
                     direct_loss_cancel,
                     _guard: Box::new(PoolStreamCompositeGuard {
@@ -1653,6 +1655,7 @@ impl ApiStreamDialer for DaemonApiStreamDialer {
                         )
                         .await
                         .map_err(map_ephemeral_dial_err)?;
+                    let ephemeral_conn = opened._conn_guard.connection().clone();
                     Ok(OpenedApiStream {
                         pen_slug: opened.pen_slug,
                         group_id: opened.group_id,
@@ -1661,6 +1664,7 @@ impl ApiStreamDialer for DaemonApiStreamDialer {
                         relayed: opened.relayed,
                         send: opened.send,
                         recv: opened.recv,
+                        ephemeral_conn: Some(ephemeral_conn),
                         cancel: opened.cancel,
                         direct_loss_cancel: opened.direct_loss_cancel,
                         _guard: Box::new(opened._conn_guard),
@@ -1729,6 +1733,7 @@ impl ApiEphemeralStreamHost for DaemonApiEphemeralStreamHost {
                             device_name: acc.remote_peer.device_name,
                             member_id: acc.remote_peer.member_id,
                             relayed: acc.remote_peer.relayed,
+                            conn: acc.conn.inner().clone(),
                             send: acc.send,
                             recv: acc.recv,
                             cancel: acc.cancel,

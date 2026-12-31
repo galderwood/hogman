@@ -24,7 +24,7 @@ Key fields per entry in `pens[]`:
 - `owner_handle`: pen owner's member handle when determinable from verified local state (`null` otherwise)
 - `owner_peer_id`: 64-hex device `peer_id` of the pen owner when determinable (`null` otherwise)
 - `head_seq`, `owner_epoch`, `gmk_epoch`, `dir_seq`, `directory_etag`, `member_ids_active`, `members_can_host`
-- `stream_service_count`: total advertised `ALPN_STREAM` / `ALPN_GAME` connect services across active hosts in this pen (present including `0` once authority state is synced)
+- `stream_service_count`: total advertised `ALPN_STREAM` connect services across active hosts in this pen (present including `0` once authority state is synced)
 - `members[].devices[]`:
   - `device_name`, `fingerprint` (`XXXX-XXXX`), `peer_id` (64-hex)
   - `role`: `"SERVER"` or `"personal"`
@@ -61,7 +61,7 @@ Headers injected on loopback and Unix-socket web upstreams:
 Layer-1 Phase-B fail-closed rules:
 
 - `X-Hogman-Handle` and `X-Hogman-Member-Id` are injected **strictly together** by the unified `hogman daemon` only when `member_ids_active == true` for the pen (enabled automatically on new v0.2.15+ pens) and the active device has a verified handle and non-zero `member_id`.
-- Pre-upgrade pens and GMK-free standalone/sealed `hogman-hostd` sidecars omit both `X-Hogman-Handle` and `X-Hogman-Member-Id` fail-closed while preserving the three Layer-0 headers.
+- Pre-upgrade pens (where `member_ids_active == false`) omit both `X-Hogman-Handle` and `X-Hogman-Member-Id` fail-closed while preserving the three Layer-0 headers.
 - Key application accounts on `X-Hogman-Member-Id` rather than `X-Hogman-Handle` when you want accounts to survive member handle renames (`X-Hogman-Member-Id` stays constant across device adds/replaces and renames, and retired handles cannot be reused without explicit `hogman member restore`).
 - **Local-process spoofing boundary on loopback TCP:** any local process on the same host can connect directly to `127.0.0.1` / `[::1]` and send forged `X-Hogman-*` headers bypassing `hogman-hostd`. Backends that trust `X-Hogman-*` headers must listen **only** on loopback or a `0600` Unix domain socket (never `0.0.0.0`), and should prefer a `0600` owner-only Unix socket inside a `0700` directory on multi-user machines (the same trust-boundary principle as `E2` for `ALPN_STREAM` listeners).
 - **`ALPN_WEB` vs. `ALPN_STREAM` identity headers:** HTTPS Web shares (`ALPN_WEB`) inject identity headers **automatically** on loopback and Unix-socket upstreams (up to 5 headers: `X-Hogman-Peer-Id`, `X-Hogman-Scope`, `X-Hogman-Share`, plus Phase-B `X-Hogman-Handle` and `X-Hogman-Member-Id`) and never on LAN IPs. Raw `ALPN_STREAM` listeners (`hogman listen` / `[pens.<pen>.listeners.*]`) do **not** parse HTTP or inject headers unless `http_identity = true` is explicitly opted in inside `hogman.toml`, in which case they inject 4 GMK-free Layer-0 headers (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`, `X-Hogman-Service`, `X-Hogman-Scope` — no `X-Hogman-Handle`, `X-Hogman-Member-Id`, or `X-Hogman-Share`).
@@ -70,7 +70,7 @@ Layer-1 Phase-B fail-closed rules:
 
 ## 2. Exposing Local Services (`hogman listen` and `hogman.toml`)
 
-`hogman listen` exposes a local loopback TCP, UDP, TCP+UDP, or Unix domain socket service to explicitly allowlisted pen peers (`ALPN_STREAM` for TCP; direct-only `ALPN_GAME` for UDP and TCP+UDP).
+`hogman listen` exposes a local loopback TCP, UDP, TCP+UDP, or Unix domain socket service to explicitly allowlisted pen peers over `ALPN_STREAM` (with UDP and TCP+UDP strictly direct-only).
 
 ### Hosting requirement (`is_host=true`)
 
@@ -148,7 +148,7 @@ JSON output includes `daemon_running` and `services[]` entries with `pen_slug`, 
 
 ### Verified HTTP/1.1 identity bridge (`http_identity = true` in `hogman.toml`)
 
-When `http_identity = true` is set on a TCP `[pens.<pen>.listeners.<name>]` entry (with explicit `allow = [...]`; forbidden with `allow = "all"`), `hogman-hostd` terminates HTTP/1.1 on each QUIC bi-stream, strips all hop-by-hop and untrusted ingress headers (`X-Hogman-*`, `X_Hogman_*`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`, `X-WEBAUTH-*`, etc.), and injects exactly **four** GMK-free Layer-0 headers (unlike `ALPN_WEB` HTTPS Web shares, which auto-inject up to 5 headers including `X-Hogman-Handle`, `X-Hogman-Member-Id`, and `X-Hogman-Share` on loopback/UDS upstreams without an opt-in flag):
+When `http_identity = true` is set on a TCP `[pens.<pen>.listeners.<name>]` entry (with explicit `allow = [...]`; forbidden with `allow = "all"`), `hogman-hostd` terminates HTTP/1.1 on each QUIC bi-stream, strips all hop-by-hop and untrusted ingress headers (`X-Hogman-*`, `X_Hogman_*`, `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`, `X-WEBAUTH-*`, etc.), and injects exactly **four** GMK-free Layer-0 headers (unlike `ALPN_WEB` HTTPS Web shares, which auto-inject up to 5 headers — `X-Hogman-Peer-Id`, `X-Hogman-Scope`, `X-Hogman-Share`, `X-Hogman-Handle`, and `X-Hogman-Member-Id` — on loopback/UDS upstreams without an opt-in flag):
 
 | Header | Value |
 | --- | --- |
@@ -173,7 +173,7 @@ Protocol rules enforced by `http_identity = true`:
 
 ## 3. Connecting to Remote Services (`hogman connect` and `hogman.toml`)
 
-`hogman connect` connects to a remote active server (`is_host=true`) that has allowlisted this device, automatically detecting TCP (`ALPN_STREAM`) vs. UDP/TCP+UDP (`ALPN_GAME`), HTTP/1.1 framing (`http_identity`), `direct_only`, and advisory default port from verified `SignedHostShares`.
+`hogman connect` connects to a remote active server (`is_host=true`) that has allowlisted this device over `ALPN_STREAM`, automatically detecting TCP vs. UDP/TCP+UDP, HTTP/1.1 framing (`http_identity`), `direct_only`, and advisory default port from verified `SignedHostShares`.
 
 ```sh
 # Foreground local loopback forwarder (auto-discovers host and TOFU-pins on first connect)
@@ -606,7 +606,7 @@ pub async fn dial_hogman(
 
 External routers (`hogpool`, Olla/LiteLLM connectors, MCP aggregators) compose cleanly outside Hogman core with zero custom QUIC ALPNs:
 
-1. **Discover workers via `api.sock`:** call `GET /v1/pens/{pen}/shares` (`stream_services[]` matching e.g. `"ollama"`), cross-check `GET /v1/pens/{pen}/members` (`is_host: true`), and subscribe to `GET /v1/events` (`stream_share_updated`, `member_revoked`, `directory_updated` — emitted even when `hogman server disable` demotes an unpublished worker — and `pen_revoked`). Support optional static worker `peer_id` overrides for GMK-free `hogman hostd sidecar` nodes so routing keeps working across `gmk_epoch` rotations before an operator re-runs `publish-shares`.
+1. **Discover workers via `api.sock`:** call `GET /v1/pens/{pen}/shares` (`stream_services[]` matching e.g. `"ollama"`), cross-check `GET /v1/pens/{pen}/members` (`is_host: true`), and subscribe to `GET /v1/events` (`stream_share_updated`, `member_revoked`, `directory_updated` — emitted even when `hogman server disable` demotes an unpublished worker — and `pen_revoked`).
 2. **Probe real application health over `dial.sock`:** open short streams (`timeout_ms: 1500`) to each worker and query real endpoints (`GET /api/tags`, `GET /api/ps`, `GET /health`) to route by loaded model, VRAM, and latency.
 3. **Declare pool workers in `hogman.toml`** (each listener supports up to `8` concurrent streams per peer and `32` concurrent streams total, with a `30 s` response header timeout; loopback TCP with `http_identity = true` triggers the `hogman apply` elevation gate, so prefer a `0600` Unix socket when available) and apply with `hogman apply hogman.toml --yes --allow-unsafe`:
    ```toml

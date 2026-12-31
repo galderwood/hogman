@@ -20,6 +20,8 @@ curl -fsSL https://hogman.network/install.sh | sh
 irm https://hogman.network/install.ps1 | iex
 ```
 
+Windows supports the native unified daemon (over named pipes), hosting/ACME, TCP/UDP `listen`/`connect`, `hogman send`/`receive`, `hogman vt100`, and Task Scheduler `[services.*]` units; Unix-socket listener/connect targets and opt-in `api.sock` are Unix-only (macOS/Linux).
+
 The installer verifies the release's Ed25519 signature (plus the dedicated promotion signature on `latest`) and the binary's SHA-256 before installing. When the installer script is fetched from the GitHub release itself, verify it independently first (`gh attestation verify install.sh -R galderwood/hogman`, or compare its SHA-256 against the signed `hogman-SHA256SUMS`). After install, `hogman update` enforces dual Ed25519 + ML-DSA-87 signatures, promotion attestations, and anti-rollback serials.
 
 ## Quickstart
@@ -37,8 +39,8 @@ hogman init --handle alice
 hogman share notes http://127.0.0.1:8080
 #    Add --direct-only for high-bandwidth web/folder shares that should refuse relay fallback:
 #    hogman share movies http://127.0.0.1:8096 --direct-only
-#    Expose a TCP/UDP port or Unix socket directly peer-to-peer:
-#    hogman listen game 127.0.0.1:25565 --proto tcp+udp --allow @bob
+#    Expose a TCP/UDP port (or Unix socket on macOS/Linux) directly peer-to-peer:
+#    hogman listen game 127.0.0.1:25565 --proto tcp_udp --allow @bob
 #    hogman connect game                                    # on a peer device
 #    For persistent multi-resource config and managed addon services, use hogman.toml:
 #    hogman export -o hogman.toml && hogman apply hogman.toml
@@ -66,7 +68,7 @@ hogman receive                     # on the recipient (accepts the offer and pul
 - `hogman listen` / `hogman connect`: peer-authenticated TCP, UDP, TCP+UDP, or Unix-socket tunnels over unified `ALPN_STREAM` (with optional `http_identity = true` for `X-Hogman-*` headers).
 - `hogman msg <@handle>` / `hogman shout`: offline, store-and-forward E2E encrypted PO Box envelopes (`<= 44 KiB` direct, `<= 16 KiB` shouts). PO Box envelopes are **not** for raw secrets: decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.
 
-Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. `hogman daemon` never loads the owner private key (`sk_owner`) into memory; for separate cold-owner setups, use `hogman init --client-only` (and optional local owner-key password vault), host from a dedicated machine enrolled via `hogman open` / `hogman knock` / `hogman approve`, and always compare the 6-digit verification code over a channel outside Hogman.
+Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. Although `hogman daemon` never loads the owner private key (`sk_owner`) into memory, on a default install the owner key is still stored on the same machine under the same OS user account — so anything running as that user (including a compromised daemon or `[services.*]` addon) can reach it unless protected by the opt-in `HGO1` local passphrase vault or kept on a separate cold-owner machine (`hogman init --client-only` + hosting from a separate device enrolled via `hogman open` / `hogman knock` / `hogman approve`). Always compare the 6-digit verification code over a channel outside Hogman.
 
 Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman vt100` whenever you want the live pen console.
 
@@ -86,7 +88,7 @@ Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README
   target = "http://127.0.0.1:8097"
   ```
 
-  - **Trust model:** `[services.<name>]` registers commands that **run arbitrary local code as your OS user at every login**. Only apply `hogman.toml` files you wrote or inspected yourself. `hogman apply` always prints the full resolved `exec` and `cwd` plan to stderr (even under `--yes`), verifies `exec[0]` and `cwd` ownership/permissions (rejecting group/world-writable paths and symlinks), refuses to run as `root` / under `sudo`, and never stores unit paths in `<state_dir>/services.json`.
+  - **Trust model:** `[services.<name>]` registers commands that **run arbitrary local code as your OS user at every login**. Only apply `hogman.toml` files you wrote or inspected yourself. `hogman apply` always prints the full resolved `exec` and `cwd` plan to stderr (even under `--yes`), resolves `exec[0]` to its real file and verifies that file and every parent directory (owner, not group/world-writable), requires `cwd` to be a real non-symlink directory with the same ownership/permission checks, refuses to run as `root` / under `sudo`, and never stores unit paths in `<state_dir>/services.json`.
   - **Portable paths & scoping:** Only the two built-in placeholders `{home}` and `{state_dir}` are expanded (any other `{...}` or `$` fails closed). Full-host `hogman export` includes `[services]` with `{home}` and `{state_dir}` shortened automatically; `hogman export --pen <slug>` omits `[services]`, and omitting `[services]` in `hogman.toml` leaves existing managed services untouched (`services = {}` removes all managed addon services).
   - **Runtime details:** macOS and Linux units inject fixed non-secret `HOGMAN_STATE_DIR` and `HOGMAN_BIN` variables (without modifying `PATH`); Windows Task Scheduler XML 1.2 has no environment block, so Windows addons fall back to the default state directory and `PATH`. On macOS, addon output writes to `0600` `<state_dir>/logs/addon-<name>.log` (truncated above `10 MiB` when `hogman apply` installs/updates a service or on `hogman service start|restart`). Inspect or control units with `hogman service status` and `hogman service start|stop|restart|uninstall [name] [--all]` (no argument targets `hogman-daemon` only).
 - **Direct-only transport privacy note (`hogman send`, `--direct-only` / `direct_only = true`):** Direct paths reveal each side's public IP and UDP port. Direct-only mode exists strictly to keep bulk file and share bytes off the relay, not to hide peer IP addresses: `hogman send` requires a direct peer-to-peer UDP path and fails closed if NAT or firewalls prevent one, while `hogman share --direct-only` refuses relay fallback on that share.

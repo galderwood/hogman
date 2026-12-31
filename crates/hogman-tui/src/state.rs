@@ -306,29 +306,117 @@ pub enum ModalInputInsert {
     SaturatedRepeat,
 }
 
-/// Reusable single-line UTF-8 modal text input enforcing [`MAX_INPUT_BYTES`], single saturation
-/// warning, and fail-closed bracketed paste protection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Reusable single-line UTF-8 modal text input backed by [`Zeroizing<String>`].
+///
+/// Supports both plain text (`masked == false`, bounded to [`MAX_INPUT_BYTES`]) and password entry
+/// (`masked == true`, bounded to [`MAX_OWNER_PASSWORD_BYTES`]):
+/// - Always zeroizes buffer contents on clear and drop.
+/// - When `masked == true`, redacts both contents and length in `Debug`, preserves leading/trailing
+///   spaces verbatim, rejects control characters on paste, and tracks a wrapping `activity_tick`
+///   for fixed-width non-length-leaking UI feedback (`Crypto P2-2`).
+#[derive(Clone)]
 pub struct ModalInput {
-    pub text: String,
+    text: Zeroizing<String>,
     pub cursor: usize,
+    masked: bool,
     cap_warned: bool,
+    activity_tick: u8,
 }
+
+impl Default for ModalInput {
+    fn default() -> Self {
+        Self {
+            text: Zeroizing::new(String::new()),
+            cursor: 0,
+            masked: false,
+            cap_warned: false,
+            activity_tick: 0,
+        }
+    }
+}
+
+impl fmt::Debug for ModalInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.masked {
+            f.debug_struct("ModalInput")
+                .field("text", &"[REDACTED]")
+                .field("non_empty", &!self.text.is_empty())
+                .finish()
+        } else {
+            f.debug_struct("ModalInput")
+                .field("text", &self.text.as_str())
+                .field("cursor", &self.cursor)
+                .finish()
+        }
+    }
+}
+
+impl PartialEq for ModalInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.text.as_str() == other.text.as_str()
+            && self.cursor == other.cursor
+            && self.masked == other.masked
+    }
+}
+
+impl Eq for ModalInput {}
 
 impl ModalInput {
     pub fn new(initial: impl Into<String>) -> Self {
         let text = initial.into();
         let cursor = text.len();
         Self {
-            text,
+            text: Zeroizing::new(text),
             cursor,
+            masked: false,
             cap_warned: false,
+            activity_tick: 0,
         }
     }
 
-    /// Inserts `ch` at `self.cursor` (UTF-8 safe), enforcing [`MAX_INPUT_BYTES`].
+    /// Creates a masked, non-length-leaking secret input backed by [`Zeroizing<String>`].
+    pub fn masked() -> Self {
+        Self {
+            masked: true,
+            ..Self::default()
+        }
+    }
+
+    pub const fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    pub const fn max_bytes(&self) -> usize {
+        if self.masked {
+            MAX_OWNER_PASSWORD_BYTES
+        } else {
+            MAX_INPUT_BYTES
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    pub const fn activity_tick(&self) -> u8 {
+        self.activity_tick
+    }
+
+    pub fn to_zeroizing(&self) -> Zeroizing<String> {
+        Zeroizing::new((*self.text).clone())
+    }
+
+    /// Inserts `ch` at `self.cursor` (UTF-8 safe), enforcing `self.max_bytes()`.
     pub fn insert_char(&mut self, ch: char) -> ModalInputInsert {
-        if self.text.len().saturating_add(ch.len_utf8()) > MAX_INPUT_BYTES {
+        if self.text.len().saturating_add(ch.len_utf8()) > self.max_bytes() {
             if !self.cap_warned {
                 self.cap_warned = true;
                 return ModalInputInsert::SaturatedFirst;
@@ -339,6 +427,7 @@ impl ModalInput {
         self.text.insert(idx, ch);
         self.cursor = idx + ch.len_utf8();
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
         ModalInputInsert::Inserted
     }
 
@@ -354,6 +443,7 @@ impl ModalInput {
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
     }
 
     /// Deletes the UTF-8 character at `self.cursor`.
@@ -367,6 +457,7 @@ impl ModalInput {
             .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
         self.text.replace_range(self.cursor..next, "");
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
     }
 
     pub fn move_left(&mut self) {
@@ -397,17 +488,40 @@ impl ModalInput {
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
+        self.text.zeroize();
         self.cursor = 0;
         self.cap_warned = false;
+        self.activity_tick = 0;
     }
 
     /// Inserts a bracketed paste fail-closed:
-    /// - Rejects any paste containing `\r` or `\n` (prevents newline injection / auto-submit).
-    /// - Rejects `raw.len() > MAX_INPUT_BYTES` or pre-sanitize overflow BEFORE allocating via
-    ///   [`sanitize_single_line`].
-    /// - Re-checks post-sanitize byte length to block Unicode escape expansion bombs (e.g. U+200B).
+    /// - Masked inputs strip at most ONE trailing `\r?\n` (preserving leading/trailing spaces),
+    ///   reject control characters / multi-line pastes, and enforce [`MAX_OWNER_PASSWORD_BYTES`].
+    /// - Plain inputs reject `\r`/`\n`, sanitize via [`sanitize_single_line`], and enforce
+    ///   [`MAX_INPUT_BYTES`] both before and after sanitization.
     pub fn paste(&mut self, raw: &str) -> Result<(), String> {
+        if self.masked {
+            let stripped = strip_single_trailing_newline(raw);
+            if stripped.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(
+                    "Password paste rejected: control characters or multiple lines are not allowed."
+                        .to_owned(),
+                );
+            }
+            if self.text.len().saturating_add(stripped.len()) > MAX_OWNER_PASSWORD_BYTES {
+                return Err(format!(
+                    "Password paste rejected: exceeds {MAX_OWNER_PASSWORD_BYTES}-byte limit."
+                ));
+            }
+            let idx = self.cursor.min(self.text.len());
+            self.text.insert_str(idx, stripped);
+            self.cursor = idx + stripped.len();
+            self.cap_warned = false;
+            if !stripped.is_empty() {
+                self.activity_tick = self.activity_tick.wrapping_add(1);
+            }
+            return Ok(());
+        }
         if raw.contains('\r') || raw.contains('\n') {
             return Err("Multi-line paste rejected — paste one line at a time.".to_owned());
         }
@@ -570,167 +684,6 @@ impl PendingRequestItem {
     }
 }
 
-/// Zeroizing single-line secret input used exclusively by [`ModalState::UnlockOwnerVault`].
-///
-/// Always redacts its contents and length in `Debug` output, preserves leading and trailing spaces
-/// verbatim (never `.trim()`), bounds input strictly to [`MAX_OWNER_PASSWORD_BYTES`] without
-/// silent truncation, tracks a wrapping `activity_tick` for fixed-width non-length-leaking UI
-/// feedback, and zeroizes on clear/drop (`Crypto P2-2`).
-#[derive(Clone, Default)]
-pub struct SecretModalInput {
-    text: Zeroizing<String>,
-    pub cursor: usize,
-    cap_warned: bool,
-    activity_tick: u8,
-}
-
-impl fmt::Debug for SecretModalInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecretModalInput")
-            .field("text", &"[REDACTED]")
-            .field("non_empty", &!self.text.is_empty())
-            .finish()
-    }
-}
-
-impl PartialEq for SecretModalInput {
-    fn eq(&self, other: &Self) -> bool {
-        self.text.as_str() == other.text.as_str() && self.cursor == other.cursor
-    }
-}
-
-impl Eq for SecretModalInput {}
-
-impl SecretModalInput {
-    pub fn as_str(&self) -> &str {
-        self.text.as_str()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
-    pub fn activity_tick(&self) -> u8 {
-        self.activity_tick
-    }
-
-    pub fn to_zeroizing(&self) -> Zeroizing<String> {
-        Zeroizing::new((*self.text).clone())
-    }
-
-    pub fn char_len(&self) -> usize {
-        self.text.chars().count()
-    }
-
-    pub fn cursor_char_index(&self) -> usize {
-        let byte_idx = self.cursor.min(self.text.len());
-        self.text[..byte_idx].chars().count()
-    }
-
-    pub fn insert_char(&mut self, ch: char) -> ModalInputInsert {
-        if self.text.len().saturating_add(ch.len_utf8()) > MAX_OWNER_PASSWORD_BYTES {
-            if !self.cap_warned {
-                self.cap_warned = true;
-                return ModalInputInsert::SaturatedFirst;
-            }
-            return ModalInputInsert::SaturatedRepeat;
-        }
-        let idx = self.cursor.min(self.text.len());
-        self.text.insert(idx, ch);
-        self.cursor = idx + ch.len_utf8();
-        self.cap_warned = false;
-        self.activity_tick = self.activity_tick.wrapping_add(1);
-        ModalInputInsert::Inserted
-    }
-
-    pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i);
-        self.text.replace_range(prev..self.cursor, "");
-        self.cursor = prev;
-        self.cap_warned = false;
-        self.activity_tick = self.activity_tick.wrapping_add(1);
-    }
-
-    pub fn delete_char(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        let next = self.text[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
-        self.text.replace_range(self.cursor..next, "");
-        self.cap_warned = false;
-        self.activity_tick = self.activity_tick.wrapping_add(1);
-    }
-
-    pub fn move_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        self.cursor = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i);
-    }
-
-    pub fn move_right(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        self.cursor = self.text[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
-    }
-
-    pub fn move_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_end(&mut self) {
-        self.cursor = self.text.len();
-    }
-
-    pub fn clear(&mut self) {
-        self.text.zeroize();
-        self.cursor = 0;
-        self.cap_warned = false;
-        self.activity_tick = 0;
-    }
-
-    /// Pastes a single password line (stripping at most ONE trailing `\r?\n` without trimming
-    /// spaces), rejecting control characters or oversized payloads fail-closed.
-    pub fn paste(&mut self, raw: &str) -> Result<(), String> {
-        let stripped = strip_single_trailing_newline(raw);
-        if stripped.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(
-                "Password paste rejected: control characters or multiple lines are not allowed."
-                    .to_owned(),
-            );
-        }
-        if self.text.len().saturating_add(stripped.len()) > MAX_OWNER_PASSWORD_BYTES {
-            return Err(format!(
-                "Password paste rejected: exceeds {MAX_OWNER_PASSWORD_BYTES}-byte limit."
-            ));
-        }
-        let idx = self.cursor.min(self.text.len());
-        self.text.insert_str(idx, stripped);
-        self.cursor = idx + stripped.len();
-        self.cap_warned = false;
-        if !stripped.is_empty() {
-            self.activity_tick = self.activity_tick.wrapping_add(1);
-        }
-        Ok(())
-    }
-}
-
 /// Cached PO Box pending approvals for a single pen (all 4 request types).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PenPendingApprovals {
@@ -838,23 +791,13 @@ impl DoorTtlPreset {
 pub enum NewShareField {
     Slug,
     Target,
-    DisplayName,
 }
 
 impl NewShareField {
-    pub const fn next(self) -> Self {
+    pub const fn toggle(self) -> Self {
         match self {
             Self::Slug => Self::Target,
-            Self::Target => Self::DisplayName,
-            Self::DisplayName => Self::Slug,
-        }
-    }
-
-    pub const fn prev(self) -> Self {
-        match self {
-            Self::Slug => Self::DisplayName,
             Self::Target => Self::Slug,
-            Self::DisplayName => Self::Target,
         }
     }
 }
@@ -992,7 +935,6 @@ pub enum ModalState {
         active_field: NewShareField,
         slug: ModalInput,
         target: ModalInput,
-        display_name: ModalInput,
         error: Option<String>,
     },
     RemoveShare {
@@ -1015,7 +957,7 @@ pub enum ModalState {
     UnlockOwnerVault {
         pen_slug: String,
         group_id_hex: String,
-        input: SecretModalInput,
+        input: ModalInput,
         error: Option<String>,
         has_pending_action: bool,
     },
@@ -1039,8 +981,7 @@ impl ModalState {
         )
     }
 
-    /// Returns a mutable reference to the currently focused [`ModalInput`], if this modal accepts
-    /// free-text typing.
+    /// Returns a mutable reference to the currently focused [`ModalInput`] (plain or masked).
     pub fn active_input_mut(&mut self) -> Option<&mut ModalInput> {
         match self {
             Self::ApproveKnock { input, .. }
@@ -1050,17 +991,16 @@ impl ModalState {
             | Self::ApproveOwnDeviceBackfill { input, .. }
             | Self::KickDevice { input, .. }
             | Self::KickMember { input, .. }
-            | Self::RemoveShare { input, .. } => Some(input),
+            | Self::RemoveShare { input, .. }
+            | Self::UnlockOwnerVault { input, .. } => Some(input),
             Self::NewShare {
                 active_field,
                 slug,
                 target,
-                display_name,
                 ..
             } => Some(match active_field {
                 NewShareField::Slug => slug,
                 NewShareField::Target => target,
-                NewShareField::DisplayName => display_name,
             }),
             Self::ComposeMessage {
                 mode,
@@ -1075,16 +1015,7 @@ impl ModalState {
             Self::OpenDoorConfig { .. }
             | Self::OpenDoorAlreadyExists { .. }
             | Self::OpenDoorLive { .. }
-            | Self::UnlockOwnerVault { .. }
             | Self::Help => None,
-        }
-    }
-
-    /// Returns a mutable reference to the masked [`SecretModalInput`] when the unlock modal is active.
-    pub fn active_secret_input_mut(&mut self) -> Option<&mut SecretModalInput> {
-        match self {
-            Self::UnlockOwnerVault { input, .. } => Some(input),
-            _ => None,
         }
     }
 
@@ -2205,59 +2136,44 @@ impl TuiState {
         }
     }
 
-    /// Scrolls the active right-pane tab upward (older/earlier content).
-    pub fn scroll_right_up(&mut self, lines: usize) {
+    fn scroll_right(&mut self, scroll_up: bool, lines: usize) {
         let idx = self.right_tab.index();
         let measured = self.right_max_scroll_measured[idx];
         let max_scroll = self.last_right_max_scroll[idx];
-        match self.right_tab {
-            RightTab::Activity | RightTab::Messages => {
-                // Bottom-anchored tabs: scroll offset counts lines UP from the bottom.
-                if measured && max_scroll == 0 {
-                    self.right_scroll[idx] = 0;
-                    self.right_scroll_paused[idx] = false;
-                    return;
-                }
-                let next = self.right_scroll[idx].saturating_add(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
-            }
-            RightTab::Details => {
-                // Top-anchored inspector: scroll offset counts lines DOWN from the top.
-                let next = self.right_scroll[idx].saturating_sub(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] =
-                    self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
-            }
+        // Bottom-anchored tabs count lines UP from bottom; Details counts lines DOWN from top.
+        let increasing = match self.right_tab {
+            RightTab::Activity | RightTab::Messages => scroll_up,
+            RightTab::Details => !scroll_up,
+        };
+        if increasing && measured && max_scroll == 0 {
+            self.right_scroll[idx] = 0;
+            self.right_scroll_paused[idx] = false;
+            return;
         }
+        let next = if increasing {
+            self.right_scroll[idx].saturating_add(lines)
+        } else {
+            self.right_scroll[idx].saturating_sub(lines)
+        };
+        self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
+        self.right_scroll_paused[idx] =
+            self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
+        if !increasing
+            && self.right_tab == RightTab::Messages
+            && !self.right_scroll_paused[idx]
+        {
+            self.mark_active_pen_messages_seen();
+        }
+    }
+
+    /// Scrolls the active right-pane tab upward (older/earlier content).
+    pub fn scroll_right_up(&mut self, lines: usize) {
+        self.scroll_right(true, lines);
     }
 
     /// Scrolls the active right-pane tab downward (newer/later content).
     pub fn scroll_right_down(&mut self, lines: usize) {
-        let idx = self.right_tab.index();
-        let measured = self.right_max_scroll_measured[idx];
-        let max_scroll = self.last_right_max_scroll[idx];
-        match self.right_tab {
-            RightTab::Activity | RightTab::Messages => {
-                let next = self.right_scroll[idx].saturating_sub(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] =
-                    self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
-                if self.right_tab == RightTab::Messages && !self.right_scroll_paused[idx] {
-                    self.mark_active_pen_messages_seen();
-                }
-            }
-            RightTab::Details => {
-                if measured && max_scroll == 0 {
-                    self.right_scroll[idx] = 0;
-                    self.right_scroll_paused[idx] = false;
-                    return;
-                }
-                let next = self.right_scroll[idx].saturating_add(lines);
-                self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
-                self.right_scroll_paused[idx] = self.right_scroll[idx] > 0;
-            }
-        }
+        self.scroll_right(false, lines);
     }
 
     /// Appends a sanitized (possibly multi-line) entry to the bounded `Activity` ring buffer,

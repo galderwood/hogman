@@ -42,8 +42,7 @@ use super::osc52::{ClipboardError, ClipboardStrategy, copy_to_clipboard_with_mod
 use super::render::{RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{
-    ActiveDoorView, LogLevel, ModalState, SecretModalInput, TuiSnapshot, TuiState,
-    load_tui_snapshot,
+    ActiveDoorView, LogLevel, ModalInput, ModalState, TuiSnapshot, TuiState, load_tui_snapshot,
 };
 use super::theme::Theme;
 use super::tracing_sink::{
@@ -310,7 +309,6 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         slug: String,
         target: String,
-        display_name: Option<String>,
     },
     RemoveShare {
         pen_slug: String,
@@ -655,6 +653,108 @@ pub async fn run_terminal_with_door(
     .await
 }
 
+struct LoopTasks {
+    active_task: Option<JoinHandle<BgTaskResult>>,
+    pending_unlock_action: Option<KeyAction>,
+    approvals_task: Option<JoinHandle<PassiveApprovalsResult>>,
+    approvals_epoch: u64,
+    queued_approvals_pen: Option<String>,
+    refresh_task: Option<(u64, JoinHandle<TuiSnapshot>)>,
+    snapshot_epoch: u64,
+}
+
+impl LoopTasks {
+    fn new() -> Self {
+        Self {
+            active_task: None,
+            pending_unlock_action: None,
+            approvals_task: None,
+            approvals_epoch: 0,
+            queued_approvals_pen: None,
+            refresh_task: None,
+            snapshot_epoch: 0,
+        }
+    }
+
+    fn restart_snapshot(&mut self, ctx: &CommandContext) {
+        self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
+        if let Some((_, old)) = self.refresh_task.take() {
+            old.abort();
+        }
+        self.refresh_task = Some((self.snapshot_epoch, spawn_local_snapshot_refresh(ctx.clone())));
+    }
+
+    fn restart_approvals(&mut self, ctx: &CommandContext, state: &TuiState, pen_slug: Option<String>) {
+        self.approvals_epoch = self.approvals_epoch.wrapping_add(1);
+        if let Some(old) = self.approvals_task.take() {
+            old.abort();
+        }
+        if state.snapshot.state_error.is_none()
+            && let Some(slug) = pen_slug
+        {
+            if self.queued_approvals_pen.as_deref() == Some(slug.as_str()) {
+                self.queued_approvals_pen = None;
+            }
+            self.approvals_task = Some(spawn_passive_approvals_refresh(
+                ctx.clone(),
+                slug,
+                self.approvals_epoch,
+            ));
+        }
+    }
+
+    fn queue_or_start_approvals(&mut self, ctx: &CommandContext, state: &TuiState, pen_slug: String) {
+        if state.snapshot.state_error.is_some() {
+            return;
+        }
+        if self.approvals_task.is_none() {
+            self.approvals_task = Some(spawn_passive_approvals_refresh(
+                ctx.clone(),
+                pen_slug,
+                self.approvals_epoch,
+            ));
+        } else {
+            self.queued_approvals_pen = Some(pen_slug);
+        }
+    }
+
+    fn start_foreground(
+        &mut self,
+        action: KeyAction,
+        state: &mut TuiState,
+        ctx: &CommandContext,
+        door: &Arc<AsyncMutex<Box<dyn DoorController>>>,
+        doctor_runner: &Arc<dyn DoctorRunner>,
+    ) {
+        if let Some((busy_label, commit_tag)) = action.busy_meta()
+            && let Some(handle) = spawn_foreground_action(
+                action,
+                ctx.clone(),
+                Arc::clone(door),
+                Arc::clone(doctor_runner),
+            )
+        {
+            state.busy_status = Some((busy_label, 0));
+            state.in_flight_commit = commit_tag;
+            self.active_task = Some(handle);
+        }
+    }
+
+    fn poll_door_events(
+        &mut self,
+        door: &Arc<AsyncMutex<Box<dyn DoorController>>>,
+        state: &mut TuiState,
+        ctx: &CommandContext,
+    ) {
+        if let Ok(mut door_guard) = door.try_lock()
+            && drain_door_events_at(state, door_guard.as_mut(), Instant::now())
+        {
+            self.restart_snapshot(ctx);
+            self.restart_approvals(ctx, state, state.active_pen.clone());
+        }
+    }
+}
+
 /// Starts `hogman vt100` with an injected [`DoorController`] sharing `owner_unlock_cache`
 /// across the event loop, `CommandContext`, and background door poller (`Crypto P0-4`).
 pub async fn run_terminal_with_door_and_cache(
@@ -726,23 +826,9 @@ pub async fn run_terminal_with_door_and_cache(
     #[cfg(windows)]
     let mut burst_guard = RapidBurstPasteGuard::default();
 
-    let mut active_task: Option<JoinHandle<BgTaskResult>> = None;
-    let mut pending_unlock_action: Option<KeyAction> = None;
-    let mut approvals_task: Option<JoinHandle<PassiveApprovalsResult>> = None;
-    let mut approvals_epoch: u64 = 0;
-    let mut queued_approvals_pen: Option<String> = None;
-    let mut refresh_task: Option<(u64, JoinHandle<TuiSnapshot>)> = None;
-    let mut snapshot_epoch: u64 = 0;
-
-    // Trigger initial passive pending-approvals inspection for active pen on startup.
-    if let Some(slug) = state.active_pen.clone()
-        && state.snapshot.state_error.is_none()
-    {
-        approvals_task = Some(spawn_passive_approvals_refresh(
-            cmd_ctx.clone(),
-            slug,
-            approvals_epoch,
-        ));
+    let mut tasks = LoopTasks::new();
+    if let Some(slug) = state.active_pen.clone() {
+        tasks.queue_or_start_approvals(&cmd_ctx, &state, slug);
     }
 
     let mut refresh_ticker = tokio::time::interval(refresh_dur);
@@ -759,9 +845,6 @@ pub async fn run_terminal_with_door_and_cache(
     let mut spin_ticker = tokio::time::interval(Duration::from_millis(100));
     spin_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    // 1 s sleep-safe proactive owner-vault auto-lock ticker (`Crypto P0-4`): checks monotonic
-    // idle (>= 5m), wall-clock idle (>= 5m across laptop suspend), backward wall-clock jump,
-    // and 30m absolute cap on every tick.
     let mut vault_ttl_ticker = tokio::time::interval(Duration::from_secs(1));
     vault_ttl_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -773,31 +856,7 @@ pub async fn run_terminal_with_door_and_cache(
             break Err(err);
         }
         drain_tracing_logs(&mut state, &mut tracing_rx);
-        if let Ok(mut door_guard) = door.try_lock()
-            && drain_door_events_at(&mut state, door_guard.as_mut(), Instant::now())
-        {
-            snapshot_epoch = snapshot_epoch.wrapping_add(1);
-            if let Some((_, old_refresh)) = refresh_task.take() {
-                old_refresh.abort();
-            }
-            refresh_task = Some((
-                snapshot_epoch,
-                spawn_local_snapshot_refresh(cmd_ctx.clone()),
-            ));
-            approvals_epoch = approvals_epoch.wrapping_add(1);
-            if let Some(old_approvals) = approvals_task.take() {
-                old_approvals.abort();
-            }
-            if let Some(slug) = state.active_pen.clone()
-                && state.snapshot.state_error.is_none()
-            {
-                approvals_task = Some(spawn_passive_approvals_refresh(
-                    cmd_ctx.clone(),
-                    slug,
-                    approvals_epoch,
-                ));
-            }
-        }
+        tasks.poll_door_events(&door, &mut state, &cmd_ctx);
         state.expire_toast(Instant::now());
 
         match draw_frame_with_osc8(&mut terminal, &state, &theme, &mut prev_links) {
@@ -849,16 +908,13 @@ pub async fn run_terminal_with_door_and_cache(
                             && state.modal.is_none()
                             && !matches!(action, KeyAction::UnlockOwnerVault { .. })
                         {
-                            // Operator pressed Esc in UnlockOwnerVault: clear queued action.
-                            pending_unlock_action = None;
+                            tasks.pending_unlock_action = None;
                         }
                         match action {
                             KeyAction::None => {}
-                            KeyAction::Quit => {
-                                state.should_quit = true;
-                            }
+                            KeyAction::Quit => state.should_quit = true,
                             KeyAction::LockOwnerVaults => {
-                                pending_unlock_action = None;
+                                tasks.pending_unlock_action = None;
                                 let locked = cmd_ctx.owner_unlock_cache.lock_all();
                                 state.sync_unlocked_pens_from_cache(&cmd_ctx.owner_unlock_cache);
                                 let msg = if locked > 0 {
@@ -868,33 +924,12 @@ pub async fn run_terminal_with_door_and_cache(
                                 };
                                 state.push_log(LogLevel::Info, &msg);
                                 state.set_toast(LogLevel::Info, msg, now);
-                                if locked > 0
-                                    && let Some(slug) = state.active_pen.clone()
-                                    && state.snapshot.state_error.is_none()
-                                {
-                                    approvals_epoch = approvals_epoch.wrapping_add(1);
-                                    if let Some(old_approvals) = approvals_task.take() {
-                                        old_approvals.abort();
-                                    }
-                                    approvals_task = Some(spawn_passive_approvals_refresh(
-                                        cmd_ctx.clone(),
-                                        slug,
-                                        approvals_epoch,
-                                    ));
+                                if locked > 0 {
+                                    tasks.restart_approvals(&cmd_ctx, &state, state.active_pen.clone());
                                 }
                             }
                             KeyAction::RefreshApprovals { pen_slug, .. } => {
-                                if state.snapshot.state_error.is_none() {
-                                    if approvals_task.is_none() {
-                                        approvals_task = Some(spawn_passive_approvals_refresh(
-                                            cmd_ctx.clone(),
-                                            pen_slug,
-                                            approvals_epoch,
-                                        ));
-                                    } else {
-                                        queued_approvals_pen = Some(pen_slug);
-                                    }
-                                }
+                                tasks.queue_or_start_approvals(&cmd_ctx, &state, pen_slug);
                             }
                             KeyAction::CopyToClipboard { payload, label } => {
                                 match copy_to_clipboard_with_mode(
@@ -906,22 +941,13 @@ pub async fn run_terminal_with_door_and_cache(
                                 {
                                     Ok(strategy) => {
                                         let via = match strategy {
-                                            ClipboardStrategy::Osc52 { in_tmux: true } => {
-                                                "OSC 52 / tmux"
-                                            }
-                                            ClipboardStrategy::Osc52 { in_tmux: false } => {
-                                                "OSC 52"
-                                            }
+                                            ClipboardStrategy::Osc52 { in_tmux: true } => "OSC 52 / tmux",
+                                            ClipboardStrategy::Osc52 { in_tmux: false } => "OSC 52",
                                             ClipboardStrategy::LocalMacOsPbcopy => "pbcopy",
-                                            ClipboardStrategy::UnsupportedAppleTerminalSsh => {
-                                                "unsupported"
-                                            }
+                                            ClipboardStrategy::UnsupportedAppleTerminalSsh => "unsupported",
                                             ClipboardStrategy::Disabled => "disabled",
                                         };
-                                        let msg = format!(
-                                            "Copied {} ({via})",
-                                            sanitize_single_line(&label)
-                                        );
+                                        let msg = format!("Copied {} ({via})", sanitize_single_line(&label));
                                         state.push_log(LogLevel::Ok, &msg);
                                         state.set_toast(LogLevel::Ok, msg, Instant::now());
                                     }
@@ -937,10 +963,7 @@ pub async fn run_terminal_with_door_and_cache(
                                     }
                                 }
                             }
-                            KeyAction::OpenShareInBrowser {
-                                url,
-                                share_slug: _,
-                            } => {
+                            KeyAction::OpenShareInBrowser { url, .. } => {
                                 execute_open_share_in_browser_with(
                                     &mut state,
                                     &url,
@@ -951,19 +974,9 @@ pub async fn run_terminal_with_door_and_cache(
                                 );
                             }
                             other => {
-                                // Intercept owner-only foreground actions when the target pen's
-                                // sealed owner vault is currently locked: open the in-TUI unlock
-                                // modal and auto-resume the pending action on unlock (`§4.4`).
                                 let locked_target_pen = other
                                     .requires_owner_vault_pen()
-                                    .and_then(|target_slug| {
-                                        state
-                                            .snapshot
-                                            .dashboard
-                                            .pens
-                                            .iter()
-                                            .find(|p| p.pen_slug == target_slug)
-                                    })
+                                    .and_then(|slug| state.snapshot.dashboard.pens.iter().find(|p| p.pen_slug == slug))
                                     .filter(|p| {
                                         p.local_is_owner
                                             && p.owner_vault_sealed
@@ -971,36 +984,21 @@ pub async fn run_terminal_with_door_and_cache(
                                     })
                                     .map(|p| (p.pen_slug.clone(), p.group_id_hex.clone()));
                                 if let Some((lock_slug, lock_gid)) = locked_target_pen {
-                                    pending_unlock_action = Some(other);
+                                    tasks.pending_unlock_action = Some(other);
                                     state.open_modal_at(
                                         ModalState::UnlockOwnerVault {
                                             pen_slug: lock_slug,
                                             group_id_hex: lock_gid,
-                                            input: SecretModalInput::default(),
+                                            input: ModalInput::masked(),
                                             error: None,
                                             has_pending_action: true,
                                         },
                                         now,
                                     );
-                                } else if active_task.is_some()
-                                    || state.in_flight_commit.is_some()
-                                {
-                                    state.set_toast(
-                                        LogLevel::Warn,
-                                        "Operation in progress — wait for it to finish.",
-                                        now,
-                                    );
-                                } else if let Some((busy_label, commit_tag)) = other.busy_meta()
-                                    && let Some(handle) = spawn_foreground_action(
-                                        other,
-                                        cmd_ctx.clone(),
-                                        Arc::clone(&door),
-                                        Arc::clone(&launch.doctor_runner),
-                                    )
-                                {
-                                    state.busy_status = Some((busy_label, 0));
-                                    state.in_flight_commit = commit_tag;
-                                    active_task = Some(handle);
+                                } else if tasks.active_task.is_some() || state.in_flight_commit.is_some() {
+                                    state.set_toast(LogLevel::Warn, "Operation in progress — wait for it to finish.", now);
+                                } else {
+                                    tasks.start_foreground(other, &mut state, &cmd_ctx, &door, &launch.doctor_runner);
                                 }
                             }
                         }
@@ -1012,19 +1010,13 @@ pub async fn run_terminal_with_door_and_cache(
                     _ => {}
                 }
             }
-            res = async {
-                active_task.as_mut().expect("guarded by if").await
-            }, if active_task.is_some() => {
-                active_task = None;
+            res = async { tasks.active_task.as_mut().expect("guarded").await }, if tasks.active_task.is_some() => {
+                tasks.active_task = None;
                 state.busy_status = None;
                 state.in_flight_commit = None;
                 let now = Instant::now();
                 match res {
-                    Ok(BgTaskResult::OwnerVaultUnlocked {
-                        pen_slug,
-                        group_id_hex,
-                        result,
-                    }) => match result {
+                    Ok(BgTaskResult::OwnerVaultUnlocked { pen_slug, group_id_hex, result }) => match result {
                         Ok(unlocked_slug) => {
                             state.sync_unlocked_pens_from_cache(&cmd_ctx.owner_unlock_cache);
                             state.door_paused_vault_locked = false;
@@ -1034,29 +1026,9 @@ pub async fn run_terminal_with_door_and_cache(
                             );
                             state.push_log(LogLevel::Ok, &msg);
                             state.set_toast(LogLevel::Ok, msg, now);
-                            approvals_epoch = approvals_epoch.wrapping_add(1);
-                            if let Some(old_approvals) = approvals_task.take() {
-                                old_approvals.abort();
-                            }
-                            if state.snapshot.state_error.is_none() {
-                                approvals_task = Some(spawn_passive_approvals_refresh(
-                                    cmd_ctx.clone(),
-                                    unlocked_slug,
-                                    approvals_epoch,
-                                ));
-                            }
-                            if let Some(resume_action) = pending_unlock_action.take()
-                                && let Some((busy_label, commit_tag)) = resume_action.busy_meta()
-                                && let Some(handle) = spawn_foreground_action(
-                                    resume_action,
-                                    cmd_ctx.clone(),
-                                    Arc::clone(&door),
-                                    Arc::clone(&launch.doctor_runner),
-                                )
-                            {
-                                state.busy_status = Some((busy_label, 0));
-                                state.in_flight_commit = commit_tag;
-                                active_task = Some(handle);
+                            tasks.restart_approvals(&cmd_ctx, &state, Some(unlocked_slug));
+                            if let Some(resume) = tasks.pending_unlock_action.take() {
+                                tasks.start_foreground(resume, &mut state, &cmd_ctx, &door, &launch.doctor_runner);
                             }
                         }
                         Err(err_msg) => {
@@ -1064,9 +1036,9 @@ pub async fn run_terminal_with_door_and_cache(
                                 ModalState::UnlockOwnerVault {
                                     pen_slug,
                                     group_id_hex,
-                                    input: SecretModalInput::default(),
+                                    input: ModalInput::masked(),
                                     error: Some(err_msg),
-                                    has_pending_action: pending_unlock_action.is_some(),
+                                    has_pending_action: tasks.pending_unlock_action.is_some(),
                                 },
                                 now,
                             );
@@ -1075,164 +1047,61 @@ pub async fn run_terminal_with_door_and_cache(
                     Ok(bg_res) => {
                         let outcome = apply_bg_task_result(&mut state, bg_res, now);
                         if outcome.trigger_snapshot {
-                            snapshot_epoch = snapshot_epoch.wrapping_add(1);
-                            if let Some((_, old_refresh)) = refresh_task.take() {
-                                old_refresh.abort();
-                            }
-                            refresh_task = Some((
-                                snapshot_epoch,
-                                spawn_local_snapshot_refresh(cmd_ctx.clone()),
-                            ));
+                            tasks.restart_snapshot(&cmd_ctx);
                         }
                         if outcome.bump_approvals_epoch {
-                            approvals_epoch = approvals_epoch.wrapping_add(1);
-                            if let Some(old_approvals) = approvals_task.take() {
-                                old_approvals.abort();
-                            }
-                            if let Some(refresh_pen) = outcome.refresh_approvals_pen
-                                && state.snapshot.state_error.is_none()
-                            {
-                                if queued_approvals_pen.as_deref() == Some(refresh_pen.as_str()) {
-                                    queued_approvals_pen = None;
-                                }
-                                approvals_task = Some(spawn_passive_approvals_refresh(
-                                    cmd_ctx.clone(),
-                                    refresh_pen,
-                                    approvals_epoch,
-                                ));
-                            } else if let Some(next_pen) = queued_approvals_pen.take()
-                                && state.snapshot.state_error.is_none()
-                            {
-                                approvals_task = Some(spawn_passive_approvals_refresh(
-                                    cmd_ctx.clone(),
-                                    next_pen,
-                                    approvals_epoch,
-                                ));
-                            }
+                            let target = outcome.refresh_approvals_pen.or_else(|| tasks.queued_approvals_pen.take());
+                            tasks.restart_approvals(&cmd_ctx, &state, target);
                         }
                     }
                     Err(err) => {
                         let msg = format_safe_error("Background operation failed", err);
                         state.push_log(LogLevel::Error, &msg);
                         state.set_toast(LogLevel::Error, msg, now);
-                        snapshot_epoch = snapshot_epoch.wrapping_add(1);
-                        if let Some((_, old_refresh)) = refresh_task.take() {
-                            old_refresh.abort();
-                        }
-                        refresh_task = Some((
-                            snapshot_epoch,
-                            spawn_local_snapshot_refresh(cmd_ctx.clone()),
-                        ));
+                        tasks.restart_snapshot(&cmd_ctx);
                     }
                 }
             }
-            res = async {
-                approvals_task.as_mut().expect("guarded by if").await
-            }, if approvals_task.is_some() => {
-                approvals_task = None;
+            res = async { tasks.approvals_task.as_mut().expect("guarded").await }, if tasks.approvals_task.is_some() => {
+                tasks.approvals_task = None;
                 match res {
                     Ok(passive_res) => {
-                        let _ = apply_passive_approvals_result(
-                            &mut state,
-                            passive_res,
-                            approvals_epoch,
-                        );
+                        let _ = apply_passive_approvals_result(&mut state, passive_res, tasks.approvals_epoch);
                     }
-                    Err(err) => {
-                        state.push_log(
-                            LogLevel::Warn,
-                            format_safe_error("Pending approvals refresh failed", err),
-                        );
-                    }
+                    Err(err) => state.push_log(LogLevel::Warn, format_safe_error("Pending approvals refresh failed", err)),
                 }
-                if let Some(next_pen) = queued_approvals_pen.take()
-                    && state.snapshot.state_error.is_none()
-                {
-                    approvals_task = Some(spawn_passive_approvals_refresh(
-                        cmd_ctx.clone(),
-                        next_pen,
-                        approvals_epoch,
-                    ));
+                if let Some(next_pen) = tasks.queued_approvals_pen.take() {
+                    tasks.queue_or_start_approvals(&cmd_ctx, &state, next_pen);
                 }
             }
-            maybe_line = tracing_rx.recv(), if tracing_open => {
-                match maybe_line {
-                    Some(line) => push_tracing_line(&mut state, &line),
-                    None => tracing_open = false,
-                }
-            }
+            maybe_line = tracing_rx.recv(), if tracing_open => match maybe_line {
+                Some(line) => push_tracing_line(&mut state, &line),
+                None => tracing_open = false,
+            },
             _ = refresh_ticker.tick() => {
-                if refresh_task.is_none() {
-                    refresh_task = Some((
-                        snapshot_epoch,
-                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
-                    ));
+                if tasks.refresh_task.is_none() {
+                    tasks.refresh_task = Some((tasks.snapshot_epoch, spawn_local_snapshot_refresh(cmd_ctx.clone())));
                 }
             }
-            res = async {
-                (&mut refresh_task.as_mut().expect("guarded by if").1).await
-            }, if refresh_task.is_some() => {
-                let (task_epoch, _) = refresh_task.take().expect("guarded by if");
+            res = async { (&mut tasks.refresh_task.as_mut().expect("guarded").1).await }, if tasks.refresh_task.is_some() => {
+                let (task_epoch, _) = tasks.refresh_task.take().expect("guarded");
                 match res {
                     Ok(next) => {
-                        let _ = apply_snapshot_if_current(
-                            &mut state,
-                            next,
-                            task_epoch,
-                            snapshot_epoch,
-                        );
+                        let _ = apply_snapshot_if_current(&mut state, next, task_epoch, tasks.snapshot_epoch);
                     }
-                    Err(err) => {
-                        if task_epoch == snapshot_epoch {
-                            state.push_log(
-                                LogLevel::Error,
-                                format_safe_error("Background refresh failed", err),
-                            );
-                        }
+                    Err(err) if task_epoch == tasks.snapshot_epoch => {
+                        state.push_log(LogLevel::Error, format_safe_error("Background refresh failed", err));
                     }
+                    Err(_) => {}
                 }
             }
             _ = approvals_backstop.tick() => {
-                if state.snapshot.state_error.is_none()
-                    && let Some(slug) = state.active_pen.clone()
-                {
-                    if approvals_task.is_none() {
-                        approvals_task = Some(spawn_passive_approvals_refresh(
-                            cmd_ctx.clone(),
-                            slug,
-                            approvals_epoch,
-                        ));
-                    } else {
-                        queued_approvals_pen = Some(slug);
-                    }
+                if let Some(slug) = state.active_pen.clone() {
+                    tasks.queue_or_start_approvals(&cmd_ctx, &state, slug);
                 }
             }
             _ = door_poll_ticker.tick() => {
-                if let Ok(mut door_guard) = door.try_lock()
-                    && drain_door_events_at(&mut state, door_guard.as_mut(), Instant::now())
-                {
-                    snapshot_epoch = snapshot_epoch.wrapping_add(1);
-                    if let Some((_, old_refresh)) = refresh_task.take() {
-                        old_refresh.abort();
-                    }
-                    refresh_task = Some((
-                        snapshot_epoch,
-                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
-                    ));
-                    approvals_epoch = approvals_epoch.wrapping_add(1);
-                    if let Some(old_approvals) = approvals_task.take() {
-                        old_approvals.abort();
-                    }
-                    if let Some(slug) = state.active_pen.clone()
-                        && state.snapshot.state_error.is_none()
-                    {
-                        approvals_task = Some(spawn_passive_approvals_refresh(
-                            cmd_ctx.clone(),
-                            slug,
-                            approvals_epoch,
-                        ));
-                    }
-                }
+                tasks.poll_door_events(&door, &mut state, &cmd_ctx);
             }
             _ = spin_ticker.tick() => {
                 if state.busy_status.is_some() {
@@ -1241,25 +1110,12 @@ pub async fn run_terminal_with_door_and_cache(
                 state.expire_toast(Instant::now());
             }
             _ = vault_ttl_ticker.tick() => {
-                let expired = cmd_ctx.owner_unlock_cache.purge_if_expired();
-                if expired > 0 {
+                if cmd_ctx.owner_unlock_cache.purge_if_expired() > 0 {
                     state.sync_unlocked_pens_from_cache(&cmd_ctx.owner_unlock_cache);
                     let msg = "Owner vault auto-locked (idle/sleep timeout) — press U to unlock.";
                     state.push_log(LogLevel::Warn, msg);
                     state.set_toast(LogLevel::Warn, msg, Instant::now());
-                    if let Some(slug) = state.active_pen.clone()
-                        && state.snapshot.state_error.is_none()
-                    {
-                        approvals_epoch = approvals_epoch.wrapping_add(1);
-                        if let Some(old_approvals) = approvals_task.take() {
-                            old_approvals.abort();
-                        }
-                        approvals_task = Some(spawn_passive_approvals_refresh(
-                            cmd_ctx.clone(),
-                            slug,
-                            approvals_epoch,
-                        ));
-                    }
+                    tasks.restart_approvals(&cmd_ctx, &state, state.active_pen.clone());
                 }
             }
         }
@@ -1274,20 +1130,18 @@ pub async fn run_terminal_with_door_and_cache(
 
     // N2: Abort background work, stop/join input reader, and restore terminal FIRST before
     // running potentially slow shutdown for an open PO Box door.
-    if let Some((_, task)) = refresh_task {
+    if let Some((_, task)) = tasks.refresh_task {
         task.abort();
     }
-    if let Some(task) = approvals_task {
+    if let Some(task) = tasks.approvals_task {
         task.abort();
     }
-    if let Some(task) = active_task {
+    if let Some(task) = tasks.active_task {
         task.abort();
-        // Await cancellation so any held `door` mutex lock releases before `door.shutdown()`.
         let _ = task.await;
     }
     stop_input_reader_and_restore(&stop_flag, ev_rx, reader_handle, || guard.restore());
 
-    // N4: Warn the operator if Ctrl-C interrupted an in-flight mutation commit.
     if let Some(op) = state.in_flight_commit {
         eprintln!("{}", format_in_flight_interrupt_warning(op));
     }
@@ -1295,15 +1149,11 @@ pub async fn run_terminal_with_door_and_cache(
     let mut door_guard = door.lock().await;
     match door_guard.shutdown().await {
         None => {}
-        Some(Ok(msg)) => {
-            println!("{}", sanitize_single_line(&msg));
-        }
-        Some(Err(err)) => {
-            eprintln!(
-                "Warning: {}",
-                format_safe_error("failed shutting down door watcher cleanly", err)
-            );
-        }
+        Some(Ok(msg)) => println!("{}", sanitize_single_line(&msg)),
+        Some(Err(err)) => eprintln!(
+            "Warning: {}",
+            format_safe_error("failed shutting down door watcher cleanly", err)
+        ),
     }
 
     loop_result

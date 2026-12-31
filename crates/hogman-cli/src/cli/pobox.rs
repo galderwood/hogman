@@ -28,14 +28,12 @@ use crate::daemon::{
 use crate::ops::pobox::{
     EnvelopeView, RecipientTarget, SendDirectOutcome, SendShoutOutcome, load_or_hydrate_directory,
     lookup_local_envelope, parse_msg_id_hex, project_envelope_meta, query_local_envelopes,
-    send_direct_envelope, send_shout_envelope, sync_direct_inbox, sync_shouts,
-    sync_shouts_with_options,
+    send_direct_envelope, send_shout_envelope,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
-    load_device_hybrid_kem, load_master_seed_readonly, load_or_unwrap_verified_pen_gmk,
-    load_owner_secret_key, load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry,
-    unix_now_secs,
+    load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
+    load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -626,89 +624,22 @@ pub(super) async fn run_inbox(
     let (mut state, _meta) =
         sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
 
-    let mut sync_warnings: Vec<String> = Vec::new();
-    match load_device_hybrid_kem(&keychain, rec.group_id) {
-        Ok(device_kp) => {
-            if let Err(err) =
-                sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
-            {
-                tracing::warn!(pen = %rec.pen_slug, %err, "direct inbox sync failed; showing local state");
-                sync_warnings.push(format!(
-                    "direct inbox sync failed (showing cached local state): {}",
-                    sanitize_cli_display(&err.to_string())
-                ));
-            }
-        }
-        Err(err) => {
-            tracing::warn!(pen = %rec.pen_slug, %err, "device hybrid KEM key unavailable; skipping direct inbox sync");
-            sync_warnings.push(format!(
-                "device encryption key unavailable; direct inbox sync skipped ({})",
-                sanitize_cli_display(&err.to_string())
-            ));
-        }
-    }
-    match load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
-    {
-        Ok(gmk) => match sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await {
-            Ok(out) if out.needs_layer0_resync => {
-                let (resynced_state, _meta) = sync_authority_state_from_registry(
-                    &mut store,
-                    &client,
-                    &sk_device,
-                    &rec.group_id,
-                )
-                .await?;
-                state = resynced_state;
-                match load_or_unwrap_verified_pen_gmk(
-                    &mut store, &keychain, &client, &sk_device, &state,
-                )
-                .await
-                {
-                    Ok(new_gmk) => {
-                        if let Err(err) = sync_shouts_with_options(
-                            &client,
-                            &store,
-                            &state,
-                            &new_gmk,
-                            &sk_device,
-                            now_unix,
-                            &out.future_epoch_seqs,
-                        )
-                        .await
-                        {
-                            tracing::warn!(pen = %rec.pen_slug, %err, "shout retry sync failed after Layer-0 resync");
-                            sync_warnings.push(format!(
-                                "shout sync failed after pen sync (showing cached local state): {}",
-                                sanitize_cli_display(&err.to_string())
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(pen = %rec.pen_slug, %err, "failed reloading/unwrapping verified GMK after Layer-0 resync");
-                        sync_warnings.push(format!(
-                            "failed unlocking pen encryption key after pen sync; shout sync skipped ({})",
-                            sanitize_cli_display(&err.to_string())
-                        ));
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(pen = %rec.pen_slug, %err, "shout sync failed; showing local state");
-                sync_warnings.push(format!(
-                    "shout sync failed (showing cached local state): {}",
-                    sanitize_cli_display(&err.to_string())
-                ));
-            }
-        },
-        Err(err) => {
-            tracing::warn!(pen = %rec.pen_slug, %err, "failed loading/unwrapping verified GMK; skipping shout sync");
-            sync_warnings.push(format!(
-                "failed unlocking pen encryption key; shout sync skipped ({})",
-                sanitize_cli_display(&err.to_string())
-            ));
-        }
-    }
+    let inbox_out = crate::ops::sync_pen_inbox_envelopes(
+        &mut store,
+        &keychain,
+        &rec,
+        &client,
+        &sk_device,
+        state,
+        now_unix,
+    )
+    .await;
+    state = inbox_out.state;
+    let mut sync_warnings: Vec<String> = inbox_out
+        .warnings
+        .into_iter()
+        .map(|w| sanitize_cli_display(&w))
+        .collect();
 
     let display_dir = match load_or_hydrate_directory(
         &store,

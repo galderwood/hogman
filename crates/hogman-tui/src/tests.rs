@@ -30,10 +30,11 @@ use super::app::{
 };
 use super::commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
-    evaluate_modal_confirmation, execute_commit_add_own_forward, execute_commit_join_approval,
-    execute_commit_owner_device_add, execute_kick_device, execute_refresh_approvals,
-    execute_send_dm, execute_send_shout, format_in_flight_interrupt_warning,
+    evaluate_modal_confirmation, execute_approval_action, execute_kick_device,
+    execute_refresh_approvals, execute_send_dm, execute_send_shout,
+    format_in_flight_interrupt_warning,
 };
+use super::pobox_door::{ApprovalAction, commit_approval, pending_approvals_from_snapshot};
 use super::config::{
     Vt100ClipboardMode, Vt100Config, Vt100DefaultPanel, Vt100DefaultTab, Vt100ThemePreset,
     Vt100TimeFormat, Vt100Timezone,
@@ -1212,7 +1213,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     );
     if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
         assert!(
-            input.text.is_empty(),
+            input.is_empty(),
             "Repeat must be blocked in confirm modal"
         );
     }
@@ -1438,7 +1439,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
     }
     assert_eq!(input.insert_char('b'), ModalInputInsert::SaturatedFirst);
     assert_eq!(input.insert_char('c'), ModalInputInsert::SaturatedRepeat);
-    assert_eq!(input.text.len(), MAX_INPUT_BYTES);
+    assert_eq!(input.len(), MAX_INPUT_BYTES);
 
     // 2. Bracketed paste is STRICTLY BLOCKED inside confirmation modals!
     let mut state = sample_populated_state();
@@ -1459,7 +1460,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
     );
     handle_paste_event(&mut state, "KICK");
     if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
-        assert!(input.text.is_empty());
+        assert!(input.is_empty());
     }
     assert!(
         state
@@ -1491,7 +1492,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         ""
     );
 
@@ -1504,7 +1505,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         ""
     );
 
@@ -1518,7 +1519,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         ""
     );
 
@@ -1530,7 +1531,7 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
             .unwrap()
             .active_input_mut()
             .unwrap()
-            .text,
+            .as_str(),
         "hello world\\u{200b}"
     );
 }
@@ -1999,7 +2000,7 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
             mode: ComposeMode::Direct,
             ref recipient,
             ..
-        }) if recipient.text == "bob"
+        }) if recipient.as_str() == "bob"
     ));
     let _ = handle_key_event_at(
         &mut state,
@@ -2064,7 +2065,7 @@ fn new_share_modal_gates_on_local_is_host_and_previews_double_hyphen_fqdn() {
             .any(|l| l.text.contains("not an active host server"))
     );
 
-    // Local host opens 3-field NewShare modal with live `https://<slug>--<pen>.<apex>` preview.
+    // Local host opens 2-field NewShare modal with live `https://<slug>--<pen>.<apex>` preview.
     let mut host = sample_populated_state();
     let _ = press(&mut host, KeyCode::Char('n'), now);
     assert!(matches!(
@@ -2082,15 +2083,12 @@ fn new_share_modal_gates_on_local_is_host_and_previews_double_hyphen_fqdn() {
     );
     let _ = press(&mut host, KeyCode::Tab, now);
     type_str(&mut host, "http://127.0.0.1:9000", now);
-    let _ = press(&mut host, KeyCode::Tab, now);
-    type_str(&mut host, "Team Docs", now);
     assert_eq!(
         press(&mut host, KeyCode::Enter, now),
         KeyAction::PublishShare {
             pen_slug: "homepen".to_owned(),
             slug: "docs".to_owned(),
             target: "http://127.0.0.1:9000".to_owned(),
-            display_name: Some("Team Docs".to_owned()),
         }
     );
 
@@ -2635,13 +2633,17 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     assert_ne!(owner_col_knock_id, owner_col.device_pubkey.to_hex());
 
     // 4. Approve personal (`dave`) via typed executor (immediately clears pending row on Ok!).
-    let dave_rep = execute_commit_join_approval(
+    let dave_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        active_door.window_id_hex.clone(),
-        dave_knock_id.clone(),
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: active_door.window_id_hex.clone(),
+            knock_id: dave_knock_id.clone(),
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+            no_auto_renew: false,
+        },
         None,
     )
     .await;
@@ -2660,13 +2662,17 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
 
     // 5. Approve desktop host (`bob`) directly -> AddDevice(is_host=true) + IssueCertGrant.
-    let bob_rep = execute_commit_join_approval(
+    let bob_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        active_door.window_id_hex.clone(),
-        bob_knock_id,
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: active_door.window_id_hex.clone(),
+            knock_id: bob_knock_id,
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+            no_auto_renew: false,
+        },
         None,
     )
     .await;
@@ -2678,13 +2684,17 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     ));
 
     // 6. Approve owner-handle collision (`owner`) with `confirm_owner_handle = true` -> host forced OFF!
-    let col_rep = execute_commit_join_approval(
+    let col_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        active_door.window_id_hex.clone(),
-        owner_col_knock_id,
-        false,
-        true,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: active_door.window_id_hex.clone(),
+            knock_id: owner_col_knock_id,
+            client_only: false,
+            confirm_owner_handle: true,
+            confirm_restore_handle: None,
+            no_auto_renew: false,
+        },
         None,
     )
     .await;
@@ -2787,12 +2797,16 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     assert_ne!(phone_knock_id, phone.device_pubkey.to_hex());
 
     // 4. Alice forwards SAS-verified AddOwnDevice to pen owner -> closes door & sends owner envelope!
-    let fwd_rep = execute_commit_add_own_forward(
+    let fwd_rep = execute_approval_action(
         member_ctx,
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        phone_knock_id,
-        false,
+        ApprovalAction::AddOwnForward {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: phone_knock_id,
+            client_only: false,
+            no_auto_renew: false,
+        },
+        None,
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
@@ -2824,8 +2838,17 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     };
 
     // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + 90d CertGrant & acks owner envelope!
-    let appr_rep =
-        execute_commit_owner_device_add(owner_ctx, "farm".to_owned(), msg_id_hex, false).await;
+    let appr_rep = execute_approval_action(
+        owner_ctx,
+        ApprovalAction::OwnerDeviceAdd {
+            pen_slug: "farm".to_owned(),
+            msg_id_hex,
+            client_only: false,
+            no_auto_renew: false,
+        },
+        None,
+    )
+    .await;
     assert!(
         appr_rep
             .logs
@@ -3659,17 +3682,17 @@ fn p1_3_modal_cursor_lands_on_prompt_row_after_wrapping_and_stays_in_bounds() {
                 pen_slug: "homepen".to_owned(),
                 door_id_hex: "01".repeat(16),
                 knock_id: "02".repeat(16),
-                handle: "dave".to_owned(),
-                device_name: "production-server-node".to_owned(),
+                handle: "carol".to_owned(),
+                device_name: "returning-laptop-node".to_owned(),
                 fingerprint: "1122-3344-5566-7788".to_owned(),
                 client_only: false,
-                required_token: "SERVER".to_owned(),
-                restore_member_id: None,
+                required_token: "carol".to_owned(),
+                restore_member_id: Some("cc".repeat(16)),
                 from_live_door: true,
-                input: ModalInput::new("SER"),
+                input: ModalInput::new("car"),
                 error: None,
             },
-            "Type exact SERVER + Enter: SER",
+            "Type exact carol + Enter: car",
         ),
         (
             ModalState::ApproveEscalation {
@@ -3846,7 +3869,6 @@ fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_
                 active_field: NewShareField::Slug,
                 slug: ModalInput::new("docs"),
                 target: ModalInput::new("http://127.0.0.1:9000"),
-                display_name: ModalInput::default(),
                 error: None,
             },
             ModalState::ComposeMessage {
@@ -4292,14 +4314,14 @@ fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
             pen_slug: "homepen".to_owned(),
             door_id_hex: "01".repeat(16),
             knock_id: "aa".to_owned(),
-            handle: "dave".to_owned(),
+            handle: "alice".to_owned(),
             device_name: "srv-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             client_only: false,
-            required_token: "SERVER".to_owned(),
+            required_token: "OWNER-HANDLE".to_owned(),
             restore_member_id: None,
             from_live_door: true,
-            input: ModalInput::new("SER"),
+            input: ModalInput::new("OWN"),
             error: None,
         },
         t0,
@@ -4318,14 +4340,14 @@ fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
             pen_slug: "homepen".to_owned(),
             door_id_hex: "01".repeat(16),
             knock_id: "aa".to_owned(),
-            handle: "dave".to_owned(),
+            handle: "alice".to_owned(),
             device_name: "srv-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             client_only: false,
-            required_token: "SERVER".to_owned(),
+            required_token: "OWNER-HANDLE".to_owned(),
             restore_member_id: None,
             from_live_door: false,
-            input: ModalInput::new("SER"),
+            input: ModalInput::new("OWN"),
             error: None,
         },
         t0,
@@ -4385,11 +4407,11 @@ fn standalone_door_decline_emits_decline_door_drop_action() {
             pen_slug: "homepen".to_owned(),
             door_id_hex: door_hex.clone(),
             knock_id: "kk-2".to_owned(),
-            handle: "dave".to_owned(),
+            handle: "alice".to_owned(),
             device_name: "dave-srv".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             client_only: false,
-            required_token: "SERVER".to_owned(),
+            required_token: "OWNER-HANDLE".to_owned(),
             restore_member_id: None,
             from_live_door: false,
             input: ModalInput::new("n"),
@@ -4438,7 +4460,6 @@ async fn vt100_pobox_open_rejects_out_of_range_max_drops_fail_closed() {
 
 #[tokio::test]
 async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_drop() {
-    use super::commands::execute_decline_door_drop;
     use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
 
     let fx = setup_pobox_tui_fixture("streaming-decline").await;
@@ -4567,13 +4588,17 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         .expect("expected carol JoinDrop");
     assert_ne!(carol_knock_id, carol.device_pubkey.to_hex());
 
-    let carol_rep = execute_commit_join_approval(
+    let carol_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        door_hex.clone(),
-        carol_knock_id,
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: carol_knock_id,
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+            no_auto_renew: false,
+        },
         None,
     )
     .await;
@@ -4617,11 +4642,14 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         ))
     };
     assert_ne!(dave_knock_id, dave.device_pubkey.to_hex());
-    let dec_rep = execute_decline_door_drop(
+    let dec_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        door_hex.clone(),
-        dave_knock_id.clone(),
+        ApprovalAction::DeclineDrop {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: dave_knock_id.clone(),
+        },
+        None,
     )
     .await;
     assert_eq!(
@@ -6292,9 +6320,9 @@ fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_t
     }) = state.modal
     {
         assert!(
-            input.text.is_empty(),
+            input.is_empty(),
             "burst guard must wipe pasted input: {:?}",
-            input.text
+            input.as_str()
         );
         assert!(
             error
@@ -6335,7 +6363,7 @@ fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_t
     assert!(state.modal.is_some());
     if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
         assert!(
-            input.text.is_empty(),
+            input.is_empty(),
             "multi-char rapid paste must wipe confirmation input"
         );
     }
@@ -7359,9 +7387,9 @@ fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u
         KeyAction::LockOwnerVaults
     );
 
-    // 5. SecretModalInput rejects multi-line / control-char paste and oversized paste,
+    // 5. Masked ModalInput rejects multi-line / control-char paste and oversized paste,
     //    advances activity_tick on paste, and resets on clear.
-    let mut secret_in = crate::state::SecretModalInput::default();
+    let mut secret_in = ModalInput::masked();
     assert!(secret_in.is_empty());
     assert_eq!(secret_in.activity_tick(), 0);
     assert!(secret_in.paste("line1\nline2").is_err());
@@ -7678,7 +7706,6 @@ fn vt100_open_door_config_owner_toggles_friend_vs_own_device_and_renders_live_hi
 
 #[tokio::test]
 async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standalone() {
-    use super::commands::execute_commit_add_own_forward;
     use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
 
     let fx = setup_pobox_tui_fixture("owner-own-device-vt100").await;
@@ -7778,7 +7805,7 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
     )
     .await
     .unwrap();
-    let pending = inspected.into_pen_pending_approvals(crate::ops::unix_now_secs());
+    let pending = pending_approvals_from_snapshot(inspected, crate::ops::unix_now_secs());
     let (door_id_hex, knock_id) = match pending.items.as_slice() {
         [
             PendingRequestItem::AddOwnDrop {
@@ -7798,8 +7825,18 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
         other => panic!("expected sole AddOwnDrop for owner-mini, got {other:?}"),
     };
 
-    let report =
-        execute_commit_add_own_forward(ctx, "farm".to_owned(), door_id_hex, knock_id, false).await;
+    let report = execute_approval_action(
+        ctx,
+        ApprovalAction::AddOwnForward {
+            pen_slug: "farm".to_owned(),
+            door_id_hex,
+            knock_id,
+            client_only: false,
+            no_auto_renew: false,
+        },
+        None,
+    )
+    .await;
     assert!(
         report.logs.iter().any(|(_, line)| line
             .contains("Approved own device 'owner-mini' for '@owner' in 'farm' (desktop hosting enabled")),
@@ -7834,12 +7871,8 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
 #[tokio::test]
 async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_never_auto_backfills()
 {
-    use super::commands::{
-        ModalConfirmDecision, evaluate_modal_confirmation, execute_commit_own_device_backfill,
-    };
-    use super::pobox_door::{
-        PoboxDoorController, commit_pobox_add_own_backfill, inspect_pen_pending_approvals,
-    };
+    use super::commands::{ModalConfirmDecision, evaluate_modal_confirmation};
+    use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
     use hogman_dag::{
         AddDeviceOp, CanonicalCbor, LogOp, MEMBER_ID_LEN, PROTOCOL_VERSION, SigAlg,
         SignedDirectorySnapshot, UnsignedLogEntry, wrap_gmk,
@@ -8008,7 +8041,7 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
             .contains_key(&knocked.device_pubkey),
         "inspect_pen_pending_approvals(auto_handle_recovery=true) MUST NOT auto-backfill without SAS"
     );
-    let pending = inspected.into_pen_pending_approvals(crate::ops::unix_now_secs());
+    let pending = pending_approvals_from_snapshot(inspected, crate::ops::unix_now_secs());
     let (door_id_hex, knock_id, sas_code, fp) = match pending.items.as_slice() {
         [
             PendingRequestItem::AddOwnBackfill {
@@ -8078,17 +8111,19 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
     );
 
     // 3. Direct commit with wrong SAS MUST fail closed without modifying directory.
-    let bad_err = commit_pobox_add_own_backfill(
+    let bad_err = commit_approval(
         &fx.state_dir,
         true,
-        "farm",
-        &door_id_hex,
-        &knock_id,
-        wrong_sas,
         &unlock_cache,
+        ApprovalAction::AddOwnBackfill {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: door_id_hex.clone(),
+            knock_id: knock_id.clone(),
+            typed_sas: wrong_sas.to_owned(),
+        },
     )
     .await
-    .expect_err("commit_pobox_add_own_backfill with wrong SAS must fail closed");
+    .expect_err("commit_approval(AddOwnBackfill) with wrong SAS must fail closed");
     assert!(bad_err.to_string().contains("verification code mismatch"));
     store.reload().unwrap();
     assert!(
@@ -8102,16 +8137,17 @@ async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_ne
             .contains_key(&knocked.device_pubkey)
     );
 
-    // 4. Commit via execute_commit_own_device_backfill with exact matching SAS MUST succeed,
+    // 4. Commit via execute_approval_action(AddOwnBackfill) with exact matching SAS MUST succeed,
     //    inherit Phase-B mid_owner, preserve retired_handles, and ack the drop!
-    let report = execute_commit_own_device_backfill(
+    let report = execute_approval_action(
         ctx,
-        "farm".to_owned(),
-        door_id_hex,
-        knock_id,
-        "owner".to_owned(),
-        "owner-backfill-box".to_owned(),
-        sas_code,
+        ApprovalAction::AddOwnBackfill {
+            pen_slug: "farm".to_owned(),
+            door_id_hex,
+            knock_id,
+            typed_sas: sas_code,
+        },
+        Some(("owner".to_owned(), "owner-backfill-box".to_owned())),
     )
     .await;
     assert!(
@@ -8222,7 +8258,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
     // Confirmation hardening: bracketed paste, Repeat, `y`, lowercase `kick`, and <500ms debounce ALL rejected!
     handle_paste_event(&mut state, "KICK");
     if let Some(ModalState::KickMember { ref input, .. }) = state.modal {
-        assert!(input.text.is_empty(), "paste must be blocked in KickMember");
+        assert!(input.is_empty(), "paste must be blocked in KickMember");
     }
     let _ = handle_key_event_at(
         &mut state,
@@ -8232,7 +8268,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         t_ready,
     );
     if let Some(ModalState::KickMember { ref input, .. }) = state.modal {
-        assert!(input.text.is_empty(), "Repeat must be blocked in KickMember");
+        assert!(input.is_empty(), "Repeat must be blocked in KickMember");
     }
     assert!(matches!(
         evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "y"),
@@ -8351,12 +8387,16 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         [PendingRequestItem::AddOwnDrop { knock_id, .. }] => knock_id.clone(),
         other => panic!("expected AddOwnDrop, got {other:?}"),
     };
-    let _ = execute_commit_add_own_forward(
+    let _ = execute_approval_action(
         member_ctx,
-        "farm".to_owned(),
-        opened.window_id_hex,
-        phone_knock_id,
-        false,
+        ApprovalAction::AddOwnForward {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex,
+            knock_id: phone_knock_id,
+            client_only: false,
+            no_auto_renew: false,
+        },
+        None,
     )
     .await;
     let owner_inspect =
@@ -8366,9 +8406,17 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         [PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. }] => msg_id_hex.clone(),
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
-    let _ =
-        execute_commit_owner_device_add(owner_ctx.clone(), "farm".to_owned(), msg_id_hex, false)
-            .await;
+    let _ = execute_approval_action(
+        owner_ctx.clone(),
+        ApprovalAction::OwnerDeviceAdd {
+            pen_slug: "farm".to_owned(),
+            msg_id_hex,
+            client_only: false,
+            no_auto_renew: false,
+        },
+        None,
+    )
+    .await;
     let alice_pk2 = phone.device_pubkey;
 
     // 1. Stale `execute_kick_member` (1 expected pk when alice now has 2 active devices) MUST abort TOCTOU!
@@ -8477,13 +8525,17 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         config: crate::client_config::HogmanConfig::default(),
         owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
     };
-    let _ = execute_commit_join_approval(
+    let _ = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        c1_knock_id,
-        false,
-        false,
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: c1_knock_id,
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: None,
+            no_auto_renew: false,
+        },
         None,
     )
     .await;
@@ -8768,14 +8820,18 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         .find(|d| d.drop.knock.pk_device == carol3.device_pubkey)
         .unwrap();
     assert_eq!(c3.pending_restore_member_id, None);
-    let cancel_rep = execute_commit_join_approval(
+    let cancel_rep = execute_approval_action(
         ctx.clone(),
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        c3.knock_id.clone(),
-        false,
-        false,
-        Some("carol".to_owned()),
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: c3.knock_id.clone(),
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: Some("carol".to_owned()),
+            no_auto_renew: false,
+        },
+        None,
     )
     .await;
     assert!(
@@ -8805,14 +8861,18 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
         })
         .unwrap();
     }
-    let exp_rep = execute_commit_join_approval(
+    let exp_rep = execute_approval_action(
         ctx,
-        "farm".to_owned(),
-        opened.window_id_hex.clone(),
-        c3.knock_id.clone(),
-        false,
-        false,
-        Some("carol".to_owned()),
+        ApprovalAction::JoinApproval {
+            pen_slug: "farm".to_owned(),
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: c3.knock_id.clone(),
+            client_only: false,
+            confirm_owner_handle: false,
+            confirm_restore_handle: Some("carol".to_owned()),
+            no_auto_renew: false,
+        },
+        None,
     )
     .await;
     assert!(

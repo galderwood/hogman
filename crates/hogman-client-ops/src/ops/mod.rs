@@ -1,6 +1,7 @@
 //! Reusable Hogman V2 pen, membership, directory, sync, and host share
 //! operations shared between the `hogman` CLI, `DaemonRuntime`, and `hogman vt100`.
 
+mod admin_workflows;
 mod cert_grants;
 mod cert_status;
 mod directory;
@@ -37,6 +38,13 @@ use crate::state::{
     validate_control_plane_url,
 };
 
+pub use admin_workflows::{
+    OwnerVaultUnlockError, PenInboxSyncOutcome, PublishShareForPenOutcome, SendDmForPenOutcome,
+    SendShoutForPenOutcome, check_authority_state_mutable, check_pen_record_mutable,
+    kick_device_for_pen, kick_member_for_pen, publish_share_for_pen, remove_share_for_pen,
+    send_dm_for_pen, send_shout_for_pen, sync_pen_inbox, sync_pen_inbox_envelopes,
+    unlock_owner_vault_into_cache,
+};
 pub use cert_grants::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, IssueCertGrantOutcome, IssueGrantTargetPreview,
     RenewCertGrantsOutcome, RenewedCertGrantItem, RevokeCertGrantOutcome, issue_cert_grant,

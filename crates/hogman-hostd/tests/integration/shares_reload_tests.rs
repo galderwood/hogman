@@ -840,3 +840,120 @@ async fn l1_update_pen_admission_reloads_binding_and_voucher_atomically_and_reje
     run_task.await.unwrap().unwrap();
     host_ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn i181_hostd_serves_lossless_v0214_shares_json_and_preserves_v1_backup_on_v2_save() {
+    let tmp = TempTestDir::new("v0214-upgrade");
+    let state_dir = tmp.0.join("hostd-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let shares_path = state_dir.join("shares.json");
+    let folder_dir = tmp.0.join("v0214-docs");
+    fs::create_dir_all(&folder_dir).unwrap();
+    fs::write(folder_dir.join("hello.txt"), b"from-v0214-folder").unwrap();
+
+    let (up_addr, up_cancel) = spawn_static_http_upstream("from-v0214-web").await;
+    let fqdn_web = "app--mypen.pens.example";
+    let fqdn_folder = "docs--mypen.pens.example";
+    let folder_json = serde_json::to_string(&folder_dir).unwrap();
+
+    // Real v0.2.14-shaped shares.json fixture on disk (version 1 with exact v0.2.14 fields).
+    let v0214_shares_json = format!(
+        r#"{{
+  "version": 1,
+  "pen_slug": "mypen",
+  "shares": [
+    {{
+      "slug": "app",
+      "fqdn": "{fqdn_web}",
+      "kind": "web",
+      "upstream_url": "http://{up_addr}",
+      "allow_directory_listing": false,
+      "download_only": false,
+      "identity_headers": {{
+        "enabled": false
+      }},
+      "set_cookie_guard": "strip"
+    }},
+    {{
+      "slug": "docs",
+      "fqdn": "{fqdn_folder}",
+      "kind": "folder",
+      "root_dir": {folder_json},
+      "allow_directory_listing": true,
+      "download_only": false,
+      "identity_headers": {{
+        "enabled": false
+      }},
+      "set_cookie_guard": "strip"
+    }}
+  ]
+}}"#
+    );
+    write_strict_owner_file(
+        &shares_path,
+        v0214_shares_json.as_bytes(),
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+
+    let (group_id, owner_sk, host_sk, state) = make_test_pen();
+    let host_pk = host_sk.public_key();
+    let ca = TestCa::new();
+    let resolver = ShareCertResolver::new();
+    resolver.insert_cert(fqdn_web, ca.issue_single_san(fqdn_web));
+    resolver.insert_cert(fqdn_folder, ca.issue_single_san(fqdn_folder));
+
+    // 1. Embedded HostdServer starts directly from the v0.2.14 shares.json without crashing
+    //    and serves BOTH the upgraded web share and folder share cleanly!
+    let cfg = make_hostd_config(group_id, &owner_sk, &state, Some(shares_path.clone()));
+    let (hostd, host_ep) = start_embedded_for_test(cfg, &host_sk, state, resolver).await;
+    assert_eq!(hostd.active_shares().len(), 2);
+
+    let (web_status, web_body) = send_https_get(&hostd, &ca, host_pk, fqdn_web, "/").await;
+    assert_eq!(web_status, StatusCode::OK);
+    assert_eq!(web_body, "from-v0214-web");
+
+    let (folder_status, folder_body) =
+        send_https_get(&hostd, &ca, host_pk, fqdn_folder, "/hello.txt").await;
+    assert_eq!(folder_status, StatusCode::OK);
+    assert_eq!(folder_body, "from-v0214-folder");
+
+    // 2. Persisting upgraded v2 preserves 0600 `shares.json.v1.bak` with exact original v1 bytes,
+    //    writes `version: 2`, and live `reload_shares()` continues serving both shares cleanly.
+    let upgraded = LocalSharesFile::load_from_file(&shares_path).unwrap();
+    upgraded.save_to_file(&shares_path).unwrap();
+
+    let backup_path = hogman_hostd::config::legacy_v1_backup_path(&shares_path).unwrap();
+    assert!(backup_path.exists(), "shares.json.v1.bak must be preserved");
+    assert_eq!(fs::read_to_string(&backup_path).unwrap(), v0214_shares_json);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bak_mode = fs::symlink_metadata(&backup_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(bak_mode, 0o600);
+    }
+
+    let reloaded_count = hostd.reload_shares().await.unwrap();
+    assert_eq!(reloaded_count, 2);
+
+    let (web_status2, web_body2) = send_https_get(&hostd, &ca, host_pk, fqdn_web, "/").await;
+    assert_eq!(web_status2, StatusCode::OK);
+    assert_eq!(web_body2, "from-v0214-web");
+
+    let (folder_status2, folder_body2) =
+        send_https_get(&hostd, &ca, host_pk, fqdn_folder, "/hello.txt").await;
+    assert_eq!(folder_status2, StatusCode::OK);
+    assert_eq!(folder_body2, "from-v0214-folder");
+
+    up_cancel.cancel();
+    host_ep.shutdown().await;
+}

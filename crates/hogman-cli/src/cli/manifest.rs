@@ -108,12 +108,19 @@ pub(super) async fn run_apply(ctx: &CliContext, args: ApplyArgs) -> anyhow::Resu
     }
 
     if report.has_failure() {
-        let failed: Vec<String> = report
-            .outcomes
+        let mut failed: Vec<String> = report
+            .service_outcomes
             .iter()
-            .filter(|o| o.status == crate::manifest::ApplyPenStatus::Failed)
-            .map(|o| format!("{}: {}", o.pen_slug, o.message))
+            .filter(|o| o.status == crate::manifest::ApplyServiceStatus::Failed)
+            .map(|o| format!("service {}: {}", o.name, o.message))
             .collect();
+        failed.extend(
+            report
+                .outcomes
+                .iter()
+                .filter(|o| o.status == crate::manifest::ApplyPenStatus::Failed)
+                .map(|o| format!("{}: {}", o.pen_slug, o.message)),
+        );
         bail!("apply failed for {}", failed.join("; "));
     }
     Ok(())

@@ -301,6 +301,9 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         state_dir: state_dir.clone(),
         service_dir_override: Some(agents_dir.clone()),
         uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
 
     // Install daemon.
@@ -438,6 +441,9 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         state_dir: state_dir.clone(),
         service_dir_override: Some(unit_dir.clone()),
         uid: Some(1000),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
     let no_systemd = MockRunner::with_outputs(vec![MockRunner::err(
         1,
@@ -518,14 +524,24 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         assert_eq!(mode, 0o644, "systemd unit must be 0644");
     }
 
-    // Daemon unit can be inspected and uninstalled cleanly.
+    // Daemon unit can be inspected and uninstalled cleanly (real systemd 255 D-Bus order:
+    // MainPID first, without `--value`).
     let status_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
-        MockRunner::ok("active\nenabled\n7777\n"),
+        MockRunner::ok("MainPID=7777\nActiveState=active\nUnitFileState=enabled\n"),
     ]);
     let st = service_status(&env_active, &status_runner, ServiceKind::Daemon).unwrap();
     assert!(st.installed && st.running && st.enabled);
     assert_eq!(st.pid, Some(7777));
+    assert!(
+        status_runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, args)| !args.iter().any(|a| a == "--value")),
+        "systemctl show must not pass --value (D-Bus order ignores --property order)"
+    );
 
     let un_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
@@ -580,6 +596,9 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
         state_dir: tmp.join("state"),
         service_dir_override: None,
         uid: None,
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
 
     let runner = MockRunner::with_outputs(vec![MockRunner::ok(""), MockRunner::ok("")]);
@@ -652,6 +671,9 @@ fn b6_systemd_uninstall_unlinks_wants_symlink_and_warns_when_systemctl_fails_or_
         state_dir: tmp.join("state"),
         service_dir_override: Some(unit_dir.clone()),
         uid: Some(1000),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
 
     // Case 1: User systemd bus unreachable -> uninstall STILL unlinks wants symlink & unit file,
@@ -1003,6 +1025,9 @@ fn systemd_status_propagates_timeout_instead_of_reporting_unavailable() {
         state_dir: tmp.join("state"),
         service_dir_override: Some(unit_dir),
         uid: Some(1000),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
     let timeout_runner = MockRunner::with_outputs(vec![Err(io::Error::new(
         io::ErrorKind::TimedOut,
@@ -1030,6 +1055,9 @@ fn rx07_windows_daemon_uninstall_is_locale_independent() {
         state_dir: tmp.join("state"),
         service_dir_override: None,
         uid: None,
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
     };
 
     // 1. RX-07: Non-English `/Delete` error where subsequent `/Query` exits non-zero (absent) ->
@@ -1070,6 +1098,1133 @@ fn rx07_windows_daemon_uninstall_is_locale_independent() {
         err.to_string().contains("schtasks.exe /Delete failed"),
         "unexpected error: {err:#}"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ===========================================================================
+// D-129: Declarative OS-Native Addon Services (`[services.<name>]`) Tests
+// ===========================================================================
+
+fn decode_utf16le_with_bom(bytes: &[u8]) -> String {
+    assert!(
+        bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE,
+        "expected UTF-16LE BOM 0xFF 0xFE, got prefix {:?}",
+        &bytes[..bytes.len().min(4)]
+    );
+    assert!(
+        (bytes.len() - 2).is_multiple_of(2),
+        "UTF-16LE payload must have even byte count"
+    );
+    let units: Vec<u16> = bytes[2..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units).expect("valid UTF-16LE XML")
+}
+
+#[test]
+fn d129_addon_slug_validation_and_reserved_names() {
+    for valid in ["abc", "auth-bridge", "worker-2", "a0b", "a".repeat(32).as_str()] {
+        validate_addon_service_slug(valid).unwrap_or_else(|e| panic!("expected {valid:?} valid: {e}"));
+    }
+    for invalid in [
+        "",
+        "a",
+        "ab",
+        &"a".repeat(33),
+        "-abc",
+        "abc-",
+        "foo--bar",
+        "Auth-Bridge",
+        "auth_bridge",
+        "../evil",
+        "foo/bar",
+        "daemon",
+        "dev-daemon",
+        "all",
+        "svc\nname",
+    ] {
+        assert!(
+            validate_addon_service_slug(invalid).is_err(),
+            "expected {invalid:?} rejected"
+        );
+    }
+}
+
+#[test]
+fn d129_addon_refuses_root_euid_zero_and_sudo_uid_but_allows_normal_user() {
+    let tmp = make_temp_dir("d129-root");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let addon_bin = create_test_binary(&bin_dir, "addon", 0o755);
+    let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
+    let spec = ManagedAddonServiceSpec {
+        exec: vec![addon_bin.display().to_string()],
+        cwd: None,
+    };
+
+    // 1. Refuse euid == 0 on Unix platforms (Launchd & Systemd).
+    for platform in [ServicePlatform::Launchd, ServicePlatform::Systemd] {
+        let root_env = ServiceEnv {
+            platform,
+            home_dir: Some(tmp.clone()),
+            xdg_config_home: None,
+            xdg_runtime_dir: Some(tmp.join("run")),
+            state_dir: tmp.join("state"),
+            service_dir_override: Some(tmp.join("units")),
+            uid: Some(0),
+            sudo_uid: None,
+            windows_user_sid: None,
+            hogman_bin: Some(hogman_bin.clone()),
+        };
+        let err = install_addon_service(&root_env, &MockRunner::default(), "auth-bridge", &spec)
+            .expect_err("euid == 0 must be refused for install");
+        assert!(err.to_string().contains("root") || err.to_string().contains("euid == 0"), "{err}");
+        assert!(addon_service_status(&root_env, &MockRunner::default(), "auth-bridge").is_err());
+        assert!(start_addon_service(&root_env, &MockRunner::default(), "auth-bridge").is_err());
+        assert!(stop_addon_service(&root_env, &MockRunner::default(), "auth-bridge").is_err());
+        assert!(restart_addon_service(&root_env, &MockRunner::default(), "auth-bridge").is_err());
+        assert!(uninstall_addon_service(&root_env, &MockRunner::default(), "auth-bridge").is_err());
+
+        // 2. Refuse non-empty SUDO_UID even when uid != 0.
+        let sudo_env = ServiceEnv {
+            uid: Some(501),
+            sudo_uid: Some("501".to_owned()),
+            ..root_env
+        };
+        let sudo_err =
+            install_addon_service(&sudo_env, &MockRunner::default(), "auth-bridge", &spec)
+                .expect_err("SUDO_UID must be refused");
+        assert!(sudo_err.to_string().contains("SUDO_UID"), "{sudo_err}");
+        assert!(uninstall_addon_service(&sudo_env, &MockRunner::default(), "auth-bridge").is_err());
+    }
+
+    // 3. Normal user invoking a root-owned system binary remains allowed (#4401).
+    #[cfg(unix)]
+    if Path::new("/bin/sh").exists() {
+        let root_bin_spec = ManagedAddonServiceSpec {
+            exec: vec!["/bin/sh".to_owned(), "-c".to_owned(), "true".to_owned()],
+            cwd: None,
+        };
+        let verified = verify_addon_service_spec("sys-tool", &root_bin_spec)
+            .expect("normal user invoking root-owned system binary must pass");
+        assert!(Path::new(&verified.exec[0]).is_absolute());
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn d129_addon_exec_canonicalization_and_cwd_security_hardening() {
+    let tmp = make_temp_dir("d129-hardening");
+    let bin_dir = tmp.join("bin");
+    let work_dir = tmp.join("work");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&tmp).unwrap();
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&bin_dir).unwrap();
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&work_dir).unwrap();
+    }
+
+    let real_bin = create_test_binary(&bin_dir, "real-addon", 0o755);
+    let canon_real_bin = strip_windows_verbatim_prefix(&std::fs::canonicalize(&real_bin).unwrap());
+    let canon_work_dir = strip_windows_verbatim_prefix(&std::fs::canonicalize(&work_dir).unwrap());
+
+    // Valid real binary + real cwd succeeds and returns canonicalized paths.
+    let ok = verify_addon_service_spec(
+        "bridge",
+        &ManagedAddonServiceSpec {
+            exec: vec![real_bin.display().to_string(), "--serve".to_owned()],
+            cwd: Some(work_dir.display().to_string()),
+        },
+    )
+    .expect("valid addon spec must pass");
+    assert_eq!(ok.exec[0], canon_real_bin.display().to_string());
+    assert_eq!(ok.cwd.as_deref(), Some(canon_work_dir.to_str().unwrap()));
+
+    // Empty exec and > 64 args rejected.
+    assert!(
+        verify_addon_service_spec(
+            "bridge",
+            &ManagedAddonServiceSpec {
+                exec: vec![],
+                cwd: None,
+            }
+        )
+        .is_err()
+    );
+    let mut too_many = vec![real_bin.display().to_string()];
+    too_many.extend((0..MAX_ADDON_EXEC_ARGS).map(|i| format!("arg-{i}")));
+    assert!(
+        verify_addon_service_spec(
+            "bridge",
+            &ManagedAddonServiceSpec {
+                exec: too_many,
+                cwd: None,
+            }
+        )
+        .is_err()
+    );
+
+    // NUL and ASCII control chars rejected in exec[i] and cwd.
+    for bad in ["arg\0nul", "arg\nline", "arg\rret", "arg\x1fctl", "arg\x7fdel"] {
+        assert!(
+            verify_addon_service_spec(
+                "bridge",
+                &ManagedAddonServiceSpec {
+                    exec: vec![real_bin.display().to_string(), bad.to_owned()],
+                    cwd: None,
+                }
+            )
+            .is_err(),
+            "control char in exec arg {bad:?} must be rejected"
+        );
+        assert!(
+            verify_addon_service_spec(
+                "bridge",
+                &ManagedAddonServiceSpec {
+                    exec: vec![real_bin.display().to_string()],
+                    cwd: Some(format!("{}/{bad}", work_dir.display())),
+                }
+            )
+            .is_err(),
+            "control char in cwd {bad:?} must be rejected"
+        );
+    }
+
+    // Missing cwd, relative cwd, and regular-file cwd rejected.
+    assert!(verify_addon_cwd(&tmp.join("does-not-exist")).is_err());
+    assert!(verify_addon_cwd(Path::new("relative/dir")).is_err());
+    assert!(verify_addon_cwd(&real_bin).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Symlinked exec[0] in a safe directory canonicalizes to real target!
+        let bin_link = bin_dir.join("alias-addon");
+        std::os::unix::fs::symlink(&real_bin, &bin_link).unwrap();
+        let sym_ok = verify_addon_service_spec(
+            "bridge",
+            &ManagedAddonServiceSpec {
+                exec: vec![bin_link.display().to_string()],
+                cwd: None,
+            },
+        )
+        .expect("safe symlink exec[0] must canonicalize");
+        assert_eq!(sym_ok.exec[0], canon_real_bin.display().to_string());
+
+        // Writable exec[0] (0775) rejected (#4401).
+        let bad_bin = create_test_binary(&bin_dir, "writable-addon", 0o775);
+        assert!(
+            verify_addon_service_spec(
+                "bridge",
+                &ManagedAddonServiceSpec {
+                    exec: vec![bad_bin.display().to_string()],
+                    cwd: None,
+                }
+            )
+            .is_err()
+        );
+
+        // Symlinked cwd rejected!
+        let cwd_link = tmp.join("cwd-link");
+        std::os::unix::fs::symlink(&work_dir, &cwd_link).unwrap();
+        let sym_cwd_err = verify_addon_cwd(&cwd_link).expect_err("symlinked cwd must fail");
+        assert!(sym_cwd_err.to_string().contains("symlink"), "{sym_cwd_err}");
+
+        // Group-writable (0775) and world-writable (0777) cwd rejected!
+        let gw_cwd = tmp.join("gw-cwd");
+        std::fs::create_dir_all(&gw_cwd).unwrap();
+        std::fs::set_permissions(&gw_cwd, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let gw_err = verify_addon_cwd(&gw_cwd).expect_err("0775 cwd must fail");
+        assert!(gw_err.to_string().contains("writable"), "{gw_err}");
+        let _ = std::fs::set_permissions(&gw_cwd, std::fs::Permissions::from_mode(0o700));
+
+        // Sticky world-writable /tmp itself must be rejected as cwd!
+        if Path::new("/tmp").exists() {
+            assert!(
+                verify_addon_cwd(Path::new("/tmp")).is_err(),
+                "/tmp (1777) must not be accepted as addon cwd"
+            );
+        }
+
+        // Mutation-checked cwd ancestor policy: 0700 passes -> mutate ancestor to 0775 / 0777 fails -> restore 0700 passes!
+        let anc_dir = tmp.join("cwd-anc");
+        let nested_cwd = anc_dir.join("safe-sub");
+        std::fs::create_dir_all(&nested_cwd).unwrap();
+        std::fs::set_permissions(&anc_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&nested_cwd, std::fs::Permissions::from_mode(0o700)).unwrap();
+        verify_addon_cwd(&nested_cwd).expect("0700 cwd under 0700 ancestor must pass");
+        std::fs::set_permissions(&anc_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let anc_775_err = verify_addon_cwd(&nested_cwd)
+            .expect_err("0700 cwd under group-writable 0775 ancestor must fail");
+        assert!(anc_775_err.to_string().contains("writable"), "{anc_775_err}");
+        std::fs::set_permissions(&anc_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let anc_777_err = verify_addon_cwd(&nested_cwd)
+            .expect_err("0700 cwd under world-writable 0777 non-sticky ancestor must fail");
+        assert!(anc_777_err.to_string().contains("writable"), "{anc_777_err}");
+        std::fs::set_permissions(&anc_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        verify_addon_cwd(&nested_cwd).expect("restored 0700 ancestor must pass again");
+
+        // Foreign-UID cwd rejected via explicit UID check!
+        let my_uid = crate::peer_uid::current_uid().unwrap();
+        let foreign_uid = if my_uid == 99_999 { 99_998 } else { 99_999 };
+        let uid_err = addon::verify_addon_cwd_for_uid(&work_dir, foreign_uid)
+            .expect_err("foreign-UID cwd must fail");
+        assert!(uid_err.to_string().contains("owned by UID"), "{uid_err}");
+    }
+
+    #[cfg(windows)]
+    {
+        // Grant Everyone:(W) on a test cwd -> verify_addon_cwd MUST fail closed!
+        let bad_cwd = tmp.join("bad-acl-cwd");
+        std::fs::create_dir_all(&bad_cwd).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&bad_cwd)
+            .args(["/grant", "*S-1-1-0:(W)"])
+            .status()
+            .expect("run icacls");
+        assert!(status.success());
+        assert!(
+            verify_addon_cwd(&bad_cwd).is_err(),
+            "world-writable Windows cwd must fail closed"
+        );
+        // Restricting ACL makes it pass!
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&bad_cwd).unwrap();
+        verify_addon_cwd(&bad_cwd).expect("restricted Windows cwd must pass");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn d129_services_ledger_hardening_and_tamper_rejection() {
+    let tmp = make_temp_dir("d129-ledger");
+    let state_dir = tmp.join("state");
+
+    // Absent ledger returns empty v1 ledger.
+    let empty = load_services_ledger_optional(&state_dir).expect("absent ledger is empty");
+    assert_eq!(empty.version, SERVICES_LEDGER_VERSION);
+    assert!(empty.services.is_empty());
+
+    // Round-trip save & load enforces 0600 (Unix) / owner-only DACL (Windows).
+    let mut ledger = ManagedServicesLedger::empty();
+    ledger.services.insert(
+        "auth-bridge".to_owned(),
+        ManagedAddonServiceSpec {
+            exec: vec!["/usr/local/bin/auth-bridge".to_owned(), "--serve".to_owned()],
+            cwd: Some("/srv/auth-bridge".to_owned()),
+        },
+    );
+    save_services_ledger(&state_dir, &ledger).expect("save services.json");
+    let ledger_path = services_ledger_path(&state_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&ledger_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "services.json must be mode 0600");
+    }
+    let loaded = load_services_ledger_optional(&state_dir).expect("reload services.json");
+    assert_eq!(loaded, ledger);
+
+    // Tampered unknown field (`unit_path`) MUST fail closed (`deny_unknown_fields`)!
+    let tampered_unit_path = br#"{
+  "version": 1,
+  "services": {
+    "auth-bridge": {
+      "exec": ["/usr/local/bin/auth-bridge"],
+      "unit_path": "/etc/passwd"
+    }
+  }
+}"#;
+    crate::state::atomic_write_private(&ledger_path, tampered_unit_path).unwrap();
+    let err = load_services_ledger_optional(&state_dir).expect_err("unit_path field must fail");
+    assert!(
+        err.to_string().contains("failed parsing") || err.to_string().contains("unknown field"),
+        "{err:#}"
+    );
+
+    // Tampered path-traversal slug (`../evil`) or reserved slug (`daemon`) MUST fail closed!
+    for bad_slug in ["../evil", "daemon", "all", "bad--slug"] {
+        let tampered_slug = format!(
+            r#"{{"version":1,"services":{{"{bad_slug}":{{"exec":["/bin/true"]}}}}}}"#
+        );
+        crate::state::atomic_write_private(&ledger_path, tampered_slug.as_bytes()).unwrap();
+        assert!(
+            load_services_ledger_optional(&state_dir).is_err(),
+            "tampered slug {bad_slug:?} must fail closed"
+        );
+    }
+
+    // Wrong version MUST fail closed!
+    crate::state::atomic_write_private(&ledger_path, br#"{"version":2,"services":{}}"#).unwrap();
+    assert!(load_services_ledger_optional(&state_dir).is_err());
+
+    // > 16 services MUST fail closed!
+    let mut big = ManagedServicesLedger::empty();
+    for i in 0..=MAX_ADDON_SERVICES {
+        big.services.insert(
+            format!("svc-{i:02}"),
+            ManagedAddonServiceSpec {
+                exec: vec!["/bin/true".to_owned()],
+                cwd: None,
+            },
+        );
+    }
+    assert!(save_services_ledger(&state_dir, &big).is_err());
+
+    // > 64 KiB ledger MUST fail closed (`D-56`)!
+    let oversize = vec![b' '; MAX_SERVICES_LEDGER_BYTES + 16];
+    crate::state::atomic_write_private(&ledger_path, &oversize).unwrap();
+    assert!(load_services_ledger_optional(&state_dir).is_err());
+
+    // Symlinked or world-readable services.json MUST fail closed!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        crate::state::atomic_write_private(&ledger_path, br#"{"version":1,"services":{}}"#)
+            .unwrap();
+        std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            load_services_ledger_optional(&state_dir).is_err(),
+            "0644 services.json must fail closed"
+        );
+
+        let decoy = tmp.join("decoy.json");
+        std::fs::write(&decoy, br#"{"version":1,"services":{}}"#).unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&ledger_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &ledger_path).unwrap();
+        assert!(
+            load_services_ledger_optional(&state_dir).is_err(),
+            "symlinked services.json must fail closed"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn d129_launchd_addon_plist_log_truncation_escaping_and_symlink_guards() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = make_temp_dir("d129-launchd-addon");
+    let bin_dir = tmp.join("bin");
+    let work_dir = tmp.join("work dir");
+    let agents_dir = tmp.join("LaunchAgents");
+    let state_dir = tmp.join("state");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let real_addon = create_test_binary(&bin_dir, "auth-bridge", 0o755);
+    let link_addon = bin_dir.join("auth-bridge-link");
+    std::os::unix::fs::symlink(&real_addon, &link_addon).unwrap();
+    let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
+    let canon_addon = std::fs::canonicalize(&real_addon).unwrap();
+    let canon_hogman = std::fs::canonicalize(&hogman_bin).unwrap();
+    let canon_work = std::fs::canonicalize(&work_dir).unwrap();
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: state_dir.clone(),
+        service_dir_override: Some(agents_dir.clone()),
+        uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: Some(hogman_bin.clone()),
+    };
+
+    // Pre-create an oversized (> 10 MiB) log file to verify bounded startup truncation!
+    let logs_dir = state_dir.join("logs");
+    crate::state::ensure_private_dir(&state_dir).unwrap();
+    crate::state::ensure_private_dir(&logs_dir).unwrap();
+    let log_file = logs_dir.join("addon-auth-bridge.log");
+    {
+        let f = std::fs::File::create(&log_file).unwrap();
+        std::fs::set_permissions(&log_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        f.set_len(ADDON_LOG_MAX_BYTES + 4096).unwrap();
+    }
+
+    let spec = ManagedAddonServiceSpec {
+        exec: vec![
+            link_addon.display().to_string(),
+            "--fmt".to_owned(),
+            "%h/$HOME/a&b<c>\"d'e\\f".to_owned(),
+        ],
+        cwd: Some(work_dir.display().to_string()),
+    };
+
+    let runner = MockRunner::with_outputs(vec![
+        MockRunner::err(3, "Could not find service"),
+        MockRunner::ok(""),
+    ]);
+    let outcome = install_addon_service(&env, &runner, "auth-bridge", &spec)
+        .expect("install launchd addon");
+
+    let expected_label = if crate::dev_guard::IS_DEV_CLIENT {
+        "network.hogman.dev.addon.auth-bridge"
+    } else {
+        "network.hogman.addon.auth-bridge"
+    };
+    assert_eq!(launchd::launchd_addon_label("auth-bridge").unwrap(), expected_label);
+    let plist_file = agents_dir.join(format!("{expected_label}.plist"));
+    let expected_log = launchd::addon_log_path(&state_dir, "auth-bridge").unwrap();
+
+    assert!(matches!(
+        outcome,
+        AddonServiceInstallOutcome::Installed {
+            ref name,
+            ref label,
+            started: true,
+            ..
+        } if name == "auth-bridge" && label == expected_label
+    ));
+
+    // Verify oversized log file was truncated to 0 and kept at 0600!
+    let log_meta = std::fs::symlink_metadata(&expected_log).unwrap();
+    assert_eq!(log_meta.len(), 0, "oversized >10 MiB log must be truncated on startup");
+    assert_eq!(log_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::symlink_metadata(&logs_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Inspect rendered plist contents & hardening!
+    let plist_text = std::fs::read_to_string(&plist_file).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&plist_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(plist_text.contains(&format!("<string>{expected_label}</string>")));
+    assert!(plist_text.contains("<key>ProgramArguments</key>"));
+    assert!(!plist_text.contains("<key>Program</key>"));
+    assert!(
+        plist_text.contains(&format!("<string>{}</string>", canon_addon.display())),
+        "must write canonicalized exec[0] into plist:\n{plist_text}"
+    );
+    assert!(
+        plist_text.contains("<string>%h/$HOME/a&amp;b&lt;c&gt;&quot;d&apos;e\\f</string>"),
+        "XML escaping mismatch:\n{plist_text}"
+    );
+    assert!(plist_text.contains(&format!(
+        "<key>WorkingDirectory</key>\n    <string>{}</string>",
+        canon_work.display()
+    )));
+    assert!(plist_text.contains("<key>RunAtLoad</key>\n    <true/>"));
+    assert!(plist_text.contains(
+        "<key>KeepAlive</key>\n    <dict>\n        <key>SuccessfulExit</key>\n        <false/>\n    </dict>"
+    ));
+    assert!(plist_text.contains("<key>ThrottleInterval</key>\n    <integer>5</integer>"));
+    assert!(plist_text.contains("<key>ProcessType</key>\n    <string>Background</string>"));
+    assert!(plist_text.contains("<key>Umask</key>\n    <integer>63</integer>"));
+    assert!(plist_text.contains("<key>EnvironmentVariables</key>"));
+    assert!(plist_text.contains(&format!(
+        "<key>HOGMAN_BIN</key>\n        <string>{}</string>",
+        canon_hogman.display()
+    )));
+    assert!(plist_text.contains(&format!(
+        "<key>HOGMAN_STATE_DIR</key>\n        <string>{}</string>",
+        resolve_clean_absolute_path(&state_dir).unwrap().display()
+    )));
+    assert!(
+        !plist_text.contains("<key>PATH</key>"),
+        "plist must NEVER edit PATH (#6784):\n{plist_text}"
+    );
+    assert!(plist_text.contains(&format!(
+        "<key>StandardOutPath</key>\n    <string>{}</string>",
+        expected_log.display()
+    )));
+    assert!(plist_text.contains(&format!(
+        "<key>StandardErrorPath</key>\n    <string>{}</string>",
+        expected_log.display()
+    )));
+
+    // Status parses running PID + includes macOS log_path.
+    let status_runner = MockRunner::with_outputs(vec![MockRunner::ok(&format!(
+        "gui/501/{expected_label} = {{\n  state = running\n  pid = 8123\n}}\n"
+    ))]);
+    let st = addon_service_status(&env, &status_runner, "auth-bridge").unwrap();
+    assert!(st.installed && st.running && st.enabled);
+    assert_eq!(st.pid, Some(8123));
+    assert_eq!(st.log_path.as_deref(), Some(expected_log.to_str().unwrap()));
+
+    // Refuse symlinked log file!
+    let log_decoy = tmp.join("log-decoy.txt");
+    std::fs::write(&log_decoy, b"keep").unwrap();
+    std::fs::remove_file(&expected_log).unwrap();
+    std::os::unix::fs::symlink(&log_decoy, &expected_log).unwrap();
+    assert!(
+        install_addon_service(&env, &MockRunner::default(), "auth-bridge", &spec).is_err(),
+        "symlinked addon log file must be refused"
+    );
+    assert_eq!(std::fs::read(&log_decoy).unwrap(), b"keep");
+    std::fs::remove_file(&expected_log).unwrap();
+
+    // Refuse symlinked LaunchAgents directory on BOTH install AND uninstall!
+    let target_dir = tmp.join("outside-dir");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let victim_plist = target_dir.join(format!("{expected_label}.plist"));
+    std::fs::write(&victim_plist, b"do-not-delete").unwrap();
+    let sym_agents = tmp.join("LaunchAgents-symlink");
+    std::os::unix::fs::symlink(&target_dir, &sym_agents).unwrap();
+    let sym_env = ServiceEnv {
+        service_dir_override: Some(sym_agents),
+        ..env.clone()
+    };
+    assert!(
+        install_addon_service(&sym_env, &MockRunner::default(), "auth-bridge", &spec).is_err(),
+        "symlinked LaunchAgents dir must be refused on install"
+    );
+    assert!(
+        uninstall_addon_service(&sym_env, &MockRunner::default(), "auth-bridge").is_err(),
+        "symlinked LaunchAgents dir must be refused on uninstall"
+    );
+    assert_eq!(
+        std::fs::read(&victim_plist).unwrap(),
+        b"do-not-delete",
+        "uninstall must NEVER follow symlinked LaunchAgents dir"
+    );
+
+    // Mutation check: group-writable 0775 HOGMAN_BIN MUST fail #4401 check!
+    let bad_hogman_bin = create_test_binary(&bin_dir, "hogman-775", 0o775);
+    let bad_bin_env = ServiceEnv {
+        hogman_bin: Some(bad_hogman_bin),
+        ..env.clone()
+    };
+    assert!(
+        install_addon_service(&bad_bin_env, &MockRunner::default(), "auth-bridge", &spec).is_err(),
+        "group-writable HOGMAN_BIN must fail #4401 check"
+    );
+
+    // Normal uninstall removes regular plist cleanly.
+    let un_runner = MockRunner::with_outputs(vec![MockRunner::ok("")]);
+    let un = uninstall_addon_service(&env, &un_runner, "auth-bridge").unwrap();
+    assert!(un.removed);
+    assert!(!plist_file.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn d129_systemd_addon_unit_escaping_no_private_tmp_symlink_guards_and_lifecycle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = make_temp_dir("d129-systemd-addon");
+    let bin_dir = tmp.join("bin");
+    let work_dir = tmp.join("work %h $HOME dir");
+    let unit_dir = tmp.join("systemd-user");
+    let state_dir = tmp.join("state");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let addon_bin = create_test_binary(&bin_dir, "webhook", 0o755);
+    let addon_link = bin_dir.join("webhook-link");
+    std::os::unix::fs::symlink(&addon_bin, &addon_link).unwrap();
+    let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
+    let canon_addon = std::fs::canonicalize(&addon_bin).unwrap();
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Systemd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: Some(tmp.join("run")),
+        state_dir: state_dir.clone(),
+        service_dir_override: Some(unit_dir.clone()),
+        uid: Some(1000),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: Some(hogman_bin.clone()),
+    };
+
+    let spec = ManagedAddonServiceSpec {
+        exec: vec![
+            addon_link.display().to_string(),
+            "--tpl".to_owned(),
+            "%h/$HOME/say \"hi\" \\end".to_owned(),
+        ],
+        cwd: Some(work_dir.display().to_string()),
+    };
+
+    let runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"), // show-environment
+        MockRunner::ok(""),              // daemon-reload
+        MockRunner::ok(""),              // enable
+        MockRunner::ok(""),              // restart
+    ]);
+    let outcome = install_addon_service(&env, &runner, "webhook", &spec)
+        .expect("install systemd addon");
+    let expected_unit = if crate::dev_guard::IS_DEV_CLIENT {
+        "hogman-dev-addon-webhook.service"
+    } else {
+        "hogman-addon-webhook.service"
+    };
+    assert_eq!(systemd::systemd_addon_unit_name("webhook").unwrap(), expected_unit);
+    assert!(matches!(
+        outcome,
+        AddonServiceInstallOutcome::Installed {
+            ref name,
+            ref label,
+            started: true,
+            ..
+        } if name == "webhook" && label == expected_unit
+    ));
+
+    let unit_file = unit_dir.join(expected_unit);
+    assert_eq!(
+        std::fs::symlink_metadata(&unit_file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let unit_text = std::fs::read_to_string(&unit_file).unwrap();
+    let expected_daemon_unit = systemd_unit_name(ServiceKind::Daemon);
+    assert!(unit_text.contains(&format!("After={expected_daemon_unit}")));
+    assert!(unit_text.contains(&format!("Wants={expected_daemon_unit}")));
+    assert!(unit_text.contains(&format!("ExecStart={}", canon_addon.display())));
+    assert!(
+        unit_text.contains("\"%%h/$$HOME/say \\\"hi\\\" \\\\end\""),
+        "ExecStart escaping mismatch:\n{unit_text}"
+    );
+    let canon_work = std::fs::canonicalize(&work_dir).unwrap();
+    let expected_cwd_line = format!(
+        "WorkingDirectory={}\n",
+        canon_work.display().to_string().replace('%', "%%")
+    );
+    assert!(
+        unit_text.contains(&expected_cwd_line),
+        "WorkingDirectory must be unquoted with only '%' escaped as '%%' (expected {expected_cwd_line:?}):\n{unit_text}"
+    );
+    assert!(
+        !unit_text.contains("WorkingDirectory=\""),
+        "systemd WorkingDirectory= MUST NOT be C-quoted (systemd.exec(5) does not strip quotes):\n{unit_text}"
+    );
+    // Direct unit check on escape_systemd_working_directory + render_systemd_addon_unit:
+    assert_eq!(
+        systemd::escape_systemd_working_directory("WorkingDirectory", "/opt/my app/%h").unwrap(),
+        "/opt/my app/%%h"
+    );
+    assert!(systemd::escape_systemd_working_directory("WorkingDirectory", "/opt/bad\nline").is_err());
+    let rendered_cwd_check = systemd::render_systemd_addon_unit(
+        "webhook",
+        &["/usr/local/bin/webhook".to_owned()],
+        Some("/opt/my app/%h"),
+        "/opt/hogman-state",
+        "/usr/local/bin/hogman",
+    )
+    .unwrap();
+    assert!(
+        rendered_cwd_check.contains("WorkingDirectory=/opt/my app/%%h\n"),
+        "expected unquoted WorkingDirectory=/opt/my app/%%h:\n{rendered_cwd_check}"
+    );
+    assert!(unit_text.contains("Environment=\"HOGMAN_BIN="));
+    assert!(unit_text.contains("Environment=\"HOGMAN_STATE_DIR="));
+    assert!(
+        !unit_text.contains("Environment=\"PATH=") && !unit_text.contains("Environment=PATH="),
+        "systemd unit must NEVER edit PATH:\n{unit_text}"
+    );
+    assert!(unit_text.contains("Restart=on-failure"));
+    assert!(unit_text.contains("RestartSec=5"));
+    assert!(unit_text.contains("UMask=0077"));
+    assert!(unit_text.contains("NoNewPrivileges=yes"));
+    assert!(
+        !unit_text.contains("PrivateTmp="),
+        "addon systemd unit MUST OMIT PrivateTmp=yes:\n{unit_text}"
+    );
+
+    let calls = runner.recorded_calls();
+    assert_eq!(calls[1].1, vec!["--user", "daemon-reload"]);
+    assert_eq!(calls[2].1, vec!["--user", "enable", expected_unit]);
+    assert_eq!(calls[3].1, vec!["--user", "restart", expected_unit]);
+
+    // Refuse symlinked systemd/user dir on install and uninstall!
+    let decoy_dir = tmp.join("systemd-decoy");
+    std::fs::create_dir_all(&decoy_dir).unwrap();
+    let decoy_unit = decoy_dir.join(expected_unit);
+    std::fs::write(&decoy_unit, b"keep-me").unwrap();
+    let sym_dir = tmp.join("systemd-symlink");
+    std::os::unix::fs::symlink(&decoy_dir, &sym_dir).unwrap();
+    let sym_env = ServiceEnv {
+        service_dir_override: Some(sym_dir),
+        ..env.clone()
+    };
+    assert!(install_addon_service(&sym_env, &MockRunner::default(), "webhook", &spec).is_err());
+    assert!(uninstall_addon_service(&sym_env, &MockRunner::default(), "webhook").is_err());
+    assert_eq!(std::fs::read(&decoy_unit).unwrap(), b"keep-me");
+
+    // Status + uninstall lifecycle (real systemd 255 D-Bus order: MainPID first, no `--value`).
+    let status_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"),
+        MockRunner::ok("MainPID=9090\nActiveState=active\nUnitFileState=enabled\n"),
+    ]);
+    let st = addon_service_status(&env, &status_runner, "webhook").unwrap();
+    assert!(st.installed && st.running && st.enabled);
+    assert_eq!(st.pid, Some(9090));
+    assert!(st.log_path.is_none());
+    assert!(
+        status_runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, args)| !args.iter().any(|a| a == "--value")),
+        "systemctl show must not pass --value (D-Bus order ignores --property order)"
+    );
+
+    let un_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"),
+        MockRunner::ok(""),
+        MockRunner::ok(""),
+    ]);
+    let un = uninstall_addon_service(&env, &un_runner, "webhook").unwrap();
+    assert!(un.removed);
+    assert!(!unit_file.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn systemd_show_parses_key_value_in_real_dbus_order_and_any_permutation() {
+    // Real systemd 255 output order (MainPID first, ActiveState second, UnitFileState third).
+    let (running, enabled, pid, detail) = systemd::parse_systemd_show_values(
+        "MainPID=471409\nActiveState=active\nUnitFileState=enabled\n",
+    );
+    assert!(running);
+    assert!(enabled);
+    assert_eq!(pid, Some(471409));
+    assert_eq!(detail, "active (pid 471409, enabled)");
+
+    // Arbitrary permutation + MainPID=0 + inactive state.
+    let (running, enabled, pid, detail) = systemd::parse_systemd_show_values(
+        "UnitFileState=disabled\nMainPID=0\nActiveState=inactive\n",
+    );
+    assert!(!running);
+    assert!(!enabled);
+    assert_eq!(pid, None);
+    assert_eq!(detail, "inactive (disabled)");
+
+    // Partial output with unknown property ignored.
+    let (running, enabled, pid, detail) =
+        systemd::parse_systemd_show_values("SubState=failed\nActiveState=failed\n");
+    assert!(!running);
+    assert!(!enabled);
+    assert_eq!(pid, None);
+    assert_eq!(detail, "failed");
+
+    // Bare positional lines without Key=Value are ignored rather than misparsing PID as ActiveState.
+    let (running, enabled, pid, detail) =
+        systemd::parse_systemd_show_values("471409\nactive\nenabled\n");
+    assert!(!running);
+    assert!(!enabled);
+    assert_eq!(pid, None);
+    assert_eq!(detail, "inactive");
+}
+
+#[test]
+fn d129_windows_addon_task_xml_utf16le_bom_sid_escaping_and_temp_cleanup() {
+    let tmp = make_temp_dir("d129-win-addon");
+    let bin_dir = tmp.join("bin");
+    let work_dir = tmp.join("work dir");
+    let state_dir = tmp.join("state");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&work_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&tmp).unwrap();
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&bin_dir).unwrap();
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&work_dir).unwrap();
+    }
+
+    let addon_bin = create_test_binary(&bin_dir, "bridge.exe", 0o755);
+    let canon_addon = strip_windows_verbatim_prefix(&std::fs::canonicalize(&addon_bin).unwrap());
+    let canon_work = strip_windows_verbatim_prefix(&std::fs::canonicalize(&work_dir).unwrap());
+    let test_sid = "S-1-5-21-1000-2000-3000-1001";
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Windows,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: state_dir.clone(),
+        service_dir_override: None,
+        uid: None,
+        sudo_uid: None,
+        windows_user_sid: Some(test_sid.to_owned()),
+        hogman_bin: None,
+    };
+
+    // Custom runner that captures the live temp XML file bytes & permissions BEFORE the drop guard removes it.
+    struct XmlCaptureRunner {
+        fail_create: bool,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+        captured_xml_bytes: Mutex<Option<Vec<u8>>>,
+        captured_xml_path: Mutex<Option<PathBuf>>,
+    }
+    impl CommandRunner for XmlCaptureRunner {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_owned(), args.to_vec()));
+            if let Some(pos) = args.iter().position(|a| a == "/XML") {
+                let p = PathBuf::from(&args[pos + 1]);
+                let raw = std::fs::read(&p)?;
+                *self.captured_xml_bytes.lock().unwrap() = Some(raw);
+                *self.captured_xml_path.lock().unwrap() = Some(p);
+                if self.fail_create {
+                    return Ok(CmdOutput {
+                        success: false,
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "ERROR: mocked create failure".to_owned(),
+                    });
+                }
+            }
+            Ok(CmdOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let spec = ManagedAddonServiceSpec {
+        exec: vec![
+            addon_bin.display().to_string(),
+            "--arg".to_owned(),
+            r#"$HOME say "hi" \end\"#.to_owned(),
+            "a&b<c>".to_owned(),
+        ],
+        cwd: Some(work_dir.display().to_string()),
+    };
+
+    let capture = XmlCaptureRunner {
+        fail_create: false,
+        calls: Mutex::new(Vec::new()),
+        captured_xml_bytes: Mutex::new(None),
+        captured_xml_path: Mutex::new(None),
+    };
+    let outcome = install_addon_service(&env, &capture, "auth-bridge", &spec)
+        .expect("install Windows addon task via XML 1.2");
+
+    let expected_task = if crate::dev_guard::IS_DEV_CLIENT {
+        r"\HogmanDevAddon-auth-bridge"
+    } else {
+        r"\HogmanAddon-auth-bridge"
+    };
+    assert_eq!(
+        windows::windows_addon_task_name("auth-bridge").unwrap(),
+        expected_task
+    );
+    assert!(matches!(
+        outcome,
+        AddonServiceInstallOutcome::Installed {
+            ref name,
+            ref label,
+            started: true,
+            ..
+        } if name == "auth-bridge" && label == expected_task
+    ));
+
+    // Verify schtasks.exe invocation used `/Create /F /TN <task> /XML <temp>` + `/Run /TN <task>`.
+    let calls = capture.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "schtasks.exe");
+    assert_eq!(calls[0].1[0], "/Create");
+    assert_eq!(calls[0].1[1], "/F");
+    assert_eq!(calls[0].1[2], "/TN");
+    assert_eq!(calls[0].1[3], expected_task);
+    assert_eq!(calls[0].1[4], "/XML");
+    assert_eq!(calls[1].0, "schtasks.exe");
+    assert_eq!(calls[1].1, vec!["/Run", "/TN", expected_task]);
+
+    // Verify temp XML file was inside `<state_dir>` AND was cleaned up by RAII drop guard!
+    let xml_path = capture.captured_xml_path.lock().unwrap().clone().unwrap();
+    assert!(
+        xml_path.starts_with(resolve_clean_absolute_path(&state_dir).unwrap()),
+        "temp XML must live inside state_dir: {}",
+        xml_path.display()
+    );
+    assert!(
+        !xml_path.exists(),
+        "temp XML must be deleted by RAII drop guard on success"
+    );
+
+    // Decode UTF-16LE + BOM and verify every required Task Scheduler XML 1.2 directive!
+    let raw_bytes = capture.captured_xml_bytes.lock().unwrap().clone().unwrap();
+    let xml = decode_utf16le_with_bom(&raw_bytes);
+    assert!(xml.contains("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
+    assert!(xml.contains("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"));
+    assert_eq!(
+        xml.matches(&format!("<UserId>{test_sid}</UserId>")).count(),
+        2,
+        "SID must appear in BOTH LogonTrigger and Principal:\n{xml}"
+    );
+    assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+    assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    assert!(!xml.contains("HighestAvailable") && !xml.contains("S4U") && !xml.contains("Password"));
+    assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+    assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+    assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+    assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(xml.contains("<Interval>PT1M</Interval>") && xml.contains("<Count>999</Count>"));
+    assert!(xml.contains("<Enabled>true</Enabled>"));
+    assert!(
+        !xml.contains("<Environment>"),
+        "Task Scheduler XML 1.2 must not invent unsupported <Environment> tag:\n{xml}"
+    );
+    assert!(xml.contains(&format!("<Command>{}</Command>", canon_addon.display())));
+    assert!(
+        xml.contains(
+            "<Arguments>--arg &quot;$HOME say \\&quot;hi\\&quot; \\end\\\\&quot; a&amp;b&lt;c&gt;</Arguments>"
+        ),
+        "CommandLineToArgvW + XML escaping mismatch:\n{xml}"
+    );
+    assert!(xml.contains(&format!(
+        "<WorkingDirectory>{}</WorkingDirectory>",
+        canon_work.display()
+    )));
+
+    // Verify temp XML is ALSO deleted when schtasks /Create fails!
+    let fail_capture = XmlCaptureRunner {
+        fail_create: true,
+        calls: Mutex::new(Vec::new()),
+        captured_xml_bytes: Mutex::new(None),
+        captured_xml_path: Mutex::new(None),
+    };
+    assert!(install_addon_service(&env, &fail_capture, "auth-bridge", &spec).is_err());
+    let failed_xml_path = fail_capture
+        .captured_xml_path
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert!(
+        !failed_xml_path.exists(),
+        "temp XML must be deleted by RAII drop guard on error"
+    );
+
+    // Single-arg exec omits <Arguments>, and None cwd omits <WorkingDirectory>.
+    let minimal_xml = windows::render_windows_addon_task_xml(
+        "minimal",
+        test_sid,
+        &[r"C:\Program Files\App\app.exe".to_owned()],
+        None,
+    )
+    .unwrap();
+    assert!(minimal_xml.contains(r"<Command>C:\Program Files\App\app.exe</Command>"));
+    assert!(!minimal_xml.contains("<Arguments>"));
+    assert!(!minimal_xml.contains("<WorkingDirectory>"));
+
+    // `%` in <Command>, <Arguments>, AND <WorkingDirectory> MUST ALL fail closed on Windows!
+    assert!(
+        windows::render_windows_addon_task_xml(
+            "bad-cmd-pct",
+            test_sid,
+            &[r"C:\tools\%PUBLIC%\x.exe".to_owned()],
+            None,
+        )
+        .is_err(),
+        "Windows Task Scheduler XML must reject '%' in <Command>"
+    );
+    assert!(
+        windows::render_windows_addon_task_xml(
+            "bad-cwd-pct",
+            test_sid,
+            &[r"C:\App\app.exe".to_owned()],
+            Some(r"C:\Users\%TEMP%\work"),
+        )
+        .is_err(),
+        "Windows Task Scheduler XML must reject '%' in <WorkingDirectory>"
+    );
+    assert!(
+        windows::render_windows_addon_task_xml(
+            "bad-pct",
+            test_sid,
+            &[r"C:\App\app.exe".to_owned(), "--fmt".to_owned(), "%h".to_owned()],
+            None,
+        )
+        .is_err(),
+        "Windows Task Scheduler XML must reject '%' in <Arguments>"
+    );
+    #[cfg(windows)]
+    {
+        // Also enforce '%' refusal directly inside verify_addon_service_spec on Windows even for real existing paths!
+        let pct_dir = tmp.join("dir%TEMP%");
+        std::fs::create_dir_all(&pct_dir).unwrap();
+        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&pct_dir).unwrap();
+        let pct_bin = create_test_binary(&pct_dir, "tool.exe", 0o755);
+        assert!(
+            verify_addon_service_spec(
+                "bad-win-cmd",
+                &ManagedAddonServiceSpec {
+                    exec: vec![pct_bin.display().to_string()],
+                    cwd: None,
+                },
+            )
+            .is_err(),
+            "verify_addon_service_spec must reject '%' in exec[0] on Windows"
+        );
+        assert!(
+            verify_addon_service_spec(
+                "bad-win-cwd",
+                &ManagedAddonServiceSpec {
+                    exec: vec![addon_bin.display().to_string()],
+                    cwd: Some(pct_dir.display().to_string()),
+                },
+            )
+            .is_err(),
+            "verify_addon_service_spec must reject '%' in cwd on Windows"
+        );
+    }
+    assert!(
+        windows::render_windows_addon_task_xml(
+            "bad-sid",
+            "not-a-sid",
+            &[r"C:\App\app.exe".to_owned()],
+            None,
+        )
+        .is_err(),
+        "invalid Windows SID must fail closed"
+    );
+
+    // Status and locale-independent uninstall lifecycle.
+    let status_runner = MockRunner::with_outputs(vec![MockRunner::ok(&format!(
+        "TaskName: {expected_task}\nStatus: Running\n"
+    ))]);
+    let st = addon_service_status(&env, &status_runner, "auth-bridge").unwrap();
+    assert!(st.installed && st.running && st.enabled);
+
+    let un_runner = MockRunner::with_outputs(vec![MockRunner::ok(""), MockRunner::ok("")]);
+    let un = uninstall_addon_service(&env, &un_runner, "auth-bridge").unwrap();
+    assert!(un.removed);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

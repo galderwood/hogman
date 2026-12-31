@@ -13,11 +13,12 @@ use hogman_dag::{
     AuthorityState, CanonicalCbor, Ed25519PublicKey, GroupId, HOST_SHARES_MAX_BYTES,
     HOST_SHARES_MAX_ENTRIES, HostShareEntry, HostSharesPayload, StreamProto,
 };
+use hogman_hostd::HostdError;
 use hogman_hostd::config::{
     LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
     LocalStreamsFile, MAX_LOCAL_SHARES_FILE_BYTES, MAX_LOCAL_STREAMS_FILE_BYTES,
     MAX_PERSISTENT_STREAMS_PER_PEN, TargetValidationPolicy, parse_spki_sha256_pin,
-    validate_folder_target, validate_web_target,
+    validate_folder_target, validate_legacy_v1_backup_slot, validate_web_target,
 };
 use hogman_hostd::ssrf::{DialGuard, unmap_ip};
 use hogman_net::stream::validate_stream_service_slug;
@@ -30,13 +31,20 @@ use crate::daemon::{
 };
 use crate::ops::{
     build_merged_host_share_entries, default_cert_status_path, default_shares_file_path,
-    default_streams_file_path, load_local_shares_file_optional,
+    default_streams_file_path,
+};
+use crate::service::{
+    MAX_ADDON_EXEC_ARGS, MAX_ADDON_SERVICES, MAX_SERVICES_LEDGER_BYTES, ManagedAddonServiceSpec,
+    ManagedServicesLedger, SERVICES_LEDGER_VERSION, ServiceEnv, load_services_ledger_optional,
+    refuse_root_for_addon_service, validate_addon_service_for_platform,
+    validate_addon_service_slug, verify_addon_service_spec,
 };
 use crate::state::PenClientRecord;
 
 use super::schema::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
-    ShareManifestEntry, validate_manifest_absolute_path,
+    ServiceManifestEntry, ShareManifestEntry, expand_service_placeholders,
+    validate_manifest_absolute_path,
 };
 
 /// Validates platform-specific Phase 0 restrictions (`#[cfg(not(unix))]` / Windows).
@@ -155,6 +163,7 @@ pub struct PenPlan {
     pub diff_items: Vec<PlanDiffItem>,
     pub elevations: Vec<ElevationItem>,
     pub info_highlights: Vec<String>,
+    pub migration_notes: Vec<String>,
 }
 
 impl PenPlan {
@@ -166,11 +175,34 @@ impl PenPlan {
     }
 }
 
-/// Complete validated Phase 0 plan across all targeted pens in deterministic sorted order.
+/// Single service resource entry rendered in the Phase 0 apply plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceDiffItem {
+    pub op: PlanDiffOp,
+    pub name: String,
+    pub exec: Vec<String>,
+    pub cwd: Option<String>,
+    pub detail: String,
+}
+
+/// Complete validated Phase 0 plan for host-wide `[services.*]` ready for reconciliation.
+#[derive(Debug, Clone)]
+pub struct ServicesPlan {
+    pub desired_ledger: ManagedServicesLedger,
+    pub existing_ledger: ManagedServicesLedger,
+    pub diff_items: Vec<ServiceDiffItem>,
+    pub to_install: BTreeMap<String, ManagedAddonServiceSpec>,
+    pub to_remove: Vec<String>,
+    pub changed: bool,
+}
+
+/// Complete validated Phase 0 plan across optional host-wide `[services.*]` and all targeted pens
+/// in deterministic sorted order.
 #[derive(Debug, Clone)]
 pub struct PlannedManifest {
     pub manifest_display_path: PathBuf,
     pub prune: bool,
+    pub services: Option<ServicesPlan>,
     pub pens: Vec<PenPlan>,
 }
 
@@ -186,8 +218,16 @@ impl PlannedManifest {
             .collect()
     }
 
+    pub fn all_migration_notes(&self) -> Vec<&str> {
+        self.pens
+            .iter()
+            .flat_map(|p| p.migration_notes.iter().map(String::as_str))
+            .collect()
+    }
+
     pub fn has_any_change(&self) -> bool {
-        self.pens.iter().any(PenPlan::has_any_change)
+        self.services.as_ref().is_some_and(|s| s.changed)
+            || self.pens.iter().any(PenPlan::has_any_change)
     }
 }
 
@@ -214,7 +254,12 @@ pub(crate) fn select_target_pens(
     }
 
     if manifest.pens.is_empty() {
-        bail!("hogman.toml declares no pens under [pens.<pen_slug>]");
+        if manifest.services.is_some() {
+            return Ok(Vec::new());
+        }
+        bail!(
+            "hogman.toml declares no pens under [pens.<pen_slug>] and no services under [services.<name>]"
+        );
     }
 
     let mut selected = Vec::with_capacity(manifest.pens.len());
@@ -224,6 +269,173 @@ pub(crate) fn select_target_pens(
         selected.push(slug.clone());
     }
     Ok(selected)
+}
+
+fn format_service_spec_for_plan(exec: &[String], cwd: Option<&str>) -> String {
+    let args: Vec<String> = exec.iter().map(|a| sanitize_cli_display(a)).collect();
+    match cwd {
+        Some(dir) => format!("exec=[{}] cwd={}", args.join(", "), sanitize_cli_display(dir)),
+        None => format!("exec=[{}]", args.join(", ")),
+    }
+}
+
+/// Validates and plans host-wide `[services.<name>]` reconciliation against `<state_dir>/services.json`.
+pub(crate) fn build_and_validate_services_plan(
+    state_dir: &Path,
+    services_map: &BTreeMap<String, ServiceManifestEntry>,
+    service_env: &ServiceEnv,
+) -> anyhow::Result<ServicesPlan> {
+    refuse_root_for_addon_service(service_env)?;
+    if services_map.len() > MAX_ADDON_SERVICES {
+        bail!(
+            "hogman.toml declares {} services under [services.*] (maximum allowed is {MAX_ADDON_SERVICES})",
+            services_map.len()
+        );
+    }
+
+    let existing_ledger = load_services_ledger_optional(state_dir)?;
+    let home_dir = service_env.home_dir.as_deref();
+    let mut desired_services: BTreeMap<String, ManagedAddonServiceSpec> = BTreeMap::new();
+
+    for (slug, entry) in services_map {
+        validate_addon_service_slug(slug)?;
+        if entry.exec.is_empty() || entry.exec.len() > MAX_ADDON_EXEC_ARGS {
+            bail!(
+                "services.{slug}.exec must contain 1..={MAX_ADDON_EXEC_ARGS} arguments (got {})",
+                entry.exec.len()
+            );
+        }
+
+        let mut expanded_exec = Vec::with_capacity(entry.exec.len());
+        for (idx, raw_arg) in entry.exec.iter().enumerate() {
+            let expanded = expand_service_placeholders(
+                &format!("services.{slug}.exec[{idx}]"),
+                raw_arg,
+                home_dir,
+                state_dir,
+            )?;
+            expanded_exec.push(expanded);
+        }
+        validate_manifest_absolute_path(
+            &format!("services.{slug}.exec[0]"),
+            &expanded_exec[0],
+        )?;
+
+        let expanded_cwd = match entry.cwd.as_deref() {
+            Some(raw_cwd) => {
+                let expanded = expand_service_placeholders(
+                    &format!("services.{slug}.cwd"),
+                    raw_cwd,
+                    home_dir,
+                    state_dir,
+                )?;
+                validate_manifest_absolute_path(&format!("services.{slug}.cwd"), &expanded)?;
+                Some(expanded)
+            }
+            None => None,
+        };
+
+        let raw_spec = ManagedAddonServiceSpec {
+            exec: expanded_exec,
+            cwd: expanded_cwd,
+        };
+        let verified = verify_addon_service_spec(slug, &raw_spec)?;
+        validate_addon_service_for_platform(service_env, &verified)?;
+
+        desired_services.insert(
+            slug.clone(),
+            ManagedAddonServiceSpec {
+                exec: verified.exec,
+                cwd: verified.cwd,
+            },
+        );
+    }
+
+    let desired_ledger = ManagedServicesLedger {
+        version: SERVICES_LEDGER_VERSION,
+        services: desired_services,
+    };
+    let serialized_len = serde_json::to_vec_pretty(&desired_ledger)?.len();
+    if serialized_len > MAX_SERVICES_LEDGER_BYTES {
+        bail!(
+            "serialized services.json size {serialized_len} exceeds maximum allowed ({MAX_SERVICES_LEDGER_BYTES} bytes)"
+        );
+    }
+
+    let all_slugs: BTreeSet<String> = existing_ledger
+        .services
+        .keys()
+        .chain(desired_ledger.services.keys())
+        .cloned()
+        .collect();
+
+    let mut diff_items = Vec::new();
+    let mut to_install = BTreeMap::new();
+    let mut to_remove = Vec::new();
+    let mut changed = false;
+
+    for slug in all_slugs {
+        let prev = existing_ledger.services.get(&slug);
+        let next = desired_ledger.services.get(&slug);
+        match (prev, next) {
+            (None, Some(ns)) => {
+                changed = true;
+                to_install.insert(slug.clone(), ns.clone());
+                diff_items.push(ServiceDiffItem {
+                    op: PlanDiffOp::Add,
+                    name: slug,
+                    exec: ns.exec.clone(),
+                    cwd: ns.cwd.clone(),
+                    detail: format_service_spec_for_plan(&ns.exec, ns.cwd.as_deref()),
+                });
+            }
+            (Some(ps), Some(ns)) => {
+                if ps != ns {
+                    changed = true;
+                    to_install.insert(slug.clone(), ns.clone());
+                    diff_items.push(ServiceDiffItem {
+                        op: PlanDiffOp::Update,
+                        name: slug,
+                        exec: ns.exec.clone(),
+                        cwd: ns.cwd.clone(),
+                        detail: format_service_spec_for_plan(&ns.exec, ns.cwd.as_deref()),
+                    });
+                } else {
+                    diff_items.push(ServiceDiffItem {
+                        op: PlanDiffOp::Unchanged,
+                        name: slug,
+                        exec: ns.exec.clone(),
+                        cwd: ns.cwd.clone(),
+                        detail: format_service_spec_for_plan(&ns.exec, ns.cwd.as_deref()),
+                    });
+                }
+            }
+            (Some(ps), None) => {
+                changed = true;
+                to_remove.push(slug.clone());
+                diff_items.push(ServiceDiffItem {
+                    op: PlanDiffOp::Remove,
+                    name: slug,
+                    exec: ps.exec.clone(),
+                    cwd: ps.cwd.clone(),
+                    detail: format!(
+                        "removed (was {})",
+                        format_service_spec_for_plan(&ps.exec, ps.cwd.as_deref())
+                    ),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(ServicesPlan {
+        desired_ledger,
+        existing_ledger,
+        diff_items,
+        to_install,
+        to_remove,
+        changed,
+    })
 }
 
 /// Synthesizes and fully validates the Phase 0 desired state, diffs, and elevations (`E1`–`E3`)
@@ -248,10 +460,49 @@ pub(crate) fn build_and_validate_pen_plan(
     let connects_path = default_connects_file_path(state_dir, &group_id);
     let cert_status_path = default_cert_status_path(&shares_path);
 
-    let existing_shares_file = load_local_shares_file_optional(&shares_path)?
-        .unwrap_or_else(|| LocalSharesFile::empty(Some(pen_slug.clone())));
-    let existing_streams_file =
-        LocalStreamsFile::load_from_file_optional(&streams_path)?.unwrap_or_default();
+    let mut migration_notes = Vec::new();
+    let (existing_shares_file, force_shares_write) =
+        match LocalSharesFile::load_from_file_optional_with_source_version(&shares_path) {
+            Ok(Some((file, 1))) => {
+                let _ = validate_legacy_v1_backup_slot(&shares_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': upgrading legacy v1 shares.json to v2 format (preserving shares.json.v1.bak)"
+                ));
+                (file, true)
+            }
+            Ok(Some((file, _))) => (file, false),
+            Ok(None) => (LocalSharesFile::empty(Some(pen_slug.clone())), false),
+            Err(HostdError::LegacySchemaVersion(reason)) => {
+                let _ = validate_legacy_v1_backup_slot(&shares_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': replacing unmigrated legacy v1 shares.json with v2 format (preserving shares.json.v1.bak; reason: {})",
+                    sanitize_cli_display(&reason)
+                ));
+                (LocalSharesFile::empty(Some(pen_slug.clone())), true)
+            }
+            Err(err) => return Err(err.into()),
+        };
+    let (existing_streams_file, force_streams_write) =
+        match LocalStreamsFile::load_from_file_optional_with_source_version(&streams_path) {
+            Ok(Some((file, 1))) => {
+                let _ = validate_legacy_v1_backup_slot(&streams_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': upgrading legacy v1 streams.json to v2 format (preserving streams.json.v1.bak)"
+                ));
+                (file, true)
+            }
+            Ok(Some((file, _))) => (file, false),
+            Ok(None) => (LocalStreamsFile::default(), false),
+            Err(HostdError::LegacySchemaVersion(reason)) => {
+                let _ = validate_legacy_v1_backup_slot(&streams_path)?;
+                migration_notes.push(format!(
+                    "pen '{pen_slug}': replacing unmigrated legacy v1 streams.json with v2 format (preserving streams.json.v1.bak; reason: {})",
+                    sanitize_cli_display(&reason)
+                ));
+                (LocalStreamsFile::default(), true)
+            }
+            Err(err) => return Err(err.into()),
+        };
     let existing_connects_file =
         LocalConnectsFile::load_from_file_optional(&connects_path)?.unwrap_or_default();
 
@@ -484,7 +735,7 @@ pub(crate) fn build_and_validate_pen_plan(
         .chain(next_shares_map.keys())
         .cloned()
         .collect();
-    let mut shares_changed = false;
+    let mut shares_changed = force_shares_write;
     for slug in all_share_slugs {
         let prev = existing_shares_map.get(&slug);
         let next = next_shares_map.get(&slug);
@@ -548,7 +799,7 @@ pub(crate) fn build_and_validate_pen_plan(
         .chain(next_streams_map.keys())
         .cloned()
         .collect();
-    let mut streams_changed = false;
+    let mut streams_changed = force_streams_write;
     for service in all_stream_slugs {
         let prev = existing_streams_map.get(&service);
         let next = next_streams_map.get(&service);
@@ -753,6 +1004,7 @@ pub(crate) fn build_and_validate_pen_plan(
         diff_items,
         elevations,
         info_highlights,
+        migration_notes,
     })
 }
 
@@ -1298,6 +1550,34 @@ fn format_listener_peers_for_plan(
     }
 }
 
+/// Renders the changed `[services.*]` section (full resolved `exec` argv and `cwd` for every
+/// added, updated, or removed service) for both the apply plan and `--yes` stderr audit logging.
+pub(crate) fn format_services_plan_section(svc_plan: &ServicesPlan) -> String {
+    let changed_items: Vec<&ServiceDiffItem> = svc_plan
+        .diff_items
+        .iter()
+        .filter(|item| item.op != PlanDiffOp::Unchanged)
+        .collect();
+    if changed_items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Services:\n");
+    for item in changed_items {
+        let symbol = match item.op {
+            PlanDiffOp::Add => "+",
+            PlanDiffOp::Update => "~",
+            PlanDiffOp::Remove => "-",
+            PlanDiffOp::Unchanged => "=",
+        };
+        out.push_str(&format!(
+            "  {symbol} service {}: {}\n",
+            sanitize_cli_display(&item.name),
+            item.detail
+        ));
+    }
+    out
+}
+
 /// Renders the human-readable Phase 0 apply plan (including `[loopback]`/`[LAN]` badges,
 /// informational folder/LAN banner, and `E1`–`E3` elevation warnings).
 pub fn format_apply_plan(plan: &PlannedManifest) -> String {
@@ -1311,6 +1591,14 @@ pub fn format_apply_plan(plan: &PlannedManifest) -> String {
         "Manifest: {}\nMode: {mode}\n",
         sanitize_cli_display(&plan.manifest_display_path.display().to_string())
     ));
+
+    if let Some(ref svc_plan) = plan.services {
+        let svc_section = format_services_plan_section(svc_plan);
+        if !svc_section.is_empty() {
+            out.push('\n');
+            out.push_str(&svc_section);
+        }
+    }
 
     for pen in &plan.pens {
         out.push_str(&format!("\nPen: {}\n", sanitize_cli_display(&pen.pen_slug)));
@@ -1335,6 +1623,14 @@ pub fn format_apply_plan(plan: &PlannedManifest) -> String {
                 sanitize_cli_display(&item.name),
                 item.detail
             ));
+        }
+    }
+
+    let migration_notes = plan.all_migration_notes();
+    if !migration_notes.is_empty() {
+        out.push_str("\nMigration notes:\n");
+        for note in migration_notes {
+            out.push_str(&format!("  * {note}\n"));
         }
     }
 

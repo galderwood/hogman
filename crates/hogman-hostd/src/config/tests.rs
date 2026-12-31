@@ -942,18 +942,50 @@ fn local_shares_file_enforces_0600_o_nofollow_symlink_and_size_caps() {
     std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(LocalSharesFile::load_from_file(&oversized).is_err());
 
-    // 7. Unsupported schema version (including legacy v1) & duplicate FQDN fail closed!
-    let bad_ver = dir.join("bad-ver.json");
+    // 7. Lossless v1 upgrades cleanly, un-migratable v1 fails closed with LegacySchemaVersion,
+    //    unsupported future version fails closed with Config, and duplicate FQDN fails closed!
+    let lossless_v1 = dir.join("lossless-v1.json");
     write_strict_owner_file(
-        &bad_ver,
+        &lossless_v1,
         br#"{"version": 1, "shares": []}"#,
         MAX_LOCAL_SHARES_FILE_BYTES,
     )
     .unwrap();
-    let v1_err = LocalSharesFile::load_from_file(&bad_ver).unwrap_err();
+    let upgraded_empty = LocalSharesFile::load_from_file(&lossless_v1).unwrap();
+    assert_eq!(upgraded_empty.version, LOCAL_SHARES_FILE_VERSION);
+    assert!(upgraded_empty.shares.is_empty());
+
+    let legacy_game = dir.join("legacy-game-v1.json");
+    write_strict_owner_file(
+        &legacy_game,
+        br#"{"version": 1, "pen_slug": "mypen", "shares": [{"slug": "mcsrv", "kind": "game", "game_proto": "tcp", "backend_addr": "127.0.0.1:25565"}]}"#,
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+    let v1_err = LocalSharesFile::load_from_file(&legacy_game).unwrap_err();
     assert!(
-        v1_err.to_string().contains("version 1") && v1_err.to_string().contains("hogman apply"),
-        "v1 shares.json must fail closed with actionable migration hint, got: {v1_err}"
+        matches!(v1_err, HostdError::LegacySchemaVersion(_)),
+        "un-migratable v1 shares.json must return HostdError::LegacySchemaVersion, got: {v1_err:?}"
+    );
+    assert!(
+        v1_err.to_string().contains("version 1")
+            && v1_err.to_string().contains("hogman apply")
+            && v1_err.to_string().contains("mcsrv")
+            && !v1_err.to_string().contains("hogman share"),
+        "v1 game share must fail closed with actionable migration hint, got: {v1_err}"
+    );
+
+    let future_ver = dir.join("future-ver.json");
+    write_strict_owner_file(
+        &future_ver,
+        br#"{"version": 99, "shares": []}"#,
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+    let future_err = LocalSharesFile::load_from_file(&future_ver).unwrap_err();
+    assert!(
+        matches!(future_err, HostdError::Config(_)),
+        "future schema version must return HostdError::Config (not LegacySchemaVersion), got: {future_err:?}"
     );
 
     let dup_file = LocalSharesFile::new(
@@ -1382,4 +1414,356 @@ fn forwarded_headers_serde_roundtrip_and_fail_closed_on_folder_and_game() {
             "removed v1 web field {removed} must be rejected in v2 shares.json"
         );
     }
+}
+
+#[test]
+fn v1_shares_file_lossless_upgrade_web_tls_pin_and_standard_folder_saves_as_v2() {
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-v1-shares-ok-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let folder_root = dir.join("public-docs");
+    std::fs::create_dir_all(&folder_root).unwrap();
+
+    let pin = format!("sha256:{}", "ab".repeat(32));
+    let folder_root_json = serde_json::to_string(&folder_root).unwrap();
+    // Exact v0.2.14 serialized shapes for web, HTTPS web with upstream_cert_sha256,
+    // loopback web with identity_headers.enabled=true, and standard folder share.
+    let v1_json = format!(
+        r#"{{
+            "version": 1,
+            "pen_slug": "mypen",
+            "shares": [
+                {{
+                    "slug": "app",
+                    "fqdn": "app--mypen.pens.example",
+                    "kind": "web",
+                    "upstream_url": "http://127.0.0.1:8080",
+                    "allow_directory_listing": false,
+                    "download_only": false,
+                    "identity_headers": {{"enabled": false}},
+                    "set_cookie_guard": "strip"
+                }},
+                {{
+                    "slug": "secure",
+                    "kind": "web",
+                    "upstream_url": "https://127.0.0.1:8443",
+                    "upstream_cert_sha256": "{pin}",
+                    "allow_directory_listing": false,
+                    "download_only": false,
+                    "identity_headers": {{"enabled": true}},
+                    "set_cookie_guard": "strip",
+                    "direct_only": true,
+                    "forwarded_headers": true
+                }},
+                {{
+                    "slug": "lanweb",
+                    "kind": "web",
+                    "upstream_url": "http://192.168.1.40:8080",
+                    "allow_directory_listing": false,
+                    "download_only": false,
+                    "identity_headers": {{"enabled": false}},
+                    "set_cookie_guard": "strip"
+                }},
+                {{
+                    "slug": "docs",
+                    "fqdn": "docs--mypen.pens.example",
+                    "kind": "folder",
+                    "root_dir": {folder_root_json},
+                    "allow_directory_listing": true,
+                    "download_only": false,
+                    "trusted_site": false,
+                    "identity_headers": {{"enabled": false}},
+                    "set_cookie_guard": "strip",
+                    "direct_only": true
+                }}
+            ]
+        }}"#
+    );
+
+    let shares_path = dir.join("shares.json");
+    write_strict_owner_file(
+        &shares_path,
+        v1_json.as_bytes(),
+        MAX_LOCAL_SHARES_FILE_BYTES,
+    )
+    .unwrap();
+
+    let (loaded, source_ver) =
+        LocalSharesFile::load_from_file_optional_with_source_version(&shares_path)
+            .unwrap()
+            .expect("shares.json must exist");
+    assert_eq!(source_ver, 1);
+    assert_eq!(loaded.version, LOCAL_SHARES_FILE_VERSION);
+    assert_eq!(loaded.pen_slug.as_deref(), Some("mypen"));
+    assert_eq!(loaded.shares.len(), 4);
+
+    assert_eq!(loaded.shares[0].slug, "app");
+    assert_eq!(loaded.shares[0].kind, LocalShareKind::Web);
+    assert_eq!(loaded.shares[0].fqdn.as_deref(), Some("app--mypen.pens.example"));
+    assert_eq!(loaded.shares[0].upstream_url.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(loaded.shares[0].tls_pin, None);
+    assert!(!loaded.shares[0].direct_only);
+
+    assert_eq!(loaded.shares[1].slug, "secure");
+    assert_eq!(loaded.shares[1].kind, LocalShareKind::Web);
+    assert_eq!(loaded.shares[1].tls_pin.as_deref(), Some(pin.as_str()));
+    assert!(loaded.shares[1].direct_only);
+
+    assert_eq!(loaded.shares[2].slug, "lanweb");
+    assert_eq!(loaded.shares[2].kind, LocalShareKind::Web);
+    assert_eq!(loaded.shares[2].upstream_url.as_deref(), Some("http://192.168.1.40:8080"));
+
+    assert_eq!(loaded.shares[3].slug, "docs");
+    assert_eq!(loaded.shares[3].kind, LocalShareKind::Folder);
+    assert_eq!(loaded.shares[3].root_dir.as_deref(), Some(folder_root.as_path()));
+    assert!(loaded.shares[3].direct_only);
+
+    let policy = TargetValidationPolicy::default();
+    let configs = loaded.to_share_configs("pens.example", &policy).unwrap();
+    assert_eq!(configs.len(), 4);
+
+    // Saving always persists v2 with zero v1 fields left on disk, AND preserves a 0600
+    // `<path>.v1.bak` backup of the exact original v1 bytes (`I-181`).
+    let backup_path = legacy_v1_backup_path(&shares_path).unwrap();
+    assert!(!backup_path.exists());
+    loaded.save_to_file(&shares_path).unwrap();
+
+    assert!(backup_path.exists(), "expected shares.json.v1.bak to be created");
+    assert_eq!(
+        std::fs::read_to_string(&backup_path).unwrap(),
+        v1_json,
+        "shares.json.v1.bak must preserve exact original v1 bytes"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bak_mode = std::fs::symlink_metadata(&backup_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(bak_mode, 0o600, "shares.json.v1.bak must have mode 0600");
+    }
+
+    let saved_raw = std::fs::read_to_string(&shares_path).unwrap();
+    assert!(saved_raw.contains("\"version\": 2"));
+    assert!(!saved_raw.contains("upstream_cert_sha256"));
+    assert!(!saved_raw.contains("allow_directory_listing"));
+    assert!(!saved_raw.contains("download_only"));
+    assert!(saved_raw.contains("\"tls_pin\""));
+
+    let (reloaded, reloaded_ver) =
+        LocalSharesFile::load_from_file_optional_with_source_version(&shares_path)
+            .unwrap()
+            .expect("saved v2 shares.json must exist");
+    assert_eq!(reloaded_ver, LOCAL_SHARES_FILE_VERSION);
+    assert_eq!(reloaded, loaded);
+
+    // Pre-existing valid .v1.bak is NEVER overwritten even if another v1 file is later upgraded.
+    let second_v1 = r#"{"version": 1, "pen_slug": "mypen", "shares": []}"#;
+    write_strict_owner_file(&shares_path, second_v1.as_bytes(), MAX_LOCAL_SHARES_FILE_BYTES)
+        .unwrap();
+    loaded.save_to_file(&shares_path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&backup_path).unwrap(),
+        v1_json,
+        "existing shares.json.v1.bak must never be overwritten"
+    );
+
+    // Pre-existing symlink (regular OR dangling) at `<path>.v1.bak` MUST fail closed WITHOUT
+    // modifying `shares.json` or following the symlink target (`I-181`).
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "DO_NOT_OVERWRITE").unwrap();
+        for (label, target) in [
+            ("regular symlink", victim.clone()),
+            ("dangling symlink", dir.join("does-not-exist.txt")),
+        ] {
+            std::fs::remove_file(&backup_path).unwrap();
+            write_strict_owner_file(&shares_path, second_v1.as_bytes(), MAX_LOCAL_SHARES_FILE_BYTES)
+                .unwrap();
+            std::os::unix::fs::symlink(&target, &backup_path).unwrap();
+            let err = loaded
+                .save_to_file(&shares_path)
+                .expect_err("symlink at .v1.bak must fail closed");
+            assert!(
+                matches!(err, HostdError::Config(_)) && err.to_string().contains("symlink"),
+                "{label}: expected symlink rejection, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&shares_path).unwrap(),
+                second_v1,
+                "{label}: shares.json must remain untouched when .v1.bak is a symlink"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "DO_NOT_OVERWRITE");
+        }
+        std::fs::remove_file(&backup_path).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v1_shares_file_fails_closed_with_legacy_schema_version_for_unmigratable_options() {
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-v1-shares-fail-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let folder_root_json = serde_json::to_string(&dir).unwrap();
+
+    let legacy_cases: Vec<(&str, &str, String)> = vec![
+        (
+            "game share",
+            "mcsrv",
+            r#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"mcsrv","kind":"game","game_proto":"tcp","backend_addr":"127.0.0.1:25565"}]}"#.to_owned(),
+        ),
+        (
+            "web upstream_ca_pem",
+            "app-ca",
+            r#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"app-ca","kind":"web","upstream_url":"https://127.0.0.1:8443","upstream_ca_pem":"/etc/ssl/ca.pem"}]}"#.to_owned(),
+        ),
+        (
+            "web upstream_host",
+            "app-host",
+            r#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"app-host","kind":"web","upstream_url":"http://127.0.0.1:8080","upstream_host":"internal.local"}]}"#.to_owned(),
+        ),
+        (
+            "web upstream_server_name",
+            "app-sni",
+            r#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"app-sni","kind":"web","upstream_url":"https://127.0.0.1:8443","upstream_server_name":"backend.local"}]}"#.to_owned(),
+        ),
+        (
+            "web set_cookie_guard reject",
+            "app-cookie",
+            r#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"app-cookie","kind":"web","upstream_url":"http://127.0.0.1:8080","set_cookie_guard":"reject"}]}"#.to_owned(),
+        ),
+        (
+            "web forwarded_headers false",
+            "app-fwd",
+            r#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"app-fwd","kind":"web","upstream_url":"http://127.0.0.1:8080","forwarded_headers":false}]}"#.to_owned(),
+        ),
+        (
+            "web non-loopback identity_headers true",
+            "app-lan-id",
+            r#"{"version":1,"pen_slug":"mypen","shares":[{"slug":"app-lan-id","kind":"web","upstream_url":"http://192.168.1.50:8080","identity_headers":{"enabled":true}}]}"#.to_owned(),
+        ),
+        (
+            "folder explicit download_only true",
+            "drop-explicit",
+            format!(
+                r#"{{"version":1,"pen_slug":"mypen","shares":[{{"slug":"drop-explicit","kind":"folder","root_dir":{folder_root_json},"allow_directory_listing":true,"download_only":true}}]}}"#
+            ),
+        ),
+        (
+            "folder omitted download_only defaults true in v1",
+            "drop-default",
+            format!(
+                r#"{{"version":1,"pen_slug":"mypen","shares":[{{"slug":"drop-default","kind":"folder","root_dir":{folder_root_json},"allow_directory_listing":true}}]}}"#
+            ),
+        ),
+        (
+            "folder trusted_site true",
+            "site-trusted",
+            format!(
+                r#"{{"version":1,"pen_slug":"mypen","shares":[{{"slug":"site-trusted","kind":"folder","root_dir":{folder_root_json},"allow_directory_listing":true,"download_only":false,"trusted_site":true}}]}}"#
+            ),
+        ),
+        (
+            "folder allow_directory_listing false",
+            "no-listing",
+            format!(
+                r#"{{"version":1,"pen_slug":"mypen","shares":[{{"slug":"no-listing","kind":"folder","root_dir":{folder_root_json},"allow_directory_listing":false,"download_only":false}}]}}"#
+            ),
+        ),
+    ];
+
+    for (idx, (label, slug, raw)) in legacy_cases.iter().enumerate() {
+        let p = dir.join(format!("legacy-{idx}.json"));
+        write_strict_owner_file(&p, raw.as_bytes(), MAX_LOCAL_SHARES_FILE_BYTES).unwrap();
+        let err = LocalSharesFile::load_from_file(&p).unwrap_err();
+        assert!(
+            matches!(err, HostdError::LegacySchemaVersion(_)),
+            "{label}: expected HostdError::LegacySchemaVersion, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("version 1")
+                && msg.contains(slug)
+                && msg.contains("hogman apply")
+                && !msg.contains("hogman share"),
+            "{label}: error must mention version 1, slug {slug:?}, and 'hogman apply' (never 'hogman share'), got: {msg}"
+        );
+        if *label == "game share" {
+            assert!(
+                msg.contains("hogman listen") && msg.contains("[pens.<slug>.listeners]"),
+                "game share error must instruct moving to hogman listen / [pens.<slug>.listeners], got: {msg}"
+            );
+        }
+    }
+
+    // Corrupt JSON, unknown v1 field, invalid enum value, cross-kind corruption, and future
+    // version MUST return HostdError::Config (NEVER LegacySchemaVersion).
+    for (idx, raw) in [
+        "{not json",
+        r#"{"version":1,"shares":[],"unexpected":true}"#,
+        r#"{"version":1,"shares":[{"slug":"app","kind":"web","upstream_url":"http://127.0.0.1:8080","bogus":1}]}"#,
+        r#"{"version":1,"shares":[{"slug":"app","kind":"web","upstream_url":"http://127.0.0.1:8080","set_cookie_guard":"bogus"}]}"#,
+        r#"{"version":1,"shares":[{"slug":"app","kind":"web","upstream_url":"http://127.0.0.1:8080","root_dir":"/tmp"}]}"#,
+        r#"{"version":99,"shares":[]}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = dir.join(format!("corrupt-{idx}.json"));
+        write_strict_owner_file(&p, raw.as_bytes(), MAX_LOCAL_SHARES_FILE_BYTES).unwrap();
+        let err = LocalSharesFile::load_from_file(&p).unwrap_err();
+        assert!(
+            matches!(err, HostdError::Config(_)),
+            "corrupt/unknown case {idx} ({raw}) must return HostdError::Config, got {err:?}"
+        );
+    }
+
+    // Bad mode (0644) and symlink on a legacy v1 game file MUST return HostdError::Config (NEVER LegacySchemaVersion).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let game_path = dir.join("legacy-0.json");
+        std::fs::set_permissions(&game_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mode_err = LocalSharesFile::load_from_file(&game_path).unwrap_err();
+        assert!(
+            matches!(mode_err, HostdError::Config(_)),
+            "0644 v1 file must return HostdError::Config, got {mode_err:?}"
+        );
+        std::fs::set_permissions(&game_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link_path = dir.join("legacy-0-link.json");
+        std::os::unix::fs::symlink(&game_path, &link_path).unwrap();
+        let link_err = LocalSharesFile::load_from_file(&link_path).unwrap_err();
+        assert!(
+            matches!(link_err, HostdError::Config(_)),
+            "symlinked v1 file must return HostdError::Config, got {link_err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

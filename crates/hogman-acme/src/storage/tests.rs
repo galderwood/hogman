@@ -578,3 +578,33 @@ fn legacy_three_file_cache_fails_closed_and_wipes_legacy_key_pem_on_save_and_gc(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn short_lock_timeout_is_at_least_10s_and_bounded_timeout_expires_promptly() {
+    assert!(
+        SHORT_LOCK_TIMEOUT >= Duration::from_secs(10),
+        "I-180: SHORT_LOCK_TIMEOUT must be >= 10s so concurrent retry-state updates do not drop under load"
+    );
+
+    let dir = temp_dir("lock-timeout");
+    let storage = AcmeStorage::open(&dir).unwrap();
+    let held = storage.try_lock("retry-state").unwrap();
+
+    let start = std::time::Instant::now();
+    let err = storage
+        .lock_with_timeout("retry-state", Duration::from_millis(25))
+        .unwrap_err();
+    let elapsed = start.elapsed();
+
+    assert!(
+        matches!(err, AcmeError::Storage(_)),
+        "contended lock timeout must return AcmeError::Storage, got: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "short test lock_with_timeout should expire promptly, took {elapsed:?}"
+    );
+
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+}

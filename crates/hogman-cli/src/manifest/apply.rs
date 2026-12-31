@@ -30,6 +30,10 @@ use crate::ops::{
     validate_and_advance_host_shares_record,
 };
 use crate::registry_client::RegistryClient;
+use crate::service::{
+    AddonServiceInstallOutcome, CommandRunner, ServiceEnv, SystemCommandRunner,
+    install_addon_service, save_services_ledger, uninstall_addon_service,
+};
 use crate::state::{
     ClientStore, HotKeychainStore, PenLifecycleStatus, atomic_write_private,
     canonical_share_scope_key, read_regular_file_nofollow_bounded_optional,
@@ -38,7 +42,8 @@ use crate::state::{
 
 use super::schema::{MAX_MANIFEST_FILE_BYTES, parse_manifest_bytes};
 use super::validate::{
-    PenPlan, PlanDiffOp, PlannedManifest, build_and_validate_pen_plan, format_apply_plan,
+    PenPlan, PlanDiffOp, PlannedManifest, build_and_validate_pen_plan,
+    build_and_validate_services_plan, format_apply_plan, format_services_plan_section,
     select_target_pens, validate_platform_constraints,
 };
 
@@ -166,6 +171,25 @@ pub struct ApplyJsonPen {
     pub notices: Vec<String>,
 }
 
+/// Structured single-service change item emitted in `hogman apply --json` / `--dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonServiceChange {
+    pub action: &'static str,
+    pub name: String,
+    pub exec: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub detail: String,
+}
+
+/// Structured per-service execution summary emitted in `hogman apply --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyJsonServiceOutcome {
+    pub name: String,
+    pub status: String,
+    pub message: String,
+}
+
 /// Top-level machine-readable JSON output for `hogman apply --json` and `hogman apply --dry-run --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApplyJsonOutput {
@@ -176,7 +200,41 @@ pub struct ApplyJsonOutput {
     pub declined: bool,
     pub ok: bool,
     pub elevations: Vec<ApplyJsonElevation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ApplyJsonServiceChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub service_outcomes: Vec<ApplyJsonServiceOutcome>,
     pub pens: Vec<ApplyJsonPen>,
+}
+
+/// Final outcome of applying one managed addon service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyServiceStatus {
+    Applied,
+    Unchanged,
+    Failed,
+    Skipped,
+    DryRun,
+}
+
+impl ApplyServiceStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Unchanged => "unchanged",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::DryRun => "dry_run",
+        }
+    }
+}
+
+/// Per-service execution summary in [`ApplyReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyServiceOutcome {
+    pub name: String,
+    pub status: ApplyServiceStatus,
+    pub message: String,
 }
 
 /// Per-pen execution summary in [`ApplyReport`].
@@ -196,14 +254,19 @@ pub struct ApplyReport {
     pub plan_text: String,
     pub dry_run: bool,
     pub declined: bool,
+    pub service_outcomes: Vec<ApplyServiceOutcome>,
     pub outcomes: Vec<ApplyPenOutcome>,
 }
 
 impl ApplyReport {
     pub fn has_failure(&self) -> bool {
-        self.outcomes
+        self.service_outcomes
             .iter()
-            .any(|o| o.status == ApplyPenStatus::Failed)
+            .any(|o| o.status == ApplyServiceStatus::Failed)
+            || self
+                .outcomes
+                .iter()
+                .any(|o| o.status == ApplyPenStatus::Failed)
     }
 
     /// Projects this [`ApplyReport`] into a structured [`ApplyJsonOutput`] carrying per-pen
@@ -256,7 +319,12 @@ impl ApplyReport {
                     }
                 }
                 elevations = p.elevations.iter().map(map_elevation).collect();
-                notices = p.info_highlights.clone();
+                notices = p
+                    .migration_notes
+                    .iter()
+                    .chain(p.info_highlights.iter())
+                    .cloned()
+                    .collect();
             }
             (shares, listeners, connects, send, elevations, notices)
         };
@@ -319,6 +387,60 @@ impl ApplyReport {
             "applied"
         };
 
+        let services: Vec<ApplyJsonServiceChange> = self
+            .plan
+            .services
+            .as_ref()
+            .map(|sp| {
+                sp.diff_items
+                    .iter()
+                    .map(|item| {
+                        let action = match item.op {
+                            PlanDiffOp::Add => "create",
+                            PlanDiffOp::Update => "update",
+                            PlanDiffOp::Remove => "remove",
+                            PlanDiffOp::Unchanged => "unchanged",
+                        };
+                        ApplyJsonServiceChange {
+                            action,
+                            name: item.name.clone(),
+                            exec: item.exec.clone(),
+                            cwd: item.cwd.clone(),
+                            detail: item.detail.clone(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let service_outcomes: Vec<ApplyJsonServiceOutcome> =
+            if self.declined && self.service_outcomes.is_empty() {
+                self.plan
+                    .services
+                    .as_ref()
+                    .map(|sp| {
+                        sp.diff_items
+                            .iter()
+                            .filter(|item| item.op != PlanDiffOp::Unchanged)
+                            .map(|item| ApplyJsonServiceOutcome {
+                                name: item.name.clone(),
+                                status: "declined".to_owned(),
+                                message: "declined by operator".to_owned(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                self.service_outcomes
+                    .iter()
+                    .map(|o| ApplyJsonServiceOutcome {
+                        name: o.name.clone(),
+                        status: o.status.as_str().to_owned(),
+                        message: o.message.clone(),
+                    })
+                    .collect()
+            };
+
         ApplyJsonOutput {
             manifest: self.plan.manifest_display_path.display().to_string(),
             status,
@@ -332,14 +454,27 @@ impl ApplyReport {
                 .into_iter()
                 .map(map_elevation)
                 .collect(),
+            services,
+            service_outcomes,
             pens,
         }
     }
 
-    /// Formats the deterministic per-pen status table (`@swinherd` `#6204` Q4).
+    /// Formats the deterministic per-service and per-pen status table (`@swinherd` `#6204` Q4).
     pub fn format_status_table(&self) -> String {
         let mut out = String::new();
         out.push_str("\nApply summary:\n");
+        for o in &self.service_outcomes {
+            if o.status == ApplyServiceStatus::Unchanged {
+                continue;
+            }
+            out.push_str(&format!(
+                "  {:<20} {:<10} {}\n",
+                format!("service:{}", sanitize_cli_display(&o.name)),
+                o.status.as_str(),
+                o.message
+            ));
+        }
         let mut live_pens = Vec::new();
         for o in &self.outcomes {
             out.push_str(&format!(
@@ -377,6 +512,30 @@ pub async fn apply_manifest_with_io(
     opts: &ApplyOptions,
     prompt_io: &mut dyn ApplyPromptIo,
 ) -> anyhow::Result<ApplyReport> {
+    let svc_env = ServiceEnv::from_system(state_dir.to_path_buf());
+    let svc_runner = SystemCommandRunner::new();
+    apply_manifest_with_io_and_service_runtime(
+        state_dir,
+        keychain,
+        opts,
+        prompt_io,
+        &svc_env,
+        &svc_runner,
+    )
+    .await
+}
+
+/// Executes the 4-phase declarative `hogman apply` workflow with injectable [`ServiceEnv`] and
+/// [`CommandRunner`] so unit & integration tests exercise `[services.*]` reconciliation without
+/// invoking live OS service managers.
+pub async fn apply_manifest_with_io_and_service_runtime(
+    state_dir: &Path,
+    keychain: &dyn HotKeychainStore,
+    opts: &ApplyOptions,
+    prompt_io: &mut dyn ApplyPromptIo,
+    service_env: &ServiceEnv,
+    service_runner: &dyn CommandRunner,
+) -> anyhow::Result<ApplyReport> {
     // --- Phase 0: Safe read, BOM sniff, parse, platform gates, diff & elevation ---
     let manifest_path = opts
         .file
@@ -407,35 +566,56 @@ pub async fn apply_manifest_with_io(
     let canonical_manifest_path =
         std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
 
-    let mut store = if opts.dry_run {
-        ClientStore::open_readonly(state_dir.to_path_buf())?
+    // Host-wide `[services.*]` plan (omitted when `[services]` is absent or when `--pen` targets one pen).
+    let services_plan = if opts.pen.is_none() {
+        match manifest.services.as_ref() {
+            Some(services_map) => Some(build_and_validate_services_plan(
+                state_dir,
+                services_map,
+                service_env,
+            )?),
+            None => None,
+        }
     } else {
-        ClientStore::open(state_dir.to_path_buf())?
+        None
+    };
+
+    let mut store_opt = if selected_pens.is_empty() {
+        None
+    } else if opts.dry_run {
+        Some(ClientStore::open_readonly(state_dir.to_path_buf())?)
+    } else {
+        Some(ClientStore::open(state_dir.to_path_buf())?)
     };
 
     // Determine whether `hogman daemon` local IPC is currently active.
     let ipc_sock_path = default_ipc_socket_path(state_dir);
-    let ipc_active = is_daemon_lock_held(state_dir) && is_ipc_endpoint_present(&ipc_sock_path);
+    let ipc_active = !selected_pens.is_empty()
+        && is_daemon_lock_held(state_dir)
+        && is_ipc_endpoint_present(&ipc_sock_path);
 
     // Collect existing connect binds/counts from UNTOUCHED pens (so MAX_PERSISTENT_CONNECTS_TOTAL = 64
     // and cross-pen bind uniqueness are enforced across the whole machine in Phase 0!).
     let selected_set: HashSet<&str> = selected_pens.iter().map(String::as_str).collect();
     let mut untouched_connect_binds: HashSet<ConnectBindTarget> = HashSet::new();
     let mut untouched_connect_count: usize = 0;
-    for rec in store.list_pens() {
-        if !matches!(rec.status, PenLifecycleStatus::Active) {
-            continue;
-        }
-        if selected_set.contains(rec.pen_slug.as_str()) {
-            continue;
-        }
-        let connects_path = default_connects_file_path(state_dir, &rec.group_id);
-        if let Some(cf) = LocalConnectsFile::load_from_file_optional(&connects_path)? {
-            untouched_connect_count = untouched_connect_count.saturating_add(cf.connects.len());
-            let dg = DialGuard::new();
-            if let Ok(validated) = cf.validate_entries(&rec.device_pubkey, &dg) {
-                for vc in validated {
-                    untouched_connect_binds.insert(vc.bind);
+    if let Some(ref store) = store_opt {
+        for rec in store.list_pens() {
+            if !matches!(rec.status, PenLifecycleStatus::Active) {
+                continue;
+            }
+            if selected_set.contains(rec.pen_slug.as_str()) {
+                continue;
+            }
+            let connects_path = default_connects_file_path(state_dir, &rec.group_id);
+            if let Some(cf) = LocalConnectsFile::load_from_file_optional(&connects_path)? {
+                untouched_connect_count =
+                    untouched_connect_count.saturating_add(cf.connects.len());
+                let dg = DialGuard::new();
+                if let Ok(validated) = cf.validate_entries(&rec.device_pubkey, &dg) {
+                    for vc in validated {
+                        untouched_connect_binds.insert(vc.bind);
+                    }
                 }
             }
         }
@@ -449,6 +629,9 @@ pub async fn apply_manifest_with_io(
     let mut plans_for_display: Vec<PenPlan> = Vec::with_capacity(selected_pens.len());
 
     for pen_slug in &selected_pens {
+        let store = store_opt
+            .as_mut()
+            .expect("store opened whenever selected_pens is non-empty");
         let pen_manifest = manifest
             .pens
             .get(pen_slug)
@@ -457,7 +640,7 @@ pub async fn apply_manifest_with_io(
         // In `--dry-run` mode, stay strictly read-only with ZERO network calls, ZERO disk writes,
         // and ZERO `.state.lock` / keychain mutations.
         let (rec, sk_host_opt, state, client_opt) = if opts.dry_run {
-            let rec = crate::ops::resolve_pen(&store, pen_slug)?.clone();
+            let rec = crate::ops::resolve_pen(store, pen_slug)?.clone();
             if rec.is_quarantined() {
                 bail!(
                     "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
@@ -485,7 +668,7 @@ pub async fn apply_manifest_with_io(
             (rec, None, st, None)
         } else {
             let (rec, sk_host, st, client_opt) = load_verified_host_context_hot_only(
-                &mut store,
+                store,
                 keychain,
                 pen_slug,
                 false,
@@ -538,11 +721,34 @@ pub async fn apply_manifest_with_io(
     let planned = PlannedManifest {
         manifest_display_path: canonical_manifest_path,
         prune: opts.prune,
+        services: services_plan,
         pens: plans_for_display,
     };
     let plan_text = format_apply_plan(&planned);
 
     if opts.dry_run {
+        let service_outcomes = planned
+            .services
+            .as_ref()
+            .map(|sp| {
+                sp.diff_items
+                    .iter()
+                    .map(|item| ApplyServiceOutcome {
+                        name: item.name.clone(),
+                        status: if item.op == PlanDiffOp::Unchanged {
+                            ApplyServiceStatus::Unchanged
+                        } else {
+                            ApplyServiceStatus::DryRun
+                        },
+                        message: if item.op == PlanDiffOp::Unchanged {
+                            "unchanged".to_owned()
+                        } else {
+                            "dry-run (no changes written)".to_owned()
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let outcomes = planned
             .pens
             .iter()
@@ -567,11 +773,26 @@ pub async fn apply_manifest_with_io(
             plan_text,
             dry_run: true,
             declined: false,
+            service_outcomes,
             outcomes,
         });
     }
 
     if !planned.has_any_change() {
+        let service_outcomes = planned
+            .services
+            .as_ref()
+            .map(|sp| {
+                sp.diff_items
+                    .iter()
+                    .map(|item| ApplyServiceOutcome {
+                        name: item.name.clone(),
+                        status: ApplyServiceStatus::Unchanged,
+                        message: "unchanged".to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let outcomes = planned
             .pens
             .iter()
@@ -588,6 +809,7 @@ pub async fn apply_manifest_with_io(
             plan_text,
             dry_run: false,
             declined: false,
+            service_outcomes,
             outcomes,
         });
     }
@@ -595,6 +817,7 @@ pub async fn apply_manifest_with_io(
     // --- Confirmation & Widened Elevation Gate ---
     let elevations = planned.all_elevations();
     let is_tty = prompt_io.is_tty();
+    let mut plan_printed = false;
     if !is_tty {
         if !opts.yes {
             bail!(
@@ -613,6 +836,7 @@ pub async fn apply_manifest_with_io(
         }
     } else if !elevations.is_empty() && !opts.allow_unsafe {
         prompt_io.print_plan(&plan_text)?;
+        plan_printed = true;
         let confirmed = prompt_io.prompt_confirm(
             "Manifest introduces security-sensitive elevation(s) listed above. Apply anyway? [y/N] ",
         )?;
@@ -622,11 +846,13 @@ pub async fn apply_manifest_with_io(
                 plan_text,
                 dry_run: false,
                 declined: true,
+                service_outcomes: Vec::new(),
                 outcomes: Vec::new(),
             });
         }
     } else if !opts.yes {
         prompt_io.print_plan(&plan_text)?;
+        plan_printed = true;
         let confirmed = prompt_io.prompt_confirm("Apply these changes? [y/N] ")?;
         if !confirmed {
             return Ok(ApplyReport {
@@ -634,21 +860,157 @@ pub async fn apply_manifest_with_io(
                 plan_text,
                 dry_run: false,
                 declined: true,
+                service_outcomes: Vec::new(),
                 outcomes: Vec::new(),
             });
         }
     }
 
+    // Always emit the full resolved services plan to stderr EVEN under `--yes` so scripted
+    // runs leave a visible audit trail of every added/updated/removed service's resolved
+    // `exec` argv and `cwd` (`#6792`).
+    if !plan_printed
+        && let Some(ref svc_plan) = planned.services
+        && svc_plan.changed
+    {
+        let resolved_services_plan = format_services_plan_section(svc_plan);
+        if !resolved_services_plan.is_empty() {
+            prompt_io.print_plan(&resolved_services_plan)?;
+        }
+    }
+
+    // --- Reconcile `[services.*]` STRICTLY BEFORE reloading `[pens.*]` (`D-129`) ---
+    let mut service_outcomes: Vec<ApplyServiceOutcome> = Vec::new();
+    let mut services_failed = false;
+
+    if let Some(ref svc_plan) = planned.services {
+        let mut live_ledger = svc_plan.existing_ledger.clone();
+
+        for item in &svc_plan.diff_items {
+            if item.op == PlanDiffOp::Unchanged {
+                service_outcomes.push(ApplyServiceOutcome {
+                    name: item.name.clone(),
+                    status: ApplyServiceStatus::Unchanged,
+                    message: "unchanged".to_owned(),
+                });
+            }
+        }
+
+        if svc_plan.changed {
+            for name in &svc_plan.to_remove {
+                if services_failed {
+                    service_outcomes.push(ApplyServiceOutcome {
+                        name: name.clone(),
+                        status: ApplyServiceStatus::Skipped,
+                        message: "skipped after earlier service failure".to_owned(),
+                    });
+                    continue;
+                }
+                match uninstall_addon_service(service_env, service_runner, name) {
+                    Ok(out) => {
+                        live_ledger.services.remove(name);
+                        if let Err(err) = save_services_ledger(state_dir, &live_ledger) {
+                            services_failed = true;
+                            service_outcomes.push(ApplyServiceOutcome {
+                                name: name.clone(),
+                                status: ApplyServiceStatus::Failed,
+                                message: format!("removed OS unit but failed persisting services.json: {err}"),
+                            });
+                        } else {
+                            service_outcomes.push(ApplyServiceOutcome {
+                                name: name.clone(),
+                                status: ApplyServiceStatus::Applied,
+                                message: format!("removed ({})", out.detail),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        services_failed = true;
+                        service_outcomes.push(ApplyServiceOutcome {
+                            name: name.clone(),
+                            status: ApplyServiceStatus::Failed,
+                            message: format!("failed removing addon service: {err}"),
+                        });
+                    }
+                }
+            }
+
+            for (name, spec) in &svc_plan.to_install {
+                if services_failed {
+                    service_outcomes.push(ApplyServiceOutcome {
+                        name: name.clone(),
+                        status: ApplyServiceStatus::Skipped,
+                        message: "skipped after earlier service failure".to_owned(),
+                    });
+                    continue;
+                }
+                match install_addon_service(service_env, service_runner, name, spec) {
+                    Ok(AddonServiceInstallOutcome::Installed {
+                        label,
+                        started,
+                        note,
+                        ..
+                    }) => {
+                        live_ledger.services.insert(name.clone(), spec.clone());
+                        if let Err(err) = save_services_ledger(state_dir, &live_ledger) {
+                            services_failed = true;
+                            service_outcomes.push(ApplyServiceOutcome {
+                                name: name.clone(),
+                                status: ApplyServiceStatus::Failed,
+                                message: format!(
+                                    "installed {label} but failed persisting services.json: {err}"
+                                ),
+                            });
+                        } else {
+                            let mut msg = if started {
+                                format!("installed and started ({label})")
+                            } else {
+                                format!("installed ({label})")
+                            };
+                            if let Some(n) = note {
+                                msg.push_str(&format!(" — {n}"));
+                            }
+                            service_outcomes.push(ApplyServiceOutcome {
+                                name: name.clone(),
+                                status: ApplyServiceStatus::Applied,
+                                message: msg,
+                            });
+                        }
+                    }
+                    Ok(AddonServiceInstallOutcome::Skipped { reason, .. }) => {
+                        service_outcomes.push(ApplyServiceOutcome {
+                            name: name.clone(),
+                            status: ApplyServiceStatus::Skipped,
+                            message: format!("skipped ({reason})"),
+                        });
+                    }
+                    Err(err) => {
+                        services_failed = true;
+                        service_outcomes.push(ApplyServiceOutcome {
+                            name: name.clone(),
+                            status: ApplyServiceStatus::Failed,
+                            message: format!("failed installing addon service: {err}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // --- Phases 1, 2, 3 per pen in deterministic sorted order (stop-and-report on first failure) ---
     let mut outcomes: Vec<ApplyPenOutcome> = Vec::with_capacity(pen_contexts.len());
-    let mut stop_remaining = false;
+    let mut stop_remaining = services_failed;
 
     for ctx in pen_contexts {
         if stop_remaining {
             outcomes.push(ApplyPenOutcome {
                 pen_slug: ctx.plan.pen_slug.clone(),
                 status: ApplyPenStatus::Skipped,
-                message: "skipped after earlier pen failure".to_owned(),
+                message: if services_failed {
+                    "skipped after earlier service failure".to_owned()
+                } else {
+                    "skipped after earlier pen failure".to_owned()
+                },
                 published_seq: None,
                 registry_ahead: false,
             });
@@ -665,9 +1027,12 @@ pub async fn apply_manifest_with_io(
             continue;
         }
 
+        let store = store_opt
+            .as_mut()
+            .expect("store opened whenever pen_contexts is non-empty");
         let outcome = apply_single_pen(
             state_dir,
-            &mut store,
+            store,
             keychain,
             ctx,
             ipc_active,
@@ -685,6 +1050,7 @@ pub async fn apply_manifest_with_io(
         plan_text,
         dry_run: false,
         declined: false,
+        service_outcomes,
         outcomes,
     })
 }
@@ -926,26 +1292,46 @@ async fn apply_single_pen(
                 atomic_write_private(&connects_path, &connects_bytes)?;
                 wrote_connects = true;
             }
-            if write_shares
-                && let Err(err) = atomic_write_private(&shares_path, &shares_bytes)
-            {
-                if wrote_connects {
-                    let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+            if write_shares {
+                if let Err(err) = hogman_hostd::config::preserve_v1_backup_before_v2_overwrite(
+                    &shares_path,
+                    hogman_hostd::config::MAX_LOCAL_SHARES_FILE_BYTES,
+                ) {
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(crate::CliError::Config(err.to_string()));
                 }
-                return Err(err);
-            } else if write_shares {
+                if let Err(err) = atomic_write_private(&shares_path, &shares_bytes) {
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(err);
+                }
                 wrote_shares = true;
             }
-            if write_streams
-                && let Err(err) = atomic_write_private(&streams_path, &streams_bytes)
-            {
-                if wrote_shares {
-                    let _ = restore_file_bytes(&shares_path, rb.prev_shares_bytes.as_deref());
+            if write_streams {
+                if let Err(err) = hogman_hostd::config::preserve_v1_backup_before_v2_overwrite(
+                    &streams_path,
+                    hogman_hostd::config::MAX_LOCAL_STREAMS_FILE_BYTES,
+                ) {
+                    if wrote_shares {
+                        let _ = restore_file_bytes(&shares_path, rb.prev_shares_bytes.as_deref());
+                    }
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(crate::CliError::Config(err.to_string()));
                 }
-                if wrote_connects {
-                    let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                if let Err(err) = atomic_write_private(&streams_path, &streams_bytes) {
+                    if wrote_shares {
+                        let _ = restore_file_bytes(&shares_path, rb.prev_shares_bytes.as_deref());
+                    }
+                    if wrote_connects {
+                        let _ = restore_file_bytes(&connects_path, rb.prev_connects_bytes.as_deref());
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
 
             // Persist local host shares sequence & pins when metadata changed (online OR offline).

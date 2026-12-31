@@ -1,14 +1,16 @@
-//! Canonical 11-field `hogman.toml` (`version = 1`) schema, BOM sniffing, pre-deserialization
-//! migration error diagnostics for removed `v0.2.14` keys, absolute-path enforcement, and
-//! deterministic canonical TOML serialization.
+//! Canonical 13-field `hogman.toml` (`version = 1`) schema, BOM sniffing, built-in
+//! `{home}` / `{state_dir}` path placeholder expansion/shortening, absolute-path enforcement,
+//! and deterministic canonical TOML serialization.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::bail;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::service::{resolve_clean_absolute_path, strip_windows_verbatim_prefix};
 
 /// Supported `hogman.toml` schema version.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -36,12 +38,19 @@ const fn default_true() -> bool {
 /// Top-level `hogman.toml` (`version = 1`) manifest.
 ///
 /// Structurally secret-free: never carries keys, secrets, `group_id`s, `grant_id`s,
-/// or `device_pubkey`s.
+/// `device_pubkey`s, or inline environment variable maps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HogmanManifest {
     /// Required schema version (must equal [`MANIFEST_VERSION`] = `1`).
     pub version: u32,
+    /// Optional host-wide declarative OS-native addon services (`[services.<name>]`).
+    ///
+    /// When `None` (section omitted), `hogman apply` leaves existing managed addon services
+    /// untouched. When `Some(map)`, `hogman apply` reconciles to that exact set (`services = {}`
+    /// removes all managed addon services).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<BTreeMap<String, ServiceManifestEntry>>,
     /// Per-pen declarative configuration keyed strictly by `pen_slug` in deterministic sorted order.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pens: BTreeMap<String, PenManifest>,
@@ -52,6 +61,7 @@ impl HogmanManifest {
     pub fn empty() -> Self {
         Self {
             version: MANIFEST_VERSION,
+            services: None,
             pens: BTreeMap::new(),
         }
     }
@@ -71,6 +81,24 @@ impl HogmanManifest {
         }
         Ok(rendered)
     }
+}
+
+/// One declarative OS-native addon service under `[services.<name>]` (`D-129`).
+///
+/// Trust model: `[services.<name>]` runs arbitrary local code as your OS user at every login.
+/// Hogman passes `exec` directly as an OS `argv` array (avoiding shell word-splitting bugs),
+/// enforces `#4401` binary/`cwd` ownership checks and OS-unit isolation, and keeps `hogman.toml`
+/// structurally secret-free (no inline `env` map) — it does NOT claim a command/shell denylist
+/// or sandbox as a security boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceManifestEntry {
+    /// OS `argv` array (`1..=64` entries).
+    /// Supports strictly `{home}` and `{state_dir}` placeholders (other `{...}` or `$` fail closed).
+    pub exec: Vec<String>,
+    /// Optional absolute working directory (supports strictly `{home}` and `{state_dir}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// Declarative per-pen configuration under `[pens.<pen_slug>]`.
@@ -290,4 +318,212 @@ pub fn validate_manifest_absolute_path(field_label: &str, raw: &str) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// Resolves the current OS user's home directory (`HOME` on Unix; `USERPROFILE` or `HOME` on Windows).
+pub fn resolve_system_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn normalize_placeholder_base(path: &Path) -> Option<String> {
+    let clean = strip_windows_verbatim_prefix(path);
+    let mut s = clean.to_str()?.to_owned();
+    if s.is_empty() {
+        return None;
+    }
+    while s.len() > 1
+        && (s.ends_with('/') || s.ends_with('\\'))
+        && !s.ends_with(":/")
+        && !s.ends_with(":\\")
+    {
+        s.pop();
+    }
+    Some(s)
+}
+
+fn resolve_placeholder_base(
+    field_label: &str,
+    token: &str,
+    path: &Path,
+) -> anyhow::Result<String> {
+    let clean = resolve_clean_absolute_path(path)?;
+    normalize_placeholder_base(&clean).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{field_label}: cannot expand '{token}': resolved path is not valid UTF-8"
+        )
+    })
+}
+
+/// Deterministically expands ONLY exact built-in `{home}` and `{state_dir}` tokens in a
+/// `[services.<name>]` `exec` argument or `cwd` value (single-pass, normalizing both bases
+/// uniformly via [`resolve_clean_absolute_path`] and stripping any Windows `\\?\` prefix), and
+/// FAILS CLOSED on any other `{...}` placeholder (e.g. `{HOME}`, `{foo}`, `{}`) or any `$`
+/// environment-variable syntax (e.g. `$HOME`, `${USER}`) instead of silently passing them
+/// through (`#6792`).
+pub fn expand_service_placeholders(
+    field_label: &str,
+    raw: &str,
+    home_dir: Option<&Path>,
+    state_dir: &Path,
+) -> anyhow::Result<String> {
+    const HOME_TOKEN: &str = "{home}";
+    const STATE_DIR_TOKEN: &str = "{state_dir}";
+
+    if !raw.contains('{') && !raw.contains('$') {
+        return Ok(raw.to_owned());
+    }
+
+    let mut cached_home_str: Option<String> = None;
+    let mut cached_state_str: Option<String> = None;
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        if rest.starts_with(HOME_TOKEN) {
+            let home_str = match cached_home_str {
+                Some(ref s) => s.as_str(),
+                None => {
+                    let home_path = home_dir.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{field_label}: cannot expand '{HOME_TOKEN}': HOME / USERPROFILE is unset"
+                        )
+                    })?;
+                    let normalized = resolve_placeholder_base(field_label, HOME_TOKEN, home_path)?;
+                    cached_home_str.insert(normalized).as_str()
+                }
+            };
+            out.push_str(home_str);
+            i += HOME_TOKEN.len();
+        } else if rest.starts_with(STATE_DIR_TOKEN) {
+            let state_str = match cached_state_str {
+                Some(ref s) => s.as_str(),
+                None => {
+                    let normalized =
+                        resolve_placeholder_base(field_label, STATE_DIR_TOKEN, state_dir)?;
+                    cached_state_str.insert(normalized).as_str()
+                }
+            };
+            out.push_str(state_str);
+            i += STATE_DIR_TOKEN.len();
+        } else if rest.starts_with('{') {
+            let token_end = rest.find('}').map(|pos| pos + 1).unwrap_or(rest.len());
+            let bad_token = &rest[..token_end];
+            bail!(
+                "{field_label}: unsupported placeholder {bad_token:?} (only '{{home}}' and '{{state_dir}}' are supported in [services.<name>])"
+            );
+        } else if rest.starts_with('$') {
+            bail!(
+                "{field_label}: environment variable syntax '$' is not supported in [services.<name>] (only '{{home}}' and '{{state_dir}}' placeholders are supported)"
+            );
+        } else {
+            let ch = rest.chars().next().expect("non-empty slice");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+fn try_shorten_prefix(value: &str, prefix: &str, token: &str) -> Option<String> {
+    if prefix.is_empty() || prefix == "/" || prefix.ends_with(":\\") || prefix.ends_with(":/") {
+        return None;
+    }
+    let matched_len = if value.starts_with(prefix) {
+        Some(prefix.len())
+    } else {
+        #[cfg(windows)]
+        {
+            if value.len() >= prefix.len()
+                && value.is_char_boundary(prefix.len())
+                && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                Some(prefix.len())
+            } else {
+                None
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }?;
+    let rest = &value[matched_len..];
+    if rest.is_empty() {
+        Some(token.to_owned())
+    } else if rest.starts_with('/') || rest.starts_with('\\') {
+        Some(format!("{token}{rest}"))
+    } else {
+        None
+    }
+}
+
+fn collect_prefix_candidates(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(clean) = resolve_clean_absolute_path(path)
+        && let Some(s) = normalize_placeholder_base(&clean)
+    {
+        out.push(s);
+    }
+    if let Some(s) = normalize_placeholder_base(path)
+        && !out.contains(&s)
+    {
+        out.push(s);
+    }
+    out
+}
+
+fn shorten_single_path_value(
+    value: &str,
+    state_prefixes: &[String],
+    home_prefixes: &[String],
+) -> Option<String> {
+    // Shorten `<state_dir>` prefix FIRST, then `$HOME` prefix, strictly on path boundaries.
+    for prefix in state_prefixes {
+        if let Some(short) = try_shorten_prefix(value, prefix, "{state_dir}") {
+            return Some(short);
+        }
+    }
+    for prefix in home_prefixes {
+        if let Some(short) = try_shorten_prefix(value, prefix, "{home}") {
+            return Some(short);
+        }
+    }
+    None
+}
+
+/// Shortens `<state_dir>` prefix first (on strict `/` / `\` / exact-match path boundaries)
+/// to `{state_dir}`, then `$HOME` prefix to `{home}` for portable `hogman export` output.
+pub fn shorten_service_placeholders(
+    raw: &str,
+    home_dir: Option<&Path>,
+    state_dir: &Path,
+) -> String {
+    let state_prefixes = collect_prefix_candidates(state_dir);
+    let home_prefixes = home_dir
+        .map(collect_prefix_candidates)
+        .unwrap_or_default();
+
+    if let Some(short) = shorten_single_path_value(raw, &state_prefixes, &home_prefixes) {
+        return short;
+    }
+    // Also shorten `--flag=<path>` arguments cleanly on strict path boundaries.
+    if raw.starts_with("--")
+        && let Some((flag, val)) = raw.split_once('=')
+        && let Some(short_val) = shorten_single_path_value(val, &state_prefixes, &home_prefixes)
+    {
+        return format!("{flag}={short_val}");
+    }
+    raw.to_owned()
 }

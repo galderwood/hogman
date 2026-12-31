@@ -328,7 +328,7 @@ pub enum Commands {
     #[command(hide = true)]
     NativeHost(Box<NativeHostArgs>),
 
-    /// Manage the unified per-user `hogman-daemon` background service (zero `sudo`).
+    /// Manage the per-user `hogman-daemon` and declarative addon background services (zero `sudo`).
     Service {
         #[command(subcommand)]
         action: ServiceCommand,
@@ -370,10 +370,10 @@ pub enum Commands {
         refresh_secs: Option<u64>,
     },
 
-    /// Reconcile local shares, persistent listeners, and persistent connects from a declarative `hogman.toml`.
+    /// Reconcile local shares, persistent listeners, connects, and addon services from `hogman.toml`.
     Apply(ApplyArgs),
 
-    /// Export this machine's local shares, persistent listeners, and persistent connects as `hogman.toml` (read-only, zero network, secret-free).
+    /// Export local shares, persistent listeners, connects, and addon services as `hogman.toml` (read-only, zero network, secret-free).
     Export(ExportArgs),
 
     /// Send a file or folder directly peer-to-peer to another device in your pen (direct UDP only, zero relay bytes).
@@ -1505,18 +1505,50 @@ pub enum ServiceCommand {
         binary: Option<PathBuf>,
     },
 
-    /// Show per-user background service installation and runtime status.
+    /// Show status for `hogman-daemon` and all managed addon services.
     Status,
 
-    /// Start the installed per-user `hogman-daemon` background service.
-    Start,
+    /// Start `hogman-daemon` (default), one managed addon `<name>`, or `--all`.
+    Start {
+        /// Managed addon service name from `hogman.toml`.
+        #[arg(value_name = "NAME", conflicts_with = "all")]
+        name: Option<String>,
 
-    /// Stop the running per-user `hogman-daemon` background service.
-    Stop,
+        /// Target `hogman-daemon` and all managed addon services.
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
 
-    /// Restart the installed per-user `hogman-daemon` background service.
-    Restart,
+    /// Stop `hogman-daemon` (default), one managed addon `<name>`, or `--all`.
+    Stop {
+        /// Managed addon service name from `hogman.toml`.
+        #[arg(value_name = "NAME", conflicts_with = "all")]
+        name: Option<String>,
 
-    /// Stop, disable/unload, and remove the installed per-user `hogman-daemon` background service.
-    Uninstall,
+        /// Target `hogman-daemon` and all managed addon services.
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
+
+    /// Restart `hogman-daemon` (default), one managed addon `<name>`, or `--all`.
+    Restart {
+        /// Managed addon service name from `hogman.toml`.
+        #[arg(value_name = "NAME", conflicts_with = "all")]
+        name: Option<String>,
+
+        /// Target `hogman-daemon` and all managed addon services.
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
+
+    /// Stop, disable/unload, and remove `hogman-daemon` (default), one managed addon `<name>`, or `--all`.
+    Uninstall {
+        /// Managed addon service name from `hogman.toml`.
+        #[arg(value_name = "NAME", conflicts_with = "all")]
+        name: Option<String>,
+
+        /// Target `hogman-daemon` and all managed addon services.
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
 }

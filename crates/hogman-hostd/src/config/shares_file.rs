@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 use hogman_acme::ShareFqdn;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use super::secret_io::CONFIG_TMP_NONCE;
 #[cfg(unix)]
@@ -29,6 +30,10 @@ pub const LOCAL_SHARES_FILE_VERSION: u32 = 2;
 
 /// Maximum allowed size of a local `shares.json` file (`256 KiB`).
 pub const MAX_LOCAL_SHARES_FILE_BYTES: u64 = 256 * 1024;
+
+const fn default_true() -> bool {
+    true
+}
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -248,7 +253,7 @@ impl Default for LocalSharesFile {
 }
 
 impl LocalSharesFile {
-    /// Creates a new v1 [`LocalSharesFile`].
+    /// Creates a new v2 [`LocalSharesFile`].
     pub fn new(pen_slug: Option<String>, shares: Vec<LocalShareSpec>) -> Self {
         Self {
             version: LOCAL_SHARES_FILE_VERSION,
@@ -257,7 +262,7 @@ impl LocalSharesFile {
         }
     }
 
-    /// Creates an empty v1 [`LocalSharesFile`].
+    /// Creates an empty v2 [`LocalSharesFile`].
     pub fn empty(pen_slug: Option<String>) -> Self {
         Self::new(pen_slug, Vec::new())
     }
@@ -282,24 +287,40 @@ impl LocalSharesFile {
     /// - zero symlink traversal on ancestor directories and target file (`O_NOFOLLOW | O_NONBLOCK`)
     /// - `fstat` regular file, owner UID == current `euid`, mode `0600` or `0400` (`(mode & 0o7177) == 0`)
     /// - bounded size `<= 256 KiB`
-    /// - schema `version == 1`
+    /// - schema `version == 2` (or lossless in-memory upgrade from authentic `version == 1`)
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let raw = read_strict_owner_file(path, MAX_LOCAL_SHARES_FILE_BYTES)?;
-        parse_local_shares_json(path, &raw)
+        parse_local_shares_json_with_source_version(path, &raw).map(|(file, _)| file)
     }
 
     /// Loads a [`LocalSharesFile`] if it exists, returning `Ok(None)` ONLY when `path`
     /// genuinely does not exist (`ENOENT`). Any symlink (including dangling symlinks),
-    /// unsafe permission bits, wrong owner UID, oversized file, or invalid JSON fails closed.
+    /// unsafe permission bits, wrong owner UID, oversized file, invalid JSON, or
+    /// un-migratable legacy v1 file fails closed.
     pub fn load_from_file_optional(path: &Path) -> Result<Option<Self>> {
+        Ok(Self::load_from_file_optional_with_source_version(path)?.map(|(file, _)| file))
+    }
+
+    /// Like [`Self::load_from_file_optional`], also returning the on-disk schema version
+    /// (`1` when losslessly upgraded in memory, `2` when already current) so `hogman apply`
+    /// can persist the upgraded `version: 2` file even when share entries are unchanged.
+    pub fn load_from_file_optional_with_source_version(
+        path: &Path,
+    ) -> Result<Option<(Self, u32)>> {
         let Some(raw) = read_strict_owner_file_optional(path, MAX_LOCAL_SHARES_FILE_BYTES)? else {
             return Ok(None);
         };
-        Ok(Some(parse_local_shares_json(path, &raw)?))
+        Ok(Some(parse_local_shares_json_with_source_version(
+            path, &raw,
+        )?))
     }
 
     /// Atomically writes this [`LocalSharesFile`] to `path` with strict `0600` permissions,
     /// `O_NOFOLLOW`, zero symlink traversal, and `<= 256 KiB` size enforcement.
+    ///
+    /// When replacing an existing on-disk `version: 1` file, preserves the original v1 bytes
+    /// at `<path>.v1.bak` (`0600`, `O_NOFOLLOW`, rejecting symlink targets) first if no
+    /// backup already exists (`I-181`).
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         if self.version != LOCAL_SHARES_FILE_VERSION {
             return Err(HostdError::Config(format!(
@@ -310,6 +331,7 @@ impl LocalSharesFile {
         let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
             HostdError::Config(format!("failed to serialize local shares file: {err}"))
         })?;
+        let _ = preserve_v1_backup_before_v2_overwrite(path, MAX_LOCAL_SHARES_FILE_BYTES)?;
         write_strict_owner_file(path, &bytes, MAX_LOCAL_SHARES_FILE_BYTES)
     }
 
@@ -342,9 +364,260 @@ impl LocalSharesFile {
     }
 }
 
-fn parse_local_shares_json(path: &Path, raw: &str) -> Result<LocalSharesFile> {
-    // Check schema version before typed deserialization so unmigrated v1 files emit a clear
-    // migration error rather than a raw serde unknown-field error.
+/// Private v0.2.14 `shares.json` (`version = 1`) schema for strict lossless read-only upgrade.
+/// Never serialized — [`LocalSharesFile::save_to_file`] always writes `version = 2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LocalShareKindV1 {
+    Web,
+    Folder,
+    Game,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityHeaderConfigV1 {
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SetCookieGuardModeV1 {
+    #[default]
+    Strip,
+    Reject,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalSharesFileV1 {
+    version: u32,
+    #[serde(default)]
+    pen_slug: Option<String>,
+    #[serde(default)]
+    shares: Vec<LocalShareSpecV1>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalShareSpecV1 {
+    slug: String,
+    #[serde(default)]
+    fqdn: Option<String>,
+    kind: LocalShareKindV1,
+
+    #[serde(default)]
+    upstream_url: Option<String>,
+    #[serde(default)]
+    upstream_host: Option<String>,
+    #[serde(default)]
+    upstream_ca_pem: Option<PathBuf>,
+    #[serde(default)]
+    upstream_cert_sha256: Option<String>,
+    #[serde(default)]
+    upstream_server_name: Option<String>,
+
+    #[serde(default)]
+    root_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    allow_directory_listing: bool,
+    #[serde(default = "default_true")]
+    download_only: bool,
+    #[serde(default)]
+    trusted_site: bool,
+
+    #[serde(default)]
+    game_proto: Option<String>,
+    #[serde(default)]
+    backend_addr: Option<String>,
+
+    #[serde(default)]
+    identity_headers: IdentityHeaderConfigV1,
+    #[serde(default)]
+    set_cookie_guard: SetCookieGuardModeV1,
+    #[serde(default)]
+    direct_only: bool,
+    #[serde(default)]
+    forwarded_headers: Option<bool>,
+}
+
+fn upgrade_v1_shares_file(path: &Path, v1: LocalSharesFileV1) -> Result<LocalSharesFile> {
+    if v1.version != 1 {
+        return Err(HostdError::Config(format!(
+            "unsupported local shares file {} version {} (expected {LOCAL_SHARES_FILE_VERSION})",
+            path.display(),
+            v1.version
+        )));
+    }
+
+    let mut upgraded_shares = Vec::with_capacity(v1.shares.len());
+    for spec in v1.shares {
+        match spec.kind {
+            LocalShareKindV1::Web => {
+                if spec.root_dir.is_some()
+                    || spec.game_proto.is_some()
+                    || spec.backend_addr.is_some()
+                {
+                    return Err(HostdError::Config(format!(
+                        "local shares file {} web share {:?} must not set folder or game target fields",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.upstream_ca_pem.is_some() {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) web share {:?} sets removed 'upstream_ca_pem' option (replace with SPKI 'tls_pin' in hogman.toml and run 'hogman apply' to write v{LOCAL_SHARES_FILE_VERSION})",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.upstream_host.is_some() {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) web share {:?} sets removed 'upstream_host' option; update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.upstream_server_name.is_some() {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) web share {:?} sets removed 'upstream_server_name' option; update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.set_cookie_guard != SetCookieGuardModeV1::Strip {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) web share {:?} sets non-default 'set_cookie_guard' (v{LOCAL_SHARES_FILE_VERSION} always strips wider-domain Set-Cookie headers); update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.forwarded_headers == Some(false) {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) web share {:?} disables 'forwarded_headers' (v{LOCAL_SHARES_FILE_VERSION} always sends X-Forwarded-Proto/Host); update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.identity_headers.enabled {
+                    let raw_url = spec.upstream_url.as_deref().ok_or_else(|| {
+                        HostdError::Config(format!(
+                            "local shares file {} web share {:?} missing upstream_url",
+                            path.display(),
+                            spec.slug
+                        ))
+                    })?;
+                    let parsed_url = url::Url::parse(raw_url).map_err(|err| {
+                        HostdError::Config(format!(
+                            "local shares file {} web share {:?} has invalid upstream_url {raw_url:?}: {err}",
+                            path.display(),
+                            spec.slug
+                        ))
+                    })?;
+                    let is_loopback = parsed_url
+                        .host_str()
+                        .is_some_and(crate::ssrf::is_configured_loopback_host);
+                    if !is_loopback {
+                        return Err(HostdError::LegacySchemaVersion(format!(
+                            "legacy local shares file {} (version 1) web share {:?} enables 'identity_headers' on non-loopback target {raw_url:?} (v{LOCAL_SHARES_FILE_VERSION} injects identity headers only for loopback/UDS targets); update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                            path.display(),
+                            spec.slug
+                        )));
+                    }
+                }
+                upgraded_shares.push(LocalShareSpec {
+                    slug: spec.slug,
+                    fqdn: spec.fqdn,
+                    kind: LocalShareKind::Web,
+                    upstream_url: spec.upstream_url,
+                    tls_pin: spec.upstream_cert_sha256,
+                    root_dir: None,
+                    direct_only: spec.direct_only,
+                });
+            }
+            LocalShareKindV1::Folder => {
+                if spec.forwarded_headers.is_some() {
+                    return Err(HostdError::Config(format!(
+                        "local shares file {} folder share {:?}: forwarded_headers is only valid on web shares",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.upstream_url.is_some()
+                    || spec.upstream_host.is_some()
+                    || spec.upstream_ca_pem.is_some()
+                    || spec.upstream_cert_sha256.is_some()
+                    || spec.upstream_server_name.is_some()
+                    || spec.game_proto.is_some()
+                    || spec.backend_addr.is_some()
+                {
+                    return Err(HostdError::Config(format!(
+                        "local shares file {} folder share {:?} must not set web or game target fields",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.download_only {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) folder share {:?} uses removed 'download_only = true' mode (v{LOCAL_SHARES_FILE_VERSION} serves folders with sandboxed static-site CSP); update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if spec.trusted_site {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) folder share {:?} uses removed 'trusted_site = true' mode (v{LOCAL_SHARES_FILE_VERSION} always applies sandboxed static-site CSP); update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                if !spec.allow_directory_listing {
+                    return Err(HostdError::LegacySchemaVersion(format!(
+                        "legacy local shares file {} (version 1) folder share {:?} sets removed 'allow_directory_listing = false' (v{LOCAL_SHARES_FILE_VERSION} always renders directory listings when index.html is absent); update hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                        path.display(),
+                        spec.slug
+                    )));
+                }
+                upgraded_shares.push(LocalShareSpec {
+                    slug: spec.slug,
+                    fqdn: spec.fqdn,
+                    kind: LocalShareKind::Folder,
+                    upstream_url: None,
+                    tls_pin: None,
+                    root_dir: spec.root_dir,
+                    direct_only: spec.direct_only,
+                });
+            }
+            LocalShareKindV1::Game => {
+                return Err(HostdError::LegacySchemaVersion(format!(
+                    "legacy local shares file {} (version 1) contains retired game share {:?}; move game shares to 'hogman listen' / [pens.<slug>.listeners] in hogman.toml and re-run 'hogman apply' to replace with v{LOCAL_SHARES_FILE_VERSION}",
+                    path.display(),
+                    spec.slug
+                )));
+            }
+        }
+    }
+
+    warn!(
+        path = %path.display(),
+        shares = upgraded_shares.len(),
+        "loaded legacy v1 shares.json and upgraded in memory to v{LOCAL_SHARES_FILE_VERSION}; run 'hogman apply' or 'hogman share' to persist v{LOCAL_SHARES_FILE_VERSION}"
+    );
+    Ok(LocalSharesFile {
+        version: LOCAL_SHARES_FILE_VERSION,
+        pen_slug: v1.pen_slug,
+        shares: upgraded_shares,
+    })
+}
+
+fn parse_local_shares_json_with_source_version(
+    path: &Path,
+    raw: &str,
+) -> Result<(LocalSharesFile, u32)> {
+    // Inspect schema version before typed deserialization so authentic v1 files can be
+    // losslessly upgraded in memory or rejected with typed `HostdError::LegacySchemaVersion`,
+    // while corrupt JSON and unknown/future versions fail closed with `HostdError::Config`.
     let raw_val: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
         HostdError::Config(format!(
             "failed to parse local shares file {}: {err}",
@@ -355,10 +628,13 @@ fn parse_local_shares_json(path: &Path, raw: &str) -> Result<LocalSharesFile> {
         && ver != u64::from(LOCAL_SHARES_FILE_VERSION)
     {
         if ver == 1 {
-            return Err(HostdError::Config(format!(
-                "unsupported legacy local shares file {} version 1 (expected {LOCAL_SHARES_FILE_VERSION}); re-run 'hogman apply' or 'hogman share' to migrate to v0.2.15 format (move game shares to 'hogman listen' / [pens.<slug>.listeners])",
-                path.display()
-            )));
+            let v1: LocalSharesFileV1 = serde_json::from_value(raw_val).map_err(|err| {
+                HostdError::Config(format!(
+                    "failed to parse legacy v1 local shares file {}: {err}",
+                    path.display()
+                ))
+            })?;
+            return Ok((upgrade_v1_shares_file(path, v1)?, 1));
         }
         return Err(HostdError::Config(format!(
             "unsupported local shares file {} version {ver} (expected {LOCAL_SHARES_FILE_VERSION})",
@@ -378,7 +654,7 @@ fn parse_local_shares_json(path: &Path, raw: &str) -> Result<LocalSharesFile> {
             parsed.version
         )));
     }
-    Ok(parsed)
+    Ok((parsed, LOCAL_SHARES_FILE_VERSION))
 }
 
 /// Maximum attempts for atomic file replacement on Windows when Defender or the search
@@ -540,6 +816,182 @@ pub fn read_strict_owner_file_optional(path: &Path, max_bytes: u64) -> Result<Op
             path.display()
         ))
     })
+}
+
+/// Returns the sibling one-time backup path (`<path>.v1.bak`) used to preserve an
+/// existing on-disk `version: 1` `shares.json` or `streams.json` before replacing it
+/// with `version: 2` (`I-181`).
+pub fn legacy_v1_backup_path(path: &Path) -> Result<PathBuf> {
+    validate_file_path_basic(path)?;
+    let base_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        HostdError::Config(format!("file path {} has invalid filename", path.display()))
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.join(format!("{base_name}.v1.bak")))
+}
+
+fn check_not_symlink_or_reparse(path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    let is_symlink_or_reparse = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            meta.file_type().is_symlink()
+        }
+    };
+    if is_symlink_or_reparse {
+        return Err(HostdError::Config(format!(
+            "refusing legacy v1 backup {}: destination is a symlink",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that `<path>.v1.bak` (if it already exists) is a regular, non-symlink,
+/// owner-only file. Returns `Ok(true)` if a valid backup already exists (so callers preserve
+/// it without overwriting), `Ok(false)` if absent, or `Err(HostdError::Config)` fail-closed
+/// on symlink, non-regular file, unsafe permissions, or foreign owner (`I-181`).
+pub fn validate_legacy_v1_backup_slot(path: &Path) -> Result<bool> {
+    let backup_path = legacy_v1_backup_path(path)?;
+    if let Some(parent) = backup_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = verify_ancestors_no_symlinks(parent)?;
+    }
+    match std::fs::symlink_metadata(&backup_path) {
+        Ok(meta) => {
+            check_not_symlink_or_reparse(&backup_path, &meta)?;
+            if !meta.file_type().is_file() {
+                return Err(HostdError::Config(format!(
+                    "refusing legacy v1 backup {}: existing path is not a regular file",
+                    backup_path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let mode = meta.permissions().mode() & 0o7777;
+                if (mode & 0o7177) != 0 {
+                    return Err(HostdError::Config(format!(
+                        "refusing legacy v1 backup {}: existing backup has unsafe permissions {:04o}; require 0600 or 0400",
+                        backup_path.display(),
+                        mode
+                    )));
+                }
+                let expected_uid = current_effective_uid()?;
+                if meta.uid() != expected_uid {
+                    return Err(HostdError::Config(format!(
+                        "refusing legacy v1 backup {}: existing backup is owned by UID {}, expected current UID {expected_uid}",
+                        backup_path.display(),
+                        meta.uid()
+                    )));
+                }
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(HostdError::Config(format!(
+            "failed to stat legacy v1 backup {}: {err}",
+            backup_path.display()
+        ))),
+    }
+}
+
+/// Preserves an existing on-disk `version: 1` owner-only file at `<path>.v1.bak` (`0600`,
+/// `O_NOFOLLOW`, rejecting symlink targets) BEFORE overwriting `path` with `version: 2` (`I-181`).
+///
+/// - Returns `Ok(None)` when `path` does not exist, is not `version: 1`, or a valid
+///   `<path>.v1.bak` already exists (never overwriting the original v1 backup).
+/// - Fails closed if `<path>.v1.bak` is a symlink (including a dangling symlink),
+///   non-regular file, foreign-owned, or has unsafe permissions.
+pub fn preserve_v1_backup_before_v2_overwrite(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<PathBuf>> {
+    let Some(existing_raw) = read_strict_owner_file_optional(path, max_bytes)? else {
+        return Ok(None);
+    };
+    let is_v1 = serde_json::from_str::<serde_json::Value>(&existing_raw)
+        .ok()
+        .and_then(|v| v.get("version").and_then(|ver| ver.as_u64()))
+        == Some(1);
+    if !is_v1 {
+        return Ok(None);
+    }
+
+    let backup_path = legacy_v1_backup_path(path)?;
+    if validate_legacy_v1_backup_slot(path)? {
+        return Ok(None);
+    }
+
+    #[cfg(unix)]
+    let parent = backup_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Atomic `create_new` (`O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK`, mode 0600):
+    // fails closed if a symlink or file races into place at `backup_path`.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(
+            crate::unix_sock::unix_o_nofollow() | crate::unix_sock::unix_o_nonblock(),
+        );
+    }
+    let mut file = match opts.open(&backup_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = validate_legacy_v1_backup_slot(path)?;
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(HostdError::Config(format!(
+                "failed creating legacy v1 backup {} with O_NOFOLLOW: {err}",
+                backup_path.display()
+            )));
+        }
+    };
+
+    let write_res: io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(existing_raw.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut dir_opts = std::fs::OpenOptions::new();
+            dir_opts.read(true).custom_flags(
+                crate::unix_sock::unix_o_directory() | crate::unix_sock::unix_o_nofollow(),
+            );
+            if let Ok(dir) = dir_opts.open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(HostdError::Io(err));
+    }
+
+    Ok(Some(backup_path))
 }
 
 /// Atomically writes `bytes` to `path` with `0600` permissions, `O_NOFOLLOW`, zero symlink

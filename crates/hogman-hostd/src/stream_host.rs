@@ -56,7 +56,7 @@ use hogman_net::stream::{
 };
 use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
@@ -1817,7 +1817,7 @@ impl StreamHostServer {
                 splice_bidirectional_with_idle_timeout(
                     send,
                     recv,
-                    local_tcp,
+                    LocalSpliceStream::Tcp(local_tcp),
                     service.idle_timeout(),
                     host_cancel,
                     peer_session_cancel,
@@ -1998,7 +1998,7 @@ impl StreamHostServer {
                     splice_bidirectional_with_idle_timeout(
                         send,
                         recv,
-                        local_unix,
+                        LocalSpliceStream::Unix(local_unix),
                         service.idle_timeout(),
                         host_cancel,
                         peer_session_cancel,
@@ -2541,23 +2541,141 @@ pub(crate) async fn wait_for_idle_timeout(
     }
 }
 
+enum LocalSpliceStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+enum LocalSpliceReadHalf {
+    Tcp(tokio::net::tcp::OwnedReadHalf),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedReadHalf),
+}
+
+enum LocalSpliceWriteHalf {
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedWriteHalf),
+}
+
+impl LocalSpliceStream {
+    fn into_split(self) -> (LocalSpliceReadHalf, LocalSpliceWriteHalf) {
+        match self {
+            Self::Tcp(stream) => {
+                let (read, write) = stream.into_split();
+                (
+                    LocalSpliceReadHalf::Tcp(read),
+                    LocalSpliceWriteHalf::Tcp(write),
+                )
+            }
+            #[cfg(unix)]
+            Self::Unix(stream) => {
+                let (read, write) = stream.into_split();
+                (
+                    LocalSpliceReadHalf::Unix(read),
+                    LocalSpliceWriteHalf::Unix(write),
+                )
+            }
+        }
+    }
+}
+
+impl LocalSpliceReadHalf {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(read) => read.read(buf).await,
+            #[cfg(unix)]
+            Self::Unix(read) => read.read(buf).await,
+        }
+    }
+
+    async fn ready(&self, interest: tokio::io::Interest) -> std::io::Result<tokio::io::Ready> {
+        match self {
+            Self::Tcp(read) => read.as_ref().ready(interest).await,
+            #[cfg(unix)]
+            Self::Unix(read) => read.as_ref().ready(interest).await,
+        }
+    }
+}
+
+impl LocalSpliceWriteHalf {
+    async fn write_all(&mut self, src: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(write) => write.write_all(src).await,
+            #[cfg(unix)]
+            Self::Unix(write) => write.write_all(src).await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(write) => write.shutdown().await,
+            #[cfg(unix)]
+            Self::Unix(write) => write.shutdown().await,
+        }
+    }
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Waits after `local_read` hits `Ok(0)` to distinguish a full backend `close()` from a
+/// write-only half-close (`shutdown(SHUT_WR)` on an upload-only backend).
+///
+/// Returns `true` iff the backend closed its read side too (`is_write_closed()` or readiness
+/// error — immediate on Unix `close()` and on TCP `RST`), so `quic_to_local` emits
+/// `STOP_SENDING(0)` and frees the hostd concurrency slot immediately instead of idling for
+/// the full 30-minute idle timeout.
+async fn wait_for_write_closed(
+    local_read: &LocalSpliceReadHalf,
+    quic_done: &CancellationToken,
+    io_err_cancel: &CancellationToken,
+) -> bool {
+    loop {
+        let ready_res = tokio::select! {
+            biased;
+            _ = quic_done.cancelled() => return false,
+            _ = io_err_cancel.cancelled() => return false,
+            res = local_read.ready(tokio::io::Interest::WRITABLE) => res,
+        };
+        match ready_res {
+            Ok(ready) if ready.is_write_closed() => return true,
+            Ok(_) => {
+                tokio::select! {
+                    biased;
+                    _ = quic_done.cancelled() => return false,
+                    _ = io_err_cancel.cancelled() => return false,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn splice_bidirectional_with_idle_timeout<S>(
+async fn splice_bidirectional_with_idle_timeout(
     send: NetSendStream,
     recv: NetRecvStream,
-    local_stream: S,
+    local_stream: LocalSpliceStream,
     idle_timeout: Duration,
     host_cancel: CancellationToken,
     service_cancel: CancellationToken,
     acl_cancel: CancellationToken,
     direct_loss_cancel: CancellationToken,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) {
     let started = tokio::time::Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
     let abort_flag = Arc::new(AtomicBool::new(false));
     let io_err_cancel = CancellationToken::new();
+    let quic_done = CancellationToken::new();
+    let backend_write_closed = CancellationToken::new();
 
     let mut send_guard = ResetSendOnAbort {
         send,
@@ -2570,16 +2688,23 @@ async fn splice_bidirectional_with_idle_timeout<S>(
         stop_code: HOSTD_CLOSE_CODE_REVOKED,
     };
 
-    let (mut local_read, mut local_write) = tokio::io::split(local_stream);
+    let (mut local_read, mut local_write) = local_stream.into_split();
 
     let activity_a = Arc::clone(&last_activity_ms);
     let io_err_a = io_err_cancel.clone();
+    let quic_done_tx = quic_done.clone();
+    let backend_closed_rx = backend_write_closed.clone();
     let quic_to_local = async move {
+        let _quic_done_guard = CancelOnDrop(quic_done_tx);
         let mut buf = vec![0u8; SPLICE_BUF_BYTES];
         loop {
             let read_res = tokio::select! {
                 biased;
                 _ = io_err_a.cancelled() => return,
+                _ = backend_closed_rx.cancelled() => {
+                    let _ = recv_guard.recv.stop(0);
+                    return;
+                }
                 res = recv_guard.recv.read(&mut buf) => res,
             };
             match read_res {
@@ -2589,7 +2714,12 @@ async fn splice_bidirectional_with_idle_timeout<S>(
                 }
                 Ok(n) => {
                     record_activity(started, &activity_a);
-                    if let Err(err) = local_write.write_all(&buf[..n]).await {
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = io_err_a.cancelled() => return,
+                        res = local_write.write_all(&buf[..n]) => res,
+                    };
+                    if let Err(err) = write_res {
                         if matches!(
                             err.kind(),
                             std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
@@ -2615,6 +2745,8 @@ async fn splice_bidirectional_with_idle_timeout<S>(
 
     let activity_b = Arc::clone(&last_activity_ms);
     let io_err_b = io_err_cancel.clone();
+    let quic_done_rx = quic_done.clone();
+    let backend_closed_tx = backend_write_closed.clone();
     let local_to_quic = async move {
         let mut buf = vec![0u8; SPLICE_BUF_BYTES];
         loop {
@@ -2626,6 +2758,9 @@ async fn splice_bidirectional_with_idle_timeout<S>(
             match read_res {
                 Ok(0) => {
                     let _ = send_guard.send.finish();
+                    if wait_for_write_closed(&local_read, &quic_done_rx, &io_err_b).await {
+                        backend_closed_tx.cancel();
+                    }
                     return;
                 }
                 Ok(n) => {
@@ -2635,6 +2770,16 @@ async fn splice_bidirectional_with_idle_timeout<S>(
                         return;
                     }
                     record_activity(started, &activity_b);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+                    // Backend closed its socket with unread bytes remaining in its receive queue
+                    // (e.g. UDS `close()` after preamble rejection while client already pipelined
+                    // bytes, or TCP `RST` after an early 413 response). Finish `send` cleanly so
+                    // any buffered backend banner/response flushes to the client and signal
+                    // `quic_to_local` to emit `STOP_SENDING(0)`.
+                    let _ = send_guard.send.finish();
+                    backend_closed_tx.cancel();
+                    return;
                 }
                 Err(_) => {
                     io_err_b.cancel();

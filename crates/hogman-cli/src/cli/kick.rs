@@ -85,13 +85,41 @@ pub async fn execute_kick_with_io<IO: ApprovePromptIo>(
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
+    execute_kick_with_io_and_password_file(
+        state_dir,
+        allow_insecure_http,
+        json,
+        pen,
+        target,
+        device,
+        yes,
+        interactive,
+        None,
+        io,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_kick_with_io_and_password_file<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: String,
+    target: Option<String>,
+    device: Option<Option<String>>,
+    yes: bool,
+    interactive: bool,
+    password_file: Option<&Path>,
+    io: &mut IO,
+) -> anyhow::Result<()> {
     let ctx = CliContext {
         state_dir: state_dir.to_path_buf(),
         using_default_state_dir: false,
         json,
         verbose: false,
         allow_insecure_http,
-        password_file: None,
+        password_file: password_file.map(Path::to_path_buf),
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_kick_with_io(&ctx, pen, target, device, yes, interactive, io).await
@@ -233,6 +261,15 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         ctx.allow_insecure_http,
     )
     .await?;
+    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+        ctx.allow_insecure_http,
+        ctx.json,
+        &mut store,
+        &owner,
+        out.group_id,
+        false,
+    )
+    .await;
 
     if ctx.json {
         if out.revoked_devices.len() == 1 {

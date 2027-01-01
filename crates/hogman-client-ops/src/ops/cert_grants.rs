@@ -48,17 +48,18 @@ pub struct ExpiringCertGrantInfo {
 
 /// Inspects `state.effective_active_grants()` for active hosts (`state.is_host_active`) that
 /// currently host `>= 1` active HTTPS (`Web` or `Folder`) share
-/// ([`super::host_has_active_https_shares`]) and returns one warning per `(host_pubkey, scope)`
-/// whose latest non-revoked grant expires within `<= 14 days`.
+/// ([`super::host_has_active_https_shares`]) and returns one entry per `(host_pubkey, scope)`
+/// whose latest non-revoked grant expires within `<= threshold_secs`.
 ///
 /// Grouping by `(host_pubkey, scope)` prevents false warnings during normal overlapping renewal
 /// windows, and filtering to active HTTPS hosts prevents false expiry alerts on idle default-on
 /// desktop member hosts (`v0.2.15` §3.3 / `RT-6`).
-pub fn collect_expiring_cert_grants(
+pub fn collect_expiring_cert_grants_within(
     state: &AuthorityState,
     rec: &PenClientRecord,
     state_dir: Option<&Path>,
     now_unix: i64,
+    threshold_secs: i64,
 ) -> Vec<ExpiringCertGrantInfo> {
     if state.is_frozen()
         || state.is_pending_delete()
@@ -85,7 +86,7 @@ pub fn collect_expiring_cert_grants(
     let mut out = Vec::new();
     for (host_pubkey, (grant_id, expires_at_unix)) in best_by_host {
         let remaining_secs = expires_at_unix.saturating_sub(now_unix);
-        if remaining_secs <= EXPIRING_GRANT_WARN_THRESHOLD_SECS {
+        if remaining_secs <= threshold_secs {
             out.push(ExpiringCertGrantInfo {
                 grant_id,
                 host_pubkey,
@@ -102,6 +103,29 @@ pub fn collect_expiring_cert_grants(
             .then_with(|| a.scope_label.cmp(&b.scope_label))
     });
     out
+}
+
+/// Inspects `state.effective_active_grants()` for active hosts (`state.is_host_active`) that
+/// currently host `>= 1` active HTTPS (`Web` or `Folder`) share
+/// ([`super::host_has_active_https_shares`]) and returns one warning per `(host_pubkey, scope)`
+/// whose latest non-revoked grant expires within `<= 14 days`.
+///
+/// Grouping by `(host_pubkey, scope)` prevents false warnings during normal overlapping renewal
+/// windows, and filtering to active HTTPS hosts prevents false expiry alerts on idle default-on
+/// desktop member hosts (`v0.2.15` §3.3 / `RT-6`).
+pub fn collect_expiring_cert_grants(
+    state: &AuthorityState,
+    rec: &PenClientRecord,
+    state_dir: Option<&Path>,
+    now_unix: i64,
+) -> Vec<ExpiringCertGrantInfo> {
+    collect_expiring_cert_grants_within(
+        state,
+        rec,
+        state_dir,
+        now_unix,
+        EXPIRING_GRANT_WARN_THRESHOLD_SECS,
+    )
 }
 
 /// Result of issuing a Layer-0 ACME `CertGrant`.
@@ -658,4 +682,111 @@ pub async fn renew_due_cert_grants(
         registry_synced,
         earliest_remaining_secs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hogman_dag::test_support::{DagFixture, TempStateDir};
+    use hogman_dag::{HostShareEntry, HostShareKind};
+    use url::Url;
+
+    #[test]
+    fn collect_expiring_cert_grants_within_respects_custom_threshold() {
+        let tmp = TempStateDir::new("cert-grants-within");
+        let now_unix: i64 = 1_770_000_000;
+        let mut dag = DagFixture::new_pen_with_options("farm", true, false);
+        let host_pk = dag.initial_device_pk;
+
+        // Issue a grant expiring in 20 days (> 14d warn window, <= 30d renewal window).
+        let grant_id = GrantId::generate().unwrap();
+        let expires_at_unix = now_unix + 20 * 86_400;
+        let ns1_grant_sig = sign_acme_root_grant(
+            &dag.owner_sk,
+            &dag.group_id,
+            dag.state.owner_epoch(),
+            &grant_id,
+            &host_pk,
+            expires_at_unix,
+        );
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: dag.group_id,
+            seq: dag.state.head_seq() + 1,
+            prev_hash: dag.state.head_hash(),
+            owner_epoch: dag.state.owner_epoch(),
+            recovery_epoch: dag.state.recovery_epoch(),
+            author: dag.owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_pk,
+                expires_at_unix,
+                ns1_grant_sig,
+            }),
+        }
+        .sign(&dag.owner_sk)
+        .unwrap();
+        dag.state.apply_entry(entry, None).unwrap();
+
+        let mut rec = PenClientRecord::new_active(
+            dag.group_id,
+            dag.genesis_hash(),
+            "farm".to_owned(),
+            "p.hogpen.example".to_owned(),
+            host_pk,
+            dag.owner_pk,
+            dag.rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            dag.state.head_seq(),
+            dag.state.head_hash(),
+            Url::parse("http://127.0.0.1:9").unwrap(),
+            vec![],
+            Some(dag.directory.clone()),
+        );
+        rec.cached_host_shares.insert(
+            host_pk,
+            vec![HostShareEntry {
+                slug: "docs".to_owned(),
+                kind: HostShareKind::Web,
+                display_name: Some("Docs".to_owned()),
+                stream_proto: None,
+                default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
+            }],
+        );
+
+        // 14d default helper returns empty for a grant with 20d remaining.
+        assert!(
+            collect_expiring_cert_grants(&dag.state, &rec, Some(tmp.path()), now_unix).is_empty()
+        );
+        // 30d renewal helper returns the grant!
+        let due = collect_expiring_cert_grants_within(
+            &dag.state,
+            &rec,
+            Some(tmp.path()),
+            now_unix,
+            RENEW_GRANT_THRESHOLD_SECS,
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].grant_id, grant_id);
+        assert_eq!(due[0].remaining_secs, 20 * 86_400);
+
+        // 19d threshold returns empty (strictly > threshold).
+        assert!(
+            collect_expiring_cert_grants_within(
+                &dag.state,
+                &rec,
+                Some(tmp.path()),
+                now_unix,
+                19 * 86_400,
+            )
+            .is_empty()
+        );
+    }
 }

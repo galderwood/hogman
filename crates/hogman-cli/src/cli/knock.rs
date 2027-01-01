@@ -7,7 +7,7 @@
 //!   exclusively via [`sanitize_cli_display`] (visibly escaping OSC 52, BiDi, and ANSI codes).
 //! - Requires exact typed `SERVER` confirmation for `wants_host == true` join drops.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -15,8 +15,9 @@ use std::time::Duration;
 use anyhow::bail;
 use hogman_dag::pobox::{DoorKind, POBOX_ID_LEN};
 use hogman_dag::{
-    RESERVED_OWN_DEVICE_HANDLE, derive_pen_transport_key, normalize_and_validate_device_name,
-    normalize_member_handle, normalize_member_handle_for_write,
+    DefaultDeviceNameProposal, MAX_MEMBER_HANDLE_LEN, RESERVED_OWN_DEVICE_HANDLE,
+    derive_pen_transport_key, normalize_and_validate_device_name, normalize_member_handle,
+    normalize_member_handle_for_write,
 };
 use url::Url;
 use zeroize::Zeroizing;
@@ -35,17 +36,18 @@ use crate::ops::pobox_door::{
     OWN_DEVICE_SERVER_FLAG_ERR, OpenedPoboxDoor, OwnerRequestAction, SubmittedKnock,
     VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
     approve_pobox_owner_own_device_drop, backfill_join_drop_directory_if_missing,
-    backfill_owner_own_device_directory_if_missing, fetch_and_verify_door_drops,
+    backfill_owner_own_device_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     fetch_and_verify_door_for_knock, format_duration_brief, forward_device_add_to_owner,
     list_pobox_owner_requests, open_pobox_door, parse_door_id_hex, parse_pobox_door_ttl,
     poll_knock_pickup, process_pobox_owner_request, resolve_door_opener_key,
     submit_verified_pobox_knock, sweep_expired_doors, verify_typed_sas,
 };
 use crate::ops::{
-    load_or_init_master_seed, load_owner_secret_key_opt, reconcile_retired_handles_with_state,
-    resolve_pen, sync_authority_state_from_registry, unix_now_secs,
+    load_or_init_master_seed, load_owner_secret_key, load_owner_secret_key_opt,
+    reconcile_retired_handles_with_state, resolve_pen, sync_authority_state_from_registry,
+    unix_now_secs,
 };
-use crate::registry_client::RegistryClient;
+use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
     ClientStore, HotKeychainStore, OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache,
     list_door_index, open_hot_keychain, open_owner_vault_readonly, open_owner_vault_with_cache,
@@ -395,6 +397,323 @@ fn format_open_door_json(opened: &OpenedPoboxDoor) -> anyhow::Result<String> {
     }))?)
 }
 
+/// Default lifetime for bare foreground auto-approve `hogman open` doors (15 minutes).
+pub const DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS: i64 = 900;
+
+/// Hard maximum lifetime for foreground auto-approve `hogman open` doors (15 minutes).
+pub const MAX_AUTO_APPROVE_DOOR_TTL_SECS: i64 = 900;
+
+/// Default maximum cumulative approvals for foreground auto-approve `hogman open` doors.
+pub const DEFAULT_AUTO_APPROVE_MAX_DROPS: u8 = 10;
+
+/// Maximum invalid/corrupt drops tolerated before foreground auto-approve closes the door.
+pub const AUTO_APPROVE_INVALID_DROP_CEILING: usize = 50;
+
+/// Default polling interval for foreground auto-approve `hogman open` doors.
+pub const AUTO_APPROVE_POLL_INTERVAL: Duration = Duration::from_millis(1200);
+
+/// CLI options for `hogman open` (`D-132`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct OpenDoorCliOptions<'a> {
+    pub pen: Option<&'a str>,
+    pub duration: Option<&'a str>,
+    pub max_drops: Option<u8>,
+    pub own_device: bool,
+    pub verify: bool,
+    pub client_only: bool,
+    pub password_file: Option<&'a Path>,
+}
+
+/// Configuration for the foreground auto-approve poll loop (parameterized for deterministic tests).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AutoApproveLoopConfig {
+    pub max_approvals: usize,
+    pub invalid_drop_ceiling: usize,
+    pub poll_interval: Duration,
+    pub ttl: Duration,
+    pub client_only: bool,
+}
+
+/// Resolves a unique, write-valid handle for an auto-approved joiner (`D-132` / `T-54`).
+///
+/// Collisions against active member handles, `owner_handle`, `dir.retired_handles`, or reserved
+/// handles (`"own-device"`, `"owner"`) ALWAYS receive a fresh `-2`, `-3`, ... suffix (truncating
+/// `<base>` cleanly to keep total length `<= MAX_MEMBER_HANDLE_LEN`), so auto-approve NEVER
+/// overwrites an existing identity or restores a retired `member_id`.
+pub(crate) fn resolve_auto_approve_handle(
+    raw_handle: &str,
+    dir: &hogman_dag::DirectorySnapshot,
+    owner_handle: &str,
+) -> anyhow::Result<String> {
+    if dir.handles_exhausted() {
+        bail!(
+            "cannot auto-approve new member in pen '{}': retired handles reached the 512-entry limit (handles_exhausted); resolve with `hogman recover --pen {} --clear-retired-handles`",
+            dir.pen_slug,
+            dir.pen_slug
+        );
+    }
+
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    taken.insert(RESERVED_OWN_DEVICE_HANDLE.to_owned());
+    taken.insert("owner".to_owned());
+    if let Ok(oh) = normalize_member_handle(owner_handle) {
+        taken.insert(oh);
+    }
+    for profile in dir.members.values() {
+        if let Ok(h) = normalize_member_handle(&profile.handle) {
+            taken.insert(h);
+        }
+    }
+    for retired in dir.retired_handles.keys() {
+        if let Ok(h) = normalize_member_handle(retired) {
+            taken.insert(h);
+        }
+    }
+
+    let base = match normalize_member_handle(raw_handle) {
+        Ok(norm) if norm != RESERVED_OWN_DEVICE_HANDLE && norm != "owner" => norm,
+        _ => "member".to_owned(),
+    };
+
+    if !taken.contains(&base) && normalize_member_handle_for_write(&base).is_ok() {
+        return Ok(base);
+    }
+
+    const MAX_SUFFIX_ATTEMPTS: u32 = 10_000;
+    for n in 2..=MAX_SUFFIX_ATTEMPTS {
+        let suffix = format!("-{n}");
+        let max_base_len = MAX_MEMBER_HANDLE_LEN.saturating_sub(suffix.len());
+        if max_base_len == 0 {
+            break;
+        }
+        let truncated = &base[..base.len().min(max_base_len)];
+        let trimmed = truncated.trim_end_matches(['-', '_']);
+        let prefix = if trimmed.is_empty() {
+            // `base` passed `normalize_member_handle`, so byte 0 is guaranteed ASCII `[a-z0-9]`.
+            &base[..1]
+        } else {
+            trimmed
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if !taken.contains(&candidate) && normalize_member_handle_for_write(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+
+    bail!(
+        "could not allocate a unique handle for '{}'",
+        crate::tui::sanitize_single_line(raw_handle)
+    )
+}
+
+fn format_auto_approve_joined_line(handle: &str, device_name: &str) -> String {
+    let safe_handle = crate::tui::sanitize_single_line(handle);
+    let safe_device = crate::tui::sanitize_single_line(device_name);
+    format!("✓ @{safe_handle} ({safe_device}) joined — remove anytime: hogman kick {safe_handle}\n")
+}
+
+fn emit_auto_approve_opened_output<IO: ApprovePromptIo>(
+    opened: &OpenedPoboxDoor,
+    ttl_secs: i64,
+    max_approvals: usize,
+    client_only: bool,
+    io: &mut IO,
+) -> io::Result<()> {
+    let use_color = io.use_stdout_color();
+    let pen_styled = style::pen_name(
+        &crate::tui::sanitize_single_line(&opened.pen_slug),
+        use_color,
+    );
+    let dur_label = format_duration_brief(ttl_secs);
+    let cap_label = if max_approvals == 1 {
+        "single-use".to_owned()
+    } else {
+        format!("max {max_approvals} joins")
+    };
+    let host_note = if client_only { ", client-only" } else { "" };
+    let knock_cmd = format!("hogman knock {}", &*opened.door_key);
+    io.write_output(&format!(
+        "Pen '{pen_styled}' is open for auto-approve joins ({dur_label}, {cap_label}{host_note}).\n\nSend this command to join:\n\n  {}\n\nWarning: anyone who runs this command before the door closes will join automatically.\nPress Ctrl-C to close immediately (use `hogman open --verify` for 6-digit code confirmation).\n\nWaiting for joins...\n",
+        style::code(&knock_cmd, use_color),
+    ))
+}
+
+/// Runs the foreground auto-approve poll loop for an open `DoorKind::JoinPen` door until
+/// `max_approvals` joiners are approved, `invalid_drop_ceiling` invalid drops are seen, `ttl`
+/// elapses, the door closes remotely (`404`), or `shutdown` resolves (`Ctrl-C` / `SIGTERM`).
+///
+/// Caller is responsible for closing the door via [`close_pobox_door`] and dropping `sk_owner`
+/// on EVERY exit path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_auto_approve_door_loop<IO, FShutdown>(
+    store: &mut ClientStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
+    client: &RegistryClient,
+    sk_owner: &hogman_dag::Ed25519SecretKey,
+    opened: &OpenedPoboxDoor,
+    cfg: AutoApproveLoopConfig,
+    shutdown: FShutdown,
+    io: &mut IO,
+) -> anyhow::Result<usize>
+where
+    IO: ApprovePromptIo,
+    FShutdown: std::future::Future<Output = ()>,
+{
+    if opened.door_kind != DoorKind::JoinPen {
+        bail!("refusing auto-approve loop for non-JoinPen door");
+    }
+
+    tokio::pin!(shutdown);
+    let deadline = tokio::time::Instant::now() + cfg.ttl;
+    let mut approved_count = 0usize;
+    let mut invalid_drops_seen = 0usize;
+    let mut last_poll_err: Option<String> = None;
+
+    loop {
+        match fetch_and_verify_door_drops(hot, client, sk_owner, &opened.door_id).await {
+            Ok(batch) => {
+                last_poll_err = None;
+                let mut drops_to_ack: Vec<[u8; 32]> = batch.invalid_drop_ids;
+                invalid_drops_seen = invalid_drops_seen.saturating_add(drops_to_ack.len());
+
+                if !batch.drops.is_empty() {
+                    let owner_device_pk = store
+                        .get_pen(&opened.group_id)
+                        .map(|r| r.device_pubkey);
+                    for drop in batch.drops {
+                        // Hard invariant: NEVER auto-approve AddOwnDevice drops!
+                        if drop.door_kind != DoorKind::JoinPen {
+                            drops_to_ack.push(drop.drop_id);
+                            invalid_drops_seen = invalid_drops_seen.saturating_add(1);
+                            continue;
+                        }
+
+                        let (state, mut hydrated) =
+                            sync_and_hydrate(store, hot, client, sk_owner, &opened.group_id)
+                                .await?;
+                        if state.active_devices().contains_key(&drop.knock.pk_device) {
+                            drops_to_ack.push(drop.drop_id);
+                            let safe_dev =
+                                crate::tui::sanitize_single_line(&drop.knock.device_name);
+                            io.write_output(&format!(
+                                "Note: device ({safe_dev}) is already active in pen; skipping.\n"
+                            ))?;
+                            continue;
+                        }
+                        if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+                            drops_to_ack.push(drop.drop_id);
+                            invalid_drops_seen = invalid_drops_seen.saturating_add(1);
+                            let safe_dev =
+                                crate::tui::sanitize_single_line(&drop.knock.device_name);
+                            io.write_output(&format!(
+                                "Note: skipping previously revoked device ({safe_dev}).\n"
+                            ))?;
+                            continue;
+                        }
+
+                        reconcile_retired_handles_with_state(
+                            &state,
+                            &mut hydrated.snapshot,
+                            unix_now_secs(),
+                        );
+                        let owner_handle = owner_device_pk
+                            .and_then(|pk| hydrated.snapshot.members.get(&pk))
+                            .map(|m| m.handle.as_str())
+                            .unwrap_or("");
+                        let unique_handle = resolve_auto_approve_handle(
+                            &drop.knock.handle,
+                            &hydrated.snapshot,
+                            owner_handle,
+                        )?;
+
+                        let approved = approve_pobox_join_drop(
+                            store,
+                            hot,
+                            owner,
+                            client,
+                            sk_owner,
+                            &drop,
+                            true,
+                            cfg.client_only,
+                            Some(&unique_handle),
+                            false,
+                            None,
+                            false,
+                        )
+                        .await?;
+
+                        io.write_output(&format_auto_approve_joined_line(
+                            &approved.handle,
+                            &approved.device_name,
+                        ))?;
+                        approved_count += 1;
+                        if approved_count >= cfg.max_approvals {
+                            break;
+                        }
+                    }
+                }
+
+                if !drops_to_ack.is_empty()
+                    && let Err(err) = ack_pobox_door_drops(
+                        client,
+                        sk_owner,
+                        &opened.group_id,
+                        &opened.door_id,
+                        &drops_to_ack,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        group_id = %opened.group_id.to_hex(),
+                        %err,
+                        "failed acknowledging invalid/skipped drops during auto-approve loop"
+                    );
+                }
+
+                if approved_count >= cfg.max_approvals {
+                    break;
+                }
+                if invalid_drops_seen >= cfg.invalid_drop_ceiling {
+                    io.write_prompt(&format!(
+                        "Warning: closing door after receiving {invalid_drops_seen} invalid drop(s).\n"
+                    ))?;
+                    break;
+                }
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<RegistryClientError>()
+                    .and_then(RegistryClientError::http_status)
+                    == Some(404) =>
+            {
+                break;
+            }
+            Err(err) => {
+                let msg = crate::tui::sanitize_single_line(&err.to_string());
+                if last_poll_err.as_deref() != Some(msg.as_str()) {
+                    io.write_prompt(&format!(
+                        "Warning: transient error polling for joins ({msg}); retrying...\n"
+                    ))?;
+                    last_poll_err = Some(msg);
+                }
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep(cfg.poll_interval) => {}
+        }
+    }
+
+    Ok(approved_count)
+}
+
 /// Runs `hogman open` to open a PO Box public drop-slot door and print the `hgd1.` key to stdout.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pobox_open<IO: ApprovePromptIo>(
@@ -407,57 +726,124 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
     own_device: bool,
     io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
-    run_pobox_open_with_password_file(
+    run_pobox_open_with_options(
         state_dir,
         allow_insecure_http,
         json,
-        pen,
-        duration,
-        max_drops,
-        own_device,
+        OpenDoorCliOptions {
+            pen,
+            duration,
+            max_drops,
+            own_device,
+            verify: false,
+            client_only: false,
+            password_file: None,
+        },
+        io,
+    )
+    .await
+}
+
+pub(super) async fn run_pobox_open_with_options<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    opts: OpenDoorCliOptions<'_>,
+    io: &mut IO,
+) -> anyhow::Result<OpenedPoboxDoor> {
+    let shutdown = super::runtime::ShutdownSignal::install();
+    run_pobox_open_with_options_and_loop_controls(
+        state_dir,
+        allow_insecure_http,
+        json,
+        opts,
+        AUTO_APPROVE_POLL_INTERVAL,
+        AUTO_APPROVE_INVALID_DROP_CEILING,
         None,
+        shutdown.wait(),
         io,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
+pub(super) async fn run_pobox_open_with_options_and_loop_controls<IO, FShutdown>(
     state_dir: &Path,
     allow_insecure_http: bool,
     json: bool,
-    pen: Option<&str>,
-    duration: Option<&str>,
-    max_drops: Option<u8>,
-    own_device: bool,
-    password_file: Option<&Path>,
+    opts: OpenDoorCliOptions<'_>,
+    poll_interval: Duration,
+    invalid_drop_ceiling: usize,
+    loop_ttl_override: Option<Duration>,
+    shutdown: FShutdown,
     io: &mut IO,
-) -> anyhow::Result<OpenedPoboxDoor> {
+) -> anyhow::Result<OpenedPoboxDoor>
+where
+    IO: ApprovePromptIo,
+    FShutdown: std::future::Future<Output = ()>,
+{
+    let auto_approve = !opts.own_device && !opts.verify && !json && io.is_interactive();
+    if opts.client_only && !auto_approve {
+        bail!(
+            "--client-only only applies to foreground auto-approve doors; use 'hogman approve --client-only' for verified doors"
+        );
+    }
+
+    let ttl_secs = if auto_approve {
+        let parsed = match opts.duration {
+            Some(raw) => parse_pobox_door_ttl(Some(raw))?,
+            None => DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS,
+        };
+        if parsed > MAX_AUTO_APPROVE_DOOR_TTL_SECS {
+            bail!(
+                "auto-approve doors are capped at 15m (got {}); use --verify for longer doors",
+                format_duration_brief(parsed)
+            );
+        }
+        parsed
+    } else {
+        parse_pobox_door_ttl(opts.duration)?
+    };
+    let effective_max_drops = if auto_approve {
+        Some(opts.max_drops.unwrap_or(DEFAULT_AUTO_APPROVE_MAX_DROPS))
+    } else {
+        opts.max_drops
+    };
+
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let hot = open_hot_keychain(state_dir)?;
-    let owner =
-        open_owner_vault_with_cache(state_dir, std::sync::Arc::new(OwnerUnlockCache::new()))?;
+    let owner_cache = if auto_approve {
+        // Keep session cache alive across the bounded <= 15m foreground door so directory
+        // metadata helpers never hit the 5m idle timeout; `sk_owner` itself is also held
+        // directly on the foreground stack and zeroized on exit.
+        std::sync::Arc::new(OwnerUnlockCache::with_timeouts(
+            Duration::from_secs(MAX_AUTO_APPROVE_DOOR_TTL_SECS as u64 + 60),
+            Duration::from_secs(30 * 60),
+        ))
+    } else {
+        std::sync::Arc::new(OwnerUnlockCache::new())
+    };
+    let owner = open_owner_vault_with_cache(state_dir, owner_cache)?;
     let _ = sweep_expired_doors(&store, &hot)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_or_pick_with_io(
         &store,
         &config,
-        pen,
+        opts.pen,
         true,
         json,
-        password_file,
+        opts.password_file,
         io,
     )?;
-    let ttl_secs = parse_pobox_door_ttl(duration)?;
 
     // Pre-unlock password-sealed owner vault BEFORE starting the stderr spinner so the
     // 100 ms spinner never corrupts an interactive password prompt (`I-137` §4.2 #4).
     // Skipped for `--own-device` (signed strictly with `sk_transport`, zero `HGO1` unlock!)
     // and regular members / retired former owners (`require_active_owner = false`).
-    if !own_device && let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+    if !opts.own_device && let Ok(rec) = resolve_pen(&store, &resolved.pen) {
         let gid = rec.group_id;
         let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
-            password_file,
+            password_file: opts.password_file,
             interactive: io.is_interactive() && !json,
         };
         super::owner_unlock::reconcile_and_unlock_pen_record(
@@ -479,23 +865,96 @@ pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
             &owner,
             &resolved.pen,
             ttl_secs,
-            max_drops,
-            own_device,
+            effective_max_drops,
+            opts.own_device,
             allow_insecure_http,
         ),
     )
     .await?;
 
-    let dur_label = format_duration_brief(ttl_secs);
-    emit_opened_door_output(
+    // Opportunistic `<= 30d` CertGrant renewal best-effort on owner JoinPen doors (never on --own-device).
+    if opened.door_kind == DoorKind::JoinPen {
+        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+            allow_insecure_http,
+            json,
+            &mut store,
+            &owner,
+            opened.group_id,
+            false,
+        )
+        .await;
+    }
+
+    if !auto_approve {
+        let dur_label = format_duration_brief(ttl_secs);
+        emit_opened_door_output(
+            &opened,
+            &dur_label,
+            false,
+            is_local_pen_owner(&store, &owner, opened.group_id),
+            json,
+            io,
+        )?;
+        return Ok(opened);
+    }
+
+    // Auto-approve foreground mode (`DoorKind::JoinPen` strictly).
+    let sk_owner = load_owner_secret_key(&owner, opened.group_id)?;
+    let rec = resolve_pen(&store, &opened.group_id.to_hex())?.clone();
+    let client =
+        RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    let max_approvals = usize::from(opened.max_drops);
+    emit_auto_approve_opened_output(&opened, ttl_secs, max_approvals, opts.client_only, io)?;
+
+    let loop_res = run_auto_approve_door_loop(
+        &mut store,
+        &hot,
+        &owner,
+        &client,
+        &sk_owner,
         &opened,
-        &dur_label,
-        false,
-        is_local_pen_owner(&store, &owner, opened.group_id),
-        json,
+        AutoApproveLoopConfig {
+            max_approvals,
+            invalid_drop_ceiling,
+            poll_interval,
+            ttl: loop_ttl_override.unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
+            client_only: opts.client_only,
+        },
+        shutdown,
         io,
-    )?;
-    Ok(opened)
+    )
+    .await;
+
+    // Guaranteed cleanup on EVERY exit path (`Ctrl-C` / `SIGTERM` / timeout / max reached / error):
+    if let Err(close_err) = close_pobox_door(
+        &mut store,
+        &hot,
+        &client,
+        &sk_owner,
+        &opened.group_id,
+        &opened.door_id,
+    )
+    .await
+    {
+        let short_door = &hex::encode(opened.door_id)[..8];
+        let _ = io.write_prompt(&format!(
+            "Warning: failed closing door {short_door} on registry ({}); local door secret wiped. Run `hogman close --pen {}` if needed.\n",
+            crate::tui::sanitize_single_line(&close_err.to_string()),
+            crate::tui::sanitize_single_line(&opened.pen_slug),
+        ));
+    }
+    drop(sk_owner);
+
+    match loop_res {
+        Ok(approved_count) => {
+            io.write_output(&format!("Door closed ({approved_count} joined).\n"))?;
+            Ok(opened)
+        }
+        Err(err) => {
+            let _ = io.write_output("Door closed.\n");
+            Err(err)
+        }
+    }
 }
 
 /// Runs `hogman open --show` to reconstruct and print the `hgd1.` key for the currently open
@@ -952,13 +1411,6 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
         io.read_secret_line(false)?
             .ok_or_else(|| anyhow::anyhow!("canceled (empty door key on stdin)"))?
     } else if let Some(key) = door_key_arg {
-        io.write_prompt(&format!(
-            "{}\n",
-            style::dim(
-                "Tip: run 'hogman knock' without the key (or --stdin) to avoid shell history.",
-                io.use_stderr_color(),
-            )
-        ))?;
         Zeroizing::new(key.to_owned())
     } else {
         io.write_prompt("Door key (hgd1....): ")?;
@@ -1018,7 +1470,10 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
             );
             let h = match handle {
                 Some(h) => normalize_member_handle_for_write(h)?,
-                None => prompt_handle_with_default_io(default_handle.as_deref(), io)?,
+                None => match default_handle {
+                    Some(h) => normalize_member_handle_for_write(&h)?,
+                    None => prompt_handle_with_default_io(None, io)?,
+                },
             };
             // Default-on desktop member hosting (`v0.2.15` §3.1): `wants_host = true` unless `--client-only`.
             (h, !client_only)
@@ -1027,11 +1482,20 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
     let proposal = propose_default_device_name_with_store_and_config(Some(&store), &config);
     let effective_device_name = match device_name {
         Some(d) => normalize_and_validate_device_name(d)?,
-        None if stdin || !io.is_interactive() => {
-            resolve_default_device_name_non_interactive(&proposal)?
-        }
-        None => prompt_device_name_proposal_with_io(&proposal, io)?,
+        None => match proposal {
+            DefaultDeviceNameProposal::Valid(ref dn) => normalize_and_validate_device_name(dn)?,
+            _ if stdin || !io.is_interactive() => {
+                resolve_default_device_name_non_interactive(&proposal)?
+            }
+            _ => prompt_device_name_proposal_with_io(&proposal, io)?,
+        },
     };
+
+    if !json && door_kind == DoorKind::JoinPen {
+        let safe_handle = crate::tui::sanitize_single_line(&effective_handle);
+        let safe_device = crate::tui::sanitize_single_line(&effective_device_name);
+        io.write_output(&format!("Joining as @{safe_handle}/{safe_device}...\n"))?;
+    }
 
     let submitted = submit_verified_pobox_knock(
         &mut store,
@@ -2127,6 +2591,16 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             "No pending join requests for pen '{safe_slug}'.\n{hint}\n"
         ))?;
     }
+
+    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+        allow_insecure_http,
+        json,
+        &mut store,
+        &owner,
+        rec.group_id,
+        false,
+    )
+    .await;
 
     Ok(approved_count)
 }
@@ -3491,7 +3965,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn knock_positional_door_key_prints_compact_tip_without_proc_jargon() {
+    async fn knock_positional_door_key_emits_no_shell_history_scold() {
         let fx = setup_local_pen_fixture().await;
         let opened = fx.open_join(5).await;
 
@@ -3511,17 +3985,22 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            knock_io.prompts(),
-            "Tip: run 'hogman knock' without the key (or --stdin) to avoid shell history.\n"
+        assert!(
+            knock_io.prompts().is_empty(),
+            "positional door key must emit zero shell-history scold/prompts, got: {:?}",
+            knock_io.prompts()
         );
-        assert!(!knock_io.prompts().contains("/proc"));
-        assert!(!knock_io.prompts().contains("cmdline"));
-        assert!(!knock_io.prompts().contains("Warning:"));
+        assert!(
+            knock_io
+                .outputs()
+                .contains("Joining as @alice/alice-laptop...\n"),
+            "expected sanitized joining status line, got:\n{}",
+            knock_io.outputs()
+        );
     }
 
     #[tokio::test]
-    async fn knock_reuses_chosen_handle_and_device_name_on_second_pen_and_survives_readonly_config()
+    async fn knock_reuses_chosen_handle_and_device_name_silently_on_second_pen_and_survives_readonly_config()
     {
         let fx1 = setup_local_pen_fixture().await;
         let fx2 = setup_local_pen_fixture().await;
@@ -3530,23 +4009,50 @@ mod tests {
 
         let joiner_dir = TempStateDir::new("k-reuse");
 
-        let mut k1_io = io_int(&[&door1.door_key, "externaldev\n", "workstation-99\n"]);
-        run_knock_test(joiner_dir.path(), &fx1.registry_url, KnockArgs::default(), &mut k1_io)
-            .await
-            .unwrap();
+        let mut k1_io = io_int(&[&door1.door_key]);
+        run_knock_test(
+            joiner_dir.path(),
+            &fx1.registry_url,
+            KnockArgs {
+                handle: Some("externaldev"),
+                device_name: Some("workstation-99"),
+                ..Default::default()
+            },
+            &mut k1_io,
+        )
+        .await
+        .unwrap();
 
         let saved_cfg = load_config(joiner_dir.path(), true).unwrap();
         assert_eq!(saved_cfg.default_handle.as_deref(), Some("externaldev"));
         assert_eq!(saved_cfg.device_name.as_deref(), Some("workstation-99"));
 
-        let mut k2_io = io_int(&[&door2.door_key, "\n", "\n"]);
-        let (submitted2, _) =
-            run_knock_test(joiner_dir.path(), &fx2.registry_url, KnockArgs::default(), &mut k2_io)
-                .await
-                .unwrap();
+        // Zero-prompt positional knock reuses saved handle & device name without reading stdin!
+        let mut k2_io = io_int(&[]);
+        let (submitted2, _) = run_knock_test(
+            joiner_dir.path(),
+            &fx2.registry_url,
+            KnockArgs {
+                positional: Some(&door2.door_key),
+                ..Default::default()
+            },
+            &mut k2_io,
+        )
+        .await
+        .unwrap();
 
-        assert!(k2_io.prompts().contains("Your handle [externaldev]: "), "prompts={}", k2_io.prompts());
-        assert!(k2_io.prompts().contains("Device name [workstation-99]: "), "prompts={}", k2_io.prompts());
+        assert!(
+            k2_io.prompts().is_empty(),
+            "zero-prompt knock with saved defaults must not prompt, got: {:?}",
+            k2_io.prompts()
+        );
+        assert!(
+            k2_io
+                .outputs()
+                .contains("Joining as @externaldev/workstation-99...\n"),
+            "outputs={}",
+            k2_io.outputs()
+        );
 
         let batch2 =
             fetch_and_verify_door_drops(&fx2.hot(), &fx2.client(), &fx2.sk_owner, &door2.door_id)
@@ -3565,10 +4071,20 @@ mod tests {
 
             let fx3 = setup_local_pen_fixture().await;
             let door3 = fx3.open_join(5).await;
-            let mut k3_io = io_int(&[&door3.door_key, "otherdev\n", "other-box\n"]);
-            run_knock_test(joiner_dir.path(), &fx3.registry_url, KnockArgs::default(), &mut k3_io)
-                .await
-                .expect("read-only 0400 config.json must not fail knock");
+            let mut k3_io = io_int(&[]);
+            run_knock_test(
+                joiner_dir.path(),
+                &fx3.registry_url,
+                KnockArgs {
+                    positional: Some(&door3.door_key),
+                    handle: Some("otherdev"),
+                    device_name: Some("other-box"),
+                    ..Default::default()
+                },
+                &mut k3_io,
+            )
+            .await
+            .expect("read-only 0400 config.json must not fail knock");
 
             let reloaded = load_config(joiner_dir.path(), true).unwrap();
             assert_eq!(reloaded.default_handle.as_deref(), Some("externaldev"));
@@ -3747,6 +4263,7 @@ mod tests {
             second_dir.path(),
             &crate::config::HogmanConfig {
                 default_handle: Some("existing-user".to_owned()),
+                device_name: Some("owner-laptop".to_owned()),
                 ..Default::default()
             },
             true,
@@ -3783,11 +4300,11 @@ mod tests {
         .expect_err("knock --handle on AddOwnDevice door must fail fast");
         assert_eq!(handle_err.to_string(), OWN_DEVICE_HANDLE_FLAG_ERR);
 
-        let mut knock_io = io_int(&[&opened.door_key, "owner-laptop\n"]);
+        let mut knock_io = io_int(&[&opened.door_key]);
         let (submitted, outcome) =
             run_knock_test(second_dir.path(), &fx.registry_url, KnockArgs::default(), &mut knock_io)
                 .await
-                .expect("interactive knock on own-device door must succeed without handle prompt");
+                .expect("interactive knock on own-device door must succeed without handle or device prompt");
         assert_eq!(outcome, KnockWaitOutcome::TimedOut);
         assert_eq!(submitted.door_kind, DoorKind::AddOwnDevice);
         assert_eq!(submitted.handle, RESERVED_OWN_DEVICE_HANDLE);
@@ -3798,8 +4315,8 @@ mod tests {
             knock_io.prompts()
         );
         assert!(
-            knock_io.prompts().contains("Device name"),
-            "own-device knock should still prompt for device name: {:?}",
+            !knock_io.prompts().contains("Device name"),
+            "own-device knock with valid default device name MUST NOT prompt for device name: {:?}",
             knock_io.prompts()
         );
         assert_eq!(
@@ -5027,6 +5544,714 @@ mod tests {
             assert_eq!(dir_final.retired_handles.len(), MAX_RETIRED_HANDLES - 1);
             assert_eq!(dir_final.handles_exhausted_at_unix, Some(1_780_000_000));
             assert!(!dir_final.retired_handles.contains_key("carol"));
+        })
+        .await;
+    }
+
+    #[test]
+    fn d132_resolve_auto_approve_handle_collisions_truncation_and_exhausted() {
+        let mut dir = DirectorySnapshot {
+            pen_slug: "farm".to_owned(),
+            ..Default::default()
+        };
+        let pk_owner = Ed25519SecretKey::generate().unwrap().public_key();
+        let pk_alice = Ed25519SecretKey::generate().unwrap().public_key();
+        let pk_alice2 = Ed25519SecretKey::generate().unwrap().public_key();
+        dir.members.insert(
+            pk_owner,
+            MemberProfile {
+                handle: "boss".to_owned(),
+                device_name: "boss-box".to_owned(),
+                member_id: Some([1u8; 16]),
+            },
+        );
+        dir.members.insert(
+            pk_alice,
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-1".to_owned(),
+                member_id: Some([2u8; 16]),
+            },
+        );
+        dir.members.insert(
+            pk_alice2,
+            MemberProfile {
+                handle: "alice-2".to_owned(),
+                device_name: "alice-2".to_owned(),
+                member_id: Some([3u8; 16]),
+            },
+        );
+        dir.retired_handles.insert("carol".to_owned(), [4u8; 16]);
+
+        // Unoccupied handle passes straight through normalized.
+        assert_eq!(
+            resolve_auto_approve_handle("Bob", &dir, "boss").unwrap(),
+            "bob"
+        );
+        // Active member handle collision -> skips taken -2, allocates -3.
+        assert_eq!(
+            resolve_auto_approve_handle("alice", &dir, "boss").unwrap(),
+            "alice-3"
+        );
+        // Owner handle collision -> allocates -2.
+        assert_eq!(
+            resolve_auto_approve_handle("boss", &dir, "boss").unwrap(),
+            "boss-2"
+        );
+        // Retired handle collision -> allocates -2 (never reuses retired handle!).
+        assert_eq!(
+            resolve_auto_approve_handle("carol", &dir, "boss").unwrap(),
+            "carol-2"
+        );
+        // Reserved / invalid handles fall back to "member".
+        assert_eq!(
+            resolve_auto_approve_handle("own-device", &dir, "boss").unwrap(),
+            "member"
+        );
+        assert_eq!(
+            resolve_auto_approve_handle("owner", &dir, "boss").unwrap(),
+            "member"
+        );
+        assert_eq!(
+            resolve_auto_approve_handle("!!!invalid!!!", &dir, "boss").unwrap(),
+            "member"
+        );
+
+        // 32-char taken handle truncates cleanly so `<prefix>-2` stays <= 32 chars and valid.
+        let long_taken = format!("a{}z", "-".repeat(30));
+        assert_eq!(long_taken.len(), MAX_MEMBER_HANDLE_LEN);
+        dir.retired_handles.insert(long_taken.clone(), [5u8; 16]);
+        let suffixed = resolve_auto_approve_handle(&long_taken, &dir, "boss").unwrap();
+        assert!(suffixed.len() <= MAX_MEMBER_HANDLE_LEN);
+        assert_eq!(suffixed, "a-2");
+        assert!(normalize_member_handle_for_write(&suffixed).is_ok());
+
+        let long_alnum = "x".repeat(MAX_MEMBER_HANDLE_LEN);
+        dir.retired_handles.insert(long_alnum.clone(), [6u8; 16]);
+        let suffixed_alnum = resolve_auto_approve_handle(&long_alnum, &dir, "boss").unwrap();
+        assert_eq!(suffixed_alnum.len(), MAX_MEMBER_HANDLE_LEN);
+        assert!(suffixed_alnum.ends_with("-2"));
+
+        // handles_exhausted fails closed.
+        dir.handles_exhausted_at_unix = Some(1_780_000_000);
+        let err = resolve_auto_approve_handle("dave", &dir, "boss")
+            .expect_err("handles_exhausted must fail closed");
+        assert!(err.to_string().contains("handles_exhausted"));
+
+        // Sanitization of auto-approve join output strips ANSI CSI/OSC/control sequences.
+        let hostile = format_auto_approve_joined_line(
+            "al\x1b[31mice\n",
+            "box\x1b]52;c;ZmFrZQ==\x07\r\u{202E}evil",
+        );
+        assert!(
+            !hostile.contains('\x1b')
+                && !hostile.contains('\x07')
+                && !hostile.contains('\r')
+                && !hostile.contains('\u{202E}')
+                && hostile.lines().count() == 1,
+            "auto-approve join line must strip ANSI CSI/OSC/BiDi/control sequences: {hostile:?}"
+        );
+        assert!(hostile.starts_with("✓ @") && hostile.contains("joined — remove anytime: hogman kick "));
+    }
+
+    #[tokio::test]
+    async fn d132_open_mode_guards_verify_own_device_json_non_tty_ttl_cap_and_client_only() {
+        let fx = setup_local_pen_fixture().await;
+
+        // 1. `--client-only` with `--verify`, `--json`, or non-interactive fails closed.
+        for (verify, json, interactive) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mut io = if interactive {
+                io_int(&[])
+            } else {
+                io_non_int(&[])
+            };
+            let err = run_pobox_open_with_options_and_loop_controls(
+                fx.owner_dir.path(),
+                true,
+                json,
+                OpenDoorCliOptions {
+                    pen: Some("farm"),
+                    verify,
+                    client_only: true,
+                    ..Default::default()
+                },
+                Duration::from_millis(10),
+                50,
+                None,
+                std::future::pending::<()>(),
+                &mut io,
+            )
+            .await
+            .expect_err("--client-only must fail closed outside foreground auto-approve");
+            assert!(
+                err.to_string()
+                    .contains("--client-only only applies to foreground auto-approve doors"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 2. Interactive bare `open --ttl 1h` (> 15m cap) fails closed before opening any door!
+        {
+            let mut io = io_int(&[]);
+            let err = run_pobox_open_with_options_and_loop_controls(
+                fx.owner_dir.path(),
+                true,
+                false,
+                OpenDoorCliOptions {
+                    pen: Some("farm"),
+                    duration: Some("1h"),
+                    ..Default::default()
+                },
+                Duration::from_millis(10),
+                50,
+                None,
+                std::future::pending::<()>(),
+                &mut io,
+            )
+            .await
+            .expect_err("auto-approve door > 15m must fail closed");
+            assert!(
+                err.to_string().contains("capped at 15m") && err.to_string().contains("--verify"),
+                "unexpected ttl cap error: {err}"
+            );
+            assert!(fx.mock.lock().unwrap().doors.is_empty());
+        }
+
+        // 3. Interactive `--verify` opens immediately and returns without waiting (pending shutdown never polled).
+        {
+            let mut io = io_int(&[]);
+            let opened = run_pobox_open_with_options_and_loop_controls(
+                fx.owner_dir.path(),
+                true,
+                false,
+                OpenDoorCliOptions {
+                    pen: Some("farm"),
+                    duration: Some("1h"),
+                    verify: true,
+                    ..Default::default()
+                },
+                Duration::from_millis(10),
+                50,
+                None,
+                std::future::pending::<()>(),
+                &mut io,
+            )
+            .await
+            .expect("--verify must return immediately in verified mode");
+            assert_eq!(opened.door_kind, DoorKind::JoinPen);
+            assert!(io.outputs().contains("hogman approve"));
+            assert!(!io.outputs().contains("Waiting for joins"));
+            let _ = close_pobox_door(
+                &mut fx.store(),
+                &fx.hot(),
+                &fx.client(),
+                &fx.sk_owner,
+                &fx.gid(),
+                &opened.door_id,
+            )
+            .await
+            .unwrap();
+        }
+
+        // 4. Interactive `--own-device` NEVER auto-approves and returns immediately.
+        {
+            let mut io = io_int(&[]);
+            let opened = run_pobox_open_with_options_and_loop_controls(
+                fx.owner_dir.path(),
+                true,
+                false,
+                OpenDoorCliOptions {
+                    pen: Some("farm"),
+                    own_device: true,
+                    ..Default::default()
+                },
+                Duration::from_millis(10),
+                50,
+                None,
+                std::future::pending::<()>(),
+                &mut io,
+            )
+            .await
+            .expect("--own-device must return immediately in verified mode");
+            assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
+            assert_eq!(opened.max_drops, 1);
+            assert!(!io.outputs().contains("Waiting for joins"));
+            let master_seed = load_or_init_master_seed(&fx.hot()).unwrap();
+            let sk_transport = derive_pen_transport_key(&master_seed, &fx.gid());
+            let _ = close_pobox_door(
+                &mut fx.store(),
+                &fx.hot(),
+                &fx.client(),
+                &sk_transport,
+                &fx.gid(),
+                &opened.door_id,
+            )
+            .await
+            .unwrap();
+        }
+
+        // 5. `--json` even on interactive TTY returns JSON immediately (hogman-ops bot compatibility).
+        {
+            let mut io = io_int(&[]);
+            let opened = run_pobox_open_with_options_and_loop_controls(
+                fx.owner_dir.path(),
+                true,
+                true,
+                OpenDoorCliOptions {
+                    pen: Some("farm"),
+                    ..Default::default()
+                },
+                Duration::from_millis(10),
+                50,
+                None,
+                std::future::pending::<()>(),
+                &mut io,
+            )
+            .await
+            .expect("--json open must return immediately");
+            let parsed: serde_json::Value = serde_json::from_str(io.outputs()).unwrap();
+            assert_eq!(parsed["pen_slug"], "farm");
+            let _ = close_pobox_door(
+                &mut fx.store(),
+                &fx.hot(),
+                &fx.client(),
+                &fx.sk_owner,
+                &fx.gid(),
+                &opened.door_id,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn d132_foreground_auto_approve_handles_collisions_fresh_member_ids_caps_sanitization_and_sealed_vault()
+    {
+        Box::pin(async {
+            let fx = setup_local_pen_fixture().await;
+            let gid = fx.gid();
+
+            // Upgrade directory to Phase-B identity (distinct member_ids + retired handle).
+            let owner_mid = [0x11u8; 16];
+            let retired_mid = [0x22u8; 16];
+            {
+                let mut o_store = fx.store();
+                let o_hot = fx.hot();
+                let o_owner = fx.owner();
+                let mut dir = o_store.find_by_slug("farm").unwrap().directory.clone().unwrap();
+                let owner_pk = o_store.find_by_slug("farm").unwrap().device_pubkey;
+                dir.members.insert(
+                    owner_pk,
+                    MemberProfile {
+                        handle: "alice".to_owned(),
+                        device_name: "owner-box".to_owned(),
+                        member_id: Some(owner_mid),
+                    },
+                );
+                dir.retired_handles.insert("carol".to_owned(), retired_mid);
+                crate::ops::publish_directory(&mut o_store, &o_hot, &o_owner, "farm", dir, false, true)
+                    .await
+                    .unwrap();
+            }
+
+            // Seal the owner's HGO1 vault with a password so we prove 1-time unlock + stack `sk_owner`!
+            let vault_pw = zeroize::Zeroizing::new("d132-auto-approve-vault-pw".to_owned());
+            let pw_file = fx.owner_dir.child("owner.pw");
+            std::fs::write(&pw_file, format!("{}\n", &*vault_pw)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&pw_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            {
+                let mut o_store = fx.store();
+                let o_owner = fx.owner();
+                let sk_o = load_owner_secret_key(&o_owner, gid).unwrap();
+                let kem_o = crate::ops::load_owner_kem_keypair(&o_owner, gid).unwrap();
+                let sealed =
+                    crate::state::seal_active_hgo1_bundle(gid, &sk_o, Some(&kem_o), &vault_pw)
+                        .unwrap();
+                o_owner.write_sealed_active_owner_vault(gid, &sealed).unwrap();
+                o_owner.wipe_legacy_plaintext_active_owner_files(gid).unwrap();
+                o_store
+                    .mutate_pen_atomic(&gid, |r| {
+                        r.owner_vault_sealed = true;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+
+            // Open a foreground auto-approve door capped at 3 joins (`--max 3`), `--client-only`.
+            let mut open_store = fx.store();
+            let open_hot = fx.hot();
+            let open_owner = open_owner_vault_with_cache(
+                fx.owner_dir.path(),
+                std::sync::Arc::new(OwnerUnlockCache::new()),
+            )
+            .unwrap();
+            let pw_src = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile {
+                password_file: Some(&pw_file),
+                interactive: false,
+            };
+            crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
+                &mut open_store,
+                &open_owner,
+                gid,
+                false,
+                &pw_src,
+            )
+            .unwrap();
+            let opened = open_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &open_owner,
+                "farm",
+                DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS,
+                Some(3),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let sk_owner_stack = load_owner_secret_key(&open_owner, gid).unwrap();
+            // Clear the vault cache to PROVE `run_auto_approve_door_loop` works with `sk_owner`
+            // held directly on the stack even after the 5-min OwnerUnlockCache idle timeout!
+            drop(open_owner);
+            let locked_owner = open_owner_vault_readonly(fx.owner_dir.path());
+
+            let client = fx.client();
+            let j1_dir = TempStateDir::new("d132-j1");
+            let j2_dir = TempStateDir::new("d132-j2");
+            let j3_dir = TempStateDir::new("d132-j3");
+            // 1. Collides with OWNER's handle ("alice") -> must become "alice-2" with fresh member_id!
+            let j1 = knock_submit(j1_dir.path(), &client, &opened.door_key, "alice", "laptop-1", true).await;
+            // 2. Collides with RETIRED handle ("carol") -> must become "carol-2" with fresh member_id!
+            let j2 = knock_submit(j2_dir.path(), &client, &opened.door_key, "carol", "laptop-2", true).await;
+            // 3. Also collides with "alice" -> must become "alice-3" with fresh member_id!
+            let j3 = knock_submit(j3_dir.path(), &client, &opened.door_key, "alice", "laptop-3", true).await;
+
+            let mut loop_io = io_int(&[]);
+            let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let approved_count = run_auto_approve_door_loop(
+                &mut open_store,
+                &open_hot,
+                &locked_owner,
+                &client,
+                &sk_owner_stack,
+                &opened,
+                AutoApproveLoopConfig {
+                    max_approvals: 3,
+                    invalid_drop_ceiling: 50,
+                    poll_interval: Duration::from_millis(10),
+                    ttl: Duration::from_secs(5),
+                    client_only: true,
+                },
+                async move {
+                    let _ = rx.await;
+                },
+                &mut loop_io,
+            )
+            .await
+            .unwrap();
+            assert_eq!(approved_count, 3);
+
+            // Close door and verify local secret wiped.
+            close_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &client,
+                &sk_owner_stack,
+                &gid,
+                &opened.door_id,
+            )
+            .await
+            .unwrap();
+            assert!(load_door_secret(&open_hot, &opened.door_id).unwrap().is_none());
+            assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+            let out = loop_io.outputs();
+            assert!(out.contains("✓ @alice-2 (laptop-1) joined — remove anytime: hogman kick alice-2"));
+            assert!(out.contains("✓ @carol-2 (laptop-2) joined — remove anytime: hogman kick carol-2"));
+            assert!(out.contains("✓ @alice-3 (laptop-3) joined — remove anytime: hogman kick alice-3"));
+
+            // Verify every joiner got a brand-new distinct member_id (never owner_mid or retired_mid)
+            // and `--client-only` forced `is_host == false` with zero CertGrants!
+            let final_store = fx.store();
+            let final_rec = final_store.find_by_slug("farm").unwrap();
+            let final_dir = final_rec.directory.as_ref().unwrap();
+            let final_state = final_store.load_pen_authority_log_readonly(&gid).unwrap().unwrap();
+            let mut seen_mids = std::collections::BTreeSet::from([owner_mid, retired_mid]);
+            for (pk, expected_handle) in [
+                (j1.device_pubkey, "alice-2"),
+                (j2.device_pubkey, "carol-2"),
+                (j3.device_pubkey, "alice-3"),
+            ] {
+                let prof = final_dir.members.get(&pk).expect("member in directory");
+                assert_eq!(prof.handle, expected_handle);
+                let mid = prof.member_id.expect("Phase-B member_id must be minted");
+                assert!(
+                    seen_mids.insert(mid),
+                    "auto-approve must mint strictly fresh unique member_id for {expected_handle}"
+                );
+                assert!(
+                    !final_state.is_host_active(&pk),
+                    "--client-only must keep is_host=false for {expected_handle}"
+                );
+            }
+            assert!(
+                final_dir.retired_handles.contains_key("carol"),
+                "retired handle 'carol' must remain retired and untouched"
+            );
+
+            // 4. Test Ctrl-C shutdown + invalid-drop ceiling + `--one` single-use + hosting default!
+            //    (a) `--one` approves 1st joiner with hosting inherited (`members_can_host=true`) and closes immediately!
+            let opened_one = open_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &open_owner_vault_with_cache(
+                    fx.owner_dir.path(),
+                    std::sync::Arc::new({
+                        let c = OwnerUnlockCache::new();
+                        let kem_o = crate::state::unseal_active_hgo1_bundle(
+                            gid,
+                            &std::fs::read(
+                                fx.owner_dir
+                                    .path()
+                                    .join("keys")
+                                    .join(format!("owner-vault-{}.key", gid.to_hex())),
+                            )
+                            .unwrap(),
+                            &vault_pw,
+                        )
+                        .unwrap();
+                        c.insert_unlocked(gid, kem_o);
+                        c
+                    }),
+                )
+                .unwrap(),
+                "farm",
+                DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS,
+                Some(1),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let j4_dir = TempStateDir::new("d132-j4");
+            let j4 = knock_submit(j4_dir.path(), &client, &opened_one.door_key, "dave", "dave-mac", true).await;
+            let mut one_io = io_int(&[]);
+            let (_tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+            let one_count = run_auto_approve_door_loop(
+                &mut open_store,
+                &open_hot,
+                &locked_owner,
+                &client,
+                &sk_owner_stack,
+                &opened_one,
+                AutoApproveLoopConfig {
+                    max_approvals: 1,
+                    invalid_drop_ceiling: 50,
+                    poll_interval: Duration::from_millis(10),
+                    ttl: Duration::from_secs(5),
+                    client_only: false,
+                },
+                async move {
+                    let _ = rx2.await;
+                },
+                &mut one_io,
+            )
+            .await
+            .unwrap();
+            assert_eq!(one_count, 1);
+            close_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &client,
+                &sk_owner_stack,
+                &gid,
+                &opened_one.door_id,
+            )
+            .await
+            .unwrap();
+            let state_after_one = fx.store().load_pen_authority_log_readonly(&gid).unwrap().unwrap();
+            assert!(
+                state_after_one.is_host_active(&j4.device_pubkey),
+                "without --client-only and members_can_host=true, joiner must inherit hosting + CertGrant"
+            );
+            assert!(
+                state_after_one
+                    .effective_active_grants()
+                    .any(|(_, g)| g.host_pubkey == j4.device_pubkey)
+            );
+
+            //    (b) Shutdown signal via full `run_pobox_open_with_options_and_loop_controls` closes door & prints summary!
+            let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+            let _ = shut_tx.send(());
+            let mut shut_io = io_int(&[]);
+            let opened_shut = run_pobox_open_with_options_and_loop_controls(
+                fx.owner_dir.path(),
+                true,
+                false,
+                OpenDoorCliOptions {
+                    pen: Some("farm"),
+                    password_file: Some(&pw_file),
+                    ..Default::default()
+                },
+                Duration::from_millis(10),
+                50,
+                Some(Duration::from_secs(5)),
+                async move {
+                    let _ = shut_rx.await;
+                },
+                &mut shut_io,
+            )
+            .await
+            .unwrap();
+            assert!(shut_io.outputs().contains("hogman knock hgd1."));
+            assert!(shut_io.outputs().contains("Ctrl-C"));
+            assert!(shut_io.outputs().contains("Door closed (0 joined).\n"));
+            assert!(load_door_secret(&fx.hot(), &opened_shut.door_id).unwrap().is_none());
+            assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+            //    (c) Invalid drop ceiling closes door after N corrupt drops.
+            let opened_spam = open_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &open_owner_vault_with_cache(
+                    fx.owner_dir.path(),
+                    std::sync::Arc::new({
+                        let c = OwnerUnlockCache::new();
+                        let kem_o = crate::state::unseal_active_hgo1_bundle(
+                            gid,
+                            &std::fs::read(
+                                fx.owner_dir
+                                    .path()
+                                    .join("keys")
+                                    .join(format!("owner-vault-{}.key", gid.to_hex())),
+                            )
+                            .unwrap(),
+                            &vault_pw,
+                        )
+                        .unwrap();
+                        c.insert_unlocked(gid, kem_o);
+                        c
+                    }),
+                )
+                .unwrap(),
+                "farm",
+                DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS,
+                Some(10),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            {
+                let mut st = fx.mock.lock().unwrap();
+                let (_, drops) = st.doors.get_mut(&hex::encode(opened_spam.door_id)).unwrap();
+                drops.push(b"corrupt-drop-1".to_vec());
+                drops.push(b"corrupt-drop-2".to_vec());
+                drops.push(b"corrupt-drop-3".to_vec());
+            }
+            let mut spam_io = io_int(&[]);
+            let (_tx3, rx3) = tokio::sync::oneshot::channel::<()>();
+            let spam_approved = run_auto_approve_door_loop(
+                &mut open_store,
+                &open_hot,
+                &locked_owner,
+                &client,
+                &sk_owner_stack,
+                &opened_spam,
+                AutoApproveLoopConfig {
+                    max_approvals: 10,
+                    invalid_drop_ceiling: 3,
+                    poll_interval: Duration::from_millis(10),
+                    ttl: Duration::from_secs(5),
+                    client_only: false,
+                },
+                async move {
+                    let _ = rx3.await;
+                },
+                &mut spam_io,
+            )
+            .await
+            .unwrap();
+            assert_eq!(spam_approved, 0);
+            assert!(
+                spam_io.prompts().contains("closing door after receiving 3 invalid drop"),
+                "prompts={}",
+                spam_io.prompts()
+            );
+            close_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &client,
+                &sk_owner_stack,
+                &gid,
+                &opened_spam.door_id,
+            )
+            .await
+            .unwrap();
+
+            //    (d) E2E `hogman kick dave`: revokes Layer-0 device + rotates GMK + invalidates
+            //        CertGrant + orphans pinned shares via `reconcile_share_pins_with_state`!
+            {
+                let mut o_store = fx.store();
+                o_store
+                    .mutate_pen_atomic(&gid, |r| {
+                        r.pinned_share_hosts
+                            .insert("dave-app".to_owned(), j4.device_pubkey);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let mut kick_io = io_non_int(&[]);
+            crate::cli::kick::execute_kick_with_io_and_password_file(
+                fx.owner_dir.path(),
+                true,
+                false,
+                "farm".to_owned(),
+                Some("dave".to_owned()),
+                None,
+                true,
+                false,
+                Some(&pw_file),
+                &mut kick_io,
+            )
+            .await
+            .unwrap();
+            let post_kick_store = fx.store();
+            let post_kick_rec = post_kick_store.find_by_slug("farm").unwrap();
+            let post_kick_state = post_kick_store
+                .load_pen_authority_log_readonly(&gid)
+                .unwrap()
+                .unwrap();
+            assert!(!post_kick_state.active_devices().contains_key(&j4.device_pubkey));
+            assert!(post_kick_state.revoked_pubkeys().contains(&j4.device_pubkey));
+            assert_eq!(
+                post_kick_state.gmk_epoch(),
+                2,
+                "hogman kick must rotate GMK on Layer-0"
+            );
+            assert!(
+                !post_kick_state.is_host_active(&j4.device_pubkey),
+                "hogman kick must deactivate host status"
+            );
+            assert!(
+                !post_kick_state
+                    .effective_active_grants()
+                    .any(|(_, g)| g.host_pubkey == j4.device_pubkey),
+                "hogman kick must invalidate all active CertGrants for kicked host"
+            );
+            assert!(
+                post_kick_rec.orphaned_share_slugs.contains("dave-app"),
+                "hogman kick + reconcile_share_pins_with_state must orphan hosted share pins"
+            );
+            assert!(!post_kick_rec.pinned_share_hosts.contains_key("dave-app"));
         })
         .await;
     }

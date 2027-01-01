@@ -138,6 +138,16 @@ impl DoctorReport {
                 out.push('\n');
             }
         }
+        if warnings > 0 || failed > 0 {
+            out.push('\n');
+            out.push_str(&format!(
+                "{}\n",
+                style::dim(
+                    "Maintenance commands: `hogman sync`, `hogman browser-setup`, `hogman service status`, `hogman grant renew` (`hogman help --all` for all commands).",
+                    use_color,
+                )
+            ));
+        }
         out
     }
 }

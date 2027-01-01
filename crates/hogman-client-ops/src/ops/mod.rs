@@ -49,8 +49,9 @@ pub use cert_grants::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS,
     EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, IssueCertGrantOutcome,
     IssueGrantTargetPreview, RENEW_GRANT_THRESHOLD_SECS, RenewCertGrantsOutcome,
-    RenewedCertGrantItem, RevokeCertGrantOutcome, collect_expiring_cert_grants, issue_cert_grant,
-    prepare_issue_grant_target, renew_due_cert_grants, revoke_cert_grant,
+    RenewedCertGrantItem, RevokeCertGrantOutcome, collect_expiring_cert_grants,
+    collect_expiring_cert_grants_within, issue_cert_grant, prepare_issue_grant_target,
+    renew_due_cert_grants, revoke_cert_grant,
 };
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,

@@ -8031,6 +8031,7 @@ mod tests {
 
     struct KeyCaptureIo {
         key_tx: Option<tokio::sync::oneshot::Sender<String>>,
+        lines: std::collections::VecDeque<String>,
         out: String,
         prompts: String,
     }
@@ -8040,7 +8041,7 @@ mod tests {
             true
         }
         fn read_line(&mut self) -> io::Result<Option<String>> {
-            Ok(None)
+            Ok(self.lines.pop_front())
         }
         fn write_prompt(&mut self, text: &str) -> io::Result<()> {
             self.prompts.push_str(text);
@@ -8093,6 +8094,7 @@ mod tests {
             let (key_tx, key_rx) = tokio::sync::oneshot::channel::<String>();
             let mut capture_io = KeyCaptureIo {
                 key_tx: Some(key_tx),
+                lines: std::collections::VecDeque::new(),
                 out: String::new(),
                 prompts: String::new(),
             };
@@ -8863,6 +8865,320 @@ mod tests {
             assert!(
                 !bob_dev.is_host,
                 "stored members_can_host=false MUST remain enforced fail-closed after pen policy removal"
+            );
+        })
+        .await;
+    }
+
+    /// Regression test killing mutation M5 (`knock.rs:2768`): member-path `inbox approve --code`
+    /// MUST fail closed with `"ambiguous"` when >1 pending own-device drops share a code (both
+    /// without and with `--door-id`), forwarding nothing until unambiguous.
+    #[tokio::test]
+    async fn d133_member_inbox_approve_code_ambiguity_fails_closed() {
+        Box::pin(async {
+            let fx = setup_local_pen_fixture().await;
+            let client = fx.client();
+            let gid = fx.gid();
+
+            let join_door = fx.open_join(5).await;
+            let (alice_dir, _) = fx
+                .enroll_member_on_door("k-m5-alice", &join_door.door_key, "alice", "alice-laptop")
+                .await;
+            close_pobox_door(
+                &mut fx.store(),
+                &fx.hot(),
+                &client,
+                &fx.sk_owner,
+                &gid,
+                &join_door.door_id,
+            )
+            .await
+            .unwrap();
+
+            let (mem_door, _) =
+                open_on(alice_dir.path(), false, Some("farm"), Some("10m"), None, true)
+                    .await
+                    .unwrap();
+            let mem_door_hex = hex::encode(mem_door.door_id);
+
+            let a2_dir = TempStateDir::new("k-m5-a2");
+            let a2_knock = knock_submit(
+                a2_dir.path(),
+                &client,
+                &mem_door.door_key,
+                RESERVED_OWN_DEVICE_HANDLE,
+                "alice-phone",
+                false,
+            )
+            .await;
+
+            // Duplicate the pending own-device drop so two drops match the same 6-digit SAS code.
+            let dup_drop = fx.mock.lock().unwrap().doors[&mem_door_hex].1[0].clone();
+            fx.mock
+                .lock()
+                .unwrap()
+                .doors
+                .get_mut(&mem_door_hex)
+                .unwrap()
+                .1
+                .push(dup_drop);
+
+            // 1. Without `--door-id`: fails closed with "ambiguous" + "--door-id" hint, forwards nothing.
+            let mut ambig_no_id_io = io_non_int(&[]);
+            let err_no_id = Box::pin(run_pobox_approve_with_password_file(
+                alice_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                Some(a2_knock.sas.as_str()),
+                None,
+                &mut ambig_no_id_io,
+            ))
+            .await
+            .expect_err("ambiguous member own-device --code without --door-id must fail closed");
+            assert!(
+                err_no_id.to_string().contains("ambiguous")
+                    && err_no_id.to_string().contains("--door-id"),
+                "expected ambiguity + --door-id error, got: {err_no_id}"
+            );
+            assert!(
+                fx.mock.lock().unwrap().owner_envelopes.is_empty(),
+                "ambiguous member --code must not forward any request"
+            );
+
+            // 2. With explicit `--door-id`: still fails closed with "ambiguous", forwards nothing.
+            let mut ambig_with_id_io = io_non_int(&[]);
+            let err_with_id = Box::pin(run_pobox_approve_with_password_file(
+                alice_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                Some(mem_door_hex.as_str()),
+                false,
+                Some(a2_knock.sas.as_str()),
+                None,
+                &mut ambig_with_id_io,
+            ))
+            .await
+            .expect_err("ambiguous member own-device --code on specified door must fail closed");
+            assert!(
+                err_with_id.to_string().contains("ambiguous")
+                    && err_with_id.to_string().contains("specified door"),
+                "expected ambiguity on specified door error, got: {err_with_id}"
+            );
+            assert!(
+                fx.mock.lock().unwrap().owner_envelopes.is_empty(),
+                "ambiguous member --code with --door-id must not forward any request"
+            );
+
+            // 3. Remove duplicate drop: unambiguous `--code` now forwards exactly once.
+            fx.mock
+                .lock()
+                .unwrap()
+                .doors
+                .get_mut(&mem_door_hex)
+                .unwrap()
+                .1
+                .pop();
+            let mut ok_io = io_non_int(&[]);
+            let n = Box::pin(run_pobox_approve_with_password_file(
+                alice_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                Some(a2_knock.sas.as_str()),
+                None,
+                &mut ok_io,
+            ))
+            .await
+            .expect("unambiguous member --code must forward cleanly");
+            assert_eq!(n, 1);
+            assert_eq!(fx.mock.lock().unwrap().owner_envelopes.len(), 1);
+        })
+        .await;
+    }
+
+    /// Regression test killing mutation M9 (`knock.rs:1789`): driving
+    /// `run_pobox_open_with_options_and_loop_controls` with `--own-device` through decline (`d`),
+    /// Ctrl-C (shutdown), and timeout MUST unconditionally close the registry door and wipe the
+    /// local door secret on every exit path.
+    #[tokio::test]
+    async fn d133_foreground_open_own_device_closes_door_on_decline_ctrl_c_and_timeout() {
+        Box::pin(async {
+            let fx = setup_local_pen_fixture().await;
+            let gid = fx.gid();
+
+            // Seal owner vault so we also verify decline/Ctrl-C/timeout never unlock HGO1.
+            {
+                let mut o_store = fx.store();
+                let o_vault = fx.owner();
+                crate::cli::key::lock_pens_with_password(
+                    &mut o_store,
+                    &o_vault,
+                    &[gid],
+                    Some("owner-vault-m9-secret!"),
+                )
+                .expect("seal owner vault");
+            }
+
+            // 1. Decline (`d`) exit path via `run_pobox_open_with_options_and_loop_controls`:
+            let (key_tx, key_rx) = tokio::sync::oneshot::channel::<String>();
+            let mut decline_io = KeyCaptureIo {
+                key_tx: Some(key_tx),
+                lines: std::collections::VecDeque::from(["d\n".to_owned()]),
+                out: String::new(),
+                prompts: String::new(),
+            };
+            let client_for_knock = fx.client();
+            let knocker_task = tokio::spawn(async move {
+                let door_key = key_rx.await.expect("open --own-device must emit hgd1 key");
+                let dev_dir = TempStateDir::new("k-m9-dec");
+                let _ = knock_submit(
+                    dev_dir.path(),
+                    &client_for_knock,
+                    &door_key,
+                    RESERVED_OWN_DEVICE_HANDLE,
+                    "owner-declined-m9",
+                    false,
+                )
+                .await;
+                (door_key, dev_dir)
+            });
+
+            let opened_decline = tokio::time::timeout(
+                Duration::from_secs(10),
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        own_device: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    Some(Duration::from_secs(5)),
+                    std::future::pending::<()>(),
+                    &mut decline_io,
+                )),
+            )
+            .await
+            .expect("foreground own-device decline must exit promptly")
+            .expect("foreground own-device decline must return Ok");
+            let (declined_key, _dev_dir) = knocker_task.await.unwrap();
+
+            assert!(
+                decline_io.prompts.contains("Declined own-device request."),
+                "prompts={}",
+                decline_io.prompts
+            );
+            assert!(
+                decline_io.out.contains("Door closed.\n"),
+                "out={}",
+                decline_io.out
+            );
+            assert!(
+                fx.mock.lock().unwrap().doors.is_empty(),
+                "decline on foreground open --own-device MUST close registry door"
+            );
+            assert!(
+                load_door_secret(&fx.hot(), &opened_decline.door_id)
+                    .unwrap()
+                    .is_none(),
+                "decline on foreground open --own-device MUST wipe local door secret"
+            );
+            assert!(
+                fetch_and_verify_door_for_knock(&fx.client(), &declined_key)
+                    .await
+                    .is_err(),
+                "closed door must reject further knocks"
+            );
+
+            // 2. Ctrl-C (shutdown) exit path:
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let _ = tx.send(());
+            let mut ctrlc_io = io_int(&[]);
+            let opened_ctrlc = tokio::time::timeout(
+                Duration::from_secs(5),
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        own_device: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    Some(Duration::from_secs(5)),
+                    async move {
+                        let _ = rx.await;
+                    },
+                    &mut ctrlc_io,
+                )),
+            )
+            .await
+            .expect("foreground own-device Ctrl-C must exit promptly")
+            .expect("foreground own-device Ctrl-C must return Ok");
+            assert!(
+                ctrlc_io.outputs().contains("Door closed.\n"),
+                "out={}",
+                ctrlc_io.outputs()
+            );
+            assert!(
+                fx.mock.lock().unwrap().doors.is_empty(),
+                "Ctrl-C on foreground open --own-device MUST close registry door"
+            );
+            assert!(
+                load_door_secret(&fx.hot(), &opened_ctrlc.door_id)
+                    .unwrap()
+                    .is_none(),
+                "Ctrl-C on foreground open --own-device MUST wipe local door secret"
+            );
+
+            // 3. Timeout exit path:
+            let mut timeout_io = io_int(&[]);
+            let opened_timeout = tokio::time::timeout(
+                Duration::from_secs(5),
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        own_device: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    Some(Duration::from_millis(25)),
+                    std::future::pending::<()>(),
+                    &mut timeout_io,
+                )),
+            )
+            .await
+            .expect("foreground own-device timeout must exit promptly")
+            .expect("foreground own-device timeout must return Ok");
+            assert!(
+                timeout_io.outputs().contains("Door closed.\n"),
+                "out={}",
+                timeout_io.outputs()
+            );
+            assert!(
+                fx.mock.lock().unwrap().doors.is_empty(),
+                "timeout on foreground open --own-device MUST close registry door"
+            );
+            assert!(
+                load_door_secret(&fx.hot(), &opened_timeout.door_id)
+                    .unwrap()
+                    .is_none(),
+                "timeout on foreground open --own-device MUST wipe local door secret"
             );
         })
         .await;

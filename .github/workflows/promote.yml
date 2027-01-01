@@ -1,33 +1,40 @@
-# Promote a staging-verified Hogman V2 prerelease to `latest`.
+# Promote a staging-verified Hogman V2 draft release to immutable `latest`.
 #
-# Security isolation (`R2-B1`, `R2-C1`): split into two jobs so dedicated
-# promotion signing secrets (`PROMOTE_SIGNING_KEY`, `PROMOTE_MLDSA87_KEY`,
-# strictly separate from `release.yml`'s `CORE_RELEASE_*` keys) and
-# `contents: write` are NEVER exposed to candidate artifact downloads or execution:
-#   1. `verify-candidate`: zero secrets, `contents: read`, `attestations: read`,
-#      no protected environment. Validates governance refs, downloads assets,
-#      checks exact asset set (allowing and verifying a full pre-existing
-#      `hogman-PROMOTION*` triple against the pinned promotion keyring for safe
-#      re-runs), verifies dual-signed `hogman-SHA256SUMS` against the pinned
-#      release keyring + serial monotonicity + SLSA provenance, runs Linux binary
+# Security isolation (`R2-B1`, `R2-C1`, `T-56`): split into two jobs so
+# dedicated promotion signing secrets (`PROMOTE_SIGNING_KEY`,
+# `PROMOTE_MLDSA87_KEY`, strictly separate from `release.yml`'s
+# `CORE_RELEASE_*` keys) and `contents: write` are NEVER exposed to candidate
+# artifact downloads or execution:
+#   1. `verify-candidate`: zero secrets, `contents: read`, `actions: read`,
+#      `attestations: read`, no protected environment. Validates governance refs
+#      and strict bare-semver tag (refusing `-rc`/`-pre` tags), resolves the
+#      completed `release.yml` run's `release-candidate-<tag>` workflow artifact
+#      (zero `contents: write` needed for drafts), verifies exact 12-file asset
+#      set + dual-signed `hogman-SHA256SUMS` against the pinned release keyring
+#      + SemVer & serial monotonicity + SLSA v1 provenance, runs Linux binary
 #      `--version` smoke checks strictly inside `--network none --read-only
 #      --cap-drop ALL --security-opt no-new-privileges:true` containers, and
-#      emits strictly regex-validated outputs.
+#      emits strictly regex-validated outputs including every verified asset's
+#      SHA-256 digest (`expected_assets_json`).
 #   2. `sign-and-promote`: runs inside protected main-only `environment: promote`
 #      (maintainer approval) with `contents: write`. NEVER downloads or executes
-#      any candidate binary or container. Re-validates every job output and
-#      governance ref, signs and self-verifies canonical LF `hogman-PROMOTION`
-#      against the pinned promotion keyring in an isolated step without
-#      `GH_TOKEN`, then uploads the promotion triple and flips GitHub Release to
-#      `latest` (asserting `publishedAt` invariance) in separate steps without
-#      signing keys.
+#      any candidate binary or container. Step 1 (no `GH_TOKEN`) signs and
+#      self-verifies canonical LF `hogman-PROMOTION` strictly from
+#      `verify-candidate`'s `sha256sums_sha256`. Step 2 (no signing keys)
+#      verifies the GitHub Draft Release's live asset names and GitHub SHA-256
+#      digests against `expected_assets_json`, cleans any stale `hogman-PROMOTION*`
+#      draft assets from a prior interrupted attempt, uploads the freshly signed
+#      promotion triple, re-verifies all 15 draft asset names and SHA-256 digests
+#      immediately before publishing (`draft=false, prerelease=false,
+#      make_latest=true`), and asserts `immutable=true` and unchanged digests
+#      post-publish.
 name: promote
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Verified V2 prerelease tag to promote to latest (e.g. v0.2.0)."
+        description: "Verified V2 bare semver draft release tag to promote to latest (e.g. v0.2.18; -rc tags refused)."
         required: true
         type: string
       decision_ref:
@@ -53,20 +60,22 @@ permissions:
 
 jobs:
   verify-candidate:
-    name: verify candidate prerelease (isolated, zero secrets)
+    name: verify candidate release artifact (isolated, zero secrets)
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       attestations: read
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
+      tag_commit: ${{ steps.verify.outputs.tag_commit }}
       cand_serial: ${{ steps.verify.outputs.cand_serial }}
       sha256sums_sha256: ${{ steps.verify.outputs.sha256sums_sha256 }}
       prev_latest_tag: ${{ steps.verify.outputs.prev_latest_tag }}
       prev_latest_serial: ${{ steps.verify.outputs.prev_latest_serial }}
-      published_at_before: ${{ steps.verify.outputs.published_at_before }}
+      expected_assets_json: ${{ steps.verify.outputs.expected_assets_json }}
     env:
       GH_TOKEN: ${{ github.token }}
       TAG_INPUT: ${{ inputs.tag }}
@@ -101,10 +110,12 @@ jobs:
             printf 'promote: cutover_decision_ref (%s) must differ from decision_ref (%s)\n' "$cutover_decision_ref" "$decision_ref" >&2
             exit 1
           fi
-          if ! [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$tag" == *..* ]]; then
-            printf 'promote: invalid V2 prerelease tag %q (want vX.Y.Z or vX.Y.Z-pre, e.g. v0.2.0)\n' "$tag" >&2
+          # --- BEGIN PROMOTE TAG GATE ---
+          if ! [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'promote: invalid V2 bare semver tag %q (want vX.Y.Z; prerelease suffixes such as -rc.1 cannot be promoted)\n' "$tag" >&2
             exit 1
           fi
+          # --- END PROMOTE TAG GATE ---
 
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
@@ -131,98 +142,33 @@ jobs:
           cache: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Validate prerelease metadata, dual signatures, digests, sandboxed binaries, and SLSA provenance
+      - name: Validate candidate artifact, dual signatures, digests, sandboxed binaries, and SLSA provenance
         id: verify
         env:
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
           tag="${TAG_INPUT:-}"
-          [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$tag" != *..* ]] \
-            || { echo "promote: invalid V2 prerelease tag '$tag'" >&2; exit 1; }
+          [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "promote: invalid V2 bare semver tag '$tag' (prerelease suffixes cannot be promoted)" >&2; exit 1; }
           ver="${tag#v}"
 
-          meta="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
-            --json tagName,isDraft,isPrerelease,publishedAt,targetCommitish,assets)" \
-            || { echo "promote: release $tag not found in $GITHUB_REPOSITORY" >&2; exit 1; }
+          # Refuse if $tag is already published (non-draft). With contents:read,
+          # /releases/tags/$tag returns 200 iff a published release exists and 404
+          # for an unpromoted draft.
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" >/dev/null 2>&1; then
+            echo "promote: GitHub Release '$tag' is already published (expected unpromoted draft)" >&2
+            exit 1
+          fi
 
-          parsed="$(python3 -c '
-          import json, re, sys
-          want_tag = sys.argv[1]
-          d = json.load(sys.stdin)
-          got_tag = d.get("tagName")
-          if got_tag != want_tag:
-              sys.stderr.write(f"promote: tag mismatch (got {got_tag!r}, want {want_tag!r})\n")
-              sys.exit(1)
-          if d.get("isDraft") is not False:
-              sys.stderr.write(f"promote: refusing draft release {want_tag}\n")
-              sys.exit(1)
-          if d.get("isPrerelease") is not True:
-              sys.stderr.write(f"promote: refusing {want_tag}: not a prerelease (already promoted?)\n")
-              sys.exit(1)
-          pub_at = d.get("publishedAt") or ""
-          if not isinstance(pub_at, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z", pub_at):
-              sys.stderr.write(f"promote: missing or unexpected publishedAt {pub_at!r} on {want_tag}\n")
-              sys.exit(1)
-          target = d.get("targetCommitish") or ""
-          if not re.fullmatch(r"[0-9a-f]{40}", target):
-              sys.stderr.write(f"promote: unexpected targetCommitish {target!r}\n")
-              sys.exit(1)
-          want_base_assets = {
-              "SHA256SUMS",
-              "hogman-SHA256SUMS",
-              "hogman-SHA256SUMS.sig",
-              "hogman-SHA256SUMS.mldsa87.sig",
-              "install.sh",
-              "install.ps1",
-              "latest",
-              "hogman-darwin-amd64",
-              "hogman-darwin-arm64",
-              "hogman-linux-amd64",
-              "hogman-linux-arm64",
-              "hogman-windows-amd64.exe",
-          }
-          promo_assets = {
-              "hogman-PROMOTION",
-              "hogman-PROMOTION.sig",
-              "hogman-PROMOTION.ml-dsa-87.sig",
-          }
-          got_assets = {a.get("name") for a in d.get("assets", []) if isinstance(a, dict)}
-          missing_base = sorted(want_base_assets - got_assets)
-          if missing_base:
-              sys.stderr.write(f"promote: missing required release assets: {missing_base}\n")
-              sys.exit(1)
-          extra = got_assets - want_base_assets
-          if not extra:
-              has_preexisting_promo = "false"
-          elif extra == promo_assets:
-              has_preexisting_promo = "true"
-          else:
-              missing_promo = sorted(promo_assets - extra) if (extra & promo_assets) else []
-              unexpected = sorted(extra - promo_assets)
-              sys.stderr.write(
-                  f"promote: asset set mismatch (unexpected={unexpected}, missing_promo={missing_promo})\n"
-              )
-              sys.exit(1)
-          print(pub_at)
-          print(target)
-          print(has_preexisting_promo)
-          ' "$tag" <<<"$meta")"
-
-          {
-            IFS= read -r published_at_before
-            IFS= read -r target_commit
-            IFS= read -r has_preexisting_promo
-          } <<<"$parsed"
-
-          # Bind target_commit strictly to origin/main history and exact Cargo workspace version.
+          # Bind git tag strictly to origin/main history and exact Cargo workspace version.
           git fetch --no-tags origin main "+refs/tags/${tag}:refs/tags/${tag}"
           tag_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
-          [ "$tag_commit" = "$target_commit" ] \
-            || { echo "promote: git tag $tag points to $tag_commit != release targetCommitish $target_commit" >&2; exit 1; }
-          git merge-base --is-ancestor "$target_commit" origin/main \
-            || { echo "promote: targetCommitish $target_commit is not an ancestor of origin/main" >&2; exit 1; }
-          cargo_ver="$(git show "${target_commit}:Cargo.toml" | awk '
+          [[ "$tag_commit" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "promote: invalid resolved tag commit '$tag_commit'" >&2; exit 1; }
+          git merge-base --is-ancestor "$tag_commit" origin/main \
+            || { echo "promote: tag commit $tag_commit is not an ancestor of origin/main" >&2; exit 1; }
+          cargo_ver="$(git show "${tag_commit}:Cargo.toml" | awk '
             /^\[workspace\.package\]/ { in_sec=1; next }
             /^\[/ { in_sec=0 }
             in_sec && /^version[[:space:]]*=/ {
@@ -232,11 +178,11 @@ jobs:
             }
           ')"
           [ "$cargo_ver" = "$ver" ] \
-            || { echo "promote: Cargo.toml workspace version '$cargo_ver' at $target_commit != '$ver'" >&2; exit 1; }
-          echo "verified targetCommitish $target_commit is on main and matches $tag"
+            || { echo "promote: Cargo.toml workspace version '$cargo_ver' at $tag_commit != '$ver'" >&2; exit 1; }
+          echo "verified tag $tag ($tag_commit) is on main and matches Cargo.toml ($ver)"
 
-          # Refuse downgrade via promote: candidate prerelease must be strictly newer
-          # (by publishedAt) than the current promoted `latest` release.
+          # Refuse SemVer downgrade against the current promoted `latest` release
+          # (complementing signed serial monotonicity verified below).
           prev_latest_tag=""
           prev_latest_serial=""
           non_pre_count="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq 'length')" \
@@ -246,27 +192,113 @@ jobs:
           else
             cur_latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,publishedAt)" \
               || { echo "promote: could not fetch current latest release in $GITHUB_REPOSITORY" >&2; exit 1; }
-            python3 -c '
-          import json, sys
-          from datetime import datetime
-          cand_tag, cand_pub = sys.argv[1:3]
-          lat = json.load(sys.stdin)
+            api_resp="$RUNNER_TEMP/promote-verify-api.json"
+            printf '%s\n' "$cur_latest" > "$api_resp"
+            python3 -IB - "$api_resp" "$tag" <<'PY'
+          import json, re, sys
+          resp_path, cand_tag = sys.argv[1:3]
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              lat = json.load(fh)
           lat_tag = lat.get("tagName") or ""
-          lat_pub = lat.get("publishedAt") or ""
-          if not lat_tag or not lat_pub:
-              sys.exit("promote: missing tagName/publishedAt on current latest release")
-          cand_dt = datetime.fromisoformat(cand_pub.replace("Z", "+00:00"))
-          lat_dt = datetime.fromisoformat(lat_pub.replace("Z", "+00:00"))
-          if cand_dt <= lat_dt:
-              sys.exit(f"promote: refusing downgrade — {cand_tag} ({cand_pub}) is not newer than current latest {lat_tag} ({lat_pub})")
-          print(f"verified {cand_tag} ({cand_pub}) is newer than current latest {lat_tag} ({lat_pub})")
-          ' "$tag" "$published_at_before" <<<"$cur_latest"
+          if not lat_tag:
+              sys.exit("promote: missing tagName on current latest release")
+          m_cand = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", cand_tag)
+          if not m_cand:
+              sys.exit(f"promote: invalid bare semver candidate tag {cand_tag!r}")
+          cand_v = tuple(int(x) for x in m_cand.groups())
+          m_lat = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", lat_tag)
+          if m_lat:
+              lat_v = tuple(int(x) for x in m_lat.groups())
+              if cand_v <= lat_v:
+                  sys.exit(f"promote: refusing SemVer downgrade — {cand_tag} <= current latest {lat_tag}")
+              print(f"verified SemVer monotonicity: {cand_tag} > current latest {lat_tag}")
+          else:
+              print(f"note: current latest {lat_tag} is non-bare-semver; serial monotonicity will govern cutover")
+          PY
           fi
+
+          # Locate the completed successful release.yml run carrying the immutable
+          # 12-file workflow artifact `release-candidate-<tag>` (requires only
+          # `actions: read` — never widens verify-candidate to `contents: write`).
+          artifact_name="release-candidate-${tag}"
+          api_resp="$RUNNER_TEMP/promote-verify-api.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?per_page=100" > "$api_resp"
+          candidate_run_ids="$(python3 -IB - "$api_resp" "$tag" "$tag_commit" <<'PY'
+          import json, sys
+          resp_path, tag, tag_commit = sys.argv[1:4]
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          runs = data.get("workflow_runs") or []
+          matched = []
+          for r in runs:
+              if r.get("status") != "completed" or r.get("conclusion") != "success":
+                  continue
+              ev = r.get("event")
+              hb = r.get("head_branch")
+              hs = r.get("head_sha")
+              if ev == "push" and hb == tag and hs == tag_commit:
+                  matched.append(r["id"])
+              elif ev == "workflow_dispatch" and hb == "main":
+                  matched.append(r["id"])
+          for rid in matched:
+              print(rid)
+          PY
+          )"
+          release_run_id=""
+          while IFS= read -r rid; do
+            [ -n "$rid" ] || continue
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rid/artifacts?name=$artifact_name" > "$api_resp"
+            found="$(python3 -IB - "$api_resp" "$artifact_name" <<'PY'
+          import json, sys
+          resp_path, want = sys.argv[1:3]
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              arts = (json.load(fh).get("artifacts") or [])
+          ok = any(a.get("name") == want and a.get("expired") is False for a in arts)
+          print("1" if ok else "0")
+          PY
+            )"
+            if [ "$found" = "1" ]; then
+              release_run_id="$rid"
+              break
+            fi
+          done <<<"$candidate_run_ids"
+          rm -f "$api_resp"
+          [[ "$release_run_id" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "promote: could not find completed release.yml run with non-expired artifact '$artifact_name' for $tag ($tag_commit)" >&2; exit 1; }
+          echo "downloading verified candidate artifact '$artifact_name' from release.yml run $release_run_id"
 
           work="$RUNNER_TEMP/promote-verify"
           rm -rf "$work"
           mkdir -p "$work"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work"
+          gh run download "$release_run_id" --repo "$GITHUB_REPOSITORY" --name "$artifact_name" --dir "$work"
+
+          # Assert exact 12-file base release asset set (zero extra/missing files,
+          # zero subdirectories, zero symlinks).
+          python3 -IB - "$work" <<'PY'
+          import os, sys
+          root = sys.argv[1]
+          want = sorted([
+              "hogman-darwin-amd64",
+              "hogman-darwin-arm64",
+              "hogman-linux-amd64",
+              "hogman-linux-arm64",
+              "hogman-windows-amd64.exe",
+              "install.sh",
+              "install.ps1",
+              "SHA256SUMS",
+              "latest",
+              "hogman-SHA256SUMS",
+              "hogman-SHA256SUMS.sig",
+              "hogman-SHA256SUMS.mldsa87.sig",
+          ])
+          got = sorted(os.listdir(root))
+          if got != want:
+              sys.exit(f"promote: candidate artifact file set mismatch: got={got} want={want}")
+          for name in want:
+              p = os.path.join(root, name)
+              if os.path.islink(p) or not os.path.isfile(p):
+                  sys.exit(f"promote: candidate asset {name!r} is not a regular file")
+          PY
 
           bins=(
             hogman-darwin-amd64
@@ -310,7 +342,6 @@ jobs:
           package main
 
           import (
-          	"bytes"
           	"crypto/ed25519"
           	"crypto/mldsa"
           	"crypto/x509"
@@ -325,10 +356,9 @@ jobs:
           )
 
           const (
-          	sigContextV2   = "hogman-client-release-v2"
-          	sigContextV1   = "hogman-client-release-v1"
-          	promoteContext = "hogman-client-promote-v2"
-          	pinnedEdPEM    = `-----BEGIN PUBLIC KEY-----
+          	sigContextV2 = "hogman-client-release-v2"
+          	sigContextV1 = "hogman-client-release-v1"
+          	pinnedEdPEM  = `-----BEGIN PUBLIC KEY-----
           MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
           -----END PUBLIC KEY-----
           `
@@ -389,75 +419,9 @@ jobs:
           yAgVe9KxLsphffRJnIdn//IJgbya3nBPWgh+8DuWz1oUonrWTdon+nyU0N1h7yyh
           -----END ML-DSA-87 PUBLIC KEY-----
           `
-          	pinnedPromoteEdPEM = `-----BEGIN PUBLIC KEY-----
-          MCowBQYDK2VwAyEA6+VEVk2P1lbb5HmcLgP561jHhy7EfnVNdAKri0hrw58=
-          -----END PUBLIC KEY-----
-          `
-          	pinnedPromotePQPEM = `-----BEGIN ML-DSA-87 PUBLIC KEY-----
-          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
-          -----END ML-DSA-87 PUBLIC KEY-----
-          `
           )
 
-          var (
-          	serialRE   = regexp.MustCompile(`^[1-9][0-9]*$`)
-          	decisionRE = regexp.MustCompile(`^D-[1-9][0-9]*$`)
-          	signoffRE  = regexp.MustCompile(`^#[1-9][0-9]*$`)
-          	sha256RE   = regexp.MustCompile(`^[0-9a-f]{64}$`)
-          )
+          var serialRE = regexp.MustCompile(`^[1-9][0-9]*$`)
 
           func die(err error) {
           	fmt.Fprintf(os.Stderr, "release-sig-verify: %v\n", err)
@@ -574,52 +538,9 @@ jobs:
           	return nil
           }
 
-          func verifyPromotion(promo, edSig, pqEnv []byte, expectTag, expectSerial, expectSumsSHA string) error {
-          	if err := verifyDualSig(promo, edSig, pqEnv, promoteContext, true, pinnedPromoteEdPEM, pinnedPromotePQPEM, "promotion"); err != nil {
-          		return err
-          	}
-          	if !bytes.HasSuffix(promo, []byte("\n")) || bytes.ContainsRune(promo, '\r') {
-          		return errors.New("pre-existing hogman-PROMOTION must use strict LF endings")
-          	}
-          	lines := strings.Split(strings.TrimSuffix(string(promo), "\n"), "\n")
-          	if len(lines) != 7 || lines[0] != promoteContext {
-          		return fmt.Errorf("pre-existing hogman-PROMOTION malformed header/line count (%d)", len(lines))
-          	}
-          	fields := map[string]string{}
-          	for _, line := range lines[1:] {
-          		k, v, ok := strings.Cut(line, "=")
-          		if !ok || v == "" {
-          			return fmt.Errorf("pre-existing hogman-PROMOTION malformed line %q", line)
-          		}
-          		if _, dup := fields[k]; dup {
-          			return fmt.Errorf("pre-existing hogman-PROMOTION duplicate field %q", k)
-          		}
-          		fields[k] = v
-          	}
-          	if len(fields) != 6 {
-          		return errors.New("pre-existing hogman-PROMOTION missing fields")
-          	}
-          	if fields["version"] != expectTag {
-          		return fmt.Errorf("pre-existing hogman-PROMOTION version %q != %q", fields["version"], expectTag)
-          	}
-          	if fields["serial"] != expectSerial {
-          		return fmt.Errorf("pre-existing hogman-PROMOTION serial %q != %q", fields["serial"], expectSerial)
-          	}
-          	if !sha256RE.MatchString(fields["sha256sums_sha256"]) || fields["sha256sums_sha256"] != expectSumsSHA {
-          		return fmt.Errorf("pre-existing hogman-PROMOTION sha256sums_sha256 %q != %q", fields["sha256sums_sha256"], expectSumsSHA)
-          	}
-          	if !decisionRE.MatchString(fields["decision_ref"]) || !signoffRE.MatchString(fields["staging_signoff_ref"]) || !decisionRE.MatchString(fields["cutover_decision_ref"]) {
-          		return errors.New("pre-existing hogman-PROMOTION has invalid governance reference format")
-          	}
-          	if fields["decision_ref"] == fields["cutover_decision_ref"] {
-          		return errors.New("pre-existing hogman-PROMOTION cutover_decision_ref must differ from decision_ref")
-          	}
-          	return nil
-          }
-
           func main() {
-          	if len(os.Args) < 5 {
-          		die(errors.New("usage: release-sig-verify <v2|v1|promote> <file> <ed-sig> <pq-sig> [args...]"))
+          	if len(os.Args) != 5 && len(os.Args) != 6 {
+          		die(errors.New("usage: release-sig-verify <v2|v1> <manifest> <ed-sig> <pq-sig> [expect-ver]"))
           	}
           	mode := os.Args[1]
           	payload, err := os.ReadFile(os.Args[2])
@@ -635,20 +556,6 @@ jobs:
           		die(err)
           	}
 
-          	if mode == "promote" {
-          		if len(os.Args) != 8 {
-          			die(errors.New("usage: release-sig-verify promote <promo> <ed-sig> <pq-sig> <tag> <serial> <sums-sha256>"))
-          		}
-          		if err := verifyPromotion(payload, edSig, pqEnv, os.Args[5], os.Args[6], os.Args[7]); err != nil {
-          			die(err)
-          		}
-          		fmt.Printf("verified-preexisting-promotion tag=%s serial=%s\n", os.Args[5], os.Args[6])
-          		return
-          	}
-
-          	if len(os.Args) != 5 && len(os.Args) != 6 {
-          		die(errors.New("usage: release-sig-verify <v2|v1> <manifest> <ed-sig> <pq-sig> [expect-ver]"))
-          	}
           	var wantCtx string
           	var useEdDomainPrefix bool
           	switch mode {
@@ -659,7 +566,7 @@ jobs:
           		wantCtx = sigContextV1
           		useEdDomainPrefix = false
           	default:
-          		die(fmt.Errorf("invalid verification mode %q (want v2, v1, or promote)", mode))
+          		die(fmt.Errorf("invalid verification mode %q (want v2 or v1)", mode))
           	}
           	if err := verifyDualSig(payload, edSig, pqEnv, wantCtx, useEdDomainPrefix, pinnedEdPEM, pinnedPQPEM, "release"); err != nil {
           		die(err)
@@ -704,18 +611,6 @@ jobs:
           [[ "$cand_serial" =~ ^[1-9][0-9]*$ ]] \
             || { echo "promote: missing valid signed release serial in hogman-SHA256SUMS" >&2; exit 1; }
           echo "verified dual V2 Ed25519 + ML-DSA-87 signature on hogman-SHA256SUMS (version=$ver serial=$cand_serial)"
-
-          # W3: If re-running promote.yml after a partial prior run uploaded all three
-          # hogman-PROMOTION* assets, verify them cleanly against pinned keys & SHA256SUMS.
-          if [ "$has_preexisting_promo" = "true" ]; then
-            (cd "$vtool" && GOPROXY=off CGO_ENABLED=0 go run . promote \
-              "$work/hogman-PROMOTION" \
-              "$work/hogman-PROMOTION.sig" \
-              "$work/hogman-PROMOTION.ml-dsa-87.sig" \
-              "$tag" \
-              "$cand_serial" \
-              "$sha256sums_sha256")
-          fi
 
           # If a promoted latest release already carries a signed serial, require strict monotonicity.
           # On the initial V1 -> V2 cutover, verify legacy V1 CalVer releases (vYYYY.MM.DD-<sha>
@@ -844,9 +739,45 @@ jobs:
           rm -f "$att_file"
           echo "verified asset digests, subject[].name bindings, and SLSA provenance (release.yml) for $tag"
 
+          # Compute deterministic SHA-256 digest map of all 12 verified base assets
+          # so sign-and-promote can verify the GitHub draft release's live asset
+          # digests with zero gap before uploading hogman-PROMOTION* and publishing.
+          expected_assets_json="$(python3 -IB - "$work" "$sha256sums_sha256" <<'PY'
+          import hashlib, json, os, sys
+          root, want_sums_sha = sys.argv[1:3]
+          want = sorted([
+              "hogman-darwin-amd64",
+              "hogman-darwin-arm64",
+              "hogman-linux-amd64",
+              "hogman-linux-arm64",
+              "hogman-windows-amd64.exe",
+              "install.sh",
+              "install.ps1",
+              "SHA256SUMS",
+              "latest",
+              "hogman-SHA256SUMS",
+              "hogman-SHA256SUMS.sig",
+              "hogman-SHA256SUMS.mldsa87.sig",
+          ])
+          out = {}
+          for name in want:
+              p = os.path.join(root, name)
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              out[name] = "sha256:" + h.hexdigest()
+          if out["hogman-SHA256SUMS"] != "sha256:" + want_sums_sha:
+              sys.exit("promote: internal digest mismatch on hogman-SHA256SUMS")
+          print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+          PY
+          )"
+
           # Strictly regex-validate every emitted job output before handing off to sign-and-promote.
-          [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$tag" != *..* ]] \
+          [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+$ ]] \
             || { echo "promote: invalid output tag '$tag'" >&2; exit 1; }
+          [[ "$tag_commit" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "promote: invalid output tag_commit '$tag_commit'" >&2; exit 1; }
           [[ "$cand_serial" =~ ^[1-9][0-9]*$ ]] \
             || { echo "promote: invalid output cand_serial '$cand_serial'" >&2; exit 1; }
           [[ "$sha256sums_sha256" =~ ^[0-9a-f]{64}$ ]] \
@@ -859,16 +790,17 @@ jobs:
             [[ "$prev_latest_serial" =~ ^[1-9][0-9]*$ ]] \
               || { echo "promote: invalid output prev_latest_serial '$prev_latest_serial'" >&2; exit 1; }
           fi
-          [[ "$published_at_before" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] \
-            || { echo "promote: invalid output published_at_before '$published_at_before'" >&2; exit 1; }
+          [[ "$expected_assets_json" =~ ^\{[A-Za-z0-9._:,\"-]+\}$ ]] \
+            || { echo "promote: invalid output expected_assets_json" >&2; exit 1; }
 
           {
             echo "tag=$tag"
+            echo "tag_commit=$tag_commit"
             echo "cand_serial=$cand_serial"
             echo "sha256sums_sha256=$sha256sums_sha256"
             echo "prev_latest_tag=$prev_latest_tag"
             echo "prev_latest_serial=$prev_latest_serial"
-            echo "published_at_before=$published_at_before"
+            echo "expected_assets_json=$expected_assets_json"
           } >> "$GITHUB_OUTPUT"
 
   sign-and-promote:
@@ -905,8 +837,8 @@ jobs:
           export LC_ALL=C
           [ -n "${PROMOTE_SIGNING_KEY:-}" ] || { echo "promote: missing PROMOTE_SIGNING_KEY secret" >&2; exit 1; }
           [ -n "${PROMOTE_MLDSA87_KEY:-}" ] || { echo "promote: missing PROMOTE_MLDSA87_KEY secret" >&2; exit 1; }
-          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$TAG" != *..* ]] \
-            || { echo "promote: invalid TAG '$TAG'" >&2; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "promote: invalid bare semver TAG '$TAG'" >&2; exit 1; }
           [[ "$CAND_SERIAL" =~ ^[1-9][0-9]*$ ]] \
             || { echo "promote: invalid CAND_SERIAL '$CAND_SERIAL'" >&2; exit 1; }
           [[ "$SHA256SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] \
@@ -1159,49 +1091,233 @@ jobs:
           rm -rf "$ptool"
           ls -lh "$out_dir"/hogman-PROMOTION*
 
-      - name: Upload promotion attestation, promote GitHub Release to latest, and check publishedAt invariance
+      - name: Verify draft assets, upload promotion attestation, and publish immutable release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify-candidate.outputs.tag }}
+          TAG_COMMIT: ${{ needs.verify-candidate.outputs.tag_commit }}
           CAND_SERIAL: ${{ needs.verify-candidate.outputs.cand_serial }}
+          SHA256SUMS_SHA256: ${{ needs.verify-candidate.outputs.sha256sums_sha256 }}
           PREV_LATEST_TAG: ${{ needs.verify-candidate.outputs.prev_latest_tag }}
           PREV_LATEST_SERIAL: ${{ needs.verify-candidate.outputs.prev_latest_serial }}
-          PUBLISHED_AT_BEFORE: ${{ needs.verify-candidate.outputs.published_at_before }}
+          EXPECTED_ASSETS_JSON: ${{ needs.verify-candidate.outputs.expected_assets_json }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$TAG" != *..* ]] \
-            || { echo "promote: invalid TAG '$TAG'" >&2; exit 1; }
+          # --- BEGIN DRAFT PROMOTE PUBLISH ---
+          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "promote: invalid bare semver TAG '$TAG'" >&2; exit 1; }
+          [[ "$TAG_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "promote: invalid TAG_COMMIT '$TAG_COMMIT'" >&2; exit 1; }
           [[ "$CAND_SERIAL" =~ ^[1-9][0-9]*$ ]] \
             || { echo "promote: invalid CAND_SERIAL '$CAND_SERIAL'" >&2; exit 1; }
-          [[ "$PUBLISHED_AT_BEFORE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] \
-            || { echo "promote: invalid PUBLISHED_AT_BEFORE '$PUBLISHED_AT_BEFORE'" >&2; exit 1; }
+          [[ "$SHA256SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "promote: invalid SHA256SUMS_SHA256 '$SHA256SUMS_SHA256'" >&2; exit 1; }
           ver="${TAG#v}"
 
+          # Validate expected 12-asset base digest map from verify-candidate and compute
+          # local SHA-256 digests for the 3 freshly signed hogman-PROMOTION* files.
+          expected_all_json="$(python3 -IB - "$EXPECTED_ASSETS_JSON" "$SHA256SUMS_SHA256" "$RUNNER_TEMP/promote-attest" <<'PY'
+          import hashlib, json, os, re, sys
+          base_raw, sums_sha, promo_dir = sys.argv[1:4]
+          base = json.loads(base_raw)
+          want_base = {
+              "hogman-darwin-amd64",
+              "hogman-darwin-arm64",
+              "hogman-linux-amd64",
+              "hogman-linux-arm64",
+              "hogman-windows-amd64.exe",
+              "install.sh",
+              "install.ps1",
+              "SHA256SUMS",
+              "latest",
+              "hogman-SHA256SUMS",
+              "hogman-SHA256SUMS.sig",
+              "hogman-SHA256SUMS.mldsa87.sig",
+          }
+          if not isinstance(base, dict) or set(base.keys()) != want_base:
+              sys.exit(f"promote: unexpected base asset keys in EXPECTED_ASSETS_JSON: {sorted(base) if isinstance(base, dict) else type(base)}")
+          dig_re = re.compile(r"^sha256:[0-9a-f]{64}$")
+          for k, v in base.items():
+              if not isinstance(v, str) or not dig_re.fullmatch(v):
+                  sys.exit(f"promote: invalid digest for {k!r}: {v!r}")
+          if base["hogman-SHA256SUMS"] != "sha256:" + sums_sha:
+              sys.exit("promote: EXPECTED_ASSETS_JSON hogman-SHA256SUMS digest != SHA256SUMS_SHA256")
+          full = dict(base)
+          for pname in ("hogman-PROMOTION", "hogman-PROMOTION.sig", "hogman-PROMOTION.ml-dsa-87.sig"):
+              p = os.path.join(promo_dir, pname)
+              if os.path.islink(p) or not os.path.isfile(p):
+                  sys.exit(f"promote: missing signed promotion file {p}")
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              full[pname] = "sha256:" + h.hexdigest()
+          print(json.dumps(full, sort_keys=True, separators=(",", ":")))
+          PY
+          )"
+
+          # Locate the unique draft GitHub Release for $TAG bound to $TAG_COMMIT.
+          api_resp="$RUNNER_TEMP/promote-publish-api.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$api_resp"
+          release_id="$(python3 -IB - "$api_resp" "$TAG" "$TAG_COMMIT" <<'PY'
+          import json, sys
+          resp_path, tag, commit = sys.argv[1:4]
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              pages = json.load(fh)
+          rels = [r for page in pages for r in (page if isinstance(page, list) else [page])]
+          matches = [r for r in rels if r.get("tag_name") == tag]
+          if len(matches) != 1:
+              sys.exit(f"promote: expected exactly 1 draft release for {tag}, found {len(matches)}")
+          r = matches[0]
+          if r.get("draft") is not True or r.get("prerelease") is not True:
+              sys.exit(f"promote: release {tag} must be an unpromoted draft prerelease (draft={r.get('draft')}, prerelease={r.get('prerelease')})")
+          if r.get("target_commitish") != commit:
+              sys.exit(f"promote: draft release target_commitish {r.get('target_commitish')!r} != verified {commit!r}")
+          rid = r.get("id")
+          if not isinstance(rid, int) or rid <= 0:
+              sys.exit(f"promote: invalid draft release id {rid!r}")
+          print(rid)
+          PY
+          )"
+
+          # Pre-upload draft asset verification (zero extra assets, exact 12 base
+          # digests match verify-candidate; identify any stale hogman-PROMOTION*
+          # from a prior interrupted promote so stuck drafts are cleanly re-runnable).
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$api_resp"
+          stale_promo_ids="$(python3 -IB - "$api_resp" "$TAG" "$TAG_COMMIT" "$EXPECTED_ASSETS_JSON" <<'PY'
+          import json, sys
+          resp_path, tag, commit, exp_raw = sys.argv[1:5]
+          expected_base = json.loads(exp_raw)
+          promo_names = {"hogman-PROMOTION", "hogman-PROMOTION.sig", "hogman-PROMOTION.ml-dsa-87.sig"}
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              r = json.load(fh)
+          if r.get("tag_name") != tag or r.get("draft") is not True or r.get("prerelease") is not True:
+              sys.exit(f"promote: draft release {tag} state changed before upload (draft={r.get('draft')}, prerelease={r.get('prerelease')})")
+          if r.get("target_commitish") != commit:
+              sys.exit(f"promote: draft release target_commitish {r.get('target_commitish')!r} != verified {commit!r}")
+          assets = r.get("assets") or []
+          seen = {}
+          stale_ids = []
+          for a in assets:
+              name = a.get("name")
+              if name in seen:
+                  sys.exit(f"promote: duplicate asset {name!r} on draft release {tag}")
+              seen[name] = a
+              if name in promo_names:
+                  aid = a.get("id")
+                  if not isinstance(aid, int) or aid <= 0:
+                      sys.exit(f"promote: invalid stale promotion asset id for {name!r}: {aid!r}")
+                  stale_ids.append(aid)
+              elif name not in expected_base:
+                  sys.exit(f"promote: refusing draft release {tag} with unexpected extra asset {name!r}")
+          missing_base = sorted(set(expected_base.keys()) - set(seen.keys()))
+          if missing_base:
+              sys.exit(f"promote: draft release {tag} missing verified base assets: {missing_base}")
+          for name, want_dig in expected_base.items():
+              a = seen[name]
+              if a.get("state") != "uploaded":
+                  sys.exit(f"promote: draft base asset {name!r} state={a.get('state')!r} != 'uploaded'")
+              got_dig = a.get("digest")
+              if got_dig != want_dig:
+                  sys.exit(f"promote: draft base asset {name!r} digest mismatch (got={got_dig!r}, verified={want_dig!r})")
+          for aid in stale_ids:
+              print(aid)
+          PY
+          )"
+
+          # Delete ONLY stale hogman-PROMOTION* assets left by an earlier aborted promote.
+          while IFS= read -r aid; do
+            [ -n "$aid" ] || continue
+            [[ "$aid" =~ ^[1-9][0-9]*$ ]] || { echo "promote: invalid stale asset id '$aid'" >&2; exit 1; }
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$aid" >/dev/null
+          done <<<"$stale_promo_ids"
+
+          # Upload freshly signed promotion triple to the draft release.
           gh release upload "$TAG" \
             "$RUNNER_TEMP/promote-attest/hogman-PROMOTION" \
             "$RUNNER_TEMP/promote-attest/hogman-PROMOTION.sig" \
             "$RUNNER_TEMP/promote-attest/hogman-PROMOTION.ml-dsa-87.sig" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
 
-          after="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,publishedAt)"
-          python3 -c '
+          # Pre-publish zero-gap verification: re-list the draft's exact 15 assets and
+          # assert every asset's GitHub SHA-256 digest matches before flipping draft=false.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$api_resp"
+          python3 -IB - "$api_resp" "$TAG" "$TAG_COMMIT" "$expected_all_json" <<'PY'
           import json, sys
-          want_pub = sys.argv[1]
-          d = json.load(sys.stdin)
-          if d.get("isDraft") is not False or d.get("isPrerelease") is not False:
-              sys.stderr.write(f"promote: unexpected post-edit release state: {d}\n")
-              sys.exit(1)
-          got_pub = d.get("publishedAt") or ""
-          if got_pub != want_pub:
-              sys.stderr.write(f"promote: publishedAt changed across promote ({want_pub!r} -> {got_pub!r})\n")
-              sys.exit(1)
-          ' "$PUBLISHED_AT_BEFORE" <<<"$after"
+          resp_path, tag, commit, exp_raw = sys.argv[1:5]
+          expected = json.loads(exp_raw)
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              r = json.load(fh)
+          if r.get("tag_name") != tag or r.get("draft") is not True or r.get("prerelease") is not True:
+              sys.exit(f"promote: pre-publish check failed — unexpected release state draft={r.get('draft')} prerelease={r.get('prerelease')}")
+          if r.get("target_commitish") != commit:
+              sys.exit(f"promote: pre-publish target_commitish {r.get('target_commitish')!r} != {commit!r}")
+          assets = r.get("assets") or []
+          got = {}
+          for a in assets:
+              name = a.get("name")
+              if name in got:
+                  sys.exit(f"promote: pre-publish duplicate asset {name!r}")
+              if a.get("state") != "uploaded":
+                  sys.exit(f"promote: pre-publish asset {name!r} state={a.get('state')!r} != 'uploaded'")
+              got[name] = a.get("digest")
+          if set(got.keys()) != set(expected.keys()):
+              extra = sorted(set(got.keys()) - set(expected.keys()))
+              missing = sorted(set(expected.keys()) - set(got.keys()))
+              sys.exit(f"promote: pre-publish asset set mismatch (extra={extra}, missing={missing})")
+          for name, want_dig in expected.items():
+              if got[name] != want_dig:
+                  sys.exit(f"promote: pre-publish digest mismatch on {name!r} (got={got[name]!r}, want={want_dig!r})")
+          PY
 
-          latest_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q '.tagName')"
-          [ "$latest_tag" = "$TAG" ] \
-            || { echo "promote: expected latest release to be $TAG, got ${latest_tag:-<empty>}" >&2; exit 1; }
+          # Publish the draft release as latest (locks tag + all 15 assets immutably).
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+            -F draft=false \
+            -F prerelease=false \
+            -f make_latest=true >/dev/null
+
+          # Post-publish verification: assert immutable=true, published state, and
+          # identical 15 asset digests after publication.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$api_resp"
+          python3 -IB - "$api_resp" "$TAG" "$TAG_COMMIT" "$expected_all_json" <<'PY'
+          import json, sys
+          resp_path, tag, commit, exp_raw = sys.argv[1:5]
+          expected = json.loads(exp_raw)
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              r = json.load(fh)
+          if r.get("tag_name") != tag or r.get("draft") is not False or r.get("prerelease") is not False:
+              sys.exit(f"promote: unexpected post-publish release state: tag={r.get('tag_name')} draft={r.get('draft')} prerelease={r.get('prerelease')}")
+          if r.get("target_commitish") != commit:
+              sys.exit(f"promote: post-publish target_commitish {r.get('target_commitish')!r} != {commit!r}")
+          if r.get("immutable") is not True:
+              sys.exit(f"promote: expected immutable=true after publishing {tag}, got {r.get('immutable')!r}")
+          assets = r.get("assets") or []
+          got = {}
+          for a in assets:
+              name = a.get("name")
+              if name in got:
+                  sys.exit(f"promote: post-publish duplicate asset {name!r}")
+              got[name] = a.get("digest")
+          if set(got.keys()) != set(expected.keys()):
+              sys.exit(f"promote: post-publish asset set mismatch: got={sorted(got)} want={sorted(expected)}")
+          for name, want_dig in expected.items():
+              if got[name] != want_dig:
+                  sys.exit(f"promote: post-publish digest changed on {name!r} (got={got[name]!r}, want={want_dig!r})")
+          PY
+
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$api_resp"
+          python3 -IB - "$api_resp" "$TAG" <<'PY'
+          import json, sys
+          resp_path, want = sys.argv[1:3]
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              r = json.load(fh)
+          if r.get("tag_name") != want:
+              sys.exit(f"promote: expected latest release to be {want}, got {r.get('tag_name')!r}")
+          if r.get("immutable") is not True:
+              sys.exit(f"promote: latest release {want} has immutable={r.get('immutable')!r} != true")
+          PY
+          rm -f "$api_resp"
 
           live=""
           for _ in 1 2 3 4 5; do
@@ -1210,4 +1326,5 @@ jobs:
             sleep 2
           done
           [ "$live" = "$ver" ] || { echo "promote: live latest returned '$live', expected '$ver'" >&2; exit 1; }
-          echo "promoted $TAG (serial=$CAND_SERIAL, prev=${PREV_LATEST_TAG:-none}/${PREV_LATEST_SERIAL:-none}) to latest (publishedAt invariant: $PUBLISHED_AT_BEFORE)"
+          echo "promoted immutable release $TAG (id=$release_id, serial=$CAND_SERIAL, prev=${PREV_LATEST_TAG:-none}/${PREV_LATEST_SERIAL:-none}) to latest"
+          # --- END DRAFT PROMOTE PUBLISH ---

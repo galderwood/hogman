@@ -177,10 +177,10 @@ if extract_all_pem_bodies(rel_wf, "ML-DSA-87 PUBLIC KEY") != [rel_pq]:
 
 # 4. Check .github/workflows/promote.yml
 promo_wf = (repo / ".github/workflows/promote.yml").read_text(encoding="utf-8")
-if extract_all_pem_bodies(promo_wf, "PUBLIC KEY") != [rel_ed, promo_ed, promo_ed]:
-    die("promote.yml Ed25519 PEMs must match [release, promote, promote]")
-if extract_all_pem_bodies(promo_wf, "ML-DSA-87 PUBLIC KEY") != [rel_pq, promo_pq, promo_pq]:
-    die("promote.yml ML-DSA-87 PEMs must match [release, promote, promote]")
+if extract_all_pem_bodies(promo_wf, "PUBLIC KEY") != [rel_ed, promo_ed]:
+    die("promote.yml Ed25519 PEMs must match [release, promote]")
+if extract_all_pem_bodies(promo_wf, "ML-DSA-87 PUBLIC KEY") != [rel_pq, promo_pq]:
+    die("promote.yml ML-DSA-87 PEMs must match [release, promote]")
 if "environment: promote" not in promo_wf or "environment: release" in promo_wf:
     die("promote.yml must use main-only `environment: promote` (not `environment: release`)")
 for secret in ("PROMOTE_SIGNING_KEY", "PROMOTE_MLDSA87_KEY"):

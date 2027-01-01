@@ -125,6 +125,7 @@ jobs:
           set -euo pipefail
           python3 -IB deploy/check-workflows.py .github/workflows
           bash deploy/test-release-ci-gate.sh
+          bash deploy/test-promote-draft-immutable.sh
           python3 -IB deploy/test_affected_crates.py
       - name: Test V2 installers and pinned key parity
         run: |

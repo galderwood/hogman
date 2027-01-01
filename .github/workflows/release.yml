@@ -1,4 +1,5 @@
-# Tag-triggered Hogman V2 release pipeline (staging-first prerelease only).
+# Tag-triggered Hogman V2 release pipeline (draft-until-promote for bare semver;
+# immediate immutable prerelease for explicit -rc/-pre tags).
 #
 # Runs only on semver tag pushes (`v0.2.0`, `v0.2.1-rc.1`, ...) or explicit
 # workflow_dispatch — zero runner minutes spent on ordinary branch pushes or PRs.
@@ -8,8 +9,13 @@
 # (`install.sh`, `install.ps1`), generates verified SHA256SUMS + stamped
 # hogman-SHA256SUMS, dual-signs with detached Ed25519 (`hogman-SHA256SUMS.sig`)
 # + FIPS 204 ML-DSA-87 (`hogman-SHA256SUMS.mldsa87.sig`), attaches Sigstore
-# SLSA build provenance attestations to all release assets, and ALWAYS
-# publishes strictly as a GitHub Prerelease (`--prerelease --latest=false`).
+# SLSA build provenance attestations to all release assets, uploads the 12-file
+# `release-candidate-<tag>` workflow artifact for read-only verification by
+# `promote.yml`, and leaves bare semver `vX.Y.Z` GitHub Releases as **drafts**
+# (`--draft --prerelease`) so `promote.yml` can attach `hogman-PROMOTION*` and
+# publish once under GitHub Immutable Releases (`immutable=true`). Explicit
+# `-rc`/`-pre` tags publish immediately as immutable prereleases and are refused
+# by `promote.yml`.
 #
 # Production promotion to `releases/latest` happens exclusively via
 # `.github/workflows/promote.yml` after staging verification and `#52`
@@ -627,7 +633,16 @@ jobs:
           subject-path: |
             ${{ runner.temp }}/release-assets/*
 
-      - name: Publish GitHub Prerelease (never latest)
+      - name: Upload verified release candidate artifact (for promote.yml)
+        if: ${{ !contains(needs.verify.outputs.tag, '-') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate-${{ needs.verify.outputs.tag }}
+          path: ${{ runner.temp }}/release-assets/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (draft for bare semver; immutable prerelease for -rc)
         env:
           TAG: ${{ needs.verify.outputs.tag }}
           COMMIT: ${{ needs.verify.outputs.commit }}
@@ -639,7 +654,11 @@ jobs:
             printf '## Hogman %s\n\n' "$TAG"
             printf 'Commit: `%s`\n' "$COMMIT"
             printf 'Release serial: `%s`\n\n' "$SERIAL"
-            printf 'Published as a staging prerelease. Promote to `latest` only via `.github/workflows/promote.yml` after staging verification.\n\n'
+            if [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+$ ]]; then
+              printf 'Staged as a draft release awaiting `.github/workflows/promote.yml` (attaches `hogman-PROMOTION*` and publishes immutably to `latest`).\n\n'
+            else
+              printf 'Published as an immutable prerelease (cannot be promoted to `latest`).\n\n'
+            fi
             if [ "$TAG" = "v0.2.0" ]; then
               printf '> **Upgrade note:** `2.0.0-alpha.x` prerelease installs must reinstall with the installer (`install.sh` / `install.ps1`); `hogman update` fails closed and refuses `0.2.0` as a SemVer downgrade.\n\n'
             fi
@@ -648,8 +667,56 @@ jobs:
               printf '%s\n' "$frag_notes"
             fi
           } > "$notes"
-          # Always publish strictly as a prerelease (`--prerelease --latest=false`) so
-          # pushing a tag NEVER flips GitHub `releases/latest` or triggers prod upgrades.
+          # --- BEGIN RELEASE DRAFT PUBLISH ---
+          expected_local_json="$(python3 -IB - "$RUNNER_TEMP/release-assets" <<'PY'
+          import hashlib, json, os, sys
+          root = sys.argv[1]
+          want = sorted([
+              "hogman-darwin-amd64",
+              "hogman-darwin-arm64",
+              "hogman-linux-amd64",
+              "hogman-linux-arm64",
+              "hogman-windows-amd64.exe",
+              "install.sh",
+              "install.ps1",
+              "SHA256SUMS",
+              "latest",
+              "hogman-SHA256SUMS",
+              "hogman-SHA256SUMS.sig",
+              "hogman-SHA256SUMS.mldsa87.sig",
+          ])
+          got = sorted(os.listdir(root))
+          if got != want:
+              sys.exit(f"release: unexpected release-assets contents: got={got} want={want}")
+          out = {}
+          for name in want:
+              p = os.path.join(root, name)
+              if os.path.islink(p) or not os.path.isfile(p):
+                  sys.exit(f"release: asset {name!r} is not a regular file")
+              h = hashlib.sha256()
+              with open(p, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              out[name] = "sha256:" + h.hexdigest()
+          print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+          PY
+          )"
+
+          # Refuse if any release (draft OR published) already exists for $TAG.
+          rel_resp="$RUNNER_TEMP/release-api-resp.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$rel_resp"
+          python3 -IB - "$rel_resp" "$TAG" <<'PY'
+          import json, sys
+          resp_path, tag = sys.argv[1:3]
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              pages = json.load(fh)
+          rels = [r for page in pages for r in (page if isinstance(page, list) else [page])]
+          hits = [r.get("id") for r in rels if r.get("tag_name") == tag]
+          if hits:
+              sys.exit(f"release: GitHub Release '{tag}' already exists (draft or published, ids={hits})")
+          PY
+
+          # Create as draft prerelease with all 12 assets uploaded atomically.
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$COMMIT" \
@@ -659,16 +726,96 @@ jobs:
             --prerelease \
             --latest=false \
             "$RUNNER_TEMP/release-assets/"*
-          gh release edit "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft=false \
-            --prerelease \
-            --latest=false
-          state="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)"
-          python3 -c '
+
+          if [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+$ ]]; then
+            # Bare semver stays strictly in draft until promote.yml verifies, attaches
+            # hogman-PROMOTION*, and publishes immutably to latest.
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$rel_resp"
+            rel_id="$(python3 -IB - "$rel_resp" "$TAG" "$COMMIT" <<'PY'
           import json, sys
-          d = json.load(sys.stdin)
-          if d.get("isDraft") is not False or d.get("isPrerelease") is not True:
-              sys.exit(f"release: expected published prerelease, got {d}")
-          ' <<<"$state"
-          echo "published prerelease $TAG (releases/latest unchanged)"
+          resp_path, tag, commit = sys.argv[1:4]
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              pages = json.load(fh)
+          rels = [r for page in pages for r in (page if isinstance(page, list) else [page])]
+          matches = [r for r in rels if r.get("tag_name") == tag]
+          if len(matches) != 1:
+              sys.exit(f"release: expected 1 draft release for {tag}, found {len(matches)}")
+          r = matches[0]
+          if r.get("draft") is not True or r.get("prerelease") is not True:
+              sys.exit(f"release: expected draft=true prerelease=true for {tag}, got draft={r.get('draft')} prerelease={r.get('prerelease')}")
+          if r.get("target_commitish") != commit:
+              sys.exit(f"release: target_commitish {r.get('target_commitish')!r} != {commit!r}")
+          rid = r.get("id")
+          if not isinstance(rid, int) or rid <= 0:
+              sys.exit(f"release: invalid release id {rid!r}")
+          print(rid)
+          PY
+            )"
+            gh api "repos/$GITHUB_REPOSITORY/releases/$rel_id" > "$rel_resp"
+            python3 -IB - "$rel_resp" "$TAG" "$COMMIT" "$expected_local_json" <<'PY'
+          import json, sys
+          resp_path, tag, commit, exp_raw = sys.argv[1:5]
+          expected = json.loads(exp_raw)
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              r = json.load(fh)
+          if r.get("tag_name") != tag or r.get("draft") is not True or r.get("prerelease") is not True:
+              sys.exit(f"release: unexpected draft release state: tag={r.get('tag_name')} draft={r.get('draft')} prerelease={r.get('prerelease')}")
+          if r.get("target_commitish") != commit:
+              sys.exit(f"release: target_commitish {r.get('target_commitish')!r} != {commit!r}")
+          assets = r.get("assets") or []
+          got = {}
+          for a in assets:
+              name = a.get("name")
+              if name in got:
+                  sys.exit(f"release: duplicate draft asset {name!r}")
+              if a.get("state") != "uploaded":
+                  sys.exit(f"release: draft asset {name!r} state={a.get('state')!r} != 'uploaded'")
+              got[name] = a.get("digest")
+          if set(got.keys()) != set(expected.keys()):
+              sys.exit(f"release: draft asset names mismatch: got={sorted(got)} want={sorted(expected)}")
+          for name, want_dig in expected.items():
+              if got[name] != want_dig:
+                  sys.exit(f"release: draft asset {name!r} digest {got[name]!r} != {want_dig!r}")
+          PY
+            rm -f "$rel_resp"
+            echo "staged draft release $TAG (id=$rel_id, 12 verified assets; releases/latest unchanged)"
+          else
+            # Explicit prerelease tag (e.g. vX.Y.Z-rc.1): publish immediately as an
+            # immutable prerelease (never latest, never promotable).
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft=false \
+              --prerelease \
+              --latest=false
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$rel_resp"
+            python3 -IB - "$rel_resp" "$TAG" "$COMMIT" "$expected_local_json" <<'PY'
+          import json, sys
+          resp_path, tag, commit, exp_raw = sys.argv[1:5]
+          expected = json.loads(exp_raw)
+          with open(resp_path, "r", encoding="utf-8") as fh:
+              r = json.load(fh)
+          if r.get("tag_name") != tag or r.get("draft") is not False or r.get("prerelease") is not True:
+              sys.exit(f"release: expected published prerelease, got tag={r.get('tag_name')} draft={r.get('draft')} prerelease={r.get('prerelease')}")
+          if r.get("immutable") is not True:
+              sys.exit(f"release: expected immutable=true on published prerelease {tag}, got {r.get('immutable')!r}")
+          if r.get("target_commitish") != commit:
+              sys.exit(f"release: target_commitish {r.get('target_commitish')!r} != {commit!r}")
+          assets = r.get("assets") or []
+          got = {}
+          for a in assets:
+              name = a.get("name")
+              if name in got:
+                  sys.exit(f"release: duplicate prerelease asset {name!r}")
+              if a.get("state") != "uploaded":
+                  sys.exit(f"release: prerelease asset {name!r} state={a.get('state')!r} != 'uploaded'")
+              got[name] = a.get("digest")
+          if set(got.keys()) != set(expected.keys()):
+              sys.exit(f"release: prerelease asset names mismatch: got={sorted(got)} want={sorted(expected)}")
+          for name, want_dig in expected.items():
+              if got[name] != want_dig:
+                  sys.exit(f"release: prerelease asset {name!r} digest {got[name]!r} != {want_dig!r}")
+          PY
+            rm -f "$rel_resp"
+            echo "published immutable prerelease $TAG (releases/latest unchanged)"
+          fi
+          # --- END RELEASE DRAFT PUBLISH ---

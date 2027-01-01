@@ -15,8 +15,9 @@ import {
   notifyPopup,
   pruneEnabledZones,
   reconcileSnapshotRoutes,
+  syncWebRtcPrivacyPolicy,
 } from "../src/shared/background_common.js";
-import { STORAGE_KEYS } from "../src/shared/constants.js";
+import { FAIL_CLOSED_PROXY, STORAGE_KEYS } from "../src/shared/constants.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(__dirname, "../src");
@@ -304,10 +305,10 @@ export function registerSharedReconciliationTests(browserLabel, adapter) {
     );
     const byZone = Object.fromEntries(h.state.entries.map((e) => [e.zone, e]));
     assert.equal(byZone["dying.p.hogpen.network"].routeStatus, "down");
-    assert.equal(byZone["dying.p.hogpen.network"].target, "PROXY 127.0.0.1:1");
+    assert.equal(byZone["dying.p.hogpen.network"].target, FAIL_CLOSED_PROXY);
     assert.equal(byZone["dying.p.hogpen.network"].port, 0);
     assert.equal(byZone["stale.p.hogpen.network"].routeStatus, "down");
-    assert.equal(byZone["stale.p.hogpen.network"].target, "PROXY 127.0.0.1:1");
+    assert.equal(byZone["stale.p.hogpen.network"].target, FAIL_CLOSED_PROXY);
     assert.equal(byZone["stale.p.hogpen.network"].port, 0);
     assert.equal(byZone["live.p.hogpen.network"].routeStatus, "active");
 
@@ -401,5 +402,75 @@ if (IS_DIRECT_RUN) {
       pending,
     );
     assert.deepEqual(pausedRes.routes, {});
+  });
+
+  test("loadPrefs normalizes activeExit and syncWebRtcPrivacyPolicy enforces levelOfControl", async () => {
+    const fakeValid = createFakeStorage({
+      initialStorage: {
+        [STORAGE_KEYS.activeExit]: { pen: "HOME-PEN", name: "HOME-EXIT" },
+      },
+    });
+    assert.deepEqual((await loadPrefs(fakeValid.storageApi.local)).activeExit, {
+      pen: "home-pen",
+      name: "home-exit",
+    });
+
+    const fakeBad = createFakeStorage({
+      initialStorage: {
+        [STORAGE_KEYS.activeExit]: { pen: "../evil", name: "exit" },
+      },
+    });
+    assert.equal((await loadPrefs(fakeBad.storageApi.local)).activeExit, null);
+
+    // Without privacy API or permission -> webrtcProtected: false, no calls.
+    assert.deepEqual(await syncWebRtcPrivacyPolicy({}, true), { webrtcProtected: false });
+    let setCalls = 0;
+    let clearCalls = 0;
+    let hasPrivacy = false;
+    let loc = "controllable_by_this_extension";
+    const api = {
+      permissions: {
+        async contains(q) {
+          return Boolean(hasPrivacy && q.permissions?.includes("privacy"));
+        },
+      },
+      privacy: {
+        network: {
+          webRTCIPHandlingPolicy: {
+            async get() {
+              return { levelOfControl: loc };
+            },
+            async set(arg) {
+              assert.equal(arg.value, "disable_non_proxied_udp");
+              setCalls++;
+              loc = "controlled_by_this_extension";
+            },
+            async clear() {
+              clearCalls++;
+              loc = "controllable_by_this_extension";
+            },
+          },
+        },
+      },
+    };
+    assert.deepEqual(await syncWebRtcPrivacyPolicy(api, true), { webrtcProtected: false });
+    assert.equal(setCalls, 0);
+
+    hasPrivacy = true;
+    assert.deepEqual(await syncWebRtcPrivacyPolicy(api, true), { webrtcProtected: true });
+    assert.equal(setCalls, 1);
+
+    // Turning off clears ONLY when controlled_by_this_extension.
+    assert.deepEqual(await syncWebRtcPrivacyPolicy(api, false), { webrtcProtected: false });
+    assert.equal(clearCalls, 1);
+    assert.deepEqual(await syncWebRtcPrivacyPolicy(api, false), { webrtcProtected: false });
+    assert.equal(clearCalls, 1);
+
+    // Never clobber another extension or org policy.
+    loc = "controlled_by_other_extensions";
+    assert.deepEqual(await syncWebRtcPrivacyPolicy(api, true), { webrtcProtected: false });
+    assert.equal(setCalls, 1);
+    assert.deepEqual(await syncWebRtcPrivacyPolicy(api, false), { webrtcProtected: false });
+    assert.equal(clearCalls, 1);
   });
 }

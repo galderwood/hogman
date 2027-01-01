@@ -26,9 +26,15 @@
     "nativeMessaging",
     "storage"
   ],
+  "optional_permissions": [
+    "privacy"
+  ],
   "host_permissions": [
     "*://*.p.hogpen.network/*",
     "*://p.hogpen.network/*"
+  ],
+  "optional_host_permissions": [
+    "<all_urls>"
   ],
   "background": {
     "scripts": ["background.js"],

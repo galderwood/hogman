@@ -5,9 +5,14 @@ import {
   loadPrefs,
   notifyPopup,
   reconcileSnapshotRoutes,
+  syncWebRtcPrivacyPolicy,
 } from "./background_common.js";
-import { NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
-import { buildPACScript } from "./pac.js";
+import { FAIL_CLOSED_PROXY, NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
+import {
+  buildPACScript,
+  normalizeActiveExitPref,
+  resolveActiveExitState,
+} from "./pac.js";
 import {
   applyBadge,
   createInitialState,
@@ -83,6 +88,9 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
   // host events cannot race and overwrite newer state with stale PAC data.
   const applyProxyConfig = createSerializedRunner(applyProxyConfigOnce, (err) => {
     state.proxyError = formatErrorMessage(err);
+    if (state.activeExit) {
+      state.activeExitStatus = "offline";
+    }
     updateBadge();
     pushState();
   });
@@ -96,6 +104,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     let snap = null;
     let routes = {};
     let nextEntries = [];
+    let nextExits = [];
     if (lastSnapshot) {
       const reconciled = await reconcileSnapshotRoutes(
         chromeApi.storage.local,
@@ -105,6 +114,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       );
       snap = reconciled.snap;
       nextEntries = reconciled.entries;
+      nextExits = reconciled.exits;
       routes = reconciled.routes;
       state.pslListed = reconciled.pslListed;
       state.multiPenWarning = reconciled.multiPenWarning;
@@ -126,11 +136,27 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       state.multiPenWarning = false;
     }
 
+    // Resolve Browser Exit independently of lastSnapshot so port.onDisconnect,
+    // daemon restarts, and cold starts with activeExit ON always fail closed
+    // to FAIL_CLOSED_PROXY (0.0.0.0:1) rather than DIRECT.
+    const activeExit = prefs.activeExit;
+    const exitResolution = resolveActiveExitState(
+      nextExits,
+      activeExit,
+      Boolean(snap && state.connected),
+    );
+
     // Inspect levelOfControl before writing chrome.proxy.settings so we never
     // silently override another VPN/proxy extension or organization policy.
     const current = await chromeApi.proxy.settings.get({});
     if (current.levelOfControl === "controlled_by_other_extensions") {
+      const { webrtcProtected } = await syncWebRtcPrivacyPolicy(chromeApi, false);
       state.entries = nextEntries;
+      state.exits = nextExits;
+      state.activeExit = activeExit;
+      state.activeExitStatus = activeExit ? "unenforceable" : "off";
+      state.activeExitEntry = exitResolution.entry;
+      state.webrtcProtected = webrtcProtected;
       state.proxyError = "";
       state.conflict = "other_extension";
       state.conflictDetail = "Another browser extension controls proxy settings in this profile.";
@@ -139,7 +165,13 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       return;
     }
     if (current.levelOfControl === "not_controllable") {
+      const { webrtcProtected } = await syncWebRtcPrivacyPolicy(chromeApi, false);
       state.entries = nextEntries;
+      state.exits = nextExits;
+      state.activeExit = activeExit;
+      state.activeExitStatus = activeExit ? "unenforceable" : "off";
+      state.activeExitEntry = exitResolution.entry;
+      state.webrtcProtected = webrtcProtected;
       state.proxyError = "";
       state.conflict = "policy";
       state.conflictDetail = "Browser proxy settings are locked by an organization policy.";
@@ -150,9 +182,40 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     const osProxyActive = snap ? snap.osProxyConflict : prefs.lastKnownOSProxyConflict;
     const osProxyKind = snap ? snap.osProxyKind : prefs.lastKnownOSProxyKind;
     if (osProxyActive && !prefs.allowOSProxyOverride) {
+      if (activeExit) {
+        // Kill-switch invariant: NEVER call chrome.proxy.settings.clear() while
+        // a Browser Exit is ON, or an OS proxy appearing mid-session would fail open!
+        const failClosedPac = buildPACScript(routes, FAIL_CLOSED_PROXY);
+        await chromeApi.proxy.settings.set({
+          value: {
+            mode: "pac_script",
+            pacScript: { data: failClosedPac, mandatory: true },
+          },
+          scope: "regular",
+        });
+        const { webrtcProtected } = await syncWebRtcPrivacyPolicy(chromeApi, true);
+        state.entries = nextEntries;
+        state.exits = nextExits;
+        state.activeExit = activeExit;
+        state.activeExitStatus = "offline";
+        state.activeExitEntry = exitResolution.entry;
+        state.webrtcProtected = webrtcProtected;
+        state.proxyError = "";
+        state.conflict = "os_proxy";
+        state.conflictDetail = osProxyKind || "non-Hogman OS proxy";
+        updateBadge();
+        pushState();
+        return;
+      }
       // Step aside so a corporate OS proxy is not overridden with DIRECT.
       await chromeApi.proxy.settings.clear({ scope: "regular" });
+      const { webrtcProtected } = await syncWebRtcPrivacyPolicy(chromeApi, false);
       state.entries = nextEntries;
+      state.exits = nextExits;
+      state.activeExit = null;
+      state.activeExitStatus = "off";
+      state.activeExitEntry = null;
+      state.webrtcProtected = webrtcProtected;
       state.proxyError = "";
       state.conflict = "os_proxy";
       state.conflictDetail = osProxyKind || "non-Hogman OS proxy";
@@ -162,10 +225,11 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     }
 
     // Always fail closed in every controllable state (including no host, zero pens,
-    // paused, or all pens disabled in this profile): buildPACScript({}) routes
-    // p.hogpen.network and *.p.hogpen.network to 127.0.0.1:1 while keeping
-    // ordinary browsing DIRECT.
-    const pacData = buildPACScript(routes);
+    // paused, or all pens disabled in this profile): buildPACScript routes
+    // p.hogpen.network and *.p.hogpen.network to 0.0.0.0:1, and routes non-pen
+    // non-loopback traffic through the active Browser Exit (or 0.0.0.0:1 when
+    // activeExit is ON but offline) while keeping ordinary browsing DIRECT when OFF.
+    const pacData = buildPACScript(routes, exitResolution.target);
     await chromeApi.proxy.settings.set({
       value: {
         mode: "pac_script",
@@ -173,7 +237,14 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       },
       scope: "regular",
     });
+    const { webrtcProtected } = await syncWebRtcPrivacyPolicy(chromeApi, Boolean(activeExit));
     state.entries = nextEntries;
+    state.exits = nextExits;
+    state.activeExit = activeExit;
+    state.activeExitStatus = exitResolution.status;
+    state.activeExitEntry = exitResolution.entry;
+    state.webrtcProtected = webrtcProtected;
+    state.exitError = "";
     state.conflict = "";
     state.conflictDetail = "";
     state.proxyError = "";
@@ -305,6 +376,58 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     return applyProxyConfig();
   }
 
+  async function setActiveExit(rawExit) {
+    if (rawExit === null || rawExit === undefined) {
+      state.exitError = "";
+      await chromeApi.storage.local.remove(STORAGE_KEYS.activeExit);
+      await applyProxyConfig();
+      return;
+    }
+    const norm = normalizeActiveExitPref(rawExit);
+    if (!norm) {
+      return;
+    }
+    const current = await chromeApi.proxy.settings.get({});
+    if (current.levelOfControl === "controlled_by_other_extensions") {
+      state.conflict = "other_extension";
+      state.conflictDetail = "Another browser extension controls proxy settings in this profile.";
+      state.exitError =
+        "Cannot enable Browser Exit while another extension controls browser proxy settings.";
+      updateBadge();
+      pushState();
+      return;
+    }
+    if (current.levelOfControl === "not_controllable") {
+      state.conflict = "policy";
+      state.conflictDetail = "Browser proxy settings are locked by an organization policy.";
+      state.exitError =
+        "Cannot enable Browser Exit while an organization policy locks browser proxy settings.";
+      updateBadge();
+      pushState();
+      return;
+    }
+    const prefs = await loadPrefs(chromeApi.storage.local, { includeOSProxy: true });
+    const osProxyActive = lastSnapshot
+      ? Boolean(lastSnapshot.os_proxy_conflict)
+      : prefs.lastKnownOSProxyConflict;
+    if (osProxyActive && !prefs.allowOSProxyOverride) {
+      const osProxyKind =
+        (lastSnapshot && typeof lastSnapshot.os_proxy_kind === "string" && lastSnapshot.os_proxy_kind) ||
+        prefs.lastKnownOSProxyKind ||
+        "non-Hogman OS proxy";
+      state.conflict = "os_proxy";
+      state.conflictDetail = osProxyKind;
+      state.exitError =
+        "Cannot enable Browser Exit while a non-Hogman system proxy is active. Override or disable the system proxy first.";
+      updateBadge();
+      pushState();
+      return;
+    }
+    state.exitError = "";
+    await chromeApi.storage.local.set({ [STORAGE_KEYS.activeExit]: norm });
+    await applyProxyConfig();
+  }
+
   function handleMessage(msg, _sender, sendResponse) {
     if (!msg || typeof msg !== "object") return false;
     const reply = (promise) => {
@@ -314,6 +437,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     if (msg.type === "get_state") return reply(hydrateForGetState());
     if (msg.type === "refresh") return reply(refreshNow().then(() => applyProxyConfig()));
     if (msg.type === "setZoneEnabled") return reply(setZoneEnabled(msg.zone, msg.enabled));
+    if (msg.type === "setActiveExit") return reply(setActiveExit(msg.exit));
     return false;
   }
 
@@ -338,10 +462,21 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     chromeApi.proxy.onProxyError.addListener(handleProxyError);
     chromeApi.storage.onChanged.addListener(
       createStorageChangedListener(
-        [STORAGE_KEYS.paused, STORAGE_KEYS.enabledZones, STORAGE_KEYS.allowOSProxyOverride],
+        [
+          STORAGE_KEYS.paused,
+          STORAGE_KEYS.enabledZones,
+          STORAGE_KEYS.allowOSProxyOverride,
+          STORAGE_KEYS.activeExit,
+        ],
         () => applyProxyConfig().catch(() => {}),
       ),
     );
+    if (chromeApi.permissions?.onAdded) {
+      chromeApi.permissions.onAdded.addListener(() => applyProxyConfig().catch(() => {}));
+    }
+    if (chromeApi.permissions?.onRemoved) {
+      chromeApi.permissions.onRemoved.addListener(() => applyProxyConfig().catch(() => {}));
+    }
     chromeApi.runtime.onMessage.addListener(handleMessage);
 
     applyProxyConfig().catch(() => {});
@@ -364,6 +499,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     connectWatch,
     refreshNow,
     setZoneEnabled,
+    setActiveExit,
     handleMessage,
     handleProxyError,
     start,

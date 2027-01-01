@@ -390,6 +390,7 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         service: "api".to_owned(),
         bind: "127.0.0.1:9001".to_owned(),
         peer: Some("@alice/laptop".to_owned()),
+        browser_exit: true,
     };
     let service = ServiceManifestEntry {
         exec: vec!["/usr/local/bin/example-addon".to_owned(), "--serve".to_owned()],
@@ -449,6 +450,7 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         service: _,
         bind: _,
         peer: _,
+        browser_exit: _,
     } = &connect;
 
     // Compiler-enforced exhaustive enum lock on `AllowManifestValue` (NEVER add `_ =>`).
@@ -513,7 +515,10 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
     let connect_tbl = pen_tbl["connects"]["conn"]
         .as_table()
         .expect("connect TOML table");
-    assert_eq!(keys_of(connect_tbl), set_of(&["service", "bind", "peer"]));
+    assert_eq!(
+        keys_of(connect_tbl),
+        set_of(&["service", "bind", "peer", "browser_exit"])
+    );
 
     // Relocated-binary guard (`#6634`): verify exact public type inventory in `manifest/schema.rs`.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));

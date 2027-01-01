@@ -1306,6 +1306,126 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
 }
 
 #[test]
+fn d131_native_host_snapshot_exits_resolve_layer0_verified_provider_and_fail_closed_on_revocation_or_quarantine()
+{
+    let tmp = TempStateDir::new("native-exits");
+    let mut dag = DagFixture::new_pen_with_builder(
+        "homepen",
+        true,
+        false,
+        |_| Ed25519SecretKey::generate().unwrap(),
+        |dir, _, _, host_pk| {
+            dir.pen_name = "Home Pen".to_owned();
+            dir.members.insert(
+                *host_pk,
+                hogman_dag::MemberProfile {
+                    handle: "alice".to_owned(),
+                    device_name: "home-mini".to_owned(),
+                    member_id: None,
+                },
+            );
+        },
+    );
+    let host_pk = dag.initial_device_pk;
+    let client = dag.add_device(false);
+    let client_pk = client.pk;
+
+    let mut store = ClientStore::open(tmp.path().to_path_buf()).unwrap();
+    let mut rec = active_record_from_state(
+        &dag.state,
+        "homepen",
+        "p.hogpen.network",
+        client_pk,
+        "https://registry.example.net",
+        Some(dag.directory.clone()),
+    );
+    store.upsert_pen(rec.clone()).unwrap();
+    store.save_pen_authority_log(&dag.state).unwrap();
+
+    let active_ports = HashMap::from([(dag.group_id, 54321u16)]);
+    let live_exits = HashMap::from([(
+        dag.group_id,
+        vec![super::connects::LiveBrowserExitStatus {
+            name: "home-exit".to_owned(),
+            service: "home-exit".to_owned(),
+            port: 1080,
+            up: true,
+            resolved_host_pubkey: Some(host_pk),
+        }],
+    )]);
+
+    // 1. Active pen + verified Layer-0 host + directory profile -> up: true, provider: Some("@alice/home-mini").
+    let snap = super::snapshots::build_native_host_snapshot_with_cache_and_exits(
+        &store,
+        &active_ports,
+        &live_exits,
+        None,
+    );
+    snap.validate().expect("snapshot with verified exit must validate");
+    assert_eq!(snap.exits.len(), 1);
+    assert_eq!(snap.exits[0].pen, "homepen");
+    assert_eq!(snap.exits[0].name, "home-exit");
+    assert_eq!(snap.exits[0].service, "home-exit");
+    assert_eq!(snap.exits[0].port, 1080);
+    assert!(snap.exits[0].up);
+    assert_eq!(snap.exits[0].provider.as_deref(), Some("@alice/home-mini"));
+
+    // 2. Missing directory profile -> up stays true (Layer-0 host still active) with provider: None.
+    let mut no_dir_rec = rec.clone();
+    no_dir_rec.directory = None;
+    store.upsert_pen(no_dir_rec).unwrap();
+    let no_dir_snap = super::snapshots::build_native_host_snapshot_with_cache_and_exits(
+        &store,
+        &active_ports,
+        &live_exits,
+        None,
+    );
+    no_dir_snap.validate().unwrap();
+    assert_eq!(no_dir_snap.exits.len(), 1);
+    assert!(no_dir_snap.exits[0].up);
+    assert_eq!(no_dir_snap.exits[0].provider, None);
+
+    // 3. Unverified / non-host peer -> fails closed (up: false, provider: None) even if live.up was true.
+    store.upsert_pen(rec.clone()).unwrap();
+    let non_host_exits = HashMap::from([(
+        dag.group_id,
+        vec![super::connects::LiveBrowserExitStatus {
+            name: "home-exit".to_owned(),
+            service: "home-exit".to_owned(),
+            port: 1080,
+            up: true,
+            resolved_host_pubkey: Some(client_pk), // client_pk is NOT a host in Layer-0!
+        }],
+    )]);
+    let non_host_snap = super::snapshots::build_native_host_snapshot_with_cache_and_exits(
+        &store,
+        &active_ports,
+        &non_host_exits,
+        None,
+    );
+    non_host_snap.validate().unwrap();
+    assert_eq!(non_host_snap.exits.len(), 1);
+    assert!(!non_host_snap.exits[0].up);
+    assert_eq!(non_host_snap.exits[0].provider, None);
+
+    // 4. Quarantined pen -> ZERO exits emitted (never leaks up: true).
+    rec.status = crate::state::PenLifecycleStatus::Quarantined {
+        reason: "revoked".to_owned(),
+        revoked_at_seq: Some(5),
+        webview_cache_purged: true,
+    };
+    store.upsert_pen(rec).unwrap();
+    let quar_snap = super::snapshots::build_native_host_snapshot_with_cache_and_exits(
+        &store,
+        &active_ports,
+        &live_exits,
+        None,
+    );
+    quar_snap.validate().unwrap();
+    assert!(quar_snap.exits.is_empty());
+}
+
+#[test]
 fn daemon_evaluate_local_state_transition_clears_matching_default_pen_on_self_revocation() {
     let tmp = TempStateDir::new("daemon-eval-rev");
     let dir_path = tmp.path();

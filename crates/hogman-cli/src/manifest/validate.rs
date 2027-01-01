@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
@@ -30,8 +30,8 @@ use crate::daemon::{
     MAX_PERSISTENT_CONNECTS_PER_PEN, MAX_PERSISTENT_CONNECTS_TOTAL, default_connects_file_path,
 };
 use crate::ops::{
-    build_merged_host_share_entries, default_cert_status_path, default_shares_file_path,
-    default_streams_file_path,
+    ResolvedConnectService, build_merged_host_share_entries, default_cert_status_path,
+    default_shares_file_path, default_streams_file_path, resolve_effective_connect_services,
 };
 use crate::service::{
     MAX_ADDON_EXEC_ARGS, MAX_ADDON_SERVICES, MAX_SERVICES_LEDGER_BYTES, ManagedAddonServiceSpec,
@@ -571,14 +571,16 @@ pub(crate) fn build_and_validate_pen_plan(
 
     // 3. Validate and synthesize manifest connects FIRST (`RT-5`: connects enter temp_dial_guard
     //    before listeners & shares are validated).
+    let resolved_connect_services = resolve_effective_connect_services(authority_state, rec);
     let mut connect_peer_labels: BTreeMap<String, String> = BTreeMap::new();
     for (connect_name, entry) in &pen_manifest.connects {
         let (spec, resolved_peer_label) = synthesize_connect_spec(
             &pen_slug,
             connect_name,
             entry,
+            rec,
             authority_state,
-            rec.directory.as_ref(),
+            &resolved_connect_services,
             &device_pubkey,
             &temp_dial_guard,
         )?;
@@ -900,12 +902,17 @@ pub(crate) fn build_and_validate_pen_plan(
                             .map(|p| format_peer_for_plan(p, rec.directory.as_ref()))
                             .unwrap_or_else(|| "tofu".to_owned())
                     });
+                let exit_suffix = if nc.browser_exit {
+                    " [browser_exit]"
+                } else {
+                    ""
+                };
                 diff_items.push(PlanDiffItem {
                     op: PlanDiffOp::Add,
                     category: "connect",
                     name: connect_name.clone(),
                     detail: format!(
-                        "{} -> {} service={}",
+                        "{} -> {} service={}{exit_suffix}",
                         format_connect_bind(nc),
                         peer_label,
                         nc.service
@@ -943,6 +950,11 @@ pub(crate) fn build_and_validate_pen_plan(
                             .map(|p| format_peer_for_plan(p, rec.directory.as_ref()))
                             .unwrap_or_else(|| "tofu".to_owned())
                     });
+                let exit_suffix = if nc.browser_exit {
+                    " [browser_exit]"
+                } else {
+                    ""
+                };
                 diff_items.push(PlanDiffItem {
                     op: if changed {
                         PlanDiffOp::Update
@@ -952,7 +964,7 @@ pub(crate) fn build_and_validate_pen_plan(
                     category: "connect",
                     name: connect_name.clone(),
                     detail: format!(
-                        "{} -> {} service={}",
+                        "{} -> {} service={}{exit_suffix}",
                         format_connect_bind(nc),
                         peer_label,
                         nc.service
@@ -1235,15 +1247,18 @@ fn synthesize_listener_spec(
     Ok((spec, peers_desc))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_connect_spec(
     pen_slug: &str,
     connect_name: &str,
     entry: &ConnectManifestEntry,
+    rec: &PenClientRecord,
     authority_state: &AuthorityState,
-    directory: Option<&hogman_dag::DirectorySnapshot>,
+    resolved_connect_services: &[ResolvedConnectService],
     own_device_pubkey: &Ed25519PublicKey,
     dial_guard: &DialGuard,
 ) -> anyhow::Result<(LocalConnectSpec, String)> {
+    let directory = rec.directory.as_ref();
     validate_stream_service_slug(connect_name).map_err(|err| {
         anyhow::anyhow!("pen '{pen_slug}' invalid connect name {connect_name:?}: {err}")
     })?;
@@ -1254,7 +1269,7 @@ fn synthesize_connect_spec(
         )
     })?;
 
-    let (peer_id, peer_label) = match entry.peer.as_deref() {
+    let (peer_id, explicit_peer_pk, peer_label) = match entry.peer.as_deref() {
         Some(raw_peer) => {
             let resolved = resolve_stream_peer_arg(authority_state, directory, raw_peer, true)?;
             let hex = resolved.peer_id.to_hex();
@@ -1263,9 +1278,9 @@ fn synthesize_connect_spec(
                 (Some(h), Some(d)) => format!("@{h}/{d} ({short})"),
                 _ => short.to_owned(),
             };
-            (Some(hex), label)
+            (Some(hex), Some(resolved.peer_id), label)
         }
-        None => (None, "tofu".to_owned()),
+        None => (None, None, "tofu".to_owned()),
     };
 
     let raw_bind = entry.bind.trim();
@@ -1274,6 +1289,11 @@ fn synthesize_connect_spec(
             "pen '{pen_slug}' connect '{connect_name}' bind must be a raw absolute Unix socket path (e.g. /run/app.sock), not a unix:// URL"
         );
     } else if raw_bind.starts_with('/') {
+        if entry.browser_exit {
+            bail!(
+                "pen '{pen_slug}' connect '{connect_name}': browser_exit = true requires an IPv4 loopback TCP bind 127.0.0.1:<1024..=65535> (Unix socket binds are not supported)"
+            );
+        }
         validate_manifest_absolute_path(
             &format!("pens.{pen_slug}.connects.{connect_name}.bind"),
             raw_bind,
@@ -1285,9 +1305,72 @@ fn synthesize_connect_spec(
                 "pen '{pen_slug}' connect '{connect_name}' invalid bind {raw_bind:?} (expected loopback host:port or /abs/path.sock): {err}"
             )
         })?;
-        let canonical_ip = unmap_ip(parsed.ip());
-        (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
+        if entry.browser_exit {
+            match parsed {
+                SocketAddr::V4(v4) if *v4.ip() == Ipv4Addr::LOCALHOST && v4.port() >= 1024 => {
+                    (Some(SocketAddr::V4(v4)), None)
+                }
+                _ => bail!(
+                    "pen '{pen_slug}' connect '{connect_name}': browser_exit = true requires an IPv4 loopback bind 127.0.0.1:<1024..=65535> (IPv6 [::1], non-loopback, and ports < 1024 are rejected)"
+                ),
+            }
+        } else {
+            let canonical_ip = unmap_ip(parsed.ip());
+            (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
+        }
     };
+
+    if entry.browser_exit {
+        let validate_target_svc = |svc: &ResolvedConnectService| -> anyhow::Result<()> {
+            if svc.proto.allows_udp() {
+                bail!(
+                    "pen '{pen_slug}' connect '{connect_name}': browser_exit = true requires a TCP-only listener (service '{}' uses {})",
+                    entry.service,
+                    svc.proto.as_str()
+                );
+            }
+            if svc.http_identity {
+                bail!(
+                    "pen '{pen_slug}' connect '{connect_name}': browser_exit = true requires a raw TCP SOCKS5 listener (service '{}' has http_identity = true)",
+                    entry.service
+                );
+            }
+            Ok(())
+        };
+
+        if let Some(target_pk) = explicit_peer_pk {
+            if let Some(svc) = resolved_connect_services
+                .iter()
+                .find(|s| s.host_peer_id == target_pk && s.slug == entry.service)
+            {
+                validate_target_svc(svc)?;
+            }
+        } else if let Some(&pinned_pk) = rec.pinned_stream_hosts.get(&entry.service) {
+            if let Some(svc) = resolved_connect_services
+                .iter()
+                .find(|s| s.host_peer_id == pinned_pk && s.slug == entry.service)
+            {
+                validate_target_svc(svc)?;
+            }
+        } else {
+            let candidates: Vec<&ResolvedConnectService> = resolved_connect_services
+                .iter()
+                .filter(|s| s.slug == entry.service && s.host_peer_id != *own_device_pubkey)
+                .collect();
+            if let [svc] = candidates.as_slice() {
+                validate_target_svc(svc)?;
+            } else if candidates.len() > 1
+                && candidates
+                    .iter()
+                    .all(|s| s.proto.allows_udp() || s.http_identity)
+            {
+                bail!(
+                    "pen '{pen_slug}' connect '{connect_name}': browser_exit = true requires a raw TCP listener, but all advertised '{}' services use UDP or http_identity",
+                    entry.service
+                );
+            }
+        }
+    }
 
     let spec = LocalConnectSpec {
         name: connect_name.to_owned(),
@@ -1295,6 +1378,7 @@ fn synthesize_connect_spec(
         peer_id,
         bind_tcp,
         bind_unix,
+        browser_exit: entry.browser_exit,
     };
     let _ = spec.validate(own_device_pubkey, dial_guard)?;
     Ok((spec, peer_label))

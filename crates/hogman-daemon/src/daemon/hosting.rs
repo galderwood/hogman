@@ -1786,15 +1786,18 @@ impl DaemonInner {
                 break;
             }
             match kind {
-                WatchedFileKind::Connects => {
-                    if let Err(err) = self.reconcile_connects_for_pen(&gid).await {
+                WatchedFileKind::Connects => match self.reconcile_connects_for_pen(&gid).await {
+                    Ok(()) => {
+                        self.publish_snapshots().await;
+                    }
+                    Err(err) => {
                         warn!(
                             group_id = %gid.to_hex(),
                             %err,
                             "ignoring invalid or unsafe connects.json change (fail-closed)"
                         );
                     }
-                }
+                },
                 WatchedFileKind::Shares => {
                     let hostd_opt = {
                         let pens = self.active_pens.lock().await;

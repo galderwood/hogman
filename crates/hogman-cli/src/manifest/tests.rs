@@ -3960,3 +3960,267 @@ allow = "all"
 
     let _ = std::fs::remove_dir_all(&fx.root);
 }
+
+#[tokio::test]
+async fn d131_browser_exit_manifest_validation_apply_plan_toggle_export_roundtrip() {
+    use hogman_dag::{HostShareEntry, HostShareKind, StreamProto};
+
+    use super::export::export_manifest_with_home;
+    use super::validate::{PlanDiffOp, format_apply_plan};
+    use crate::daemon::{LocalConnectsFile, default_connects_file_path};
+
+    let mut fx = ManifestFixture::start().await;
+    fx.add_pen("home-pen", true).await;
+    let pen_gid = fx.pens["home-pen"].group_id;
+    let host_pk = fx.pens["home-pen"].peer_alice_pk;
+
+    // Seed remote host `peer_alice_pk` with:
+    // - `home-exit`: valid raw TCP listener
+    // - `udp-svc`: UDP listener (forbidden for browser_exit)
+    // - `tcpudp-svc`: TCP+UDP listener (forbidden for browser_exit)
+    // - `http-id-svc`: TCP listener with http_identity = true (forbidden for browser_exit)
+    {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&pen_gid).unwrap().clone();
+        rec.cached_host_shares.insert(
+            host_pk,
+            vec![
+                HostShareEntry {
+                    slug: "home-exit".to_owned(),
+                    kind: HostShareKind::Stream,
+                    display_name: None,
+                    stream_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: true,
+                },
+                HostShareEntry {
+                    slug: "udp-svc".to_owned(),
+                    kind: HostShareKind::Stream,
+                    display_name: None,
+                    stream_proto: Some(StreamProto::Udp),
+                    default_port: Some(2456),
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                HostShareEntry {
+                    slug: "tcpudp-svc".to_owned(),
+                    kind: HostShareKind::Stream,
+                    display_name: None,
+                    stream_proto: Some(StreamProto::TcpUdp),
+                    default_port: Some(25565),
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                HostShareEntry {
+                    slug: "http-id-svc".to_owned(),
+                    kind: HostShareKind::Stream,
+                    display_name: None,
+                    stream_proto: None,
+                    default_port: None,
+                    stream_http_identity: true,
+                    stream_allow_relay: false,
+                },
+            ],
+        );
+        rec.host_shares_pins
+            .insert(host_pk, (rec.gmk_epoch, 1));
+        store.upsert_pen(rec).unwrap();
+    }
+
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    // 1. Apply valid browser_exit = true connect + plain connect; verify plan renders [browser_exit]
+    //    and connects.json persists browser_exit accurately.
+    let m1 = fx.write_manifest(
+        "m1.toml",
+        r#"version = 1
+
+[pens.home-pen.connects.home-exit]
+service = "home-exit"
+bind = "127.0.0.1:1080"
+browser_exit = true
+
+[pens.home-pen.connects.plain-conn]
+service = "home-exit"
+bind = "127.0.0.1:1081"
+"#,
+    );
+    let mut io = MockPromptIo::non_tty();
+    let rep1 = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(m1),
+            yes: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("valid browser_exit manifest must apply");
+    assert!(!rep1.has_failure());
+    let rendered_plan = format_apply_plan(&rep1.plan);
+    assert!(
+        rendered_plan.contains("[browser_exit]"),
+        "apply plan must render [browser_exit] marker, got:\n{rendered_plan}"
+    );
+    let connects_path = default_connects_file_path(&fx.state_dir, &pen_gid);
+    let saved = LocalConnectsFile::load_from_file(&connects_path).unwrap();
+    assert_eq!(saved.connects.len(), 2);
+    assert!(
+        saved
+            .connects
+            .iter()
+            .find(|c| c.name == "home-exit")
+            .unwrap()
+            .browser_exit
+    );
+    assert!(
+        !saved
+            .connects
+            .iter()
+            .find(|c| c.name == "plain-conn")
+            .unwrap()
+            .browser_exit
+    );
+
+    // 2. `hogman export` emits `browser_exit = true` ONLY for the exit connect and round-trips losslessly.
+    let exp = export_manifest_with_home(&fx.state_dir, &ExportOptions::default(), Some(&fx.root))
+        .expect("export succeeds");
+    assert_eq!(exp.toml.matches("browser_exit = true").count(), 1);
+    assert!(!exp.toml.contains("browser_exit = false"));
+    let rt_path = fx.write_manifest("rt.toml", &exp.toml);
+    let mut io_rt = MockPromptIo::non_tty();
+    let rep_rt = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(rt_path),
+            yes: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io_rt,
+    )
+    .await
+    .expect("round-trip apply succeeds");
+    assert!(!rep_rt.plan.has_any_change());
+
+    // 3. Toggling browser_exit true -> false MUST be detected as connects_changed = true (Update).
+    let m_off = fx.write_manifest(
+        "m_off.toml",
+        r#"version = 1
+
+[pens.home-pen.connects.home-exit]
+service = "home-exit"
+bind = "127.0.0.1:1080"
+browser_exit = false
+"#,
+    );
+    let mut io_off = MockPromptIo::non_tty();
+    let rep_off = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(m_off),
+            dry_run: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io_off,
+    )
+    .await
+    .expect("toggle off dry-run succeeds");
+    assert!(rep_off.plan.pens[0].connects_changed);
+    assert!(
+        rep_off.plan.pens[0]
+            .diff_items
+            .iter()
+            .any(|d| d.name == "home-exit" && d.op == PlanDiffOp::Update)
+    );
+
+    // 4. Negative matrix: IPv6 [::1], Unix socket, port < 1024, UDP, TCP+UDP, and http_identity MUST FAIL CLOSED!
+    let bad_cases = [
+        (
+            "ipv6 loopback [::1]",
+            r#"version = 1
+[pens.home-pen.connects.bad-exit]
+service = "home-exit"
+bind = "[::1]:1080"
+browser_exit = true
+"#,
+        ),
+        (
+            "unix socket bind",
+            r#"version = 1
+[pens.home-pen.connects.bad-exit]
+service = "home-exit"
+bind = "/tmp/bad-exit.sock"
+browser_exit = true
+"#,
+        ),
+        (
+            "privileged port < 1024",
+            r#"version = 1
+[pens.home-pen.connects.bad-exit]
+service = "home-exit"
+bind = "127.0.0.1:80"
+browser_exit = true
+"#,
+        ),
+        (
+            "udp target listener",
+            r#"version = 1
+[pens.home-pen.connects.bad-exit]
+service = "udp-svc"
+bind = "127.0.0.1:1082"
+browser_exit = true
+"#,
+        ),
+        (
+            "tcp_udp target listener",
+            r#"version = 1
+[pens.home-pen.connects.bad-exit]
+service = "tcpudp-svc"
+bind = "127.0.0.1:1083"
+browser_exit = true
+"#,
+        ),
+        (
+            "http_identity target listener",
+            r#"version = 1
+[pens.home-pen.connects.bad-exit]
+service = "http-id-svc"
+bind = "127.0.0.1:1084"
+browser_exit = true
+"#,
+        ),
+    ];
+
+    for (idx, (label, toml_src)) in bad_cases.iter().enumerate() {
+        let p = fx.write_manifest(&format!("bad-exit-{idx}.toml"), toml_src);
+        let mut io_bad = MockPromptIo::non_tty();
+        let res = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(p),
+                dry_run: true,
+                offline: true,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io_bad,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "browser_exit negative case {label:?} MUST fail closed"
+        );
+    }
+}

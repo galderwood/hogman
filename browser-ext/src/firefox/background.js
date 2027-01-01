@@ -5,12 +5,22 @@ import {
   loadPrefs,
   notifyPopup,
   reconcileSnapshotRoutes,
+  syncWebRtcPrivacyPolicy,
 } from "./background_common.js";
-import { HOST_PERMISSION_ORIGINS, NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
+import {
+  HOST_PERMISSION_ORIGINS,
+  NATIVE_HOST,
+  OPTIONAL_ALL_URLS_ORIGIN,
+  STORAGE_KEYS,
+  ZONE_SUFFIX,
+} from "./constants.js";
 import {
   FAIL_CLOSED_FIREFOX,
   isKnownPenHost,
+  isLoopbackHost,
+  normalizeActiveExitPref,
   normalizeHost,
+  resolveActiveExitState,
   resolveFirefoxProxy,
 } from "./pac.js";
 import {
@@ -57,6 +67,17 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     }
   }
 
+  async function checkAllUrlsPermission() {
+    if (typeof browserApi.permissions?.contains !== "function") {
+      return true;
+    }
+    try {
+      return await browserApi.permissions.contains({ origins: [OPTIONAL_ALL_URLS_ORIGIN] });
+    } catch (_) {
+      return false;
+    }
+  }
+
   function sendNativeWithTimeout(payload) {
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -96,6 +117,11 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     cachedRoutes = {};
     prefsLoaded = false;
     state.entries = [];
+    state.exits = [];
+    if (state.activeExit) {
+      state.activeExitStatus = "offline";
+      state.activeExitEntry = null;
+    }
     state.proxyError = formatErrorMessage(err);
     console.error("[hogman] failed rebuilding Firefox routes:", err);
     updateBadge();
@@ -106,6 +132,8 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     const prefs = await loadPrefs(browserApi.storage.local);
     await flushPendingZoneToggles(browserApi.storage.local, prefs, pendingZoneToggles);
     const missingHostPermission = !(await checkHostPermission());
+    const activeExit = prefs.activeExit;
+    const missingExitHostPermission = Boolean(activeExit) && !(await checkAllUrlsPermission());
     let incognitoAllowed = state.incognitoAllowed;
     if (typeof browserApi.extension?.isAllowedIncognitoAccess === "function") {
       try {
@@ -114,14 +142,23 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         incognitoAllowed = false;
       }
     }
+    const { webrtcProtected } = await syncWebRtcPrivacyPolicy(browserApi, Boolean(activeExit));
     state.paused = prefs.paused;
     state.missingHostPermission = missingHostPermission;
+    state.missingExitHostPermission = missingExitHostPermission;
     state.incognitoAllowed = incognitoAllowed;
+    state.activeExit = activeExit;
+    state.webrtcProtected = webrtcProtected;
+    state.exitError = "";
     if (!cachedSnapshot) {
+      const exitRes = resolveActiveExitState([], activeExit, false);
       cachedRoutes = {};
       state.pslListed = false;
       state.multiPenWarning = false;
       state.entries = [];
+      state.exits = [];
+      state.activeExitStatus = exitRes.status;
+      state.activeExitEntry = null;
       state.proxyError = "";
       prefsLoaded = true;
       updateBadge();
@@ -134,10 +171,18 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       prefs,
       pendingZoneToggles,
     );
+    const exitRes = resolveActiveExitState(
+      reconciled.exits,
+      activeExit,
+      Boolean(state.connected && cachedSnapshot),
+    );
     cachedRoutes = reconciled.routes;
     state.pslListed = reconciled.pslListed;
     state.multiPenWarning = reconciled.multiPenWarning;
     state.entries = reconciled.entries;
+    state.exits = reconciled.exits;
+    state.activeExitStatus = exitRes.status;
+    state.activeExitEntry = exitRes.entry;
     state.proxyError = "";
     prefsLoaded = true;
     updateBadge();
@@ -196,9 +241,9 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       if (!prefsLoaded) {
         await rebuildRoutesFromCache();
       }
-      if (state.paused) {
-        // Fail closed when paused: this listener fires only for pen URLs, so
-        // non-pen browsing stays untouched while pen names never leak to public DNS.
+      if (!prefsLoaded) {
+        // Storage failed while waking up: fail closed so neither pen domains
+        // nor an active Browser Exit can leak traffic directly.
         return FAIL_CLOSED_FIREFOX;
       }
       let host = "";
@@ -208,29 +253,61 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         return FAIL_CLOSED_FIREFOX;
       }
 
+      const apexDot = "." + ZONE_SUFFIX;
+      const isPenHost = host === ZONE_SUFFIX || host.endsWith(apexDot);
+
+      if (isPenHost) {
+        if (state.paused) {
+          // Fail closed when paused: pen domains are blocked while ordinary
+          // browsing and Browser Exit remain decoupled from pen pause.
+          return FAIL_CLOSED_FIREFOX;
+        }
+        if (!cachedSnapshot || nowFn() - lastFetchAt >= refreshTtlMs) {
+          await refreshSnapshot(false);
+        }
+        if (state.paused) return FAIL_CLOSED_FIREFOX;
+        let resolved = resolveFirefoxProxy(host, cachedRoutes);
+        // Only force-refresh for a genuinely unknown pen zone when connected (never
+        // bypass nativeErrorBackoffMs when !cachedSnapshot, and never respawn the
+        // native host for a pen already known disabled/squatted/down).
+        if (
+          cachedSnapshot &&
+          resolved === FAIL_CLOSED_FIREFOX &&
+          !isKnownPenHost(host, cachedRoutes) &&
+          nowFn() - lastUnknownRefreshAt >= unknownRefreshCooldownMs
+        ) {
+          lastUnknownRefreshAt = nowFn();
+          await refreshSnapshot(true);
+          if (state.paused) return FAIL_CLOSED_FIREFOX;
+          resolved = resolveFirefoxProxy(host, cachedRoutes);
+        }
+        return resolved || FAIL_CLOSED_FIREFOX;
+      }
+
+      // Non-pen URL (decoupled from state.paused!).
+      // Short-circuit BEFORE refreshSnapshot() when no Browser Exit is active
+      // so ordinary browsing never causes 10s native-host spawn churn.
+      if (!state.activeExit) {
+        return { type: "direct" };
+      }
+      if (isLoopbackHost(host)) {
+        return { type: "direct" };
+      }
       if (!cachedSnapshot || nowFn() - lastFetchAt >= refreshTtlMs) {
         await refreshSnapshot(false);
       }
-      if (state.paused) return FAIL_CLOSED_FIREFOX;
-      let resolved = resolveFirefoxProxy(host, cachedRoutes);
-      // Only force-refresh for a genuinely unknown pen zone when connected (never
-      // bypass nativeErrorBackoffMs when !cachedSnapshot, and never respawn the
-      // native host for a pen already known disabled/squatted/down).
-      if (
-        cachedSnapshot &&
-        resolved === FAIL_CLOSED_FIREFOX &&
-        !isKnownPenHost(host, cachedRoutes) &&
-        nowFn() - lastUnknownRefreshAt >= unknownRefreshCooldownMs
-      ) {
-        lastUnknownRefreshAt = nowFn();
-        await refreshSnapshot(true);
-        if (state.paused) return FAIL_CLOSED_FIREFOX;
-        resolved = resolveFirefoxProxy(host, cachedRoutes);
+      if (!state.activeExit) {
+        return { type: "direct" };
       }
-      return resolved || FAIL_CLOSED_FIREFOX;
+      const exitRes = resolveActiveExitState(
+        state.exits,
+        state.activeExit,
+        Boolean(state.connected && cachedSnapshot),
+      );
+      return exitRes.firefoxProxy || FAIL_CLOSED_FIREFOX;
     } catch (_) {
       // Never reject from proxy.onRequest: Firefox treats a rejected promise as
-      // DIRECT, which would fail open and leak pen hostnames to public DNS.
+      // DIRECT, which would fail open and leak pen hostnames or exit traffic.
       return FAIL_CLOSED_FIREFOX;
     }
   }
@@ -238,6 +315,20 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
   function setZoneEnabled(zone, enabled) {
     enqueueZoneToggle(pendingZoneToggles, zone, enabled);
     return rebuildRoutesFromCache();
+  }
+
+  async function setActiveExit(rawExit) {
+    if (rawExit === null || rawExit === undefined) {
+      await browserApi.storage.local.remove(STORAGE_KEYS.activeExit);
+      await rebuildRoutesFromCache();
+      return;
+    }
+    const norm = normalizeActiveExitPref(rawExit);
+    if (!norm) {
+      return;
+    }
+    await browserApi.storage.local.set({ [STORAGE_KEYS.activeExit]: norm });
+    await rebuildRoutesFromCache();
   }
 
   function handleMessage(msg) {
@@ -257,12 +348,18 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     if (msg.type === "setZoneEnabled") {
       return setZoneEnabled(msg.zone, msg.enabled).then(() => ({ state }));
     }
+    if (msg.type === "setActiveExit") {
+      return setActiveExit(msg.exit).then(() => ({ state }));
+    }
     return undefined;
   }
 
   function start() {
+    // Synchronous top-level registration with <all_urls> avoids MV3 event-page
+    // wakeup races on session restore; Firefox dispatches only granted origins
+    // (*.p.hogpen.network until optional <all_urls> is granted by the user).
     browserApi.proxy.onRequest.addListener(handleProxyRequest, {
-      urls: [...HOST_PERMISSION_ORIGINS],
+      urls: [OPTIONAL_ALL_URLS_ORIGIN],
     });
     if (browserApi.permissions?.onAdded) {
       browserApi.permissions.onAdded.addListener(() => rebuildRoutesFromCache().catch(() => {}));
@@ -271,8 +368,9 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       browserApi.permissions.onRemoved.addListener(() => rebuildRoutesFromCache().catch(() => {}));
     }
     browserApi.storage.onChanged.addListener(
-      createStorageChangedListener([STORAGE_KEYS.paused, STORAGE_KEYS.enabledZones], () =>
-        rebuildRoutesFromCache().catch(() => {}),
+      createStorageChangedListener(
+        [STORAGE_KEYS.paused, STORAGE_KEYS.enabledZones, STORAGE_KEYS.activeExit],
+        () => rebuildRoutesFromCache().catch(() => {}),
       ),
     );
     browserApi.runtime.onMessage.addListener(handleMessage);
@@ -289,6 +387,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     refreshSnapshot,
     rebuildRoutesFromCache,
     setZoneEnabled,
+    setActiveExit,
     start,
   };
 }

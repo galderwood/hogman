@@ -293,6 +293,7 @@ fn export_connect_entry(
         service: spec.service.clone(),
         bind,
         peer,
+        browser_exit: spec.browser_exit,
     })
 }
 

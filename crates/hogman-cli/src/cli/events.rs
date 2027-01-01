@@ -228,7 +228,7 @@ pub(crate) fn resolve_active_pen_group_id_hex(
     match &rec.status {
         PenLifecycleStatus::Active => Ok(rec.group_id.to_hex()),
         PenLifecycleStatus::Quarantined { .. } => bail!(
-            "pen '{}' is quarantined; run `hogman recover --pen {}` before streaming events",
+            "pen '{}' is quarantined; run `hogman pen recover --pen {}` before streaming events",
             sanitize_cli_display(&rec.pen_slug),
             sanitize_cli_display(&rec.pen_slug),
         ),

@@ -1,4 +1,4 @@
-//! CLI command handlers for `hogman msg`, `hogman shout`, and `hogman inbox`.
+//! CLI command handlers for `hogman msg` (including `--all` pen broadcasts) and `hogman inbox`.
 //!
 //! Security rules (Draft v5):
 //! - **Display rule (`S2`):** EVERY peer-controlled string (message text, app namespace, sender
@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use hogman_dag::pobox::{
@@ -18,6 +19,12 @@ use hogman_dag::pobox::{
     validate_app_namespace,
 };
 use hogman_dag::{DirectorySnapshot, Ed25519PublicKey, GroupId, derive_pen_transport_key};
+use hogman_send::{
+    PendingOfferSummary, ResumablePartialSummary, SEND_SIGNALING_APP, format_bytes_human,
+    list_resumable_partials_readonly, load_pending_offers_readonly,
+    resolve_default_receive_dir_path,
+};
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::resolve_effective_pen_arg;
@@ -30,13 +37,14 @@ use crate::ops::pobox::{
     send_direct_envelope, send_shout_envelope,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
+use crate::ops::pobox_door::workflow::{PendingApprovalsSnapshot, inspect_pen_pending_approvals};
 use crate::ops::{
     load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
     load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, EnvelopeLane, PenLifecycleStatus, PoboxEnvelopeStore,
+    ClientStore, EnvelopeLane, OwnerUnlockCache, PenLifecycleStatus, PoboxEnvelopeStore,
     atomic_write_private_user_path, open_hot_keychain, reset_clock_watermark,
     write_private_file_exclusive,
 };
@@ -193,6 +201,8 @@ pub(super) struct MsgCommandArgs {
     pub args: Vec<String>,
     pub pen: Option<String>,
     pub peer: Option<String>,
+    pub all: bool,
+    pub pin: bool,
     pub app: Option<String>,
     pub stdin: bool,
     pub file: Option<PathBuf>,
@@ -206,7 +216,7 @@ pub(crate) enum MsgPayloadSource {
     File(PathBuf),
 }
 
-/// Disambiguated `hogman msg` invocation mode (`DX-08`).
+/// Disambiguated `hogman msg` invocation mode (`DX-08`, `D-133`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParsedMsgInvocation {
     HandleDm {
@@ -218,20 +228,57 @@ pub(crate) enum ParsedMsgInvocation {
         app: String,
         source: MsgPayloadSource,
     },
+    BroadcastShout {
+        pinned: bool,
+        app: Option<String>,
+        text: String,
+    },
 }
 
-/// Resolves the `hogman msg` positional + flag grammar fail-closed (`DX-08`):
-/// - With `--peer`: accepts 0 or 1 positional payload (2+ is an error); `--stdin`, `--file`,
-///   and inline payload are mutually exclusive; `--app` defaults to `"dm"`.
-/// - Without `--peer`: `--app`, `--stdin`, and `--file` are rejected; positional 0 is
-///   `<recipient>` and positional 1 is `<text>` (sent with `app = "dm"`).
+/// Resolves the `hogman msg` positional + flag grammar fail-closed (`DX-08`, `D-133`):
+/// - With `--all`: rejects `--peer`, `--stdin`, `--file`; requires strictly 1 positional `<text>`;
+///   supports `--pin` and `--app`.
+/// - With `--peer`: rejects `--all`, `--pin`; accepts 0 or 1 positional payload (2+ is an error);
+///   `--stdin`, `--file`, and inline payload are mutually exclusive; `--app` defaults to `"dm"`.
+/// - Without `--peer`/`--all`: `--app`, `--pin`, `--stdin`, and `--file` are rejected; positional 0
+///   is `<recipient>` and positional 1 is `<text>` (sent with `app = "dm"`).
 pub(crate) fn parse_msg_invocation(
     args: Vec<String>,
     peer: Option<String>,
+    all: bool,
+    pin: bool,
     app: Option<String>,
     stdin: bool,
     file: Option<PathBuf>,
 ) -> anyhow::Result<ParsedMsgInvocation> {
+    if all {
+        if peer.is_some() {
+            bail!("--all cannot be combined with --peer");
+        }
+        if stdin || file.is_some() {
+            bail!("--stdin and --file cannot be combined with --all");
+        }
+        let mut iter = args.into_iter();
+        let Some(text) = iter.next() else {
+            bail!("message text is required for `hogman msg --all <text>`");
+        };
+        if iter.next().is_some() {
+            bail!("too many positional arguments for `hogman msg --all <text>`");
+        }
+        if let Some(ref ns) = app {
+            validate_app_namespace(ns)?;
+        }
+        return Ok(ParsedMsgInvocation::BroadcastShout {
+            pinned: pin,
+            app,
+            text,
+        });
+    }
+
+    if pin {
+        bail!("--pin requires --all");
+    }
+
     if let Some(peer_sel) = peer {
         if args.len() > 1 {
             bail!(
@@ -251,7 +298,7 @@ pub(crate) fn parse_msg_invocation(
     }
 
     if app.is_some() {
-        bail!("--app requires --peer <64-hex | @handle/device>");
+        bail!("--app requires --peer <64-hex | @handle/device> or --all");
     }
     if stdin || file.is_some() {
         bail!("--stdin and --file require --peer");
@@ -260,7 +307,7 @@ pub(crate) fn parse_msg_invocation(
     let mut iter = args.into_iter();
     let Some(recipient) = iter.next() else {
         bail!(
-            "usage: `hogman msg <recipient> <text>` or `hogman msg --peer <peer> [--app <ns>] (<payload> | --stdin | --file <path>)`"
+            "usage: `hogman msg <recipient> <text>`, `hogman msg --all [--pin] <text>`, or `hogman msg --peer <peer> [--app <ns>] (<payload> | --stdin | --file <path>)`"
         );
     };
     let Some(text) = iter.next() else {
@@ -366,10 +413,22 @@ fn load_payload_bytes(source: &MsgPayloadSource, max_bytes: usize) -> anyhow::Re
     }
 }
 
-/// CLI entrypoint for `hogman msg` (handle DM OR `--peer` / `--app` single-device envelope).
+/// CLI entrypoint for `hogman msg` (handle DM, `--all` broadcast shout, OR `--peer` / `--app` single-device envelope).
 pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Result<()> {
     let reads_stdin = cmd.stdin;
-    let parsed = parse_msg_invocation(cmd.args, cmd.peer, cmd.app, cmd.stdin, cmd.file)?;
+    let parsed = parse_msg_invocation(
+        cmd.args,
+        cmd.peer,
+        cmd.all,
+        cmd.pin,
+        cmd.app,
+        cmd.stdin,
+        cmd.file,
+    )?;
+
+    if let ParsedMsgInvocation::BroadcastShout { pinned, app, text } = parsed {
+        return run_shout(ctx, cmd.pen, pinned, app, text).await;
+    }
 
     // Fail-closed local payload + namespace validation BEFORE opening network connections.
     enum PreparedSend {
@@ -385,6 +444,7 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     }
 
     let prepared = match parsed {
+        ParsedMsgInvocation::BroadcastShout { .. } => unreachable!("handled above"),
         ParsedMsgInvocation::HandleDm { recipient, text } => {
             if text.len() > MAX_DIRECT_ENVELOPE_BYTES {
                 bail!(
@@ -493,7 +553,7 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     Ok(())
 }
 
-/// CLI entrypoint for `hogman shout [--pen <pen>] [--pin] [--app <ns>] <text>`.
+/// CLI entrypoint for `hogman msg --all [--pen <pen>] [--pin] [--app <ns>] <text>`.
 pub(super) async fn run_shout(
     ctx: &CliContext,
     pen: Option<String>,
@@ -596,16 +656,479 @@ pub(super) async fn run_shout(
     Ok(())
 }
 
-/// CLI entrypoint for `hogman inbox [--pen <pen>] [--app <ns>]` (and hidden `--reset-clock-guard`).
-pub(super) async fn run_inbox(
+/// Parsed arguments passed from `Commands::Inbox` into [`run_inbox`].
+#[derive(Debug, Clone, Default)]
+pub(super) struct InboxCommandArgs {
+    pub pen: Option<String>,
+    pub app: Option<String>,
+    pub filter_msg: bool,
+    pub filter_file: bool,
+    pub filter_request: bool,
+    pub reset_clock_guard: bool,
+}
+
+/// Redacted, secret-free JSON view of pending incoming/resumable file transfers in `hogman inbox`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct InboxFilesView {
+    pub offers: Vec<PendingOfferSummary>,
+    pub partials: Vec<ResumablePartialSummary>,
+}
+
+/// Redacted, secret-free JSON view of a pending join door drop in `hogman inbox`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct InboxJoinRequestView {
+    pub kind: &'static str,
+    pub door_id: String,
+    pub knock_id: String,
+    pub handle: String,
+    pub device_name: String,
+    pub fingerprint: String,
+    pub sas: String,
+    pub wants_host: bool,
+    pub needs_backfill_only: bool,
+    pub is_owner_handle_collision: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_restore_member_id: Option<String>,
+}
+
+/// Redacted, secret-free JSON view of a pending own-device door drop in `hogman inbox`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct InboxOwnDeviceRequestView {
+    pub kind: &'static str,
+    pub door_id: String,
+    pub knock_id: String,
+    pub handle: String,
+    pub device_name: String,
+    pub fingerprint: String,
+    pub sas: String,
+    pub needs_backfill_only: bool,
+}
+
+/// Redacted, secret-free JSON view of a pending owner-lane forwarded device-add request.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct InboxOwnerRequestView {
+    pub kind: &'static str,
+    pub msg_id: String,
+    pub requester_handle: String,
+    pub requester_device_name: String,
+    pub device_name: String,
+    pub fingerprint: String,
+}
+
+/// Redacted, secret-free JSON view of all pending requests in `hogman inbox` (zero door keys/secrets).
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct InboxRequestsView {
+    pub vault_locked: bool,
+    pub join_requests: Vec<InboxJoinRequestView>,
+    pub own_device_requests: Vec<InboxOwnDeviceRequestView>,
+    pub owner_requests: Vec<InboxOwnerRequestView>,
+}
+
+impl InboxRequestsView {
+    pub(crate) fn from_snapshot(snap: &PendingApprovalsSnapshot) -> Self {
+        let join_requests = snap
+            .join_drops
+            .iter()
+            .map(|j| InboxJoinRequestView {
+                kind: "join_pen",
+                door_id: j.door_id_hex.clone(),
+                knock_id: j.knock_id.clone(),
+                handle: crate::tui::sanitize_single_line(&j.drop.knock.handle),
+                device_name: crate::tui::sanitize_single_line(&j.drop.knock.device_name),
+                fingerprint: j.drop.fingerprint.clone(),
+                sas: j.drop.sas.clone(),
+                wants_host: j.drop.knock.wants_host,
+                needs_backfill_only: j.needs_backfill_only,
+                is_owner_handle_collision: j.is_owner_handle_collision,
+                pending_restore_member_id: j.pending_restore_member_id.clone(),
+            })
+            .collect();
+        let own_device_requests = snap
+            .add_own_drops
+            .iter()
+            .map(|o| InboxOwnDeviceRequestView {
+                kind: "add_own_device",
+                door_id: o.door_id_hex.clone(),
+                knock_id: o.knock_id.clone(),
+                handle: crate::tui::sanitize_single_line(&o.handle),
+                device_name: crate::tui::sanitize_single_line(&o.drop.knock.device_name),
+                fingerprint: o.drop.fingerprint.clone(),
+                sas: o.drop.sas.clone(),
+                needs_backfill_only: o.needs_backfill_only,
+            })
+            .collect();
+        let owner_requests = snap
+            .owner_requests
+            .iter()
+            .map(|r| InboxOwnerRequestView {
+                kind: "owner_device_add",
+                msg_id: hex::encode(r.msg_id),
+                requester_handle: crate::tui::sanitize_single_line(&r.authoritative_handle),
+                requester_device_name: crate::tui::sanitize_single_line(&r.requester_device_name),
+                device_name: crate::tui::sanitize_single_line(&r.knock.device_name),
+                fingerprint: r.fingerprint.clone(),
+            })
+            .collect();
+        Self {
+            vault_locked: snap.vault_locked,
+            join_requests,
+            own_device_requests,
+            owner_requests,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.vault_locked
+            && self.join_requests.is_empty()
+            && self.own_device_requests.is_empty()
+            && self.owner_requests.is_empty()
+    }
+}
+
+/// Unified strictly read-only inbox payload combining messages, file offers/partials, and pending
+/// approval requests (`D-133`).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct UnifiedInboxReport {
+    pub pen: String,
+    pub messages: Vec<EnvelopeView>,
+    pub files: InboxFilesView,
+    pub requests: InboxRequestsView,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn format_inbox_offer_sender_single_line(o: &PendingOfferSummary) -> String {
+    match (&o.sender_handle, &o.sender_device_name) {
+        (Some(h), Some(d)) => format!(
+            "@{}/{} [{}]",
+            crate::tui::sanitize_single_line(h),
+            crate::tui::sanitize_single_line(d),
+            crate::tui::sanitize_single_line(&o.sender_fingerprint),
+        ),
+        (Some(h), None) => format!(
+            "@{} [{}]",
+            crate::tui::sanitize_single_line(h),
+            crate::tui::sanitize_single_line(&o.sender_fingerprint),
+        ),
+        _ => format!("[{}]", crate::tui::sanitize_single_line(&o.sender_fingerprint)),
+    }
+}
+
+/// Renders unified read-only `hogman inbox` output with every peer-controlled string sanitized
+/// exclusively through [`crate::tui::sanitize_single_line`].
+pub(crate) fn format_unified_inbox_display(
+    report: &UnifiedInboxReport,
+    dir: Option<&DirectorySnapshot>,
+    show_msg: bool,
+    show_file: bool,
+    show_request: bool,
+) -> String {
+    let safe_pen = crate::tui::sanitize_single_line(&report.pen);
+
+    let mut msg_lines: Vec<String> = Vec::new();
+    let mut app_lines: Vec<String> = Vec::new();
+    if show_msg {
+        for env in &report.messages {
+            // `hogman.send` signaling blobs are rendered cleanly under the Files section.
+            if env.app == SEND_SIGNALING_APP && env.lane == EnvelopeLane::Direct {
+                continue;
+            }
+            let sender = env
+                .sender_handle
+                .as_deref()
+                .map(|h| format!("@{}", crate::tui::sanitize_single_line(h)))
+                .unwrap_or_else(|| {
+                    crate::tui::sanitize_single_line(&resolve_sender_label(&env.sender_peer_id, dir))
+                });
+            let when = style::format_unix_brief(env.sent_at_unix);
+            if env.app == POBOX_APP_DM && env.lane == EnvelopeLane::Direct {
+                let safe_body = match env.text.as_deref() {
+                    Some(t) => crate::tui::sanitize_single_line(t),
+                    None => format!("<binary {} bytes>", env.byte_len),
+                };
+                msg_lines.push(format!("  [dm] {sender} ({when}): {safe_body}"));
+            } else if env.app == POBOX_APP_SHOUT && env.lane == EnvelopeLane::Shout {
+                let tag = match (env.pinned, env.shout_seq) {
+                    (true, Some(seq)) => format!("[pinned #{seq}]"),
+                    (true, None) => "[pinned]".to_owned(),
+                    (false, Some(seq)) => format!("[shout #{seq}]"),
+                    (false, None) => "[shout]".to_owned(),
+                };
+                let safe_body = match env.text.as_deref() {
+                    Some(t) => crate::tui::sanitize_single_line(t),
+                    None => format!("<binary {} bytes>", env.byte_len),
+                };
+                msg_lines.push(format!("  {tag} {sender} ({when}): {safe_body}"));
+            } else {
+                let safe_app = crate::tui::sanitize_single_line(&env.app);
+                let safe_id = crate::tui::sanitize_single_line(&env.msg_id);
+                let safe_sender_pk = crate::tui::sanitize_single_line(&env.sender_peer_id);
+                app_lines.push(format!(
+                    "  [{safe_app} {safe_id} — {} bytes from {sender} ({when})]\n    hogman inbox read --sender {safe_sender_pk} {safe_id}",
+                    env.byte_len
+                ));
+            }
+        }
+    }
+
+    let mut file_lines: Vec<String> = Vec::new();
+    if show_file {
+        for offer in &report.files.offers {
+            let short_id: String = offer.transfer_id.chars().take(8).collect();
+            let from = format_inbox_offer_sender_single_line(offer);
+            file_lines.push(format!(
+                "  [file {short_id}] from {from}: {} ({}, {} file(s), {}) — expires in {}s",
+                crate::tui::sanitize_single_line(&offer.root_name),
+                crate::tui::sanitize_single_line(&offer.kind),
+                offer.file_count,
+                format_bytes_human(offer.total_bytes),
+                offer.remaining_ttl_secs,
+            ));
+        }
+        for partial in &report.files.partials {
+            let short_key: String = partial.resume_key.chars().take(8).collect();
+            let rem_hours = partial.remaining_expiry_secs / 3600;
+            let rem_mins = (partial.remaining_expiry_secs % 3600) / 60;
+            file_lines.push(format!(
+                "  [paused {short_key}] {} ({}) — verified {}/{} in {} (expires in {}h{:02}m)",
+                crate::tui::sanitize_single_line(&partial.root_name),
+                crate::tui::sanitize_single_line(&partial.kind),
+                format_bytes_human(partial.verified_bytes),
+                format_bytes_human(partial.total_bytes),
+                crate::tui::sanitize_single_line(&partial.dest_dir.display().to_string()),
+                rem_hours,
+                rem_mins,
+            ));
+        }
+    }
+
+    let mut req_lines: Vec<String> = Vec::new();
+    if show_request {
+        if report.requests.vault_locked {
+            req_lines.push(format!(
+                "  Owner vault is locked; run `hogman inbox approve --pen {safe_pen}` to unlock and review owner requests."
+            ));
+        }
+        for j in &report.requests.join_requests {
+            let role = if j.is_owner_handle_collision {
+                "client-only (owner-handle collision)"
+            } else if j.wants_host {
+                "desktop"
+            } else {
+                "client-only"
+            };
+            let suffix = if j.needs_backfill_only {
+                " [backfill]"
+            } else {
+                ""
+            };
+            req_lines.push(format!(
+                "  [join] @{} ({}) [{}] {role}{suffix} — verify code: {}",
+                j.handle, j.device_name, j.fingerprint, j.sas
+            ));
+        }
+        for o in &report.requests.own_device_requests {
+            let suffix = if o.needs_backfill_only {
+                " [backfill]"
+            } else {
+                ""
+            };
+            req_lines.push(format!(
+                "  [own-device] @{} ({}) [{}]{suffix} — verify code: {}",
+                o.handle, o.device_name, o.fingerprint, o.sas
+            ));
+        }
+        for r in &report.requests.owner_requests {
+            req_lines.push(format!(
+                "  [device-add] @{}/{} requested new device {} [{}]",
+                r.requester_handle, r.requester_device_name, r.device_name, r.fingerprint
+            ));
+        }
+    }
+
+    if msg_lines.is_empty() && app_lines.is_empty() && file_lines.is_empty() && req_lines.is_empty()
+    {
+        return format!("Inbox — {safe_pen} (empty)");
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    sections.push(format!("Inbox — {safe_pen}"));
+
+    if !msg_lines.is_empty() {
+        let mut block = String::from("Messages:");
+        for line in msg_lines {
+            block.push('\n');
+            block.push_str(&line);
+        }
+        sections.push(block);
+    }
+
+    if !file_lines.is_empty() {
+        let mut block = String::from("Files:");
+        for line in file_lines {
+            block.push('\n');
+            block.push_str(&line);
+        }
+        block.push_str(&format!(
+            "\n  Receive: hogman inbox receive --pen {safe_pen}"
+        ));
+        sections.push(block);
+    }
+
+    if !req_lines.is_empty() {
+        let mut block = String::from("Requests:");
+        for line in req_lines {
+            block.push('\n');
+            block.push_str(&line);
+        }
+        block.push_str(&format!(
+            "\n  Approve: hogman inbox approve --pen {safe_pen}"
+        ));
+        sections.push(block);
+    }
+
+    if !app_lines.is_empty() {
+        let mut block = String::from("App envelopes:");
+        for line in app_lines {
+            block.push('\n');
+            block.push_str(&line);
+        }
+        sections.push(block);
+    }
+
+    sections.join("\n\n")
+}
+
+/// Core testable strictly read-only, non-blocking collector for bare `hogman inbox` and
+/// `--msg` / `--file` / `--request`.
+///
+/// Guarantees:
+/// - NEVER unlocks `HGO1` (always passes a fresh empty [`OwnerUnlockCache`]).
+/// - NEVER deletes `hogman.send` blobs, writes replay tombstones, or mutates staging directories.
+/// - NEVER prompts interactively.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_unified_inbox_readonly(
     ctx: &CliContext,
-    pen: Option<String>,
-    app_filter: Option<String>,
-    reset_clock_guard: bool,
-) -> anyhow::Result<()> {
-    if let Some(ref app) = app_filter {
+    pen: Option<&str>,
+    show_msg: bool,
+    show_file: bool,
+    show_request: bool,
+    receive_scan_dir: Option<&Path>,
+    now_unix: i64,
+) -> anyhow::Result<(UnifiedInboxReport, Option<DirectorySnapshot>)> {
+    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen, true)?;
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+
+    let mut warnings: Vec<String> = Vec::new();
+
+    let messages = if show_msg {
+        query_local_envelopes(
+            &ctx.state_dir,
+            &rec.group_id,
+            &rec.pen_slug,
+            rec.directory.as_ref(),
+            None,
+            None,
+            None,
+            None,
+        )?
+    } else {
+        Vec::new()
+    };
+
+    let files = if show_file {
+        let offer_records =
+            load_pending_offers_readonly(&ctx.state_dir, Some(&rec.group_id), now_unix)?;
+        let offers = offer_records.iter().map(|r| r.to_summary(now_unix)).collect();
+        let partials = list_resumable_partials_readonly(
+            &ctx.state_dir,
+            Some(&rec.group_id.to_hex()),
+            receive_scan_dir,
+            now_unix,
+        );
+        InboxFilesView { offers, partials }
+    } else {
+        InboxFilesView::default()
+    };
+
+    let requests = if show_request {
+        let unlock_cache = Arc::new(OwnerUnlockCache::new());
+        match inspect_pen_pending_approvals(
+            &ctx.state_dir,
+            ctx.allow_insecure_http,
+            &rec.pen_slug,
+            false,
+            &unlock_cache,
+        )
+        .await
+        {
+            Ok(snap) => InboxRequestsView::from_snapshot(&snap),
+            Err(err) => {
+                warnings.push(format!(
+                    "could not check pending requests: {}",
+                    crate::tui::sanitize_single_line(&err.to_string())
+                ));
+                InboxRequestsView::default()
+            }
+        }
+    } else {
+        InboxRequestsView::default()
+    };
+
+    let report = UnifiedInboxReport {
+        pen: rec.pen_slug,
+        messages,
+        files,
+        requests,
+        warnings,
+    };
+    Ok((report, rec.directory))
+}
+
+/// CLI entrypoint for `hogman inbox [--pen <pen>] [--msg] [--file] [--request]` (plus `--app <ns>`
+/// backwards-compatible app-filtered listing and hidden `--reset-clock-guard`).
+pub(super) async fn run_inbox(ctx: &CliContext, cmd: InboxCommandArgs) -> anyhow::Result<()> {
+    if let Some(ref app) = cmd.app {
         validate_app_namespace(app)?;
     }
+
+    if !cmd.reset_clock_guard && cmd.app.is_none() {
+        let any_filter = cmd.filter_msg || cmd.filter_file || cmd.filter_request;
+        let show_msg = !any_filter || cmd.filter_msg;
+        let show_file = !any_filter || cmd.filter_file;
+        let show_request = !any_filter || cmd.filter_request;
+        let scan_dir = resolve_default_receive_dir_path()
+            .ok()
+            .filter(|p| p.is_dir());
+        let (report, dir) = collect_unified_inbox_readonly(
+            ctx,
+            cmd.pen.as_deref(),
+            show_msg,
+            show_file,
+            show_request,
+            scan_dir.as_deref(),
+            unix_now_secs(),
+        )
+        .await?;
+        if ctx.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            for warning in &report.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            println!(
+                "{}",
+                format_unified_inbox_display(&report, dir.as_ref(), show_msg, show_file, show_request)
+            );
+        }
+        return Ok(());
+    }
+
+    let app_filter = cmd.app;
+    let pen = cmd.pen;
+    let reset_clock_guard = cmd.reset_clock_guard;
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
@@ -1160,7 +1683,7 @@ fn resolve_inbox_sender_arg(
         .load_pen_authority_log_readonly(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no local pen state found for '{}' to resolve '{}'; run `hogman sync` first or pass a 64-hex device ID",
+                "no local pen state found for '{}' to resolve '{}'; run `hogman status --sync` first or pass a 64-hex device ID",
                 sanitize_cli_display(&rec.pen_slug),
                 sanitize_cli_display(trimmed),
             )
@@ -1474,7 +1997,10 @@ mod tests {
         .expect("Clap must parse --peer --app with inline payload without conflict");
         match cli.command {
             Commands::Msg(m) => {
-                let parsed = parse_msg_invocation(m.args, m.peer, m.app, m.stdin, m.file).unwrap();
+                let parsed = parse_msg_invocation(
+                    m.args, m.peer, m.all, m.pin, m.app, m.stdin, m.file,
+                )
+                .unwrap();
                 assert_eq!(
                     parsed,
                     ParsedMsgInvocation::PeerEnvelope {
@@ -1491,7 +2017,10 @@ mod tests {
         let legacy = Cli::try_parse_from(["hogman", "msg", "@alice", "hello"]).unwrap();
         match legacy.command {
             Commands::Msg(m) => {
-                let parsed = parse_msg_invocation(m.args, m.peer, m.app, m.stdin, m.file).unwrap();
+                let parsed = parse_msg_invocation(
+                    m.args, m.peer, m.all, m.pin, m.app, m.stdin, m.file,
+                )
+                .unwrap();
                 assert_eq!(
                     parsed,
                     ParsedMsgInvocation::HandleDm {
@@ -1502,6 +2031,32 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // 2b. `hogman msg --all [--pin] [--app <ns>] <text>` parses cleanly (`D-133`)!
+        let shout_cli =
+            Cli::try_parse_from(["hogman", "msg", "--all", "--pin", "--app", "ci/v1", "deploy"])
+                .unwrap();
+        match shout_cli.command {
+            Commands::Msg(m) => {
+                let parsed = parse_msg_invocation(
+                    m.args, m.peer, m.all, m.pin, m.app, m.stdin, m.file,
+                )
+                .unwrap();
+                assert_eq!(
+                    parsed,
+                    ParsedMsgInvocation::BroadcastShout {
+                        text: "deploy".to_owned(),
+                        pinned: true,
+                        app: Some("ci/v1".to_owned()),
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["hogman", "msg", "--all", "--peer", "@a/b", "hi"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "msg", "--all", "--stdin"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "msg", "--all", "--file", "/tmp/a"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "msg", "--pin", "@alice", "hi"]).is_err());
 
         // 3. Conflicts & removed flags fail closed:
         assert!(
@@ -1517,6 +2072,8 @@ mod tests {
             parse_msg_invocation(
                 vec!["a".to_owned(), "b".to_owned()],
                 Some("@me/box".to_owned()),
+                false,
+                false,
                 Some("bot/v1".to_owned()),
                 false,
                 None,
@@ -1528,6 +2085,8 @@ mod tests {
             parse_msg_invocation(
                 vec![r#"{"a":1}"#.to_owned()],
                 Some("@me/box".to_owned()),
+                false,
+                false,
                 Some("bot/v1".to_owned()),
                 true,
                 None,
@@ -1538,6 +2097,8 @@ mod tests {
             parse_msg_invocation(
                 vec![r#"{"a":1}"#.to_owned()],
                 Some("@me/box".to_owned()),
+                false,
+                false,
                 Some("bot/v1".to_owned()),
                 false,
                 Some(PathBuf::from("/tmp/p.json")),
@@ -1719,6 +2280,382 @@ mod tests {
             Cli::try_parse_from(["hogman", "inbox", "--watch", "--from-start", "--since", "11"])
                 .is_err()
         );
+        assert!(Cli::try_parse_from(["hogman", "inbox", "--file", "--watch"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "inbox", "--request", "--shouts"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "inbox", "--msg", "--app", "ci/v1"]).is_err());
+
+        // `inbox receive` and `inbox approve --code` parse cleanly (`D-133`):
+        let recv = Cli::try_parse_from(["hogman", "inbox", "receive", "deadbeef", "--dir", "/tmp"])
+            .expect("parse `hogman inbox receive`");
+        match recv.command {
+            Commands::Inbox(a) => match a.action {
+                Some(InboxCommand::Receive(r)) => {
+                    assert_eq!(r.transfer_id.as_deref(), Some("deadbeef"));
+                    assert_eq!(r.dir.as_deref(), Some(Path::new("/tmp")));
+                }
+                other => panic!("unexpected: {other:?}"),
+            },
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let appr = Cli::try_parse_from([
+            "hogman",
+            "inbox",
+            "approve",
+            "--pen",
+            "dev-lab",
+            "--code",
+            "123-456",
+            "--client-only",
+        ])
+        .expect("parse `hogman inbox approve --code`");
+        match appr.command {
+            Commands::Inbox(a) => match a.action {
+                Some(InboxCommand::Approve {
+                    pen,
+                    code,
+                    client_only,
+                    ..
+                }) => {
+                    assert_eq!(pen.as_deref(), Some("dev-lab"));
+                    assert_eq!(code.as_deref(), Some("123-456"));
+                    assert!(client_only);
+                }
+                other => panic!("unexpected: {other:?}"),
+            },
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unified_inbox_readonly_aggregates_msgs_files_and_requests_without_mutating_or_unlocking()
+    {
+        use crate::config::HogmanConfig;
+        use hogman_test_support::pobox_door_mock::{MockState, spawn_mock_registry};
+        use crate::ops::pobox_door::{open_pobox_door, submit_pobox_knock};
+        use crate::ops::{
+            load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
+            store_owner_secret_key, store_pen_gmk,
+        };
+        use crate::registry_client::RegistryClient;
+        use crate::state::{
+            PenClientRecord, PendingEnvelope, open_hot_keychain, open_owner_vault,
+        };
+        use hogman_dag::test_support::{DagFixture, TempStateDir};
+        use hogman_dag::{MemberProfile, derive_pen_transport_key};
+        use hogman_send::signaling::{SEND_SIGNALING_APP, SendSignalMessage};
+
+        let tmp = TempStateDir::new("unified-inbox-ro");
+        let owner_dir = tmp.child("owner");
+        let joiner_dir = tmp.child("joiner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::create_dir_all(&joiner_dir).unwrap();
+
+        let mut store = ClientStore::open(owner_dir.clone()).unwrap();
+        let hot = open_hot_keychain(&owner_dir).unwrap();
+        let vault = open_owner_vault(&owner_dir).unwrap();
+        let seed = load_or_init_master_seed(&hot).unwrap();
+
+        let mut dag = DagFixture::new_pen_with_builder(
+            "inboxpen",
+            true,
+            true,
+            |gid| derive_pen_transport_key(&seed, gid),
+            |dir, _, _, dev_pk| {
+                dir.members.insert(
+                    *dev_pk,
+                    MemberProfile {
+                        handle: "owner".to_owned(),
+                        device_name: "owner-box".to_owned(),
+                        member_id: None,
+                    },
+                );
+            },
+        );
+        let alice = dag.add_device(false);
+        dag.directory.members.insert(
+            alice.pk,
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-\x1b[31mlap".to_owned(),
+                member_id: None,
+            },
+        );
+        let gid = dag.group_id;
+        store_owner_secret_key(&vault, gid, &dag.owner_sk).unwrap();
+        store_owner_kem_keypair(&vault, gid, dag.owner_kem.as_ref().unwrap()).unwrap();
+        store_device_hybrid_kem(&hot, gid, &dag.initial_device_kem).unwrap();
+        store_pen_gmk(&hot, gid, &dag.gmk).unwrap();
+
+        let mock_state = std::sync::Arc::new(std::sync::Mutex::new(MockState {
+            entries: vec![(1, dag.genesis_entry().clone()), (2, alice.entry.clone())],
+            ..Default::default()
+        }));
+        let (reg_url, mock_task) = spawn_mock_registry(std::sync::Arc::clone(&mock_state)).await;
+        let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+
+        let rec = PenClientRecord::new_active(
+            gid,
+            dag.genesis_hash(),
+            "inboxpen".to_owned(),
+            "p.hogpen.network".to_owned(),
+            dag.initial_device_pk,
+            dag.owner_pk,
+            dag.rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            dag.state.head_seq(),
+            dag.state.head_hash(),
+            reg_url.clone(),
+            vec![],
+            Some(dag.directory.clone()),
+        );
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&dag.state).unwrap();
+
+        // Open a JoinPen door and have a joiner knock with ANSI/BiDi in device_name.
+        let opened = open_pobox_door(
+            &mut store,
+            &hot,
+            &vault,
+            "inboxpen",
+            3600,
+            Some(1),
+            false,
+            true,
+        )
+        .await
+        .expect("open door");
+
+        let mut j_store = ClientStore::open(joiner_dir.clone()).unwrap();
+        let j_hot = open_hot_keychain(&joiner_dir).unwrap();
+        let submitted = submit_pobox_knock(
+            &mut j_store,
+            &j_hot,
+            &reg_client,
+            opened.door_key.as_str(),
+            "bob",
+            "bob-laptop",
+            false,
+            true,
+        )
+        .await
+        .expect("submit knock");
+
+        // Seed 1 DM (with ANSI payload), 1 shout, 1 LIVE file offer, and 1 EXPIRED file offer in PoboxEnvelopeStore.
+        let now = unix_now_secs();
+        let live_offer = SendSignalMessage::Offer {
+            v: 1,
+            transfer_id: hex::encode([0x11u8; 16]),
+            kind: "file".to_owned(),
+            root_name: "report.pdf".to_owned(),
+            file_count: 1,
+            empty_dir_count: 0,
+            total_bytes: 2048,
+            chunk_size: hogman_send::SEND_CHUNK_BYTES as u32,
+            manifest_bytes: 128,
+            manifest_blake3: hex::encode([0x55u8; 32]),
+            stream_token: hex::encode([0x22u8; 32]),
+            expires_at_unix: now + 600,
+        };
+        let expired_offer = SendSignalMessage::Offer {
+            v: 1,
+            transfer_id: hex::encode([0x33u8; 16]),
+            kind: "file".to_owned(),
+            root_name: "stale.bin".to_owned(),
+            file_count: 1,
+            empty_dir_count: 0,
+            total_bytes: 512,
+            chunk_size: hogman_send::SEND_CHUNK_BYTES as u32,
+            manifest_bytes: 128,
+            manifest_blake3: hex::encode([0x66u8; 32]),
+            stream_token: hex::encode([0x44u8; 32]),
+            expires_at_unix: now - 120,
+        };
+        let env_store = PoboxEnvelopeStore::for_store(&store, gid);
+        env_store
+            .record_and_store_batch_atomic(
+                &[
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: POBOX_APP_DM.to_owned(),
+                        sender_pk: *alice.pk.as_bytes(),
+                        msg_id: [0x01; 16],
+                        sent_at_unix: now - 30,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: b"hello \x1b[31mworld".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Shout,
+                        app: POBOX_APP_SHOUT.to_owned(),
+                        sender_pk: *alice.pk.as_bytes(),
+                        msg_id: [0x02; 16],
+                        sent_at_unix: now - 20,
+                        shout_seq: Some(1),
+                        pinned: false,
+                        payload: b"team update".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: SEND_SIGNALING_APP.to_owned(),
+                        sender_pk: *alice.pk.as_bytes(),
+                        msg_id: [0x03; 16],
+                        sent_at_unix: now - 10,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: serde_json::to_vec(&live_offer).unwrap(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: SEND_SIGNALING_APP.to_owned(),
+                        sender_pk: *alice.pk.as_bytes(),
+                        msg_id: [0x04; 16],
+                        sent_at_unix: now - 180,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: serde_json::to_vec(&expired_offer).unwrap(),
+                    },
+                ],
+                now,
+                Some(1),
+            )
+            .unwrap();
+        let replay_path = owner_dir.join("pobox").join(gid.to_hex()).join("replay.json");
+        let replay_before = std::fs::read(&replay_path).ok();
+        let send_envs_before = env_store
+            .list_filtered(Some(EnvelopeLane::Direct), Some(SEND_SIGNALING_APP), None, None)
+            .unwrap()
+            .len();
+        assert_eq!(send_envs_before, 2);
+
+        let ctx = CliContext {
+            state_dir: owner_dir.clone(),
+            using_default_state_dir: false,
+            json: false,
+            verbose: false,
+            allow_insecure_http: true,
+            password_file: None,
+            config: HogmanConfig::default(),
+        };
+
+        // 1. Bare unified read-only inbox (unsealed vault) collects messages + files + pending
+        //    door requests WITHOUT deleting the expired file offer blob or touching replay.json!
+        let (report, dir) = collect_unified_inbox_readonly(
+            &ctx,
+            Some("inboxpen"),
+            true,
+            true,
+            true,
+            None,
+            now,
+        )
+        .await
+        .expect("read-only unified inbox must succeed");
+
+        assert!(
+            report.warnings.is_empty(),
+            "unexpected inbox warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(report.pen, "inboxpen");
+        assert_eq!(report.messages.len(), 4); // raw envelopes list preserved
+        assert_eq!(report.files.offers.len(), 1);
+        assert!(!report.requests.vault_locked);
+        assert!(!report.requests.is_empty());
+        assert_eq!(report.requests.join_requests.len(), 1);
+        assert_eq!(report.requests.join_requests[0].sas, submitted.sas);
+
+        // Strictly read-only disk assertions!
+        let send_envs_after = env_store
+            .list_filtered(Some(EnvelopeLane::Direct), Some(SEND_SIGNALING_APP), None, None)
+            .unwrap()
+            .len();
+        assert_eq!(
+            send_envs_after, 2,
+            "read-only inbox must NOT delete expired hogman.send offer blobs"
+        );
+        assert_eq!(
+            std::fs::read(&replay_path).ok(),
+            replay_before,
+            "read-only inbox must NOT mutate replay.json"
+        );
+
+        // JSON schema preserves `"pen"` & `"messages"` and adds `"files"` & `"requests"` with zero secrets!
+        let json_str = serde_json::to_string_pretty(&report).unwrap();
+        let json_val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(json_val["pen"], "inboxpen");
+        assert!(json_val["messages"].is_array());
+        assert_eq!(json_val["files"]["offers"].as_array().unwrap().len(), 1);
+        assert_eq!(json_val["requests"]["vault_locked"], false);
+        assert_eq!(json_val["requests"]["join_requests"].as_array().unwrap().len(), 1);
+        assert!(!json_str.contains("hgd1."), "door key must never appear in inbox JSON");
+        assert!(!json_str.contains(opened.door_key.as_str()));
+
+        // Human display renders all 3 sections cleanly, sanitizes ANSI/BiDi, and shows hints!
+        let display = format_unified_inbox_display(&report, dir.as_ref(), true, true, true);
+        assert!(display.contains("Messages:"), "display:\n{display}");
+        assert!(display.contains("Files:"), "display:\n{display}");
+        assert!(display.contains("hogman inbox receive"), "display:\n{display}");
+        assert!(display.contains("Requests:"), "display:\n{display}");
+        assert!(display.contains("hogman inbox approve"), "display:\n{display}");
+        assert!(display.contains(&submitted.sas), "display:\n{display}");
+        assert!(!display.contains('\x1b'), "ANSI escape leaked into inbox display:\n{display}");
+        assert!(!display.contains('\u{202e}'), "BiDi override leaked into inbox display:\n{display}");
+
+        // 2. Now seal the owner vault with a password so it is LOCKED on disk!
+        //    Read-only `hogman inbox` MUST report `vault_locked = true` cleanly WITHOUT prompting
+        //    or unlocking HGO1, while still rendering messages and files!
+        crate::cli::key::lock_pens_with_password(
+            &mut store,
+            &vault,
+            &[gid],
+            Some("test-pass-123456!"),
+        )
+        .unwrap();
+        let (locked_report, locked_dir) = collect_unified_inbox_readonly(
+            &ctx,
+            Some("inboxpen"),
+            true,
+            true,
+            true,
+            None,
+            now,
+        )
+        .await
+        .expect("read-only unified inbox must succeed on locked HGO1 vault without prompting");
+        assert!(
+            locked_report.requests.vault_locked,
+            "locked HGO1 vault must be reported without prompting"
+        );
+        assert_eq!(locked_report.files.offers.len(), 1);
+        let locked_display =
+            format_unified_inbox_display(&locked_report, locked_dir.as_ref(), true, true, true);
+        assert!(
+            locked_display.contains("vault locked") || locked_display.contains("locked"),
+            "locked vault notice must appear in inbox display:\n{locked_display}"
+        );
+
+        // Filtered `--file` only renders Files (omits Messages and Requests).
+        let (file_only, _) = collect_unified_inbox_readonly(
+            &ctx,
+            Some("inboxpen"),
+            false,
+            true,
+            false,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(file_only.messages.is_empty());
+        assert_eq!(file_only.files.offers.len(), 1);
+        assert!(file_only.requests.join_requests.is_empty());
+        let file_display = format_unified_inbox_display(&file_only, dir.as_ref(), false, true, false);
+        assert!(file_display.contains("Files:") && !file_display.contains("Messages:") && !file_display.contains("Requests:"));
+
+        mock_task.abort();
     }
 
     #[test]

@@ -18,7 +18,6 @@ pub mod pobox;
 mod proxy_url;
 pub(crate) mod runtime;
 pub mod send;
-mod server;
 mod service;
 pub(crate) mod share;
 mod status;
@@ -33,7 +32,6 @@ pub(crate) mod ops_cli_tests;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -54,10 +52,9 @@ pub use admission::{
 };
 pub use args::{
     ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, ConnectArgs,
-    ConnectCommand, ExportArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
-    ListenArgs, ListenCommand, MemberCommand, MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs,
-    ReceiveCommand, RecoverArgs, SendArgs, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
-    StreamArgs, StreamCommand,
+    ConnectCommand, DevCommand, InboxArgs, InboxCommand, InitArgs, KnockArgs, ListenArgs,
+    ListenCommand, MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs,
+    SendArgs, ServiceCommand, ShareArgs, ShareCommand, StreamArgs, StreamCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -69,7 +66,6 @@ pub use pen::{
     resolve_init_prompts_with_proposal_io,
 };
 pub use runtime::run_native_host_multicall;
-pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use status::{
     DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, ShareStatusView,
@@ -198,12 +194,12 @@ fn registry_error_hint(err: &anyhow::Error) -> Option<&'static str> {
                 status: 401 | 403, ..
             } => {
                 return Some(
-                    "Check that your system clock is accurate and run `hogman sync` (this device may have been revoked or lack permission for this action).",
+                    "Check that your system clock is accurate and run `hogman status --sync` (this device may have been revoked or lack permission for this action).",
                 );
             }
             crate::registry_client::RegistryClientError::HttpStatus { status: 404, .. } => {
                 return Some(
-                    "Run `hogman pen list` to verify the pen name, or run `hogman sync` if the pen or resource changed recently.",
+                    "Run `hogman pen list` to verify the pen name, or run `hogman status --sync` if the pen or resource changed recently.",
                 );
             }
             crate::registry_client::RegistryClientError::HttpStatus { status: 429, .. } => {
@@ -245,51 +241,6 @@ fn format_error_block(
         }
     }
     rendered
-}
-
-/// Strictly internal subcommands kept hidden even in `hogman help --all`.
-const STRICTLY_INTERNAL_SUBCOMMANDS: &[&str] = &["native-host", "issue-grant"];
-
-/// Returns `true` when raw argv invokes `hogman [global flags...] help --all` (or `help -a`).
-pub fn is_help_all_invocation(raw_args: &[OsString]) -> bool {
-    let mut i = 1usize; // skip argv[0]
-    while i < raw_args.len() {
-        let Some(arg) = raw_args[i].to_str() else {
-            return false;
-        };
-        if matches!(arg, "--json" | "--verbose" | "--allow-insecure-http") {
-            i += 1;
-            continue;
-        }
-        if matches!(arg, "--state-dir" | "--password-file") {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--state-dir=") || arg.starts_with("--password-file=") {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    let rest: Vec<Option<&str>> = raw_args[i..].iter().map(|s| s.to_str()).collect();
-    matches!(
-        rest.as_slice(),
-        [Some("help"), Some("--all")] | [Some("help"), Some("-a")]
-    )
-}
-
-/// Renders full top-level help showing all user-facing commands (everyday + hidden admin,
-/// recovery, and scripting commands; keeps strictly internal `native-host` and `issue-grant` hidden).
-pub fn render_all_commands_help() -> String {
-    use clap::CommandFactory;
-    let mut cmd = Cli::command().mut_subcommands(|sub| {
-        if STRICTLY_INTERNAL_SUBCOMMANDS.contains(&sub.get_name()) {
-            sub
-        } else {
-            sub.hide(false)
-        }
-    });
-    cmd.render_help().to_string()
 }
 
 /// Executes a parsed [`Cli`] invocation.
@@ -371,13 +322,29 @@ fn dispatch_cli_command(
             verify,
             own_device,
             show,
+            close,
             one,
             client_only,
             ttl,
             max_drops,
+            door_id,
+            all,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
-            if show {
+            if close {
+                knock::run_pobox_close_with_password_file(
+                    &ctx.state_dir,
+                    ctx.allow_insecure_http,
+                    ctx.json,
+                    pen.as_deref(),
+                    all,
+                    door_id.as_deref(),
+                    ctx.password_file.as_deref(),
+                    &mut io,
+                )
+                .await
+                .map(|_| ())
+            } else if show {
                 knock::run_pobox_open_show(
                     &ctx.state_dir,
                     ctx.allow_insecure_http,
@@ -465,52 +432,18 @@ fn dispatch_cli_command(
             }
             Ok(())
         }),
-        Commands::Close {
+        Commands::Status {
             pen,
-            all,
-            door_id_flag,
-            door_id_pos,
+            sync,
+            group_id,
+            registry,
+            save_registry,
         } => Box::pin(async move {
-            let mut io = knock::StdApproveIo;
-            knock::run_pobox_close_with_password_file(
-                &ctx.state_dir,
-                ctx.allow_insecure_http,
-                ctx.json,
-                pen.as_deref(),
-                all,
-                door_id_flag.as_deref().or(door_id_pos.as_deref()),
-                ctx.password_file.as_deref(),
-                &mut io,
-            )
-            .await
-            .map(|_| ())
-        }),
-        Commands::Status { pen } => Box::pin(async move { status::run_status(&ctx, &default_sock, pen) }),
-        Commands::Events { pen } => {
-            Box::pin(async move { events::run_events(&ctx, pen).await })
-        }
-        Commands::ProxyUrl { pen, all } => {
-            Box::pin(async move { proxy_url::run_proxy_url(&ctx, &default_sock, pen, all).await })
-        }
-        Commands::Server { action } => Box::pin(async move { server::run_server(&ctx, action).await }),
-        Commands::Approve {
-            pen,
-            door_id,
-            client_only,
-        } => Box::pin(async move {
-            let mut io = knock::StdApproveIo;
-            knock::run_pobox_approve_with_password_file(
-                &ctx.state_dir,
-                ctx.allow_insecure_http,
-                ctx.json,
-                pen.as_deref(),
-                door_id.as_deref(),
-                client_only,
-                ctx.password_file.as_deref(),
-                &mut io,
-            )
-            .await
-            .map(|_| ())
+            if sync {
+                sync::run_sync(&ctx, group_id, pen, registry, save_registry).await
+            } else {
+                status::run_status(&ctx, &default_sock, pen)
+            }
         }),
         Commands::Msg(args) => Box::pin(async move {
             let a = *args;
@@ -520,6 +453,8 @@ fn dispatch_cli_command(
                     args: a.args,
                     pen: a.pen,
                     peer: a.peer,
+                    all: a.all,
+                    pin: a.pin,
                     app: a.app,
                     stdin: a.stdin,
                     file: a.file,
@@ -527,12 +462,6 @@ fn dispatch_cli_command(
             )
             .await
         }),
-        Commands::Shout {
-            text,
-            pen,
-            pin,
-            app,
-        } => Box::pin(async move { pobox::run_shout(&ctx, pen, pin, app, text).await }),
         Commands::Inbox(args) => Box::pin(async move {
             match args.action {
                 None if args.watch => {
@@ -551,7 +480,42 @@ fn dispatch_cli_command(
                 None if args.shouts => {
                     pobox::run_inbox_shouts(&ctx, args.pen, args.app, args.since).await
                 }
-                None => pobox::run_inbox(&ctx, args.pen, args.app, args.reset_clock_guard).await,
+                None => {
+                    pobox::run_inbox(
+                        &ctx,
+                        pobox::InboxCommandArgs {
+                            pen: args.pen,
+                            app: args.app,
+                            filter_msg: args.msg,
+                            filter_file: args.file,
+                            filter_request: args.request,
+                            reset_clock_guard: args.reset_clock_guard,
+                        },
+                    )
+                    .await
+                }
+                Some(InboxCommand::Receive(recv_args)) => send::run_receive(&ctx, recv_args).await,
+                Some(InboxCommand::Approve {
+                    pen,
+                    door_id,
+                    client_only,
+                    code,
+                }) => {
+                    let mut io = knock::StdApproveIo;
+                    knock::run_pobox_approve_with_password_file(
+                        &ctx.state_dir,
+                        ctx.allow_insecure_http,
+                        ctx.json,
+                        pen.as_deref(),
+                        door_id.as_deref(),
+                        client_only,
+                        code.as_deref(),
+                        ctx.password_file.as_deref(),
+                        &mut io,
+                    )
+                    .await
+                    .map(|_| ())
+                }
                 Some(InboxCommand::Read {
                     sender,
                     msg_id,
@@ -566,14 +530,6 @@ fn dispatch_cli_command(
                 }) => pobox::run_inbox_delete(&ctx, pen, sender, msg_id).await,
             }
         }),
-        Commands::Sync {
-            group_id,
-            pen,
-            registry,
-            save_registry,
-        } => Box::pin(async move { sync::run_sync(&ctx, group_id, pen, registry, save_registry).await }),
-        Commands::Grant { action } => Box::pin(async move { grant::run_grant(&ctx, action).await }),
-        Commands::Key { action } => Box::pin(async move { key::run_key(&ctx, action).await }),
         Commands::IssueGrant {
             pen,
             server,
@@ -588,46 +544,28 @@ fn dispatch_cli_command(
             device,
             yes,
         } => Box::pin(async move { kick::run_kick(&ctx, pen, target, device, yes).await }),
-        Commands::Member { action } => Box::pin(async move { pen::run_member(&ctx, action).await }),
         Commands::Pen { action } => Box::pin(async move { pen::run_pen(&ctx, action).await }),
-        Commands::Leave { pen, yes, offline } => {
-            Box::pin(async move { pen::run_leave(&ctx, pen, yes, offline).await })
-        }
         Commands::Share(args) => Box::pin(async move { share::run_share(&ctx, args).await }),
-        Commands::Unshare { name, pen, offline } => {
-            Box::pin(async move { share::run_unshare(&ctx, name, pen, offline).await })
-        }
         Commands::Listen(args) => Box::pin(async move { stream::run_listen(&ctx, args).await }),
         Commands::Connect(args) => Box::pin(async move { stream::run_connect(&ctx, args).await }),
-        Commands::Stream(args) => Box::pin(async move { stream::run_stream(&ctx, args).await }),
-        Commands::Recover(args) => Box::pin(async move {
-            let a = *args;
-            let _ = a.revoke_all_others;
-            pen::run_recover(
-                &ctx,
-                pen::RecoverCliOptions {
-                    pen: a.pen,
-                    keep_devices: a.keep_devices,
-                    revoke: a.revoke,
-                    keep_all_others: a.keep_all_others,
-                    dry_run: a.dry_run,
-                    yes: a.yes,
-                    authority_log: a.authority_log,
-                    offline: a.offline,
-                    lock: a.lock,
-                    no_lock: a.no_lock,
-                    clear_retired_handles: a.clear_retired_handles,
-                },
-            )
-            .await
-        }),
         Commands::Doctor {
             relays,
             proxy,
+            fix,
             socket,
             reset_state,
         } => Box::pin(async move {
-            runtime::run_doctor_cmd(&ctx, default_sock, relays, proxy, socket, reset_state).await
+            runtime::run_doctor_cmd(&ctx, default_sock, relays, proxy, socket, fix, reset_state)
+                .await
+        }),
+        Commands::Dev { action } => Box::pin(async move {
+            match action {
+                DevCommand::ProxyUrl { pen, all } => {
+                    proxy_url::run_proxy_url(&ctx, &default_sock, pen, all).await
+                }
+                DevCommand::Events { pen } => events::run_events(&ctx, pen).await,
+                DevCommand::Stream(args) => stream::run_stream(&ctx, args).await,
+            }
         }),
         Commands::NativeHost(args) => Box::pin(async move {
             let a = *args;
@@ -675,9 +613,7 @@ fn dispatch_cli_command(
             Box::pin(async move { runtime::run_daemon(&ctx, default_sock, socket).await })
         }
         Commands::Apply(args) => Box::pin(async move { manifest::run_apply(&ctx, args).await }),
-        Commands::Export(args) => Box::pin(async move { manifest::run_export(&ctx, args) }),
         Commands::Send(args) => Box::pin(async move { send::run_send(&ctx, args).await }),
-        Commands::Receive(args) => Box::pin(async move { send::run_receive(&ctx, args).await }),
         Commands::Vt100 { pen, refresh_secs } => Box::pin(async move {
             if ctx.json {
                 bail!(

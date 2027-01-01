@@ -355,7 +355,7 @@ fn check_browser_native_messaging(
                     status: CheckStatus::Warn,
                     detail: notes.join("; "),
                     remediation: Some(
-                        "Run `hogman browser-setup` to register `network.hogman.browser.json`."
+                        "Run `hogman doctor --fix` to register `network.hogman.browser.json`."
                             .to_string(),
                     ),
                 });
@@ -365,7 +365,7 @@ fn check_browser_native_messaging(
             name: "browser_native_messaging".to_string(),
             status: CheckStatus::Warn,
             detail: format!("could not inspect browser Native Messaging setup: {err}"),
-            remediation: Some("Run `hogman browser-setup --status` to inspect.".to_string()),
+            remediation: Some("Run `hogman doctor --fix` to repair.".to_string()),
         }),
     }
 }

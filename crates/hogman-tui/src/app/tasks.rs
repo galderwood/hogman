@@ -637,7 +637,7 @@ pub(crate) fn apply_bg_task_result(
                         state.push_log(
                             LogLevel::Ok,
                             format!(
-                                "Approved own device '{d}' for '@{h}' in pen '{p}' (seq={entry_seq}). To host on that device: hogman server enable {h} {d}"
+                                "Approved own device '{d}' for '@{h}' in pen '{p}' (seq={entry_seq})."
                             ),
                         );
                         state.set_toast(LogLevel::Ok, format!("Approved own device @{h} / {d}"), now);

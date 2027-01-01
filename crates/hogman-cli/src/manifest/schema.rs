@@ -25,7 +25,7 @@ pub const ABSOLUTE_PATH_ERROR_MSG: &str =
 
 /// Exact actionable error message emitted when `hogman.toml` carries a UTF-16 BOM
 /// (`@shepherd` `#6203`).
-pub const UTF16_BOM_ERROR_MSG: &str = "hogman.toml appears to be UTF-16 encoded (common when redirecting with '>' in Windows PowerShell). Re-export with 'hogman export -o hogman.toml' or save the file as UTF-8.";
+pub const UTF16_BOM_ERROR_MSG: &str = "hogman.toml appears to be UTF-16 encoded (common when redirecting with '>' in Windows PowerShell). Save the file as UTF-8 and retry.";
 
 fn is_false(v: &bool) -> bool {
     !*v

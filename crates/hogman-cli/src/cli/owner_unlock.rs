@@ -86,7 +86,7 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
     let safe_slug = sanitize_cli_display(pen_slug);
     if info.leftover_plaintext_with_sealed_vault && !crate::tui::is_tui_active() {
         eprintln!(
-            "Warning: leftover unencrypted plaintext owner key file(s) exist alongside the sealed vault for pen '{safe_slug}'. Run 'hogman key lock --pen {safe_slug}' to wipe them."
+            "Warning: leftover unencrypted plaintext owner key file(s) exist alongside the sealed vault for pen '{safe_slug}'. Run 'hogman pen lock --pen {safe_slug}' to wipe them."
         );
     }
 

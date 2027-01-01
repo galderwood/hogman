@@ -565,7 +565,7 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         let gmk_label = if out.gmk_restored {
             "GMK restored"
         } else {
-            "run `hogman sync` to restore GMK"
+            "run `hogman status --sync` to restore GMK"
         };
         io.write_output(&format!(
             "Cancelled pending deletion for pen '{slug}' (cancel_seq={}, via {auth_mode}, {sync_label}; {gmk_label}).\n",

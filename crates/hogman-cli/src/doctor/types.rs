@@ -143,7 +143,7 @@ impl DoctorReport {
             out.push_str(&format!(
                 "{}\n",
                 style::dim(
-                    "Maintenance commands: `hogman sync`, `hogman browser-setup`, `hogman service status`, `hogman grant renew` (`hogman help --all` for all commands).",
+                    "Maintenance commands: `hogman status --sync`, `hogman doctor --fix`, `hogman service status`, `hogman pen renew`.",
                     use_color,
                 )
             ));

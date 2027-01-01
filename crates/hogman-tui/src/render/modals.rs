@@ -988,13 +988,7 @@ fn render_open_door_live_band(
             theme.ok(),
         ))
     });
-    if is_owner_own_device {
-        lines.push(Line::from(vec![
-            Span::styled("To host on that box: ", theme.dim()),
-            Span::styled("hogman server enable <handle> <device-name>", theme.bright()),
-            Span::styled(" (after approval)", theme.dim()),
-        ]));
-    }
+    let _ = is_owner_own_device;
     lines.push(Line::from(vec![
         Span::styled("[y]", theme.bright()),
         Span::styled(" Copy key   ", theme.base()),

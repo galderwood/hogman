@@ -168,7 +168,14 @@ async fn enroll_member(
 ) {
     run_hogman_json(
         owner_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", slug],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            slug,
+        ],
         None,
     )
     .await;
@@ -185,7 +192,14 @@ async fn enroll_member(
     .await;
     run_hogman_json(
         member_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", slug],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            slug,
+        ],
         None,
     )
     .await;
@@ -462,7 +476,7 @@ async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
     // Member sync transitions into PendingDelete and wipes GMK.
     let (sync_ok, sync_out, sync_err) = run_hogman(
         &member_dir,
-        &["--allow-insecure-http", "sync", "--pen", "alpha"],
+        &["--allow-insecure-http", "status", "--sync", "--pen", "alpha"],
         None,
     )
     .await;
@@ -550,7 +564,14 @@ async fn d100_pen_cancel_delete_owner_key_and_recovery_phrase() {
     // Member re-syncs and unwraps GMK cleanly.
     let member_sync = run_hogman_json(
         &member_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "bravo"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            "bravo",
+        ],
         None,
     )
     .await;
@@ -646,7 +667,14 @@ async fn d100_pen_cancel_delete_owner_key_and_recovery_phrase() {
 
     let member_sync = run_hogman_json(
         &member_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "bravo"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            "bravo",
+        ],
         None,
     )
     .await;
@@ -1086,7 +1114,7 @@ async fn d100_oob_cancel_delete_does_not_wedge_local_sync() {
     .await
     .expect_err("stale cancel-delete after OOB cancel must bail");
     assert!(
-        err.to_string().contains("hogman sync"),
+        err.to_string().contains("hogman status --sync"),
         "expected sync guidance in error: {err}"
     );
     {
@@ -1105,7 +1133,14 @@ async fn d100_oob_cancel_delete_does_not_wedge_local_sync() {
     // `hogman sync` on owner-a must transition cleanly back to Active and restore GMK.
     let sync_json = run_hogman_json(
         &owner_a,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "delta"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            "delta",
+        ],
         None,
     )
     .await;
@@ -1658,10 +1693,17 @@ async fn d100_self_revoke_surfaces_gmk_rotation_notice_for_owner_and_clears_afte
     )
     .await;
 
-    // Bob leaves via `hogman leave` (SelfRevokeDevice does not rotate GMK).
+    // Bob leaves via `hogman pen leave` (SelfRevokeDevice does not rotate GMK).
     let bob_leave = run_hogman_json(
         &bob_dir,
-        &["--allow-insecure-http", "--json", "leave", "sgmk-pen", "-y"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "pen",
+            "leave",
+            "sgmk-pen",
+            "-y",
+        ],
         None,
     )
     .await;
@@ -1673,7 +1715,8 @@ async fn d100_self_revoke_surfaces_gmk_rotation_notice_for_owner_and_clears_afte
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "sgmk-pen",
         ],
@@ -1684,7 +1727,13 @@ async fn d100_self_revoke_surfaces_gmk_rotation_notice_for_owner_and_clears_afte
 
     let (ok_sync, sync_stdout, sync_stderr) = run_hogman(
         &owner_dir,
-        &["--allow-insecure-http", "sync", "--pen", "sgmk-pen"],
+        &[
+            "--allow-insecure-http",
+            "status",
+            "--sync",
+            "--pen",
+            "sgmk-pen",
+        ],
         None,
     )
     .await;
@@ -1715,7 +1764,8 @@ async fn d100_self_revoke_surfaces_gmk_rotation_notice_for_owner_and_clears_afte
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "sgmk-pen",
         ],

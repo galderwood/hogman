@@ -329,7 +329,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                         combined.join("; ")
                     ),
                     remediation: Some(
-                        "Run `hogman sync` to re-fetch verified logs, or `hogman doctor --reset-state` to back up and reset broken local state."
+                        "Run `hogman status --sync` to re-fetch verified logs, or `hogman doctor --reset-state` to back up and reset broken local state."
                             .to_string(),
                     ),
                 });
@@ -341,7 +341,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                     status: CheckStatus::Warn,
                     detail: format!("attention required: {}", combined.join("; ")),
                     remediation: Some(
-                        "Run `hogman sync` to refresh missing logs, `hogman recover` with your 24-word phrase after Owner rotation, or remove old revoked pens explicitly."
+                        "Run `hogman status --sync` to refresh missing logs, `hogman pen recover` with your 24-word phrase after Owner rotation, or remove old revoked pens explicitly."
                             .to_string(),
                     ),
                 });
@@ -370,7 +370,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                     status: CheckStatus::Fail,
                     detail,
                     remediation: Some(
-                        "Host CertGrants are not renewed automatically, and this owner vault is password-sealed. Run `hogman grant renew --pen <slug>` interactively to unlock the vault and renew before expiry."
+                        "Host CertGrants are not renewed automatically, and this owner vault is password-sealed. Run `hogman pen renew --pen <slug>` interactively to unlock the vault and renew before expiry."
                             .to_string(),
                     ),
                 });
@@ -403,7 +403,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                         expiring_warnings.join("; ")
                     ),
                     remediation: Some(
-                        "Host CertGrants are not renewed automatically. Run `hogman grant renew` on the owner device before expiry."
+                        "Host CertGrants are not renewed automatically. Run `hogman pen renew` on the owner device before expiry."
                             .to_string(),
                     ),
                 });
@@ -536,7 +536,7 @@ fn check_staged_recovery_keys(
                 staged_notes.join("; ")
             ),
             remediation: Some(
-                "Run `hogman sync` to reconcile or complete the pending owner rotation / key commitment."
+                "Run `hogman status --sync` to reconcile or complete the pending owner rotation / key commitment."
                     .to_string(),
             ),
         });
@@ -606,7 +606,7 @@ fn check_owner_key_custody(
                 tamper_or_corrupt.join("; ")
             ),
             remediation: Some(
-                "Investigate local tampering/corruption in `<state_dir>/keys/`. Restore your sealed `owner-vault-*.key` or run `hogman recover --pen <slug>` with your 24-word recovery phrase."
+                "Investigate local tampering/corruption in `<state_dir>/keys/`. Restore your sealed `owner-vault-*.key` or run `hogman pen recover --pen <slug>` with your 24-word recovery phrase."
                     .to_string(),
             ),
         });
@@ -619,7 +619,7 @@ fn check_owner_key_custody(
                 leftover_plaintext.join(", ")
             ),
             remediation: Some(
-                "Run `hogman key lock --all` (or `hogman key lock --pen <slug>`) to zero-wipe the leftover plaintext owner key files."
+                "Run `hogman pen lock --all` (or `hogman pen lock --pen <slug>`) to zero-wipe the leftover plaintext owner key files."
                     .to_string(),
             ),
         });
@@ -642,7 +642,7 @@ fn check_owner_key_custody(
             name: "owner_key_custody".to_string(),
             status: CheckStatus::Pass,
             detail: format!(
-                "{sealed_part}{plaintext_count} owned pen(s) using local 0600 plaintext owner key file(s) (optional: run `hogman key lock` to protect with a local owner password)"
+                "{sealed_part}{plaintext_count} owned pen(s) using local 0600 plaintext owner key file(s) (optional: run `hogman pen lock` to protect with a local owner password)"
             ),
             remediation: None,
         });
@@ -755,7 +755,7 @@ fn check_hot_key_backend(state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
                     pending_migration.join(", ")
                 ),
                 remediation: Some(
-                    "Start `hogman daemon` or run a writable `hogman` command (such as `hogman sync`) to migrate these hot keys automatically to Windows DPAPI (`HGDP1`). Note: in-place conversion does not remove older plaintext copies from backups, File History, VSS shadow copies, or freed NTFS clusters; for full cryptographic rotation, run `hogman leave` and re-enroll this device (fresh device keys) and `hogman kick` from the pen owner (rotates GMK)."
+                    "Start the daemon or run a writable `hogman` command (such as `hogman status --sync`) to migrate these hot keys automatically to Windows DPAPI (`HGDP1`). Note: in-place conversion does not remove older plaintext copies from backups, File History, VSS shadow copies, or freed NTFS clusters; for full cryptographic rotation, run `hogman pen leave` and re-enroll this device (fresh device keys) and `hogman kick` from the pen owner (rotates GMK)."
                         .to_string(),
                 ),
             });
@@ -853,7 +853,7 @@ fn check_layer1_identity_and_share_conflicts(
             status: CheckStatus::Warn,
             detail,
             remediation: Some(
-                "Audit handle-keyed app accounts, then run `hogman recover --pen <slug> --clear-retired-handles` on the owner device."
+                "Audit handle-keyed app accounts, then run `hogman pen recover --pen <slug> --clear-retired-handles` on the owner device."
                     .to_string(),
             ),
         });

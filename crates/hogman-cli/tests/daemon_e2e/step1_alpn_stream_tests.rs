@@ -101,7 +101,14 @@ async fn init_pen(
 async fn sync_pens(dirs: &[&Path], pen: &str) {
     for d in dirs {
         let _ = cli(d)
-            .run_json(&["--allow-insecure-http", "--json", "sync", "--pen", pen])
+            .run_json(&[
+                "--allow-insecure-http",
+                "--json",
+                "status",
+                "--sync",
+                "--pen",
+                pen,
+            ])
             .await;
     }
 }
@@ -796,18 +803,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         &host_dir, &srv_dir, "devlab", &reg_url, "charlie", "srv", true, true,
     )
     .await;
-    let _ = cli(&host_dir)
-        .run_json(&[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            "disable",
-            "charlie",
-            "srv",
-            "--pen",
-            "devlab",
-        ])
-        .await;
+    let _ = common::server_toggle_for_e2e(&host_dir, "devlab", false, "charlie", Some("srv")).await;
     cli_daemon.trigger_sync("devlab").await.unwrap();
 
     let demoted_err =
@@ -1839,11 +1835,11 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
     assert!(!non_host.success(), "non-host listen must fail closed");
     assert!(
         non_host.stderr.contains("is_host=true")
-            && non_host.stderr.contains("only the pen owner can enable hosting")
             && non_host.stderr.contains("@alice")
             && non_host
                 .stderr
-                .contains("hogman server enable bob worker --pen dxlab"),
+                .contains("re-enroll this device without `--client-only`")
+            && !non_host.stderr.contains("hogman server enable"),
         "expected crystal-clear non-owner listen error:\n{}",
         non_host.stderr
     );
@@ -2286,18 +2282,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     let mut held_before_disable = UnixStream::connect(&uds_dial_path).await.unwrap();
     assert_echo(&mut held_before_disable, b"PRE-DIS").await;
 
-    let dis_out = cli(&host_dir)
-        .run(&[
-            "--allow-insecure-http",
-            "server",
-            "disable",
-            "alice",
-            "srv",
-            "--pen",
-            "perslab",
-        ])
-        .await;
-    assert!(dis_out.success(), "server disable failed:\n{}\n{}", dis_out.stdout, dis_out.stderr);
+    let _ = common::server_toggle_for_e2e(&host_dir, "perslab", false, "alice", Some("srv")).await;
     assert!(
         !streams_path.exists(),
         "RT-7: hogman server disable on this host MUST remove local streams.json"
@@ -2352,18 +2337,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
 
     // 9. Re-enable hosting on Host -> `streams.json` was NOT revived, and Bob's connects wake
     //    automatically from `"denied"` -> `"idle"` once `is_host_active` returns!
-    let en_out = cli(&host_dir)
-        .run(&[
-            "--allow-insecure-http",
-            "server",
-            "enable",
-            "alice",
-            "srv",
-            "--pen",
-            "perslab",
-        ])
-        .await;
-    assert!(en_out.success(), "server enable failed:\n{}\n{}", en_out.stdout, en_out.stderr);
+    let _ = common::server_toggle_for_e2e(&host_dir, "perslab", true, "alice", Some("srv")).await;
     assert!(!streams_path.exists(), "re-enabling server must not revive cleared streams.json");
 
     bob_daemon.trigger_sync("perslab").await.expect("bob sync");
@@ -2385,18 +2359,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
 
     // 10. Test `peer_revoked` by enrolling Carol as a server, persisting a connect to Carol, then
     //     kicking Carol (`hogman kick`) -> Bob's connect to Carol transitions to `denied` (`peer_revoked`)!
-    let en_carol = cli(&host_dir)
-        .run(&[
-            "--allow-insecure-http",
-            "server",
-            "enable",
-            "carol",
-            "other",
-            "--pen",
-            "perslab",
-        ])
-        .await;
-    assert!(en_carol.success(), "enable carol server failed: {}", en_carol.stderr);
+    let _ = common::server_toggle_for_e2e(&host_dir, "perslab", true, "carol", Some("other")).await;
     bob_daemon.trigger_sync("perslab").await.expect("bob sync");
 
     let carol_dial_addr = pick_free_persistent_tcp_port();

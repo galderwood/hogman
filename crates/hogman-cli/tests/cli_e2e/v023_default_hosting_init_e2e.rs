@@ -186,8 +186,9 @@ async fn b3_init_still_prints_recovery_phrase_when_seq2_append_returns_500() {
         out.stdout
     );
     assert!(
-        out.stderr.contains("hogman server enable"),
-        "expected stderr warning instructing user to run `hogman server enable`:\n{}",
+        out.stderr.contains("hogman status --sync")
+            && !out.stderr.contains("hogman server enable"),
+        "expected stderr warning instructing user to run `hogman status --sync` (without removed server enable):\n{}",
         out.stderr
     );
 
@@ -358,19 +359,26 @@ async fn n7_and_s10_subprocess_ignores_ambient_proxy_env_doctor_warns_and_json_w
         .with_env("https_proxy", &trap_proxy_url)
         .with_env("all_proxy", &trap_proxy_url);
 
-    // 3. `hogman sync` with ambient proxy env vars MUST make ZERO connections to trap!
+    // 3. `hogman status --sync` with ambient proxy env vars MUST make ZERO connections to trap!
     let sync_out = with_trap_env
-        .run(&["--allow-insecure-http", "--json", "sync", "--pen", "proxypen"])
+        .run(&[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            "proxypen",
+        ])
         .await;
     assert!(
         sync_out.success(),
-        "hogman sync must bypass ambient proxy env vars; stderr:\n{}",
+        "hogman status --sync must bypass ambient proxy env vars; stderr:\n{}",
         sync_out.stderr
     );
     assert_eq!(
         trap_hits.load(Ordering::SeqCst),
         0,
-        "N7: hogman sync subprocess MUST make ZERO connections to ambient proxy trap"
+        "N7: hogman status --sync subprocess MUST make ZERO connections to ambient proxy trap"
     );
 
     // 4. `hogman doctor --json` with ambient proxy env vars MUST bypass trap, emit

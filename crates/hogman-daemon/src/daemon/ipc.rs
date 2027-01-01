@@ -756,7 +756,7 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         PenLifecycleStatus::Active => {}
         PenLifecycleStatus::Quarantined { .. } => {
             bail!(
-                "pen '{}' is quarantined; run `hogman recover --pen {}` before connecting",
+                "pen '{}' is quarantined; run `hogman pen recover --pen {}` before connecting",
                 rec.pen_slug,
                 rec.pen_slug
             );
@@ -770,7 +770,7 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         }
         PenLifecycleStatus::Frozen { .. } => {
             bail!(
-                "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+                "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
                 rec.pen_slug,
                 rec.pen_slug
             );
@@ -780,14 +780,14 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no local pen state found for '{}'; run `hogman sync --pen {}` first",
+                "no local pen state found for '{}'; run `hogman status --sync --pen {}` first",
                 rec.pen_slug,
                 rec.pen_slug
             )
         })?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -2037,7 +2037,7 @@ async fn handle_stream_listen(
             let (rec, state) = verify_active_pen_authority_by_group_id(&mut store, &gid)?;
             if !state.is_host_active(&rec.device_pubkey) {
                 bail!(
-                    "this device is not an active server (is_host=true) in pen '{}'; `hogman listen` requires `is_host=true` on this device, and only the pen owner can enable hosting with `hogman server enable`",
+                    "this device is not an active server (is_host=true) in pen '{}'; `hogman listen` requires `is_host=true` on this device",
                     rec.pen_slug
                 );
             }

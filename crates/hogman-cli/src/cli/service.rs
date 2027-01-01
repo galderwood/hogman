@@ -7,7 +7,10 @@ use std::path::Path;
 use anyhow::bail;
 use serde::Serialize;
 
-use crate::browser_setup::{BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup};
+use crate::browser_setup::{
+    BrowserSetupEnv, BrowserSetupInstallRequest, BrowserSetupUninstallOutcome,
+    install_browser_setup, uninstall_browser_setup,
+};
 use crate::native_host::AllowedOrigins;
 use crate::service::{
     AddonServiceStatus, CommandRunner, ManagedServicesLedger, ServiceEnv, ServiceInstallOutcome,
@@ -104,19 +107,19 @@ pub fn run_post_enrollment_setup(
                     .map(|e| e.display_name.as_str())
                     .collect();
                 report.info_lines.push(format!(
-                    "Browser Native Messaging registered for: {} (manage with `hogman browser-setup --status|--uninstall`).",
+                    "Browser Native Messaging registered for: {} (repair with `hogman doctor --fix`; removed on `hogman service uninstall`).",
                     names.join(", ")
                 ));
             }
             Ok(_) => {
                 report.warning_lines.push(
-                    "Note: no supported browsers detected for automatic Native Messaging setup; open Chrome/Firefox once and run `hogman browser-setup`."
+                    "Note: no supported browsers detected for automatic Native Messaging setup; open Chrome/Firefox once and run `hogman doctor --fix`."
                         .to_owned(),
                 );
             }
             Err(err) => {
                 report.warning_lines.push(format!(
-                    "Warning: could not auto-register browser Native Messaging ({err}); run `hogman browser-setup` manually."
+                    "Warning: could not auto-register browser Native Messaging ({err}); run `hogman doctor --fix` manually."
                 ));
             }
         }
@@ -137,7 +140,12 @@ pub(crate) fn format_concise_auto_setup_lines(info_lines: &[String]) -> Vec<Stri
                 services_ready_emitted = true;
             }
         } else if let Some(rest) = line.strip_prefix("Browser Native Messaging registered for: ") {
-            let names = rest.split(" (manage with ").next().unwrap_or(rest).trim();
+            let names = rest
+                .split(" (manage with ")
+                .next()
+                .and_then(|s| s.split(" (repair with ").next())
+                .unwrap_or(rest)
+                .trim();
             out.push(format!("✓ Browser extension bridge ready ({names})"));
         } else {
             out.push(line.clone());
@@ -344,8 +352,31 @@ fn reject_name_and_all(name: &Option<String>, all: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+struct DaemonUninstallJson<'a> {
+    #[serde(flatten)]
+    daemon: &'a crate::service::ServiceUninstallOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    browser_setup: Option<&'a BrowserSetupUninstallOutcome>,
+}
+
+fn format_browser_uninstall_lines(outcome: &BrowserSetupUninstallOutcome) -> Vec<String> {
+    let mut lines = Vec::new();
+    for m in &outcome.removed_manifests {
+        lines.push(format!("Removed browser manifest: {m}"));
+    }
+    for k in &outcome.removed_registry_keys {
+        lines.push(format!("Removed browser registry key: {k}"));
+    }
+    if outcome.launcher_removed {
+        lines.push(format!("Removed browser launcher: {}", outcome.launcher_path));
+    }
+    lines
+}
+
 pub(crate) fn execute_service_command(
     env: &ServiceEnv,
+    browser_env: Option<&BrowserSetupEnv>,
     runner: &dyn CommandRunner,
     action: ServiceCommand,
     json: bool,
@@ -680,14 +711,30 @@ pub(crate) fn execute_service_command(
                         None
                     }
                 };
+                let browser_out = match browser_env {
+                    Some(b_env) => match uninstall_browser_setup(b_env, runner) {
+                        Ok(out) => Some(out),
+                        Err(err) => {
+                            errors.push(format!("browser-setup: {err}"));
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 if !errors.is_empty() {
                     bail!("failed uninstalling service(s): {}", errors.join("; "));
                 }
                 if json {
-                    out_buf.push_str(&serde_json::to_string_pretty(&serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "daemon": daemon_out,
                         "addons": addon_outs,
-                    }))?);
+                    });
+                    if let Some(ref b_out) = browser_out
+                        && let Some(map) = obj.as_object_mut()
+                    {
+                        map.insert("browser_setup".to_owned(), serde_json::to_value(b_out)?);
+                    }
+                    out_buf.push_str(&serde_json::to_string_pretty(&obj)?);
                 } else {
                     let mut lines = Vec::new();
                     for a in &addon_outs {
@@ -696,17 +743,28 @@ pub(crate) fn execute_service_command(
                     if let Some(d) = daemon_out {
                         lines.push(format!("{} ({}): {}", d.kind.service_name(), d.label, d.detail));
                     }
+                    if let Some(ref b_out) = browser_out {
+                        lines.extend(format_browser_uninstall_lines(b_out));
+                    }
                     out_buf.push_str(&lines.join("\n"));
                 }
                 return Ok(out_buf);
             }
 
             let out = uninstall_service(env, runner, ServiceKind::Daemon)?;
+            let browser_out = match browser_env {
+                Some(b_env) => Some(uninstall_browser_setup(b_env, runner)?),
+                None => None,
+            };
             let remaining_addons: Vec<String> = load_services_ledger_optional(&env.state_dir)
                 .map(|l| l.services.keys().cloned().collect())
                 .unwrap_or_default();
             if json {
-                out_buf.push_str(&serde_json::to_string_pretty(&out)?);
+                let payload = DaemonUninstallJson {
+                    daemon: &out,
+                    browser_setup: browser_out.as_ref(),
+                };
+                out_buf.push_str(&serde_json::to_string_pretty(&payload)?);
             } else {
                 out_buf.push_str(&format!(
                     "{} ({}): {}",
@@ -714,6 +772,12 @@ pub(crate) fn execute_service_command(
                     out.label,
                     out.detail
                 ));
+                if let Some(ref b_out) = browser_out {
+                    for line in format_browser_uninstall_lines(b_out) {
+                        out_buf.push('\n');
+                        out_buf.push_str(&line);
+                    }
+                }
                 if !remaining_addons.is_empty() {
                     out_buf.push_str(&format!(
                         "\nNote: {} managed addon service(s) remain installed ({}). Run `hogman service uninstall --all` or `hogman service uninstall <name>` to remove them.",
@@ -729,9 +793,19 @@ pub(crate) fn execute_service_command(
 
 pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::Result<()> {
     let env = ServiceEnv::from_system(ctx.state_dir.clone());
+    let browser_env = ctx
+        .using_default_state_dir
+        .then(|| BrowserSetupEnv::from_system(ctx.state_dir.clone()));
     let runner = SystemCommandRunner::new();
     let use_color = super::style::stdout_color(ctx.json);
-    let rendered = execute_service_command(&env, &runner, action, ctx.json, use_color)?;
+    let rendered = execute_service_command(
+        &env,
+        browser_env.as_ref(),
+        &runner,
+        action,
+        ctx.json,
+        use_color,
+    )?;
     println!("{rendered}");
     Ok(())
 }
@@ -889,7 +963,7 @@ mod tests {
         // 1. With zero addons, status --json stays flat (no "addons" key).
         let r0 = TestRunner::new();
         let json_no_addons =
-            execute_service_command(&env, &r0, ServiceCommand::Status, true, false).unwrap();
+            execute_service_command(&env, None, &r0, ServiceCommand::Status, true, false).unwrap();
         let val0: serde_json::Value = serde_json::from_str(&json_no_addons).unwrap();
         assert_eq!(val0["running"], true);
         assert!(val0.get("addons").is_none());
@@ -908,14 +982,16 @@ mod tests {
         // 2. Status displays daemon + managed addon (PID + macOS log path) in human & JSON!
         let r_st = TestRunner::new();
         let status_human =
-            execute_service_command(&env, &r_st, ServiceCommand::Status, false, false).unwrap();
+            execute_service_command(&env, None, &r_st, ServiceCommand::Status, false, false)
+                .unwrap();
         assert!(status_human.contains(ServiceKind::Daemon.service_name()));
         assert!(status_human.contains("addon auth-bridge"));
         assert!(status_human.contains("pid 4411"));
         assert!(status_human.contains("addon-auth-bridge.log"));
 
         let status_json =
-            execute_service_command(&env, &r_st, ServiceCommand::Status, true, false).unwrap();
+            execute_service_command(&env, None, &r_st, ServiceCommand::Status, true, false)
+                .unwrap();
         let val_st: serde_json::Value = serde_json::from_str(&status_json).unwrap();
         assert_eq!(val_st["addons"][0]["name"], "auth-bridge");
         assert_eq!(val_st["addons"][0]["pid"], 4411);
@@ -930,6 +1006,7 @@ mod tests {
         let r_def = TestRunner::new();
         execute_service_command(
             &env,
+            None,
             &r_def,
             ServiceCommand::Restart {
                 name: None,
@@ -951,6 +1028,7 @@ mod tests {
         let r_named = TestRunner::new();
         execute_service_command(
             &env,
+            None,
             &r_named,
             ServiceCommand::Restart {
                 name: Some("auth-bridge".to_owned()),
@@ -969,6 +1047,7 @@ mod tests {
         assert!(
             execute_service_command(
                 &env,
+                None,
                 &TestRunner::new(),
                 ServiceCommand::Restart {
                     name: Some("unknown-svc".to_owned()),
@@ -982,6 +1061,7 @@ mod tests {
         assert!(
             execute_service_command(
                 &env,
+                None,
                 &TestRunner::new(),
                 ServiceCommand::Restart {
                     name: Some("daemon".to_owned()),
@@ -997,6 +1077,7 @@ mod tests {
         let r_un_def = TestRunner::new();
         let un_msg = execute_service_command(
             &env,
+            None,
             &r_un_def,
             ServiceCommand::Uninstall {
                 name: None,
@@ -1018,6 +1099,7 @@ mod tests {
         let r_un_all = TestRunner::new();
         execute_service_command(
             &env,
+            None,
             &r_un_all,
             ServiceCommand::Uninstall {
                 name: None,
@@ -1038,6 +1120,133 @@ mod tests {
         );
 
         let _ = PathBuf::from(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_uninstall_removes_browser_setup_on_daemon_only_not_single_addon() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::cli::ServiceCommand;
+        use crate::browser_setup::{
+            BrowserPlatform, BrowserSetupEnv, BrowserSetupInstallRequest, inspect_browser_setup,
+            install_browser_setup,
+        };
+        use crate::native_host::AllowedOrigins;
+        use crate::service::{
+            ManagedAddonServiceSpec, ManagedServicesLedger, ServiceEnv, ServiceKind,
+            ServicePlatform, save_services_ledger,
+        };
+
+        use super::execute_service_command;
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("hm-cli-svc-bs-{}", hex::encode(rnd)));
+        let home_dir = tmp.join("home");
+        let state_dir = tmp.join("state");
+        let agents_dir = tmp.join("LaunchAgents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fake_bin = tmp.join("hogman");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let browser_env = BrowserSetupEnv {
+            platform: BrowserPlatform::MacOs,
+            home_dir: Some(home_dir.clone()),
+            xdg_config_home: None,
+            local_app_data: None,
+            app_data: None,
+            state_dir: state_dir.clone(),
+        };
+        install_browser_setup(
+            &browser_env,
+            &TestRunner::new(),
+            &BrowserSetupInstallRequest {
+                binary_path: fake_bin,
+                register_all: true,
+                allowed_origins: AllowedOrigins::for_runtime().unwrap(),
+            },
+        )
+        .expect("install browser setup in tempdir");
+        let before = inspect_browser_setup(&browser_env, &TestRunner::new()).expect("inspect before");
+        assert!(before.launcher_present);
+        assert!(before.browsers.iter().any(|b| b.registered));
+
+        let daemon_label = crate::service::launchd::launchd_label(ServiceKind::Daemon);
+        let addon_label = crate::service::launchd::launchd_addon_label("auth-bridge").unwrap();
+        std::fs::write(agents_dir.join(format!("{daemon_label}.plist")), b"<plist/>").unwrap();
+        std::fs::write(agents_dir.join(format!("{addon_label}.plist")), b"<plist/>").unwrap();
+
+        let mut ledger = ManagedServicesLedger::empty();
+        ledger.services.insert(
+            "auth-bridge".to_owned(),
+            ManagedAddonServiceSpec {
+                exec: vec!["/usr/local/bin/auth-bridge".to_owned()],
+                cwd: None,
+            },
+        );
+        save_services_ledger(&state_dir, &ledger).unwrap();
+
+        let env = ServiceEnv {
+            platform: ServicePlatform::Launchd,
+            home_dir: Some(home_dir),
+            xdg_config_home: None,
+            xdg_runtime_dir: None,
+            state_dir: state_dir.clone(),
+            service_dir_override: Some(agents_dir),
+            uid: Some(501),
+            sudo_uid: None,
+            windows_user_sid: None,
+            hogman_bin: None,
+        };
+
+        // 1. Uninstalling a single addon MUST leave browser Native Messaging manifests intact!
+        execute_service_command(
+            &env,
+            Some(&browser_env),
+            &TestRunner::new(),
+            ServiceCommand::Uninstall {
+                name: Some("auth-bridge".to_owned()),
+                all: false,
+            },
+            false,
+            false,
+        )
+        .expect("single addon uninstall");
+        let after_addon =
+            inspect_browser_setup(&browser_env, &TestRunner::new()).expect("inspect after addon");
+        assert!(
+            after_addon.launcher_present && after_addon.browsers.iter().any(|b| b.registered),
+            "single addon uninstall must not remove browser Native Messaging manifests"
+        );
+
+        // 2. Uninstalling the daemon (`name: None`) MUST clean up browser setup manifests & launcher!
+        execute_service_command(
+            &env,
+            Some(&browser_env),
+            &TestRunner::new(),
+            ServiceCommand::Uninstall {
+                name: None,
+                all: false,
+            },
+            false,
+            false,
+        )
+        .expect("daemon uninstall");
+        let after_daemon =
+            inspect_browser_setup(&browser_env, &TestRunner::new()).expect("inspect after daemon");
+        assert!(
+            !after_daemon.launcher_present && after_daemon.browsers.iter().all(|b| !b.registered),
+            "daemon uninstall must remove browser Native Messaging manifests and launcher"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

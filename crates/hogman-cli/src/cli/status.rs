@@ -408,7 +408,7 @@ fn build_pen_status_view(
         Err(err) => {
             let log_path = store.authority_log_path(&rec.group_id);
             warnings.push(format!(
-                "authority log '{}' failed to load ({}) — run `hogman doctor` or `hogman sync --pen {}`",
+                "authority log '{}' failed to load ({}) — run `hogman doctor` or `hogman status --sync --pen {}`",
                 sanitize_cli_display(&log_path.display().to_string()),
                 sanitize_cli_display(&err.to_string()),
                 sanitize_render(&rec.pen_slug)
@@ -452,7 +452,7 @@ fn build_pen_status_view(
             }
             if info.leftover_plaintext_with_sealed_vault {
                 warnings.push(format!(
-                    "leftover unencrypted plaintext owner key file(s) exist alongside sealed vault; run `hogman key lock --pen {}` to wipe them",
+                    "leftover unencrypted plaintext owner key file(s) exist alongside sealed vault; run `hogman pen lock --pen {}` to wipe them",
                     sanitize_render(&rec.pen_slug)
                 ));
             }
@@ -670,7 +670,7 @@ fn build_pen_status_view(
             .map(|ts| format!(" (latched {})", super::style::format_unix_brief(ts)))
             .unwrap_or_default();
         warnings.push(format!(
-            "retired handles reached the 512-entry limit{latch_desc}; new member handles and renames are paused — run `hogman recover --pen {safe_slug} --clear-retired-handles` after auditing app accounts"
+            "retired handles reached the 512-entry limit{latch_desc}; new member handles and renames are paused — run `hogman pen recover --pen {safe_slug} --clear-retired-handles` after auditing app accounts"
         ));
     }
 
@@ -724,12 +724,12 @@ fn build_pen_status_view(
             {
                 cert_grant_fail = true;
                 errors.push(format!(
-                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault): host {host_fp} ({scope}) {status_desc} — run `hogman grant renew --pen {safe_slug}`"
+                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault): host {host_fp} ({scope}) {status_desc} — run `hogman pen renew --pen {safe_slug}`"
                 ));
             } else {
                 cert_grant_warn = true;
                 warnings.push(format!(
-                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — run `hogman grant renew --pen {safe_slug}`"
+                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — run `hogman pen renew --pen {safe_slug}`"
                 ));
             }
         }
@@ -948,7 +948,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
             if let Some(exp) = rh.pending_restore_expires_at_unix {
                 let prefix = format!("  {} ", super::style::warn("! Pending restore:", use_color));
                 let body = format!(
-                    "@{} (member_id {}, expires {}) — approve with `hogman approve --pen {}` or cancel with `hogman member restore {} --cancel --pen {}`",
+                    "@{} (member_id {}, expires {}) — approve with `hogman inbox approve --pen {}` or cancel with `hogman pen restore {} --cancel --pen {}`",
                     rh.handle,
                     rh.member_id,
                     super::style::format_unix_brief(exp),
@@ -1022,7 +1022,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                     "  {} ",
                     super::style::warn("! Staged recovery key:", use_color)
                 );
-                let body = format!("{note} — run `hogman sync`");
+                let body = format!("{note} — run `hogman status --sync`");
                 out.push_str(&format!(
                     "{}\n",
                     super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
@@ -1177,7 +1177,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
         if pen.self_revokes_since_gmk_rotation > 0 {
             let prefix = format!("  {} ", super::style::warn("! Notice:", use_color));
             let body = format!(
-                "{} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
+                "{} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman pen recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
                 pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug
             );
             out.push('\n');
@@ -2145,7 +2145,7 @@ mod tests {
         assert_eq!(sealed_3d.pens[0].cert_grant_status.as_deref(), Some("fail"));
         assert_eq!(sealed_3d.pens[0].errors.len(), 1);
         assert!(
-            sealed_3d.pens[0].errors[0].contains("hogman grant renew --pen sealpen"),
+            sealed_3d.pens[0].errors[0].contains("hogman pen renew --pen sealpen"),
             "errors={:?}",
             sealed_3d.pens[0].errors
         );

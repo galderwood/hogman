@@ -151,7 +151,14 @@ async fn enroll_member(
 
     let _ = run_hogman_json(
         member_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", pen],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            pen,
+        ],
     )
     .await;
 
@@ -415,7 +422,8 @@ async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare(
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "homelab",
         ],
@@ -469,10 +477,10 @@ async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare(
             .unwrap();
     }
 
-    // 7. `hogman unshare immich` removes route live from host daemon + updates SignedHostShares!
+    // 7. `hogman share remove immich` removes route live from host daemon + updates SignedHostShares!
     let unshared = run_hogman_json(
         &host_dir,
-        &["--allow-insecure-http", "--json", "unshare", "immich"],
+        &["--allow-insecure-http", "--json", "share", "remove", "immich"],
     )
     .await;
     assert_eq!(unshared["slug"], "immich");
@@ -495,7 +503,8 @@ async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare(
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "homelab",
         ],
@@ -616,7 +625,7 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
         &[
             "--allow-insecure-http",
             "--json",
-            "grant",
+            "pen",
             "renew",
             "--pen",
             "renewpen",
@@ -685,7 +694,7 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
         &[
             "--allow-insecure-http",
             "--json",
-            "grant",
+            "pen",
             "renew",
             "--pen",
             "renewpen",
@@ -708,7 +717,7 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
         &[
             "--allow-insecure-http",
             "--json",
-            "grant",
+            "pen",
             "renew",
             "--pen",
             "renewpen",
@@ -818,19 +827,13 @@ async fn e2e_one_role_per_handle_and_device_add_warning() {
     )
     .await;
 
-    // 5. One member handle can now own BOTH personal devices AND servers via `hogman server enable`!
-    let enable_out = run_hogman_json(
+    // 5. One member handle can now own BOTH personal devices AND servers via `ops::server_enable`!
+    let enable_out = common::server_toggle_for_e2e(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            "enable",
-            "alice",
-            "alice-phone",
-            "--pen",
-            "rolepen",
-        ],
+        "rolepen",
+        true,
+        "alice",
+        Some("alice-phone"),
     )
     .await;
     assert_eq!(enable_out["handle"], "alice");
@@ -1158,7 +1161,8 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "gamepen",
         ],

@@ -163,7 +163,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         .iter()
         .any(|c| c.device_pubkey == prepared.owner_device_pubkey)
     {
-        bail!("cannot kick the active owner device; use 'hogman recover' to rotate owner keys");
+        bail!("cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys");
     }
 
     let any_host = selected.iter().any(|c| c.is_host);
@@ -521,7 +521,7 @@ fn format_missing_handle_error(prepared: &PreparedKickState, raw_query: &str) ->
             .collect();
         if non_self.is_empty() {
             return anyhow::anyhow!(
-                "no member handle '{safe_q}' found in pen '{safe_pen}' (device '{safe_q}' is the active owner device; use 'hogman recover' to rotate owner keys)"
+                "no member handle '{safe_q}' found in pen '{safe_pen}' (device '{safe_q}' is the active owner device; use 'hogman pen recover' to rotate owner keys)"
             );
         }
         if non_self.len() == 1 {
@@ -594,7 +594,7 @@ fn resolve_kick_request<IO: ApprovePromptIo>(
         KickRequest::ExactPubkey { pubkey } => {
             if pubkey == prepared.owner_device_pubkey {
                 bail!(
-                    "cannot kick the active owner device; use 'hogman recover' to rotate owner keys"
+                    "cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys"
                 );
             }
             let Some(cand) = prepared
@@ -627,7 +627,7 @@ fn resolve_kick_request<IO: ApprovePromptIo>(
             if resolved_owner_handle == &norm_handle {
                 let sh = sanitize_cli_display(&norm_handle);
                 bail!(
-                    "refusing to kick the owner's own handle '@{sh}'; revoke individual secondary owner devices explicitly via 'hogman kick @{sh}/<device>' or 'hogman kick {sh} --device' (or run 'hogman recover' to rotate owner keys)"
+                    "refusing to kick the owner's own handle '@{sh}'; revoke individual secondary owner devices explicitly via 'hogman kick @{sh}/<device>' or 'hogman kick {sh} --device' (or run 'hogman pen recover' to rotate owner keys)"
                 );
             }
             let devices = active_devices_matching_handle(prepared, &norm_handle);
@@ -662,7 +662,7 @@ fn resolve_kick_request<IO: ApprovePromptIo>(
             if pickable.is_empty() {
                 let sh = sanitize_cli_display(&norm_handle);
                 bail!(
-                    "owner handle '@{sh}' has no secondary devices to kick (cannot kick the active owner device; use 'hogman recover' to rotate owner keys)"
+                    "owner handle '@{sh}' has no secondary devices to kick (cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys)"
                 );
             }
             let sh = sanitize_cli_display(&norm_handle);

@@ -462,7 +462,7 @@ async fn doctor_reports_background_service_and_browser_native_messaging_status()
             .remediation
             .as_deref()
             .unwrap_or("")
-            .contains("hogman browser-setup")
+            .contains("hogman doctor --fix")
     );
 
     // Install daemon service + Chrome manifest -> both checks transition to Pass!
@@ -1271,8 +1271,8 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
             "{label} must include concrete restore command: {text}"
         );
         assert!(
-            !text.contains("hogman recover"),
-            "{label} must not suggest bare `hogman recover` on a fresh state dir: {text}"
+            !text.contains("hogman recover") && !text.contains("hogman pen recover"),
+            "{label} must not suggest `hogman pen recover` on a fresh state dir: {text}"
         );
         assert!(
             !text.contains("fake-owner-secret"),
@@ -1782,7 +1782,7 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             (report, grant_id)
         }
 
-        // 1. Unsealed owner pen < 7d stays Warn and recommends manual `hogman grant renew` without
+        // 1. Unsealed owner pen < 7d stays Warn and recommends manual `hogman pen renew` without
         //    advertising removed daemon auto-renewal (`I-179`).
         let (unsealed_3d, _) = run_case(false, 3).await;
         let c1 = unsealed_3d
@@ -1792,7 +1792,7 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             .unwrap();
         assert_eq!(c1.status, CheckStatus::Warn);
         let c1_rem = c1.remediation.as_deref().unwrap_or("");
-        assert!(c1_rem.contains("hogman grant renew"), "c1_rem={c1_rem}");
+        assert!(c1_rem.contains("hogman pen renew"), "c1_rem={c1_rem}");
         assert!(
             !c1_rem.to_ascii_lowercase().contains("auto-renew"),
             "doctor Warn must not advertise removed auto-renewal: {c1_rem}"
@@ -1807,7 +1807,7 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             .unwrap();
         assert_eq!(c2.status, CheckStatus::Warn);
 
-        // 3. Sealed active-owner pen < 7d escalates to Fail with actionable `hogman grant renew`
+        // 3. Sealed active-owner pen < 7d escalates to Fail with actionable `hogman pen renew`
         //    remediation and zero leaked grant_id.
         let (sealed_3d, grant_id_3d) = run_case(true, 3).await;
         let c3 = sealed_3d
@@ -1824,7 +1824,7 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             c3.detail
         );
         let c3_rem = c3.remediation.as_deref().unwrap_or("");
-        assert!(c3_rem.contains("hogman grant renew"), "c3_rem={c3_rem}");
+        assert!(c3_rem.contains("hogman pen renew"), "c3_rem={c3_rem}");
         assert!(
             !c3_rem.to_ascii_lowercase().contains("auto-renew")
                 && !c3_rem.to_ascii_lowercase().contains("unattended"),
@@ -1959,7 +1959,7 @@ async fn live_windows_doctor_hot_key_backend_warns_legacy_migrates_to_pass_and_f
         rem.contains("File History")
             && rem.contains("VSS")
             && rem.contains("NTFS")
-            && rem.contains("hogman leave")
+            && rem.contains("hogman pen leave")
             && rem.contains("hogman kick"),
         "expected rotation caveat in remediation, got: {rem}"
     );

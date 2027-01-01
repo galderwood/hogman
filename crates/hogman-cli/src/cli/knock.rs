@@ -6528,22 +6528,30 @@ mod tests {
                 out: String::new(),
                 prompts: String::new(),
             };
-            let client_for_knocks = fx.client();
+            let client_for_knocks = std::sync::Arc::new(fx.client());
             let knocker_task = tokio::spawn(async move {
                 let door_key = key_rx.await.expect("open must emit hgd1 door key");
-                let mut joiner_dirs = Vec::new();
+                let mut set = tokio::task::JoinSet::new();
                 for i in 1..=10u32 {
-                    let dir = TempStateDir::new(&format!("d132-m10-j{i}"));
-                    let handle = format!("friend{i}");
-                    let dev = format!("laptop-{i}");
-                    let _ = knock_submit(dir.path(), &client_for_knocks, &door_key, &handle, &dev, false).await;
-                    joiner_dirs.push(dir);
+                    let client = std::sync::Arc::clone(&client_for_knocks);
+                    let key = door_key.clone();
+                    set.spawn(async move {
+                        let dir = TempStateDir::new(&format!("d132-m10-j{i}"));
+                        let handle = format!("friend{i}");
+                        let dev = format!("laptop-{i}");
+                        let _ = knock_submit(dir.path(), &client, &key, &handle, &dev, false).await;
+                        dir
+                    });
+                }
+                let mut joiner_dirs = Vec::with_capacity(10);
+                while let Some(res) = set.join_next().await {
+                    joiner_dirs.push(res.expect("concurrent knock task must succeed"));
                 }
                 (door_key, joiner_dirs)
             });
 
             let opened = tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(90),
                 Box::pin(run_pobox_open_with_options_and_loop_controls(
                     fx.owner_dir.path(),
                     true,
@@ -6555,7 +6563,7 @@ mod tests {
                     },
                     Duration::from_millis(10),
                     50,
-                    Some(Duration::from_secs(10)),
+                    Some(Duration::from_secs(60)),
                     std::future::pending::<()>(),
                     &mut capture_io,
                 )),

@@ -430,6 +430,13 @@ async fn publish_directory_with_state_inner(
     )?;
     let pen_slug = persisted.pen_slug;
 
+    if let Some(client) = client_opt {
+        let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort_ref(
+            store, state, client, sk_owner,
+        )
+        .await;
+    }
+
     Ok(PublishDirectoryOutcome {
         group_id,
         pen_slug,

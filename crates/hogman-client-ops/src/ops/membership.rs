@@ -329,6 +329,13 @@ pub async fn kick_devices_checked(
         },
     )?;
 
+    if !self_revoked {
+        let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort(
+            store, &mut state, &client, &sk_owner,
+        )
+        .await;
+    }
+
     Ok(KickDeviceOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,

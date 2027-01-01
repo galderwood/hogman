@@ -1318,3 +1318,72 @@ pub fn verify_acme_recovery_rotate(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        GeneratedRecoveryBundle, WrapAlg, sign_genesis_freshness_attestation,
+    };
+
+    /// Regression test killing mutation M5: `AcmeGrantProofBundle::verify_pinned` MUST reject
+    /// genuinely owner-signed bundles with `expires_at_unix == 0` and `expires_at_unix == -1`
+    /// via its `self.expires_at_unix <= 0` guard (so weakening `<= 0` to `< 0` fails).
+    #[test]
+    fn verify_pinned_rejects_owner_signed_zero_and_negative_expires_at() {
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_pk = owner_sk.public_key();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let (group_id, rec) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
+        let now_unix = 1_770_000_000i64;
+        let freshness =
+            sign_genesis_freshness_attestation(&rec.sk_recovery, group_id, now_unix - 60).unwrap();
+        let grant_id = GrantId([0x42; 16]);
+
+        let make_owner_signed_bundle = |expires_at_unix: i64| AcmeGrantProofBundle {
+            genesis_pk_owner: owner_pk,
+            genesis_pk_recovery: rec.pk_recovery,
+            key_rotations: Vec::new(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            pk_owner: owner_pk,
+            pk_recovery: rec.pk_recovery,
+            issuer_pubkey: owner_pk,
+            expires_at_unix,
+            grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                1,
+                &grant_id,
+                &host_pk,
+                expires_at_unix,
+            ),
+            freshness_attestation: freshness.clone(),
+        };
+
+        // Positive lower bound (`expires_at_unix == 1`) succeeds.
+        make_owner_signed_bundle(1)
+            .verify_pinned(&group_id, &grant_id, &host_pk, now_unix, 1, 1)
+            .expect("owner-signed bundle with expires_at_unix == 1 must verify");
+
+        // Zero and negative values MUST fail at `verify_inner`'s `self.expires_at_unix <= 0` guard.
+        for bad_exp in [0i64, -1i64] {
+            let bundle = make_owner_signed_bundle(bad_exp);
+            let err = bundle
+                .verify_pinned(&group_id, &grant_id, &host_pk, now_unix, 1, 1)
+                .expect_err("owner-signed bundle with non-positive expires_at_unix must fail");
+            match err {
+                DagError::Unauthorized(msg) => assert!(
+                    msg.contains("ACME grant expires_at_unix must be positive"),
+                    "expected verify_inner <= 0 guard error for expires_at_unix={bad_exp}, got: {msg}"
+                ),
+                other => panic!(
+                    "expected DagError::Unauthorized for expires_at_unix={bad_exp}, got: {other:?}"
+                ),
+            }
+        }
+    }
+}
+

@@ -69,9 +69,11 @@ pub enum RecoveryDeviceRiskFlag {
     /// `EmitCheckpoint` evasion).
     CompactedAdmissionUnknown,
     /// Enrolled machine where host holds an active current-epoch `CertGrant` whose `grant_id` was
-    /// NOT present in `local_pre_sync_state.active_grants()` (catches thief `SetDeviceHost(true)` +
-    /// `IssueCertGrant` promotion of an already-known synced device, both uncompacted and across
-    /// `EmitCheckpoint` compaction because `CheckpointBlob.active_grants` preserves exact `GrantId`s).
+    /// NOT present in `local_pre_sync_state.active_grants()`, or where the local pre-sync
+    /// authority log is missing/unreadable on an enrolled machine (fail-closed; catches thief
+    /// `SetDeviceHost(true)` + `IssueCertGrant` promotion of an already-known synced device, both
+    /// uncompacted and across `EmitCheckpoint` compaction because `CheckpointBlob.active_grants`
+    /// preserves exact `GrantId`s).
     UnknownCertGrant,
     /// Blank-machine recovery has no local pre-sync baseline (`default_revoke = true`).
     BlankMachineNoBaseline,
@@ -556,13 +558,18 @@ fn build_device_summary(
 
     // Signal 4: UnknownCertGrant (enrolled machine baseline check; survives EmitCheckpoint
     // compaction because CheckpointBlob.active_grants preserves exact GrantIds).
-    if !is_blank_machine
-        && let Some(pre_state) = local_pre_sync_state
-        && active_grant_ids
-            .iter()
-            .any(|gid| !pre_state.active_grants().contains_key(gid))
-    {
-        risk_flags.push(RecoveryDeviceRiskFlag::UnknownCertGrant);
+    // Fails closed if the local pre-sync authority log is missing or unreadable on an enrolled
+    // machine and the device holds any active CertGrant.
+    if !is_blank_machine && has_active_cert_grant {
+        let has_unknown_grant = match local_pre_sync_state {
+            Some(pre_state) => active_grant_ids
+                .iter()
+                .any(|gid| !pre_state.active_grants().contains_key(gid)),
+            None => true,
+        };
+        if has_unknown_grant {
+            risk_flags.push(RecoveryDeviceRiskFlag::UnknownCertGrant);
+        }
     }
 
     // Signal 5: BlankMachineNoBaseline.

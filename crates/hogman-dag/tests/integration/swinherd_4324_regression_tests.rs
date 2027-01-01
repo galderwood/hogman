@@ -835,11 +835,20 @@ fn d135_cert_grant_no_expiry_sentinel_legacy_past_expiry_revocations_and_tamper_
 
         let mut bad_bundle = sentinel_bundle.clone();
         bad_bundle.expires_at_unix = bad_exp;
+        bad_bundle.grant_sig = sign_acme_root_grant(
+            &pen.owner_sk,
+            &pen.group_id,
+            pen.state.owner_epoch(),
+            &gid_sentinel,
+            &h_sentinel.pk,
+            bad_exp,
+        );
+        let bundle_err = bad_bundle
+            .verify_pinned(&pen.group_id, &gid_sentinel, &h_sentinel.pk, now_unix, 1, 1)
+            .expect_err("AcmeGrantProofBundle::verify_pinned must reject non-positive expires_at_unix");
         assert!(
-            bad_bundle
-                .verify_pinned(&pen.group_id, &gid_sentinel, &h_sentinel.pk, now_unix, 1, 1)
-                .is_err(),
-            "AcmeGrantProofBundle::verify_pinned must reject expires_at_unix={bad_exp}"
+            matches!(bundle_err, DagError::Unauthorized(ref msg) if msg.contains("ACME grant expires_at_unix must be positive")),
+            "AcmeGrantProofBundle::verify_pinned must fail at <= 0 guard for expires_at_unix={bad_exp}, got: {bundle_err:?}"
         );
     }
 }

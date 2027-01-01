@@ -48,8 +48,9 @@ pub use admin_workflows::{
     unlock_owner_vault_into_cache,
 };
 pub use cert_grants::{
-    IssueCertGrantOutcome, IssueGrantTargetPreview, RevokeCertGrantOutcome, issue_cert_grant,
-    prepare_issue_grant_target, revoke_cert_grant,
+    IssueCertGrantOutcome, IssueGrantTargetPreview, LegacyCertGrantMigrationOutcome,
+    RevokeCertGrantOutcome, hosts_needing_legacy_cert_grant_migration, issue_cert_grant,
+    migrate_legacy_finite_cert_grants_best_effort, prepare_issue_grant_target, revoke_cert_grant,
 };
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,

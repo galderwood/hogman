@@ -2259,3 +2259,83 @@ async fn d134_blank_machine_forged_fake_pen_reusing_victim_pk_recovery_fails_clo
 
     victim_fx.shutdown().await;
 }
+
+/// Regression test for Signal 4 fail-closed behavior (`#396`/`#398`): when an enrolled machine's
+/// local pre-sync authority log file is missing or deleted, Signal 4 (`UnknownCertGrant`) MUST
+/// fail closed and fire for any active host holding a `CertGrant` instead of silently skipping.
+#[tokio::test]
+async fn d135_missing_local_pre_sync_log_fails_closed_with_unknown_cert_grant() {
+    let mut fx = D134Fixture::setup("missinglog", "owner", true, true).await;
+
+    let (known_host_pk, _) = fx
+        .add_device_on_registry(
+            "ops",
+            "known-srv",
+            true,
+            Some([0x22; 16]),
+            Some(CERT_GRANT_NO_EXPIRY_UNIX),
+        )
+        .await;
+    let (known_client_pk, _) = fx
+        .add_device_on_registry("ops", "known-laptop", false, Some([0x22; 16]), None)
+        .await;
+    fx.publish_current_directory().await;
+    fx.sync_local_owner_record_to_dag();
+
+    let store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let log_path = store.authority_log_path(&fx.group_id);
+    assert!(
+        log_path.exists(),
+        "precondition: synced enrolled machine must have a local authority log file"
+    );
+    std::fs::remove_file(&log_path).expect("delete local pre-sync authority log");
+    assert!(!log_path.exists());
+
+    let phrase = fx.dag.rec_bundle.phrase.clone();
+    let plan = plan_recover_rotate_owner_with_options(
+        &store,
+        "missinglog",
+        &phrase,
+        RecoveryRevocationPolicy::Surgical {
+            revoked_devices: BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect("enrolled recovery planning must succeed when fetching from registry");
+
+    let host_sum = plan
+        .kept_device_summaries
+        .iter()
+        .find(|d| d.device_pubkey == known_host_pk)
+        .expect("active host must be present in recovery plan");
+    assert!(host_sum.has_active_cert_grant);
+    assert!(
+        host_sum
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "Signal 4 must fail closed with UnknownCertGrant when local pre-sync authority log is missing"
+    );
+    assert!(
+        host_sum.default_revoke,
+        "non-local host flagged with UnknownCertGrant must default to revoke"
+    );
+
+    let client_sum = plan
+        .kept_device_summaries
+        .iter()
+        .find(|d| d.device_pubkey == known_client_pk)
+        .expect("active client must be present in recovery plan");
+    assert!(!client_sum.has_active_cert_grant);
+    assert!(
+        !client_sum
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "client with no active CertGrant must not receive UnknownCertGrant"
+    );
+
+    fx.shutdown().await;
+}

@@ -438,6 +438,11 @@ pub async fn server_enable(
         |_, _| Ok(()),
     )?;
 
+    let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort(
+        store, &mut state, &client, &sk_owner,
+    )
+    .await;
+
     Ok(ServerEnableOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
@@ -606,6 +611,11 @@ pub async fn server_disable(
             Ok(())
         },
     )?;
+
+    let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort(
+        store, &mut state, &client, &sk_owner,
+    )
+    .await;
 
     Ok(ServerDisableOutcome {
         group_id: rec.group_id,

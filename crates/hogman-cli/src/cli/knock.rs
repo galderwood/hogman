@@ -8210,6 +8210,20 @@ mod tests {
                 bob_dev.is_host,
                 "desktop wants_host=true on open --verify must become is_host=true"
             );
+            let bob_grants: Vec<_> = st
+                .effective_active_grants()
+                .filter(|(_, g)| g.host_pubkey == k5.device_pubkey)
+                .collect();
+            assert_eq!(
+                bob_grants.len(),
+                1,
+                "approved desktop host must receive an auto CertGrant"
+            );
+            assert_eq!(
+                bob_grants[0].1.expires_at_unix,
+                hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX,
+                "M7: CLI door approval must stamp CERT_GRANT_NO_EXPIRY_UNIX on host CertGrant"
+            );
             assert!(
                 fx.mock.lock().unwrap().acked_door_drops.len() >= 2,
                 "declined + approved drops must be acknowledged"

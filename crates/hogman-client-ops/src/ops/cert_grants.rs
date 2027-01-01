@@ -1,15 +1,18 @@
 //! Reusable Layer-0 ACME `CertGrant` operations shared between `hogman` CLI commands
 //! and `hogman vt100`.
 
+use std::collections::BTreeMap;
+
 use anyhow::bail;
 use serde::Serialize;
 
 use hogman_dag::{
-    CERT_GRANT_NO_EXPIRY_UNIX, DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId,
-    IssueCertGrantOp, LogOp, PROTOCOL_VERSION, RevokeGrantOp, SigAlg, UnsignedLogEntry,
-    sign_acme_root_grant,
+    AuthorityState, CERT_GRANT_NO_EXPIRY_UNIX, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, GrantId, GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, RevokeGrantOp,
+    SigAlg, SignedLogEntry, UnsignedLogEntry, sign_acme_root_grant,
 };
 
+use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, HotKeychainStore, OwnerKeyVaultStore};
 
 use super::directory::load_or_hydrate_directory;
@@ -41,6 +44,231 @@ pub struct RevokeCertGrantOutcome {
     pub signer_pubkey: Ed25519PublicKey,
     pub entry_seq: u64,
     pub registry_synced: bool,
+}
+
+/// Result of a best-effort one-shot migration of legacy finite `CertGrant`s to
+/// [`CERT_GRANT_NO_EXPIRY_UNIX`] (`D-137`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyCertGrantMigrationOutcome {
+    pub issued_grants: Vec<(Ed25519PublicKey, GrantId, u64)>,
+    pub failed_hosts: usize,
+}
+
+/// Builds and signs a Layer-0 `IssueCertGrant` entry stamped with [`CERT_GRANT_NO_EXPIRY_UNIX`]
+/// (D-135 Design A: host cert authority lasts until explicitly revoked).
+pub(crate) fn build_sentinel_cert_grant_entry(
+    sk_owner: &Ed25519SecretKey,
+    state: &AuthorityState,
+    host_pubkey: Ed25519PublicKey,
+) -> anyhow::Result<(GrantId, SignedLogEntry)> {
+    let group_id = state.group_id();
+    let grant_id = GrantId::generate()?;
+    let expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
+    let ns1_grant_sig = sign_acme_root_grant(
+        sk_owner,
+        &group_id,
+        state.owner_epoch(),
+        &grant_id,
+        &host_pubkey,
+        expires_at_unix,
+    );
+    let entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey,
+            expires_at_unix,
+            ns1_grant_sig,
+        }),
+    }
+    .sign(sk_owner)?;
+    Ok((grant_id, entry))
+}
+
+/// Returns every active host (`is_host == true`, not revoked) in the current `owner_epoch`
+/// that holds at least one active finite `CertGrant` (`expires_at_unix < CERT_GRANT_NO_EXPIRY_UNIX`)
+/// and zero active sentinel grants (`expires_at_unix >= CERT_GRANT_NO_EXPIRY_UNIX`) (`D-137`).
+pub fn hosts_needing_legacy_cert_grant_migration(state: &AuthorityState) -> Vec<Ed25519PublicKey> {
+    if state.is_frozen() || state.is_pending_delete() {
+        return Vec::new();
+    }
+    let mut host_flags: BTreeMap<Ed25519PublicKey, (bool, bool)> = BTreeMap::new();
+    for (_, grant) in state.effective_active_grants() {
+        let entry = host_flags.entry(grant.host_pubkey).or_insert((false, false));
+        if grant.expires_at_unix >= CERT_GRANT_NO_EXPIRY_UNIX {
+            entry.1 = true;
+        } else {
+            entry.0 = true;
+        }
+    }
+    host_flags
+        .into_iter()
+        .filter_map(|(host_pk, (has_finite, has_sentinel))| {
+            (has_finite && !has_sentinel).then_some(host_pk)
+        })
+        .collect()
+}
+
+/// Best-effort one-shot migration (`D-137`): for every active host in the current `owner_epoch`
+/// that holds an active finite `CertGrant` (`expires_at_unix < CERT_GRANT_NO_EXPIRY_UNIX`) and
+/// zero active sentinel grants, issues a new [`CERT_GRANT_NO_EXPIRY_UNIX`] grant using the
+/// already-unlocked `sk_owner` without revoking the legacy finite grant.
+///
+/// Never fails the caller's primary command: registry rejection (for example an unupgraded
+/// registry enforcing a 90-day TTL cap) or transport errors are logged with `tracing::warn!` and
+/// skipped so the next owner write retries automatically. Emits 0 entries once every active host
+/// holds a sentinel grant.
+pub async fn migrate_legacy_finite_cert_grants_best_effort(
+    store: &mut ClientStore,
+    state: &mut AuthorityState,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+) -> LegacyCertGrantMigrationOutcome {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || sk_owner.public_key() != state.pk_owner()
+    {
+        return LegacyCertGrantMigrationOutcome::default();
+    }
+
+    let targets = hosts_needing_legacy_cert_grant_migration(state);
+    if targets.is_empty() {
+        return LegacyCertGrantMigrationOutcome::default();
+    }
+
+    // Box the migration loop future so callers with large async state machines (e.g.
+    // `publish_directory_with_state_inner`, `kick_devices_checked`) do not bloat their stack frame.
+    Box::pin(migrate_legacy_finite_cert_grants_best_effort_inner(
+        store, state, client, sk_owner, targets,
+    ))
+    .await
+}
+
+/// Same as [`migrate_legacy_finite_cert_grants_best_effort`], for callers holding only an
+/// immutable `&AuthorityState` (clones `state` lazily inside the boxed future only when
+/// legacy finite grants actually exist, keeping the caller's async frame minimal).
+pub(crate) async fn migrate_legacy_finite_cert_grants_best_effort_ref(
+    store: &mut ClientStore,
+    state: &AuthorityState,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+) -> LegacyCertGrantMigrationOutcome {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || sk_owner.public_key() != state.pk_owner()
+    {
+        return LegacyCertGrantMigrationOutcome::default();
+    }
+
+    let targets = hosts_needing_legacy_cert_grant_migration(state);
+    if targets.is_empty() {
+        return LegacyCertGrantMigrationOutcome::default();
+    }
+
+    let mut owned_state = state.clone();
+    Box::pin(async move {
+        migrate_legacy_finite_cert_grants_best_effort_inner(
+            store,
+            &mut owned_state,
+            client,
+            sk_owner,
+            targets,
+        )
+        .await
+    })
+    .await
+}
+
+async fn migrate_legacy_finite_cert_grants_best_effort_inner(
+    store: &mut ClientStore,
+    state: &mut AuthorityState,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    targets: Vec<Ed25519PublicKey>,
+) -> LegacyCertGrantMigrationOutcome {
+    let mut outcome = LegacyCertGrantMigrationOutcome::default();
+
+    let group_id = state.group_id();
+    let pen_slug = store
+        .get_pen(&group_id)
+        .map(|r| r.pen_slug.clone())
+        .unwrap_or_else(|| group_id.to_hex());
+
+    for (idx, host_pk) in targets.iter().copied().enumerate() {
+        let (grant_id, entry) = match build_sentinel_cert_grant_entry(sk_owner, state, host_pk) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(
+                    pen = %pen_slug,
+                    host = %host_pk.to_hex(),
+                    %err,
+                    "failed constructing sentinel CertGrant during legacy grant migration; will retry on next owner write"
+                );
+                outcome.failed_hosts += 1;
+                continue;
+            }
+        };
+
+        let mut next_state = state.clone();
+        if let Err(err) = next_state.apply_entry(entry.clone(), None) {
+            tracing::warn!(
+                pen = %pen_slug,
+                host = %host_pk.to_hex(),
+                %err,
+                "failed locally applying sentinel CertGrant during legacy grant migration; will retry on next owner write"
+            );
+            outcome.failed_hosts += 1;
+            continue;
+        }
+
+        if let Err(err) = client
+            .append_entry(sk_owner, &group_id, &entry, None, &[])
+            .await
+        {
+            tracing::warn!(
+                pen = %pen_slug,
+                host = %host_pk.to_hex(),
+                seq = entry.body.seq,
+                %err,
+                "registry rejected or failed sentinel CertGrant migration (non-fatal; will retry on next owner write)"
+            );
+            outcome.failed_hosts += targets.len() - idx;
+            break;
+        }
+
+        let entry_seq = entry.body.seq;
+        *state = next_state;
+        if let Err(err) = store.mutate_pen_with_locked_post_commit(
+            &group_id,
+            Some(state),
+            |updated_rec| {
+                updated_rec.record_verified_authority_head(state);
+                updated_rec.owner_epoch = state.owner_epoch();
+                Ok(())
+            },
+            |_, _| Ok(()),
+        ) {
+            tracing::warn!(
+                pen = %pen_slug,
+                host = %host_pk.to_hex(),
+                seq = entry_seq,
+                %err,
+                "sentinel CertGrant was accepted by registry but local store persist failed (non-fatal; next sync will reconcile)"
+            );
+        }
+        outcome.issued_grants.push((host_pk, grant_id, entry_seq));
+    }
+
+    outcome
 }
 
 /// Resolved server + certificate scope preview printed before signing `issue-grant`.
@@ -193,43 +421,13 @@ pub async fn issue_cert_grant(
     )?;
     let host_pk = host_cand.device_pubkey;
 
-    let grant_id = GrantId::generate()?;
     let expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
-
-    let ns1_grant_sig = sign_acme_root_grant(
-        &sk_owner,
-        &rec.group_id,
-        state.owner_epoch(),
-        &grant_id,
-        &host_pk,
-        expires_at_unix,
-    );
-
-    let next_seq = state.head_seq() + 1;
-    let entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: rec.group_id,
-        seq: next_seq,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id,
-            host_pubkey: host_pk,
-            expires_at_unix,
-            ns1_grant_sig,
-        }),
-    }
-    .sign(&sk_owner)?;
+    let (grant_id, entry) = build_sentinel_cert_grant_entry(&sk_owner, &state, host_pk)?;
 
     state.apply_entry(entry.clone(), None)?;
     store.persist_pending_op_if_pen_active(&entry)?;
     let mut registry_synced = false;
-    if let Some(client) = client_opt {
+    if let Some(ref client) = client_opt {
         client
             .append_entry(&sk_owner, &rec.group_id, &entry, None, &[])
             .await?;
@@ -255,6 +453,13 @@ pub async fn issue_cert_grant(
         },
         |_, _| Ok(()),
     )?;
+
+    if let Some(ref client) = client_opt {
+        let _ = migrate_legacy_finite_cert_grants_best_effort(
+            store, &mut state, client, &sk_owner,
+        )
+        .await;
+    }
 
     Ok(IssueCertGrantOutcome {
         group_id: rec.group_id,

@@ -2055,12 +2055,16 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .render_help()
         .to_string();
-    for hidden_share in ["  url", "  pac", "  add", "  remove"] {
+    for hidden_share in ["  url", "  pac", "  add"] {
         assert!(
             !share_help.contains(hidden_share),
             "hidden share subcommand {hidden_share:?} leaked into share --help:\n{share_help}"
         );
     }
+    assert!(
+        share_help.contains("  remove"),
+        "`hogman share --help` must expose `remove` subcommand:\n{share_help}"
+    );
 
     // Verify EVERY public leaf command exposes <= 3 command-specific visible option flags
     // (excluding global `--json` and built-in `--help`/`--version`).
@@ -2083,6 +2087,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             "hogman inbox" => 6,
             "hogman knock" => 5,
             "hogman init" => 4,
+            "hogman open" => 4,
             _ => 3,
         };
         assert!(
@@ -4037,14 +4042,19 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
 }
 
 #[test]
-fn clap_parses_events_subcommand_and_exposes_visible_help() {
+fn clap_parses_events_subcommand_and_exposes_in_help_all() {
     use clap::CommandFactory;
 
     let mut root = Cli::command();
     let root_help = root.render_help().to_string();
     assert!(
-        root_help.contains("  events"),
-        "events must be a visible top-level subcommand in root --help:\n{root_help}"
+        !root_help.contains("  events"),
+        "events must be hidden from default root --help under T-55:\n{root_help}"
+    );
+    let all_help = super::render_all_commands_help();
+    assert!(
+        all_help.contains("  events"),
+        "events must appear in `hogman help --all`:\n{all_help}"
     );
     let events_help = root
         .find_subcommand_mut("events")
@@ -4593,7 +4603,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
 }
 
 #[test]
-fn open_own_device_flag_conflicts_with_show_and_keeps_flag_budget_at_three() {
+fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
     use clap::CommandFactory;
 
     let mut root = Cli::command();
@@ -4602,39 +4612,97 @@ fn open_own_device_flag_conflicts_with_show_and_keeps_flag_budget_at_three() {
         .unwrap()
         .render_help()
         .to_string();
-    for expected in ["--pen", "--own-device", "--show"] {
+    for expected in ["--pen", "--verify", "--own-device", "--show"] {
         assert!(
             open_help.contains(expected),
             "open --help must expose {expected}:\n{open_help}"
         );
     }
-    for hidden in ["--ttl", "--max-drops"] {
+    for hidden in ["--ttl", "--max-drops", "--one", "--client-only"] {
         assert!(
-            !open_help.contains(hidden),
-            "open --help must keep {hidden} hidden to stay within <= 3 visible flags:\n{open_help}"
+            !open_help.contains(&format!("  {hidden}")),
+            "open --help must keep {hidden} out of the visible flag list:\n{open_help}"
         );
     }
+    assert!(
+        open_help.contains("auto-approves") && open_help.contains("Ctrl-C"),
+        "open --help must include clear auto-approve warning in after_help:\n{open_help}"
+    );
     match Cli::try_parse_from(["hogman", "open", "--own-device", "--pen", "myfarm"])
         .unwrap()
         .command
     {
         Commands::Open {
             own_device,
+            verify,
             show,
+            one,
+            client_only,
             pen,
             ..
         } => {
             assert!(own_device);
+            assert!(!verify);
             assert!(!show);
+            assert!(!one);
+            assert!(!client_only);
             assert_eq!(pen.as_deref(), Some("myfarm"));
         }
         other => panic!("unexpected: {other:?}"),
     }
-    assert!(
-        Cli::try_parse_from(["hogman", "open", "--own-device", "--show", "--pen", "myfarm"])
-            .is_err(),
-        "--own-device must conflict with --show"
-    );
+    match Cli::try_parse_from([
+        "hogman",
+        "open",
+        "--pen",
+        "myfarm",
+        "--one",
+        "--client-only",
+        "--ttl",
+        "10m",
+    ])
+    .unwrap()
+    .command
+    {
+        Commands::Open {
+            one,
+            client_only,
+            ttl,
+            max_drops,
+            ..
+        } => {
+            assert!(one);
+            assert!(client_only);
+            assert_eq!(ttl.as_deref(), Some("10m"));
+            assert_eq!(max_drops, None);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "open", "--max", "5", "--verify"])
+        .unwrap()
+        .command
+    {
+        Commands::Open {
+            verify, max_drops, ..
+        } => {
+            assert!(verify);
+            assert_eq!(max_drops, Some(5));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    for bad_argv in [
+        vec!["hogman", "open", "--own-device", "--show", "--pen", "myfarm"],
+        vec!["hogman", "open", "--verify", "--show"],
+        vec!["hogman", "open", "--one", "--show"],
+        vec!["hogman", "open", "--one", "--max", "2"],
+        vec!["hogman", "open", "--one", "--own-device"],
+        vec!["hogman", "open", "--client-only", "--own-device"],
+        vec!["hogman", "open", "--client-only", "--show"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad_argv).is_err(),
+            "conflicting flags must fail closed: {bad_argv:?}"
+        );
+    }
     assert!(
         Cli::try_parse_from(["hogman", "open", "--own-device", "--ttl", "10m"]).is_ok(),
         "hidden --ttl must still parse with --own-device"
@@ -4859,6 +4927,220 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
         }) => assert_eq!(pen.as_deref(), Some("lab")),
         other => panic!("unexpected connect list parse: {other:?}"),
     }
+}
+
+#[test]
+fn t55_trimmed_root_help_16_everyday_verbs_help_all_share_remove_knock_device_and_doctor_hints() {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let visible_subs: BTreeSet<String> = root
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        .map(|s| s.get_name().to_owned())
+        .collect();
+    let expected_visible: BTreeSet<String> = [
+        "init", "open", "knock", "approve", "kick", "share", "listen", "connect", "apply", "send",
+        "receive", "msg", "vt100", "status", "doctor", "update",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        visible_subs, expected_visible,
+        "default `hogman --help` must expose strictly the 16 everyday verbs"
+    );
+
+    let root_help = root.render_help().to_string();
+    assert!(
+        root_help.contains("hogman recover")
+            && root_help.contains("hogman leave")
+            && root_help.contains("hogman help --all"),
+        "default root --help must include recovery/leave and `hogman help --all` footer:\n{root_help}"
+    );
+    for hidden_user_cmd in [
+        "close",
+        "shout",
+        "inbox",
+        "sync",
+        "grant",
+        "key",
+        "member",
+        "pen",
+        "leave",
+        "unshare",
+        "stream",
+        "recover",
+        "service",
+        "browser-setup",
+        "export",
+        "events",
+        "proxy-url",
+        "server",
+    ] {
+        assert!(
+            !root_help.contains(&format!("  {hidden_user_cmd} ")),
+            "hidden command {hidden_user_cmd:?} leaked into default root --help:\n{root_help}"
+        );
+    }
+
+    // `hogman help --all` detection and rendered output.
+    let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(super::is_help_all_invocation(&os(&["hogman", "help", "--all"])));
+    assert!(super::is_help_all_invocation(&os(&["hogman", "help", "-a"])));
+    assert!(super::is_help_all_invocation(&os(&[
+        "hogman",
+        "--verbose",
+        "--state-dir",
+        "/tmp/x",
+        "help",
+        "--all",
+    ])));
+    assert!(!super::is_help_all_invocation(&os(&["hogman", "help"])));
+    assert!(!super::is_help_all_invocation(&os(&["hogman", "status"])));
+
+    let all_help = super::render_all_commands_help();
+    for expected_in_all in [
+        "  close",
+        "  shout",
+        "  inbox",
+        "  sync",
+        "  grant",
+        "  key",
+        "  member",
+        "  pen",
+        "  leave",
+        "  unshare",
+        "  stream",
+        "  recover",
+        "  service",
+        "  browser-setup",
+        "  export",
+        "  events",
+        "  proxy-url",
+        "  server",
+    ] {
+        assert!(
+            all_help.contains(expected_in_all),
+            "`hogman help --all` must list {expected_in_all:?}:\n{all_help}"
+        );
+    }
+    for internal in ["  native-host", "  issue-grant"] {
+        assert!(
+            !all_help.contains(internal),
+            "strictly internal command {internal:?} must stay hidden in `hogman help --all`:\n{all_help}"
+        );
+    }
+
+    // Hidden top-level commands remain 100% parseable for scripts, bots, and power users.
+    for argv in [
+        vec!["hogman", "close", "--all"],
+        vec!["hogman", "shout", "hello"],
+        vec!["hogman", "inbox"],
+        vec!["hogman", "sync"],
+        vec!["hogman", "grant", "renew"],
+        vec!["hogman", "key", "status"],
+        vec!["hogman", "member", "rename", "old", "new"],
+        vec!["hogman", "pen", "list"],
+        vec!["hogman", "leave", "demo", "--yes"],
+        vec!["hogman", "unshare", "docs", "--pen", "demo"],
+        vec!["hogman", "stream", "listen", "--allow", "@alice/box"],
+        vec!["hogman", "recover", "--pen", "demo", "--dry-run"],
+        vec!["hogman", "service", "status"],
+        vec!["hogman", "browser-setup", "--status"],
+        vec!["hogman", "export"],
+        vec!["hogman", "events"],
+        vec!["hogman", "proxy-url", "--all"],
+        vec!["hogman", "server", "enable", "alice"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&argv).is_ok(),
+            "hidden command must still parse cleanly: {argv:?}"
+        );
+    }
+
+    // `hogman share remove` aliases `hogman unshare` cleanly.
+    match Cli::try_parse_from(["hogman", "share", "remove", "docs", "--pen", "demo"])
+        .unwrap()
+        .command
+    {
+        Commands::Share(ShareArgs {
+            action:
+                Some(ShareCommand::Remove {
+                    name,
+                    pen,
+                    offline,
+                }),
+            ..
+        }) => {
+            assert_eq!(name, "docs");
+            assert_eq!(pen.as_deref(), Some("demo"));
+            assert!(!offline);
+        }
+        other => panic!("unexpected share remove parse: {other:?}"),
+    }
+
+    // `hogman knock --device` alias works cleanly (#147 / D-132).
+    match Cli::try_parse_from(["hogman", "knock", "hgd1.fake", "--device", "my-laptop"])
+        .unwrap()
+        .command
+    {
+        Commands::Knock(args) => {
+            assert_eq!(args.device_name.as_deref(), Some("my-laptop"));
+        }
+        other => panic!("unexpected knock parse: {other:?}"),
+    }
+
+    // `hogman doctor --help` and rendered report hints.
+    let doctor_help = root
+        .find_subcommand_mut("doctor")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for hint in [
+        "hogman sync",
+        "hogman browser-setup",
+        "hogman service status",
+        "hogman grant renew",
+        "hogman help --all",
+    ] {
+        assert!(
+            doctor_help.contains(hint),
+            "doctor --help must mention {hint:?}:\n{doctor_help}"
+        );
+    }
+
+    let ok_report = crate::doctor::DoctorReport {
+        checks: vec![crate::doctor::DoctorCheck {
+            name: "state".to_owned(),
+            status: crate::doctor::CheckStatus::Pass,
+            detail: "ok".to_owned(),
+            remediation: None,
+        }],
+    };
+    assert!(
+        !ok_report.render_plain().contains("Maintenance commands:"),
+        "all-passing doctor report must omit maintenance footer"
+    );
+
+    let warn_report = crate::doctor::DoctorReport {
+        checks: vec![crate::doctor::DoctorCheck {
+            name: "browser".to_owned(),
+            status: crate::doctor::CheckStatus::Warn,
+            detail: "manifest missing".to_owned(),
+            remediation: None,
+        }],
+    };
+    let warn_plain = warn_report.render_plain();
+    assert!(
+        warn_plain.contains("hogman sync")
+            && warn_plain.contains("hogman browser-setup")
+            && warn_plain.contains("hogman help --all"),
+        "warning/failing doctor report must include maintenance footer:\n{warn_plain}"
+    );
 }
 
 #[test]

@@ -33,6 +33,7 @@ pub(crate) mod ops_cli_tests;
 #[cfg(test)]
 mod tests;
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -246,6 +247,51 @@ fn format_error_block(
     rendered
 }
 
+/// Strictly internal subcommands kept hidden even in `hogman help --all`.
+const STRICTLY_INTERNAL_SUBCOMMANDS: &[&str] = &["native-host", "issue-grant"];
+
+/// Returns `true` when raw argv invokes `hogman [global flags...] help --all` (or `help -a`).
+pub fn is_help_all_invocation(raw_args: &[OsString]) -> bool {
+    let mut i = 1usize; // skip argv[0]
+    while i < raw_args.len() {
+        let Some(arg) = raw_args[i].to_str() else {
+            return false;
+        };
+        if matches!(arg, "--json" | "--verbose" | "--allow-insecure-http") {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "--state-dir" | "--password-file") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--state-dir=") || arg.starts_with("--password-file=") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let rest: Vec<Option<&str>> = raw_args[i..].iter().map(|s| s.to_str()).collect();
+    matches!(
+        rest.as_slice(),
+        [Some("help"), Some("--all")] | [Some("help"), Some("-a")]
+    )
+}
+
+/// Renders full top-level help showing all user-facing commands (everyday + hidden admin,
+/// recovery, and scripting commands; keeps strictly internal `native-host` and `issue-grant` hidden).
+pub fn render_all_commands_help() -> String {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command().mut_subcommands(|sub| {
+        if STRICTLY_INTERNAL_SUBCOMMANDS.contains(&sub.get_name()) {
+            sub
+        } else {
+            sub.hide(false)
+        }
+    });
+    cmd.render_help().to_string()
+}
+
 /// Executes a parsed [`Cli`] invocation.
 pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     if cli.allow_insecure_http {
@@ -322,10 +368,13 @@ fn dispatch_cli_command(
         }),
         Commands::Open {
             pen,
+            verify,
             own_device,
+            show,
+            one,
+            client_only,
             ttl,
             max_drops,
-            show,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
             if show {
@@ -339,15 +388,19 @@ fn dispatch_cli_command(
                 .await
                 .map(|_| ())
             } else {
-                knock::run_pobox_open_with_password_file(
+                knock::run_pobox_open_with_options(
                     &ctx.state_dir,
                     ctx.allow_insecure_http,
                     ctx.json,
-                    pen.as_deref(),
-                    ttl.as_deref(),
-                    max_drops,
-                    own_device,
-                    ctx.password_file.as_deref(),
+                    knock::OpenDoorCliOptions {
+                        pen: pen.as_deref(),
+                        duration: ttl.as_deref(),
+                        max_drops: if one { Some(1) } else { max_drops },
+                        own_device,
+                        verify,
+                        client_only,
+                        password_file: ctx.password_file.as_deref(),
+                    },
                     &mut io,
                 )
                 .await

@@ -775,6 +775,238 @@ async fn poll_knock_pickup_throttles_door_get_and_returns_approved() {
 }
 
 #[tokio::test]
+async fn poll_knock_pickup_close_race_returns_approved_on_periodic_and_deadline_rechecks() {
+    // (a) Periodic recheck close-race: probe_pen_exists returns None, then owner commits
+    //     AddDevice + closes door right before pobox_get_door_payload returns None ->
+    //     poll_knock_pickup_with_clock runs final probe_pen_exists and returns Approved.
+    {
+        let fx = setup_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let sk_dev = Ed25519SecretKey::generate().unwrap();
+        let door_id = [0x61; POBOX_ID_LEN];
+        {
+            let mut st = fx.mock.lock().unwrap();
+            st.doors
+                .insert(hex::encode(door_id), (vec![0u8; 4], Vec::new()));
+            st.probe_calls = 0;
+            st.door_get_calls = 0;
+            st.approve_after_probes = Some(usize::MAX);
+            st.approve_and_close_on_door_get = true;
+        }
+
+        let clock = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let clock_now = Arc::clone(&clock);
+        let clock_sleep = Arc::clone(&clock);
+        let outcome = super::knock::poll_knock_pickup_with_clock(
+            &client,
+            &sk_dev,
+            &fx.group_id,
+            &door_id,
+            Duration::from_millis(500),
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+            move || *clock_now.lock().unwrap(),
+            move |d| {
+                *clock_sleep.lock().unwrap() += d;
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            KnockWaitOutcome::Approved,
+            "periodic door-close race must re-probe and return Approved, not DoorClosedOrExpired"
+        );
+        let st = fx.mock.lock().unwrap();
+        assert_eq!(st.door_get_calls, 1);
+        assert!(
+            st.probe_calls >= 2,
+            "expected initial probe(s) plus final recheck probe, got {}",
+            st.probe_calls
+        );
+    }
+
+    // (b1) Deadline timeout race: probe_pen_exists returns None on final tick at now >= deadline,
+    //      door is still open, and approval lands right before timeout exit -> final probe returns Approved.
+    {
+        let fx = setup_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let sk_dev = Ed25519SecretKey::generate().unwrap();
+        let door_id = [0x62; POBOX_ID_LEN];
+        {
+            let mut st = fx.mock.lock().unwrap();
+            st.doors
+                .insert(hex::encode(door_id), (vec![0u8; 4], Vec::new()));
+            st.probe_calls = 0;
+            st.door_get_calls = 0;
+            // Ticks at t=0, 10, 20, 30 -> 4 loop-top probes return None; then final deadline recheck is probe #5 -> Approved!
+            st.approve_after_probes = Some(5);
+            st.approve_and_close_on_door_get = false;
+        }
+
+        let clock = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let clock_now = Arc::clone(&clock);
+        let clock_sleep = Arc::clone(&clock);
+        let outcome = super::knock::poll_knock_pickup_with_clock(
+            &client,
+            &sk_dev,
+            &fx.group_id,
+            &door_id,
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            move || *clock_now.lock().unwrap(),
+            move |d| {
+                *clock_sleep.lock().unwrap() += d;
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            KnockWaitOutcome::Approved,
+            "deadline timeout race must re-probe and return Approved, not TimedOut"
+        );
+        let st = fx.mock.lock().unwrap();
+        assert_eq!(st.probe_calls, 5);
+        assert_eq!(st.door_get_calls, 1);
+    }
+
+    // (b2) Deadline door-close race: at now >= deadline, pobox_get_door_payload returns None
+    //      right after owner approved & closed -> final probe returns Approved.
+    {
+        let fx = setup_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let sk_dev = Ed25519SecretKey::generate().unwrap();
+        let door_id = [0x63; POBOX_ID_LEN];
+        {
+            let mut st = fx.mock.lock().unwrap();
+            st.doors
+                .insert(hex::encode(door_id), (vec![0u8; 4], Vec::new()));
+            st.probe_calls = 0;
+            st.door_get_calls = 0;
+            st.approve_after_probes = Some(usize::MAX);
+            st.approve_and_close_on_door_get = true;
+        }
+
+        let clock = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let clock_now = Arc::clone(&clock);
+        let clock_sleep = Arc::clone(&clock);
+        let outcome = super::knock::poll_knock_pickup_with_clock(
+            &client,
+            &sk_dev,
+            &fx.group_id,
+            &door_id,
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            move || *clock_now.lock().unwrap(),
+            move |d| {
+                *clock_sleep.lock().unwrap() += d;
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            KnockWaitOutcome::Approved,
+            "deadline door-close race must re-probe and return Approved, not DoorClosedOrExpired"
+        );
+        let st = fx.mock.lock().unwrap();
+        assert_eq!(st.door_get_calls, 1);
+        assert_eq!(st.probe_calls, 5);
+    }
+
+    // (c) Door genuinely closed with no approval -> returns DoorClosedOrExpired after final recheck.
+    {
+        let fx = setup_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let sk_dev = Ed25519SecretKey::generate().unwrap();
+        let door_id = [0x64; POBOX_ID_LEN];
+        {
+            let mut st = fx.mock.lock().unwrap();
+            st.doors.clear();
+            st.probe_calls = 0;
+            st.door_get_calls = 0;
+            st.approve_after_probes = Some(usize::MAX);
+            st.approve_and_close_on_door_get = false;
+        }
+
+        let clock = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let clock_now = Arc::clone(&clock);
+        let clock_sleep = Arc::clone(&clock);
+        let outcome = super::knock::poll_knock_pickup_with_clock(
+            &client,
+            &sk_dev,
+            &fx.group_id,
+            &door_id,
+            Duration::from_millis(500),
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+            move || *clock_now.lock().unwrap(),
+            move |d| {
+                *clock_sleep.lock().unwrap() += d;
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            KnockWaitOutcome::DoorClosedOrExpired,
+            "genuinely closed door without approval must return DoorClosedOrExpired"
+        );
+        let st = fx.mock.lock().unwrap();
+        assert_eq!(st.door_get_calls, 1);
+        // 4 ticks (t=0,20,40,60) + 1 final recheck probe = 5 probes.
+        assert_eq!(st.probe_calls, 5);
+    }
+}
+
+#[tokio::test]
+async fn knock_against_closed_or_consumed_door_returns_loud_error() {
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let rec = fx.owner_store.get_pen(&fx.group_id).unwrap().clone();
+    let opened = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        600,
+        Some(1),
+        false,
+    )
+    .await
+    .unwrap();
+    // Close the door before knocking.
+    let closed = close_pobox_door(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &fx.sk_owner,
+        &fx.group_id,
+        &opened.door_id,
+    )
+    .await
+    .unwrap();
+    assert!(closed);
+
+    let err = fetch_and_verify_door_for_knock(&client, &opened.door_key)
+        .await
+        .expect_err("knock against closed door must fail loudly");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("closed") && msg.contains("already used") && msg.contains("single-use"),
+        "expected loud closed/used-key error, got: {msg}"
+    );
+}
+
+#[tokio::test]
 async fn list_pobox_owner_requests_acks_invalid_envelope() {
     let mut fx = setup_pen_fixture().await;
     let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();

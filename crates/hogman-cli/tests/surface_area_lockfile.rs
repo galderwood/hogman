@@ -384,11 +384,13 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         proto: Some("tcp".to_owned()),
         direct_only: true,
         http_identity: true,
+        peer_identity_key: Some("{home}/.example-addon/run/peer_identity.key".to_owned()),
     };
     let connect = ConnectManifestEntry {
         service: "api".to_owned(),
         bind: "127.0.0.1:9001".to_owned(),
         peer: Some("@alice/laptop".to_owned()),
+        browser_exit: true,
     };
     let service = ServiceManifestEntry {
         exec: vec!["/usr/local/bin/example-addon".to_owned(), "--serve".to_owned()],
@@ -442,11 +444,13 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         proto: _,
         direct_only: _,
         http_identity: _,
+        peer_identity_key: _,
     } = &listener;
     let ConnectManifestEntry {
         service: _,
         bind: _,
         peer: _,
+        browser_exit: _,
     } = &connect;
 
     // Compiler-enforced exhaustive enum lock on `AllowManifestValue` (NEVER add `_ =>`).
@@ -499,12 +503,22 @@ fn surface_area_lockfile_hogman_toml_schema_exact_fields() {
         .expect("listener TOML table");
     assert_eq!(
         keys_of(listener_tbl),
-        set_of(&["target", "allow", "proto", "direct_only", "http_identity"])
+        set_of(&[
+            "target",
+            "allow",
+            "proto",
+            "direct_only",
+            "http_identity",
+            "peer_identity_key",
+        ])
     );
     let connect_tbl = pen_tbl["connects"]["conn"]
         .as_table()
         .expect("connect TOML table");
-    assert_eq!(keys_of(connect_tbl), set_of(&["service", "bind", "peer"]));
+    assert_eq!(
+        keys_of(connect_tbl),
+        set_of(&["service", "bind", "peer", "browser_exit"])
+    );
 
     // Relocated-binary guard (`#6634`): verify exact public type inventory in `manifest/schema.rs`.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -850,6 +864,11 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
         ),
         (
             "crates/hogman-client-core/src/state/fs_security.rs",
+            "RETIRED_AGENT_RESULTS_DIRNAME",
+            "agent_results",
+        ),
+        (
+            "crates/hogman-client-core/src/state/fs_security.rs",
             "RETIRED_SEALED_SECRETS_DIRNAME",
             "sealed_secrets",
         ),
@@ -937,9 +956,13 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
         ("crates/hogman-hostd/src/config/hostd.rs", "cert_status.json"),
         ("crates/hogman-hostd/src/config/streams_file.rs", "streams.json"),
         ("crates/hogman-net/src/cert_status.rs", "cert_status.json"),
-        // Per-pen `<state_dir>/pobox/<gid>/` files (envelopes & sent echo are confidential).
+        // Per-pen `<state_dir>/pobox/<gid>/` files (envelopes & sent echo are confidential;
+        // inbox.json / sent_dms.json are legacy v0.2.14 read+zero-wipe migration inputs into
+        // envelopes/ and sent_envelopes.json — zero new persistent state schemas).
+        ("crates/hogman-client-core/src/state/pobox.rs", "inbox.json"),
         ("crates/hogman-client-core/src/state/pobox.rs", "index.json"),
         ("crates/hogman-client-core/src/state/pobox.rs", "replay.json"),
+        ("crates/hogman-client-core/src/state/pobox.rs", "sent_dms.json"),
         ("crates/hogman-client-core/src/state/pobox.rs", "sent_envelopes.json"),
     ]
     .into_iter()

@@ -51,7 +51,9 @@ use super::api_server::{
 };
 use super::api_server::{default_api_socket_dir, default_api_socket_path};
 use super::developer_api_config::{DeveloperApiConfig, PenAllowMatch, load_developer_api_config};
-use super::connects::{ConnectSupervisor, EphemeralConnectEntry, MAX_PERSISTENT_CONNECTS_TOTAL};
+use super::connects::{
+    ConnectSupervisor, EphemeralConnectEntry, LiveBrowserExitStatus, MAX_PERSISTENT_CONNECTS_TOTAL,
+};
 use super::ephemeral_stream::{EphemeralDialError, MAX_EPHEMERAL_LISTENERS_GLOBAL};
 use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
@@ -65,7 +67,7 @@ use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;
 use super::snapshots::{
     AdminDashboardSnapshot, build_admin_dashboard_snapshot_with_cache,
-    build_native_host_snapshot_with_cache,
+    build_native_host_snapshot_with_cache, build_native_host_snapshot_with_cache_and_exits,
 };
 
 pub(super) struct RunningPen {
@@ -147,6 +149,8 @@ pub(crate) struct DaemonInner {
     pub(super) pending_join_tasks: std::sync::Mutex<HashMap<GroupId, JoinHandle<()>>>,
     pub(super) store_watcher_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) shares_watcher_task: Mutex<Option<JoinHandle<()>>>,
+    pub(super) snapshot_publish_notify: Arc<Notify>,
+    pub(super) snapshot_publisher_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) direct_hints: RwLock<HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>>,
     snapshot_server: Mutex<Option<DaemonSnapshotServer>>,
     ipc_server: Mutex<Option<DaemonIpcServer>>,
@@ -170,6 +174,11 @@ impl Drop for DaemonInner {
         }
         if let Ok(mut shares_watcher) = self.shares_watcher_task.try_lock()
             && let Some(handle) = shares_watcher.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut snapshot_pub) = self.snapshot_publisher_task.try_lock()
+            && let Some(handle) = snapshot_pub.take()
         {
             handle.abort();
         }
@@ -224,6 +233,8 @@ impl DaemonInner {
             pending_join_tasks: std::sync::Mutex::new(HashMap::new()),
             store_watcher_task: Mutex::new(None),
             shares_watcher_task: Mutex::new(None),
+            snapshot_publish_notify: Arc::new(Notify::new()),
+            snapshot_publisher_task: Mutex::new(None),
             direct_hints: RwLock::new(HashMap::new()),
             snapshot_server: Mutex::new(None),
             ipc_server: Mutex::new(None),
@@ -282,13 +293,19 @@ impl DaemonRuntime {
             let api_sock_path = config.api_socket_path.clone();
             let cache_for_prep = Arc::clone(&authority_cache);
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let startup_now_unix = ops::unix_now_secs();
                 super::sync_loop::sweep_expired_door_keys_on_startup(
                     &state_dir_for_prep,
-                    ops::unix_now_secs(),
+                    startup_now_unix,
                 );
                 super::sync_loop::sweep_non_active_pen_gmks_on_startup(&state_dir_for_prep);
                 super::sync_loop::sweep_retired_wakes_files_on_startup(&state_dir_for_prep);
                 super::sync_loop::sweep_retired_sealed_secrets_on_startup(&state_dir_for_prep);
+                super::sync_loop::sweep_retired_agent_results_on_startup(&state_dir_for_prep);
+                super::sync_loop::migrate_legacy_pobox_files_on_startup(
+                    &state_dir_for_prep,
+                    startup_now_unix,
+                );
 
                 // Condition 3 (`@swinherd` #5425) + Step 2 §3.2 + Compute Substrate v4 §4.1:
                 // block daemon <state_dir>, <state_dir>/api, api.sock, dial.sock, daemon.sock,
@@ -418,6 +435,8 @@ impl DaemonRuntime {
             pending_join_tasks: std::sync::Mutex::new(HashMap::new()),
             store_watcher_task: Mutex::new(None),
             shares_watcher_task: Mutex::new(None),
+            snapshot_publish_notify: Arc::new(Notify::new()),
+            snapshot_publisher_task: Mutex::new(None),
             direct_hints: RwLock::new(direct_hints),
             snapshot_server: Mutex::new(snapshot_server),
             ipc_server: Mutex::new(None),
@@ -676,6 +695,8 @@ impl DaemonRuntime {
         *runtime.inner.store_watcher_task.lock().await = Some(watcher);
         let shares_watcher = runtime.inner.spawn_shares_watcher();
         *runtime.inner.shares_watcher_task.lock().await = Some(shares_watcher);
+        let snapshot_publisher = runtime.inner.spawn_snapshot_publisher();
+        *runtime.inner.snapshot_publisher_task.lock().await = Some(snapshot_publisher);
         Ok(runtime)
     }
 
@@ -935,6 +956,52 @@ impl DaemonInner {
             .iter()
             .filter_map(|(gid, p)| p.proxy.as_ref().map(|proxy| (*gid, proxy.port())))
             .collect()
+    }
+
+    pub(super) async fn active_ports_and_browser_exits(
+        &self,
+    ) -> (HashMap<GroupId, u16>, HashMap<GroupId, Vec<LiveBrowserExitStatus>>) {
+        let pens = self.active_pens.lock().await;
+        let mut ports = HashMap::with_capacity(pens.len());
+        let mut exits = HashMap::new();
+        for (&gid, p) in pens.iter() {
+            if let Some(proxy) = p.proxy.as_ref() {
+                ports.insert(gid, proxy.port());
+            }
+            if !p.cancel.is_cancelled() {
+                let pen_exits = p.connect_supervisor.live_browser_exits();
+                if !pen_exits.is_empty() {
+                    exits.insert(gid, pen_exits);
+                }
+            }
+        }
+        (ports, exits)
+    }
+
+    /// Coalesced non-blocking trigger requesting an immediate [`Self::publish_snapshots`] pass
+    /// (used when `ConnectSupervisor` flips a `browser_exit` connect's readiness).
+    pub(super) fn schedule_native_snapshot_publish(&self) {
+        self.snapshot_publish_notify.notify_one();
+    }
+
+    fn spawn_snapshot_publisher(self: &Arc<Self>) -> JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        let notify = Arc::clone(&self.snapshot_publish_notify);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = notify.notified() => {
+                        let Some(inner) = weak.upgrade() else {
+                            break;
+                        };
+                        inner.publish_snapshots().await;
+                    }
+                }
+            }
+        })
     }
 
     /// Returns the set of `pen_slug`s currently shared by more than one non-cancelled active pen
@@ -1519,14 +1586,17 @@ impl DaemonInner {
     }
 
     async fn build_current_native_snapshot(&self) -> NativeHostSnapshot {
-        let ports = self.active_ports_map().await;
+        let (ports, browser_exits) = self.active_ports_and_browser_exits().await;
         let _guard = self.store_lock.lock().await;
         let state_dir = self.config.state_dir.clone();
         let authority_cache = Arc::clone(&self.authority_cache);
         tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-            Ok(store) => {
-                build_native_host_snapshot_with_cache(&store, &ports, Some(&authority_cache))
-            }
+            Ok(store) => build_native_host_snapshot_with_cache_and_exits(
+                &store,
+                &ports,
+                &browser_exits,
+                Some(&authority_cache),
+            ),
             Err(err) => {
                 tracing::warn!(%err, "daemon failed opening client store for native snapshot");
                 NativeHostSnapshot::v2(Vec::new())
@@ -1540,15 +1610,16 @@ impl DaemonInner {
     }
 
     pub(super) async fn publish_snapshots(&self) {
-        let ports = self.active_ports_map().await;
+        let (ports, browser_exits) = self.active_ports_and_browser_exits().await;
         let native_snap = {
             let _guard = self.store_lock.lock().await;
             let state_dir = self.config.state_dir.clone();
             let authority_cache = Arc::clone(&self.authority_cache);
             tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-                Ok(store) => Some(build_native_host_snapshot_with_cache(
+                Ok(store) => Some(build_native_host_snapshot_with_cache_and_exits(
                     &store,
                     &ports,
+                    &browser_exits,
                     Some(&authority_cache),
                 )),
                 Err(err) => {
@@ -1578,6 +1649,9 @@ impl DaemonInner {
         }
         if let Some(shares_watcher) = self.shares_watcher_task.lock().await.take() {
             shares_watcher.abort();
+        }
+        if let Some(snapshot_pub) = self.snapshot_publisher_task.lock().await.take() {
+            snapshot_pub.abort();
         }
         {
             let mut pending = self

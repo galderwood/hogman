@@ -3,8 +3,11 @@
 // Loaded as an ES module by Chrome/Firefox background workers, popup, and tests.
 
 import {
+  EXIT_PROVIDER_MAX_LEN,
+  EXIT_SLUG_RE,
   FAIL_CLOSED_FIREFOX,
   FAIL_CLOSED_PROXY,
+  MAX_NATIVE_EXITS,
   V2_DEFAULT_PEN_APEX,
   V2_EPHEMERAL_PORT_MAX,
   V2_EPHEMERAL_PORT_MIN,
@@ -36,6 +39,31 @@ export function isValidV2EphemeralPort(port) {
 
 export function isValidV2PenSlug(slug) {
   return typeof slug === "string" && !slug.includes("--") && V2_PEN_SLUG_RE.test(slug);
+}
+
+export function isValidExitSlug(slug) {
+  return typeof slug === "string" && EXIT_SLUG_RE.test(slug);
+}
+
+export function isLoopbackHost(rawHost) {
+  const host = normalizeHost(rawHost);
+  if (!host) return false;
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    (host.length > 10 && host.endsWith(".localhost"))
+  );
+}
+
+export function normalizeActiveExitPref(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (typeof raw.pen !== "string" || typeof raw.name !== "string") return null;
+  const pen = normalizeHost(raw.pen);
+  const name = raw.name.trim().toLowerCase();
+  if (!isValidV2PenSlug(pen) || !isValidExitSlug(name)) return null;
+  return { pen, name };
 }
 
 export function isValidV2ShareSlug(slug) {
@@ -109,7 +137,18 @@ export function isValidV2Zone(zone) {
 
 function isValidProxyTarget(val) {
   if (val === FAIL_CLOSED_PROXY) return true;
+  if (typeof val !== "string") return false;
   const m = /^PROXY 127\.0\.0\.1:(\d+)$/.exec(val);
+  if (!m) return false;
+  return isValidV2EphemeralPort(Number(m[1]));
+}
+
+// Strict validator for Browser Exit PAC targets — strictly separate from
+// pen proxy targets (`isValidProxyTarget`) and never allows "; DIRECT".
+export function isValidExitTarget(val) {
+  if (val === "DIRECT" || val === FAIL_CLOSED_PROXY) return true;
+  if (typeof val !== "string") return false;
+  const m = /^SOCKS5 127\.0\.0\.1:(\d+)$/.exec(val);
   if (!m) return false;
   return isValidV2EphemeralPort(Number(m[1]));
 }
@@ -315,6 +354,68 @@ export function sanitizeNativeSnapshot(raw) {
   }
 
   pens.sort((a, b) => (b.zone.length - a.zone.length) || a.zone.localeCompare(b.zone));
+
+  const pensBySlug = new Map();
+  for (const p of pens) {
+    pensBySlug.set(p.pen, p);
+  }
+
+  const exits = [];
+  const seenExits = new Set();
+  const rawExits = Array.isArray(raw && raw.exits) ? raw.exits : [];
+  for (const item of rawExits) {
+    if (exits.length >= MAX_NATIVE_EXITS) break;
+    if (!item || typeof item !== "object") continue;
+    if (
+      typeof item.pen !== "string" ||
+      typeof item.name !== "string" ||
+      typeof item.service !== "string"
+    ) {
+      continue;
+    }
+    const pen = normalizeHost(item.pen);
+    const name = item.name;
+    const service = item.service;
+    if (
+      !isValidV2PenSlug(pen) ||
+      !isValidV2Zone(`${pen}.${ZONE_SUFFIX}`) ||
+      !isValidExitSlug(name) ||
+      !isValidExitSlug(service) ||
+      !isValidV2EphemeralPort(item.port)
+    ) {
+      continue;
+    }
+    const key = `${pen}/${name}`;
+    if (seenExits.has(key)) continue;
+
+    const matchingPen = pensBySlug.get(pen);
+    const penBlocked = Boolean(
+      matchingPen && (matchingPen.squatted || matchingPen.deleted || matchingPen.quarantined),
+    );
+    const up = !penBlocked && Boolean(item.up);
+
+    let provider = "";
+    if (typeof item.provider === "string") {
+      if (!UNSAFE_DISPLAY_CHAR_RE.test(item.provider)) {
+        const trimmed = item.provider.trim();
+        if (trimmed.length > 0 && [...trimmed].length <= EXIT_PROVIDER_MAX_LEN) {
+          provider = trimmed;
+        }
+      }
+    }
+
+    seenExits.add(key);
+    exits.push({
+      pen,
+      name,
+      service,
+      provider,
+      port: item.port,
+      up,
+    });
+  }
+  exits.sort((a, b) => a.pen.localeCompare(b.pen) || a.name.localeCompare(b.name));
+
   const rawProxyKind = typeof (raw && raw.os_proxy_kind) === "string" ? raw.os_proxy_kind : "";
   const version = typeof (raw && raw.version) === "string" ? raw.version : "";
 
@@ -323,8 +424,53 @@ export function sanitizeNativeSnapshot(raw) {
     version,
     pslListed: Boolean(raw && raw.psl_listed),
     pens,
+    exits,
     osProxyConflict: Boolean(raw && raw.os_proxy_conflict),
     osProxyKind: rawProxyKind.length <= 64 ? rawProxyKind : "",
+  };
+}
+
+// resolveActiveExitState resolves the active Browser Exit target strictly
+// fail-closed: when an exit is selected and healthy while connected, routes
+// via SOCKS5 127.0.0.1:<port> (with remote DNS); otherwise (disconnected,
+// daemon stopped, exit down/removed, or pen quarantined) fails closed to
+// 0.0.0.0:1 so ordinary browsing never leaks the user's real IP.
+export function resolveActiveExitState(exits, activeExitPref, connected) {
+  const pref = normalizeActiveExitPref(activeExitPref);
+  if (!pref) {
+    return {
+      active: false,
+      status: "off",
+      target: "DIRECT",
+      firefoxProxy: { type: "direct" },
+      entry: null,
+    };
+  }
+  const list = Array.isArray(exits) ? exits : [];
+  const entry =
+    connected === true
+      ? list.find((e) => e && e.pen === pref.pen && e.name === pref.name) || null
+      : null;
+  if (connected === true && entry && entry.up === true && isValidV2EphemeralPort(entry.port)) {
+    return {
+      active: true,
+      status: "active",
+      target: `SOCKS5 127.0.0.1:${entry.port}`,
+      firefoxProxy: {
+        type: "socks",
+        host: "127.0.0.1",
+        port: entry.port,
+        proxyDNS: true,
+      },
+      entry,
+    };
+  }
+  return {
+    active: true,
+    status: "offline",
+    target: FAIL_CLOSED_PROXY,
+    firefoxProxy: FAIL_CLOSED_FIREFOX,
+    entry,
   };
 }
 
@@ -426,12 +572,16 @@ export function computeEffectiveRoutes(pens, profilePrefs = {}) {
 }
 
 // buildPACScript generates a pure-data, fail-closed V2 PAC script in memory.
-// Routes only valid single-label `<share>--<pen>.<apex>` hosts to ephemeral
-// loopback ports (1024..65535), strictly rejecting any `.` before `.<apex>`,
-// reserved share slugs, and partial pen suffixes such as `app--foobar.<apex>`
-// against pen `bar`. Never interpolates raw strings as JS code, never uses
-// dnsResolve(), and never appends "; DIRECT".
-export function buildPACScript(routes = {}) {
+// Precedence:
+//   1. `p.hogpen.network` and `*.p.hogpen.network` strictly first (unchanged).
+//   2. When activeExitTarget !== "DIRECT": loopback hosts (`localhost`,
+//      `*.localhost`, `127.0.0.1`, `::1`, `[::1]`) return `"DIRECT"`, and all
+//      other hosts return `activeExitTarget` (`SOCKS5 127.0.0.1:<port>` or
+//      `FAIL_CLOSED_PROXY`).
+//   3. Otherwise `"DIRECT"`.
+// Never interpolates raw strings as JS code, never uses dnsResolve(), and never
+// appends "; DIRECT". Invalid activeExitTarget values fail closed.
+export function buildPACScript(routes = {}, activeExitTarget = "DIRECT") {
   const safeInput = routes && typeof routes === "object" ? routes : {};
   const zones = Object.keys(safeInput).sort((a, b) => (b.length - a.length) || a.localeCompare(b));
   const v2Pens = [];
@@ -448,6 +598,10 @@ export function buildPACScript(routes = {}) {
     }
   }
 
+  const safeExitTarget = isValidExitTarget(activeExitTarget)
+    ? activeExitTarget
+    : FAIL_CLOSED_PROXY;
+
   return [
     "// Generated in memory by the Hogman browser extension.",
     `var APEX = ${JSON.stringify(ZONE_SUFFIX)};`,
@@ -457,6 +611,7 @@ export function buildPACScript(routes = {}) {
     `var V2_RESERVED = ${JSON.stringify(V2_RESERVED_SHARE_SLUGS)};`,
     `var SHARE_RE = ${V2_SHARE_SLUG_RE.toString()};`,
     `var FAIL_CLOSED = ${JSON.stringify(FAIL_CLOSED_PROXY)};`,
+    `var EXIT_TARGET = ${JSON.stringify(safeExitTarget)};`,
     "function FindProxyForURL(url, host) {",
     '  host = String(host || "").toLowerCase().replace(/\\.+$/, "");',
     "  if (host === APEX) return FAIL_CLOSED;",
@@ -479,6 +634,10 @@ export function buildPACScript(routes = {}) {
     "      }",
     "    }",
     "    return FAIL_CLOSED;",
+    "  }",
+    '  if (EXIT_TARGET !== "DIRECT") {',
+    '    if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || (host.length > 10 && host.slice(-10) === ".localhost")) return "DIRECT";',
+    "    return EXIT_TARGET;",
     "  }",
     '  return "DIRECT";',
     "}",

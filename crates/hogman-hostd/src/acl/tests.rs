@@ -1804,6 +1804,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         acl.host_pubkey(),
         PeerIdentityView {
             handle: "owner".to_owned(),
+            device_name: "owner-host".to_owned(),
             member_id: mid_host,
         },
     );
@@ -1811,6 +1812,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         peer.pk,
         PeerIdentityView {
             handle: "alice".to_owned(),
+            device_name: "alice-laptop".to_owned(),
             member_id: mid_peer,
         },
     );
@@ -1820,6 +1822,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         stranger,
         PeerIdentityView {
             handle: "stranger".to_owned(),
+            device_name: "unknown-box".to_owned(),
             member_id: [0x33; 16],
         },
     );
@@ -1829,6 +1832,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         acl.peer_identity(&peer.pk),
         Some(PeerIdentityView {
             handle: "alice".to_owned(),
+            device_name: "alice-laptop".to_owned(),
             member_id: mid_peer,
         })
     );
@@ -1843,6 +1847,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         acl.host_pubkey(),
         PeerIdentityView {
             handle: "owner".to_owned(),
+            device_name: "owner-host".to_owned(),
             member_id: mid_host,
         },
     );
@@ -1850,6 +1855,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         peer.pk,
         PeerIdentityView {
             handle: "alice".to_owned(),
+            device_name: "alice-laptop".to_owned(),
             member_id: mid_peer,
         },
     );
@@ -1857,6 +1863,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         peer2.pk,
         PeerIdentityView {
             handle: "bob".to_owned(),
+            device_name: "bob-box".to_owned(),
             member_id: [0x44; 16],
         },
     );
@@ -1901,6 +1908,7 @@ async fn peer_identities_update_prune_on_revoke_and_clear_on_rotate_owner_and_st
         peer_pk,
         PeerIdentityView {
             handle: "alice-new".to_owned(),
+            device_name: "alice-laptop".to_owned(),
             member_id: mid_peer,
         },
     );

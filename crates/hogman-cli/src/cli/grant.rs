@@ -3,14 +3,17 @@
 use std::sync::Arc;
 
 use anyhow::bail;
+use hogman_dag::GroupId;
 
 use crate::ops::{
-    issue_cert_grant, parse_pen_target, prepare_issue_grant_target, renew_due_cert_grants,
-    resolve_pen, unix_now_secs,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, EXPIRING_GRANT_WARN_THRESHOLD_SECS,
+    RENEW_GRANT_THRESHOLD_SECS, collect_expiring_cert_grants_within, issue_cert_grant,
+    parse_pen_target, prepare_issue_grant_target, renew_due_cert_grants, resolve_pen,
+    unix_now_secs,
 };
 use crate::state::{
-    ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, PenLifecycleStatus, open_hot_keychain,
-    open_owner_vault_with_cache,
+    ClientStore, OwnerCustodyKind, OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache,
+    PenLifecycleStatus, open_hot_keychain, open_owner_vault_with_cache,
 };
 
 use super::CliContext;
@@ -223,4 +226,411 @@ pub(super) async fn run_issue_grant(
         println!("  Expires: {expires_str} (seq {})", out.entry_seq);
     }
     Ok(())
+}
+
+/// Best-effort opportunistic renewal of active HTTPS host `CertGrant`s expiring within
+/// `<= 30 days` ([`RENEW_GRANT_THRESHOLD_SECS`]) during interactive Owner CLI commands (`T-55`).
+///
+/// Strictly enforces:
+/// - Fast exit with ZERO network calls and ZERO vault reads when `offline`, pen is inactive,
+///   local device is not the active owner, or no local active HTTPS host grant expires within 30d.
+/// - Renews ONLY if the owner vault is [`OwnerCustodyKind::PlaintextFile`] OR
+///   ([`OwnerCustodyKind::PasswordSealed`] AND already unlocked in `owner.cache()`).
+/// - NEVER prompts for an owner password when sealed & locked (prints a 1-line stderr tip only
+///   if any active HTTPS host grant expires within `<= 14d`).
+/// - Writes all notices strictly to `stderr` so `--json` stdout stays pure.
+/// - Non-fatal: logs warnings on registry/network errors and NEVER fails the parent command.
+pub(crate) async fn maybe_renew_expiring_cert_grants_opportunistically(
+    allow_insecure_http: bool,
+    json: bool,
+    store: &mut ClientStore,
+    owner: &OwnerKeyVault,
+    group_id: GroupId,
+    offline: bool,
+) -> usize {
+    maybe_renew_expiring_cert_grants_opportunistically_at(
+        allow_insecure_http,
+        json,
+        store,
+        owner,
+        group_id,
+        offline,
+        unix_now_secs(),
+    )
+    .await
+}
+
+pub(crate) async fn maybe_renew_expiring_cert_grants_opportunistically_at(
+    allow_insecure_http: bool,
+    json: bool,
+    store: &mut ClientStore,
+    owner: &OwnerKeyVault,
+    group_id: GroupId,
+    offline: bool,
+    now_unix: i64,
+) -> usize {
+    if offline {
+        return 0;
+    }
+    let Some(rec) = store.get_pen(&group_id).cloned() else {
+        return 0;
+    };
+    if !matches!(rec.status, PenLifecycleStatus::Active)
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
+        return 0;
+    }
+    let Ok(Some(auth_state)) = store.load_pen_authority_log_readonly(&group_id) else {
+        return 0;
+    };
+    let Ok(info) = owner.inspect_owner_state(group_id) else {
+        return 0;
+    };
+    if info.active_pk_owner != Some(auth_state.pk_owner()) {
+        return 0;
+    }
+
+    let due = collect_expiring_cert_grants_within(
+        &auth_state,
+        &rec,
+        Some(store.root_dir()),
+        now_unix,
+        RENEW_GRANT_THRESHOLD_SECS,
+    );
+    if due.is_empty() {
+        return 0;
+    }
+
+    let can_sign = match info.custody {
+        OwnerCustodyKind::PlaintextFile => true,
+        OwnerCustodyKind::PasswordSealed => owner
+            .cache()
+            .is_some_and(|cache| cache.is_unlocked(group_id)),
+        OwnerCustodyKind::Absent => false,
+    };
+    if !can_sign {
+        if !json
+            && info.custody == OwnerCustodyKind::PasswordSealed
+            && due
+                .iter()
+                .any(|g| g.remaining_secs <= EXPIRING_GRANT_WARN_THRESHOLD_SECS)
+        {
+            let safe_slug = sanitize_cli_display(&rec.pen_slug);
+            eprintln!(
+                "Note: {} host CertGrant(s) in pen '{safe_slug}' expire within 14d; run 'hogman grant renew --pen {safe_slug}' to renew.",
+                due.len()
+            );
+        }
+        return 0;
+    }
+
+    match renew_due_cert_grants(
+        store,
+        owner,
+        &group_id.to_hex(),
+        AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
+        false,
+        allow_insecure_http,
+        now_unix,
+    )
+    .await
+    {
+        Ok(out) => {
+            if !out.renewed.is_empty() {
+                let safe_slug = sanitize_cli_display(&out.pen_slug);
+                eprintln!(
+                    "Renewed {} expiring host CertGrant(s) in pen '{safe_slug}' ({}d).",
+                    out.renewed.len(),
+                    AUTO_SERVER_CERT_GRANT_TTL_DAYS,
+                );
+            }
+            out.renewed.len()
+        }
+        Err(err) => {
+            tracing::warn!(
+                pen = %rec.pen_slug,
+                %err,
+                "opportunistic host CertGrant renewal failed; continuing parent command"
+            );
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use hogman_dag::test_support::{DagFixture, TempStateDir};
+    use hogman_dag::{
+        CanonicalCbor, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp, LogOp,
+        PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, derive_pen_transport_key, sign_acme_root_grant,
+    };
+    use hogman_test_support::pobox_door_mock::{MockState, spawn_mock_registry};
+    use url::Url;
+
+    use super::*;
+    use crate::ops::{
+        load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
+        store_owner_secret_key, store_pen_gmk,
+    };
+    use crate::state::{
+        PenClientRecord, UnlockedOwnerKeys, open_hot_keychain, open_owner_vault,
+        seal_active_hgo1_bundle,
+    };
+
+    struct GrantFixture {
+        dir: TempStateDir,
+        group_id: GroupId,
+        host_pk: hogman_dag::Ed25519PublicKey,
+        sk_owner: hogman_dag::Ed25519SecretKey,
+        owner_kem: hogman_dag::HybridKemKeyPair,
+        mock: Arc<Mutex<MockState>>,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn setup_grant_fixture(expires_in_days: i64, now_unix: i64) -> GrantFixture {
+        let dir = TempStateDir::new("opp-grant-renew");
+        let mut store = ClientStore::open(dir.path().to_path_buf()).unwrap();
+        let hot = open_hot_keychain(dir.path()).unwrap();
+        let owner = open_owner_vault(dir.path()).unwrap();
+        let master_seed = load_or_init_master_seed(&hot).unwrap();
+
+        let mut dag = DagFixture::new_pen_with_builder(
+            "farm",
+            true,
+            true,
+            |gid| derive_pen_transport_key(&master_seed, gid),
+            |_, _, _, _| {},
+        );
+        let host_pk = dag.initial_device_pk;
+        let grant_id = GrantId::generate().unwrap();
+        let expires_at_unix = now_unix + expires_in_days * 86_400;
+        let ns1_grant_sig = sign_acme_root_grant(
+            &dag.owner_sk,
+            &dag.group_id,
+            dag.state.owner_epoch(),
+            &grant_id,
+            &host_pk,
+            expires_at_unix,
+        );
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: dag.group_id,
+            seq: dag.state.head_seq() + 1,
+            prev_hash: dag.state.head_hash(),
+            owner_epoch: dag.state.owner_epoch(),
+            recovery_epoch: dag.state.recovery_epoch(),
+            author: dag.owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_pk,
+                expires_at_unix,
+                ns1_grant_sig,
+            }),
+        }
+        .sign(&dag.owner_sk)
+        .unwrap();
+        dag.state.apply_entry(grant_entry.clone(), None).unwrap();
+
+        let signed_dir = dag.signed_directory();
+        let mock = Arc::new(Mutex::new(MockState {
+            entries: vec![
+                (1, dag.genesis_entry().clone()),
+                (grant_entry.body.seq, grant_entry),
+            ],
+            directory_cbor: Some(signed_dir.to_canonical_cbor().unwrap()),
+            ..Default::default()
+        }));
+        let (registry_url, server) = spawn_mock_registry(Arc::clone(&mock)).await;
+
+        let mut rec = PenClientRecord::new_active(
+            dag.group_id,
+            dag.genesis_hash(),
+            "farm".to_owned(),
+            "p.hogpen.example".to_owned(),
+            host_pk,
+            dag.owner_pk,
+            dag.rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            dag.state.head_seq(),
+            dag.state.head_hash(),
+            registry_url,
+            vec![Url::parse("https://relay.example").unwrap()],
+            Some(dag.directory.clone()),
+        );
+        rec.record_verified_authority_head(&dag.state);
+        rec.cached_host_shares.insert(
+            host_pk,
+            vec![HostShareEntry {
+                slug: "docs".to_owned(),
+                kind: HostShareKind::Web,
+                display_name: Some("Docs".to_owned()),
+                stream_proto: None,
+                default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
+            }],
+        );
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&dag.state).unwrap();
+        let owner_kem = dag.owner_kem.expect("owner kem");
+        store_owner_secret_key(&owner, dag.group_id, &dag.owner_sk).unwrap();
+        store_owner_kem_keypair(&owner, dag.group_id, &owner_kem).unwrap();
+        store_pen_gmk(&hot, dag.group_id, &dag.gmk).unwrap();
+        store_device_hybrid_kem(&hot, dag.group_id, &dag.initial_device_kem).unwrap();
+
+        GrantFixture {
+            dir,
+            group_id: dag.group_id,
+            host_pk,
+            sk_owner: dag.owner_sk,
+            owner_kem,
+            mock,
+            _server: server,
+        }
+    }
+
+    #[tokio::test]
+    async fn opportunistic_renewal_renews_unsealed_and_already_unlocked_hgo1_and_skips_when_not_due_or_locked()
+    {
+        let now_unix: i64 = 1_770_000_000;
+
+        // 1. Unsealed owner with grant expiring in 20 days (<= 30d): renews opportunistically!
+        {
+            let fx = setup_grant_fixture(20, now_unix).await;
+            let mut store = ClientStore::open(fx.dir.path().to_path_buf()).unwrap();
+            let owner = open_owner_vault_with_cache(fx.dir.path(), Arc::new(OwnerUnlockCache::new()))
+                .unwrap();
+            let renewed = maybe_renew_expiring_cert_grants_opportunistically_at(
+                true,
+                false,
+                &mut store,
+                &owner,
+                fx.group_id,
+                false,
+                now_unix,
+            )
+            .await;
+            assert_eq!(renewed, 1, "unsealed owner must renew <= 30d grant");
+            let state = store
+                .load_pen_authority_log_readonly(&fx.group_id)
+                .unwrap()
+                .unwrap();
+            let best_exp = state
+                .effective_active_grants()
+                .filter(|(_, g)| g.host_pubkey == fx.host_pk)
+                .map(|(_, g)| g.expires_at_unix)
+                .max()
+                .unwrap();
+            assert_eq!(
+                best_exp,
+                now_unix + AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400
+            );
+            assert!(fx.mock.lock().unwrap().event_log.contains(&"append_entry"));
+        }
+
+        // 2. Grant with > 30d remaining (45 days): ZERO network calls!
+        {
+            let fx = setup_grant_fixture(45, now_unix).await;
+            let mut store = ClientStore::open(fx.dir.path().to_path_buf()).unwrap();
+            let owner = open_owner_vault_with_cache(fx.dir.path(), Arc::new(OwnerUnlockCache::new()))
+                .unwrap();
+            let renewed = maybe_renew_expiring_cert_grants_opportunistically_at(
+                true,
+                false,
+                &mut store,
+                &owner,
+                fx.group_id,
+                false,
+                now_unix,
+            )
+            .await;
+            assert_eq!(renewed, 0);
+            let mock = fx.mock.lock().unwrap();
+            assert_eq!(
+                mock.probe_calls, 0,
+                "grants with > 30d remaining must make zero network calls"
+            );
+            assert!(mock.event_log.is_empty());
+        }
+
+        // 3. Password-sealed HGO1 vault:
+        //    (a) Locked -> NEVER prompts, ZERO network calls, NEVER fails!
+        //    (b) Already unlocked in session cache -> renews opportunistically!
+        {
+            let fx = setup_grant_fixture(10, now_unix).await;
+            let mut store = ClientStore::open(fx.dir.path().to_path_buf()).unwrap();
+            let cache = Arc::new(OwnerUnlockCache::new());
+            let owner = open_owner_vault_with_cache(fx.dir.path(), Arc::clone(&cache)).unwrap();
+            let pw = zeroize::Zeroizing::new("test-owner-vault-pw".to_owned());
+            let sealed = seal_active_hgo1_bundle(
+                fx.group_id,
+                &fx.sk_owner,
+                Some(&fx.owner_kem),
+                &pw,
+            )
+            .unwrap();
+            owner
+                .write_sealed_active_owner_vault(fx.group_id, &sealed)
+                .unwrap();
+            owner
+                .wipe_legacy_plaintext_active_owner_files(fx.group_id)
+                .unwrap();
+            store
+                .mutate_pen_atomic(&fx.group_id, |rec| {
+                    rec.owner_vault_sealed = true;
+                    Ok(())
+                })
+                .unwrap();
+
+            // (a) Locked vault: skips silently with zero network calls and no error.
+            let renewed_locked = maybe_renew_expiring_cert_grants_opportunistically_at(
+                true,
+                false,
+                &mut store,
+                &owner,
+                fx.group_id,
+                false,
+                now_unix,
+            )
+            .await;
+            assert_eq!(renewed_locked, 0);
+            assert_eq!(
+                fx.mock.lock().unwrap().probe_calls,
+                0,
+                "locked HGO1 vault must make zero network calls and never prompt"
+            );
+
+            // (b) Already unlocked in cache: renews opportunistically!
+            cache.insert_unlocked(
+                fx.group_id,
+                UnlockedOwnerKeys {
+                    sk_owner: fx.sk_owner.clone(),
+                    owner_kem: Some(fx.owner_kem.clone()),
+                },
+            );
+            let renewed_unlocked = maybe_renew_expiring_cert_grants_opportunistically_at(
+                true,
+                false,
+                &mut store,
+                &owner,
+                fx.group_id,
+                false,
+                now_unix,
+            )
+            .await;
+            assert_eq!(
+                renewed_unlocked, 1,
+                "already-unlocked HGO1 vault must renew <= 30d grant"
+            );
+            assert!(fx.mock.lock().unwrap().event_log.contains(&"append_entry"));
+        }
+    }
 }

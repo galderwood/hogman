@@ -238,6 +238,7 @@ impl EmbeddedTestPen {
     fn hostd_config(&self, shares: Vec<ShareConfig>) -> HostdConfig {
         HostdConfig {
             group_id: self.group_id,
+            pen_slug: "mypen".to_owned(),
             pen_apex: PEN_APEX.to_owned(),
             pinned_genesis_hash: Some(self.state.genesis_hash()),
             pinned_pk_owner: Some(self.owner_sk.public_key()),
@@ -606,6 +607,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
         Arc::clone(&acl),
         Arc::clone(&registry),
         dial_guard.clone(),
+        "mypen",
     );
 
     // Register TcpUdp stream listener BEFORE pivot_port is added to forbidden_self_ports.
@@ -1822,6 +1824,7 @@ async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_a
         pen.peer_pk,
         PeerIdentityView {
             handle: "alice".to_owned(),
+            device_name: "alice-laptop".to_owned(),
             member_id: mid_alice,
         },
     );
@@ -1844,6 +1847,7 @@ async fn embedded_hostd_injects_verified_handle_and_member_id_only_when_pushed_a
         pen.peer_pk,
         PeerIdentityView {
             handle: "alicia".to_owned(),
+            device_name: "alice-laptop".to_owned(),
             member_id: mid_alice,
         },
     );

@@ -110,6 +110,15 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                 ctx.allow_insecure_http,
             )
             .await?;
+            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+                ctx.allow_insecure_http,
+                ctx.json,
+                &mut store,
+                &owner,
+                out.group_id,
+                false,
+            )
+            .await;
 
             if ctx.json {
                 io.write_output(&format!("{}\n", serde_json::to_string_pretty(&out)?))?;
@@ -198,6 +207,15 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                 ctx.allow_insecure_http,
             )
             .await?;
+            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+                ctx.allow_insecure_http,
+                ctx.json,
+                &mut store,
+                &owner,
+                out.group_id,
+                false,
+            )
+            .await;
 
             if ctx.json {
                 io.write_output(&format!("{}\n", serde_json::to_string_pretty(&out)?))?;

@@ -20,8 +20,8 @@ use hogman_dag::cbor::{
     zeroize_cbor_value,
 };
 use hogman_dag::pobox::{
-    DoorSecret, MAX_DIRECT_ENVELOPE_BYTES, MAX_SHOUT_ENVELOPE_BYTES, POBOX_CLOCK_SKEW_SECS,
-    POBOX_ID_LEN, validate_app_namespace,
+    DoorSecret, MAX_DIRECT_ENVELOPE_BYTES, MAX_SHOUT_ENVELOPE_BYTES, POBOX_APP_DM,
+    POBOX_APP_SHOUT, POBOX_CLOCK_SKEW_SECS, POBOX_ID_LEN, validate_app_namespace,
 };
 use hogman_dag::{Ed25519PublicKey, GROUP_ID_LEN, GroupId};
 use serde::de::DeserializeOwned;
@@ -32,7 +32,9 @@ use crate::{CliError, Result};
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
+    ensure_private_dir, read_private_file_bounded_readonly,
+    tighten_existing_private_subdir_best_effort, verify_existing_owner_dir_nofollow,
+    wipe_and_remove_private_file,
 };
 use super::storage::{ClientStore, read_persisted_pens};
 use super::types::{HotKeySlot, HotKeychainStore, KeySyncPolicy};
@@ -67,6 +69,8 @@ pub const ENVELOPE_TTL_SECS: u64 = 7 * 86_400;
 pub const MAX_SENT_ENVELOPE_ENTRIES: usize = 500;
 
 const MAX_SENT_ENVELOPES_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LEGACY_INBOX_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LEGACY_SENT_DMS_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 fn is_lower_hex_of_len(raw: &str, expected_len: usize) -> bool {
     raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -1031,6 +1035,82 @@ pub struct EnvelopeBatchCommitOutcome {
     pub committed: Vec<EnvelopeMeta>,
 }
 
+/// Summary of a one-time legacy `v0.2.14` PO Box file migration (`inbox.json` / `sent_dms.json`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacyPoboxMigrationOutcome {
+    pub inbox_migrated: usize,
+    pub inbox_skipped_expired: usize,
+    pub inbox_skipped_duplicate: usize,
+    pub sent_migrated: usize,
+    pub sent_skipped_duplicate: usize,
+    pub inbox_wiped: bool,
+    pub sent_wiped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyV1InboxKind {
+    DirectText,
+    Shout,
+    PinnedShout,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyV1InboxEntry {
+    kind: LegacyV1InboxKind,
+    sender_pubkey_hex: String,
+    msg_id_hex: String,
+    sent_at_unix: i64,
+    received_at_unix: i64,
+    #[serde(default)]
+    shout_seq: Option<u64>,
+    body_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyV1InboxFile {
+    version: u16,
+    #[serde(default)]
+    shout_cursor: u64,
+    #[serde(default)]
+    last_direct_poll_unix: Option<i64>,
+    entries: Vec<LegacyV1InboxEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyV1SentDmEntry {
+    msg_id_hex: String,
+    recipient: String,
+    sent_at_unix: i64,
+    body_text: String,
+    delivered_devices: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyV1SentDmsFile {
+    version: u16,
+    entries: Vec<LegacyV1SentDmEntry>,
+}
+
+fn path_exists_lstat(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CliError::Io(err)),
+    }
+}
+
+fn legacy_file_validation_err(path: &Path, reason: impl fmt::Display) -> CliError {
+    CliError::Config(format!(
+        "legacy PO Box file '{}' failed validation ({reason}); move it aside to stop seeing this warning — its messages were not migrated",
+        path.display()
+    ))
+}
+
 /// Local echo entry for a Direct Message sent from this device (`sent_envelopes.json`, `0600`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1668,14 +1748,377 @@ impl PoboxEnvelopeStore {
     pub fn list_sent(&self) -> Result<Vec<SentEnvelopeMeta>> {
         Ok(self.sent_store().read()?.0)
     }
+
+    /// One-time, strictly fail-closed migration of legacy `v0.2.14` PO Box files
+    /// (`pobox/<gid>/inbox.json` and `pobox/<gid>/sent_dms.json`) into the unified
+    /// `envelopes/index.json` + `envelopes/<sender>_<msg_id>.bin` and `sent_envelopes.json`
+    /// stores.
+    ///
+    /// - Fast path: if neither legacy file exists (`symlink_metadata` returns `NotFound`),
+    ///   returns immediately with zero lock or disk overhead.
+    /// - Never skips when `envelopes/index.json` or `sent_envelopes.json` already exists:
+    ///   merges deduplicated entries cleanly so hosts upgrading `0.2.14 -> 0.2.15/0.2.16 -> 0.2.17`
+    ///   recover legacy messages without overwriting newer envelopes.
+    /// - Clamps migrated entry expiry timestamps to
+    ///   `now_unix.saturating_add(POBOX_CLOCK_SKEW_SECS) + ENVELOPE_TTL_SECS` so far-future
+    ///   `received_at_unix` values cannot keep decrypted plaintext on disk indefinitely.
+    /// - Validates each legacy file independently and fails closed per file on symlinks, bad
+    ///   permissions, foreign owner, oversized files, corrupt JSON, unknown fields, unsupported
+    ///   version (`!= 1`), invalid hex IDs, or oversized payloads, leaving any failing legacy file
+    ///   untouched on disk while still migrating the other valid legacy file if present.
+    /// - Error messages name the exact failing file path and actionable move-aside guidance.
+    /// - Commits the new `0600` store atomically FIRST, and ONLY THEN zero-wipes and deletes the
+    ///   legacy file via [`wipe_and_remove_private_file`] so decrypted message bodies never
+    ///   outlive the 7-day TTL sweep or explicit `hogman inbox delete`.
+    pub fn migrate_legacy_v1_files_if_present(
+        &self,
+        now_unix: i64,
+    ) -> Result<LegacyPoboxMigrationOutcome> {
+        let (outcome, errors) = self.migrate_legacy_v1_files_detailed(now_unix)?;
+        match errors.len() {
+            0 => Ok(outcome),
+            1 => Err(errors.into_iter().next().expect("checked len == 1")),
+            _ => Err(CliError::Config(
+                errors
+                    .into_iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )),
+        }
+    }
+
+    /// Non-blocking wrapper around [`Self::migrate_legacy_v1_files_if_present`] for live sync,
+    /// daemon startup, and CLI inbox reads.
+    ///
+    /// Migrates whichever legacy `v0.2.14` files (`inbox.json`, `sent_dms.json`) pass validation,
+    /// leaves any corrupt or unreadable legacy file untouched on disk (fail-closed per file), and
+    /// returns any actionable path-scoped warning strings instead of aborting the caller.
+    pub fn migrate_legacy_v1_files_best_effort(
+        &self,
+        now_unix: i64,
+    ) -> (LegacyPoboxMigrationOutcome, Vec<String>) {
+        match self.migrate_legacy_v1_files_detailed(now_unix) {
+            Ok((outcome, errors)) => (
+                outcome,
+                errors.into_iter().map(|e| e.to_string()).collect(),
+            ),
+            Err(err) => (LegacyPoboxMigrationOutcome::default(), vec![err.to_string()]),
+        }
+    }
+
+    fn migrate_legacy_v1_files_detailed(
+        &self,
+        now_unix: i64,
+    ) -> Result<(LegacyPoboxMigrationOutcome, Vec<CliError>)> {
+        tighten_existing_private_subdir_best_effort(&self.state_dir.join("pobox"));
+
+        let pobox_dir = pen_pobox_dir(&self.state_dir, &self.group_id);
+        let legacy_inbox_path = pobox_dir.join("inbox.json");
+        let legacy_sent_path = pobox_dir.join("sent_dms.json");
+
+        // Zero-lock fast path when neither legacy file exists.
+        if !path_exists_lstat(&legacy_inbox_path)? && !path_exists_lstat(&legacy_sent_path)? {
+            return Ok((LegacyPoboxMigrationOutcome::default(), Vec::new()));
+        }
+
+        let _lock = acquire_state_lock_exclusive(&self.state_dir)?;
+        let has_inbox = path_exists_lstat(&legacy_inbox_path)?;
+        let has_sent = path_exists_lstat(&legacy_sent_path)?;
+        if !has_inbox && !has_sent {
+            return Ok((LegacyPoboxMigrationOutcome::default(), Vec::new()));
+        }
+
+        verify_existing_owner_dir_nofollow(&self.state_dir.join("pobox"))?;
+        verify_existing_owner_dir_nofollow(&pobox_dir)?;
+
+        let mut outcome = LegacyPoboxMigrationOutcome::default();
+        let mut errors = Vec::new();
+
+        if has_inbox
+            && let Err(err) =
+                self.migrate_legacy_inbox_locked(&legacy_inbox_path, now_unix, &mut outcome)
+        {
+            errors.push(err);
+        }
+        if has_sent
+            && let Err(err) =
+                self.migrate_legacy_sent_dms_locked(&legacy_sent_path, &pobox_dir, &mut outcome)
+        {
+            errors.push(err);
+        }
+
+        if outcome.inbox_migrated > 0 || outcome.sent_migrated > 0 {
+            tracing::info!(
+                inbox_migrated = outcome.inbox_migrated,
+                inbox_skipped_expired = outcome.inbox_skipped_expired,
+                inbox_skipped_duplicate = outcome.inbox_skipped_duplicate,
+                sent_migrated = outcome.sent_migrated,
+                sent_skipped_duplicate = outcome.sent_skipped_duplicate,
+                "migrated legacy v0.2.14 PO Box files into unified envelope store"
+            );
+        }
+
+        Ok((outcome, errors))
+    }
+
+    fn migrate_legacy_inbox_locked(
+        &self,
+        legacy_inbox_path: &Path,
+        now_unix: i64,
+        outcome: &mut LegacyPoboxMigrationOutcome,
+    ) -> Result<()> {
+        let now_u64 = now_unix.max(0) as u64;
+        let max_received_unix = now_unix.saturating_add(POBOX_CLOCK_SKEW_SECS);
+        let Some(bytes) =
+            read_private_file_bounded_readonly(legacy_inbox_path, MAX_LEGACY_INBOX_FILE_BYTES)
+                .map_err(|err| legacy_file_validation_err(legacy_inbox_path, err))?
+        else {
+            return Ok(());
+        };
+        let parsed: LegacyV1InboxFile = serde_json::from_slice(&bytes)
+            .map_err(|err| legacy_file_validation_err(legacy_inbox_path, err))?;
+        if parsed.version != 1 {
+            return Err(legacy_file_validation_err(
+                legacy_inbox_path,
+                format!("unsupported version {} (expected 1)", parsed.version),
+            ));
+        }
+
+        struct ValidatedLegacyInboxItem {
+            lane: EnvelopeLane,
+            app: &'static str,
+            pinned: bool,
+            sender_pubkey_hex: String,
+            msg_id: [u8; POBOX_ID_LEN],
+            msg_id_hex: String,
+            sent_at_unix: i64,
+            received_at_unix: i64,
+            expires_at_unix: u64,
+            shout_seq: Option<u64>,
+            payload: Vec<u8>,
+        }
+
+        // Validate every entry strictly up front before mutating any state on disk.
+        let mut validated = Vec::with_capacity(parsed.entries.len());
+        for entry in parsed.entries {
+            validate_sender_pubkey_hex(&entry.sender_pubkey_hex)
+                .map_err(|err| legacy_file_validation_err(legacy_inbox_path, err))?;
+            let msg_id = decode_lower_hex_fixed::<POBOX_ID_LEN>(&entry.msg_id_hex, "msg_id")
+                .map_err(|err| legacy_file_validation_err(legacy_inbox_path, err))?;
+            let (lane, app, pinned, max_len) = match entry.kind {
+                LegacyV1InboxKind::DirectText => (
+                    EnvelopeLane::Direct,
+                    POBOX_APP_DM,
+                    false,
+                    MAX_DIRECT_ENVELOPE_BYTES,
+                ),
+                LegacyV1InboxKind::Shout => (
+                    EnvelopeLane::Shout,
+                    POBOX_APP_SHOUT,
+                    false,
+                    MAX_SHOUT_ENVELOPE_BYTES,
+                ),
+                LegacyV1InboxKind::PinnedShout => (
+                    EnvelopeLane::Shout,
+                    POBOX_APP_SHOUT,
+                    true,
+                    MAX_SHOUT_ENVELOPE_BYTES,
+                ),
+            };
+            let payload = entry.body_text.into_bytes();
+            if payload.len() > max_len {
+                return Err(legacy_file_validation_err(
+                    legacy_inbox_path,
+                    format!(
+                        "{:?} entry payload ({} bytes) exceeds maximum {max_len} bytes",
+                        lane,
+                        payload.len()
+                    ),
+                ));
+            }
+            let effective_received = entry.received_at_unix.min(max_received_unix).max(0) as u64;
+            let expires_at_unix = effective_received.saturating_add(ENVELOPE_TTL_SECS);
+            validated.push(ValidatedLegacyInboxItem {
+                lane,
+                app,
+                pinned,
+                sender_pubkey_hex: entry.sender_pubkey_hex,
+                msg_id,
+                msg_id_hex: entry.msg_id_hex,
+                sent_at_unix: entry.sent_at_unix,
+                received_at_unix: entry.received_at_unix,
+                expires_at_unix,
+                shout_seq: entry.shout_seq,
+                payload,
+            });
+        }
+
+        let (mut items, mut cursors) = self.index_store().read_locked()?;
+        let mut cursors_changed = false;
+        if parsed.shout_cursor > cursors.shout_cursor {
+            cursors.shout_cursor = parsed.shout_cursor;
+            cursors_changed = true;
+        }
+        if cursors.last_direct_poll_unix.is_none()
+            && let Some(ts) = parsed.last_direct_poll_unix
+        {
+            cursors.last_direct_poll_unix = Some(ts);
+            cursors_changed = true;
+        }
+
+        let mut written_paths: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut skipped_expired = 0usize;
+        let mut skipped_duplicate = 0usize;
+
+        let commit_res: Result<usize> = (|| {
+            for item in validated {
+                if item.expires_at_unix <= now_u64 {
+                    skipped_expired += 1;
+                    continue;
+                }
+                if items.iter().any(|e| {
+                    e.sender_pubkey_hex == item.sender_pubkey_hex
+                        && e.msg_id_hex == item.msg_id_hex
+                }) {
+                    skipped_duplicate += 1;
+                    continue;
+                }
+                if written_paths.is_empty() {
+                    ensure_private_dir(&self.envelopes_dir())?;
+                }
+                let path = self.payload_path(&item.sender_pubkey_hex, &item.msg_id)?;
+                atomic_write_private(&path, &item.payload)?;
+                written_paths.push((
+                    item.sender_pubkey_hex.clone(),
+                    item.msg_id_hex.clone(),
+                    path,
+                ));
+                items.push(EnvelopeMeta {
+                    lane: item.lane,
+                    app: item.app.to_owned(),
+                    sender_pubkey_hex: item.sender_pubkey_hex,
+                    msg_id_hex: item.msg_id_hex,
+                    sent_at_unix: item.sent_at_unix,
+                    received_at_unix: item.received_at_unix,
+                    expires_at_unix: item.expires_at_unix,
+                    byte_len: item.payload.len(),
+                    shout_seq: item.shout_seq,
+                    pinned: item.pinned,
+                });
+            }
+
+            if !written_paths.is_empty() || cursors_changed {
+                let evicted = self.write_index_bounded_locked(&mut items, &cursors)?;
+                self.wipe_evicted_blobs(&evicted);
+                let mut survived = 0usize;
+                for (s_hex, m_hex, path) in &written_paths {
+                    if items
+                        .iter()
+                        .any(|e| e.sender_pubkey_hex == *s_hex && e.msg_id_hex == *m_hex)
+                    {
+                        survived += 1;
+                    } else {
+                        let _ = wipe_and_remove_private_file(path);
+                    }
+                }
+                Ok(survived)
+            } else {
+                Ok(0)
+            }
+        })();
+
+        let migrated_count = match commit_res {
+            Ok(n) => n,
+            Err(err) => {
+                for (_, _, path) in &written_paths {
+                    let _ = wipe_and_remove_private_file(path);
+                }
+                return Err(err);
+            }
+        };
+
+        // Commit succeeded atomically: now zero-wipe and delete legacy plaintext `inbox.json`.
+        wipe_and_remove_private_file(legacy_inbox_path)?;
+
+        outcome.inbox_migrated = migrated_count;
+        outcome.inbox_skipped_expired = skipped_expired;
+        outcome.inbox_skipped_duplicate = skipped_duplicate;
+        outcome.inbox_wiped = true;
+        Ok(())
+    }
+
+    fn migrate_legacy_sent_dms_locked(
+        &self,
+        legacy_sent_path: &Path,
+        pobox_dir: &Path,
+        outcome: &mut LegacyPoboxMigrationOutcome,
+    ) -> Result<()> {
+        let Some(bytes) =
+            read_private_file_bounded_readonly(legacy_sent_path, MAX_LEGACY_SENT_DMS_FILE_BYTES)
+                .map_err(|err| legacy_file_validation_err(legacy_sent_path, err))?
+        else {
+            return Ok(());
+        };
+        let parsed: LegacyV1SentDmsFile = serde_json::from_slice(&bytes)
+            .map_err(|err| legacy_file_validation_err(legacy_sent_path, err))?;
+        if parsed.version != 1 {
+            return Err(legacy_file_validation_err(
+                legacy_sent_path,
+                format!("unsupported version {} (expected 1)", parsed.version),
+            ));
+        }
+
+        // Validate every entry strictly up front before mutating sent_envelopes.json.
+        for entry in &parsed.entries {
+            if !is_lower_hex_of_len(&entry.msg_id_hex, POBOX_ID_LEN * 2) {
+                return Err(legacy_file_validation_err(
+                    legacy_sent_path,
+                    "invalid msg_id_hex: expected 32 lowercase hex chars",
+                ));
+            }
+        }
+
+        let (mut existing, ()) = self.sent_store().read_locked()?;
+        let mut migrated = 0usize;
+        let mut skipped_duplicate = 0usize;
+        for entry in parsed.entries {
+            if existing.iter().any(|e| e.msg_id_hex == entry.msg_id_hex) {
+                skipped_duplicate += 1;
+                continue;
+            }
+            existing.push(SentEnvelopeMeta {
+                msg_id_hex: entry.msg_id_hex,
+                app: POBOX_APP_DM.to_owned(),
+                recipient: entry.recipient,
+                sent_at_unix: entry.sent_at_unix,
+                body_text: entry.body_text,
+                delivered_devices: entry.delivered_devices,
+            });
+            migrated += 1;
+        }
+
+        if migrated > 0 {
+            ensure_private_dir(pobox_dir)?;
+            // Preserve chronological order so ring eviction drops oldest entries first.
+            existing.sort_by_key(|e| e.sent_at_unix);
+            let _ = self.sent_store().write_locked(&mut existing, &())?;
+        }
+
+        // Commit succeeded atomically: now zero-wipe and delete legacy plaintext `sent_dms.json`.
+        wipe_and_remove_private_file(legacy_sent_path)?;
+
+        outcome.sent_migrated = migrated;
+        outcome.sent_skipped_duplicate = skipped_duplicate;
+        outcome.sent_wiped = true;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    use hogman_dag::pobox::{POBOX_APP_DM, POBOX_APP_SHOUT};
 
     use super::*;
     use crate::state::{InMemoryHotKeychain, open_hot_keychain};
@@ -2308,6 +2751,602 @@ mod tests {
             bounded[MAX_SENT_ENVELOPE_ENTRIES - 1].body_text,
             format!("msg {}", MAX_SENT_ENVELOPE_ENTRIES + 15)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_migration_fast_path_creates_zero_lock_or_dirs() {
+        let dir = temp_store_dir("legacy-fast-path");
+        let gid = GroupId::generate().unwrap();
+        let env_store = PoboxEnvelopeStore::new(&dir, gid);
+        assert!(!dir.exists());
+
+        let outcome = env_store
+            .migrate_legacy_v1_files_if_present(1_750_000_000)
+            .unwrap();
+        assert_eq!(outcome, LegacyPoboxMigrationOutcome::default());
+        assert!(
+            !dir.exists(),
+            "fast path must not create state_dir or .state.lock when legacy files are absent"
+        );
+    }
+
+    #[test]
+    fn legacy_v1_migration_merges_with_existing_v2_index_skips_expired_and_wipes_legacy_files() {
+        let dir = temp_store_dir("legacy-merge-wipe");
+        let gid = GroupId::generate().unwrap();
+        let env_store = PoboxEnvelopeStore::new(&dir, gid);
+        let sender_a = hogman_dag::Ed25519SecretKey::generate().unwrap().public_key();
+        let sender_b = hogman_dag::Ed25519SecretKey::generate().unwrap().public_key();
+        let now = 1_750_000_000i64;
+
+        // Pre-populate envelopes/index.json and sent_envelopes.json to simulate a host upgrading
+        // 0.2.14 -> 0.2.15/0.2.16 -> 0.2.17 where v2 stores ALREADY exist!
+        let existing_id = msg_id_from_u64(10);
+        let existing_env = PendingEnvelope {
+            lane: EnvelopeLane::Direct,
+            app: POBOX_APP_DM.to_owned(),
+            sender_pk: *sender_a.as_bytes(),
+            msg_id: existing_id,
+            sent_at_unix: now - 50,
+            shout_seq: None,
+            pinned: false,
+            payload: b"v2-authoritative-payload".to_vec(),
+        };
+        assert!(env_store.store_untracked(&existing_env, now - 40).unwrap());
+        assert_eq!(env_store.advance_shout_cursor(5).unwrap(), 5);
+        assert_eq!(env_store.last_direct_poll_unix().unwrap(), None);
+
+        let existing_sent_id = hex::encode(msg_id_from_u64(900));
+        env_store
+            .append_sent(SentEnvelopeMeta {
+                msg_id_hex: existing_sent_id.clone(),
+                app: POBOX_APP_DM.to_owned(),
+                recipient: "bob".to_owned(),
+                sent_at_unix: now - 10,
+                body_text: "v2 sent message".to_owned(),
+                delivered_devices: 2,
+            })
+            .unwrap();
+
+        let dm_id = msg_id_from_u64(11);
+        let shout_id = msg_id_from_u64(12);
+        let pinned_id = msg_id_from_u64(13);
+        let expired_id = msg_id_from_u64(14);
+
+        let legacy_inbox = serde_json::json!({
+            "version": 1,
+            "shout_cursor": 12,
+            "last_direct_poll_unix": now - 30,
+            "entries": [
+                {
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": sender_a.to_hex(),
+                    "msg_id_hex": hex::encode(existing_id),
+                    "sent_at_unix": now - 50,
+                    "received_at_unix": now - 40,
+                    "body_text": "stale-legacy-duplicate-must-not-overwrite"
+                },
+                {
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": sender_b.to_hex(),
+                    "msg_id_hex": hex::encode(dm_id),
+                    "sent_at_unix": now - 100,
+                    "received_at_unix": now - 90,
+                    "body_text": "hello from v0.2.14"
+                },
+                {
+                    "kind": "shout",
+                    "sender_pubkey_hex": sender_a.to_hex(),
+                    "msg_id_hex": hex::encode(shout_id),
+                    "sent_at_unix": now - 80,
+                    "received_at_unix": now - 70,
+                    "shout_seq": 7,
+                    "body_text": "regular v1 shout"
+                },
+                {
+                    "kind": "pinned_shout",
+                    "sender_pubkey_hex": sender_a.to_hex(),
+                    "msg_id_hex": hex::encode(pinned_id),
+                    "sent_at_unix": now - 60,
+                    "received_at_unix": now - 55,
+                    "shout_seq": 9,
+                    "body_text": "pinned v1 shout"
+                },
+                {
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": sender_b.to_hex(),
+                    "msg_id_hex": hex::encode(expired_id),
+                    "sent_at_unix": now - (ENVELOPE_TTL_SECS as i64) - 50,
+                    "received_at_unix": now - (ENVELOPE_TTL_SECS as i64),
+                    "body_text": "already expired legacy dm"
+                }
+            ]
+        });
+        let legacy_sent = serde_json::json!({
+            "version": 1,
+            "entries": [
+                {
+                    "msg_id_hex": existing_sent_id,
+                    "recipient": "bob",
+                    "sent_at_unix": now - 10,
+                    "body_text": "duplicate sent dm",
+                    "delivered_devices": 1
+                },
+                {
+                    "msg_id_hex": hex::encode(msg_id_from_u64(901)),
+                    "recipient": "alice",
+                    "sent_at_unix": now - 300,
+                    "body_text": "older v1 sent dm",
+                    "delivered_devices": 1
+                },
+                {
+                    "msg_id_hex": hex::encode(msg_id_from_u64(902)),
+                    "recipient": "carol",
+                    "sent_at_unix": now - 200,
+                    "body_text": "newer v1 sent dm",
+                    "delivered_devices": 3
+                }
+            ]
+        });
+
+        let pobox_dir = pen_pobox_dir(&dir, &gid);
+        let inbox_path = pobox_dir.join("inbox.json");
+        let sent_path = pobox_dir.join("sent_dms.json");
+        atomic_write_private(&inbox_path, &serde_json::to_vec_pretty(&legacy_inbox).unwrap())
+            .unwrap();
+        atomic_write_private(&sent_path, &serde_json::to_vec_pretty(&legacy_sent).unwrap())
+            .unwrap();
+
+        let out = env_store.migrate_legacy_v1_files_if_present(now).unwrap();
+        assert_eq!(
+            out,
+            LegacyPoboxMigrationOutcome {
+                inbox_migrated: 3,
+                inbox_skipped_expired: 1,
+                inbox_skipped_duplicate: 1,
+                sent_migrated: 2,
+                sent_skipped_duplicate: 1,
+                inbox_wiped: true,
+                sent_wiped: true,
+            }
+        );
+
+        // Legacy plaintext files MUST be zero-wiped & removed (NEVER kept as `.v1.bak`).
+        assert!(!inbox_path.exists());
+        assert!(!sent_path.exists());
+        assert!(!pobox_dir.join("inbox.json.v1.bak").exists());
+        assert!(!pobox_dir.join("sent_dms.json.v1.bak").exists());
+
+        // Cursors preserved (`max(5, 12) = 12` and `last_direct_poll_unix` populated from None).
+        assert_eq!(env_store.shout_cursor().unwrap(), 12);
+        assert_eq!(env_store.last_direct_poll_unix().unwrap(), Some(now - 30));
+
+        // Verify merged envelopes + exact payload bytes + 0600 permissions + non-overwrite of duplicate.
+        let listed = env_store.list().unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().all(|m| m.msg_id_hex != hex::encode(expired_id)));
+
+        let dm_meta = listed.iter().find(|m| m.msg_id_hex == hex::encode(dm_id)).unwrap();
+        assert_eq!(dm_meta.lane, EnvelopeLane::Direct);
+        assert_eq!(dm_meta.app, POBOX_APP_DM);
+        assert!(!dm_meta.pinned);
+        assert_eq!(
+            dm_meta.expires_at_unix,
+            ((now - 90) as u64).saturating_add(ENVELOPE_TTL_SECS)
+        );
+        assert_eq!(
+            env_store
+                .load_payload(&sender_b.to_hex(), &dm_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"hello from v0.2.14"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_mode = fs::metadata(env_store.payload_path(&sender_b.to_hex(), &dm_id).unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(bin_mode, 0o600);
+        }
+
+        let shout_meta = listed
+            .iter()
+            .find(|m| m.msg_id_hex == hex::encode(shout_id))
+            .unwrap();
+        assert_eq!(shout_meta.lane, EnvelopeLane::Shout);
+        assert_eq!(shout_meta.app, POBOX_APP_SHOUT);
+        assert!(!shout_meta.pinned);
+        assert_eq!(shout_meta.shout_seq, Some(7));
+
+        let pinned_meta = listed
+            .iter()
+            .find(|m| m.msg_id_hex == hex::encode(pinned_id))
+            .unwrap();
+        assert_eq!(pinned_meta.lane, EnvelopeLane::Shout);
+        assert_eq!(pinned_meta.app, POBOX_APP_SHOUT);
+        assert!(pinned_meta.pinned);
+        assert_eq!(pinned_meta.shout_seq, Some(9));
+
+        assert_eq!(
+            env_store
+                .load_payload(&sender_a.to_hex(), &existing_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"v2-authoritative-payload"
+        );
+
+        // Verify merged sent_envelopes.json chronological order and dedup.
+        let sent = env_store.list_sent().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].body_text, "older v1 sent dm");
+        assert_eq!(sent[0].app, POBOX_APP_DM);
+        assert_eq!(sent[1].body_text, "newer v1 sent dm");
+        assert_eq!(sent[1].delivered_devices, 3);
+        assert_eq!(sent[2].body_text, "v2 sent message");
+
+        // Second run is a clean idempotent no-op.
+        assert_eq!(
+            env_store.migrate_legacy_v1_files_if_present(now).unwrap(),
+            LegacyPoboxMigrationOutcome::default()
+        );
+
+        // Cursor non-regression: if a legacy file somehow arrives with lower cursors while
+        // existing cursors are already set, existing cursors win.
+        let lower_cursor_inbox = serde_json::json!({
+            "version": 1,
+            "shout_cursor": 3,
+            "last_direct_poll_unix": now - 999,
+            "entries": []
+        });
+        atomic_write_private(
+            &inbox_path,
+            &serde_json::to_vec_pretty(&lower_cursor_inbox).unwrap(),
+        )
+        .unwrap();
+        let out2 = env_store.migrate_legacy_v1_files_if_present(now).unwrap();
+        assert!(out2.inbox_wiped);
+        assert!(!inbox_path.exists());
+        assert_eq!(env_store.shout_cursor().unwrap(), 12);
+        assert_eq!(env_store.last_direct_poll_unix().unwrap(), Some(now - 30));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_migration_fails_closed_and_leaves_legacy_files_untouched() {
+        let dir = temp_store_dir("legacy-fail-closed");
+        let gid = GroupId::generate().unwrap();
+        let env_store = PoboxEnvelopeStore::new(&dir, gid);
+        let pobox_dir = pen_pobox_dir(&dir, &gid);
+        let inbox_path = pobox_dir.join("inbox.json");
+        let sent_path = pobox_dir.join("sent_dms.json");
+        let sender_hex = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key()
+            .to_hex();
+        let now = 1_750_000_000i64;
+
+        // 1. Corrupt JSON in inbox.json -> fails closed, file untouched.
+        atomic_write_private(&inbox_path, b"{not valid json").unwrap();
+        assert!(env_store.migrate_legacy_v1_files_if_present(now).is_err());
+        assert_eq!(fs::read(&inbox_path).unwrap(), b"{not valid json");
+
+        // 2. Unknown field in inbox.json (`deny_unknown_fields`) -> fails closed, file untouched.
+        let unknown_field = serde_json::json!({
+            "version": 1,
+            "unexpected": true,
+            "entries": []
+        });
+        atomic_write_private(&inbox_path, &serde_json::to_vec(&unknown_field).unwrap()).unwrap();
+        assert!(env_store.migrate_legacy_v1_files_if_present(now).is_err());
+        assert!(inbox_path.exists());
+
+        // 3. Unsupported version != 1 -> fails closed, file untouched.
+        let bad_ver = serde_json::json!({ "version": 2, "entries": [] });
+        atomic_write_private(&inbox_path, &serde_json::to_vec(&bad_ver).unwrap()).unwrap();
+        assert!(env_store.migrate_legacy_v1_files_if_present(now).is_err());
+        assert!(inbox_path.exists());
+
+        // 4. Invalid sender_pubkey_hex / msg_id_hex -> fails closed before writing any .bin.
+        let bad_hex = serde_json::json!({
+            "version": 1,
+            "entries": [
+                {
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": sender_hex.clone(),
+                    "msg_id_hex": hex::encode(msg_id_from_u64(1)),
+                    "sent_at_unix": now - 5,
+                    "received_at_unix": now - 5,
+                    "body_text": "valid first entry"
+                },
+                {
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": "NOT_HEX",
+                    "msg_id_hex": hex::encode(msg_id_from_u64(2)),
+                    "sent_at_unix": now - 4,
+                    "received_at_unix": now - 4,
+                    "body_text": "bad second entry"
+                }
+            ]
+        });
+        atomic_write_private(&inbox_path, &serde_json::to_vec(&bad_hex).unwrap()).unwrap();
+        assert!(env_store.migrate_legacy_v1_files_if_present(now).is_err());
+        assert!(inbox_path.exists());
+        assert!(
+            env_store.list().unwrap().is_empty(),
+            "partial write must not occur when any entry fails validation"
+        );
+
+        // 5. Oversized shout payload -> fails closed, file untouched.
+        let oversized_shout = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "kind": "shout",
+                "sender_pubkey_hex": sender_hex,
+                "msg_id_hex": hex::encode(msg_id_from_u64(3)),
+                "sent_at_unix": now - 5,
+                "received_at_unix": now - 5,
+                "body_text": "x".repeat(MAX_SHOUT_ENVELOPE_BYTES + 1)
+            }]
+        });
+        atomic_write_private(&inbox_path, &serde_json::to_vec(&oversized_shout).unwrap()).unwrap();
+        assert!(env_store.migrate_legacy_v1_files_if_present(now).is_err());
+        assert!(inbox_path.exists());
+        fs::remove_file(&inbox_path).unwrap();
+
+        // 6. Corrupt / bad-version / invalid-hex sent_dms.json -> fails closed, untouched.
+        atomic_write_private(&sent_path, b"corrupt").unwrap();
+        assert!(env_store.migrate_legacy_v1_files_if_present(now).is_err());
+        assert_eq!(fs::read(&sent_path).unwrap(), b"corrupt");
+
+        let bad_sent = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "msg_id_hex": "UPPERCASE_INVALID_HEX_0000000000",
+                "recipient": "bob",
+                "sent_at_unix": now - 5,
+                "body_text": "hi",
+                "delivered_devices": 1
+            }]
+        });
+        atomic_write_private(&sent_path, &serde_json::to_vec(&bad_sent).unwrap()).unwrap();
+        assert!(env_store.migrate_legacy_v1_files_if_present(now).is_err());
+        assert!(sent_path.exists());
+        assert!(env_store.list_sent().unwrap().is_empty());
+
+        // 7. Unix bad permissions (0644) and symlinks fail closed leaving legacy target untouched.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let valid_sent = serde_json::json!({ "version": 1, "entries": [] });
+            atomic_write_private(&sent_path, &serde_json::to_vec(&valid_sent).unwrap()).unwrap();
+            fs::set_permissions(&sent_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                env_store.migrate_legacy_v1_files_if_present(now).is_err(),
+                "0644 sent_dms.json must fail closed"
+            );
+            assert!(sent_path.exists());
+            fs::remove_file(&sent_path).unwrap();
+
+            let decoy = dir.join("decoy.json");
+            atomic_write_private(
+                &decoy,
+                &serde_json::to_vec(&serde_json::json!({ "version": 1, "entries": [] })).unwrap(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&decoy, &inbox_path).unwrap();
+            assert!(
+                env_store.migrate_legacy_v1_files_if_present(now).is_err(),
+                "symlink at inbox.json must fail closed"
+            );
+            assert!(decoy.exists(), "decoy target must remain untouched");
+            fs::remove_file(&inbox_path).unwrap();
+
+            std::os::unix::fs::symlink(&decoy, &sent_path).unwrap();
+            assert!(
+                env_store.migrate_legacy_v1_files_if_present(now).is_err(),
+                "symlink at sent_dms.json must fail closed"
+            );
+            assert!(decoy.exists(), "decoy target must remain untouched");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_migration_clamps_far_future_received_at_expiry() {
+        let dir = temp_store_dir("legacy-future-expiry-clamp");
+        let gid = GroupId::generate().unwrap();
+        let env_store = PoboxEnvelopeStore::new(&dir, gid);
+        let sender = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key();
+        let now = 1_750_000_000i64;
+        let ten_years_secs = 10i64 * 365 * 86_400;
+        let future_received = now + ten_years_secs;
+        let future_id = msg_id_from_u64(501);
+        let within_skew_id = msg_id_from_u64(502);
+        let within_skew_received = now + (POBOX_CLOCK_SKEW_SECS / 2);
+
+        let pobox_dir = pen_pobox_dir(&dir, &gid);
+        let inbox_path = pobox_dir.join("inbox.json");
+        atomic_write_private(
+            &inbox_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [
+                    {
+                        "kind": "direct_text",
+                        "sender_pubkey_hex": sender.to_hex(),
+                        "msg_id_hex": hex::encode(future_id),
+                        "sent_at_unix": now,
+                        "received_at_unix": future_received,
+                        "body_text": "far future clock skew"
+                    },
+                    {
+                        "kind": "direct_text",
+                        "sender_pubkey_hex": sender.to_hex(),
+                        "msg_id_hex": hex::encode(within_skew_id),
+                        "sent_at_unix": now,
+                        "received_at_unix": within_skew_received,
+                        "body_text": "small clock skew"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out = env_store.migrate_legacy_v1_files_if_present(now).unwrap();
+        assert_eq!(out.inbox_migrated, 2);
+        assert!(out.inbox_wiped);
+        assert!(!inbox_path.exists());
+
+        let expected_clamped_expiry =
+            (now.saturating_add(POBOX_CLOCK_SKEW_SECS) as u64).saturating_add(ENVELOPE_TTL_SECS);
+        let expected_skew_expiry = (within_skew_received as u64).saturating_add(ENVELOPE_TTL_SECS);
+
+        let items = env_store.list().unwrap();
+        let future_meta = items
+            .iter()
+            .find(|m| m.msg_id_hex == hex::encode(future_id))
+            .unwrap();
+        assert_eq!(future_meta.expires_at_unix, expected_clamped_expiry);
+
+        let skew_meta = items
+            .iter()
+            .find(|m| m.msg_id_hex == hex::encode(within_skew_id))
+            .unwrap();
+        assert_eq!(skew_meta.expires_at_unix, expected_skew_expiry);
+
+        // Sweeping 1s before clamped expiry keeps the clamped entry; sweeping at clamped expiry
+        // zero-wipes and deletes it (never kept indefinitely for 10 years!).
+        assert_eq!(
+            env_store.sweep_expired(expected_clamped_expiry - 1).unwrap(),
+            1
+        );
+        assert_eq!(env_store.list().unwrap().len(), 1);
+        assert_eq!(env_store.sweep_expired(expected_clamped_expiry).unwrap(), 1);
+        assert!(env_store.list().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_migration_isolates_corrupt_file_migrates_other_and_includes_path_hint() {
+        let dir = temp_store_dir("legacy-partial-corrupt");
+        let gid = GroupId::generate().unwrap();
+        let env_store = PoboxEnvelopeStore::new(&dir, gid);
+        let pobox_dir = pen_pobox_dir(&dir, &gid);
+        let inbox_path = pobox_dir.join("inbox.json");
+        let sent_path = pobox_dir.join("sent_dms.json");
+        let sender = hogman_dag::Ed25519SecretKey::generate()
+            .unwrap()
+            .public_key();
+        let now = 1_750_000_000i64;
+
+        // Case 1: corrupt inbox.json + valid sent_dms.json via best-effort helper.
+        // Valid sent_dms.json MUST migrate and wipe; corrupt inbox.json stays untouched with a
+        // warning naming its exact path and move-aside recovery guidance.
+        atomic_write_private(&inbox_path, b"{corrupt-inbox").unwrap();
+        atomic_write_private(
+            &sent_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{
+                    "msg_id_hex": hex::encode(msg_id_from_u64(701)),
+                    "recipient": "alice",
+                    "sent_at_unix": now - 10,
+                    "body_text": "valid sent echo despite corrupt inbox",
+                    "delivered_devices": 1
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (out1, warnings1) = env_store.migrate_legacy_v1_files_best_effort(now);
+        assert_eq!(out1.sent_migrated, 1);
+        assert!(out1.sent_wiped);
+        assert!(!out1.inbox_wiped);
+        assert!(!sent_path.exists(), "valid sent_dms.json must be wiped");
+        assert_eq!(
+            fs::read(&inbox_path).unwrap(),
+            b"{corrupt-inbox",
+            "corrupt inbox.json must stay untouched"
+        );
+        assert_eq!(env_store.list_sent().unwrap().len(), 1);
+        assert_eq!(warnings1.len(), 1);
+        assert!(
+            warnings1[0].contains(&inbox_path.display().to_string()),
+            "warning must name exact failing file path: {}",
+            warnings1[0]
+        );
+        assert!(
+            warnings1[0].contains("move it aside"),
+            "warning must include move-aside recovery hint: {}",
+            warnings1[0]
+        );
+
+        // Strict helper still returns Err with the exact path + recovery hint.
+        let strict_err = env_store
+            .migrate_legacy_v1_files_if_present(now)
+            .expect_err("strict helper must return Err for corrupt inbox.json")
+            .to_string();
+        assert!(strict_err.contains(&inbox_path.display().to_string()));
+        assert!(strict_err.contains("move it aside"));
+        fs::remove_file(&inbox_path).unwrap();
+
+        // Case 2: valid inbox.json + corrupt sent_dms.json via strict helper.
+        // Valid inbox.json MUST migrate and wipe; corrupt sent_dms.json stays untouched and Err
+        // names sent_dms.json + move-aside guidance.
+        let dm_id = msg_id_from_u64(702);
+        atomic_write_private(
+            &inbox_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{
+                    "kind": "direct_text",
+                    "sender_pubkey_hex": sender.to_hex(),
+                    "msg_id_hex": hex::encode(dm_id),
+                    "sent_at_unix": now - 20,
+                    "received_at_unix": now - 15,
+                    "body_text": "valid inbox despite corrupt sent_dms"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        atomic_write_private(&sent_path, b"{corrupt-sent").unwrap();
+
+        let err2 = env_store
+            .migrate_legacy_v1_files_if_present(now)
+            .expect_err("strict helper must return Err when sent_dms.json is corrupt")
+            .to_string();
+        assert!(!inbox_path.exists(), "valid inbox.json must be wiped");
+        assert_eq!(
+            fs::read(&sent_path).unwrap(),
+            b"{corrupt-sent",
+            "corrupt sent_dms.json must stay untouched"
+        );
+        assert_eq!(
+            env_store
+                .load_payload(&sender.to_hex(), &dm_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"valid inbox despite corrupt sent_dms"
+        );
+        assert!(err2.contains(&sent_path.display().to_string()));
+        assert!(err2.contains("move it aside"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -292,6 +292,7 @@ where
 
     let pipe_to_stdout = async move {
         let mut decoder = WinStdioFrameDecoder::new();
+        let mut stdout_shut_down = false;
         loop {
             let next = tokio::select! {
                 biased;
@@ -315,12 +316,19 @@ where
                         fatal_for_stdout.cancel();
                         return Err(err);
                     }
+                    if !stdout_shut_down {
+                        stdout_shut_down = true;
+                        let _ = stdout.shutdown().await;
+                    }
                     // Keep reading until pipe closes (`Ok(None)`) so:
                     // 1. Upload-only sinks can keep reading `stdin` after remote half-close.
                     // 2. Any illegal frame after `WRITE_EOF` is caught fail-closed immediately.
                 }
                 Ok(None) => {
                     let _ = stdout.flush().await;
+                    if !stdout_shut_down {
+                        let _ = stdout.shutdown().await;
+                    }
                     peer_fully_closed.cancel();
                     return Ok(());
                 }
@@ -863,5 +871,435 @@ mod tests {
 
         cli_ep.shutdown().await;
         srv_ep.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run038_win_framed_stdio_shuts_down_stdout_on_write_eof_and_preserves_upload_sink() {
+        use std::time::Duration;
+
+        // Part A: OpenSSH-style duplex peer where remote sends DATA + WRITE_EOF while keeping the
+        // pipe open (TCP `sshd` scenario without `STOP_SENDING`). `splice_framed_pipe_and_stdio`
+        // must call `stdout.shutdown()` immediately on `WRITE_EOF` so the peer sees EOF, closes
+        // `stdin`, and everything unwinds in < 500 ms.
+        {
+            let (client_pipe, server_pipe) = tokio::io::duplex(4096);
+            let (client_pipe_r, client_pipe_w) = tokio::io::split(client_pipe);
+            let (mut server_pipe_r, mut server_pipe_w) = tokio::io::split(server_pipe);
+
+            let (mut peer_out_r, cli_stdout_w) = tokio::io::duplex(4096);
+            let (cli_stdin_w, cli_stdin_r) = tokio::io::duplex(4096);
+
+            let srv_task = tokio::spawn(async move {
+                write_data_frame(&mut server_pipe_w, b"SSH-2.0-sshd\r\n")
+                    .await
+                    .unwrap();
+                write_eof_frame(&mut server_pipe_w).await.unwrap();
+                // Keep pipe open until client sends WRITE_EOF!
+                let mut dec = WinStdioFrameDecoder::new();
+                assert_eq!(
+                    dec.read_next(&mut server_pipe_r).await.unwrap(),
+                    Some(WinStdioFrame::WriteEof)
+                );
+                drop(server_pipe_w);
+                drop(server_pipe_r);
+            });
+
+            let splice_task = tokio::spawn(splice_framed_pipe_and_stdio(
+                client_pipe_r,
+                client_pipe_w,
+                Vec::new(),
+                cli_stdin_r,
+                cli_stdout_w,
+                CancellationToken::new(),
+            ));
+
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_millis(500), peer_out_r.read_to_end(&mut got))
+                .await
+                .expect("stdout must receive EOF via shutdown() immediately on WRITE_EOF")
+                .unwrap();
+            assert_eq!(got, b"SSH-2.0-sshd\r\n");
+
+            // Peer closes stdin upon seeing stdout EOF.
+            drop(cli_stdin_w);
+
+            tokio::time::timeout(Duration::from_millis(500), srv_task)
+                .await
+                .expect("server must observe client WRITE_EOF within 500 ms")
+                .unwrap();
+            tokio::time::timeout(Duration::from_millis(500), splice_task)
+                .await
+                .expect("framed stdio splice must unwind within 500 ms")
+                .unwrap()
+                .unwrap();
+        }
+
+        // Part B: Upload-only half-close sink preserved after `WRITE_EOF` + `stdout.shutdown()`.
+        {
+            let (client_pipe, server_pipe) = tokio::io::duplex(4096);
+            let (client_pipe_r, client_pipe_w) = tokio::io::split(client_pipe);
+            let (mut server_pipe_r, mut server_pipe_w) = tokio::io::split(server_pipe);
+
+            let (mut peer_out_r, cli_stdout_w) = tokio::io::duplex(4096);
+            let (mut cli_stdin_w, cli_stdin_r) = tokio::io::duplex(4096);
+
+            let srv_task = tokio::spawn(async move {
+                write_data_frame(&mut server_pipe_w, b"SINK\n")
+                    .await
+                    .unwrap();
+                write_eof_frame(&mut server_pipe_w).await.unwrap();
+                let mut dec = WinStdioFrameDecoder::new();
+                let mut uploaded = Vec::new();
+                loop {
+                    match dec.read_next(&mut server_pipe_r).await.unwrap() {
+                        Some(WinStdioFrame::Data(chunk)) => uploaded.extend_from_slice(&chunk),
+                        Some(WinStdioFrame::WriteEof) => break,
+                        None => panic!("expected WRITE_EOF after upload"),
+                    }
+                }
+                drop(server_pipe_w);
+                drop(server_pipe_r);
+                uploaded
+            });
+
+            let splice_task = tokio::spawn(splice_framed_pipe_and_stdio(
+                client_pipe_r,
+                client_pipe_w,
+                Vec::new(),
+                cli_stdin_r,
+                cli_stdout_w,
+                CancellationToken::new(),
+            ));
+
+            let mut header = Vec::new();
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                peer_out_r.read_to_end(&mut header),
+            )
+            .await
+            .expect("header + stdout EOF")
+            .unwrap();
+            assert_eq!(header, b"SINK\n");
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cli_stdin_w
+                .write_all(b"upload-after-write-eof")
+                .await
+                .unwrap();
+            drop(cli_stdin_w);
+
+            let uploaded = tokio::time::timeout(Duration::from_secs(1), srv_task)
+                .await
+                .expect("server upload read")
+                .unwrap();
+            assert_eq!(uploaded, b"upload-after-write-eof");
+            tokio::time::timeout(Duration::from_secs(1), splice_task)
+                .await
+                .expect("upload sink splice completes")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn run038_win_framed_pipe_quic_stop_sending_both_orderings_unwind_idle_stdin() {
+        use hogman_dag::ALPN_STREAM;
+        use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::stream::{
+            StreamBindAck, StreamBindPreamble, connect_stream_direct, exchange_stream_bind,
+        };
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        hogman_net::ensure_crypto_provider();
+        let pen_id = [0x79u8; 32];
+        let mk_ep = |key_byte: u8, alpns: Vec<Vec<u8>>| async move {
+            let mut cfg = PenEndpointConfig::new(pen_id, [key_byte; 32], Vec::new());
+            cfg.allow_relay_disabled = true;
+            cfg.https_probes = false;
+            cfg.alpns = alpns;
+            cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+            ManagedPenEndpoint::bind(cfg).await.expect("bind loopback")
+        };
+
+        let srv_ep = mk_ep(0x91, vec![ALPN_STREAM.to_vec()]).await;
+        let cli_ep = mk_ep(0x92, Vec::new()).await;
+        let srv_addr = srv_ep.local_addr().to_iroh_addr().unwrap();
+
+        let srv_ep_bg = Arc::clone(&srv_ep);
+        let srv_task = tokio::spawn(async move {
+            let inc = srv_ep_bg.endpoint().accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            for stop_before_fin in [true, false] {
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _ = StreamBindPreamble::read_from(&mut recv).await.unwrap();
+                StreamBindAck::ok().write_to(&mut send).await.unwrap();
+                if stop_before_fin {
+                    // Ordering 1: STOP_SENDING(0) arrives BEFORE banner + FIN.
+                    let _ = recv.stop(VarInt::from_u32(0));
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    send.write_all(b"stop-first\r\n").await.unwrap();
+                    send.finish().unwrap();
+                } else {
+                    // Ordering 2: banner + FIN arrive BEFORE STOP_SENDING(0).
+                    send.write_all(b"fin-first\r\n").await.unwrap();
+                    send.finish().unwrap();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let _ = recv.stop(VarInt::from_u32(0));
+                }
+            }
+            conn.closed().await;
+        });
+
+        let (cli_conn, _guard) =
+            connect_stream_direct(cli_ep.endpoint(), srv_addr, Duration::from_secs(5))
+                .await
+                .unwrap();
+
+        for expected in [b"stop-first\r\n".as_slice(), b"fin-first\r\n".as_slice()] {
+            let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+            let ack = exchange_stream_bind(
+                &mut send,
+                &mut recv,
+                &StreamBindPreamble::new("win-stop").unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ack, StreamBindAck::ok());
+
+            let (client_pipe, daemon_pipe) = tokio::io::duplex(4096);
+            let (cp_read, cp_write) = tokio::io::split(client_pipe);
+            let (dp_read, dp_write) = tokio::io::split(daemon_pipe);
+            let (_idle_stdin_tx, idle_stdin_rx) = tokio::io::duplex(64);
+            let mut stdout_buf = Vec::new();
+
+            let daemon_task = tokio::spawn(splice_quic_and_framed_pipe(
+                send,
+                recv,
+                dp_read,
+                dp_write,
+                CancellationToken::new(),
+            ));
+
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                splice_framed_pipe_and_stdio(
+                    cp_read,
+                    cp_write,
+                    Vec::new(),
+                    idle_stdin_rx,
+                    &mut stdout_buf,
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .expect("framed stdio splice must exit within 1 s despite idle stdin")
+            .unwrap();
+
+            let clean = tokio::time::timeout(Duration::from_secs(1), daemon_task)
+                .await
+                .expect("daemon framed splice must exit within 1 s")
+                .unwrap();
+            assert!(clean);
+            assert_eq!(stdout_buf, expected);
+        }
+
+        cli_conn.close(VarInt::from_u32(0), b"done");
+        srv_task.await.unwrap();
+        cli_ep.shutdown().await;
+        srv_ep.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run038_e2e_hostd_uds_full_close_unwinds_framed_pipe_and_stdio_with_idle_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        use hogman_dag::test_support::DagFixture;
+        use hogman_dag::{ALPN_STREAM, Ed25519SecretKey};
+        use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, AllowedPeers};
+        use hogman_hostd::config::HostdConfig;
+        use hogman_hostd::http_proxy::ShareCertResolver;
+        use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
+        use hogman_hostd::stream_host::{StreamHostRegistry, StreamServiceSpec, StreamTarget};
+        use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::stream::{
+            StreamBindAck, StreamBindPreamble, connect_stream_direct, exchange_stream_bind,
+        };
+        use tokio::net::UnixListener;
+
+        hogman_net::ensure_crypto_provider();
+        let mut fx = DagFixture::new_pen_with_options("r038win", true, false);
+        let peer1 = fx.add_device(false);
+
+        let mk_ep = |sk: &Ed25519SecretKey, alpns: Vec<Vec<u8>>| {
+            let group_id = *fx.group_id.as_bytes();
+            let sk_bytes = *sk.as_bytes();
+            async move {
+                let mut cfg = PenEndpointConfig::new(group_id, sk_bytes, Vec::new());
+                cfg.allow_relay_disabled = true;
+                cfg.https_probes = false;
+                cfg.ca_mode = CaRootMode::Embedded {
+                    extra_roots: Vec::new(),
+                };
+                cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+                cfg.alpns = alpns;
+                ManagedPenEndpoint::bind(cfg).await.unwrap()
+            }
+        };
+
+        let host_ep = mk_ep(
+            &fx.initial_device_sk,
+            vec![ALPN_STREAM.to_vec(), ALPN_REVOCATION_PUSH.to_vec()],
+        )
+        .await;
+        let cli_ep = mk_ep(&peer1.sk, Vec::new()).await;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let base =
+            std::path::PathBuf::from("/tmp").join(format!("hm-r038-winf-{}", hex::encode(rnd)));
+        let run_dir = base.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = run_dir.join("backend.sock");
+
+        let ln = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let close_gate = Arc::new(tokio::sync::Notify::new());
+        let close_gate_bg = Arc::clone(&close_gate);
+        let backend = tokio::spawn(async move {
+            let (mut sock, _) = ln.accept().await.unwrap();
+            close_gate_bg.notified().await;
+            let _ = sock.write_all(b"win-banner-denied\r\n").await;
+            let _ = sock.flush().await;
+            drop(sock);
+        });
+
+        let registry = StreamHostRegistry::new();
+        let dial_guard = DialGuard::new();
+        let _reg = registry
+            .register(
+                StreamServiceSpec::new(
+                    "ssh-win-uds",
+                    StreamTarget::UnixSocket(sock_path.clone()),
+                    AllowedPeers::AllPenMembers,
+                )
+                .with_concurrency_for_test(1, 1),
+                &dial_guard,
+            )
+            .unwrap();
+
+        let hostd_cfg = HostdConfig {
+            group_id: fx.group_id,
+            pen_slug: "r038win".to_owned(),
+            pen_apex: "p.example".to_owned(),
+            pinned_genesis_hash: Some(fx.state.genesis_hash()),
+            pinned_pk_owner: Some(fx.owner_sk.public_key()),
+            min_owner_epoch: 1,
+            allowed_relay_urls: Vec::new(),
+            allow_relay_disabled: true,
+            allow_insecure_http: true,
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            acme_storage_dir: None,
+            acme: None,
+            pen_slug_binding: None,
+            admission_voucher: None,
+            upstream_policy: UpstreamPolicy::default(),
+            shares: Vec::new(),
+            shares_file: None,
+            cert_status_file: None,
+            max_streams_per_peer: 8,
+            max_requests_per_share: 8,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 5_000,
+        };
+        let mut opts = EmbeddedHostdOptions::new(
+            Arc::clone(&host_ep),
+            Ed25519SecretKey::from_bytes(*fx.initial_device_sk.as_bytes()),
+        );
+        opts.dial_guard = dial_guard;
+        opts.stream_registry = Some(Arc::clone(&registry));
+        let server =
+            HostdServer::start_embedded(hostd_cfg, fx.state.clone(), ShareCertResolver::new(), opts)
+                .await
+                .unwrap();
+
+        let host_cancel = CancellationToken::new();
+        let run_srv = Arc::clone(&server);
+        let run_cancel = host_cancel.clone();
+        let host_task = tokio::spawn(async move { run_srv.run(run_cancel).await });
+
+        let (cli_conn, _direct_guard) = connect_stream_direct(
+            cli_ep.endpoint(),
+            server.local_addr().to_iroh_addr().unwrap(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("ssh-win-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        close_gate.notify_one();
+
+        let (client_pipe, daemon_pipe) = tokio::io::duplex(4096);
+        let (cp_read, cp_write) = tokio::io::split(client_pipe);
+        let (dp_read, dp_write) = tokio::io::split(daemon_pipe);
+        let (_idle_stdin_tx, idle_stdin_rx) = tokio::io::duplex(64);
+        let mut stdout_buf = Vec::new();
+
+        let daemon_task = tokio::spawn(splice_quic_and_framed_pipe(
+            send,
+            recv,
+            dp_read,
+            dp_write,
+            CancellationToken::new(),
+        ));
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            splice_framed_pipe_and_stdio(
+                cp_read,
+                cp_write,
+                Vec::new(),
+                idle_stdin_rx,
+                &mut stdout_buf,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("framed stdio splice must exit within 1 s despite idle stdin")
+        .unwrap();
+
+        let clean = tokio::time::timeout(Duration::from_secs(1), daemon_task)
+            .await
+            .expect("daemon framed splice must exit within 1 s")
+            .unwrap();
+        assert!(clean);
+        assert_eq!(stdout_buf, b"win-banner-denied\r\n");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while registry.get("ssh-win-uds").unwrap().active_streams() != 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        cli_conn.close(VarInt::from_u32(0), b"done");
+        host_cancel.cancel();
+        host_task.await.unwrap().unwrap();
+        backend.await.unwrap();
+        cli_ep.shutdown().await;
+        host_ep.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

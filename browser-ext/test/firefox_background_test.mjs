@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { STORAGE_KEYS } from "../src/shared/constants.js";
+import { BADGE_COLORS, OPTIONAL_ALL_URLS_ORIGIN, STORAGE_KEYS } from "../src/shared/constants.js";
 import { FAIL_CLOSED_FIREFOX } from "../src/shared/pac.js";
 import {
   createFakeAction,
@@ -15,6 +15,8 @@ function makeFakeBrowser({
   initialStorage = {},
   sendNativeMessage,
   hostPermission = true,
+  allUrlsPermission = true,
+  privacyPermission = false,
   incognitoAllowed = true,
   emitStorageChanged = false,
 } = {}) {
@@ -24,7 +26,13 @@ function makeFakeBrowser({
   });
   const { badge, actionApi } = createFakeAction();
   const sentMessages = [];
+  const proxyRequestRegistrations = [];
   let nativeCalls = 0;
+  let hasAllUrls = allUrlsPermission;
+  let hasPrivacy = privacyPermission;
+  let webrtcLoc = "controllable_by_this_extension";
+  let webrtcSetCalls = 0;
+  let webrtcClearCalls = 0;
 
   const browserApi = {
     runtime: {
@@ -39,11 +47,35 @@ function makeFakeBrowser({
     },
     storage: storageApi,
     permissions: {
-      async contains() {
+      async contains(query) {
+        if (query?.permissions?.includes("privacy")) {
+          return hasPrivacy;
+        }
+        if (query?.origins?.includes(OPTIONAL_ALL_URLS_ORIGIN)) {
+          return hasAllUrls;
+        }
         return hostPermission;
       },
       onAdded: { addListener() {} },
       onRemoved: { addListener() {} },
+    },
+    privacy: {
+      network: {
+        webRTCIPHandlingPolicy: {
+          async get() {
+            return { levelOfControl: webrtcLoc };
+          },
+          async set(cfg) {
+            assert.equal(cfg.value, "disable_non_proxied_udp");
+            webrtcSetCalls++;
+            webrtcLoc = "controlled_by_this_extension";
+          },
+          async clear() {
+            webrtcClearCalls++;
+            webrtcLoc = "controllable_by_this_extension";
+          },
+        },
+      },
     },
     extension: {
       async isAllowedIncognitoAccess() {
@@ -51,7 +83,11 @@ function makeFakeBrowser({
       },
     },
     proxy: {
-      onRequest: { addListener() {} },
+      onRequest: {
+        addListener(fn, filter) {
+          proxyRequestRegistrations.push({ fn, filter });
+        },
+      },
     },
     action: actionApi,
   };
@@ -62,6 +98,15 @@ function makeFakeBrowser({
     storageSetCalls,
     sentMessages,
     badge,
+    proxyRequestRegistrations,
+    setAllUrlsPermission(v) {
+      hasAllUrls = v;
+    },
+    setPrivacyPermission(v) {
+      hasPrivacy = v;
+    },
+    getWebRtcSetCalls: () => webrtcSetCalls,
+    getWebRtcClearCalls: () => webrtcClearCalls,
     getNativeCalls: () => nativeCalls,
   };
 }
@@ -366,4 +411,198 @@ test("Firefox rebuildRoutesFromCache records state.proxyError on storage failure
   await ctrl.refreshSnapshot(true);
   assert.equal(ctrl.state.proxyError, "");
   assert.equal(ctrl.state.entries.length, 1);
+});
+
+test("Firefox registers proxy.onRequest synchronously with <all_urls>, short-circuits non-pen traffic without native-host churn when exit is OFF, and enforces Browser Exit routing + kill-switch", async (t) => {
+  const { createFirefoxBackgroundController } = await loadBackgroundModule(t, "firefox");
+  let snapshot = v2Snapshot(
+    [{ pen: "home-pen", apex: "p.hogpen.network", port: 54321, up: true }],
+    {
+      exits: [
+        {
+          pen: "home-pen",
+          name: "home-exit",
+          service: "home-exit",
+          provider: "@alice/home-mini",
+          port: 1080,
+          up: true,
+        },
+      ],
+    },
+  );
+  let failNative = false;
+  const fake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: { "home-pen.p.hogpen.network": true },
+    },
+    privacyPermission: true,
+    sendNativeMessage: async () => {
+      if (failNative) throw new Error("daemon offline");
+      return snapshot;
+    },
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+
+  // 1. start() registers proxy.onRequest synchronously at top-level with { urls: ["<all_urls>"] }.
+  ctrl.start();
+  assert.equal(fake.proxyRequestRegistrations.length, 1);
+  assert.deepEqual(fake.proxyRequestRegistrations[0].filter, { urls: ["<all_urls>"] });
+  await ctrl.refreshSnapshot(true);
+  const callsAfterStartup = fake.getNativeCalls();
+
+  // 2. When activeExit is OFF, non-pen URLs short-circuit to direct with ZERO native-host calls.
+  const directCtrl = createFirefoxBackgroundController(
+    makeFakeBrowser({
+      sendNativeMessage: async () => {
+        throw new Error("must not spawn native host when exit is off");
+      },
+    }).browserApi,
+  );
+  assert.deepEqual(
+    await directCtrl.handleProxyRequest({ url: "https://example.com/" }),
+    { type: "direct" },
+  );
+
+  // 3. Enable Browser Exit -> non-pen routes via SOCKS5 + proxyDNS: true, loopback stays direct, pen stays HTTP proxy, WebRTC protected.
+  const enableResp = await ctrl.handleMessage({
+    type: "setActiveExit",
+    exit: { pen: "home-pen", name: "home-exit" },
+  });
+  assert.equal(enableResp.state.activeExitStatus, "active");
+  assert.equal(enableResp.state.webrtcProtected, true);
+  assert.equal(fake.getWebRtcSetCalls(), 1);
+  assert.equal(fake.badge.text, "EXIT");
+  assert.equal(fake.badge.color, BADGE_COLORS.exit);
+
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://example.com/" }),
+    { type: "socks", host: "127.0.0.1", port: 1080, proxyDNS: true },
+  );
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--home-pen.p.hogpen.network/" }),
+    { type: "http", host: "127.0.0.1", port: 54321 },
+  );
+  for (const loUrl of [
+    "http://localhost:3000/",
+    "http://dev.localhost:8080/",
+    "http://127.0.0.1:8080/",
+    "http://[::1]:8080/",
+  ]) {
+    assert.deepEqual(
+      await ctrl.handleProxyRequest({ url: loUrl }),
+      { type: "direct" },
+      loUrl,
+    );
+  }
+  assert.equal(fake.getNativeCalls(), callsAfterStartup);
+
+  // 4. Pausing pen domains is strictly decoupled from active Browser Exit!
+  fake.storage[STORAGE_KEYS.paused] = true;
+  await ctrl.rebuildRoutesFromCache();
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://app--home-pen.p.hogpen.network/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://example.com/" }),
+    { type: "socks", host: "127.0.0.1", port: 1080, proxyDNS: true },
+  );
+
+  // 5. Exit going down / native host failure -> fail closed to 0.0.0.0:1!
+  failNative = true;
+  await ctrl.refreshSnapshot(true);
+  assert.equal(ctrl.state.activeExitStatus, "offline");
+  assert.equal(fake.badge.text, "!");
+  assert.equal(fake.badge.color, BADGE_COLORS.exitOffline);
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://example.com/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+
+  // 6. Event-page cold wakeup with activeExit persisted & daemon offline awaits prefsLoaded and fails closed.
+  const wakeFake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+    },
+    allUrlsPermission: false,
+    sendNativeMessage: async () => {
+      throw new Error("daemon offline");
+    },
+  });
+  const wakeCtrl = createFirefoxBackgroundController(wakeFake.browserApi, { nativeTimeoutMs: 50 });
+  assert.deepEqual(
+    await wakeCtrl.handleProxyRequest({ url: "https://example.com/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.equal(wakeCtrl.state.missingExitHostPermission, true);
+
+  // 7. Turning exit OFF restores direct browsing and clears WebRTC policy.
+  failNative = false;
+  await ctrl.refreshSnapshot(true);
+  const offResp = await ctrl.handleMessage({ type: "setActiveExit", exit: null });
+  assert.equal(offResp.state.activeExitStatus, "off");
+  assert.equal(offResp.state.webrtcProtected, false);
+  assert.equal(fake.getWebRtcClearCalls(), 1);
+  assert.deepEqual(
+    await ctrl.handleProxyRequest({ url: "https://example.com/" }),
+    { type: "direct" },
+  );
+});
+
+test("Firefox handleProxyRequest outer catch fails closed to 0.0.0.0:1 on unexpected throw while activeExit is ON", async (t) => {
+  const { createFirefoxBackgroundController } = await loadBackgroundModule(t, "firefox");
+  let throwNow = false;
+  const fake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+    },
+    sendNativeMessage: async () =>
+      v2Snapshot([], {
+        exits: [
+          {
+            pen: "home-pen",
+            name: "home-exit",
+            service: "home-exit",
+            provider: "@alice/home-mini",
+            port: 1080,
+            up: true,
+          },
+        ],
+      }),
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, {
+    nativeTimeoutMs: 200,
+    now: () => {
+      if (throwNow) throw new Error("unexpected clock failure inside handleProxyRequest");
+      return 10000;
+    },
+  });
+
+  // Hydrate activeExit cleanly first so cachedSnapshot & prefsLoaded are warm.
+  await ctrl.refreshSnapshot(true);
+  assert.equal(ctrl.state.activeExitStatus, "active");
+
+  // Force an exception directly inside handleProxyRequest's try block (when evaluating
+  // `nowFn() - lastFetchAt >= refreshTtlMs` on the non-pen exit path) so execution enters
+  // the outer `catch (_)` and MUST return FAIL_CLOSED_FIREFOX (0.0.0.0:1), NEVER direct!
+  throwNow = true;
+  const res = await ctrl.handleProxyRequest({ url: "https://example.com/" });
+  assert.deepEqual(res, FAIL_CLOSED_FIREFOX);
+  assert.notDeepEqual(res, { type: "direct" });
+
+  // Also verify throwing storage on cold wakeup with activeExit persisted fails closed.
+  const coldFake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+    },
+    sendNativeMessage: async () => v2Snapshot([]),
+  });
+  coldFake.browserApi.storage.local.get = async () => {
+    throw new Error("cold-start storage failure");
+  };
+  const coldCtrl = createFirefoxBackgroundController(coldFake.browserApi);
+  assert.deepEqual(
+    await coldCtrl.handleProxyRequest({ url: "https://example.com/" }),
+    FAIL_CLOSED_FIREFOX,
+  );
 });

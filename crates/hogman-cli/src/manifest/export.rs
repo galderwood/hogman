@@ -30,7 +30,7 @@ use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, atomic_writ
 use super::schema::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
     ServiceManifestEntry, ShareManifestEntry, resolve_system_home_dir,
-    shorten_service_placeholders,
+    shorten_listener_home_placeholder, shorten_service_placeholders,
 };
 
 /// Options for [`export_manifest`].
@@ -138,6 +138,7 @@ pub fn export_manifest_with_home(
                 let entry = export_listener_entry(
                     &rec.pen_slug,
                     &spec,
+                    home_dir,
                     authority_state.as_ref(),
                     rec.directory.as_ref(),
                     &mut warnings,
@@ -207,18 +208,23 @@ fn export_share_entry(spec: &LocalShareSpec) -> anyhow::Result<ShareManifestEntr
 fn export_listener_entry(
     pen_slug: &str,
     spec: &LocalStreamSpec,
+    home_dir: Option<&Path>,
     authority_state: Option<&AuthorityState>,
     directory: Option<&DirectorySnapshot>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<ListenerManifestEntry> {
     let target = match (&spec.target_addr, &spec.target_unix) {
         (Some(addr), None) => addr.to_string(),
-        (None, Some(unix)) => unix.clone(),
+        (None, Some(unix)) => shorten_listener_home_placeholder(unix, home_dir),
         _ => bail!(
             "cannot export listener '{}': invalid target specification",
             spec.service
         ),
     };
+    let peer_identity_key = spec
+        .peer_identity_key
+        .as_deref()
+        .map(|p| shorten_listener_home_placeholder(p, home_dir));
 
     let allow = match &spec.allowed_peers {
         LocalAllowedPeers::All => AllowManifestValue::All,
@@ -253,6 +259,7 @@ fn export_listener_entry(
         proto,
         direct_only: spec.direct_only,
         http_identity: spec.http_identity,
+        peer_identity_key,
     })
 }
 
@@ -286,6 +293,7 @@ fn export_connect_entry(
         service: spec.service.clone(),
         bind,
         peer,
+        browser_exit: spec.browser_exit,
     })
 }
 

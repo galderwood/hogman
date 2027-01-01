@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
 
-import { STORAGE_KEYS } from "../src/shared/constants.js";
+import { BADGE_COLORS, FAIL_CLOSED_PROXY, STORAGE_KEYS } from "../src/shared/constants.js";
 import {
   createFakeAction,
   createFakeStorage,
@@ -21,6 +21,8 @@ function makeFakeChrome({
   initialStorage = {},
   levelOfControl = "controllable_by_this_extension",
   emitStorageChanged = false,
+  privacyGranted = false,
+  webrtcLevelOfControl = "controllable_by_this_extension",
 } = {}) {
   const { storage, storageSetCalls, listeners: storageListeners, storageApi } = createFakeStorage({
     initialStorage,
@@ -30,6 +32,10 @@ function makeFakeChrome({
   const ports = [];
   const pacCalls = [];
   let clearCalls = 0;
+  let webrtcSetCalls = 0;
+  let webrtcClearCalls = 0;
+  let hasPrivacy = privacyGranted;
+  let webrtcLoc = webrtcLevelOfControl;
   const sentMessages = [];
   const listeners = {
     onInstalled: [],
@@ -37,6 +43,8 @@ function makeFakeChrome({
     onProxyError: [],
     onStorageChanged: storageListeners,
     onMessage: [],
+    onPermissionsAdded: [],
+    onPermissionsRemoved: [],
   };
   let connectError = null;
 
@@ -76,6 +84,31 @@ function makeFakeChrome({
       onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
     },
     storage: storageApi,
+    permissions: {
+      async contains(q) {
+        return Boolean(hasPrivacy && q?.permissions?.includes("privacy"));
+      },
+      onAdded: { addListener: (fn) => listeners.onPermissionsAdded.push(fn) },
+      onRemoved: { addListener: (fn) => listeners.onPermissionsRemoved.push(fn) },
+    },
+    privacy: {
+      network: {
+        webRTCIPHandlingPolicy: {
+          async get() {
+            return { levelOfControl: webrtcLoc };
+          },
+          async set(cfg) {
+            assert.equal(cfg.value, "disable_non_proxied_udp");
+            webrtcSetCalls++;
+            webrtcLoc = "controlled_by_this_extension";
+          },
+          async clear() {
+            webrtcClearCalls++;
+            webrtcLoc = "controllable_by_this_extension";
+          },
+        },
+      },
+    },
     proxy: {
       settings: {
         async get() {
@@ -100,6 +133,11 @@ function makeFakeChrome({
     ports,
     pacCalls,
     getClearCalls: () => clearCalls,
+    getWebRtcSetCalls: () => webrtcSetCalls,
+    getWebRtcClearCalls: () => webrtcClearCalls,
+    setPrivacyGranted(v) {
+      hasPrivacy = v;
+    },
     sentMessages,
     badge,
     listeners,
@@ -139,7 +177,7 @@ registerSharedReconciliationTests("Chrome", {
   },
   async assertBlocked(h, url) {
     const host = new URL(url).hostname;
-    assert.equal(evalLatestPAC(h.fake)(url, host), "PROXY 127.0.0.1:1");
+    assert.equal(evalLatestPAC(h.fake)(url, host), FAIL_CLOSED_PROXY);
   },
   sendSetZoneEnabled(h, zone, enabled) {
     return new Promise((resolve) => {
@@ -321,15 +359,15 @@ test("Chrome background enforces strict V2 single-label PAC routing, supports di
   );
   assert.equal(
     find("https://home.42farm.p.hogpen.network/", "home.42farm.p.hogpen.network"),
-    "PROXY 127.0.0.1:1",
+    FAIL_CLOSED_PROXY,
   );
   assert.equal(
     find("https://a.b--42farm.p.hogpen.network/", "a.b--42farm.p.hogpen.network"),
-    "PROXY 127.0.0.1:1",
+    FAIL_CLOSED_PROXY,
   );
   assert.equal(
     find("https://admin-k7m3x5p2q4w6.p.hogpen.network/", "admin-k7m3x5p2q4w6.p.hogpen.network"),
-    "PROXY 127.0.0.1:1",
+    FAIL_CLOSED_PROXY,
   );
 
   fake.storage[STORAGE_KEYS.paused] = true;
@@ -337,7 +375,7 @@ test("Chrome background enforces strict V2 single-label PAC routing, supports di
   const pausedFind = evalLatestPAC(fake);
   assert.equal(
     pausedFind("https://app--42farm.p.hogpen.network/", "app--42farm.p.hogpen.network"),
-    "PROXY 127.0.0.1:1",
+    FAIL_CLOSED_PROXY,
   );
   assert.equal(pausedFind("https://example.com/", "example.com"), "DIRECT");
 });
@@ -388,7 +426,7 @@ test("Chrome auto-enable aborts and recomputes routes if popup untick persists {
   );
   assert.equal(
     evalLatestPAC(fake)("https://app--alpha.p.hogpen.network/", "app--alpha.p.hogpen.network"),
-    "PROXY 127.0.0.1:1",
+    FAIL_CLOSED_PROXY,
   );
 });
 
@@ -463,4 +501,228 @@ test("Chrome setZoneEnabled message fully serializes popup untick against in-fli
   await sendMsg({ type: "setZoneEnabled", zone: "__proto__", enabled: true });
   await sendMsg({ type: "setZoneEnabled", zone: "evil.example", enabled: true });
   assert.deepEqual(fake.storage[STORAGE_KEYS.enabledZones], { "alpha.p.hogpen.network": true });
+});
+
+test("Chrome Browser Exit routes via SOCKS5, fails closed on cold-start/disconnect/down/quarantine, protects WebRTC, and never clears PAC on os_proxy conflict while active", async (t) => {
+  const { createChromeBackgroundController } = await loadBackgroundModule(t, "chrome");
+
+  // 1. Cold start with activeExit already persisted and no snapshot yet -> MUST fail closed (0.0.0.0:1), NEVER DIRECT!
+  const coldFake = makeFakeChrome({
+    initialStorage: {
+      [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+    },
+    privacyGranted: true,
+  });
+  const coldCtrl = createChromeBackgroundController(coldFake.chromeApi, { refreshWaitTimeoutMs: 50 });
+  t.after(() => coldCtrl.destroy());
+  await coldCtrl.applyProxyConfig();
+  assert.equal(coldCtrl.state.activeExitStatus, "offline");
+  assert.equal(coldFake.badge.text, "!");
+  assert.equal(coldFake.badge.color, BADGE_COLORS.exitOffline);
+  assert.equal(evalLatestPAC(coldFake)("https://example.com/", "example.com"), FAIL_CLOSED_PROXY);
+  assert.equal(evalLatestPAC(coldFake)("http://localhost:3000/", "localhost"), "DIRECT");
+  assert.equal(coldCtrl.state.webrtcProtected, true);
+  assert.equal(coldFake.getWebRtcSetCalls(), 1);
+
+  // 2. Live session: enable Browser Exit, verify SOCKS5 + pen precedence + loopback + WebRTC.
+  const fake = makeFakeChrome({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: { "home-pen.p.hogpen.network": true },
+    },
+    privacyGranted: true,
+  });
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 50 });
+  t.after(() => ctrl.destroy());
+  ctrl.start();
+
+  const healthySnap = v2Snapshot(
+    [{ pen: "home-pen", apex: "p.hogpen.network", port: 54321, up: true }],
+    {
+      exits: [
+        {
+          pen: "home-pen",
+          name: "home-exit",
+          service: "home-exit",
+          provider: "@alice/home-mini",
+          port: 1080,
+          up: true,
+        },
+      ],
+    },
+  );
+  fake.ports[0].emitMessage(healthySnap);
+  await ctrl.applyProxyConfig();
+
+  const sendMsg = (msg) =>
+    new Promise((resolve) => {
+      assert.equal(ctrl.handleMessage(msg, {}, resolve), true);
+    });
+
+  const enabledResp = await sendMsg({
+    type: "setActiveExit",
+    exit: { pen: "home-pen", name: "home-exit" },
+  });
+  assert.deepEqual(fake.storage[STORAGE_KEYS.activeExit], { pen: "home-pen", name: "home-exit" });
+  assert.equal(enabledResp.state.activeExitStatus, "active");
+  assert.equal(enabledResp.state.webrtcProtected, true);
+  assert.equal(fake.badge.text, "EXIT");
+  assert.equal(fake.badge.color, BADGE_COLORS.exit);
+
+  const findActive = evalLatestPAC(fake);
+  assert.equal(
+    findActive("https://app--home-pen.p.hogpen.network/", "app--home-pen.p.hogpen.network"),
+    "PROXY 127.0.0.1:54321",
+  );
+  assert.equal(findActive("https://example.com/", "example.com"), "SOCKS5 127.0.0.1:1080");
+  assert.equal(findActive("http://127.0.0.1:8080/", "127.0.0.1"), "DIRECT");
+  assert.equal(findActive("http://dev.localhost/", "dev.localhost"), "DIRECT");
+
+  // 3. OS proxy conflict arriving while activeExit is ON MUST NOT call proxy.settings.clear()!
+  fake.ports[0].emitMessage(
+    v2Snapshot(
+      [{ pen: "home-pen", apex: "p.hogpen.network", port: 54321, up: true }],
+      {
+        os_proxy_conflict: true,
+        os_proxy_kind: "Corporate PAC",
+        exits: healthySnap.exits,
+      },
+    ),
+  );
+  await ctrl.applyProxyConfig();
+  assert.equal(fake.getClearCalls(), 0, "MUST NEVER clear Chrome PAC on os_proxy conflict while exit is active");
+  assert.equal(ctrl.state.conflict, "os_proxy");
+  assert.equal(ctrl.state.activeExitStatus, "offline");
+  assert.equal(evalLatestPAC(fake)("https://example.com/", "example.com"), FAIL_CLOSED_PROXY);
+  assert.equal(fake.badge.text, "!");
+
+  // 4. Native host disconnect while activeExit is ON -> MUST fail closed (0.0.0.0:1), NEVER DIRECT!
+  fake.ports[0].emitMessage(healthySnap);
+  await ctrl.applyProxyConfig();
+  assert.equal(ctrl.state.activeExitStatus, "active");
+
+  fake.ports[0].emitDisconnect("daemon stopped");
+  await new Promise((r) => setTimeout(r, 15));
+  await ctrl.applyProxyConfig();
+  assert.equal(ctrl.state.connected, false);
+  assert.equal(ctrl.state.activeExitStatus, "offline");
+  assert.equal(evalLatestPAC(fake)("https://example.com/", "example.com"), FAIL_CLOSED_PROXY);
+  assert.equal(fake.badge.text, "!");
+
+  // 5. Turn exit OFF -> restores DIRECT and clears WebRTC policy.
+  const offResp = await sendMsg({ type: "setActiveExit", exit: null });
+  assert.equal(fake.storage[STORAGE_KEYS.activeExit], undefined);
+  assert.equal(offResp.state.activeExitStatus, "off");
+  assert.equal(offResp.state.webrtcProtected, false);
+  assert.ok(fake.getWebRtcClearCalls() >= 1);
+  assert.equal(evalLatestPAC(fake)("https://example.com/", "example.com"), "DIRECT");
+
+  // 6. Attempting to enable an exit while os_proxy conflict is active refuses cleanly without mutating storage.
+  ctrl.connectWatch();
+  fake.ports.at(-1).emitMessage(
+    v2Snapshot([], {
+      os_proxy_conflict: true,
+      os_proxy_kind: "macOS PAC",
+      exits: healthySnap.exits,
+    }),
+  );
+  await ctrl.applyProxyConfig();
+  assert.equal(fake.getClearCalls(), 1);
+  const refusedResp = await sendMsg({
+    type: "setActiveExit",
+    exit: { pen: "home-pen", name: "home-exit" },
+  });
+  assert.equal(fake.storage[STORAGE_KEYS.activeExit], undefined);
+  assert.match(refusedResp.state.exitError, /system proxy/i);
+});
+
+test("Chrome reports distinct unenforceable state (red !, clears WebRTC, zero proxy writes) and refuses setActiveExit under controlled_by_other_extensions and not_controllable", async (t) => {
+  const { createChromeBackgroundController } = await loadBackgroundModule(t, "chrome");
+
+  const healthySnap = v2Snapshot(
+    [{ pen: "home-pen", apex: "p.hogpen.network", port: 54321, up: true }],
+    {
+      exits: [
+        {
+          pen: "home-pen",
+          name: "home-exit",
+          service: "home-exit",
+          provider: "@alice/home-mini",
+          port: 1080,
+          up: true,
+        },
+      ],
+    },
+  );
+
+  for (const [levelOfControl, expectedConflict, expectedRefusal] of [
+    [
+      "controlled_by_other_extensions",
+      "other_extension",
+      "Cannot enable Browser Exit while another extension controls browser proxy settings.",
+    ],
+    [
+      "not_controllable",
+      "policy",
+      "Cannot enable Browser Exit while an organization policy locks browser proxy settings.",
+    ],
+  ]) {
+    // 1. Active exit already persisted when control is lost -> activeExitStatus === "unenforceable" (NEVER "offline"),
+    //    zero writes to proxy.settings.set/clear, clears WebRTC policy, red ! badge, and Turn Off clears activeExit.
+    const fake = makeFakeChrome({
+      initialStorage: {
+        [STORAGE_KEYS.activeExit]: { pen: "home-pen", name: "home-exit" },
+      },
+      levelOfControl: "controllable_by_this_extension",
+      privacyGranted: true,
+    });
+    const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 50 });
+    t.after(() => ctrl.destroy());
+    ctrl.start();
+    fake.ports[0].emitMessage(healthySnap);
+    await ctrl.applyProxyConfig();
+    assert.equal(ctrl.state.activeExitStatus, "active");
+    assert.equal(ctrl.state.webrtcProtected, true);
+
+    const pacCallsBefore = fake.pacCalls.length;
+    const clearCallsBefore = fake.getClearCalls();
+    const webrtcClearBefore = fake.getWebRtcClearCalls();
+
+    fake.setLevelOfControl(levelOfControl);
+    await ctrl.applyProxyConfig();
+
+    assert.equal(ctrl.state.activeExitStatus, "unenforceable", levelOfControl);
+    assert.equal(ctrl.state.conflict, expectedConflict, levelOfControl);
+    assert.deepEqual(ctrl.state.activeExit, { pen: "home-pen", name: "home-exit" });
+    assert.equal(ctrl.state.webrtcProtected, false);
+    assert.equal(fake.getWebRtcClearCalls(), webrtcClearBefore + 1);
+    assert.equal(fake.pacCalls.length, pacCallsBefore, "must not call proxy.settings.set when unenforceable");
+    assert.equal(fake.getClearCalls(), clearCallsBefore, "must not call proxy.settings.clear when unenforceable");
+    assert.equal(fake.badge.text, "!");
+    assert.equal(fake.badge.color, BADGE_COLORS.error);
+
+    const sendMsg = (msg) =>
+      new Promise((resolve) => {
+        assert.equal(ctrl.handleMessage(msg, {}, resolve), true);
+      });
+
+    // Turning off clears activeExit cleanly without touching proxy.settings.
+    const offResp = await sendMsg({ type: "setActiveExit", exit: null });
+    assert.equal(fake.storage[STORAGE_KEYS.activeExit], undefined);
+    assert.equal(offResp.state.activeExit, null);
+    assert.equal(offResp.state.activeExitStatus, "off");
+    assert.equal(fake.pacCalls.length, pacCallsBefore);
+    assert.equal(fake.getClearCalls(), clearCallsBefore);
+
+    // 2. Attempting to enable Browser Exit while unenforceable refuses cleanly without writing storage.
+    const refused = await sendMsg({
+      type: "setActiveExit",
+      exit: { pen: "home-pen", name: "home-exit" },
+    });
+    assert.equal(fake.storage[STORAGE_KEYS.activeExit], undefined, levelOfControl);
+    assert.equal(refused.state.activeExit, null, levelOfControl);
+    assert.equal(refused.state.conflict, expectedConflict, levelOfControl);
+    assert.equal(refused.state.exitError, expectedRefusal, levelOfControl);
+    assert.equal(fake.pacCalls.length, pacCallsBefore);
+    assert.equal(fake.getClearCalls(), clearCallsBefore);
+  }
 });

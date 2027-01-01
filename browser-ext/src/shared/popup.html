@@ -19,6 +19,22 @@
 </header>
 
 <div id="banner" class="banner" role="alert" hidden></div>
+<div id="exit-offline-row" class="banner warn" role="alert" hidden>
+  <p id="exit-offline-text">Exit offline — traffic blocked to prevent IP leak. Click Off (Direct) to browse directly.</p>
+  <button id="exit-turn-off-btn" type="button">Turn Off</button>
+</div>
+<div id="exit-unenforceable-row" class="banner" role="alert" hidden>
+  <p id="exit-unenforceable-text"></p>
+  <button id="exit-unenforceable-off-btn" type="button">Turn Off</button>
+</div>
+<div id="exit-perm-row" class="banner" role="status" hidden>
+  <p>Firefox needs access to all sites to route your browser traffic through a Browser Exit.</p>
+  <div class="banner-actions">
+    <button id="exit-perm-btn" type="button">Grant All-Sites Permission</button>
+    <button id="exit-perm-off-btn" type="button">Turn Off</button>
+  </div>
+</div>
+<div id="exit-error-row" class="banner" role="alert" hidden></div>
 <div id="perm-row" class="banner" role="status" hidden>
   <p>Firefox has not granted access to <code>*.p.hogpen.network</code>. Pen sites cannot be routed or blocked until permission is granted.</p>
   <button id="perm-btn" type="button">Grant host permission</button>
@@ -40,6 +56,16 @@
 <div id="multi-pen-warning" class="banner warn" role="status" hidden>
   Multiple pens are enabled in this browser profile before <code>*.p.hogpen.network</code> is on the Public Suffix List. Use separate browser profiles for strict cross-pen cookie isolation.
 </div>
+
+<section id="exit-section" class="exit-section" hidden>
+  <div class="row-hdr">
+    <h2>Browser Exit</h2>
+    <span id="exit-status-pill" class="pill off">off</span>
+  </div>
+  <div id="exit-list" class="exit-list" role="radiogroup" aria-label="Browser Exit"></div>
+  <p id="exit-trust-note" class="exit-note" hidden></p>
+  <p id="exit-scope-note" class="muted exit-scope-note"></p>
+</section>
 
 <section>
   <div class="row-hdr">

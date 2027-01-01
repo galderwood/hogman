@@ -56,7 +56,7 @@ use hogman_net::stream::{
 };
 use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
@@ -68,6 +68,11 @@ use crate::acl::{
     HOSTD_CLOSE_CODE_REVOKED,
 };
 use crate::config::MAX_STREAM_ALLOWED_PEERS;
+pub use crate::peer_identity_preamble::{
+    MAX_PEER_IDENTITY_PREAMBLE_PAYLOAD_LEN, PEER_IDENTITY_KEY_LEN, PEER_IDENTITY_PREAMBLE_HEADER,
+    PEER_IDENTITY_PREAMBLE_VERSION, PEER_IDENTITY_PREAMBLE_WRITE_TIMEOUT, PEER_IDENTITY_TAG_LEN,
+};
+use crate::peer_identity_preamble::validate_peer_identity_key_path_config;
 use crate::ssrf::{DialGuard, unmap_ip};
 use crate::{HostdError, Result};
 
@@ -144,6 +149,11 @@ pub struct StreamServiceSpec {
     /// Unconditionally forbidden when `allowed_peers` is [`AllowedPeers::AllPenMembers`] or
     /// when `proto` allows UDP.
     pub http_identity: bool,
+    /// Optional raw absolute path to a 32-byte `0600` HMAC-SHA256 key file for prepending a
+    /// signed `HGPI\x01` peer-identity preamble on every accepted Unix-socket stream before
+    /// splicing (`D-130` / `T-47`; TCP Unix-socket listeners only; forbidden alongside
+    /// `http_identity = true` or loopback TCP/UDP targets).
+    pub peer_identity_key: Option<PathBuf>,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
     idle_timeout: Duration,
@@ -168,6 +178,7 @@ impl StreamServiceSpec {
             allowed_peers,
             direct_only: true,
             http_identity: false,
+            peer_identity_key: None,
             max_concurrent_streams: DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: DEFAULT_STREAM_MAX_PER_PEER,
             idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
@@ -179,6 +190,12 @@ impl StreamServiceSpec {
     /// Sets the transport protocol (`Tcp`, `Udp`, or `TcpUdp`) on this spec.
     pub const fn with_proto(mut self, proto: StreamProto) -> Self {
         self.proto = proto;
+        self
+    }
+
+    /// Sets `peer_identity_key` on this spec (Unix-socket TCP listeners with `http_identity = false` only).
+    pub fn with_peer_identity_key(mut self, path: impl Into<PathBuf>) -> Self {
+        self.peer_identity_key = Some(path.into());
         self
     }
 
@@ -253,6 +270,7 @@ pub struct StreamServiceInfo {
     pub allowed_peers: AllowedPeers,
     pub direct_only: bool,
     pub http_identity: bool,
+    pub peer_identity_key: Option<PathBuf>,
     pub active_streams: usize,
     pub persistent: bool,
 }
@@ -313,6 +331,26 @@ pub fn validate_stream_service_spec(
         return Err(HostdError::Config(format!(
             "listener '{service}': allow = \"all\" cannot be combined with http_identity = true; list explicit @handle/device peers in allow"
         )));
+    }
+
+    if let Some(ref key_path) = spec.peer_identity_key {
+        if spec.proto != StreamProto::Tcp {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': peer_identity_key is supported only on TCP Unix-socket listeners (got proto {})",
+                spec.proto.as_str()
+            )));
+        }
+        if spec.http_identity {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': peer_identity_key cannot be combined with http_identity = true"
+            )));
+        }
+        if !matches!(spec.target, StreamTarget::UnixSocket(_)) {
+            return Err(HostdError::Config(format!(
+                "listener '{service}': peer_identity_key requires a Unix socket target (forbidden on TCP/UDP loopback targets)"
+            )));
+        }
+        let _ = validate_peer_identity_key_path_config(key_path, dial_guard)?;
     }
 
     if spec.max_concurrent_streams == 0
@@ -458,6 +496,7 @@ pub struct LiveStreamService {
     allowed_peers: AllowedPeers,
     direct_only: bool,
     http_identity: bool,
+    peer_identity_key: Option<PathBuf>,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
     idle_timeout: Duration,
@@ -482,6 +521,7 @@ impl fmt::Debug for LiveStreamService {
             )
             .field("direct_only", &self.direct_only)
             .field("http_identity", &self.http_identity)
+            .field("has_peer_identity_key", &self.peer_identity_key.is_some())
             .field("active_streams", &self.active_streams())
             .field("max_concurrent_streams", &self.max_concurrent_streams)
             .field("max_streams_per_peer", &self.max_streams_per_peer)
@@ -514,6 +554,7 @@ impl LiveStreamService {
             && self.proto == spec.proto
             && self.direct_only == spec.direct_only
             && self.http_identity == spec.http_identity
+            && self.peer_identity_key == spec.peer_identity_key
             && self.max_concurrent_streams == spec.max_concurrent_streams
             && self.max_streams_per_peer == spec.max_streams_per_peer
             && self.idle_timeout == spec.idle_timeout
@@ -526,6 +567,7 @@ impl LiveStreamService {
             && self.proto == other.proto
             && self.direct_only == other.direct_only
             && self.http_identity == other.http_identity
+            && self.peer_identity_key == other.peer_identity_key
             && self.max_concurrent_streams == other.max_concurrent_streams
             && self.max_streams_per_peer == other.max_streams_per_peer
             && self.idle_timeout == other.idle_timeout
@@ -574,6 +616,10 @@ impl LiveStreamService {
         self.http_identity
     }
 
+    pub fn peer_identity_key(&self) -> Option<&std::path::Path> {
+        self.peer_identity_key.as_deref()
+    }
+
     pub const fn max_body_bytes(&self) -> u64 {
         self.max_body_bytes
     }
@@ -594,6 +640,7 @@ impl LiveStreamService {
             allowed_peers: self.allowed_peers.clone(),
             direct_only: self.direct_only,
             http_identity: self.http_identity,
+            peer_identity_key: self.peer_identity_key.clone(),
             active_streams: self.active_streams(),
             persistent: self.is_persistent(),
         }
@@ -848,6 +895,7 @@ impl StreamHostRegistry {
             allowed_peers: spec.allowed_peers,
             direct_only: spec.direct_only,
             http_identity: spec.http_identity,
+            peer_identity_key: spec.peer_identity_key,
             max_concurrent_streams: spec.max_concurrent_streams,
             max_streams_per_peer: spec.max_streams_per_peer,
             idle_timeout: spec.idle_timeout,
@@ -980,6 +1028,7 @@ impl StreamHostRegistry {
                             allowed_peers: spec.allowed_peers,
                             direct_only: spec.direct_only,
                             http_identity: spec.http_identity,
+                            peer_identity_key: spec.peer_identity_key,
                             max_concurrent_streams: spec.max_concurrent_streams,
                             max_streams_per_peer: spec.max_streams_per_peer,
                             idle_timeout: spec.idle_timeout,
@@ -1004,6 +1053,7 @@ impl StreamHostRegistry {
                     allowed_peers: spec.allowed_peers,
                     direct_only: spec.direct_only,
                     http_identity: spec.http_identity,
+                    peer_identity_key: spec.peer_identity_key,
                     max_concurrent_streams: spec.max_concurrent_streams,
                     max_streams_per_peer: spec.max_streams_per_peer,
                     idle_timeout: spec.idle_timeout,
@@ -1209,6 +1259,7 @@ impl Drop for ConnectionPolicyState {
 /// Server handling inbound `ALPN_STREAM` connections dispatched by [`crate::HostdServer`].
 pub struct StreamHostServer {
     acl: Arc<AclController>,
+    pen_slug: String,
     registry: Arc<StreamHostRegistry>,
     dial_guard: DialGuard,
     direct_barrier_timeout: Duration,
@@ -1220,6 +1271,7 @@ pub struct StreamHostServer {
 impl fmt::Debug for StreamHostServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamHostServer")
+            .field("pen_slug", &self.pen_slug)
             .field("registry", &self.registry)
             .field("dial_guard", &self.dial_guard)
             .field("direct_barrier_timeout", &self.direct_barrier_timeout)
@@ -1239,11 +1291,13 @@ impl StreamHostServer {
         acl: Arc<AclController>,
         registry: Arc<StreamHostRegistry>,
         dial_guard: DialGuard,
+        pen_slug: impl Into<String>,
     ) -> Arc<Self> {
         Self::with_timeouts(
             acl,
             registry,
             dial_guard,
+            pen_slug,
             DEFAULT_STREAM_DIRECT_BARRIER_TIMEOUT,
             DEFAULT_PREAMBLE_READ_TIMEOUT,
             DEFAULT_STREAM_UPSTREAM_DIAL_TIMEOUT,
@@ -1255,12 +1309,14 @@ impl StreamHostServer {
         acl: Arc<AclController>,
         registry: Arc<StreamHostRegistry>,
         dial_guard: DialGuard,
+        pen_slug: impl Into<String>,
         direct_barrier_timeout: Duration,
         preamble_read_timeout: Duration,
         upstream_dial_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             acl,
+            pen_slug: pen_slug.into(),
             registry,
             dial_guard,
             direct_barrier_timeout,
@@ -1268,6 +1324,11 @@ impl StreamHostServer {
             upstream_dial_timeout,
             upstream_response_header_timeout: DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
         })
+    }
+
+    /// Returns the pen slug associated with this stream host server.
+    pub fn pen_slug(&self) -> &str {
+        &self.pen_slug
     }
 
     /// Returns the shared [`StreamHostRegistry`].
@@ -1756,7 +1817,7 @@ impl StreamHostServer {
                 splice_bidirectional_with_idle_timeout(
                     send,
                     recv,
-                    local_tcp,
+                    LocalSpliceStream::Tcp(local_tcp),
                     service.idle_timeout(),
                     host_cancel,
                     peer_session_cancel,
@@ -1787,6 +1848,57 @@ impl StreamHostServer {
                     };
                     let cred_policy = UnixPeerCredPolicy::exact_uid(uid);
 
+                    // Per-dial fail-closed `peer_identity_key` load (zero caching): validate and
+                    // read the 32-byte 0600 key BEFORE dialing the UDS so an absent, symlinked,
+                    // over-permissive, or wrong-length key never even opens the Unix socket or
+                    // forwards a single byte without a signed `HGPI\x01` preamble.
+                    let peer_identity_hmac_key = if let Some(key_path) = service.peer_identity_key()
+                    {
+                        let key_path_owned = key_path.to_path_buf();
+                        let dg_clone = self.dial_guard.clone();
+                        let key_res = tokio::select! {
+                            biased;
+                            _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
+                            _ = peer_session_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
+                            _ = acl_cancel.cancelled() => Err(HostdError::Forbidden("peer revoked".to_owned())),
+                            _ = direct_loss_cancel.cancelled() => Err(HostdError::Net(hogman_net::NetError::DirectPathRequired)),
+                            res = tokio::time::timeout(
+                                self.upstream_dial_timeout,
+                                tokio::task::spawn_blocking(move || {
+                                    crate::peer_identity_preamble::load_peer_identity_hmac_key_nofollow(
+                                        &key_path_owned,
+                                        &dg_clone,
+                                    )
+                                }),
+                            ) => {
+                                match res {
+                                    Ok(Ok(Ok(key))) => Ok(key),
+                                    Ok(Ok(Err(err))) => Err(err),
+                                    Ok(Err(err)) => Err(HostdError::Sidecar(format!(
+                                        "peer_identity_key loader task panicked: {err}"
+                                    ))),
+                                    Err(_) => Err(HostdError::Sidecar(
+                                        "peer_identity_key load timed out".to_owned(),
+                                    )),
+                                }
+                            }
+                        };
+                        match key_res {
+                            Ok(key) => Some(key),
+                            Err(err) => {
+                                warn!(
+                                    %err,
+                                    service = %service.service(),
+                                    "ALPN_STREAM Unix socket dial refused fail-closed: invalid or missing peer_identity_key"
+                                );
+                                send_denied_and_close(&mut send, &mut recv).await;
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     let dial_res = tokio::select! {
                         biased;
                         _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
@@ -1804,7 +1916,7 @@ impl StreamHostServer {
                             }
                         }
                     };
-                    let local_unix = match dial_res {
+                    let mut local_unix = match dial_res {
                         Ok(s) => s,
                         Err(err) => {
                             debug!(%err, service = %service.service(), "ALPN_STREAM Unix socket dial failed");
@@ -1822,6 +1934,60 @@ impl StreamHostServer {
                         return;
                     }
 
+                    // Write & flush signed `HGPI\x01` preamble to the UDS BEFORE acknowledging
+                    // the QUIC stream or splicing a single peer byte.
+                    if let Some(hmac_key) = peer_identity_hmac_key {
+                        let ts = match crate::peer_identity_preamble::current_unix_timestamp_secs()
+                        {
+                            Ok(ts) => ts,
+                            Err(err) => {
+                                warn!(%err, service = %service.service(), "failed obtaining Unix timestamp for HGPI preamble");
+                                send_denied_and_close(&mut send, &mut recv).await;
+                                return;
+                            }
+                        };
+                        let peer_ident = self.acl.peer_identity(&peer);
+                        let preamble = match crate::peer_identity_preamble::build_peer_identity_preamble(
+                            &hmac_key,
+                            &self.acl.group_id(),
+                            &self.pen_slug,
+                            service.service(),
+                            &peer,
+                            peer_ident.as_ref(),
+                            ts,
+                        ) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                warn!(%err, service = %service.service(), "failed building HGPI peer-identity preamble");
+                                send_denied_and_close(&mut send, &mut recv).await;
+                                return;
+                            }
+                        };
+                        let write_cancel = CancellationToken::new();
+                        let write_res = tokio::select! {
+                            biased;
+                            _ = host_cancel.cancelled() => Err(HostdError::Forbidden("host stopped".to_owned())),
+                            _ = peer_session_cancel.cancelled() => Err(HostdError::Forbidden("service stopped".to_owned())),
+                            _ = acl_cancel.cancelled() => Err(HostdError::Forbidden("peer revoked".to_owned())),
+                            _ = direct_loss_cancel.cancelled() => Err(HostdError::Net(hogman_net::NetError::DirectPathRequired)),
+                            res = crate::peer_identity_preamble::write_peer_identity_preamble(
+                                &mut local_unix,
+                                &preamble,
+                                PEER_IDENTITY_PREAMBLE_WRITE_TIMEOUT,
+                                &write_cancel,
+                            ) => res,
+                        };
+                        if let Err(err) = write_res {
+                            warn!(
+                                %err,
+                                service = %service.service(),
+                                "ALPN_STREAM Unix socket HGPI peer-identity preamble write failed; aborting stream"
+                            );
+                            send_denied_and_close(&mut send, &mut recv).await;
+                            return;
+                        }
+                    }
+
                     if let Err(err) = StreamBindAck::ok().write_to(&mut send).await {
                         debug!(%err, service = %service.service(), "failed writing ALPN_STREAM ok ack");
                         let _ = send.reset(HOSTD_CLOSE_CODE_REVOKED);
@@ -1832,7 +1998,7 @@ impl StreamHostServer {
                     splice_bidirectional_with_idle_timeout(
                         send,
                         recv,
-                        local_unix,
+                        LocalSpliceStream::Unix(local_unix),
                         service.idle_timeout(),
                         host_cancel,
                         peer_session_cancel,
@@ -2375,23 +2541,141 @@ pub(crate) async fn wait_for_idle_timeout(
     }
 }
 
+enum LocalSpliceStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+enum LocalSpliceReadHalf {
+    Tcp(tokio::net::tcp::OwnedReadHalf),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedReadHalf),
+}
+
+enum LocalSpliceWriteHalf {
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::OwnedWriteHalf),
+}
+
+impl LocalSpliceStream {
+    fn into_split(self) -> (LocalSpliceReadHalf, LocalSpliceWriteHalf) {
+        match self {
+            Self::Tcp(stream) => {
+                let (read, write) = stream.into_split();
+                (
+                    LocalSpliceReadHalf::Tcp(read),
+                    LocalSpliceWriteHalf::Tcp(write),
+                )
+            }
+            #[cfg(unix)]
+            Self::Unix(stream) => {
+                let (read, write) = stream.into_split();
+                (
+                    LocalSpliceReadHalf::Unix(read),
+                    LocalSpliceWriteHalf::Unix(write),
+                )
+            }
+        }
+    }
+}
+
+impl LocalSpliceReadHalf {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(read) => read.read(buf).await,
+            #[cfg(unix)]
+            Self::Unix(read) => read.read(buf).await,
+        }
+    }
+
+    async fn ready(&self, interest: tokio::io::Interest) -> std::io::Result<tokio::io::Ready> {
+        match self {
+            Self::Tcp(read) => read.as_ref().ready(interest).await,
+            #[cfg(unix)]
+            Self::Unix(read) => read.as_ref().ready(interest).await,
+        }
+    }
+}
+
+impl LocalSpliceWriteHalf {
+    async fn write_all(&mut self, src: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(write) => write.write_all(src).await,
+            #[cfg(unix)]
+            Self::Unix(write) => write.write_all(src).await,
+        }
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(write) => write.shutdown().await,
+            #[cfg(unix)]
+            Self::Unix(write) => write.shutdown().await,
+        }
+    }
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Waits after `local_read` hits `Ok(0)` to distinguish a full backend `close()` from a
+/// write-only half-close (`shutdown(SHUT_WR)` on an upload-only backend).
+///
+/// Returns `true` iff the backend closed its read side too (`is_write_closed()` or readiness
+/// error — immediate on Unix `close()` and on TCP `RST`), so `quic_to_local` emits
+/// `STOP_SENDING(0)` and frees the hostd concurrency slot immediately instead of idling for
+/// the full 30-minute idle timeout.
+async fn wait_for_write_closed(
+    local_read: &LocalSpliceReadHalf,
+    quic_done: &CancellationToken,
+    io_err_cancel: &CancellationToken,
+) -> bool {
+    loop {
+        let ready_res = tokio::select! {
+            biased;
+            _ = quic_done.cancelled() => return false,
+            _ = io_err_cancel.cancelled() => return false,
+            res = local_read.ready(tokio::io::Interest::WRITABLE) => res,
+        };
+        match ready_res {
+            Ok(ready) if ready.is_write_closed() => return true,
+            Ok(_) => {
+                tokio::select! {
+                    biased;
+                    _ = quic_done.cancelled() => return false,
+                    _ = io_err_cancel.cancelled() => return false,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn splice_bidirectional_with_idle_timeout<S>(
+async fn splice_bidirectional_with_idle_timeout(
     send: NetSendStream,
     recv: NetRecvStream,
-    local_stream: S,
+    local_stream: LocalSpliceStream,
     idle_timeout: Duration,
     host_cancel: CancellationToken,
     service_cancel: CancellationToken,
     acl_cancel: CancellationToken,
     direct_loss_cancel: CancellationToken,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) {
     let started = tokio::time::Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
     let abort_flag = Arc::new(AtomicBool::new(false));
     let io_err_cancel = CancellationToken::new();
+    let quic_done = CancellationToken::new();
+    let backend_write_closed = CancellationToken::new();
 
     let mut send_guard = ResetSendOnAbort {
         send,
@@ -2404,16 +2688,23 @@ async fn splice_bidirectional_with_idle_timeout<S>(
         stop_code: HOSTD_CLOSE_CODE_REVOKED,
     };
 
-    let (mut local_read, mut local_write) = tokio::io::split(local_stream);
+    let (mut local_read, mut local_write) = local_stream.into_split();
 
     let activity_a = Arc::clone(&last_activity_ms);
     let io_err_a = io_err_cancel.clone();
+    let quic_done_tx = quic_done.clone();
+    let backend_closed_rx = backend_write_closed.clone();
     let quic_to_local = async move {
+        let _quic_done_guard = CancelOnDrop(quic_done_tx);
         let mut buf = vec![0u8; SPLICE_BUF_BYTES];
         loop {
             let read_res = tokio::select! {
                 biased;
                 _ = io_err_a.cancelled() => return,
+                _ = backend_closed_rx.cancelled() => {
+                    let _ = recv_guard.recv.stop(0);
+                    return;
+                }
                 res = recv_guard.recv.read(&mut buf) => res,
             };
             match read_res {
@@ -2423,7 +2714,12 @@ async fn splice_bidirectional_with_idle_timeout<S>(
                 }
                 Ok(n) => {
                     record_activity(started, &activity_a);
-                    if let Err(err) = local_write.write_all(&buf[..n]).await {
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = io_err_a.cancelled() => return,
+                        res = local_write.write_all(&buf[..n]) => res,
+                    };
+                    if let Err(err) = write_res {
                         if matches!(
                             err.kind(),
                             std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
@@ -2449,6 +2745,8 @@ async fn splice_bidirectional_with_idle_timeout<S>(
 
     let activity_b = Arc::clone(&last_activity_ms);
     let io_err_b = io_err_cancel.clone();
+    let quic_done_rx = quic_done.clone();
+    let backend_closed_tx = backend_write_closed.clone();
     let local_to_quic = async move {
         let mut buf = vec![0u8; SPLICE_BUF_BYTES];
         loop {
@@ -2460,6 +2758,9 @@ async fn splice_bidirectional_with_idle_timeout<S>(
             match read_res {
                 Ok(0) => {
                     let _ = send_guard.send.finish();
+                    if wait_for_write_closed(&local_read, &quic_done_rx, &io_err_b).await {
+                        backend_closed_tx.cancel();
+                    }
                     return;
                 }
                 Ok(n) => {
@@ -2469,6 +2770,16 @@ async fn splice_bidirectional_with_idle_timeout<S>(
                         return;
                     }
                     record_activity(started, &activity_b);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+                    // Backend closed its socket with unread bytes remaining in its receive queue
+                    // (e.g. UDS `close()` after preamble rejection while client already pipelined
+                    // bytes, or TCP `RST` after an early 413 response). Finish `send` cleanly so
+                    // any buffered backend banner/response flushes to the client and signal
+                    // `quic_to_local` to emit `STOP_SENDING(0)`.
+                    let _ = send_guard.send.finish();
+                    backend_closed_tx.cancel();
+                    return;
                 }
                 Err(_) => {
                     io_err_b.cancel();

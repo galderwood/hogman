@@ -93,6 +93,9 @@ pub const OWN_DEVICE_SERVER_FLAG_ERR: &str = "Own-device doors add a regular dev
 pub const OWN_DEVICE_HANDLE_FLAG_ERR: &str =
     "Own-device doors inherit your handle automatically (omit --handle).";
 
+/// Plain-English error returned when a door key points to a closed, expired, or already-used door (`D-132`).
+pub const DOOR_CLOSED_OR_USED_ERR: &str = "door is closed, expired, or its key was already used; ask the pen owner for a new key (and tell them immediately if you expected to be the only person using a single-use key)";
+
 /// Pin-verified PO Box door fetched before prompting for member handle / device name (`#6111`).
 ///
 /// Redacts `door_secret` in [`fmt::Debug`].
@@ -125,7 +128,7 @@ pub async fn fetch_and_verify_door_for_knock(
     let (door_id, payload_pin, door_secret) = parse_door_key(raw_key)?;
 
     let Some(door_cbor) = client.pobox_get_door_payload(&door_id).await? else {
-        bail!("door not found, closed, or expired");
+        bail!("{DOOR_CLOSED_OR_USED_ERR}");
     };
 
     let door = verify_door_payload_bytes(&door_cbor, &door_id, &payload_pin)?;
@@ -271,7 +274,7 @@ pub async fn submit_verified_pobox_knock(
         .pobox_submit_door_drop(&door_id, &sealed_cbor)
         .await?;
     if !accepted {
-        bail!("door not found, closed, or expired");
+        bail!("{DOOR_CLOSED_OR_USED_ERR}");
     }
 
     Ok(SubmittedKnock {
@@ -415,15 +418,30 @@ where
             last_door_check = now;
             checked_door = true;
             if let Ok(None) = client.pobox_get_door_payload(door_id).await {
+                if matches!(
+                    client.probe_pen_exists(sk_device, group_id).await,
+                    Ok(Some(_))
+                ) {
+                    return Ok(KnockWaitOutcome::Approved);
+                }
                 return Ok(KnockWaitOutcome::DoorClosedOrExpired);
             }
         }
 
         if now >= deadline {
-            if !checked_door && let Ok(None) = client.pobox_get_door_payload(door_id).await {
-                return Ok(KnockWaitOutcome::DoorClosedOrExpired);
+            let door_closed = !checked_door
+                && matches!(client.pobox_get_door_payload(door_id).await, Ok(None));
+            if matches!(
+                client.probe_pen_exists(sk_device, group_id).await,
+                Ok(Some(_))
+            ) {
+                return Ok(KnockWaitOutcome::Approved);
             }
-            return Ok(KnockWaitOutcome::TimedOut);
+            return Ok(if door_closed {
+                KnockWaitOutcome::DoorClosedOrExpired
+            } else {
+                KnockWaitOutcome::TimedOut
+            });
         }
         let remaining = deadline.saturating_duration_since(now);
         sleep_fn(poll_interval.min(remaining)).await;

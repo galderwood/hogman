@@ -152,7 +152,11 @@ pub fn run_entrypoint() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    rt.block_on(Box::pin(async_entrypoint(raw_args)))
+    let exit_code = rt.block_on(Box::pin(async_entrypoint(raw_args)));
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    rt.shutdown_timeout(std::time::Duration::from_millis(200));
+    exit_code
 }
 
 fn print_cli_error(err: &anyhow::Error) {
@@ -222,6 +226,11 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
             print_cli_error(&err);
             return ExitCode::FAILURE;
         }
+        return ExitCode::SUCCESS;
+    }
+
+    if cli::is_help_all_invocation(&raw_args) {
+        print!("{}", cli::render_all_commands_help());
         return ExitCode::SUCCESS;
     }
 

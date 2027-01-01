@@ -23,7 +23,9 @@ use hogman_dag::{
     AuthorityState, CheckpointBlob, DirectorySnapshot, Ed25519SecretKey, GroupId, SignedLogEntry,
     derive_pen_transport_key, normalize_member_handle,
 };
-use hogman_hostd::acl::{PeerIdentityMap, PeerIdentityView, is_valid_peer_handle};
+use hogman_hostd::acl::{
+    PeerIdentityMap, PeerIdentityView, is_valid_peer_device_name, is_valid_peer_handle,
+};
 use hogman_hostd::config::{
     AcmeHostdConfig, DEFAULT_ACME_PROPAGATION_DELAY_MS, DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS,
     DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig, LocalShareSpec,
@@ -89,10 +91,14 @@ pub(crate) fn build_peer_identity_map(
         if !is_valid_peer_handle(&norm_handle) {
             continue;
         }
+        if !is_valid_peer_device_name(&profile.device_name) {
+            continue;
+        }
         map.insert(
             *pk,
             PeerIdentityView {
                 handle: norm_handle,
+                device_name: profile.device_name.clone(),
                 member_id,
             },
         );
@@ -620,6 +626,7 @@ impl DaemonInner {
 
         HostdConfig {
             group_id: rec.group_id,
+            pen_slug: rec.pen_slug.clone(),
             pen_apex: rec.pen_apex.clone(),
             pinned_genesis_hash: Some(rec.genesis_hash),
             pinned_pk_owner: Some(rec.genesis_pk_owner),
@@ -1779,15 +1786,18 @@ impl DaemonInner {
                 break;
             }
             match kind {
-                WatchedFileKind::Connects => {
-                    if let Err(err) = self.reconcile_connects_for_pen(&gid).await {
+                WatchedFileKind::Connects => match self.reconcile_connects_for_pen(&gid).await {
+                    Ok(()) => {
+                        self.publish_snapshots().await;
+                    }
+                    Err(err) => {
                         warn!(
                             group_id = %gid.to_hex(),
                             %err,
                             "ignoring invalid or unsafe connects.json change (fail-closed)"
                         );
                     }
-                }
+                },
                 WatchedFileKind::Shares => {
                     let hostd_opt = {
                         let pens = self.active_pens.lock().await;
@@ -2610,6 +2620,7 @@ pub fn prod_after_inline_mod() {
                 allowed_peers: LocalAllowedPeers::All,
                 direct_only: true,
                 http_identity: false,
+                peer_identity_key: None,
             },
             LocalStreamSpec {
                 service: "v6game".to_owned(),
@@ -2619,6 +2630,7 @@ pub fn prod_after_inline_mod() {
                 allowed_peers: LocalAllowedPeers::All,
                 direct_only: true,
                 http_identity: false,
+                peer_identity_key: None,
             },
         ]);
         streams_file
@@ -2889,8 +2901,23 @@ pub fn prod_after_inline_mod() {
         assert_eq!(map.len(), 1);
         let v1 = map.get(&dev1.public_key()).expect("active dev1 present");
         assert_eq!(v1.handle, "alice");
+        assert_eq!(v1.device_name, "mac");
         assert_eq!(v1.member_id, [0x11u8; 16]);
         assert!(!map.contains_key(&dev2.public_key()));
+
+        // 3. Phase-B entries with empty or forbidden BiDi/control `device_name` are dropped fail-closed!
+        for bad_dev in ["", "   ", "mac\nctl", "mac\u{202E}bidi"] {
+            let mut dir_bad = dir_phase_b.clone();
+            dir_bad
+                .members
+                .get_mut(&dev1.public_key())
+                .unwrap()
+                .device_name = bad_dev.to_owned();
+            assert!(
+                build_peer_identity_map(&state, Some(&dir_bad)).is_empty(),
+                "invalid device_name {bad_dev:?} MUST be rejected fail-closed"
+            );
+        }
     }
 
     struct I176HostingTestFixture {
@@ -3075,6 +3102,7 @@ pub fn prod_after_inline_mod() {
                 allowed_peers: LocalAllowedPeers::Explicit(vec![peer_pk.to_hex()]),
                 http_identity: false,
                 direct_only: true,
+                peer_identity_key: None,
             }]);
             streams_file
                 .save_to_file(&default_streams_file_path(&state_dir, &group_id))

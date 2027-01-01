@@ -154,6 +154,8 @@ impl AcmeHostdConfig {
 pub struct HostdConfig {
     /// Opaque 32-byte pen `GroupID`.
     pub group_id: GroupId,
+    /// Validated pen slug (e.g. `my-pen`) carried into signed Unix-socket peer-identity preambles.
+    pub pen_slug: String,
     /// Dedicated V2 pen apex domain (e.g. `pens.example`).
     pub pen_apex: String,
     /// Mandatory pinned Genesis entry hash verified fail-closed on startup and sync (`#4324 #2b`).
@@ -206,6 +208,7 @@ impl fmt::Debug for HostdConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostdConfig")
             .field("group_id", &self.group_id)
+            .field("pen_slug", &self.pen_slug)
             .field("pen_apex", &self.pen_apex)
             .field("pinned_genesis_hash", &self.pinned_genesis_hash)
             .field("pinned_pk_owner", &self.pinned_pk_owner)
@@ -364,6 +367,8 @@ impl HostdConfig {
     /// Validates all local config invariants, FQDNs, uniqueness, HTTPS control-plane
     /// enforcement, and SSRF bounds.
     pub fn validate(&self) -> Result<()> {
+        validate_pen_slug(&self.pen_slug)
+            .map_err(|err| HostdError::Config(format!("invalid pen_slug: {err}")))?;
         validate_pen_apex(&self.pen_apex)
             .map_err(|err| HostdError::Config(format!("invalid pen_apex: {err}")))?;
 

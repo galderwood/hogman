@@ -83,7 +83,8 @@ mod tests;
 
 pub use controller::{AclController, ExternalEntriesHook, find_active_cert_grant_in_state};
 pub use identity::{
-    PEER_HANDLE_MAX_LEN, PeerIdentityMap, PeerIdentityView, is_valid_peer_handle,
+    PEER_HANDLE_MAX_LEN, PeerIdentityMap, PeerIdentityView, is_valid_peer_device_name,
+    is_valid_peer_handle,
 };
 pub use pin::{
     AUTHORITY_PIN_VERSION, AuthorityPinRecord, verify_state_against_pin,

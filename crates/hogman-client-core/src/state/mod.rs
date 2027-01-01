@@ -27,17 +27,18 @@ pub use fs_security::{
 pub use fs_security::{
     VerifiedPrivateDir, acquire_state_lock_exclusive, acquire_state_lock_shared,
     atomic_write_private, atomic_write_private_strict_in_dir, atomic_write_private_user_path,
-    atomic_write_public_utf8, atomic_write_verified_file, cleanup_retired_sealed_secrets_dir,
+    atomic_write_public_utf8, atomic_write_verified_file, cleanup_retired_agent_results_dir,
+    cleanup_retired_agent_results_dir_in_pobox_dir, cleanup_retired_sealed_secrets_dir,
     cleanup_retired_sealed_secrets_dir_in_pobox_dir, cleanup_retired_wakes_file,
     cleanup_retired_wakes_file_in_pen_dir, create_dir_all_with_mode, ensure_private_dir,
     is_symlink_or_reparse_point, open_validated_folder_file, open_verified_owner_0600_file,
     read_private_file_bounded_readonly, read_private_file_strict_with_dir_pin,
     read_regular_file_nofollow_bounded_optional, read_regular_file_nofollow_bounded_zeroizing,
     read_regular_file_owner_nofollow_bounded_optional, read_strict_owner_file_optional,
-    remove_verified_regular_file, verify_existing_owner_dir_nofollow,
-    verify_optional_regular_owner_file, verify_or_create_private_dir_strict,
-    verify_regular_target_owner_nofollow, wipe_and_remove_private_file,
-    write_private_file_exclusive,
+    remove_verified_regular_file, tighten_existing_private_subdir_best_effort,
+    verify_existing_owner_dir_nofollow, verify_optional_regular_owner_file,
+    verify_or_create_private_dir_strict, verify_regular_target_owner_nofollow,
+    wipe_and_remove_private_file, write_private_file_exclusive,
 };
 #[cfg(any(windows, test))]
 pub use hot_keychain::{
@@ -51,8 +52,8 @@ pub use hot_keychain::{
 };
 pub use pobox::{
     BoundedJsonStore, ENVELOPE_TTL_SECS, EnvelopeBatchCommitOutcome, EnvelopeLane, EnvelopeMeta,
-    EnvelopeStoreCursors, MAX_ENVELOPE_ENTRIES, MAX_ENVELOPE_INDEX_BYTES,
-    MAX_ENVELOPE_TOTAL_BYTES, MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER,
+    EnvelopeStoreCursors, LegacyPoboxMigrationOutcome, MAX_ENVELOPE_ENTRIES,
+    MAX_ENVELOPE_INDEX_BYTES, MAX_ENVELOPE_TOTAL_BYTES, MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER,
     MAX_SENT_ENVELOPE_ENTRIES, POBOX_REPLAY_RETENTION_SECS, ParsedEnvelopeCursor, PendingEnvelope,
     PoboxDoorIndexEntry, PoboxEnvelopeStore, PoboxReplayCache, SentEnvelopeMeta, StoredDoorSecret,
     delete_door_secret, list_door_index, load_door_secret, parse_envelope_cursor,

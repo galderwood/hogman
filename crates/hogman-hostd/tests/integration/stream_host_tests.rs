@@ -2703,3 +2703,1452 @@ async fn pr1_embedded_hostd_loads_streams_file_reconciles_live_and_toggles_relay
     peer1_ep.shutdown().await;
     host_ep.shutdown().await;
 }
+
+#[test]
+fn d130_peer_identity_key_validation_matrix_and_regressions() {
+    let pen = TestPen::new();
+    let explicit = AllowedPeers::Explicit(HashSet::from([pen.peer1_pk]));
+    let dial_guard = DialGuard::new();
+
+    // Regressions (all platforms):
+    // 1. `http_identity = true` + `allow = "all"` MUST remain strictly forbidden.
+    let mut http_all = StreamServiceSpec::new(
+        "http-all",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 19100))),
+        AllowedPeers::AllPenMembers,
+    );
+    http_all.http_identity = true;
+    assert!(validate_stream_service_spec(&http_all, &dial_guard).is_err());
+
+    // 2. Normal high-port TCP and UDP listeners with `allow = "all"` MUST remain allowed.
+    let tcp_all = StreamServiceSpec::new(
+        "game-tcp",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 25565))),
+        AllowedPeers::AllPenMembers,
+    );
+    assert!(validate_stream_service_spec(&tcp_all, &dial_guard).is_ok());
+
+    let udp_all = StreamServiceSpec::new(
+        "game-udp",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 2456))),
+        AllowedPeers::AllPenMembers,
+    )
+    .with_proto(hogman_dag::StreamProto::Udp);
+    assert!(validate_stream_service_spec(&udp_all, &dial_guard).is_ok());
+
+    // 3. `peer_identity_key` on TCP loopback -> REJECTED on all platforms.
+    let tcp_with_key = StreamServiceSpec::new(
+        "tcp-key",
+        StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 19101))),
+        explicit.clone(),
+    )
+    .with_peer_identity_key("/tmp/nonexistent/peer_identity.key");
+    assert!(validate_stream_service_spec(&tcp_with_key, &dial_guard).is_err());
+
+    // 4. `peer_identity_key` on UDP and TcpUdp -> REJECTED on all platforms.
+    for proto in [hogman_dag::StreamProto::Udp, hogman_dag::StreamProto::TcpUdp] {
+        let udp_with_key = StreamServiceSpec::new(
+            "udp-key",
+            StreamTarget::LoopbackAddr(SocketAddr::from(([127, 0, 0, 1], 19102))),
+            explicit.clone(),
+        )
+        .with_proto(proto)
+        .with_peer_identity_key("/tmp/nonexistent/peer_identity.key");
+        assert!(validate_stream_service_spec(&udp_with_key, &dial_guard).is_err());
+    }
+
+    // 5. On non-Unix (Windows), UDS + peer_identity_key is rejected fail-closed.
+    #[cfg(not(unix))]
+    {
+        let uds_win = StreamServiceSpec::new(
+            "win-ssh",
+            StreamTarget::UnixSocket(std::path::PathBuf::from(r"C:\Temp\ssh.sock")),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(r"C:\Temp\peer_identity.key");
+        let err = validate_stream_service_spec(&uds_win, &dial_guard).unwrap_err();
+        assert!(
+            err.to_string().contains("not supported on Windows"),
+            "unexpected Windows error: {err}"
+        );
+    }
+
+    // 6. Unix-specific validation matrix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let base = PathBuf::from("/tmp").join(format!("hm-d130-val-{}", hex::encode(rnd)));
+        let run_dir = base.join("run");
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let guarded = DialGuard::new().with_forbidden_unix_prefixes(vec![state_dir.clone()]);
+        let sock_path = run_dir.join("addon.sock");
+        let key_path = run_dir.join("peer_identity.key");
+
+        // 6a. UDS + 0700 parent + TCP + http_identity=false + allow="all" + MISSING key file -> OK (boot-order safe)!
+        let ok_spec = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(&key_path);
+        assert!(validate_stream_service_spec(&ok_spec, &guarded).is_ok());
+
+        // 6b. `peer_identity_key` + `http_identity = true` -> REJECTED!
+        let mut both = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            explicit.clone(),
+        )
+        .with_peer_identity_key(&key_path);
+        both.http_identity = true;
+        assert!(validate_stream_service_spec(&both, &guarded).is_err());
+
+        // 6c. `peer_identity_key` inside forbidden HOGMAN_STATE_DIR -> REJECTED!
+        let in_state = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(state_dir.join("peer_identity.key"));
+        assert!(validate_stream_service_spec(&in_state, &guarded).is_err());
+
+        // 6d. Non-0700 parent dir -> REJECTED!
+        let bad_dir = base.join("bad-dir");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let bad_parent = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path.clone()),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(bad_dir.join("peer_identity.key"));
+        assert!(validate_stream_service_spec(&bad_parent, &guarded).is_err());
+
+        // 6e. Symlinked parent dir -> REJECTED!
+        let link_dir = base.join("link-run");
+        std::os::unix::fs::symlink(&run_dir, &link_dir).unwrap();
+        let via_link = StreamServiceSpec::new(
+            "home-server",
+            StreamTarget::UnixSocket(sock_path),
+            AllowedPeers::AllPenMembers,
+        )
+        .with_peer_identity_key(link_dir.join("peer_identity.key"));
+        assert!(validate_stream_service_spec(&via_link, &guarded).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d130_uds_peer_identity_preamble_e2e_null_rotation_fail_closed_and_raw_uds_unchanged() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aws_lc_rs::hmac;
+    use hogman_hostd::acl::{PeerIdentityMap, PeerIdentityView};
+    use hogman_hostd::stream_host::PEER_IDENTITY_PREAMBLE_HEADER;
+    use tokio::net::UnixListener;
+
+    let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
+    let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let base = PathBuf::from("/tmp").join(format!("hm-d130-e2e-{}", hex::encode(rnd)));
+    let run_dir = base.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let preamble_sock_path = run_dir.join("ssh.sock");
+    let raw_sock_path = run_dir.join("raw.sock");
+    let key_path = run_dir.join("peer_identity.key");
+
+    // 1. Bind the UDS backend that records every accepted connection & its bytes.
+    let preamble_listener = UnixListener::bind(&preamble_sock_path).unwrap();
+    std::fs::set_permissions(&preamble_sock_path, std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let (captured_tx, mut captured_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let accept_counter = Arc::clone(&accepted_count);
+    let preamble_backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = preamble_listener.accept().await {
+            accept_counter.fetch_add(1, Ordering::SeqCst);
+            let tx = captured_tx.clone();
+            tokio::spawn(async move {
+                // Read header + payload + tag + client app bytes, echo app reply back.
+                let mut hdr = [0u8; 7];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut body_and_tag = vec![0u8; len + 32];
+                if sock.read_exact(&mut body_and_tag).await.is_err() {
+                    return;
+                }
+                let mut client_app = [0u8; 16];
+                if sock.read_exact(&mut client_app).await.is_err() {
+                    return;
+                }
+                let mut full = Vec::with_capacity(7 + body_and_tag.len() + client_app.len());
+                full.extend_from_slice(&hdr);
+                full.extend_from_slice(&body_and_tag);
+                full.extend_from_slice(&client_app);
+                let _ = tx.send(full);
+                let _ = sock.write_all(b"SSH-2.0-server\r\n").await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // 2. Bind a raw UDS backend (NO peer_identity_key) to assert 100% byte-identical raw splicing.
+    let raw_listener = UnixListener::bind(&raw_sock_path).unwrap();
+    std::fs::set_permissions(&raw_sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let raw_backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = raw_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = sock.read_to_end(&mut buf).await;
+                let _ = sock.write_all(&buf).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // 3. Register BOTH services BEFORE `key_path` exists on disk (boot-order safety)!
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+    let _reg_preamble = registry
+        .register(
+            StreamServiceSpec::new(
+                "home-server",
+                StreamTarget::UnixSocket(preamble_sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_peer_identity_key(&key_path),
+            &dial_guard,
+        )
+        .expect("registering peer_identity_key listener before key file exists MUST succeed");
+
+    let _reg_raw = registry
+        .register(
+            StreamServiceSpec::new(
+                "raw-uds",
+                StreamTarget::UnixSocket(raw_sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            ),
+            &dial_guard,
+        )
+        .unwrap();
+
+    // Start HostdServer with custom `pen_slug = "my-pen"`!
+    let mut cfg = pen.embedded_hostd_config();
+    cfg.pen_slug = "my-pen".to_owned();
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()),
+    );
+    opts.dial_guard = dial_guard;
+    opts.stream_registry = Some(Arc::clone(&registry));
+    let server = HostdServer::start_embedded(cfg, pen.state.clone(), ShareCertResolver::new(), opts)
+        .await
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+
+    let host_addr = server.local_addr().to_iroh_addr().unwrap();
+    let (conn, _direct_guard) =
+        connect_stream_direct(peer1_ep.endpoint(), host_addr, Duration::from_secs(3))
+            .await
+            .unwrap();
+
+    let dial_expect_denied = |conn: &iroh::endpoint::Connection, svc: &str| {
+        let conn = conn.clone();
+        let svc = svc.to_owned();
+        async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let ack = exchange_stream_bind(
+                &mut send,
+                &mut recv,
+                &StreamBindPreamble::new(&svc).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ack, StreamBindAck::denied());
+        }
+    };
+
+    // 4. Missing key file -> stream refused fail-closed, 0 UDS connections!
+    dial_expect_denied(&conn, "home-server").await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        0,
+        "missing peer_identity_key must refuse stream without connecting to UDS"
+    );
+
+    // 5. Write valid 32-byte 0600 key #1 + push Phase-B PeerIdentityMap with device_name.
+    let key1_bytes = [0xA1u8; 32];
+    std::fs::write(&key_path, key1_bytes).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut id_map: PeerIdentityMap = HashMap::new();
+    id_map.insert(
+        pen.peer1_pk,
+        PeerIdentityView {
+            handle: "alice".to_owned(),
+            device_name: "macbook-pro".to_owned(),
+            member_id: [0x55; 16],
+        },
+    );
+    server.acl().update_peer_identities(id_map).await;
+
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("home-server").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&reply, b"SSH-2.0-server\r\n");
+
+        let captured = captured_rx.recv().await.expect("captured UDS wire bytes");
+        assert_eq!(&captured[..5], PEER_IDENTITY_PREAMBLE_HEADER);
+        let payload_len = u16::from_be_bytes([captured[5], captured[6]]) as usize;
+        let prefix = &captured[..7 + payload_len];
+        let tag = &captured[7 + payload_len..7 + payload_len + 32];
+        let app_bytes = &captured[7 + payload_len + 32..];
+
+        let k1 = hmac::Key::new(hmac::HMAC_SHA256, &key1_bytes);
+        assert!(
+            hmac::verify(&k1, prefix, tag).is_ok(),
+            "HMAC-SHA256 tag must verify over HGPI\\x01 || len_be || payload"
+        );
+        assert_eq!(app_bytes, b"SSH-2.0-client\r\n");
+
+        let json: serde_json::Value = serde_json::from_slice(&captured[7..7 + payload_len]).unwrap();
+        assert_eq!(json["v"], 1);
+        assert_eq!(json["group_id"], pen.group_id.to_hex());
+        assert_eq!(json["pen"], "my-pen");
+        assert_eq!(json["service"], "home-server");
+        assert_eq!(json["peer_id"], pen.peer1_pk.to_hex());
+        assert_eq!(json["member_id"], hex::encode([0x55; 16]));
+        assert_eq!(json["handle"], "alice");
+        assert_eq!(json["device"], "macbook-pro");
+        assert!(json["ts"].as_i64().unwrap() > 0);
+        assert_eq!(json["nonce"].as_str().unwrap().len(), 32);
+    }
+
+    // 6. Phase-A / post-RotateOwner missing PeerIdentityView -> literal JSON `null`s, never omitted!
+    server.acl().update_peer_identities(HashMap::new()).await;
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("home-server").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&reply, b"SSH-2.0-server\r\n");
+
+        let captured = captured_rx.recv().await.unwrap();
+        let payload_len = u16::from_be_bytes([captured[5], captured[6]]) as usize;
+        let payload_str = std::str::from_utf8(&captured[7..7 + payload_len]).unwrap();
+        assert!(payload_str.contains("\"member_id\":null"), "payload={payload_str}");
+        assert!(payload_str.contains("\"handle\":null"), "payload={payload_str}");
+        assert!(payload_str.contains("\"device\":null"), "payload={payload_str}");
+        let k1 = hmac::Key::new(hmac::HMAC_SHA256, &key1_bytes);
+        assert!(
+            hmac::verify(
+                &k1,
+                &captured[..7 + payload_len],
+                &captured[7 + payload_len..7 + payload_len + 32],
+            )
+            .is_ok()
+        );
+    }
+
+    // 7. Live atomic key rotation (`rename` new 0600 32B key over path while HostdServer runs)
+    //    -> next dial IMMEDIATELY signs with NEW key with zero daemon restart!
+    let key2_bytes = [0xB2u8; 32];
+    let tmp_key = run_dir.join("peer_identity.key.tmp");
+    std::fs::write(&tmp_key, key2_bytes).unwrap();
+    std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp_key, &key_path).unwrap();
+
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("home-server").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+        send.finish().unwrap();
+        let _ = recv.read_to_end(64).await.unwrap();
+
+        let captured = captured_rx.recv().await.unwrap();
+        let payload_len = u16::from_be_bytes([captured[5], captured[6]]) as usize;
+        let prefix = &captured[..7 + payload_len];
+        let tag = &captured[7 + payload_len..7 + payload_len + 32];
+        let k1 = hmac::Key::new(hmac::HMAC_SHA256, &key1_bytes);
+        let k2 = hmac::Key::new(hmac::HMAC_SHA256, &key2_bytes);
+        assert!(hmac::verify(&k1, prefix, tag).is_err(), "old key must no longer verify");
+        assert!(hmac::verify(&k2, prefix, tag).is_ok(), "rotated key must verify immediately");
+    }
+
+    // 8. Per-dial fail-closed checks on live HostdServer (0 additional UDS connects!).
+    let count_before_bad = accepted_count.load(Ordering::SeqCst);
+
+    // 8a. Bad permissions: 0640, 0644, 0700.
+    for bad_mode in [0o640, 0o644, 0o700] {
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        dial_expect_denied(&conn, "home-server").await;
+    }
+
+    // 8b. Wrong lengths: 0, 31, 33, 64 hex ASCII bytes.
+    for bad_len_data in [
+        vec![],
+        vec![0x11u8; 31],
+        vec![0x11u8; 33],
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
+    ] {
+        std::fs::write(&key_path, &bad_len_data).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        dial_expect_denied(&conn, "home-server").await;
+    }
+
+    // 8c. Symlinked key file (even inside the same 0700 directory!).
+    let real_key = run_dir.join("real.key");
+    std::fs::write(&real_key, key2_bytes).unwrap();
+    std::fs::set_permissions(&real_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&key_path).unwrap();
+    std::os::unix::fs::symlink(&real_key, &key_path).unwrap();
+    dial_expect_denied(&conn, "home-server").await;
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        count_before_bad,
+        "invalid/symlinked/wrong-length/bad-mode peer_identity_key must NEVER dial UDS"
+    );
+
+    // 9. Raw UDS listener WITHOUT peer_identity_key remains 100% byte-identical raw splicing!
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("raw-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"RAW-PAYLOAD-123").await.unwrap();
+        send.finish().unwrap();
+        let got = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&got, b"RAW-PAYLOAD-123");
+    }
+
+    conn.close(0u32.into(), b"done");
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    preamble_backend.abort();
+    raw_backend.abort();
+    peer1_ep.shutdown().await;
+    host_ep.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// RUN-038 Bug #1 regression: when a UDS backend performs a full `close()` (both plain UDS and
+/// `peer_identity_key` UDS, with 0 bytes, with a disconnect banner, or with pipelined client
+/// bytes unread in the backend's receive queue), `hogman-hostd` must flush `send.finish()`,
+/// emit QUIC `STOP_SENDING(0)` immediately via `is_write_closed()`, unblock idle clients
+/// (including `splice_quic_and_stream` with an open stdin), and release stream permits in `< 1 s`.
+#[cfg(unix)]
+#[tokio::test]
+async fn run038_uds_full_close_sends_stop_sending_frees_permits_and_unblocks_idle_client() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hogman_net::stream::splice_quic_and_stream;
+    use tokio::net::UnixListener;
+
+    let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
+    let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let base = PathBuf::from("/tmp").join(format!("hm-r038-close-{}", hex::encode(rnd)));
+    let run_dir = base.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let raw_sock_path = run_dir.join("raw-close.sock");
+    let hgpi_sock_path = run_dir.join("hgpi-close.sock");
+    let key_path = run_dir.join("peer_identity.key");
+    std::fs::write(&key_path, [0x42u8; 32]).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 1. Plain UDS backend:
+    //    - conn 0: immediate 0-byte full close (`drop(sock)`)
+    //    - conn 1: disconnect banner + full close
+    //    - conn 2: disconnect banner + full close (for `splice_quic_and_stream` idle-stdin check)
+    //    - conn 3+: normal echo (proves `max_streams_per_peer = 1` permit freed immediately!)
+    let raw_ln = UnixListener::bind(&raw_sock_path).unwrap();
+    std::fs::set_permissions(&raw_sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let raw_seq = Arc::new(AtomicUsize::new(0));
+    let raw_seq_bg = Arc::clone(&raw_seq);
+    let raw_close_gate = Arc::new(tokio::sync::Notify::new());
+    let raw_close_gate_bg = Arc::clone(&raw_close_gate);
+    let raw_backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = raw_ln.accept().await {
+            let idx = raw_seq_bg.fetch_add(1, Ordering::SeqCst);
+            let gate = Arc::clone(&raw_close_gate_bg);
+            tokio::spawn(async move {
+                match idx {
+                    0 => {
+                        gate.notified().await;
+                        drop(sock);
+                    }
+                    1 => {
+                        gate.notified().await;
+                        let _ = sock.write_all(b"denied: unauthorized user\r\n").await;
+                        let _ = sock.flush().await;
+                        drop(sock);
+                    }
+                    2 => {
+                        gate.notified().await;
+                        let _ = sock.write_all(b"SSH-2.0-closed\r\n").await;
+                        let _ = sock.flush().await;
+                        drop(sock);
+                    }
+                    _ => {
+                        let mut buf = [0u8; 4];
+                        if sock.read_exact(&mut buf).await.is_ok() {
+                            let _ = sock.write_all(b"next-ok").await;
+                            let _ = sock.shutdown().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // 2. `peer_identity_key` UDS backend: parses HGPI preamble, then closes on conn 0 & 1 and
+    //    echoes on conn 2+ (proving `max_streams_per_peer = 1` permit freed immediately).
+    let hgpi_ln = UnixListener::bind(&hgpi_sock_path).unwrap();
+    std::fs::set_permissions(&hgpi_sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let hgpi_seq = Arc::new(AtomicUsize::new(0));
+    let hgpi_seq_bg = Arc::clone(&hgpi_seq);
+    let hgpi_backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = hgpi_ln.accept().await {
+            let idx = hgpi_seq_bg.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 7];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let payload_len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut rest = vec![0u8; payload_len + 32];
+                if sock.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                match idx {
+                    0 => {
+                        // Brief pause so client's pipelined SSH banner is queued in our UDS recv
+                        // buffer when we `drop(sock)` (exercising ECONNRESET / is_write_closed).
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let _ = sock.write_all(b"root login rejected\r\n").await;
+                        let _ = sock.flush().await;
+                        drop(sock);
+                    }
+                    1 => {
+                        drop(sock);
+                    }
+                    _ => {
+                        let mut msg = [0u8; 5];
+                        if sock.read_exact(&mut msg).await.is_ok() {
+                            let _ = sock.write_all(b"world").await;
+                            let _ = sock.shutdown().await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+    let _reg_raw = registry
+        .register(
+            StreamServiceSpec::new(
+                "raw-close-uds",
+                StreamTarget::UnixSocket(raw_sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_concurrency_for_test(1, 1),
+            &dial_guard,
+        )
+        .unwrap();
+    let _reg_hgpi = registry
+        .register(
+            StreamServiceSpec::new(
+                "hgpi-close-uds",
+                StreamTarget::UnixSocket(hgpi_sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_peer_identity_key(&key_path)
+            .with_concurrency_for_test(1, 1),
+            &dial_guard,
+        )
+        .unwrap();
+
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+    wait_until_alpns(&host_ep, &[ALPN_STREAM, ALPN_REVOCATION_PUSH]).await;
+
+    let (conn, _direct_guard) = connect_stream_direct(
+        peer1_ep.endpoint(),
+        server.local_addr().to_iroh_addr().unwrap(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+
+    // Case 1a: Plain UDS 0-byte immediate drop(sock) while client keeps send stream open!
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("raw-close-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        raw_close_gate.notify_one();
+
+        let (data, stop_code) = tokio::time::timeout(Duration::from_secs(1), async {
+            let data = recv.read_to_end(1024).await.unwrap();
+            let stop_code = send.stopped().await.unwrap();
+            (data, stop_code)
+        })
+        .await
+        .expect("0-byte UDS full close must deliver EOF + STOP_SENDING(0) within 1 s");
+        assert!(data.is_empty());
+        assert_eq!(stop_code, Some(iroh::endpoint::VarInt::from_u32(0)));
+    }
+
+    // Case 1b: Plain UDS banner + full close while client keeps send stream open!
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("raw-close-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        raw_close_gate.notify_one();
+
+        let (data, stop_code) = tokio::time::timeout(Duration::from_secs(1), async {
+            let data = recv.read_to_end(1024).await.unwrap();
+            let stop_code = send.stopped().await.unwrap();
+            (data, stop_code)
+        })
+        .await
+        .expect("banner UDS full close must deliver full banner + STOP_SENDING(0) within 1 s");
+        assert_eq!(data, b"denied: unauthorized user\r\n");
+        assert_eq!(stop_code, Some(iroh::endpoint::VarInt::from_u32(0)));
+    }
+
+    // Case 1c: End-to-end `splice_quic_and_stream` with an idle duplex (never closes write side!)
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("raw-close-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        raw_close_gate.notify_one();
+
+        let (client_side, splice_side) = tokio::io::duplex(4096);
+        let (mut client_read, _idle_client_write) = tokio::io::split(client_side);
+        let (splice_read, splice_write) = tokio::io::split(splice_side);
+        let splice_task = tokio::spawn(splice_quic_and_stream(
+            send,
+            recv,
+            splice_read,
+            splice_write,
+            Vec::new(),
+            CancellationToken::new(),
+        ));
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client_read.read_to_end(&mut got))
+            .await
+            .expect("client must receive banner + EOF within 1 s")
+            .unwrap();
+        assert_eq!(got, b"SSH-2.0-closed\r\n");
+
+        let clean = tokio::time::timeout(Duration::from_secs(1), splice_task)
+            .await
+            .expect("splice_quic_and_stream must unwind within 1 s despite idle client write")
+            .unwrap();
+        assert!(clean, "clean backend close must complete splice cleanly");
+    }
+
+    // Case 1d: Verify `max_streams_per_peer = 1` permit was freed immediately by opening a fresh dial!
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = tokio::time::timeout(
+            Duration::from_secs(1),
+            exchange_stream_bind(
+                &mut send,
+                &mut recv,
+                &StreamBindPreamble::new("raw-close-uds").unwrap(),
+            ),
+        )
+        .await
+        .expect("fresh dial after UDS close must succeed within 1 s")
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"ping").await.unwrap();
+        send.finish().unwrap();
+        let reply = recv.read_to_end(64).await.unwrap();
+        assert_eq!(reply, b"next-ok");
+    }
+
+    // Case 2a: `peer_identity_key` UDS with pipelined client bytes unread when backend closes!
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("hgpi-close-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"SSH-2.0-OpenSSH_9.9\r\n").await.unwrap();
+        // Deliberately do NOT call `send.finish()` (client keeps stdin open).
+
+        let (data, stop_code) = tokio::time::timeout(Duration::from_secs(1), async {
+            let data = recv.read_to_end(1024).await.unwrap();
+            let stop_code = send.stopped().await.unwrap();
+            (data, stop_code)
+        })
+        .await
+        .expect("HGPI UDS full close with pipelined bytes must deliver banner + STOP_SENDING(0) within 1 s");
+        assert_eq!(data, b"root login rejected\r\n");
+        assert_eq!(stop_code, Some(iroh::endpoint::VarInt::from_u32(0)));
+    }
+
+    // Case 2b: `peer_identity_key` UDS immediate 0-byte close + immediate fresh dial (`limit = 1`)!
+    {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("hgpi-close-uds").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+
+        let (data, stop_code) = tokio::time::timeout(Duration::from_secs(1), async {
+            let data = recv.read_to_end(1024).await.unwrap();
+            let stop_code = send.stopped().await.unwrap();
+            (data, stop_code)
+        })
+        .await
+        .expect("HGPI UDS 0-byte close must deliver EOF + STOP_SENDING(0) within 1 s");
+        assert!(data.is_empty());
+        assert_eq!(stop_code, Some(iroh::endpoint::VarInt::from_u32(0)));
+
+        // Fresh dial immediately proves `max_streams_per_peer = 1` permit is free!
+        let (mut send2, mut recv2) = conn.open_bi().await.unwrap();
+        let ack2 = tokio::time::timeout(
+            Duration::from_secs(1),
+            exchange_stream_bind(
+                &mut send2,
+                &mut recv2,
+                &StreamBindPreamble::new("hgpi-close-uds").unwrap(),
+            ),
+        )
+        .await
+        .expect("fresh HGPI dial after UDS close must succeed within 1 s")
+        .unwrap();
+        assert_eq!(ack2, StreamBindAck::ok());
+        send2.write_all(b"hello").await.unwrap();
+        send2.finish().unwrap();
+        let reply = recv2.read_to_end(64).await.unwrap();
+        assert_eq!(reply, b"world");
+    }
+
+    // Wait briefly for permit drop on hostd task and verify active_streams == 0 on both services.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while registry.get("raw-close-uds").unwrap().active_streams() != 0
+        || registry.get("hgpi-close-uds").unwrap().active_streams() != 0
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "hostd stream slots did not return to 0"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    conn.close(0u32.into(), b"done");
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    raw_backend.abort();
+    hgpi_backend.abort();
+    peer1_ep.shutdown().await;
+    host_ep.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// DoS-prevention regression (`RUN-038`): on an `allow = "all"` `peer_identity_key` UDS listener
+/// with tight concurrency limits (`max_concurrent_streams = 2, max_streams_per_peer = 2`), an
+/// unauthorized peer opening `N = 8` rejected connections in a row (leaving every QUIC send stream
+/// open) must NEVER exhaust hostd's stream slots — all `N` unwind promptly via `STOP_SENDING(0)`,
+/// `active_streams()` returns to 0, and an authorized peer connects cleanly within `< 1 s`.
+#[cfg(unix)]
+#[tokio::test]
+async fn run038_uds_peer_identity_rejected_connect_dos_prevention_releases_all_slots() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tokio::net::UnixListener;
+
+    let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
+    let unauth_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+    let auth_ep = pen.bind_endpoint(&pen.peer2_sk).await;
+    let authorized_peer_hex = pen.peer2_pk.to_hex();
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let base = PathBuf::from("/tmp").join(format!("hm-r038-dos-{}", hex::encode(rnd)));
+    let run_dir = base.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let sock_path = run_dir.join("ssh-dos.sock");
+    let key_path = run_dir.join("peer_identity.key");
+    std::fs::write(&key_path, [0x7Au8; 32]).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let ln = UnixListener::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let auth_hex_bg = authorized_peer_hex.clone();
+    let backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = ln.accept().await {
+            let allow_hex = auth_hex_bg.clone();
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 7];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let payload_len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut payload = vec![0u8; payload_len];
+                if sock.read_exact(&mut payload).await.is_err() {
+                    return;
+                }
+                let mut tag = [0u8; 32];
+                if sock.read_exact(&mut tag).await.is_err() {
+                    return;
+                }
+                let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                if json["peer_id"].as_str() != Some(allow_hex.as_str()) {
+                    // Reject unauthorized peer with immediate full `close()` (simulating
+                    // `hogman-ssh serve` rejecting `root` / unauthorized peer / bad key).
+                    drop(sock);
+                    return;
+                }
+                let mut req = Vec::new();
+                if sock.read_to_end(&mut req).await.is_ok() {
+                    let mut reply = b"AUTHORIZED:".to_vec();
+                    reply.extend_from_slice(&req);
+                    let _ = sock.write_all(&reply).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+    let _reg = registry
+        .register(
+            StreamServiceSpec::new(
+                "ssh-dos",
+                StreamTarget::UnixSocket(sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_peer_identity_key(&key_path)
+            .with_concurrency_for_test(2, 2),
+            &dial_guard,
+        )
+        .unwrap();
+
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+    wait_until_alpns(&host_ep, &[ALPN_STREAM, ALPN_REVOCATION_PUSH]).await;
+
+    let host_addr = server.local_addr().to_iroh_addr().unwrap();
+    let (unauth_conn, _g1) =
+        connect_stream_direct(unauth_ep.endpoint(), host_addr.clone(), Duration::from_secs(3))
+            .await
+            .unwrap();
+    let (auth_conn, _g2) =
+        connect_stream_direct(auth_ep.endpoint(), host_addr, Duration::from_secs(3))
+            .await
+            .unwrap();
+
+    // Unauthorized peer opens N = 8 rejected streams in a row (4x the 2-slot cap!) while holding
+    // every `send` stream open without calling `finish()` (idle stdin DoS attempt).
+    let mut held_rejected_sends = Vec::new();
+    for attempt in 0..8usize {
+        let (mut send, mut recv) = unauth_conn.open_bi().await.unwrap();
+        let ack = tokio::time::timeout(
+            Duration::from_secs(1),
+            exchange_stream_bind(
+                &mut send,
+                &mut recv,
+                &StreamBindPreamble::new("ssh-dos").unwrap(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("rejected attempt #{attempt} timed out on bind (slot leaked!)"))
+        .unwrap();
+        assert_eq!(
+            ack,
+            StreamBindAck::ok(),
+            "attempt #{attempt} must not hit concurrency denial from leaked slots"
+        );
+
+        let (eof_bytes, stop_code) = tokio::time::timeout(Duration::from_secs(1), async {
+            let eof_bytes = recv.read_to_end(256).await.unwrap();
+            let stop_code = send.stopped().await.unwrap();
+            (eof_bytes, stop_code)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("rejected attempt #{attempt} hung instead of unwinding"));
+        assert!(eof_bytes.is_empty());
+        assert_eq!(stop_code, Some(iroh::endpoint::VarInt::from_u32(0)));
+        // Deliberately keep `send` alive across subsequent attempts to prove hostd freed its slot
+        // independently of client drop timing.
+        held_rejected_sends.push(send);
+    }
+
+    // Active stream slot count MUST return to baseline (0).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while registry.get("ssh-dos").unwrap().active_streams() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active_streams did not return to 0 after 8 rejected connects (got {})",
+            registry.get("ssh-dos").unwrap().active_streams()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Authorized peer immediately succeeds within < 1 s.
+    {
+        let (mut send, mut recv) = auth_conn.open_bi().await.unwrap();
+        let ack = tokio::time::timeout(
+            Duration::from_secs(1),
+            exchange_stream_bind(
+                &mut send,
+                &mut recv,
+                &StreamBindPreamble::new("ssh-dos").unwrap(),
+            ),
+        )
+        .await
+        .expect("authorized peer dial must succeed immediately after rejected flood")
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"whoami").await.unwrap();
+        send.finish().unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), recv.read_to_end(256))
+            .await
+            .expect("authorized peer reply must arrive within 1 s")
+            .unwrap();
+        assert_eq!(reply, b"AUTHORIZED:whoami");
+    }
+
+    drop(held_rejected_sends);
+    unauth_conn.close(0u32.into(), b"done");
+    auth_conn.close(0u32.into(), b"done");
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    backend.abort();
+    unauth_ep.shutdown().await;
+    auth_ep.shutdown().await;
+    host_ep.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Half-close preservation regression (`RUN-038`): an upload-only UDS backend that immediately
+/// calls `shutdown(SHUT_WR)` (keeping its read half open) must NOT be prematurely aborted by
+/// `wait_for_write_closed()` — the client can finish uploading arbitrarily many bytes after
+/// seeing remote EOF, and the backend receives 100% of them intact.
+#[cfg(unix)]
+#[tokio::test]
+async fn run038_uds_half_close_upload_only_backend_preserved() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use futures_util::FutureExt;
+    use tokio::net::UnixListener;
+
+    let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
+    let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let base = PathBuf::from("/tmp").join(format!("hm-r038-half-{}", hex::encode(rnd)));
+    let run_dir = base.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let sock_path = run_dir.join("upload-sink.sock");
+    let ln = UnixListener::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (uploaded_tx, uploaded_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let backend = tokio::spawn(async move {
+        let (mut sock, _) = ln.accept().await.unwrap();
+        // Send header and half-close WRITE ONLY (`SHUT_WR`), keeping read side open!
+        sock.write_all(b"READY\n").await.unwrap();
+        sock.flush().await.unwrap();
+        sock.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        sock.read_to_end(&mut received).await.unwrap();
+        let _ = uploaded_tx.send(received);
+    });
+
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+    let _reg = registry
+        .register(
+            StreamServiceSpec::new(
+                "upload-sink",
+                StreamTarget::UnixSocket(sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_concurrency_for_test(1, 1),
+            &dial_guard,
+        )
+        .unwrap();
+
+    let server = pen
+        .start_stream_host(&host_ep, dial_guard, Arc::clone(&registry))
+        .await;
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+    wait_until_alpns(&host_ep, &[ALPN_STREAM, ALPN_REVOCATION_PUSH]).await;
+
+    let (conn, _direct_guard) = connect_stream_direct(
+        peer1_ep.endpoint(),
+        server.local_addr().to_iroh_addr().unwrap(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let ack = exchange_stream_bind(
+        &mut send,
+        &mut recv,
+        &StreamBindPreamble::new("upload-sink").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack, StreamBindAck::ok());
+
+    // 1. Client observes remote EOF (`READY\n` + FIN) immediately.
+    let header = tokio::time::timeout(Duration::from_secs(1), recv.read_to_end(64))
+        .await
+        .expect("upload sink header + FIN must arrive")
+        .unwrap();
+    assert_eq!(header, b"READY\n");
+
+    // 2. Sleep longer than `wait_for_write_closed`'s 50 ms backoff and verify hostd did NOT send
+    //    `STOP_SENDING` because the backend only called `shutdown(SHUT_WR)`!
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        send.stopped().now_or_never().is_none(),
+        "half-closed upload-only UDS backend MUST NOT trigger premature STOP_SENDING"
+    );
+
+    // 3. Upload 128 KiB payload after remote EOF, finish cleanly, and verify byte-exact delivery.
+    let payload: Vec<u8> = (0usize..(128 * 1024))
+        .map(|i| ((i.wrapping_mul(31)) ^ (i >> 6)) as u8)
+        .collect();
+    send.write_all(&payload).await.unwrap();
+    send.finish().unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), send.stopped())
+            .await
+            .expect("FIN ACK")
+            .unwrap(),
+        None,
+        "upload-only backend must cleanly ACK client FIN without STOP_SENDING"
+    );
+
+    let got = tokio::time::timeout(Duration::from_secs(2), uploaded_rx)
+        .await
+        .expect("backend must receive complete upload")
+        .unwrap();
+    assert_eq!(got, payload);
+
+    // 4. Verify hostd permit returned to 0 cleanly after client FIN.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while registry.get("upload-sink").unwrap().active_streams() != 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    conn.close(0u32.into(), b"done");
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    backend.await.unwrap();
+    peer1_ep.shutdown().await;
+    host_ep.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// E2E Guardrail #6 (`D-132` / `T-54`): `hogman kick` (`RevokeDevice`) simultaneously revokes:
+/// 1. Device membership & rotates GMK on Layer-0 (`AuthorityState`),
+/// 2. Active HTTPS `CertGrant`s (`is_host_active == false`, `effective_active_grants` empty for peer),
+/// 3. `D-130` `peer_identity_key` / `HGPI\x01` (`hogman-ssh`) UDS access on `hogman-hostd`:
+///    - Before kick: peer dials and UDS backend receives valid HMAC-SHA256 verified `HGPI\x01`
+///      preamble with `member_id`/`handle`/`device`, and an active stream stays open.
+///    - On `RevokeDevice`: hostd immediately terminates the active peer stream/connection,
+///      prunes `PeerIdentityMap`, and rejects any subsequent dial with ZERO `HGPI\x01` bytes
+///      delivered to the UDS backend!
+#[cfg(unix)]
+#[tokio::test]
+async fn d132_kick_revokes_layer0_gmk_cert_grants_and_peer_identity_uds_access() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hogman_dag::{
+        GrantId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+        sign_acme_root_grant,
+    };
+    use hogman_hostd::acl::{PeerIdentityMap, PeerIdentityView};
+    use hogman_hostd::stream_host::PEER_IDENTITY_PREAMBLE_HEADER;
+    use aws_lc_rs::hmac;
+    use tokio::net::UnixListener;
+
+    hogman_net::ensure_crypto_provider();
+    let mut fx = DagFixture::new_pen_with_options("mypen", true, false);
+    // Add peer1 as an active HOST (`is_host = true`) and issue an active HTTPS CertGrant!
+    let peer1 = fx.add_device(true);
+    let grant_id = GrantId::generate().unwrap();
+    let grant_exp = 1_900_000_000i64;
+    let ns1_grant_sig = sign_acme_root_grant(
+        &fx.owner_sk,
+        &fx.group_id,
+        fx.state.owner_epoch(),
+        &grant_id,
+        &peer1.pk,
+        grant_exp,
+    );
+    let grant_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: fx.state.head_seq() + 1,
+        prev_hash: fx.state.head_hash(),
+        owner_epoch: fx.state.owner_epoch(),
+        recovery_epoch: fx.state.recovery_epoch(),
+        author: fx.owner_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey: peer1.pk,
+            expires_at_unix: grant_exp,
+            ns1_grant_sig,
+        }),
+    }
+    .sign(&fx.owner_sk)
+    .unwrap();
+    fx.state.apply_entry(grant_entry, None).unwrap();
+    assert_eq!(fx.state.gmk_epoch(), 1);
+    assert!(fx.state.is_host_active(&peer1.pk));
+    assert!(
+        fx.state
+            .effective_active_grants()
+            .any(|(_, g)| g.host_pubkey == peer1.pk && g.grant_id == grant_id)
+    );
+
+    let host_ep = bind_loopback_endpoint(fx.group_id, &fx.initial_device_sk).await;
+    let peer1_ep = bind_loopback_endpoint(fx.group_id, &peer1.sk).await;
+
+    let tmp_base = TempStateDir::new("d132-kick-hgpi");
+    let run_dir = tmp_base.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = run_dir.join("ssh.sock");
+    let key_path = run_dir.join("peer_identity.key");
+    let key_bytes = [0xC3u8; 32];
+    std::fs::write(&key_path, key_bytes).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let uds_listener = UnixListener::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let (captured_tx, mut captured_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let accept_counter = Arc::clone(&accepted_count);
+    let backend = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = uds_listener.accept().await {
+            accept_counter.fetch_add(1, Ordering::SeqCst);
+            let tx = captured_tx.clone();
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 7];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut body_and_tag = vec![0u8; len + 32];
+                if sock.read_exact(&mut body_and_tag).await.is_err() {
+                    return;
+                }
+                let mut full = Vec::with_capacity(7 + body_and_tag.len());
+                full.extend_from_slice(&hdr);
+                full.extend_from_slice(&body_and_tag);
+                let _ = tx.send(full);
+                // Keep session alive echoing back until peer disconnects or is kicked.
+                let mut buf = [0u8; 64];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+    let _reg = registry
+        .register(
+            StreamServiceSpec::new(
+                "hogman-ssh",
+                StreamTarget::UnixSocket(sock_path.clone()),
+                AllowedPeers::AllPenMembers,
+            )
+            .with_peer_identity_key(&key_path),
+            &dial_guard,
+        )
+        .unwrap();
+
+    let mut cfg = base_hostd_config(&fx.state, TEST_APEX);
+    cfg.allow_insecure_http = true;
+    cfg.pen_slug = "mypen".to_owned();
+    let mut opts = EmbeddedHostdOptions::new(
+        Arc::clone(&host_ep),
+        Ed25519SecretKey::from_bytes(*fx.initial_device_sk.as_bytes()),
+    );
+    opts.dial_guard = dial_guard;
+    opts.stream_registry = Some(Arc::clone(&registry));
+    let server = HostdServer::start_embedded(cfg, fx.state.clone(), ShareCertResolver::new(), opts)
+        .await
+        .unwrap();
+
+    let mut id_map: PeerIdentityMap = HashMap::new();
+    id_map.insert(
+        peer1.pk,
+        PeerIdentityView {
+            handle: "alice".to_owned(),
+            device_name: "alice-laptop".to_owned(),
+            member_id: [0x42; 16],
+        },
+    );
+    server.acl().update_peer_identities(id_map).await;
+    assert!(server.acl().peer_identity(&peer1.pk).is_some());
+
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+    wait_until_alpns(&host_ep, &[ALPN_STREAM, ALPN_REVOCATION_PUSH]).await;
+
+    // 1. Before kick: peer1 dials `hogman-ssh` and UDS receives HMAC-verified `HGPI\x01` preamble.
+    let host_addr = server.local_addr().to_iroh_addr().unwrap();
+    let (conn, _direct_guard) =
+        connect_stream_direct(peer1_ep.endpoint(), host_addr.clone(), Duration::from_secs(3))
+            .await
+            .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let ack = exchange_stream_bind(
+        &mut send,
+        &mut recv,
+        &StreamBindPreamble::new("hogman-ssh").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ack, StreamBindAck::ok());
+    send.write_all(b"ping").await.unwrap();
+    let mut pong = [0u8; 4];
+    recv.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"ping");
+
+    let captured = tokio::time::timeout(Duration::from_secs(2), captured_rx.recv())
+        .await
+        .expect("HGPI preamble received")
+        .unwrap();
+    assert_eq!(&captured[..5], PEER_IDENTITY_PREAMBLE_HEADER);
+    let payload_len = u16::from_be_bytes([captured[5], captured[6]]) as usize;
+    let k = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+    assert!(
+        hmac::verify(
+            &k,
+            &captured[..7 + payload_len],
+            &captured[7 + payload_len..7 + payload_len + 32],
+        )
+        .is_ok()
+    );
+    let payload_json: serde_json::Value =
+        serde_json::from_slice(&captured[7..7 + payload_len]).unwrap();
+    assert_eq!(payload_json["handle"], "alice");
+    assert_eq!(payload_json["device"], "alice-laptop");
+    assert_eq!(payload_json["member_id"], hex::encode([0x42; 16]));
+    assert_eq!(accepted_count.load(Ordering::SeqCst), 1);
+
+    // 2. Apply `RevokeDevice(peer1)` (`hogman kick`) with GMK rotation to hostd's AclController!
+    let (revoke_op, _new_gmk) =
+        fx.build_revoke_device_op(peer1.pk, std::collections::BTreeSet::new());
+    let revoke_entry = fx.sign_owner_op(
+        Some(fx.state.ek_recovery().wrap_alg),
+        LogOp::RevokeDevice(Box::new(revoke_op)),
+    );
+    server
+        .acl()
+        .apply_log_entry(revoke_entry.clone(), None)
+        .await
+        .unwrap();
+    fx.state.apply_entry(revoke_entry, None).unwrap();
+
+    // 3. Assert Layer-0 revocation + GMK rotation + HTTPS CertGrant invalidation + PeerIdentityMap pruning!
+    assert_eq!(server.acl().head_seq().await, fx.state.head_seq());
+    assert!(!fx.state.active_devices().contains_key(&peer1.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&peer1.pk));
+    assert_eq!(fx.state.gmk_epoch(), 2, "RevokeDevice must rotate GMK");
+    assert!(
+        !fx.state.is_host_active(&peer1.pk),
+        "RevokeDevice must deactivate host status"
+    );
+    assert!(
+        !fx.state
+            .effective_active_grants()
+            .any(|(_, g)| g.host_pubkey == peer1.pk),
+        "RevokeDevice must clear all active HTTPS CertGrants for kicked peer"
+    );
+    assert!(
+        server.acl().peer_identity(&peer1.pk).is_none(),
+        "RevokeDevice must immediately prune kicked peer from PeerIdentityMap"
+    );
+
+    // 4. Assert the active `hogman-ssh` stream is terminated immediately!
+    let mut buf = [0u8; 16];
+    let kicked_read = tokio::time::timeout(Duration::from_secs(2), recv.read(&mut buf))
+        .await
+        .expect("kicked peer stream must terminate immediately");
+    assert!(
+        kicked_read.is_err() || matches!(kicked_read, Ok(None)),
+        "kicked peer stream must close/error, got: {kicked_read:?}"
+    );
+
+    // 5. Subsequent dial attempt by kicked peer MUST fail closed with ZERO new UDS accepts / HGPI bytes!
+    if let Ok((conn2, _g2)) =
+        connect_stream_direct(peer1_ep.endpoint(), host_addr, Duration::from_secs(2)).await
+    {
+        if let Ok((mut s2, mut r2)) = conn2.open_bi().await {
+            let bind_res =
+                exchange_stream_bind(&mut s2, &mut r2, &StreamBindPreamble::new("hogman-ssh").unwrap())
+                    .await;
+            let denied = StreamBindAck::denied();
+            assert!(
+                matches!(bind_res, Ok(ref ack) if *ack == denied) || bind_res.is_err(),
+                "kicked peer re-dial must be denied/closed, got: {bind_res:?}"
+            );
+        }
+        conn2.close(0u32.into(), b"done");
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        1,
+        "kicked peer re-dial MUST deliver zero HGPI\\x01 bytes and make zero UDS accepts"
+    );
+    assert!(
+        captured_rx.try_recv().is_err(),
+        "no second HGPI\\x01 preamble may reach UDS backend after kick"
+    );
+
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    backend.abort();
+    peer1_ep.shutdown().await;
+    host_ep.shutdown().await;
+}

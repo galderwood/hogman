@@ -59,6 +59,27 @@ fn resolve_sender_label(sender_pk_hex: &str, dir: Option<&DirectorySnapshot>) ->
     sanitize_cli_display(&short)
 }
 
+fn warn_legacy_pobox_migration_to<W: std::io::Write>(
+    env_store: &PoboxEnvelopeStore,
+    now_unix: i64,
+    warn_writer: &mut W,
+) -> Vec<String> {
+    let (_outcome, warnings) = env_store.migrate_legacy_v1_files_best_effort(now_unix);
+    let sanitized: Vec<String> = warnings
+        .into_iter()
+        .map(|w| sanitize_cli_display(&w))
+        .collect();
+    for warning in &sanitized {
+        let _ = writeln!(warn_writer, "Warning: {warning}");
+    }
+    sanitized
+}
+
+fn warn_legacy_pobox_migration_to_stderr(env_store: &PoboxEnvelopeStore, now_unix: i64) {
+    let mut stderr = std::io::stderr();
+    let _ = warn_legacy_pobox_migration_to(env_store, now_unix, &mut stderr);
+}
+
 /// Formats a [`SendDirectOutcome`] for terminal output with all peer strings sanitized.
 pub fn format_send_direct_summary(recipient_handle: &str, outcome: &SendDirectOutcome) -> String {
     let safe_recipient = sanitize_cli_display(recipient_handle);
@@ -498,7 +519,7 @@ pub(super) async fn run_shout(
     if let Err(err) = sweep_expired_doors(&store, &keychain) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
     }
-    let sk_sender = if pinned {
+    let (sk_sender, owner_vault_for_renew) = if pinned {
         let owner = crate::state::open_owner_vault_with_cache(
             &ctx.state_dir,
             std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
@@ -512,10 +533,11 @@ pub(super) async fn run_shout(
             true,
             &pw_source,
         )?;
-        load_owner_secret_key(&owner, rec.group_id)?
+        let sk = load_owner_secret_key(&owner, rec.group_id)?;
+        (sk, Some(owner))
     } else {
         let master_seed = load_master_seed_readonly(&keychain)?;
-        derive_pen_transport_key(&master_seed, &rec.group_id)
+        (derive_pen_transport_key(&master_seed, &rec.group_id), None)
     };
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
@@ -545,6 +567,18 @@ pub(super) async fn run_shout(
         now_unix,
     )
     .await?;
+
+    if let Some(ref owner) = owner_vault_for_renew {
+        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+            ctx.allow_insecure_http,
+            ctx.json,
+            &mut store,
+            owner,
+            rec.group_id,
+            false,
+        )
+        .await;
+    }
 
     if ctx.json {
         let json = serde_json::json!({
@@ -661,6 +695,16 @@ pub(super) async fn run_inbox(
                 .and_then(|r| r.directory.clone())
         }
     };
+
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    let (_mig_outcome, mig_warnings) = env_store.migrate_legacy_v1_files_best_effort(now_unix);
+    for warning in mig_warnings {
+        let safe = sanitize_cli_display(&warning);
+        if ctx.json {
+            eprintln!("Warning: {safe}");
+        }
+        sync_warnings.push(safe);
+    }
 
     let envelopes = query_local_envelopes(
         &ctx.state_dir,
@@ -964,6 +1008,9 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
         )
     })?;
 
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    warn_legacy_pobox_migration_to_stderr(&env_store, unix_now_secs());
+
     let mut seen = emit_initial_watch_backlog(
         &ctx.state_dir,
         &rec.group_id,
@@ -1031,6 +1078,9 @@ pub(super) async fn run_inbox_shouts(
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+
+    let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    warn_legacy_pobox_migration_to_stderr(&env_store, unix_now_secs());
 
     let shouts = query_local_envelopes(
         &ctx.state_dir,
@@ -1189,8 +1239,9 @@ pub(super) async fn run_inbox_read(
     let sender_lower = sender_pk.to_hex();
 
     let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
-    let now_unix = unix_now_secs().max(0) as u64;
-    let _ = env_store.sweep_expired(now_unix)?;
+    let now_unix_i64 = unix_now_secs();
+    warn_legacy_pobox_migration_to_stderr(&env_store, now_unix_i64);
+    let _ = env_store.sweep_expired(now_unix_i64.max(0) as u64)?;
 
     let Some(meta) = env_store
         .list()?
@@ -1261,6 +1312,7 @@ pub(super) async fn run_inbox_delete(
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
 
     let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
+    warn_legacy_pobox_migration_to_stderr(&env_store, unix_now_secs());
     let deleted = env_store.delete(&sender_pk, &msg_id)?;
     if !deleted {
         bail!(
@@ -1933,6 +1985,286 @@ mod tests {
             )
             .await
             .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn inbox_offline_reads_migrate_legacy_v1_inbox_immediately() {
+        use crate::config::HogmanConfig;
+        use crate::state::{PenClientRecord, atomic_write_private};
+        use hogman_dag::{EntryHash, GroupId};
+        use url::Url;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir =
+            std::env::temp_dir().join(format!("hm-inbox-legacy-cli-{}", hex::encode(rnd)));
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        store
+            .upsert_pen(PenClientRecord::new_active(
+                gid,
+                EntryHash::from_bytes([0x66; 32]),
+                "legacy-pen".to_owned(),
+                "p.hogpen.network".to_owned(),
+                sender_pk,
+                sender_pk,
+                sender_pk,
+                1,
+                1,
+                1,
+                1,
+                EntryHash::from_bytes([0x66; 32]),
+                Url::parse("https://registry.example").unwrap(),
+                vec![],
+                None,
+            ))
+            .unwrap();
+        drop(store);
+
+        let now = unix_now_secs();
+        let dm_id = [0x77u8; 16];
+        let shout_id = [0x88u8; 16];
+        let legacy_inbox_path = state_dir
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("inbox.json");
+        atomic_write_private(
+            &legacy_inbox_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "shout_cursor": 3,
+                "entries": [
+                    {
+                        "kind": "direct_text",
+                        "sender_pubkey_hex": sender_pk.to_hex(),
+                        "msg_id_hex": hex::encode(dm_id),
+                        "sent_at_unix": now - 60,
+                        "received_at_unix": now - 55,
+                        "body_text": "offline migrated dm"
+                    },
+                    {
+                        "kind": "pinned_shout",
+                        "sender_pubkey_hex": sender_pk.to_hex(),
+                        "msg_id_hex": hex::encode(shout_id),
+                        "sent_at_unix": now - 40,
+                        "received_at_unix": now - 35,
+                        "shout_seq": 3,
+                        "body_text": "offline migrated shout"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ctx = CliContext {
+            state_dir: state_dir.clone(),
+            using_default_state_dir: false,
+            json: true,
+            verbose: false,
+            allow_insecure_http: false,
+            password_file: None,
+            config: HogmanConfig::default(),
+        };
+
+        // Offline `hogman inbox read` immediately migrates legacy inbox.json and reads the DM.
+        let out_file = state_dir.join("migrated_dm.txt");
+        run_inbox_read(
+            &ctx,
+            Some("legacy-pen".to_owned()),
+            sender_pk.to_hex(),
+            hex::encode(dm_id),
+            Some(out_file.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out_file).unwrap(), b"offline migrated dm");
+        assert!(
+            !legacy_inbox_path.exists(),
+            "legacy inbox.json must be zero-wiped after offline migration"
+        );
+
+        // Offline `hogman inbox --shouts` also sees the migrated pinned shout.
+        run_inbox_shouts(&ctx, Some("legacy-pen".to_owned()), None, None)
+            .await
+            .unwrap();
+        let shouts = query_local_envelopes(
+            &state_dir,
+            &gid,
+            "legacy-pen",
+            None,
+            Some(EnvelopeLane::Shout),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(shouts.len(), 1);
+        assert!(shouts[0].pinned);
+        assert_eq!(shouts[0].text.as_deref(), Some("offline migrated shout"));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn inbox_cli_warns_and_continues_serving_v2_envelopes_when_legacy_inbox_corrupt() {
+        use crate::config::HogmanConfig;
+        use crate::state::{PenClientRecord, PendingEnvelope, atomic_write_private};
+        use hogman_dag::{EntryHash, GroupId};
+        use url::Url;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir =
+            std::env::temp_dir().join(format!("hm-inbox-corrupt-cli-{}", hex::encode(rnd)));
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        store
+            .upsert_pen(PenClientRecord::new_active(
+                gid,
+                EntryHash::from_bytes([0x67; 32]),
+                "corrupt-legacy-pen".to_owned(),
+                "p.hogpen.network".to_owned(),
+                sender_pk,
+                sender_pk,
+                sender_pk,
+                1,
+                1,
+                1,
+                1,
+                EntryHash::from_bytes([0x67; 32]),
+                Url::parse("https://registry.example").unwrap(),
+                vec![],
+                None,
+            ))
+            .unwrap();
+
+        let now = unix_now_secs();
+        let dm_id = [0x91u8; 16];
+        let shout_id = [0x92u8; 16];
+        let env_store = PoboxEnvelopeStore::for_store(&store, gid);
+        env_store
+            .record_and_store_batch_atomic(
+                &[
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Direct,
+                        app: POBOX_APP_DM.to_owned(),
+                        sender_pk: *sender_pk.as_bytes(),
+                        msg_id: dm_id,
+                        sent_at_unix: now - 20,
+                        shout_seq: None,
+                        pinned: false,
+                        payload: b"v2 dm still readable".to_vec(),
+                    },
+                    PendingEnvelope {
+                        lane: EnvelopeLane::Shout,
+                        app: POBOX_APP_SHOUT.to_owned(),
+                        sender_pk: *sender_pk.as_bytes(),
+                        msg_id: shout_id,
+                        sent_at_unix: now - 10,
+                        shout_seq: Some(1),
+                        pinned: false,
+                        payload: b"v2 shout still readable".to_vec(),
+                    },
+                ],
+                now,
+                Some(1),
+            )
+            .unwrap();
+        drop(store);
+
+        let legacy_inbox_path = state_dir
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("inbox.json");
+        let legacy_sent_path = state_dir
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("sent_dms.json");
+        atomic_write_private(&legacy_inbox_path, b"{corrupt legacy inbox").unwrap();
+        atomic_write_private(
+            &legacy_sent_path,
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{
+                    "msg_id_hex": hex::encode([0x93u8; 16]),
+                    "recipient": "alice",
+                    "sent_at_unix": now - 5,
+                    "body_text": "valid sent echo migrated alongside corrupt inbox",
+                    "delivered_devices": 1
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Warning writer captures exact failing path + move-aside guidance while migrating valid
+        // sent_dms.json and leaving corrupt inbox.json untouched.
+        let mut warn_buf = Vec::new();
+        let emitted = warn_legacy_pobox_migration_to(&env_store, now, &mut warn_buf);
+        let warn_text = String::from_utf8(warn_buf).unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            warn_text.contains("Warning: ")
+                && warn_text.contains(&legacy_inbox_path.display().to_string())
+                && warn_text.contains("move it aside"),
+            "unexpected stderr warning text: {warn_text}"
+        );
+        assert!(!legacy_sent_path.exists());
+        assert_eq!(
+            std::fs::read(&legacy_inbox_path).unwrap(),
+            b"{corrupt legacy inbox"
+        );
+
+        let ctx = CliContext {
+            state_dir: state_dir.clone(),
+            using_default_state_dir: false,
+            json: true,
+            verbose: false,
+            allow_insecure_http: false,
+            password_file: None,
+            config: HogmanConfig::default(),
+        };
+
+        // `hogman inbox --shouts`, `hogman inbox read`, and `hogman inbox delete` ALL succeed
+        // against the v2 store while corrupt inbox.json remains untouched on disk!
+        run_inbox_shouts(&ctx, Some("corrupt-legacy-pen".to_owned()), None, None)
+            .await
+            .unwrap();
+
+        let out_file = state_dir.join("v2_dm_out.txt");
+        run_inbox_read(
+            &ctx,
+            Some("corrupt-legacy-pen".to_owned()),
+            sender_pk.to_hex(),
+            hex::encode(dm_id),
+            Some(out_file.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out_file).unwrap(), b"v2 dm still readable");
+
+        run_inbox_delete(
+            &ctx,
+            Some("corrupt-legacy-pen".to_owned()),
+            sender_pk.to_hex(),
+            hex::encode(dm_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&legacy_inbox_path).unwrap(),
+            b"{corrupt legacy inbox",
+            "corrupt legacy inbox.json must remain untouched across all inbox CLI operations"
         );
 
         let _ = std::fs::remove_dir_all(&state_dir);

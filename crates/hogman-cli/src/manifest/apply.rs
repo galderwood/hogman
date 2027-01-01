@@ -56,7 +56,7 @@ pub struct ApplyOptions {
     pub pen: Option<String>,
     /// Preview plan only (zero disk writes, zero network publish).
     pub dry_run: bool,
-    /// Skip interactive confirmation prompt (required for removals or `[services]` changes in non-TTY / piped-stdout / `--json` mode).
+    /// Skip interactive confirmation prompt (required in non-TTY / piped-stdout / `--json` mode).
     pub yes: bool,
     /// Explicitly authorize newly introduced / retargeted security elevations.
     pub allow_unsafe: bool,
@@ -839,31 +839,28 @@ pub async fn apply_manifest_with_io_and_service_runtime(
     let has_elevations = !elevations.is_empty();
     let removal_count = planned.removal_count();
     let has_removals = removal_count > 0;
-    let has_service_changes = planned.services.as_ref().is_some_and(|s| s.changed);
-    let requires_confirmation = has_removals || has_service_changes;
     let interactive = prompt_io.is_tty() && !opts.json;
     let mut plan_printed = false;
 
     if !interactive {
-        if has_elevations {
-            if !opts.yes || !opts.allow_unsafe {
-                let flags: Vec<String> = elevations
-                    .iter()
-                    .map(|e| format!("{}/{} ({})", e.pen_slug, e.resource, e.flag.as_str()))
-                    .collect();
-                bail!(
-                    "manifest introduces security-sensitive elevation(s): {}; pass both --yes and --allow-unsafe to apply non-interactively (use --dry-run to preview)",
-                    flags.join(", ")
-                );
-            }
-        } else if requires_confirmation && !opts.yes {
+        if has_elevations && (!opts.yes || !opts.allow_unsafe) {
+            let flags: Vec<String> = elevations
+                .iter()
+                .map(|e| format!("{}/{} ({})", e.pen_slug, e.resource, e.flag.as_str()))
+                .collect();
+            bail!(
+                "manifest introduces security-sensitive elevation(s): {}; pass both --yes and --allow-unsafe to apply non-interactively (use --dry-run to preview)",
+                flags.join(", ")
+            );
+        }
+        if !opts.yes {
             if has_removals {
                 bail!(
-                    "manifest plan removes {removal_count} item(s); non-interactive (or --json / piped-stdout) mode requires --yes to apply removals (use --dry-run to preview)"
+                    "manifest plan removes {removal_count} item(s); non-interactive (or --json / piped-stdout) mode requires --yes to apply changes (use --dry-run to preview)"
                 );
             }
             bail!(
-                "non-interactive (or --json / piped-stdout) mode requires --yes to apply [services] changes (use --dry-run to preview)"
+                "non-interactive (or --json / piped-stdout) mode requires --yes to apply changes (use --dry-run to preview)"
             );
         }
     } else if has_elevations && !opts.allow_unsafe {
@@ -889,7 +886,7 @@ pub async fn apply_manifest_with_io_and_service_runtime(
                 outcomes: Vec::new(),
             });
         }
-    } else if requires_confirmation && !opts.yes {
+    } else if !opts.yes {
         prompt_io.print_plan(&plan_text)?;
         plan_printed = true;
         let prompt = if has_removals {

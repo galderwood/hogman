@@ -4140,22 +4140,22 @@ bind = "127.0.0.1:15433"
 "#,
     );
 
-    // Purely additive initial apply (zero removals, zero services, zero elevations) succeeds
-    // smoothly even in non-TTY without `--yes`!
+    // Seed both pens non-interactively with `--yes` (every non-empty plan requires confirmation
+    // on TTY or `--yes` in non-TTY).
     let mut non_tty = MockPromptIo::non_tty();
     let seed_rep = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
             file: Some(seed_path),
-            yes: false,
+            yes: true,
             allow_insecure_http: true,
             ..Default::default()
         },
         &mut non_tty,
     )
     .await
-    .expect("purely additive pen apply must succeed smoothly without --yes");
+    .expect("non-TTY initial seed with --yes must succeed");
     assert!(!seed_rep.has_failure());
     assert!(non_tty.prompts.is_empty());
 
@@ -4335,7 +4335,7 @@ async fn t65_apply_interactive_tty_confirm_declines_on_n_enter_eof_and_applies_o
     let gid = pen.group_id;
     let keychain = open_hot_keychain(&fx.state_dir).unwrap();
 
-    // Seed two shares on `homelab` via interactive TTY without `--yes` (purely additive -> ZERO prompts!).
+    // Seed two shares on `homelab` via interactive TTY with explicit confirmation `y\n`.
     let seed_path = fx.write_manifest(
         "seed.toml",
         r#"version = 1
@@ -4347,7 +4347,7 @@ target = "http://127.0.0.1:8081"
 target = "http://127.0.0.1:8082"
 "#,
     );
-    let mut tty_add = MockPromptIo::tty_with_input(None);
+    let mut tty_add = MockPromptIo::tty_with_input(Some("y\n"));
     let seed_rep = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
@@ -4359,13 +4359,15 @@ target = "http://127.0.0.1:8082"
         &mut tty_add,
     )
     .await
-    .expect("purely additive TTY apply must succeed without prompting");
+    .expect("additive TTY apply must succeed after confirmation");
     assert!(!seed_rep.has_failure());
     assert!(!seed_rep.declined);
-    assert!(
-        tty_add.prompts.is_empty(),
-        "purely additive pen apply must not prompt interactively"
+    assert_eq!(
+        tty_add.prompts.len(),
+        1,
+        "every non-empty TTY apply (including additions-only) must confirm interactively"
     );
+    assert_eq!(tty_add.prompts[0], "Apply these changes? [y/N] ");
 
     // Prepare manifest removing `beta`.
     let prune_path = fx.write_manifest(
@@ -4403,8 +4405,9 @@ target = "http://127.0.0.1:8081"
         assert!(rep.outcomes.is_empty(), "case {label}: declined apply must have no outcomes");
         assert_eq!(tty_decline.prompts.len(), 1, "case {label}: expected single [y/N] prompt");
         assert!(
-            tty_decline.prompts[0].contains("[y/N]"),
-            "case {label}: prompt must default to [y/N], got: {:?}",
+            tty_decline.prompts[0].contains("remove 1 item(s)")
+                && tty_decline.prompts[0].contains("[y/N]"),
+            "case {label}: prompt must include removal count and default [y/N], got: {:?}",
             tty_decline.prompts[0]
         );
         assert!(
@@ -4463,7 +4466,7 @@ async fn t65_apply_non_tty_piped_stdout_and_json_fail_closed_on_removals_and_pre
     let gid = pen.group_id;
     let keychain = open_hot_keychain(&fx.state_dir).unwrap();
 
-    // Seed two shares.
+    // Seed two shares (`--yes` required in piped-stdout mode for every non-empty plan).
     let seed_path = fx.write_manifest(
         "seed.toml",
         r#"version = 1
@@ -4481,13 +4484,14 @@ target = "http://127.0.0.1:8082"
         &keychain,
         &ApplyOptions {
             file: Some(seed_path),
+            yes: true,
             allow_insecure_http: true,
             ..Default::default()
         },
         &mut piped_add,
     )
     .await
-    .expect("purely additive apply on piped stdout must succeed without --yes");
+    .expect("additive apply on piped stdout must succeed with --yes");
     assert!(!seed_rep.has_failure());
     assert!(piped_add.prompts.is_empty());
 
@@ -4669,6 +4673,129 @@ allow = ["@alice/laptop"]
     .expect("--yes --allow-unsafe must succeed in --json mode");
     assert!(!ok_elev.has_failure());
     assert_eq!(ok_elev.outcomes[0].status, ApplyPenStatus::Applied);
+}
+
+#[tokio::test]
+async fn t65_apply_additions_only_requires_confirm_on_tty_and_yes_non_interactive() {
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    // Purely additive plan (0 removals, 0 services, 0 elevations) — protects against running
+    // `hogman apply` in an untrusted cloned directory containing `./hogman.toml`.
+    let add_path = fx.write_manifest(
+        "add_only.toml",
+        r#"version = 1
+
+[pens.homelab.shares.docs]
+target = "http://127.0.0.1:8081"
+"#,
+    );
+
+    // 1. Non-TTY, piped-stdout, and `--json` on TTY ALL fail closed without `--yes`.
+    for (label, mut io, json_flag) in [
+        ("non-tty", MockPromptIo::non_tty(), false),
+        ("piped-stdout", MockPromptIo::piped_stdout(true), false),
+        ("json-on-tty", MockPromptIo::tty(true), true),
+    ] {
+        let err = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(add_path.clone()),
+                yes: false,
+                json: json_flag,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io,
+        )
+        .await
+        .expect_err(&format!(
+            "{label}: additions-only plan must fail closed without --yes"
+        ));
+        assert!(
+            err.to_string().contains("--yes"),
+            "{label}: expected --yes error, got: {err}"
+        );
+        assert!(io.prompts.is_empty());
+    }
+    assert!(
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .is_none(),
+        "fail-closed non-interactive additions-only plan must leave shares.json untouched"
+    );
+
+    // 2. Interactive foreground TTY prompts `[y/N]` and aborts cleanly on Enter / EOF / `n`.
+    for (label, input) in [("n", Some("n\n")), ("Enter", Some("\n")), ("EOF", None)] {
+        let mut tty_no = MockPromptIo::tty_with_input(input);
+        let rep = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(add_path.clone()),
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut tty_no,
+        )
+        .await
+        .expect("interactive decline must return Ok(declined=true)");
+        assert!(rep.declined, "case {label}: expected declined=true");
+        assert!(rep.plan_printed);
+        assert_eq!(tty_no.prompts, vec!["Apply these changes? [y/N] ".to_owned()]);
+        assert!(
+            load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+                .unwrap()
+                .is_none(),
+            "case {label}: declined additions-only apply must not write shares.json"
+        );
+    }
+
+    // 3. Interactive foreground TTY `y` applies cleanly, and subsequent no-op apply needs ZERO prompt.
+    let mut tty_yes = MockPromptIo::tty_with_input(Some("y\n"));
+    let rep_ok = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(add_path.clone()),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut tty_yes,
+    )
+    .await
+    .expect("interactive y must apply additions-only plan");
+    assert!(!rep_ok.declined);
+    assert!(!rep_ok.has_failure());
+    assert_eq!(tty_yes.prompts, vec!["Apply these changes? [y/N] ".to_owned()]);
+    assert_eq!(
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .unwrap()
+            .shares
+            .len(),
+        1
+    );
+
+    let mut noop_non_tty = MockPromptIo::non_tty();
+    let rep_noop = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(add_path),
+            yes: false,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut noop_non_tty,
+    )
+    .await
+    .expect("empty no-op plan must succeed non-interactively without --yes");
+    assert!(!rep_noop.has_failure());
+    assert_eq!(rep_noop.outcomes[0].status, ApplyPenStatus::Unchanged);
 }
 
 #[cfg(unix)]

@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use hogman_dag::{AuthorityState, Ed25519PublicKey, StreamProto};
-use hogman_net::direct::{DirectLossReason, DirectPathGuard};
+use hogman_net::direct::{DirectLossReason, DirectPathGuard, pin_send_stream_to_direct_path};
 use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::stream::{
     STREAM_DIRECT_BARRIER_TIMEOUT, StreamBindPreamble, UdpFragmenter, UdpReassembler,
@@ -782,6 +782,12 @@ async fn run_tcp_udp_companion_forwarder(
                             return;
                         }
                     };
+                    if let Err(err) = pin_send_stream_to_direct_path(&conn, &send) {
+                        debug!(%err, "ALPN_STREAM TcpUdp direct-path stream pin failed");
+                        let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
+                        let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
+                        return;
+                    }
                     let ack_res = tokio::select! {
                         biased;
                         _ = task_cancel.cancelled() => {

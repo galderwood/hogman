@@ -19,6 +19,7 @@ mod ca;
 mod managed;
 mod manager;
 mod preflight;
+mod proxy;
 
 #[cfg(test)]
 mod tests;
@@ -27,3 +28,7 @@ pub use ca::{CaRootMode, build_ca_tls_config, load_pem_certs_from_file, load_ssl
 pub use managed::{ManagedPenEndpoint, PenEndpointConfig, RevocationAction, RevocationVerifier};
 pub use manager::PenEndpointManager;
 pub use preflight::{PreflightReport, preflight_relay_ping};
+pub use proxy::{
+    is_loopback_host, is_loopback_url, redact_proxy_url, validate_proxy_url,
+    validate_proxy_url_str,
+};

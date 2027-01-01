@@ -860,6 +860,11 @@ pub async fn send_stream_udp_bind_control_with_timeout(
         let (mut send, mut recv) = conn.open_bi().await.map_err(|err| {
             NetError::Connection(format!("ALPN_STREAM UDP bind open_bi failed: {err}"))
         })?;
+        if let Err(err) = crate::direct::pin_send_stream_to_direct_path(conn, &send) {
+            let _ = send.reset(iroh::endpoint::VarInt::from_u32(1));
+            let _ = recv.stop(iroh::endpoint::VarInt::from_u32(1));
+            return Err(err);
+        }
         preamble.write_to(&mut send).await?;
         send.finish().map_err(|err| {
             NetError::Connection(format!("ALPN_STREAM UDP bind finish failed: {err}"))

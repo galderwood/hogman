@@ -14,11 +14,12 @@ use iroh::{
 use iroh_relay::RelayQuicConfig;
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::ca::{CaRootMode, build_ca_tls_config};
+use super::proxy::{is_loopback_url, redact_proxy_url, validate_proxy_url};
 use crate::transport::{
     BoxFuture, IrohPeerConnection, PeerEndpointAddr, PeerId, PenId, endpoint_id_to_peer_id,
 };
@@ -68,6 +69,10 @@ pub struct PenEndpointConfig {
     pub bind_addrs: Vec<SocketAddr>,
     /// Whether UPnP/PCP/NAT-PMP portmapping is enabled (defaults to `false`).
     pub enable_portmapper: bool,
+    /// Optional explicit corporate proxy URL (`http://` or `https://`) wired into
+    /// `iroh::Endpoint::builder().proxy_url(...)` for non-loopback relay connections
+    /// (redacted in `Debug`, cleared in `Drop`).
+    pub proxy_url: Option<Url>,
     /// Optional callback invoked when the home relay reports `auth_denied_reason()`.
     pub revocation_verifier: Option<Arc<dyn RevocationVerifier>>,
 }
@@ -86,6 +91,7 @@ impl fmt::Debug for PenEndpointConfig {
             .field("relay_quic_port", &self.relay_quic_port)
             .field("bind_addrs", &self.bind_addrs)
             .field("enable_portmapper", &self.enable_portmapper)
+            .field("proxy_url", &self.proxy_url.as_ref().map(redact_proxy_url))
             .finish()
     }
 }
@@ -93,6 +99,7 @@ impl fmt::Debug for PenEndpointConfig {
 impl Drop for PenEndpointConfig {
     fn drop(&mut self) {
         self.secret_key_bytes.zeroize();
+        self.proxy_url = None;
     }
 }
 
@@ -114,6 +121,7 @@ impl PenEndpointConfig {
             relay_quic_port: Some(7842),
             bind_addrs: Vec::new(),
             enable_portmapper: false,
+            proxy_url: None,
             revocation_verifier: None,
         }
     }
@@ -207,6 +215,15 @@ impl ManagedPenEndpoint {
             ));
         }
 
+        let proxy_url = config.proxy_url.take();
+        let validated_proxy = match proxy_url {
+            Some(proxy) => {
+                validate_proxy_url(&proxy).map_err(NetError::RelayPolicy)?;
+                Some(proxy)
+            }
+            None => None,
+        };
+
         let relay_mode = if relay_set.is_empty() {
             RelayMode::Disabled
         } else {
@@ -249,6 +266,23 @@ impl ManagedPenEndpoint {
             .net_report_config(net_report)
             .portmapper_config(portmapper)
             .alpns(initial_alpns.clone());
+
+        if let Some(proxy) = validated_proxy {
+            let has_non_loopback_relay =
+                !relay_set.is_empty() && relay_set.iter().any(|r| !is_loopback_url(&Url::from(r.clone())));
+            if has_non_loopback_relay {
+                debug!(
+                    proxy = %redact_proxy_url(&proxy),
+                    "configuring corporate proxy on iroh endpoint for non-loopback relay connections"
+                );
+                builder = builder.proxy_url(proxy);
+            } else {
+                debug!(
+                    proxy = %redact_proxy_url(&proxy),
+                    "bypassing corporate proxy on iroh endpoint (relays disabled or loopback-only)"
+                );
+            }
+        }
 
         let bind_addrs = std::mem::take(&mut config.bind_addrs);
         if !bind_addrs.is_empty() {

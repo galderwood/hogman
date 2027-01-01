@@ -1312,6 +1312,24 @@ impl PenInboundRouter {
             return;
         }
 
+        // 5b. For `direct_only` ephemeral listeners, pin `send` strictly to the selected direct IP
+        //     path (`StreamAffinity::Sticky(direct_path_id)`) BEFORE writing `StreamBindAck::ok()`
+        //     in both `Single` and `Multi` delivery modes.
+        if claimed.direct_only
+            && let Err(err) = send.pin_to_direct_path(&conn)
+        {
+            debug!(
+                group_id = %self.group_id.to_hex(),
+                peer = %hex::encode(peer_pk.as_bytes()),
+                %err,
+                "ephemeral ALPN_STREAM direct-only send stream pin failed; closing"
+            );
+            let _ = send.reset(EPHEMERAL_CLOSE_CODE_DISABLED);
+            let _ = recv.stop(EPHEMERAL_CLOSE_CODE_DISABLED);
+            conn.close(EPHEMERAL_CLOSE_CODE_DISABLED, b"direct path required");
+            return;
+        }
+
         // 6. Resolve VerifiedRemotePeer from in-memory LivePenRouteTable.
         let relayed = !is_direct_selected(conn.inner());
         let remote_peer: VerifiedRemotePeer = {

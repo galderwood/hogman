@@ -699,6 +699,40 @@ impl DaemonInner {
             return Ok(());
         }
 
+        // Load corporate proxy config BEFORE constructing `PenEndpointConfig` so both the
+        // per-pen `iroh::Endpoint` (relay WebSockets) and daemon SSE watch honor `config.proxy`.
+        // When the pen has configured relays, fail closed if `config.json` cannot be loaded
+        // safely so the daemon never silently bypasses a corporate proxy; offline local pens
+        // (`allowed_relay_urls.is_empty()`) still start locally with `sse_task = None`.
+        let proxy_load_res = {
+            let state_dir = self.config.state_dir.clone();
+            let allow_insecure_http = self.config.allow_insecure_http;
+            tokio::task::spawn_blocking(move || {
+                crate::config::load_configured_proxy(&state_dir, allow_insecure_http)
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("proxy config load task panicked: {err}"))?
+        };
+        let (configured_proxy, proxy_config_ok) = match proxy_load_res {
+            Ok(proxy) => (proxy, true),
+            Err(err) => {
+                if !rec.allowed_relay_urls.is_empty() {
+                    tracing::error!(
+                        group_id = %rec.group_id.to_hex(),
+                        %err,
+                        "refusing to start pen runtime with configured relays because config.json could not be loaded safely (will not bypass corporate proxy)"
+                    );
+                    return Err(err.into());
+                }
+                tracing::error!(
+                    group_id = %rec.group_id.to_hex(),
+                    %err,
+                    "refusing to start daemon SSE watch because config.json could not be loaded safely (will not fall back to direct unproxied connection)"
+                );
+                (None, false)
+            }
+        };
+
         let mut ep_cfg = PenEndpointConfig::new(
             *rec.group_id.as_bytes(),
             *sk_transport.as_bytes(),
@@ -710,6 +744,7 @@ impl DaemonInner {
         ep_cfg.allow_relay_disabled =
             self.config.allow_relay_disabled && ep_cfg.allowed_relay_urls.is_empty();
         ep_cfg.bind_addrs = self.config.bind_addrs.clone();
+        ep_cfg.proxy_url = configured_proxy.clone();
         ep_cfg.revocation_verifier = Some(Arc::new(Layer0RevocationVerifier::for_daemon(
             self,
             rec.group_id,
@@ -810,21 +845,12 @@ impl DaemonInner {
             pen_cancel.clone(),
         );
 
-        let sse_proxy_res = {
-            let state_dir = self.config.state_dir.clone();
-            let allow_insecure_http = self.config.allow_insecure_http;
-            tokio::task::spawn_blocking(move || {
-                crate::config::load_configured_proxy(&state_dir, allow_insecure_http)
-            })
-            .await
-            .map_err(|err| anyhow::anyhow!("proxy config load task panicked: {err}"))?
-        };
-        let sse_task = match sse_proxy_res {
-            Ok(sse_proxy) => Some(spawn_pen_sse_watcher_with_pobox(
+        let sse_task = if proxy_config_ok {
+            Some(spawn_pen_sse_watcher_with_pobox(
                 PenSseWatchParams {
                     group_id: rec.group_id,
                     registry_url: rec.registry_url.clone(),
-                    proxy: sse_proxy,
+                    proxy: configured_proxy,
                     sk_transport,
                     head_seq: Arc::clone(&head_seq),
                     sync_notify: Arc::clone(&sync_notify),
@@ -837,15 +863,9 @@ impl DaemonInner {
                 pobox_wake.clone(),
                 Arc::clone(&sse_healthy),
                 Arc::clone(&sse_state_notify),
-            )),
-            Err(err) => {
-                tracing::error!(
-                    group_id = %rec.group_id.to_hex(),
-                    %err,
-                    "refusing to start daemon SSE watch because config.json could not be loaded safely (will not fall back to direct unproxied connection)"
-                );
-                None
-            }
+            ))
+        } else {
+            None
         };
 
         let sync_task = self.spawn_pen_reconcile_loop(

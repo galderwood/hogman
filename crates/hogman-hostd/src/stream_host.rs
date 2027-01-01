@@ -1659,6 +1659,23 @@ impl StreamHostServer {
             return;
         }
 
+        // 5b. For `direct_only` services, pin `send` strictly to the selected direct IP path
+        //     (`StreamAffinity::Sticky(direct_path_id)`) BEFORE writing `StreamBindAck::ok()` or
+        //     any payload across all 3 branches (`http_identity`, `LoopbackAddr`, `UnixSocket`).
+        //     On error, reset/stop immediately without writing a denied ack over a relay path.
+        if service.direct_only()
+            && let Err(err) = send.pin_to_direct_path(&conn)
+        {
+            debug!(
+                %err,
+                service = %service.service(),
+                "ALPN_STREAM direct-only send stream pin failed; resetting without relay fallback"
+            );
+            let _ = send.reset(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            let _ = recv.stop(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            return;
+        }
+
         // 6. Enforce per-peer (8) and per-service (32) concurrent stream caps.
         let Some(_peer_permit) = service.acquire_peer_permit(peer) else {
             debug!(
@@ -2130,7 +2147,21 @@ impl StreamHostServer {
             || direct_loss_cancel.is_cancelled()
             || !is_direct_selected(conn.inner())
         {
-            send_denied_and_close(&mut send, &mut recv).await;
+            let _ = send.reset(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            let _ = recv.stop(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            return;
+        }
+
+        // Pin UDP control bi-stream send half strictly to the selected direct IP path
+        // BEFORE writing `StreamBindAck::ok()`.
+        if let Err(err) = send.pin_to_direct_path(&conn) {
+            debug!(
+                %err,
+                service = %service.service(),
+                "ALPN_STREAM UDP control send stream direct-path pin failed; resetting"
+            );
+            let _ = send.reset(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            let _ = recv.stop(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
             return;
         }
 

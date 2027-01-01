@@ -12,6 +12,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::ca::{CaRootMode, build_ca_tls_config};
+use super::proxy::{is_loopback_host, validate_proxy_url};
 use crate::{PreflightError, ensure_crypto_provider};
 
 /// Builds a `Basic ...` `Proxy-Authorization` header value from a URL's userinfo, if present.
@@ -102,42 +103,14 @@ pub struct PreflightReport {
     pub via_proxy: bool,
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_end_matches('.');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    unbracketed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
-}
-
-fn validate_preflight_proxy_scheme(proxy: &Url) -> std::result::Result<(), PreflightError> {
-    let scheme = proxy.scheme();
-    if scheme.eq_ignore_ascii_case("http") {
-        return Ok(());
-    }
-    if scheme.eq_ignore_ascii_case("https") || scheme.to_ascii_lowercase().starts_with("socks") {
-        return Err(PreflightError::InvalidUrl(format!(
-            "HTTPS/SOCKS proxy preflight (scheme '{scheme}') is not supported without TLS-to-proxy"
-        )));
-    }
-    Err(PreflightError::InvalidUrl(format!(
-        "unsupported proxy scheme '{scheme}' for relay preflight (only http:// proxies are supported)"
-    )))
-}
-
 /// Runs a preflight `GET /ping` diagnostic against `relay_url` (directly or through
 /// `proxy_url`), surfacing `407 Proxy Authentication Required`, `UnknownIssuer` TLS
 /// inspection failures, and proxy tunnel failures cleanly without ever logging credentials.
 ///
 /// Loopback relay targets (`127.0.0.1`, `::1`, `localhost`) always bypass `proxy_url`.
-/// Non-`http://` proxy schemes (including `https://` and `socks*://`) fail closed without
-/// dialing the proxy so proxy credentials are never transmitted over plaintext TCP.
+/// Both `http://` and TLS-to-proxy `https://` proxies are supported (matching `iroh-relay`'s
+/// `dial_url_proxy`); unsupported schemes (including `socks*://`) and credentialed non-loopback
+/// `http://` proxies fail closed without dialing the proxy.
 pub async fn preflight_relay_ping(
     relay_url: &Url,
     proxy_url: Option<&Url>,
@@ -169,7 +142,7 @@ pub async fn preflight_relay_ping(
         proxy_url
     };
     if let Some(proxy) = effective_proxy {
-        validate_preflight_proxy_scheme(proxy)?;
+        validate_proxy_url(proxy).map_err(PreflightError::InvalidUrl)?;
     }
 
     let start = Instant::now();
@@ -202,6 +175,26 @@ pub async fn preflight_relay_ping(
     })
 }
 
+fn build_preflight_tls_connector(
+    host: &str,
+    ca_mode: &CaRootMode,
+) -> std::result::Result<TlsConnector, PreflightError> {
+    let ca_tls =
+        build_ca_tls_config(ca_mode).map_err(|err| PreflightError::TlsHandshakeFailed {
+            relay_host: host.to_string(),
+            detail: err.to_string(),
+        })?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_cfg =
+        ca_tls
+            .client_config(provider)
+            .map_err(|err| PreflightError::TlsHandshakeFailed {
+                relay_host: host.to_string(),
+                detail: err.to_string(),
+            })?;
+    Ok(TlsConnector::from(Arc::new(client_cfg)))
+}
+
 async fn preflight_inner(
     _relay_url: &Url,
     ping_url: &Url,
@@ -211,34 +204,29 @@ async fn preflight_inner(
     proxy_url: Option<&Url>,
     ca_mode: &CaRootMode,
 ) -> std::result::Result<StatusCode, PreflightError> {
-    let tls_connector = if use_tls {
-        let ca_tls =
-            build_ca_tls_config(ca_mode).map_err(|err| PreflightError::TlsHandshakeFailed {
-                relay_host: relay_host.to_string(),
-                detail: err.to_string(),
-            })?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let client_cfg =
-            ca_tls
-                .client_config(provider)
-                .map_err(|err| PreflightError::TlsHandshakeFailed {
-                    relay_host: relay_host.to_string(),
-                    detail: err.to_string(),
-                })?;
-        Some(TlsConnector::from(Arc::new(client_cfg)))
+    let proxy_uses_tls = proxy_url.is_some_and(|p| p.scheme() == "https");
+    let tls_connector = if use_tls || proxy_uses_tls {
+        let host_for_err = if use_tls {
+            relay_host
+        } else {
+            proxy_url.and_then(|p| p.host_str()).unwrap_or(relay_host)
+        };
+        Some(build_preflight_tls_connector(host_for_err, ca_mode)?)
     } else {
         None
     };
 
     match (proxy_url, use_tls) {
-        // HTTPS through HTTP CONNECT proxy
+        // HTTPS through HTTP or HTTPS CONNECT proxy
         (Some(proxy), true) => {
-            validate_preflight_proxy_scheme(proxy)?;
+            validate_proxy_url(proxy).map_err(PreflightError::InvalidUrl)?;
             let proxy_host = proxy
                 .host_str()
                 .ok_or_else(|| PreflightError::InvalidUrl("proxy URL missing host".into()))?
                 .to_string();
-            let proxy_port = proxy.port_or_known_default().unwrap_or(80);
+            let proxy_port = proxy
+                .port_or_known_default()
+                .unwrap_or(if proxy.scheme() == "https" { 443 } else { 80 });
             let tcp = TcpStream::connect((proxy_host.as_str(), proxy_port))
                 .await
                 .map_err(|err| PreflightError::ConnectFailed {
@@ -246,82 +234,51 @@ async fn preflight_inner(
                     detail: err.to_string(),
                 })?;
 
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|err| PreflightError::ConnectFailed {
-                    host: proxy_host.clone(),
-                    detail: err.to_string(),
-                })?;
-            tokio::spawn(async move {
-                let _ = conn.with_upgrades().await;
-            });
-
-            let authority = format!("{relay_host}:{relay_port}");
-            let mut req_builder = Request::builder()
-                .method(Method::CONNECT)
-                .uri(&authority)
-                .header(header::HOST, &authority);
-            if let Some(auth) = basic_proxy_auth_header_from_url(proxy) {
-                req_builder = req_builder.header(header::PROXY_AUTHORIZATION, auth);
-            }
-            let req = req_builder
-                .body(Empty::<Bytes>::new())
-                .map_err(|err| PreflightError::InvalidUrl(err.to_string()))?;
-
-            let res =
-                sender
-                    .send_request(req)
-                    .await
-                    .map_err(|err| PreflightError::ConnectFailed {
-                        host: proxy_host.clone(),
-                        detail: err.to_string(),
+            let connector = tls_connector.expect("tls_connector present");
+            if proxy.scheme() == "https" {
+                let proxy_server_name =
+                    ServerName::try_from(proxy_host.clone()).map_err(|_| {
+                        PreflightError::InvalidUrl(format!(
+                            "invalid proxy TLS server name '{proxy_host}'"
+                        ))
                     })?;
-
-            if res.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-                let authenticate_headers = res
-                    .headers()
-                    .get_all(header::PROXY_AUTHENTICATE)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
-                    .collect();
-                return Err(PreflightError::ProxyAuthRequired {
-                    proxy_host,
-                    authenticate_headers,
-                });
-            }
-            if !res.status().is_success() {
-                return Err(PreflightError::ProxyConnectFailed {
-                    proxy_host,
-                    status: res.status().as_u16(),
-                });
-            }
-
-            let upgraded =
-                hyper::upgrade::on(res)
+                let outer_tls = connector
+                    .connect(proxy_server_name, tcp)
                     .await
-                    .map_err(|err| PreflightError::ConnectFailed {
-                        host: proxy_host,
-                        detail: err.to_string(),
-                    })?;
-            let server_name = ServerName::try_from(relay_host.to_string()).map_err(|_| {
-                PreflightError::InvalidUrl(format!("invalid TLS server name '{relay_host}'"))
-            })?;
-            let tls_stream = tls_connector
-                .expect("tls_connector present")
-                .connect(server_name, TokioIo::new(upgraded))
+                    .map_err(|err| classify_tls_io_error(&proxy_host, err))?;
+                preflight_https_via_proxy_io(
+                    outer_tls,
+                    proxy,
+                    proxy_host,
+                    relay_host,
+                    relay_port,
+                    ping_url.path(),
+                    &connector,
+                )
                 .await
-                .map_err(|err| classify_tls_io_error(relay_host, err))?;
-
-            send_http1_ping(tls_stream, relay_host, ping_url.path()).await
+            } else {
+                preflight_https_via_proxy_io(
+                    tcp,
+                    proxy,
+                    proxy_host,
+                    relay_host,
+                    relay_port,
+                    ping_url.path(),
+                    &connector,
+                )
+                .await
+            }
         }
-        // Plain HTTP through proxy (absolute-form GET)
+        // Plain HTTP through HTTP or HTTPS proxy (absolute-form GET)
         (Some(proxy), false) => {
-            validate_preflight_proxy_scheme(proxy)?;
+            validate_proxy_url(proxy).map_err(PreflightError::InvalidUrl)?;
             let proxy_host = proxy
                 .host_str()
                 .ok_or_else(|| PreflightError::InvalidUrl("proxy URL missing host".into()))?
                 .to_string();
-            let proxy_port = proxy.port_or_known_default().unwrap_or(80);
+            let proxy_port = proxy
+                .port_or_known_default()
+                .unwrap_or(if proxy.scheme() == "https" { 443 } else { 80 });
             let tcp = TcpStream::connect((proxy_host.as_str(), proxy_port))
                 .await
                 .map_err(|err| PreflightError::ConnectFailed {
@@ -329,48 +286,23 @@ async fn preflight_inner(
                     detail: err.to_string(),
                 })?;
 
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|err| PreflightError::ConnectFailed {
-                    host: proxy_host.clone(),
-                    detail: err.to_string(),
-                })?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-
-            let mut req_builder = Request::builder()
-                .method(Method::GET)
-                .uri(ping_url.as_str())
-                .header(header::HOST, relay_host);
-            if let Some(auth) = basic_proxy_auth_header_from_url(proxy) {
-                req_builder = req_builder.header(header::PROXY_AUTHORIZATION, auth);
-            }
-            let req = req_builder
-                .body(Empty::<Bytes>::new())
-                .map_err(|err| PreflightError::InvalidUrl(err.to_string()))?;
-
-            let res =
-                sender
-                    .send_request(req)
-                    .await
-                    .map_err(|err| PreflightError::ConnectFailed {
-                        host: proxy_host.clone(),
-                        detail: err.to_string(),
+            if proxy.scheme() == "https" {
+                let connector = tls_connector.expect("tls_connector present");
+                let proxy_server_name =
+                    ServerName::try_from(proxy_host.clone()).map_err(|_| {
+                        PreflightError::InvalidUrl(format!(
+                            "invalid proxy TLS server name '{proxy_host}'"
+                        ))
                     })?;
-            if res.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-                let authenticate_headers = res
-                    .headers()
-                    .get_all(header::PROXY_AUTHENTICATE)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
-                    .collect();
-                return Err(PreflightError::ProxyAuthRequired {
-                    proxy_host,
-                    authenticate_headers,
-                });
+                let outer_tls = connector
+                    .connect(proxy_server_name, tcp)
+                    .await
+                    .map_err(|err| classify_tls_io_error(&proxy_host, err))?;
+                preflight_http_via_proxy_io(outer_tls, proxy, proxy_host, relay_host, ping_url)
+                    .await
+            } else {
+                preflight_http_via_proxy_io(tcp, proxy, proxy_host, relay_host, ping_url).await
             }
-            Ok(res.status())
         }
         // Direct HTTPS
         (None, true) => {
@@ -401,6 +333,138 @@ async fn preflight_inner(
             send_http1_ping(tcp, relay_host, ping_url.path()).await
         }
     }
+}
+
+async fn preflight_https_via_proxy_io<IO>(
+    io: IO,
+    proxy: &Url,
+    proxy_host: String,
+    relay_host: &str,
+    relay_port: u16,
+    ping_path: &str,
+    tls_connector: &TlsConnector,
+) -> std::result::Result<StatusCode, PreflightError>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|err| PreflightError::ConnectFailed {
+            host: proxy_host.clone(),
+            detail: err.to_string(),
+        })?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+
+    let authority = format!("{relay_host}:{relay_port}");
+    let mut req_builder = Request::builder()
+        .method(Method::CONNECT)
+        .uri(&authority)
+        .header(header::HOST, &authority);
+    if let Some(auth) = basic_proxy_auth_header_from_url(proxy) {
+        req_builder = req_builder.header(header::PROXY_AUTHORIZATION, auth);
+    }
+    let req = req_builder
+        .body(Empty::<Bytes>::new())
+        .map_err(|err| PreflightError::InvalidUrl(err.to_string()))?;
+
+    let res = sender
+        .send_request(req)
+        .await
+        .map_err(|err| PreflightError::ConnectFailed {
+            host: proxy_host.clone(),
+            detail: err.to_string(),
+        })?;
+
+    if res.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        let authenticate_headers = res
+            .headers()
+            .get_all(header::PROXY_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
+            .collect();
+        return Err(PreflightError::ProxyAuthRequired {
+            proxy_host,
+            authenticate_headers,
+        });
+    }
+    if !res.status().is_success() {
+        return Err(PreflightError::ProxyConnectFailed {
+            proxy_host,
+            status: res.status().as_u16(),
+        });
+    }
+
+    let upgraded =
+        hyper::upgrade::on(res)
+            .await
+            .map_err(|err| PreflightError::ConnectFailed {
+                host: proxy_host,
+                detail: err.to_string(),
+            })?;
+    let server_name = ServerName::try_from(relay_host.to_string()).map_err(|_| {
+        PreflightError::InvalidUrl(format!("invalid TLS server name '{relay_host}'"))
+    })?;
+    let tls_stream = tls_connector
+        .connect(server_name, TokioIo::new(upgraded))
+        .await
+        .map_err(|err| classify_tls_io_error(relay_host, err))?;
+
+    send_http1_ping(tls_stream, relay_host, ping_path).await
+}
+
+async fn preflight_http_via_proxy_io<IO>(
+    io: IO,
+    proxy: &Url,
+    proxy_host: String,
+    relay_host: &str,
+    ping_url: &Url,
+) -> std::result::Result<StatusCode, PreflightError>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|err| PreflightError::ConnectFailed {
+            host: proxy_host.clone(),
+            detail: err.to_string(),
+        })?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut req_builder = Request::builder()
+        .method(Method::GET)
+        .uri(ping_url.as_str())
+        .header(header::HOST, relay_host);
+    if let Some(auth) = basic_proxy_auth_header_from_url(proxy) {
+        req_builder = req_builder.header(header::PROXY_AUTHORIZATION, auth);
+    }
+    let req = req_builder
+        .body(Empty::<Bytes>::new())
+        .map_err(|err| PreflightError::InvalidUrl(err.to_string()))?;
+
+    let res = sender
+        .send_request(req)
+        .await
+        .map_err(|err| PreflightError::ConnectFailed {
+            host: proxy_host.clone(),
+            detail: err.to_string(),
+        })?;
+    if res.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        let authenticate_headers = res
+            .headers()
+            .get_all(header::PROXY_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
+            .collect();
+        return Err(PreflightError::ProxyAuthRequired {
+            proxy_host,
+            authenticate_headers,
+        });
+    }
+    Ok(res.status())
 }
 
 async fn send_http1_ping<IO>(

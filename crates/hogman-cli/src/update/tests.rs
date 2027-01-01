@@ -718,8 +718,7 @@ fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
     );
 
     // promote.yml pins release keys in verify-candidate (for hogman-SHA256SUMS) and dedicated
-    // R2-C1 promotion keys in both verify-candidate (pre-existing hogman-PROMOTION) and
-    // sign-and-promote (self-verifying newly signed hogman-PROMOTION).
+    // R2-C1 promotion keys in sign-and-promote (self-verifying newly signed hogman-PROMOTION).
     let promo_wf = std::fs::read_to_string(repo_root.join(".github/workflows/promote.yml"))
         .expect("failed reading .github/workflows/promote.yml");
     assert_eq!(
@@ -727,9 +726,8 @@ fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
         vec![
             PINNED_ED25519_SPKI_B64[0].to_owned(),
             PINNED_PROMOTION_ED25519_SPKI_B64[0].to_owned(),
-            PINNED_PROMOTION_ED25519_SPKI_B64[0].to_owned(),
         ],
-        "promote.yml Ed25519 PEMs must match [release, promote, promote] byte-for-byte"
+        "promote.yml Ed25519 PEMs must match [release, promote] byte-for-byte"
     );
     assert_eq!(
         extract_all_pem_bodies(
@@ -740,9 +738,8 @@ fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
         vec![
             PINNED_MLDSA87_PUB_B64[0].to_owned(),
             PINNED_PROMOTION_MLDSA87_PUB_B64[0].to_owned(),
-            PINNED_PROMOTION_MLDSA87_PUB_B64[0].to_owned(),
         ],
-        "promote.yml ML-DSA-87 PEMs must match [release, promote, promote] byte-for-byte"
+        "promote.yml ML-DSA-87 PEMs must match [release, promote] byte-for-byte"
     );
 }
 

@@ -1177,8 +1177,8 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
         if pen.self_revokes_since_gmk_rotation > 0 {
             let prefix = format!("  {} ", super::style::warn("! Notice:", use_color));
             let body = format!(
-                "{} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman pen recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
-                pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug
+                "{} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman pen recover --pen {} --revoke-none` (or surgical `hogman pen recover --pen {}`; requires your 24-word recovery phrase and replaces the owner key).",
+                pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug, pen.pen_slug
             );
             out.push('\n');
             out.push_str(&format!(

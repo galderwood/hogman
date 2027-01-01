@@ -13,6 +13,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path, Query, State};
@@ -56,6 +58,10 @@ const MAX_ENTRIES_PAGE_LIMIT: usize = 500;
 const MAX_DIRECTORY_BODY_BYTES: usize = 256 * 1024;
 const MAX_HOST_SHARES_HTTP_BODY_BYTES: usize = HOST_SHARES_MAX_BYTES * 2 + 4096;
 const WATCH_BROADCAST_CAPACITY: usize = 256;
+const RECOVERY_CHALLENGE_DOMAIN: &[u8] = b"hogman-recovery-challenge-v1";
+const RECOVERY_CHALLENGE_TTL_SECS: i64 = 60;
+const RECOVERY_CHALLENGE_BYTES: usize = 16 + 8 + 32;
+const MAX_CONSUMED_RECOVERY_CHALLENGES: usize = 4096;
 
 /// Default relay URL advertised by [`MockRegistry::start`].
 pub const DEFAULT_MOCK_RELAY_URL: &str = "https://relay1.hogman.example";
@@ -81,6 +87,15 @@ pub struct MockFaults {
     /// If set, `PUT /v2/pens/{group_id}/host-shares/{host_pubkey}` immediately returns
     /// `(status, json_error)`.
     pub put_host_shares_status: Option<(StatusCode, String)>,
+    /// If `true`, `POST /v2/recovery/lookup` omits `recovery_wrap_*` fields (`None`) to simulate
+    /// a pre-upgrade compacted pen (`D-134`).
+    pub omit_recovery_wrap_on_lookup: bool,
+    /// If set, `POST /v2/recovery/lookup` returns this `(owner_epoch, gmk_epoch, wrap_cbor)`
+    /// override to simulate stale or tampered lookup wraps (`D-134`).
+    pub override_recovery_wrap_on_lookup: Option<(u64, u64, Vec<u8>)>,
+    /// If set, `GET /v2/pens/{group_id}/entries` serves a truncated stale log prefix capped at
+    /// `seq <= limit` while keeping the real pen head ahead on the server (`D-134`).
+    pub stale_head_limit_on_entries: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +166,9 @@ struct MockPen {
     /// Active (non-compacted, non-rolled-back) entries returned by `GET /entries`.
     active_entries: BTreeMap<u64, MockStoredEntry>,
     wraps: HashMap<WrapBlobKey, Vec<u8>>,
+    /// Latest `(owner_epoch, gmk_epoch, recovery_wrap_cbor)` persisted across every GMK-rotating
+    /// op (`Genesis`, `RevokeDevice`, `Relink`, `RotateOwner`, `RotateRecoveryKey`) (`D-134`).
+    latest_recovery_wrap: Option<(u64, u64, Vec<u8>)>,
     checkpoints: HashMap<EntryHash, Vec<u8>>,
     /// `(owner_epoch, gmk_epoch, dir_seq, raw_cbor)`
     directory: Option<(u64, u64, u64, Vec<u8>)>,
@@ -190,6 +208,8 @@ struct MockStoreInner {
     pobox_doors: HashMap<String, MockPoboxDoor>,
     active_subscription_pens: HashSet<GroupId>,
     faults: MockFaults,
+    recovery_challenge_hmac_key: [u8; 32],
+    consumed_recovery_challenges: HashMap<Vec<u8>, i64>,
 }
 
 #[derive(Clone)]
@@ -222,12 +242,18 @@ impl MockRegistry {
     /// Starts a loopback mock registry advertising the given `fleet_relay_urls`
     /// (pass `Vec::new()` for direct-only loopback tests without a relay).
     pub async fn start_with_relays(fleet_relay_urls: Vec<String>) -> Self {
+        let mut recovery_challenge_hmac_key = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut recovery_challenge_hmac_key)
+            .expect("generate ephemeral mock recovery HMAC key");
         let inner = Arc::new(Mutex::new(MockStoreInner {
             fleet_relay_urls,
             pens: HashMap::new(),
             pobox_doors: HashMap::new(),
             active_subscription_pens: HashSet::new(),
             faults: MockFaults::default(),
+            recovery_challenge_hmac_key,
+            consumed_recovery_challenges: HashMap::new(),
         }));
         let state = AppState {
             inner: Arc::clone(&inner),
@@ -289,6 +315,34 @@ impl MockRegistry {
     /// Injects (or clears) an HTTP error fault on `PUT /v2/pens/{group_id}/host-shares/{host_pubkey}`.
     pub fn set_put_host_shares_status(&self, fault: Option<(StatusCode, String)>) {
         self.inner.lock().unwrap().faults.put_host_shares_status = fault;
+    }
+
+    /// Simulates a pre-upgrade pen omitting `recovery_wrap_*` on `POST /v2/recovery/lookup`.
+    pub fn set_omit_recovery_wrap_on_lookup(&self, omit: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .faults
+            .omit_recovery_wrap_on_lookup = omit;
+    }
+
+    /// Overrides `(owner_epoch, gmk_epoch, wrap_cbor)` returned by `POST /v2/recovery/lookup`.
+    pub fn set_override_recovery_wrap_on_lookup(&self, wrap: Option<(u64, u64, Vec<u8>)>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .faults
+            .override_recovery_wrap_on_lookup = wrap;
+    }
+
+    /// Caps `GET /v2/pens/{group_id}/entries` to a stale prefix `seq <= limit` while leaving the
+    /// real pen head ahead on the server.
+    pub fn set_stale_head_limit_on_entries(&self, limit: Option<u64>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .faults
+            .stale_head_limit_on_entries = limit;
     }
 
     /// Marks (or unmarks) `group_id` as having an active Stripe subscription blocking `DeletePen`.
@@ -450,6 +504,8 @@ impl MockRegistry {
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/v2/recovery/challenge", post(handle_recovery_challenge))
+        .route("/v2/recovery/lookup", post(handle_recovery_lookup))
         .route("/v2/pens", post(handle_create_pen))
         .route(
             "/v2/pens/{group_id}/entries",
@@ -915,13 +971,17 @@ async fn handle_create_pen(
         Ok(e) => e,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let (initial_dev_pk, initial_wrap_cbor) = match &entry.body.op {
+    let (initial_dev_pk, initial_wrap_cbor, genesis_recovery_wrap_cbor) = match &entry.body.op {
         LogOp::Genesis(g) if g.pk_owner == caller && entry.body.author == caller => {
             let wrap_cbor = match g.initial_device_wrap.to_canonical_cbor() {
                 Ok(b) => b,
                 Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
             };
-            (g.initial_device_pubkey, wrap_cbor)
+            let rec_wrap_cbor = match g.recovery_wrap.to_canonical_cbor() {
+                Ok(b) => b,
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+            };
+            (g.initial_device_pubkey, wrap_cbor, rec_wrap_cbor)
         }
         LogOp::Genesis(_) => {
             return err_resp(
@@ -1015,6 +1075,7 @@ async fn handle_create_pen(
             all_entries,
             active_entries,
             wraps,
+            latest_recovery_wrap: Some((1, 1, genesis_recovery_wrap_cbor)),
             checkpoints: HashMap::new(),
             directory: None,
             host_shares: HashMap::new(),
@@ -1256,6 +1317,11 @@ async fn handle_append_entry(
     for (k, v) in extra_wraps {
         pen.wraps.insert(k, v);
     }
+    if let Some((rec_gmk_epoch, _, recovery_wrap)) = entry.body.op.recovery_wrap_info()
+        && let Ok(rec_wrap_bytes) = recovery_wrap.to_canonical_cbor()
+    {
+        pen.latest_recovery_wrap = Some((new_owner_epoch, rec_gmk_epoch, rec_wrap_bytes));
+    }
 
     if is_gmk_rotate
         || new_owner_epoch != prev_owner_epoch
@@ -1442,8 +1508,256 @@ async fn handle_get_entries(
             "caller is not an active member, owner, or recovery key of this pen",
         );
     }
-    let page = build_entries_page_json(group_id, pen, &guard.fleet_relay_urls, since_seq, limit);
+    let page = if let Some(max_seq) = guard
+        .faults
+        .stale_head_limit_on_entries
+        .filter(|&lim| lim >= 1 && lim < pen.state.head_seq())
+    {
+        match build_stale_entries_page_json(
+            group_id,
+            pen,
+            &guard.fleet_relay_urls,
+            since_seq,
+            limit,
+            max_seq,
+        ) {
+            Some(p) => p,
+            None => {
+                build_entries_page_json(group_id, pen, &guard.fleet_relay_urls, since_seq, limit)
+            }
+        }
+    } else {
+        build_entries_page_json(group_id, pen, &guard.fleet_relay_urls, since_seq, limit)
+    };
     json_resp(StatusCode::OK, page)
+}
+
+fn build_stale_entries_page_json(
+    group_id: GroupId,
+    pen: &MockPen,
+    fleet: &[String],
+    since_seq: u64,
+    limit: usize,
+    max_seq: u64,
+) -> Option<serde_json::Value> {
+    let first = pen.all_entries.get(&1)?;
+    let genesis = SignedLogEntry::from_canonical_cbor(&first.cbor_bytes).ok()?;
+    let mut stale_state =
+        AuthorityState::from_genesis_with_verifier(genesis, &StrictV2Verifier).ok()?;
+    let mut stale_active: BTreeMap<u64, &MockStoredEntry> = BTreeMap::new();
+    stale_active.insert(1, first);
+    for (&seq, stored) in pen.all_entries.range(2..=max_seq) {
+        let entry = SignedLogEntry::from_canonical_cbor(&stored.cbor_bytes).ok()?;
+        let cp_blob = match &entry.body.op {
+            LogOp::EmitCheckpoint(cp) => pen
+                .checkpoints
+                .get(&cp.checkpoint_blob_hash)
+                .and_then(|raw| CheckpointBlob::from_canonical_cbor(raw).ok()),
+            _ => None,
+        };
+        stale_state
+            .apply_entry_with_verifier(entry.clone(), cp_blob, &StrictV2Verifier)
+            .ok()?;
+        if matches!(entry.body.op, LogOp::EmitCheckpoint(_)) {
+            stale_active.retain(|&s, e| e.is_spine || s >= seq);
+        }
+        stale_active.insert(seq, stored);
+    }
+
+    let matching: Vec<&MockStoredEntry> = stale_active
+        .range((since_seq.saturating_add(1))..)
+        .map(|(_, &e)| e)
+        .collect();
+    let has_more = matching.len() > limit;
+    let slice = &matching[..matching.len().min(limit)];
+    let wire_entries: Vec<WireStoredEntry> = slice
+        .iter()
+        .map(|e| WireStoredEntry {
+            seq: e.seq,
+            owner_epoch: e.owner_epoch,
+            entry_hash: e.entry_hash.to_hex(),
+            is_spine: e.is_spine,
+            entry_cbor_hex: hex::encode(&e.cbor_bytes),
+        })
+        .collect();
+    let next_since_seq = slice.last().map_or(since_seq, |e| e.seq);
+    let (pinned_relay_url, allowed_relay_urls) = relay_fields(fleet);
+    Some(serde_json::json!({
+        "group_id": group_id.to_hex(),
+        "head_seq": stale_state.head_seq(),
+        "head_hash": stale_state.head_hash().to_hex(),
+        "owner_epoch": stale_state.owner_epoch(),
+        "recovery_epoch": stale_state.recovery_epoch(),
+        "gmk_epoch": stale_state.gmk_epoch(),
+        "frozen": stale_state.is_frozen(),
+        "delete_at_unix": pen.delete_at_unix,
+        "plan_tier": pen.plan_tier,
+        "pinned_relay_url": pinned_relay_url,
+        "allowed_relay_urls": allowed_relay_urls,
+        "entries": wire_entries,
+        "has_more": has_more,
+        "next_since_seq": next_since_seq,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryChallengeRequest {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryLookupRequest {
+    challenge_hex: String,
+}
+
+fn recovery_challenge_hmac_input(nonce: &[u8; 16], expires_at_unix: i64) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(RECOVERY_CHALLENGE_DOMAIN.len() + 16 + 8);
+    msg.extend_from_slice(RECOVERY_CHALLENGE_DOMAIN);
+    msg.extend_from_slice(nonce);
+    msg.extend_from_slice(&expires_at_unix.to_be_bytes());
+    msg
+}
+
+async fn handle_recovery_challenge(State(st): State<AppState>, body: Bytes) -> Response {
+    if !body.is_empty() && serde_json::from_slice::<RecoveryChallengeRequest>(&body).is_err() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "recovery challenge body must be an empty JSON object {}",
+        );
+    }
+    let mut nonce = [0u8; 16];
+    if SystemRandom::new().fill(&mut nonce).is_err() {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "CSPRNG failed generating recovery challenge",
+        );
+    }
+    let expires_at_unix = unix_now_secs().saturating_add(RECOVERY_CHALLENGE_TTL_SECS);
+    let key_bytes = st.inner.lock().unwrap().recovery_challenge_hmac_key;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &key_bytes);
+    let msg = recovery_challenge_hmac_input(&nonce, expires_at_unix);
+    let tag = hmac::sign(&key, &msg);
+
+    let mut raw = Vec::with_capacity(RECOVERY_CHALLENGE_BYTES);
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&expires_at_unix.to_be_bytes());
+    raw.extend_from_slice(tag.as_ref());
+
+    json_resp(
+        StatusCode::OK,
+        serde_json::json!({
+            "challenge_hex": hex::encode(raw),
+            "expires_at_unix": expires_at_unix,
+        }),
+    )
+}
+
+async fn handle_recovery_lookup(
+    State(st): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // 1. Verify caller Ed25519 request-proof signature FIRST before touching challenge/replay state.
+    let caller = match verify_request_auth(&headers, &Method::POST, &uri, &body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+
+    // 2. Parse strictly slug-blind `{ "challenge_hex": ... }` JSON body.
+    let req: RecoveryLookupRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    };
+    let raw_challenge = match decode_hex_fixed::<RECOVERY_CHALLENGE_BYTES>(
+        &req.challenge_hex,
+        "challenge_hex",
+    ) {
+        Ok(b) => b,
+        Err(_) => return err_resp(StatusCode::UNAUTHORIZED, "invalid recovery challenge"),
+    };
+    let nonce: [u8; 16] = raw_challenge[..16].try_into().expect("16-byte nonce");
+    let expires_at_unix = i64::from_be_bytes(
+        raw_challenge[16..24]
+            .try_into()
+            .expect("8-byte expires_at_unix"),
+    );
+    let tag = &raw_challenge[24..];
+
+    let now = unix_now_secs();
+    let mut guard = st.inner.lock().unwrap();
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &guard.recovery_challenge_hmac_key);
+    let msg = recovery_challenge_hmac_input(&nonce, expires_at_unix);
+    if hmac::verify(&key, &msg, tag).is_err() {
+        return err_resp(StatusCode::UNAUTHORIZED, "invalid recovery challenge");
+    }
+    if now > expires_at_unix {
+        return err_resp(StatusCode::UNAUTHORIZED, "expired recovery challenge");
+    }
+
+    // 3. Evict expired consumed challenges, reject replays, and record ONLY after auth + HMAC pass.
+    guard.consumed_recovery_challenges.retain(|_, exp| *exp >= now);
+    let challenge_vec = raw_challenge.to_vec();
+    if guard
+        .consumed_recovery_challenges
+        .contains_key(&challenge_vec)
+    {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "recovery challenge already consumed",
+        );
+    }
+    if guard.consumed_recovery_challenges.len() >= MAX_CONSUMED_RECOVERY_CHALLENGES
+        && let Some(oldest_key) = guard
+            .consumed_recovery_challenges
+            .iter()
+            .min_by_key(|(_, exp)| **exp)
+            .map(|(k, _)| k.clone())
+    {
+        guard.consumed_recovery_challenges.remove(&oldest_key);
+    }
+    guard
+        .consumed_recovery_challenges
+        .insert(challenge_vec, expires_at_unix);
+
+    // 4. Match strictly by active `pk_recovery == caller`: 0 or >1 matches -> uniform 404!
+    type RecoveryLookupMatch = (GroupId, Option<(u64, u64, Vec<u8>)>);
+    let mut matches: Vec<RecoveryLookupMatch> = guard
+        .pens
+        .iter()
+        .filter(|(_, pen)| pen.state.pk_recovery() == caller)
+        .map(|(&gid, pen)| (gid, pen.latest_recovery_wrap.clone()))
+        .collect();
+    if matches.len() != 1 {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "pen not found or recovery key mismatch",
+        );
+    }
+    let (group_id, stored_wrap) = matches.pop().expect("single match checked");
+    let (pinned_relay_url, allowed_relay_urls) = relay_fields(&guard.fleet_relay_urls);
+    let effective_wrap = if guard.faults.omit_recovery_wrap_on_lookup {
+        None
+    } else if let Some(ref overridden) = guard.faults.override_recovery_wrap_on_lookup {
+        Some(overridden.clone())
+    } else {
+        stored_wrap
+    };
+    let (wrap_oe, wrap_ge, wrap_hex) = match effective_wrap {
+        Some((oe, ge, bytes)) => (Some(oe), Some(ge), Some(hex::encode(bytes))),
+        None => (None, None, None),
+    };
+    json_resp(
+        StatusCode::OK,
+        serde_json::json!({
+            "group_id": group_id.to_hex(),
+            "pinned_relay_url": pinned_relay_url,
+            "allowed_relay_urls": allowed_relay_urls,
+            "recovery_wrap_owner_epoch": wrap_oe,
+            "recovery_wrap_gmk_epoch": wrap_ge,
+            "recovery_wrap_cbor_hex": wrap_hex,
+        }),
+    )
 }
 
 async fn handle_get_wrap(

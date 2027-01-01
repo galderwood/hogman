@@ -22,6 +22,8 @@ mod sync_reconstruct;
 #[cfg(test)]
 mod phase_b1_tests;
 #[cfg(test)]
+mod recovery_d134_tests;
+#[cfg(test)]
 mod tests;
 
 use anyhow::{Context, bail};
@@ -102,11 +104,15 @@ pub use pen_lifecycle::{
     inspect_pen_for_delete,
 };
 pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
+#[cfg(test)]
+pub use recovery::execute_recover_rotate_owner_phase1_only;
 pub use recovery::{
-    RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
-    RecoveryRevocationPolicy, execute_recover_rotate_owner,
-    execute_recover_rotate_owner_with_vault_password, mint_freshness_attestation_for_state,
-    plan_recover_rotate_owner, plan_recover_rotate_owner_with_options, recover_rotate_owner,
+    BlankMachineEnrollConfig, RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan,
+    RecoveryDeviceRiskFlag, RecoveryDeviceSummary, RecoveryExecuteOptions,
+    RecoveryRevocationPolicy, ReissuedHostGrant, StagedRecoveryState, clear_staged_recovery,
+    execute_recover_rotate_owner, execute_recover_rotate_owner_with_options, load_staged_recovery,
+    mint_freshness_attestation_for_state, plan_blank_machine_recovery, plan_recover_rotate_owner,
+    plan_recover_rotate_owner_with_options, recover_rotate_owner, resume_staged_recovery,
     sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
 };
 pub use resolve::{

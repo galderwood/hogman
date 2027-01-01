@@ -25,7 +25,8 @@ pub use pobox::{
 };
 pub use types::{
     AppendEntryResponse, CommitResponse, CreatePenResponse, DirectoryPutResponse, EntriesMeta,
-    ListHostSharesResponse, PutHostSharesResponse, RegistryClientError, Result, StoredEntry,
+    ListHostSharesResponse, PutHostSharesResponse, RecoveryChallengeResponse,
+    RecoveryLookupResponse, RecoveryLookupWrap, RegistryClientError, Result, StoredEntry,
     StoredHostSharesItem, WrapUpload,
 };
 pub use wire::{

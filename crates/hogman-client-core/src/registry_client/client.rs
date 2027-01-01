@@ -11,8 +11,8 @@ use url::Url;
 use crate::state::validate_control_plane_url;
 
 use super::types::{
-    AppendEntryRequest, CreatePenRequest, PutHostSharesRequest, WireEntriesPage,
-    WireHostSharesListResponse,
+    AppendEntryRequest, CreatePenRequest, PutHostSharesRequest, RecoveryLookupRequest,
+    WireEntriesPage, WireHostSharesListResponse, WireRecoveryLookupResponse,
 };
 #[cfg(test)]
 pub(super) use super::wire::MAX_ERROR_BODY_BYTES;
@@ -25,7 +25,8 @@ use super::{
     AppendEntryResponse, CreatePenResponse, DEFAULT_ENTRIES_PAGE_LIMIT, DEFAULT_REQUEST_TIMEOUT,
     DirectoryPutResponse, EntriesMeta, HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE,
     HEADER_TIMESTAMP, ListHostSharesResponse, MAX_DIRECTORY_BODY_BYTES, MAX_RESPONSE_BYTES,
-    MAX_TOTAL_SYNC_BYTES, MAX_TOTAL_SYNC_ENTRIES, PutHostSharesResponse, RegistryClientError,
+    MAX_SMALL_BODY_BYTES, MAX_TOTAL_SYNC_BYTES, MAX_TOTAL_SYNC_ENTRIES, PutHostSharesResponse,
+    RecoveryChallengeResponse, RecoveryLookupResponse, RecoveryLookupWrap, RegistryClientError,
     Result, StoredEntry, StoredHostSharesItem, WrapUpload,
 };
 
@@ -787,5 +788,145 @@ impl RegistryClient {
             gmk_epoch: wire.gmk_epoch,
             hosts,
         })
+    }
+
+    /// Requests an unauthenticated, stateless HMAC-SHA256 blank-machine recovery lookup
+    /// challenge (`POST /v2/recovery/challenge` with empty `{}` body, zero `pen_slug`).
+    pub async fn request_recovery_challenge(&self) -> Result<RecoveryChallengeResponse> {
+        let (_path_and_query, url) = self.build_path_and_url("/v2/recovery/challenge");
+        let resp = self
+            .http
+            .request(Method::POST, &url)
+            .header(header::HOST, &self.authority)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(b"{}".to_vec())
+            .send()
+            .await
+            .map_err(|err| {
+                RegistryClientError::Transport(format_http_transport_error(
+                    &err,
+                    Some(&self.authority),
+                ))
+            })?;
+        let status = resp.status();
+        let resp_bytes =
+            read_bounded_response(resp, MAX_SMALL_BODY_BYTES, &self.authority).await?;
+        ensure_success_status(status, &resp_bytes)?;
+        let parsed: RecoveryChallengeResponse =
+            serde_json::from_slice(&resp_bytes).map_err(|err| {
+                RegistryClientError::Protocol(format!(
+                    "invalid /v2/recovery/challenge JSON response: {err}"
+                ))
+            })?;
+        if parsed.challenge_hex.is_empty()
+            || parsed.challenge_hex.len() > 512
+            || !parsed.challenge_hex.len().is_multiple_of(2)
+            || !parsed
+                .challenge_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(RegistryClientError::Protocol(
+                "registry /v2/recovery/challenge returned invalid challenge_hex".to_owned(),
+            ));
+        }
+        if parsed.expires_at_unix <= 0 {
+            return Err(RegistryClientError::Protocol(
+                "registry /v2/recovery/challenge returned non-positive expires_at_unix".to_owned(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    /// Performs a slug-blind authenticated blank-machine recovery pen lookup
+    /// (`POST /v2/recovery/lookup`, signed by `sk_recovery`, body `{ "challenge_hex": ... }`
+    /// with ZERO `pen_slug` on the wire).
+    ///
+    /// - Returns `Ok(None)` strictly on uniform `404 Not Found` (zero matches OR `>1` pens
+    ///   sharing `pk_recovery`).
+    /// - Returns `Ok(Some(resp))` on unique `200 OK` match after validating `group_id`,
+    ///   `dev_guard` relay metadata, and optional `recovery_wrap_cbor_hex` canonical CBOR.
+    pub async fn lookup_recovery_pen(
+        &self,
+        sk_recovery: &Ed25519SecretKey,
+        challenge_hex: &str,
+    ) -> Result<Option<RecoveryLookupResponse>> {
+        if challenge_hex.is_empty()
+            || challenge_hex.len() > 512
+            || !challenge_hex.len().is_multiple_of(2)
+            || !challenge_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(RegistryClientError::Config(
+                "invalid recovery challenge_hex".to_owned(),
+            ));
+        }
+        let body = serde_json::to_vec(&RecoveryLookupRequest { challenge_hex }).map_err(|err| {
+            RegistryClientError::Protocol(format!("failed serializing RecoveryLookupRequest: {err}"))
+        })?;
+        let (status, resp_bytes) = self
+            .send_signed_bounded(
+                sk_recovery,
+                Method::POST,
+                "/v2/recovery/lookup",
+                body,
+                Some("application/json"),
+                MAX_SMALL_BODY_BYTES,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure_success_status(status, &resp_bytes)?;
+        let wire: WireRecoveryLookupResponse =
+            serde_json::from_slice(&resp_bytes).map_err(|err| {
+                RegistryClientError::Protocol(format!(
+                    "invalid /v2/recovery/lookup JSON response: {err}"
+                ))
+            })?;
+        crate::dev_guard::reject_prod_registry_metadata_in_dev_client(
+            &wire.pinned_relay_url,
+            &wire.allowed_relay_urls,
+        )
+        .map_err(|err| RegistryClientError::Protocol(err.to_string()))?;
+        let group_id = GroupId::from_hex(&wire.group_id)?;
+        let recovery_wrap = match (
+            wire.recovery_wrap_owner_epoch,
+            wire.recovery_wrap_gmk_epoch,
+            wire.recovery_wrap_cbor_hex,
+        ) {
+            (None, None, None) => None,
+            (Some(owner_epoch), Some(gmk_epoch), Some(cbor_hex)) => {
+                if owner_epoch < 1 || gmk_epoch < 1 {
+                    return Err(RegistryClientError::Protocol(
+                        "recovery lookup returned invalid zero recovery_wrap epoch".to_owned(),
+                    ));
+                }
+                let raw_cbor = hex::decode(&cbor_hex).map_err(|err| {
+                    RegistryClientError::Protocol(format!(
+                        "invalid recovery_wrap_cbor_hex in /v2/recovery/lookup response: {err}"
+                    ))
+                })?;
+                let wrapped_gmk = WrappedGmk::from_canonical_cbor(&raw_cbor)?;
+                Some(RecoveryLookupWrap {
+                    owner_epoch,
+                    gmk_epoch,
+                    wrapped_gmk,
+                })
+            }
+            _ => {
+                return Err(RegistryClientError::Protocol(
+                    "registry /v2/recovery/lookup returned partial recovery_wrap metadata"
+                        .to_owned(),
+                ));
+            }
+        };
+        Ok(Some(RecoveryLookupResponse {
+            group_id,
+            pinned_relay_url: wire.pinned_relay_url,
+            allowed_relay_urls: wire.allowed_relay_urls,
+            recovery_wrap,
+        }))
     }
 }

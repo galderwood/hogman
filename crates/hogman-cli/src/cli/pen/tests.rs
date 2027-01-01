@@ -852,20 +852,12 @@ async fn owner_kem_init_and_recover_rotates_key_and_updates_directory_owner_ek()
     run_recover_with_io(
         &rec_ctx,
         RecoverCliOptions {
-            pen: "kemrot".to_owned(),
-            keep_devices: Vec::new(),
-            revoke: Vec::new(),
-            keep_all_others: true,
-            dry_run: false,
+            pen: Some("kemrot".to_owned()),
+            revoke_none: true,
             yes: true,
-            authority_log: None,
-            offline: false,
-            lock: false,
-            no_lock: false,
-            clear_retired_handles: false,
+            ..Default::default()
         },
         &fx.rec_bundle.phrase,
-        false,
         &mut io,
     )
     .await

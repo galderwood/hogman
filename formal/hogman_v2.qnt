@@ -712,7 +712,7 @@ module hogman_v2 {
         equivocate(oldOwn, maxInt(1, auth.ownerEpoch - 1), tSeq, auth.minSigAlg)
       } else rejectOp("Equivocate", "none", "rejected")
     },
-    { nondet s = Set(auth.pkRecovery, auth.pkOwner, "rec_weak").oneOf(); nondet no = OWNER_PKS.oneOf(); nondet rd = Set(Set(), Set("d1"), Set("d2"), Set("h1"), Set("d1", "d2")).oneOf(); nondet ekh = OWNER_EK_HASHES.oneOf(); nondet sa = Set(auth.minSigAlg, 1).oneOf(); nondet wa = Set(auth.minWrapAlg, 1).oneOf(); rotateOwnerWithEk(s, no, rd, ekh, sa, wa) },
+    { nondet s = Set(auth.pkRecovery, auth.pkOwner, "rec_weak").oneOf(); nondet no = OWNER_PKS.oneOf(); nondet rd = Set(Set(), Set("d1"), Set("d2"), Set("h1"), Set("d1", "d2"), roster.activeDevices).oneOf(); nondet ekh = OWNER_EK_HASHES.oneOf(); nondet sa = Set(auth.minSigAlg, 1).oneOf(); nondet wa = Set(auth.minWrapAlg, 1).oneOf(); rotateOwnerWithEk(s, no, rd, ekh, sa, wa) },
     { nondet sr = Set(auth.pkRecovery, auth.pkOwner, "rec_weak").oneOf(); nondet np = REC_PKS.oneOf(); nondet ne = REC_EKS.oneOf(); rotateRecoveryKey(auth.pkOwner, sr, np, ne, auth.minSigAlg, auth.minWrapAlg) },
     { nondet a = Set(auth.pkOwner, "d2", "own_weak").oneOf(); deletePen(a, auth.minSigAlg) },
     { nondet a = Set(auth.pkOwner, "d2").oneOf(); nondet ds = Set(auth.pendingDeleteSeq, 1).oneOf(); cancelDeleteByOwner(a, ds, auth.minSigAlg) },
@@ -1357,6 +1357,94 @@ module hogman_v2 {
       // Forward-only RotateOwner remains unblocked even with zero active devices!
       .then(rotateOwner("rec1", "own2", Set(), 1, 1))
       .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2 and roster.selfRevokedPubkeys == Set() and AllInvariants)
+
+  // D-134 (1): Surgical zero-downtime recovery revokes ONLY lost laptop d1, unconditionally
+  // revokes all old-epoch CertGrants (g1), keeps h1 & d2 active with (2, 2) wraps, and
+  // immediately re-issues CertGrant g2 to surviving host h1 under ownerEpoch == 2.
+  run testSurgicalZeroDowntimeRecoverReissueHostGrantTest =
+    init
+      .then(addDevice("own1", "d2", false, 1, 1))
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      .then(rotateOwner("rec1", "own2", Set("d1"), 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2
+        and roster.grants == Map() and "g1".in(roster.revokedGrants)
+        and "d1".in(roster.revokedPubkeys) and not("d1".in(roster.activeDevices))
+        and "h1".in(roster.activeDevices) and "h1".in(roster.hostPubkeys)
+        and "d2".in(roster.activeDevices)
+        and (2, 2, "h1").in(crypto.deviceWraps.keys())
+        and (2, 2, "d2").in(crypto.deviceWraps.keys())
+        and not((2, 2, "d1").in(crypto.deviceWraps.keys()))
+        and AllInvariants
+      )
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "rejected" and AllInvariants)
+      .then(issueCertGrant("own2", "g2", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
+      .then(acceptHostShares("h1"))
+      .expect(ghost.lastResult == "ok")
+      .then(ns1ValidateAcme("pen1", "app1", "g2", "h1", true))
+      .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and AllInvariants)
+
+  // D-134 (2): Zero-revocation (--revoke-none) surgical path keeps all active devices,
+  // still unconditionally clears old-epoch CertGrants, and immediately re-issues g2.
+  run testZeroRevocationSurgicalRecoverAndReissueGrantTest =
+    init
+      .then(addDevice("own1", "d2", false, 1, 1))
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      .then(rotateOwner("rec1", "own2", Set(), 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2
+        and roster.grants == Map() and "g1".in(roster.revokedGrants)
+        and "d1".in(roster.activeDevices) and "d2".in(roster.activeDevices)
+        and "h1".in(roster.activeDevices) and "h1".in(roster.hostPubkeys)
+        and (2, 2, "d1").in(crypto.deviceWraps.keys())
+        and (2, 2, "d2").in(crypto.deviceWraps.keys())
+        and (2, 2, "h1").in(crypto.deviceWraps.keys())
+        and AllInvariants
+      )
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own2", "g2", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
+      .then(acceptHostShares("h1"))
+      .expect(ghost.lastResult == "ok")
+      .then(ns1ValidateAcme("pen1", "app1", "g2", "h1", true))
+      .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and AllInvariants)
+
+  // D-134 (3): Full --stolen recovery revokes roster.activeDevices (leaving activeDevices == Set()),
+  // then a blank machine self-enrolls via AddDevice (d3) and immediately issues CertGrant g2.
+  run testStolenFullWipeAndBlankMachineEnrollAndGrantTest =
+    init
+      .then(addDevice("own1", "d2", false, 1, 1))
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      .then(rotateOwner("rec1", "own2", roster.activeDevices, 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2
+        and roster.activeDevices == Set() and roster.hostPubkeys == Set()
+        and "d1".in(roster.revokedPubkeys) and "d2".in(roster.revokedPubkeys) and "h1".in(roster.revokedPubkeys)
+        and roster.grants == Map() and "g1".in(roster.revokedGrants)
+        and AllInvariants
+      )
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "rejected")
+      .then(addDevice("own2", "d3", true, 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and roster.activeDevices == Set("d3") and "d3".in(roster.hostPubkeys)
+        and (2, 2, "d3").in(crypto.deviceWraps.keys())
+      )
+      .then(issueCertGrant("own2", "g2", "pen1", "app1", "d3", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
+      .then(acceptHostShares("d3"))
+      .expect(ghost.lastResult == "ok")
+      .then(ns1ValidateAcme("pen1", "app1", "g2", "d3", true))
+      .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and AllInvariants)
 
   // =========================================================================
   // 9. Negative Tests (Broken-Safeguard Mutants — NOT Reachable From `step`)

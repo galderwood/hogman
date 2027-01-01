@@ -493,29 +493,36 @@ fn clap_parses_all_v2_subcommands() {
             "--peer",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
+        vec!["hogman", "pen", "recover"],
         vec!["hogman", "pen", "recover", "--pen", "myfarm"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--stolen"],
         vec![
             "hogman",
             "pen",
             "recover",
             "--pen",
             "myfarm",
-            "--keep-device",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        ],
-        vec![
-            "hogman",
-            "pen",
-            "recover",
-            "--pen",
-            "myfarm",
-            "--keep-all-others",
             "--revoke",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--revoke-none"],
         vec!["hogman", "pen", "recover", "--pen", "myfarm", "--dry-run"],
-        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--yes"],
-        vec!["hogman", "pen", "recover", "--pen", "myfarm", "-y"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--stolen", "--yes"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--stolen", "-y"],
+        vec![
+            "hogman",
+            "pen",
+            "recover",
+            "--registry",
+            "https://registry.example",
+            "--handle",
+            "alice",
+            "--device-name",
+            "newbox",
+            "--client-only",
+            "--stolen",
+            "--yes",
+        ],
         vec!["hogman", "pen", "leave", "myfarm", "--yes"],
         vec!["hogman", "pen", "lock", "--pen", "myfarm"],
         vec!["hogman", "pen", "unlock", "--pen", "myfarm"],
@@ -2100,6 +2107,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             "hogman inbox approve" => 4,
             "hogman knock" => 5,
             "hogman open" => 5,
+            "hogman pen recover" => 5,
             "hogman init" => 4,
             "hogman doctor" => 4,
             _ => 3,
@@ -2356,8 +2364,9 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         "hidden flags must continue to parse cleanly"
     );
 
-    // Verify `pen recover --help` exposes only `--pen`, `--keep-device`, `--dry-run` (<= 3 visible
-    // flags) while keeping advanced/non-interactive flags hidden yet parseable.
+    // Verify `pen recover --help` exposes `--pen`, `--stolen`, `--revoke`, `--revoke-none`,
+    // `--dry-run`, removes legacy `--keep-device` / `--keep-all-others` / `--revoke-all-others`,
+    // and keeps advanced/blank-machine flags hidden yet parseable (`D-134`).
     let recover_help = root
         .find_subcommand_mut("pen")
         .unwrap()
@@ -2365,22 +2374,30 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .render_help()
         .to_string();
-    for visible_recover in ["--pen", "--keep-device", "--dry-run"] {
+    for visible_recover in ["--pen", "--stolen", "--revoke", "--revoke-none", "--dry-run"] {
         assert!(
             recover_help.contains(visible_recover),
             "pen recover --help must show {visible_recover}:\n{recover_help}"
         );
     }
-    for hidden_recover in [
-        "--revoke",
-        "--yes",
+    for absent_or_hidden_recover in [
+        "--keep-device",
         "--keep-all-others",
+        "--revoke-all-others",
+        "--yes",
+        "--registry",
+        "--handle",
+        "--device-name",
+        "--client-only",
         "--authority-log",
         "--offline",
+        "--lock",
+        "--no-lock",
+        "--clear-retired-handles",
     ] {
         assert!(
-            !recover_help.contains(hidden_recover),
-            "hidden pen recover flag {hidden_recover} leaked into pen recover --help:\n{recover_help}"
+            !recover_help.contains(absent_or_hidden_recover),
+            "removed or hidden pen recover flag {absent_or_hidden_recover} leaked into pen recover --help:\n{recover_help}"
         );
     }
     match Cli::try_parse_from(["hogman", "pen", "recover", "--pen", "myfarm", "--dry-run"])
@@ -2390,22 +2407,115 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         Commands::Pen {
             action: PenCommand::Recover(args),
         } => {
+            assert_eq!(args.pen.as_deref(), Some("myfarm"));
             assert!(args.dry_run);
             assert!(!args.yes);
+            assert!(!args.stolen);
+            assert!(!args.revoke_none);
+            assert!(args.revoke.is_empty());
         }
         other => panic!("unexpected: {other:?}"),
     }
-    match Cli::try_parse_from(["hogman", "pen", "recover", "--pen", "myfarm", "-y"])
+    match Cli::try_parse_from(["hogman", "pen", "recover", "--stolen", "-y"])
         .unwrap()
         .command
     {
         Commands::Pen {
             action: PenCommand::Recover(args),
         } => {
+            assert_eq!(args.pen, None);
             assert!(!args.dry_run);
             assert!(args.yes);
+            assert!(args.stolen);
         }
         other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn d134_cli_pen_recover_help_visibility_and_removed_flags_rejected() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let recover_help = root
+        .find_subcommand_mut("pen")
+        .unwrap()
+        .find_subcommand_mut("recover")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for visible in ["--pen", "--stolen", "--revoke", "--revoke-none", "--dry-run"] {
+        assert!(
+            recover_help.contains(visible),
+            "expected visible flag {visible} in help:\n{recover_help}"
+        );
+    }
+    for removed in ["--keep-device", "--keep-all-others", "--revoke-all-others"] {
+        assert!(
+            !recover_help.contains(removed),
+            "removed flag {removed} must not appear in help:\n{recover_help}"
+        );
+    }
+    let pk = "00".repeat(32);
+    // Removed flags MUST fail to parse!
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--keep-device", &pk]).is_err(),
+        "--keep-device must be rejected by clap"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--keep-all-others"]).is_err(),
+        "--keep-all-others must be rejected by clap"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--revoke-all-others"]).is_err(),
+        "--revoke-all-others must be rejected by clap"
+    );
+    // Mutually exclusive mode combinations MUST fail to parse!
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--stolen", "--revoke", &pk]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--stolen", "--revoke-none"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--revoke", &pk, "--revoke-none"])
+            .is_err()
+    );
+    // Hidden flags must parse cleanly!
+    match Cli::try_parse_from([
+        "hogman",
+        "pen",
+        "recover",
+        "--registry",
+        "https://registry.example",
+        "--handle",
+        "boss",
+        "--device-name",
+        "rescue-mac",
+        "--client-only",
+        "--stolen",
+        "--yes",
+        "--clear-retired-handles",
+    ])
+    .expect("hidden recover flags must parse")
+    .command
+    {
+        Commands::Pen {
+            action: PenCommand::Recover(args),
+        } => {
+            assert_eq!(args.pen, None);
+            assert_eq!(
+                args.registry.as_ref().map(|u| u.as_str()),
+                Some("https://registry.example/")
+            );
+            assert_eq!(args.handle.as_deref(), Some("boss"));
+            assert_eq!(args.device_name.as_deref(), Some("rescue-mac"));
+            assert!(args.client_only);
+            assert!(args.stolen);
+            assert!(args.yes);
+            assert!(args.clear_retired_handles);
+        }
+        other => panic!("unexpected command: {other:?}"),
     }
 }
 
@@ -2671,7 +2781,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         &rec_vault,
         "s12rec",
         &known_phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         Some(&missing_log),
         true,
         false,
@@ -2692,7 +2802,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         &rec_vault,
         "s12rec",
         &known_phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         Some(&bad_json_log),
         true,
         false,
@@ -2717,7 +2827,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
             &rec_vault,
             "s12rec",
             &known_phrase,
-            crate::ops::RecoveryRevocationPolicy::default(),
+            crate::ops::RecoveryRevocationPolicy::Stolen,
             Some(&symlink_log),
             true,
             false,
@@ -2741,7 +2851,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         &rec_vault,
         "s12rec",
         &known_phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         Some(&oversize_log),
         true,
         false,
@@ -3103,7 +3213,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
             &store,
             "alpha",
             &wrong_phrase,
-            crate::ops::RecoveryRevocationPolicy::default(),
+            crate::ops::RecoveryRevocationPolicy::Stolen,
             None,
             true,
             false,

@@ -657,23 +657,23 @@ async fn doctor_auto_discovers_unique_active_pen_relays_when_cli_relays_empty() 
 
 #[tokio::test]
 async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
+    // A non-TLS TCP listener masquerading behind an `https://` proxy URL: TLS-to-proxy
+    // must fail the outer TLS handshake before sending any HTTP CONNECT or
+    // Proxy-Authorization bytes, and must never leak credentials in doctor output.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
     let received_bytes = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
 
-    let hits_bg = Arc::clone(&hits);
     let rx_bg = Arc::clone(&received_bytes);
     let srv_task = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0u8; 1024];
             if let Ok(n) = sock.read(&mut buf).await {
                 rx_bg.lock().await.extend_from_slice(&buf[..n]);
             }
+            drop(sock);
         }
     });
 
@@ -694,16 +694,15 @@ async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials()
     })
     .await;
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        0,
-        "doctor MUST NEVER open a TCP connection to an https:// proxy during relay preflight"
-    );
     let rx = received_bytes.lock().await;
+    let rx_lossy = String::from_utf8_lossy(&rx);
     assert!(
-        rx.is_empty(),
-        "no bytes (and zero Proxy-Authorization headers) may be sent to the https:// proxy"
+        !rx_lossy.contains("CONNECT ") && !rx_lossy.contains("Proxy-Authorization"),
+        "outer TLS handshake must fail before sending any plaintext CONNECT or Proxy-Authorization"
+    );
+    assert!(
+        !rx_lossy.contains(secret_user) && !rx_lossy.contains(secret_pass),
+        "raw credentials must never be transmitted in plaintext"
     );
 
     let relay_check = report
@@ -711,19 +710,7 @@ async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials()
         .iter()
         .find(|c| c.name.starts_with("relay_preflight"))
         .expect("expected relay_preflight check");
-    assert_eq!(relay_check.status, CheckStatus::Warn);
-    assert!(
-        relay_check.detail.contains("skipping relay preflight"),
-        "unexpected detail: {}",
-        relay_check.detail
-    );
-    assert!(
-        relay_check
-            .detail
-            .contains(&format!("https://***@{proxy_addr}")),
-        "expected redacted proxy in detail: {}",
-        relay_check.detail
-    );
+    assert_eq!(relay_check.status, CheckStatus::Fail);
 
     let plain = report.render_plain();
     let json = serde_json::to_string_pretty(&report).unwrap();
@@ -735,6 +722,170 @@ async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials()
     );
 
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn t50_doctor_https_tls_to_proxy_preflight_passes_and_redacts_credentials() {
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1 as server_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use rustls_pki_types::CertificateDer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    hogman_net::ensure_crypto_provider();
+
+    // 1. Mock HTTPS relay serving `/ping` -> 200 OK.
+    let relay_cert =
+        rcgen::generate_simple_self_signed(vec!["relay.hogman.example".to_string()]).unwrap();
+    let relay_cert_der = CertificateDer::from(relay_cert.cert.der().to_vec());
+    let relay_key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(relay_cert.signing_key.serialize_der()).unwrap();
+    let relay_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![relay_cert_der.clone()], relay_key_der)
+        .unwrap(),
+    );
+    let relay_acceptor = tokio_rustls::TlsAcceptor::from(relay_tls);
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let relay_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = relay_listener.accept().await {
+            let acceptor = relay_acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    // 2. Mock HTTPS TLS-to-proxy CONNECT server on `127.0.0.1:0`.
+    let proxy_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let proxy_cert_der = CertificateDer::from(proxy_cert.cert.der().to_vec());
+    let proxy_key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(proxy_cert.signing_key.serialize_der()).unwrap();
+    let proxy_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![proxy_cert_der.clone()], proxy_key_der)
+        .unwrap(),
+    );
+    let proxy_acceptor = tokio_rustls::TlsAcceptor::from(proxy_tls);
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = proxy_listener.accept().await {
+            let acceptor = proxy_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = tls.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(relay_addr).await else {
+                    return;
+                };
+                let _ = tls
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
+            });
+        }
+    });
+
+    let secret_user = "docproxyuser";
+    let secret_pass = "docproxypass_t50";
+    let https_proxy =
+        Url::parse(&format!("https://{secret_user}:{secret_pass}@{proxy_addr}")).unwrap();
+    let remote_relay = Url::parse("https://relay.hogman.example:443").unwrap();
+
+    let report = run_doctor(&DoctorConfig {
+        relay_urls: vec![remote_relay],
+        proxy_url: Some(https_proxy),
+        ca_mode: hogman_net::endpoint::CaRootMode::CustomRootsOnly(vec![
+            proxy_cert_der,
+            relay_cert_der,
+        ]),
+        preflight_timeout: Duration::from_secs(5),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+
+    let proxy_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "proxy")
+        .expect("expected proxy check");
+    assert_eq!(proxy_check.status, CheckStatus::Pass);
+    assert!(
+        proxy_check
+            .detail
+            .contains(&format!("https://***@{proxy_addr}")),
+        "unexpected proxy detail: {}",
+        proxy_check.detail
+    );
+
+    let relay_check = report
+        .checks
+        .iter()
+        .find(|c| c.name.starts_with("relay_preflight"))
+        .expect("expected relay_preflight check");
+    assert_eq!(
+        relay_check.status,
+        CheckStatus::Pass,
+        "expected Pass via TLS-to-proxy, got: {relay_check:?}"
+    );
+    assert!(
+        relay_check.detail.contains("via_proxy=true"),
+        "expected via_proxy=true in detail: {}",
+        relay_check.detail
+    );
+
+    let plain = report.render_plain();
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    assert!(!plain.contains(secret_user) && !plain.contains(secret_pass));
+    assert!(!json.contains(secret_user) && !json.contains(secret_pass));
+
+    proxy_task.abort();
+    relay_task.abort();
 }
 
 #[test]

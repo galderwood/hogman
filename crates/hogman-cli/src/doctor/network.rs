@@ -281,33 +281,13 @@ pub(super) async fn check_relays(
             });
             continue;
         }
-        // B3 (`#4651` inv. 6): Bypass proxy for loopback relays; for non-loopback relays,
-        // ONLY pass `http://` proxies without remote credentials to `preflight_relay_ping`.
-        // Never dial an `https://` proxy (or any credentialed remote proxy) over plain TCP!
+        // Bypass proxy for loopback relays; pass validated proxy directly for non-loopback
+        // relays (`preflight_relay_ping` enforces the same proxy rules and supports TLS-to-proxy
+        // for `https://` proxies).
         let relay_proxy = if is_loopback_control_plane_host(relay) {
             None
-        } else if let Some(proxy) = effective_proxy {
-            let has_credentials = !proxy.username().is_empty() || proxy.password().is_some();
-            let proxy_is_loopback = is_loopback_control_plane_host(proxy);
-            if proxy.scheme() == "http" && (!has_credentials || proxy_is_loopback) {
-                Some(proxy)
-            } else {
-                checks.push(DoctorCheck {
-                    name: check_name,
-                    status: CheckStatus::Warn,
-                    detail: format!(
-                        "skipping relay preflight through proxy {} until TLS-to-proxy preflight is implemented",
-                        crate::config::redact_proxy_url(proxy)
-                    ),
-                    remediation: Some(
-                        "Relay preflight only dials unencrypted http:// proxies directly; HTTPS proxies are used for upstream registry/signup/update requests without leaking credentials over plain TCP."
-                            .to_string(),
-                    ),
-                });
-                continue;
-            }
         } else {
-            None
+            effective_proxy
         };
         match preflight_relay_ping(
             relay,

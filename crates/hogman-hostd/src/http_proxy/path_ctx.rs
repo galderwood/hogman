@@ -102,12 +102,13 @@ impl WebStreamPathContext {
 #[derive(Clone)]
 pub(crate) struct SimulatedPathController {
     tx: Arc<tokio::sync::watch::Sender<SimulatedMode>>,
+    path_id: Option<hogman_net::direct::PathId>,
 }
 
 #[cfg(test)]
 #[derive(Clone)]
 enum SimulatedMode {
-    Direct(CancellationToken),
+    Direct(CancellationToken, Option<hogman_net::direct::PathId>),
     Relayed,
 }
 
@@ -125,8 +126,11 @@ impl SimulatedPathState {
         let mut rx = self.tx.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let SimulatedMode::Direct(ref tok) = *rx.borrow_and_update() {
-                return Ok(DirectOnlyGuard::from_loss_cancel(tok.child_token()));
+            if let SimulatedMode::Direct(ref tok, path_id) = *rx.borrow_and_update() {
+                return Ok(
+                    DirectOnlyGuard::from_loss_cancel(tok.child_token())
+                        .with_direct_path_id(path_id),
+                );
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -144,8 +148,15 @@ impl SimulatedPathState {
 #[cfg(test)]
 impl WebConnectionPathContext {
     pub(crate) fn new_simulated(initially_direct: bool) -> (Arc<Self>, SimulatedPathController) {
+        Self::new_simulated_with_path_id(initially_direct, None)
+    }
+
+    pub(crate) fn new_simulated_with_path_id(
+        initially_direct: bool,
+        path_id: Option<hogman_net::direct::PathId>,
+    ) -> (Arc<Self>, SimulatedPathController) {
         let init = if initially_direct {
-            SimulatedMode::Direct(CancellationToken::new())
+            SimulatedMode::Direct(CancellationToken::new(), path_id)
         } else {
             SimulatedMode::Relayed
         };
@@ -154,7 +165,7 @@ impl WebConnectionPathContext {
         let ctx = Arc::new(Self {
             inner: WebConnectionPathInner::Simulated(SimulatedPathState { tx: Arc::clone(&tx) }),
         });
-        (ctx, SimulatedPathController { tx })
+        (ctx, SimulatedPathController { tx, path_id })
     }
 }
 
@@ -162,17 +173,17 @@ impl WebConnectionPathContext {
 impl SimulatedPathController {
     pub(crate) fn set_relayed(&self) {
         let prev = self.tx.send_replace(SimulatedMode::Relayed);
-        if let SimulatedMode::Direct(tok) = prev {
+        if let SimulatedMode::Direct(tok, _) = prev {
             tok.cancel();
         }
     }
 
     pub(crate) fn set_direct(&self) {
-        if matches!(*self.tx.borrow(), SimulatedMode::Direct(_)) {
+        if matches!(*self.tx.borrow(), SimulatedMode::Direct(_, _)) {
             return;
         }
         let _ = self
             .tx
-            .send_replace(SimulatedMode::Direct(CancellationToken::new()));
+            .send_replace(SimulatedMode::Direct(CancellationToken::new(), self.path_id));
     }
 }

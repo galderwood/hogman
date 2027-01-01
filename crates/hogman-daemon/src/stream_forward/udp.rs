@@ -782,6 +782,12 @@ async fn run_tcp_udp_companion_forwarder(
                             return;
                         }
                     };
+                    if let Err(err) = super::pin_daemon_raw_send_to_direct_path(&conn, &send) {
+                        debug!(%err, "ALPN_STREAM TcpUdp direct-path stream pin failed");
+                        let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
+                        let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
+                        return;
+                    }
                     let ack_res = tokio::select! {
                         biased;
                         _ = task_cancel.cancelled() => {
@@ -1716,6 +1722,178 @@ mod tests {
             drop_start.elapsed()
         );
 
+        host_task.abort();
+        client_ep.shutdown().await;
+        host_ep.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn t51_tcp_udp_companion_forwarder_n12_pins_send_half_and_fails_closed() {
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        use hogman_dag::{ALPN_STREAM, Ed25519SecretKey};
+        use hogman_net::direct::selected_direct_path_id;
+        use hogman_net::endpoint::{CaRootMode, PenEndpointConfig};
+        use hogman_net::stream::{
+            StreamBindAck, enforce_stream_direct_only, server_stream_transport_config,
+        };
+
+        hogman_net::ensure_crypto_provider();
+
+        let pen_id = [0x92u8; 32];
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let client_sk = Ed25519SecretKey::generate().unwrap();
+        let mut host_cfg = PenEndpointConfig::new(pen_id, *host_sk.as_bytes(), Vec::new());
+        host_cfg.allow_relay_disabled = true;
+        host_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        host_cfg.alpns = vec![ALPN_STREAM.to_vec()];
+        host_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+        let host_ep = ManagedPenEndpoint::bind(host_cfg).await.unwrap();
+
+        let mut client_cfg = PenEndpointConfig::new(pen_id, *client_sk.as_bytes(), Vec::new());
+        client_cfg.allow_relay_disabled = true;
+        client_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        client_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+        let client_ep = ManagedPenEndpoint::bind(client_cfg).await.unwrap();
+
+        let (srv_ready_tx, srv_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let host_bg = Arc::clone(&host_ep);
+        let host_task = tokio::spawn(async move {
+            let incoming = host_bg.endpoint().accept().await.expect("incoming");
+            let srv_cfg = Arc::new(
+                host_bg
+                    .endpoint()
+                    .create_server_config_builder(vec![ALPN_STREAM.to_vec()])
+                    .set_transport_config(server_stream_transport_config(false, true))
+                    .build(),
+            );
+            let conn = incoming.accept_with(srv_cfg).unwrap().await.unwrap();
+            enforce_stream_direct_only(&conn, STREAM_DIRECT_BARRIER_TIMEOUT)
+                .await
+                .unwrap();
+            let _ = srv_ready_tx.send(());
+
+            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                tokio::spawn(async move {
+                    if StreamBindPreamble::read_from(&mut recv).await.is_err() {
+                        return;
+                    }
+                    if StreamBindAck::ok().write_to(&mut send).await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 4096];
+                    while let Ok(Some(n)) = recv.read(&mut buf).await {
+                        if send.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = send.finish();
+                });
+            }
+        });
+
+        let (client_conn, _direct_guard) = connect_stream_udp_direct(
+            client_ep.endpoint(),
+            host_ep.endpoint().addr(),
+            STREAM_DIRECT_BARRIER_TIMEOUT,
+        )
+        .await
+        .expect("direct ALPN_STREAM UDP connect");
+        srv_ready_rx.await.unwrap();
+
+        let client_conn_id = client_conn.stable_id();
+        let client_remote_peer_id = *client_conn.remote_id().as_bytes();
+        let expected_path_id = selected_direct_path_id(&client_conn)
+            .expect("client_conn must have selected direct PathId");
+
+        let listener = bind_exclusive_loopback(0).unwrap();
+        let local_tcp_addr = listener.local_addr().unwrap();
+        let (_conn_tx, conn_rx) = watch::channel(Some(client_conn.clone()));
+        let stats = Arc::new(StreamUdpTunnelStats::default());
+        let cancel = CancellationToken::new();
+
+        let fwd_task = tokio::spawn(run_tcp_udp_companion_forwarder(
+            listener,
+            conn_rx,
+            StreamBindPreamble::new("mcsrv").unwrap(),
+            Arc::clone(&stats),
+            cancel.clone(),
+        ));
+
+        // 1. Happy path: companion TCP stream MUST pin its send half before StreamBindPreamble
+        //    and splice payload bidirectionally.
+        let mut tcp1 = TcpStream::connect(local_tcp_addr).await.unwrap();
+        tcp1.write_all(b"n12-tcpudp-ping").await.unwrap();
+        let mut echo1 = [0u8; 15];
+        tokio::time::timeout(Duration::from_secs(5), tcp1.read_exact(&mut echo1))
+            .await
+            .expect("companion echo timeout")
+            .unwrap();
+        assert_eq!(&echo1, b"n12-tcpudp-ping");
+        drop(tcp1);
+
+        let pins = crate::stream_forward::direct_pin_test_hooks::pins_for_conn(
+            client_conn_id,
+            client_remote_peer_id,
+        );
+        assert_eq!(
+            pins.len(),
+            1,
+            "N12: TcpUdp companion forwarder must record exactly 1 direct pin, got {pins:?}"
+        );
+        assert_eq!(pins[0].conn_stable_id, client_conn_id);
+        assert_eq!(pins[0].remote_peer_id, client_remote_peer_id);
+        assert_eq!(pins[0].path_id, expected_path_id);
+        assert_eq!(stats.tcp_streams_opened.load(Ordering::Relaxed), 1);
+
+        // 2. Fail-closed path: forcing pin failure for `client_conn_id` MUST reset/abort the
+        //    companion stream without sending StreamBindPreamble or opening a forwarded stream.
+        {
+            let _fail_guard =
+                crate::stream_forward::direct_pin_test_hooks::ForcePinFailGuard::for_conn(
+                    client_conn_id,
+                    client_remote_peer_id,
+                );
+            let mut tcp2 = TcpStream::connect(local_tcp_addr).await.unwrap();
+            tcp2.write_all(b"n12-tcpudp-fail").await.unwrap();
+            let mut buf2 = Vec::new();
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(5), tcp2.read_to_end(&mut buf2))
+                    .await
+                    .expect("N12: forced pin failure must close local TCP socket promptly");
+            assert!(
+                match read_res {
+                    Ok(0) => true,
+                    Err(_) => buf2.is_empty(),
+                    Ok(_) => false,
+                },
+                "N12: forced pin failure must return 0 echoed bytes, got res={read_res:?} buf={buf2:?}"
+            );
+        }
+        assert_eq!(
+            stats.tcp_streams_opened.load(Ordering::Relaxed),
+            1,
+            "N12: failed direct-pin companion stream must never increment tcp_streams_opened"
+        );
+        assert_eq!(
+            crate::stream_forward::direct_pin_test_hooks::pins_for_conn(
+                client_conn_id,
+                client_remote_peer_id,
+            )
+            .len(),
+            1,
+            "N12: failed pin attempt must not record a successful pin"
+        );
+
+        cancel.cancel();
+        let _ = fwd_task.await;
+        client_conn.close(VarInt::from_u32(0), b"done");
         host_task.abort();
         client_ep.shutdown().await;
         host_ep.shutdown().await;

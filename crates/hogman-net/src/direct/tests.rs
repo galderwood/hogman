@@ -473,3 +473,377 @@ fn fric035_connecting_error_classifies_timeout_and_barrier_close_code() {
     );
     assert_eq!(other_stage, "quic_handshake");
 }
+
+/// Spawns a loopback UDP forwarder sitting in front of `server_addr` that relays packets
+/// bidirectionally between a single client address and `server_addr`, dropping all packets
+/// immediately whenever `drop_flag` is set to `true`.
+async fn spawn_udp_path_forwarder(
+    server_addr: std::net::SocketAddr,
+    drop_flag: Arc<std::sync::atomic::AtomicBool>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    back.connect(server_addr).await.unwrap();
+    let front_addr = front.local_addr().unwrap();
+
+    let handle = tokio::spawn(async move {
+        let mut front_buf = vec![0u8; 65_535];
+        let mut back_buf = vec![0u8; 65_535];
+        let mut last_client: Option<std::net::SocketAddr> = None;
+
+        loop {
+            tokio::select! {
+                res = front.recv_from(&mut front_buf) => {
+                    let Ok((n, src)) = res else { break };
+                    last_client = Some(src);
+                    if !drop_flag.load(Ordering::Acquire) {
+                        let _ = back.send(&front_buf[..n]).await;
+                    }
+                }
+                res = back.recv(&mut back_buf) => {
+                    let Ok(n) = res else { break };
+                    if !drop_flag.load(Ordering::Acquire)
+                        && let Some(cli) = last_client
+                    {
+                        let _ = front.send_to(&back_buf[..n], cli).await;
+                    }
+                }
+            }
+        }
+    });
+
+    (front_addr, handle)
+}
+
+#[tokio::test]
+async fn t51_noq_multipath_sticky_stream_sends_zero_frames_on_relay_after_direct_drop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use noq::{ClientConfig, Endpoint, FourTuple, PathId, PathStatus, ServerConfig, StreamAffinity, TransportConfig};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+    ensure_crypto_provider();
+
+    // Build self-signed TLS 1.3 certs for deterministic in-process `noq` multipath endpoints.
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut rustls_srv = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    rustls_srv.alpn_protocols = vec![b"t51-mp".to_vec()];
+
+    let mut rustls_cli = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    rustls_cli.alpn_protocols = vec![b"t51-mp".to_vec()];
+
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_multipath_paths(2);
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    let transport = Arc::new(transport);
+
+    let mut server_cfg = ServerConfig::with_crypto(Arc::new(
+        noq::crypto::rustls::QuicServerConfig::try_from(rustls_srv).unwrap(),
+    ));
+    server_cfg.transport_config(Arc::clone(&transport));
+
+    let mut client_cfg = ClientConfig::new(Arc::new(
+        noq::crypto::rustls::QuicClientConfig::try_from(rustls_cli).unwrap(),
+    ));
+    client_cfg.transport_config(transport);
+
+    let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+
+    // Two distinct loopback UDP forwarders -> two distinct 4-tuples on the client:
+    // - Forwarder A: always-on "relay" path (PathId::ZERO)
+    // - Forwarder B: switchable "direct" path (PathId(1))
+    let relay_drop = Arc::new(AtomicBool::new(false));
+    let direct_drop = Arc::new(AtomicBool::new(false));
+    let (relay_fwd_addr, relay_fwd_task) =
+        spawn_udp_path_forwarder(server_addr, Arc::clone(&relay_drop)).await;
+    let (direct_fwd_addr, direct_fwd_task) =
+        spawn_udp_path_forwarder(server_addr, Arc::clone(&direct_drop)).await;
+
+    let (srv_conn_tx, srv_conn_rx) = tokio::sync::oneshot::channel();
+    let srv_accept = tokio::spawn(async move {
+        let incoming = server_ep.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let _ = srv_conn_tx.send(conn.clone());
+        let _ = conn.closed().await;
+    });
+
+    // Connect initially via the relay forwarder (PathId::ZERO).
+    let conn = client_ep
+        .connect(relay_fwd_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let server_conn = srv_conn_rx.await.unwrap();
+
+    // Open the second path through the direct forwarder.
+    let direct_path_handle = loop {
+        match conn
+            .open_path(FourTuple::from_remote(direct_fwd_addr), PathStatus::Available)
+            .await
+        {
+            Ok(p) => break p,
+            Err(noq::PathError::RemoteCidsExhausted) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("open_path direct failed: {err:#}"),
+        }
+    };
+    let relay_path = PathId::ZERO;
+    let direct_path = direct_path_handle.id();
+    assert_ne!(direct_path, relay_path);
+
+    // Put relay path into Backup (mirroring iroh's RemoteStateActor when direct is selected).
+    let relay_path_handle = conn.path(relay_path).expect("relay path handle");
+    relay_path_handle.set_status(PathStatus::Backup).unwrap();
+
+    // 1. Open Stream 1 (pinned `Sticky(direct_path)`) and Stream 2 (unpinned `Any`, counterfactual)
+    //    while the direct path is healthy, and prove both deliver initial probes cleanly!
+    let mut sticky_send = conn.open_uni().await.unwrap();
+    sticky_send
+        .set_affinity(StreamAffinity::Sticky(direct_path))
+        .unwrap();
+    sticky_send.write_all(b"STICKY_INIT!").await.unwrap();
+
+    let mut sticky_recv = tokio::time::timeout(Duration::from_secs(5), server_conn.accept_uni())
+        .await
+        .expect("server accept sticky stream")
+        .unwrap();
+    let mut init_buf = [0u8; 12];
+    sticky_recv.read_exact(&mut init_buf).await.unwrap();
+    assert_eq!(&init_buf, b"STICKY_INIT!");
+
+    let mut unpinned_send = conn.open_uni().await.unwrap();
+    unpinned_send.write_all(b"ANY_INIT!!!!").await.unwrap();
+
+    let mut unpinned_recv =
+        tokio::time::timeout(Duration::from_secs(5), server_conn.accept_uni())
+            .await
+            .expect("server accept unpinned counterfactual stream")
+            .unwrap();
+    let mut any_init_buf = [0u8; 12];
+    unpinned_recv.read_exact(&mut any_init_buf).await.unwrap();
+    assert_eq!(&any_init_buf, b"ANY_INIT!!!!");
+
+    // 2. Force direct-path failure: blackhole direct forwarder, close direct path, and promote
+    //    relay path back to Available!
+    direct_drop.store(true, Ordering::Release);
+    relay_path_handle.set_status(PathStatus::Available).unwrap();
+    direct_path_handle.close().unwrap();
+
+    // Wait briefly for path close state to settle, then snapshot relay STREAM frame counter.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let relay_stream_frames_before = conn.path_stats(relay_path).unwrap().frame_tx.stream;
+
+    // 3. Attempt to push 64 KiB of 0xDE marker payload on the `Sticky(direct_path)` stream.
+    //    Because the stream is pinned `Sticky(direct_path)` and `direct_path` is dead/closed,
+    //    `noq` MUST transmit strictly 0 STREAM frames and 0 bytes of this payload on `relay_path`!
+    let sticky_writer = tokio::spawn(async move {
+        let payload = vec![0xDEu8; 64 * 1024];
+        let _ = sticky_send.write_all(&payload).await;
+        sticky_send
+    });
+
+    // Give noq multiple pacing/retransmit ticks to prove zero leakage onto relay_path.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let relay_stream_frames_after_sticky = conn.path_stats(relay_path).unwrap().frame_tx.stream;
+    assert_eq!(
+        relay_stream_frames_after_sticky - relay_stream_frames_before,
+        0,
+        "Sticky(direct_path) stream MUST emit strictly 0 STREAM frames on relay_path after direct drop (before={relay_stream_frames_before}, after={relay_stream_frames_after_sticky})"
+    );
+    let mut sticky_probe = [0u8; 16];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sticky_recv.read(&mut sticky_probe))
+            .await
+            .is_err(),
+        "server MUST receive 0 post-drop payload bytes from Sticky(direct_path) stream over relay"
+    );
+
+    // 4. Prove a live sibling unpinned (`Any`) stream succeeds cleanly over `relay_path` on the
+    //    exact same connection while `sticky_send` STILL leaks 0 bytes!
+    let mut sibling_send = conn.open_uni().await.unwrap();
+    sibling_send.write_all(b"relay-sibling-ok").await.unwrap();
+    sibling_send.finish().unwrap();
+
+    let sibling_data = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut sibling_recv = server_conn.accept_uni().await.unwrap();
+        sibling_recv.read_to_end(1024).await.unwrap()
+    })
+    .await
+    .expect("live unpinned sibling stream must succeed on relay path");
+    assert_eq!(sibling_data, b"relay-sibling-ok");
+    assert!(
+        conn.path_stats(relay_path).unwrap().frame_tx.stream > relay_stream_frames_before,
+        "relay_path must actively carry STREAM frames for unpinned sibling stream"
+    );
+
+    // Confirm sticky_recv STILL has 0 post-drop bytes even after relay_path transmitted sibling frames.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sticky_recv.read(&mut sticky_probe))
+            .await
+            .is_err(),
+        "Sticky(direct_path) stream must STILL deliver 0 bytes over relay while sibling runs"
+    );
+
+    // 5. Counterfactual: write 16 KiB onto the pre-existing unpinned (`Any`) stream -> it MUST
+    //    immediately spill onto `relay_path`, proving the test harness actually catches relay
+    //    spill whenever `Sticky(direct_path)` is omitted!
+    let counterfactual_payload = vec![0xEFu8; 16 * 1024];
+    unpinned_send
+        .write_all(&counterfactual_payload)
+        .await
+        .unwrap();
+    unpinned_send.finish().unwrap();
+
+    let counterfactual_received = tokio::time::timeout(
+        Duration::from_secs(5),
+        unpinned_recv.read_to_end(32 * 1024),
+    )
+    .await
+    .expect("unpinned counterfactual stream must spill onto relay immediately")
+    .unwrap();
+    assert_eq!(counterfactual_received, counterfactual_payload);
+
+    // Clean teardown.
+    sticky_writer.abort();
+    conn.close(0u32.into(), b"done");
+    let _ = srv_accept.await;
+    relay_fwd_task.abort();
+    direct_fwd_task.abort();
+}
+
+#[tokio::test]
+async fn t51_managed_endpoint_direct_path_pinning_and_fail_closed() {
+    use tokio::io::AsyncWriteExt;
+
+    use crate::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+    use crate::transport::IrohPeerConnection;
+
+    ensure_crypto_provider();
+    let pen_id = [0x71; 32];
+
+    let mut server_cfg = PenEndpointConfig::new(pen_id, [41u8; 32], Vec::new());
+    server_cfg.allow_relay_disabled = true;
+    server_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    server_cfg.alpns = vec![ALPN_STREAM.to_vec()];
+    server_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let server_ep = ManagedPenEndpoint::bind(server_cfg).await.unwrap();
+
+    let mut client_cfg = PenEndpointConfig::new(pen_id, [42u8; 32], Vec::new());
+    client_cfg.allow_relay_disabled = true;
+    client_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    client_cfg.alpns = Vec::new();
+    client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let client_ep = ManagedPenEndpoint::bind(client_cfg).await.unwrap();
+
+    let server_addr = server_ep.endpoint().addr();
+    let srv_ep = Arc::clone(&server_ep);
+    let srv_task = tokio::spawn(async move {
+        let inc = srv_ep.endpoint().accept().await.unwrap();
+        let conn = inc.await.unwrap();
+        let monitor = DirectPathMonitor::new(conn.clone());
+        let guard = monitor
+            .acquire_direct_only_guard(Duration::from_secs(5))
+            .await
+            .expect("loopback connection must yield direct guard");
+        let direct_id = selected_direct_path_id(&conn).expect("server direct PathId");
+        assert_eq!(
+            guard.direct_path_id(),
+            Some(direct_id),
+            "DirectPathMonitor guard must expose selected direct PathId"
+        );
+
+        let wrapped = IrohPeerConnection::new(conn.clone());
+        assert_eq!(wrapped.selected_direct_path_id(), Some(direct_id));
+
+        let (mut send, mut recv) = wrapped.accept_bi().await.unwrap();
+        let pinned_id = send
+            .pin_to_direct_path(&wrapped)
+            .expect("NetSendStream::pin_to_direct_path must succeed on loopback direct path");
+        assert_eq!(pinned_id, direct_id);
+
+        let mut req_buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut recv, &mut req_buf)
+            .await
+            .unwrap();
+        assert_eq!(req_buf, b"hello-direct-pin");
+
+        send.write_all(b"reply-direct-pin").await.unwrap();
+        send.finish().unwrap();
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    });
+
+    let client_conn = client_ep
+        .endpoint()
+        .connect(server_addr, ALPN_STREAM)
+        .await
+        .unwrap();
+    wait_for_direct_path(&client_conn, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let cli_direct_id = selected_direct_path_id(&client_conn).expect("client direct PathId");
+
+    // Pin raw SendStream on client side and verify clean full transfer (zero premature FIN).
+    let (mut send, mut recv) = client_conn.open_bi().await.unwrap();
+    let pinned_cli_id = pin_send_stream_to_direct_path(&client_conn, &send)
+        .expect("pin_send_stream_to_direct_path must succeed on live direct path");
+    assert_eq!(pinned_cli_id, cli_direct_id);
+
+    send.write_all(b"hello-direct-pin").await.unwrap();
+    send.finish().unwrap();
+    let reply = recv.read_to_end(1024).await.unwrap();
+    assert_eq!(reply, b"reply-direct-pin");
+
+    // Pinning an already-finished/closed SendStream on a still-live direct connection must
+    // exercise the `set_affinity(Sticky)` error branch and fail closed with `DirectPathRequired`.
+    let closed_stream_err = pin_send_stream_to_direct_path(&client_conn, &send)
+        .expect_err("pinning a finished send stream must fail closed");
+    assert!(
+        matches!(closed_stream_err, NetError::DirectPathRequired),
+        "expected NetError::DirectPathRequired for finished stream, got {closed_stream_err:?}"
+    );
+
+    // Now close connection -> `pin_send_stream_to_direct_path` MUST fail closed with
+    // `NetError::DirectPathRequired` (and set `StreamAffinity::Block`)!
+    let (send_after, _recv_after) = client_conn.open_bi().await.unwrap();
+    client_conn.close(0u32.into(), b"done");
+    let _ = client_conn.closed().await;
+    let err = pin_send_stream_to_direct_path(&client_conn, &send_after)
+        .expect_err("pinning on closed/non-direct connection must fail closed");
+    assert!(
+        matches!(err, NetError::DirectPathRequired),
+        "expected NetError::DirectPathRequired, got {err:?}"
+    );
+
+    srv_task.await.unwrap();
+    client_ep.shutdown().await;
+    server_ep.shutdown().await;
+}

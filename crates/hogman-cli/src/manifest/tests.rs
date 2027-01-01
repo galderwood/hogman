@@ -32,7 +32,7 @@ use crate::state::{
 };
 
 use super::apply::{
-    ApplyOptions, ApplyPenStatus, ApplyPromptIo, apply_manifest_with_io,
+    ApplyOptions, ApplyPenStatus, ApplyPromptIo, apply_manifest_with_io, parse_confirm_answer,
 };
 use super::schema::{
     ABSOLUTE_PATH_ERROR_MSG, UTF16_BOM_ERROR_MSG, parse_manifest_bytes,
@@ -56,8 +56,10 @@ fn unique_tmp_dir(prefix: &str) -> PathBuf {
 }
 
 struct MockPromptIo {
-    tty: bool,
-    answer: bool,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    /// Simulated line read from stdin (`None` = EOF, `Some(line)` parsed with `parse_confirm_answer`).
+    input_line: Option<String>,
     prompts: Vec<String>,
     plans_printed: Vec<String>,
 }
@@ -65,8 +67,19 @@ struct MockPromptIo {
 impl MockPromptIo {
     fn non_tty() -> Self {
         Self {
-            tty: false,
-            answer: false,
+            stdin_tty: false,
+            stdout_tty: false,
+            input_line: None,
+            prompts: Vec::new(),
+            plans_printed: Vec::new(),
+        }
+    }
+
+    fn piped_stdout(answer: bool) -> Self {
+        Self {
+            stdin_tty: true,
+            stdout_tty: false,
+            input_line: Some(if answer { "y\n" } else { "n\n" }.to_owned()),
             prompts: Vec::new(),
             plans_printed: Vec::new(),
         }
@@ -74,8 +87,19 @@ impl MockPromptIo {
 
     fn tty(answer: bool) -> Self {
         Self {
-            tty: true,
-            answer,
+            stdin_tty: true,
+            stdout_tty: true,
+            input_line: Some(if answer { "y\n" } else { "n\n" }.to_owned()),
+            prompts: Vec::new(),
+            plans_printed: Vec::new(),
+        }
+    }
+
+    fn tty_with_input(input_line: Option<&str>) -> Self {
+        Self {
+            stdin_tty: true,
+            stdout_tty: true,
+            input_line: input_line.map(str::to_owned),
             prompts: Vec::new(),
             plans_printed: Vec::new(),
         }
@@ -83,8 +107,12 @@ impl MockPromptIo {
 }
 
 impl ApplyPromptIo for MockPromptIo {
-    fn is_tty(&self) -> bool {
-        self.tty
+    fn is_stdin_tty(&self) -> bool {
+        self.stdin_tty
+    }
+
+    fn is_stdout_tty(&self) -> bool {
+        self.stdout_tty
     }
 
     fn print_plan(&mut self, plan_text: &str) -> anyhow::Result<()> {
@@ -94,7 +122,10 @@ impl ApplyPromptIo for MockPromptIo {
 
     fn prompt_confirm(&mut self, prompt: &str) -> anyhow::Result<bool> {
         self.prompts.push(prompt.to_owned());
-        Ok(self.answer)
+        Ok(self
+            .input_line
+            .as_deref()
+            .is_some_and(parse_confirm_answer))
     }
 }
 
@@ -918,7 +949,8 @@ bind = "127.0.0.1:15432"
         "local_host_shares_seq must remain 1 when published metadata did not change"
     );
 
-    // 5. Additive mode (no --prune) preserves existing unmanaged entries; --prune removes them.
+    // 5. Prune-by-default (`T-65`): omitting entries in a declared pen schedules `- remove`
+    //    automatically (requiring confirmation / `--yes` and removing unlisted items).
     let subset_path = fx.write_manifest(
         "subset.toml",
         r#"version = 1
@@ -926,28 +958,30 @@ bind = "127.0.0.1:15432"
 target = "http://127.0.0.1:8096"
 "#,
     );
-    let rep_add = apply_manifest_with_io(
+    let err_no_yes = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
             file: Some(subset_path.clone()),
-            yes: true,
-            prune: false,
+            yes: false,
             allow_insecure_http: true,
             ..Default::default()
         },
         &mut io,
     )
     .await
-    .unwrap();
-    assert_eq!(rep_add.outcomes[0].status, ApplyPenStatus::Unchanged);
-    let shares_after_add =
+    .expect_err("non-TTY removal plan must fail closed without --yes");
+    assert!(
+        err_no_yes.to_string().contains("--yes"),
+        "expected --yes error, got: {err_no_yes}"
+    );
+    let shares_after_blocked =
         load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
             .unwrap()
             .unwrap();
     assert!(
-        shares_after_add.shares.iter().any(|s| s.slug == "drops"),
-        "additive mode MUST preserve unlisted shares"
+        shares_after_blocked.shares.iter().any(|s| s.slug == "drops"),
+        "failed confirmation gate MUST leave disk untouched"
     );
 
     let rep_prune = apply_manifest_with_io(
@@ -956,7 +990,6 @@ target = "http://127.0.0.1:8096"
         &ApplyOptions {
             file: Some(subset_path),
             yes: true,
-            prune: true,
             allow_insecure_http: true,
             ..Default::default()
         },
@@ -1483,6 +1516,8 @@ bind = "127.0.0.1:18092"
 
 #[test]
 fn cli_parses_apply_and_export_within_visible_flag_budget() {
+    use clap::CommandFactory;
+
     match Cli::try_parse_from([
         "hogman",
         "apply",
@@ -1490,8 +1525,7 @@ fn cli_parses_apply_and_export_within_visible_flag_budget() {
         "--pen",
         "homelab",
         "--dry-run",
-        "--prune",
-        "--yes",
+        "-y",
         "--allow-unsafe",
         "--offline",
     ])
@@ -1502,13 +1536,36 @@ fn cli_parses_apply_and_export_within_visible_flag_budget() {
             assert_eq!(a.file, Some(PathBuf::from("custom.toml")));
             assert_eq!(a.pen.as_deref(), Some("homelab"));
             assert!(a.dry_run);
-            assert!(a.prune);
             assert!(a.yes);
             assert!(a.allow_unsafe);
             assert!(a.offline);
         }
         other => panic!("expected Apply, got {other:?}"),
     }
+
+    // `--prune` was removed in T-65 (prune is now default for declared pens).
+    assert!(
+        Cli::try_parse_from(["hogman", "apply", "--prune"]).is_err(),
+        "removed `--prune` must be rejected by Clap"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "apply", "hogman.toml", "--prune"]).is_err(),
+        "removed `--prune` with positional manifest must be rejected by Clap"
+    );
+    let mut cmd = Cli::command();
+    let apply_help = cmd
+        .find_subcommand_mut("apply")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        !apply_help.contains("--prune"),
+        "`hogman apply --help` must not mention removed --prune:\n{apply_help}"
+    );
+    assert!(
+        apply_help.contains("-y, --yes") && apply_help.contains("--dry-run"),
+        "`hogman apply --help` must show -y, --yes and --dry-run:\n{apply_help}"
+    );
 
     // `hogman export` was removed in D-133 Option A.
     assert!(
@@ -1781,7 +1838,7 @@ peer = "{remote_host_hex}"
     assert_eq!(pen_json["elevations"].as_array().unwrap().len(), 1);
     assert_eq!(pen_json["elevations"][0]["flag"], "http_identity");
 
-    // Apply v1 offline, then dry-run v2 with --prune updating web-app and removing api & remote-db.
+    // Apply v1 offline, then dry-run v2 (prune-by-default) updating web-app and removing api & remote-db.
     apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
@@ -1811,16 +1868,19 @@ target = "http://127.0.0.1:9090"
         &ApplyOptions {
             file: Some(manifest_path),
             dry_run: true,
-            prune: true,
             allow_insecure_http: true,
             ..Default::default()
         },
         &mut io,
     )
     .await
-    .expect("dry-run v2 with prune");
+    .expect("dry-run v2 prune-by-default");
     let json_v2 = serde_json::to_value(dry_v2.to_json_output()).unwrap();
     assert_eq!(json_v2["status"], "dry_run");
+    assert!(
+        json_v2.get("prune").is_none(),
+        "JSON output must not expose removed prune flag: {json_v2}"
+    );
     assert_eq!(json_v2["elevations"].as_array().unwrap().len(), 0);
     let pen_v2 = &json_v2["pens"][0];
     assert_eq!(pen_v2["shares"][0]["action"], "update");
@@ -3088,7 +3148,6 @@ target = "http://127.0.0.1:18080"
         &ApplyOptions {
             file: Some(pen_only),
             yes: true,
-            prune: true,
             allow_insecure_http: true,
             ..Default::default()
         },
@@ -3097,11 +3156,11 @@ target = "http://127.0.0.1:18080"
         &untouched_runner,
     )
     .await
-    .expect("pen-only apply with --prune must leave managed services untouched");
+    .expect("pen-only apply must leave managed services untouched while pruning unlisted pen items");
     assert!(!rep_pen_only.has_failure());
     assert!(
         untouched_runner.calls().is_empty(),
-        "omitted [services] must not invoke any service manager command even with --prune"
+        "omitted [services] must not invoke any service manager command"
     );
     assert!(
         load_services_ledger_optional(&fx.state_dir)
@@ -4022,4 +4081,774 @@ browser_exit = true
             "browser_exit negative case {label:?} MUST fail closed"
         );
     }
+}
+
+// ===========================================================================
+// T-65: Prune-by-default for declared pens & safe confirmation gates
+// ===========================================================================
+
+#[tokio::test]
+async fn t65_apply_prunes_declared_pen_by_default_and_leaves_undeclared_pen_untouched() {
+    use super::validate::PlanDiffOp;
+    use crate::daemon::{LocalConnectsFile, default_connects_file_path};
+
+    let mut fx = ManifestFixture::start().await;
+    let home_gid = fx.add_pen("homelab", true).await.group_id;
+    let work_gid = fx.add_pen("work", true).await.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    // 1. Seed BOTH pens (`homelab` and `work`) with shares, listeners, and connects.
+    let seed_path = fx.write_manifest(
+        "seed_two_pens.toml",
+        r#"version = 1
+
+[pens.homelab.shares.keep-web]
+target = "http://127.0.0.1:8081"
+
+[pens.homelab.shares.drop-web]
+target = "http://127.0.0.1:8082"
+
+[pens.homelab.listeners.keep-svc]
+target = "127.0.0.1:18081"
+allow = ["@alice/laptop"]
+
+[pens.homelab.listeners.drop-svc]
+target = "127.0.0.1:18082"
+allow = ["@alice/laptop"]
+
+[pens.homelab.connects.keep-conn]
+service = "pgdb"
+peer = "@alice/laptop"
+bind = "127.0.0.1:15431"
+
+[pens.homelab.connects.drop-conn]
+service = "redis"
+peer = "@alice/laptop"
+bind = "127.0.0.1:15432"
+
+[pens.work.shares.work-web]
+target = "http://127.0.0.1:8091"
+
+[pens.work.listeners.work-svc]
+target = "127.0.0.1:18091"
+allow = ["@alice/laptop"]
+
+[pens.work.connects.work-conn]
+service = "api"
+peer = "@alice/laptop"
+bind = "127.0.0.1:15433"
+"#,
+    );
+
+    // Purely additive initial apply (zero removals, zero services, zero elevations) succeeds
+    // smoothly even in non-TTY without `--yes`!
+    let mut non_tty = MockPromptIo::non_tty();
+    let seed_rep = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(seed_path),
+            yes: false,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut non_tty,
+    )
+    .await
+    .expect("purely additive pen apply must succeed smoothly without --yes");
+    assert!(!seed_rep.has_failure());
+    assert!(non_tty.prompts.is_empty());
+
+    // 2. Declare ONLY `homelab` omitting `drop-web`, `drop-svc`, and `drop-conn`; omit `work` completely!
+    let prune_home_path = fx.write_manifest(
+        "prune_homelab_only.toml",
+        r#"version = 1
+
+[pens.homelab.shares.keep-web]
+target = "http://127.0.0.1:8081"
+
+[pens.homelab.listeners.keep-svc]
+target = "127.0.0.1:18081"
+allow = ["@alice/laptop"]
+
+[pens.homelab.connects.keep-conn]
+service = "pgdb"
+peer = "@alice/laptop"
+bind = "127.0.0.1:15431"
+"#,
+    );
+
+    // 2a. `--dry-run` (plain & JSON) previews `- remove` without prompting or mutating!
+    let mut tty_no = MockPromptIo::tty(false);
+    let dry_rep = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(prune_home_path.clone()),
+            dry_run: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut tty_no,
+    )
+    .await
+    .expect("dry-run preview with removals must succeed without prompting");
+    assert!(dry_rep.dry_run);
+    assert!(!dry_rep.declined);
+    assert!(tty_no.prompts.is_empty(), "dry-run must NEVER prompt");
+    assert_eq!(dry_rep.plan.removal_count(), 3);
+    assert!(
+        dry_rep.plan_text.contains("- share drop-web")
+            && dry_rep.plan_text.contains("- listener drop-svc")
+            && dry_rep.plan_text.contains("- connect drop-conn"),
+        "dry-run plan must render `- remove` lines:\n{}",
+        dry_rep.plan_text
+    );
+    assert!(
+        !dry_rep.plan_text.contains("Pen: work"),
+        "undeclared pen `work` must not appear in apply plan:\n{}",
+        dry_rep.plan_text
+    );
+    let dry_json = serde_json::to_value(dry_rep.to_json_output()).unwrap();
+    assert_eq!(dry_json["status"], "dry_run");
+    assert!(dry_json.get("prune").is_none());
+    assert_eq!(dry_json["pens"].as_array().unwrap().len(), 1);
+    assert_eq!(dry_json["pens"][0]["pen"], "homelab");
+    assert!(
+        dry_json["pens"][0]["shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "drop-web" && s["action"] == "remove")
+    );
+    assert!(
+        dry_json["pens"][0]["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "drop-svc" && s["action"] == "remove")
+    );
+    assert!(
+        dry_json["pens"][0]["connects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "drop-conn" && s["action"] == "remove")
+    );
+
+    // Dry-run wrote ZERO mutations.
+    assert_eq!(
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &home_gid))
+            .unwrap()
+            .unwrap()
+            .shares
+            .len(),
+        2
+    );
+
+    // 2b. Apply with `--yes`: prunes omitted items in `homelab` ONLY; leaves `work` 100% untouched!
+    let applied = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(prune_home_path),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut non_tty,
+    )
+    .await
+    .expect("apply with --yes must prune declared pen");
+    assert!(!applied.has_failure());
+    assert_eq!(applied.outcomes.len(), 1);
+    assert_eq!(applied.outcomes[0].pen_slug, "homelab");
+    assert_eq!(applied.outcomes[0].status, ApplyPenStatus::Applied);
+    assert_eq!(applied.outcomes[0].published_seq, Some(2));
+    assert!(
+        applied.plan.pens[0]
+            .diff_items
+            .iter()
+            .any(|d| d.name == "drop-web" && d.op == PlanDiffOp::Remove)
+    );
+
+    let home_shares =
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &home_gid))
+            .unwrap()
+            .unwrap();
+    let home_streams =
+        LocalStreamsFile::load_from_file(&default_streams_file_path(&fx.state_dir, &home_gid))
+            .unwrap();
+    let home_connects =
+        LocalConnectsFile::load_from_file(&default_connects_file_path(&fx.state_dir, &home_gid))
+            .unwrap();
+    assert_eq!(home_shares.shares.len(), 1);
+    assert_eq!(home_shares.shares[0].slug, "keep-web");
+    assert_eq!(home_streams.streams.len(), 1);
+    assert_eq!(home_streams.streams[0].service, "keep-svc");
+    assert_eq!(home_connects.connects.len(), 1);
+    assert_eq!(home_connects.connects[0].name, "keep-conn");
+
+    // Undeclared pen `work` MUST remain 100% untouched!
+    let work_shares =
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &work_gid))
+            .unwrap()
+            .unwrap();
+    let work_streams =
+        LocalStreamsFile::load_from_file(&default_streams_file_path(&fx.state_dir, &work_gid))
+            .unwrap();
+    let work_connects =
+        LocalConnectsFile::load_from_file(&default_connects_file_path(&fx.state_dir, &work_gid))
+            .unwrap();
+    assert_eq!(work_shares.shares.len(), 1);
+    assert_eq!(work_shares.shares[0].slug, "work-web");
+    assert_eq!(work_streams.streams.len(), 1);
+    assert_eq!(work_streams.streams[0].service, "work-svc");
+    assert_eq!(work_connects.connects.len(), 1);
+    assert_eq!(work_connects.connects[0].name, "work-conn");
+    let store = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
+    assert_eq!(
+        store.get_pen(&work_gid).unwrap().local_host_shares_seq,
+        1,
+        "undeclared pen `work` seq must not advance"
+    );
+}
+
+#[tokio::test]
+async fn t65_apply_interactive_tty_confirm_declines_on_n_enter_eof_and_applies_on_y() {
+    // 1. Unit-check `[y/N]` answer parser directly (default N on empty/EOF/invalid).
+    for accepted in ["y", "Y", "yes", "YES", "Yes", " y \r\n", "  yes\n"] {
+        assert!(
+            parse_confirm_answer(accepted),
+            "expected {accepted:?} to confirm"
+        );
+    }
+    for declined in ["", "\n", "\r\n", "   ", "n", "N", "no", "NO", "yep", "true", "1"] {
+        assert!(
+            !parse_confirm_answer(declined),
+            "expected {declined:?} to decline (default N)"
+        );
+    }
+
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    // Seed two shares on `homelab` via interactive TTY without `--yes` (purely additive -> ZERO prompts!).
+    let seed_path = fx.write_manifest(
+        "seed.toml",
+        r#"version = 1
+
+[pens.homelab.shares.alpha]
+target = "http://127.0.0.1:8081"
+
+[pens.homelab.shares.beta]
+target = "http://127.0.0.1:8082"
+"#,
+    );
+    let mut tty_add = MockPromptIo::tty_with_input(None);
+    let seed_rep = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(seed_path),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut tty_add,
+    )
+    .await
+    .expect("purely additive TTY apply must succeed without prompting");
+    assert!(!seed_rep.has_failure());
+    assert!(!seed_rep.declined);
+    assert!(
+        tty_add.prompts.is_empty(),
+        "purely additive pen apply must not prompt interactively"
+    );
+
+    // Prepare manifest removing `beta`.
+    let prune_path = fx.write_manifest(
+        "prune_beta.toml",
+        r#"version = 1
+
+[pens.homelab.shares.alpha]
+target = "http://127.0.0.1:8081"
+"#,
+    );
+
+    // 2. Interactive TTY decline via `n`, Enter (`\n`), EOF (`None`), and `no` MUST abort cleanly
+    //    with ZERO disk or registry mutations!
+    for (label, input) in [
+        ("n", Some("n\n")),
+        ("Enter", Some("\n")),
+        ("EOF", None),
+        ("no", Some("no\n")),
+    ] {
+        let mut tty_decline = MockPromptIo::tty_with_input(input);
+        let rep = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(prune_path.clone()),
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut tty_decline,
+        )
+        .await
+        .expect("interactive decline must return Ok(declined=true)");
+        assert!(rep.declined, "case {label}: expected declined=true");
+        assert!(rep.plan_printed, "case {label}: plan must be printed before prompt");
+        assert!(rep.outcomes.is_empty(), "case {label}: declined apply must have no outcomes");
+        assert_eq!(tty_decline.prompts.len(), 1, "case {label}: expected single [y/N] prompt");
+        assert!(
+            tty_decline.prompts[0].contains("[y/N]"),
+            "case {label}: prompt must default to [y/N], got: {:?}",
+            tty_decline.prompts[0]
+        );
+        assert!(
+            tty_decline.plans_printed[0].contains("- share beta"),
+            "case {label}: printed plan must show `- share beta`:\n{}",
+            tty_decline.plans_printed[0]
+        );
+
+        let shares =
+            load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+                .unwrap()
+                .unwrap();
+        assert_eq!(shares.shares.len(), 2, "case {label}: decline must NOT mutate shares.json");
+        let store = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
+        assert_eq!(
+            store.get_pen(&gid).unwrap().local_host_shares_seq,
+            1,
+            "case {label}: decline must NOT publish to registry"
+        );
+    }
+
+    // 3. Interactive TTY accept (`y\n`) applies and removes `beta` cleanly!
+    let mut tty_yes = MockPromptIo::tty_with_input(Some("y\n"));
+    let rep_ok = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(prune_path),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut tty_yes,
+    )
+    .await
+    .expect("interactive y must apply removal");
+    assert!(!rep_ok.declined);
+    assert!(!rep_ok.has_failure());
+    assert!(rep_ok.plan_printed);
+    assert_eq!(tty_yes.prompts.len(), 1);
+    assert_eq!(rep_ok.outcomes[0].status, ApplyPenStatus::Applied);
+    assert_eq!(rep_ok.outcomes[0].published_seq, Some(2));
+
+    let shares_after =
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .unwrap();
+    assert_eq!(shares_after.shares.len(), 1);
+    assert_eq!(shares_after.shares[0].slug, "alpha");
+}
+
+#[tokio::test]
+async fn t65_apply_non_tty_piped_stdout_and_json_fail_closed_on_removals_and_preserve_elevation_gate()
+{
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    // Seed two shares.
+    let seed_path = fx.write_manifest(
+        "seed.toml",
+        r#"version = 1
+
+[pens.homelab.shares.alpha]
+target = "http://127.0.0.1:8081"
+
+[pens.homelab.shares.beta]
+target = "http://127.0.0.1:8082"
+"#,
+    );
+    let mut piped_add = MockPromptIo::piped_stdout(false);
+    let seed_rep = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(seed_path),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut piped_add,
+    )
+    .await
+    .expect("purely additive apply on piped stdout must succeed without --yes");
+    assert!(!seed_rep.has_failure());
+    assert!(piped_add.prompts.is_empty());
+
+    // Removal plan (drops `beta`).
+    let remove_only_path = fx.write_manifest(
+        "remove_beta.toml",
+        r#"version = 1
+
+[pens.homelab.shares.alpha]
+target = "http://127.0.0.1:8081"
+"#,
+    );
+
+    // 1. Non-TTY (`stdin=false, stdout=false`), piped-stdout (`stdin=true, stdout=false`), AND
+    //    `--json` on TTY (`stdin=true, stdout=true, json=true`) ALL fail closed without `--yes`!
+    let mut non_tty = MockPromptIo::non_tty();
+    let err_non_tty = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(remove_only_path.clone()),
+            yes: false,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut non_tty,
+    )
+    .await
+    .expect_err("non-TTY removal plan must fail closed without --yes");
+    assert!(err_non_tty.to_string().contains("--yes"), "got: {err_non_tty}");
+    assert!(non_tty.prompts.is_empty());
+
+    let mut piped = MockPromptIo::piped_stdout(true);
+    let err_piped = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(remove_only_path.clone()),
+            yes: false,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut piped,
+    )
+    .await
+    .expect_err("piped-stdout (stdin=TTY, stdout=pipe) removal plan must fail closed without --yes");
+    assert!(err_piped.to_string().contains("--yes"), "got: {err_piped}");
+    assert!(piped.prompts.is_empty(), "piped stdout must NEVER attempt interactive prompt");
+
+    let mut tty_json = MockPromptIo::tty(true);
+    let err_json = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(remove_only_path.clone()),
+            yes: false,
+            json: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut tty_json,
+    )
+    .await
+    .expect_err("--json removal plan on TTY must fail closed without --yes");
+    assert!(err_json.to_string().contains("--yes"), "got: {err_json}");
+    assert!(tty_json.prompts.is_empty(), "--json must NEVER attempt interactive prompt");
+
+    // Verify ZERO mutations occurred across all three fail-closed checks.
+    assert_eq!(
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .unwrap()
+            .shares
+            .len(),
+        2
+    );
+
+    // 2. Removal plan + widened elevation (`sensitive_port`): `--yes` ALONE must STILL fail closed
+    //    (NEVER bypasses `--allow-unsafe`) across non-TTY, piped-stdout, AND `--json`!
+    let remove_plus_elev_path = fx.write_manifest(
+        "remove_plus_elev.toml",
+        r#"version = 1
+
+[pens.homelab.shares.alpha]
+target = "http://127.0.0.1:8081"
+
+[pens.homelab.listeners.ssh]
+target = "127.0.0.1:22"
+allow = ["@alice/laptop"]
+"#,
+    );
+
+    for (label, mut io, json_flag) in [
+        ("non-tty", MockPromptIo::non_tty(), false),
+        ("piped-stdout", MockPromptIo::piped_stdout(true), false),
+        ("json-on-tty", MockPromptIo::tty(true), true),
+    ] {
+        let err = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(remove_plus_elev_path.clone()),
+                yes: true,
+                allow_unsafe: false,
+                json: json_flag,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io,
+        )
+        .await
+        .expect_err(&format!(
+            "{label}: --yes MUST NEVER bypass --allow-unsafe widened elevation gate"
+        ));
+        assert!(
+            err.to_string().contains("--allow-unsafe"),
+            "{label}: expected --allow-unsafe error, got: {err}"
+        );
+        assert!(io.prompts.is_empty());
+    }
+
+    // Also verify `--allow-unsafe` ALONE without `--yes` fails closed in non-interactive mode.
+    let err_no_yes_with_unsafe = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(remove_plus_elev_path.clone()),
+            yes: false,
+            allow_unsafe: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut MockPromptIo::piped_stdout(true),
+    )
+    .await
+    .expect_err("piped-stdout elevation + removal must still require --yes alongside --allow-unsafe");
+    assert!(err_no_yes_with_unsafe.to_string().contains("--yes"));
+
+    // 3. Removal-only plan WITH `--yes` succeeds on piped-stdout!
+    let mut piped_yes = MockPromptIo::piped_stdout(false);
+    let ok_piped = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(remove_only_path),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut piped_yes,
+    )
+    .await
+    .expect("piped-stdout removal plan must succeed with --yes");
+    assert!(!ok_piped.has_failure());
+    assert!(piped_yes.prompts.is_empty());
+    assert_eq!(ok_piped.outcomes[0].status, ApplyPenStatus::Applied);
+    let shares_after_rm =
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .unwrap();
+    assert_eq!(shares_after_rm.shares.len(), 1);
+    assert_eq!(shares_after_rm.shares[0].slug, "alpha");
+
+    // 4. Combined elevation + removal succeeds non-interactively ONLY when BOTH `--yes` and `--allow-unsafe` are passed.
+    let ok_elev = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(remove_plus_elev_path),
+            yes: true,
+            allow_unsafe: true,
+            json: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut MockPromptIo::tty(false),
+    )
+    .await
+    .expect("--yes --allow-unsafe must succeed in --json mode");
+    assert!(!ok_elev.has_failure());
+    assert_eq!(ok_elev.outcomes[0].status, ApplyPenStatus::Applied);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn t65_apply_services_omit_untouched_and_explicit_removal_requires_confirm_or_yes() {
+    use super::apply::apply_manifest_with_io_and_service_runtime;
+    use crate::service::{ServiceEnv, ServicePlatform, load_services_ledger_optional};
+
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    let home_dir = fx.root.join("home");
+    let bin_dir = home_dir.join(".local/bin");
+    let units_dir = fx.root.join("LaunchAgents");
+    let addon_bin = make_test_addon_binary(&bin_dir, "addon-tool");
+    let hogman_bin = make_test_addon_binary(&bin_dir, "hogman");
+
+    let svc_env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(home_dir),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: fx.state_dir.clone(),
+        service_dir_override: Some(units_dir),
+        uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: Some(hogman_bin),
+    };
+
+    // 1. Seed one managed service + two shares on `homelab`.
+    let seed_path = fx.write_manifest(
+        "seed_svc_and_pen.toml",
+        r#"version = 1
+
+[services.addon-tool]
+exec = ["{home}/.local/bin/addon-tool"]
+
+[pens.homelab.shares.keep]
+target = "http://127.0.0.1:8081"
+
+[pens.homelab.shares.drop]
+target = "http://127.0.0.1:8082"
+"#,
+    );
+    let seed_runner = RecordingServiceRunner::ok();
+    apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(seed_path),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut MockPromptIo::non_tty(),
+        &svc_env,
+        &seed_runner,
+    )
+    .await
+    .expect("seed apply with service + pen must succeed");
+    assert!(
+        load_services_ledger_optional(&fx.state_dir)
+            .unwrap()
+            .services
+            .contains_key("addon-tool")
+    );
+
+    // 2. Omitted `[services]` while pruning `drop` from `homelab` MUST leave `addon-tool` untouched!
+    let pen_prune_omit_svc = fx.write_manifest(
+        "pen_prune_omit_svc.toml",
+        r#"version = 1
+
+[pens.homelab.shares.keep]
+target = "http://127.0.0.1:8081"
+"#,
+    );
+    let omit_runner = RecordingServiceRunner::ok();
+    let rep_omit = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(pen_prune_omit_svc),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut MockPromptIo::non_tty(),
+        &svc_env,
+        &omit_runner,
+    )
+    .await
+    .expect("pen prune with omitted [services] must succeed");
+    assert!(!rep_omit.has_failure());
+    assert!(omit_runner.calls().is_empty(), "omitted [services] must run ZERO service commands");
+    assert!(
+        load_services_ledger_optional(&fx.state_dir)
+            .unwrap()
+            .services
+            .contains_key("addon-tool"),
+        "omitted [services] must leave existing managed services untouched"
+    );
+    assert_eq!(
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .unwrap()
+            .shares
+            .len(),
+        1,
+        "declared pen `homelab` still pruned `drop` by default"
+    );
+
+    // 3. Explicit `services = {}` triggers removal gate: piped-stdout fails closed without `--yes`,
+    //    interactive Enter declines with zero mutations, and interactive `y` removes cleanly!
+    let clear_svcs = fx.write_manifest("clear_svcs.toml", "version = 1\nservices = {}\n");
+    let piped_err = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(clear_svcs.clone()),
+            yes: false,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut MockPromptIo::piped_stdout(true),
+        &svc_env,
+        &RecordingServiceRunner::ok(),
+    )
+    .await
+    .expect_err("piped-stdout service removal must fail closed without --yes");
+    assert!(piped_err.to_string().contains("--yes"));
+
+    let decline_runner = RecordingServiceRunner::ok();
+    let dec = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(clear_svcs.clone()),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut MockPromptIo::tty_with_input(Some("\n")),
+        &svc_env,
+        &decline_runner,
+    )
+    .await
+    .unwrap();
+    assert!(dec.declined);
+    assert!(decline_runner.calls().is_empty());
+    assert!(
+        load_services_ledger_optional(&fx.state_dir)
+            .unwrap()
+            .services
+            .contains_key("addon-tool")
+    );
+
+    let accept_runner = RecordingServiceRunner::ok();
+    let acc = apply_manifest_with_io_and_service_runtime(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(clear_svcs),
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut MockPromptIo::tty_with_input(Some("y\n")),
+        &svc_env,
+        &accept_runner,
+    )
+    .await
+    .unwrap();
+    assert!(!acc.declined && !acc.has_failure());
+    assert!(!accept_runner.calls().is_empty());
+    assert!(
+        load_services_ledger_optional(&fx.state_dir)
+            .unwrap()
+            .services
+            .is_empty()
+    );
+    let _ = addon_bin;
 }

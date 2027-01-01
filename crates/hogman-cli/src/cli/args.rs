@@ -470,12 +470,8 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Remove unlisted shares, persistent listeners, and persistent connects in targeted pen(s) only.
-    #[arg(long)]
-    pub prune: bool,
-
-    /// Skip interactive confirmation prompt (required in non-TTY mode).
-    #[arg(long)]
+    /// Skip interactive confirmation prompt (required for removals or `[services]` changes in non-TTY, piped-stdout, or `--json` mode).
+    #[arg(short = 'y', long)]
     pub yes: bool,
 
     /// Authorize newly introduced or retargeted security elevations (sensitive-port listeners or loopback `http_identity`).

@@ -125,8 +125,7 @@ direct_only = true
 
 ```sh
 hogman apply hogman.toml --dry-run [--json]   # preview structured plan and required elevations
-hogman apply hogman.toml [--yes]              # additive upsert + single SignedHostShares publish + daemon reload
-hogman apply hogman.toml --prune [--yes]      # also remove unlisted shares/listeners/connects in targeted pens
+hogman apply hogman.toml [--yes]              # reconcile declared pens (adds/updates/prunes unlisted shares/listeners/connects in declared pens; undeclared pens untouched) + single SignedHostShares publish + daemon reload
 ```
 
 - `<name>`: strict share slug (`3..=20` lowercase ASCII `[a-z0-9-]`, no `--`, not reserved) enforced for listeners and shares (the wire `ALPN_STREAM` preamble and `hogman connect` accept `3..=32` lowercase `[a-z0-9-]`). Reserved share slugs blocked by `hogman-dag` (`is_reserved_share_slug`): `home`, `admin`, `console`, `_psl`, `_dmarc`, plus any slug starting with `ns` (`ns*`).
@@ -236,10 +235,11 @@ Three forwarding modes are supported:
 Start from existing host state with zero network calls:
 
 ```sh
-hogman export -o hogman.toml
 hogman apply hogman.toml --dry-run --json
-hogman apply hogman.toml [--prune] [--yes]
+hogman apply hogman.toml [--yes]
 ```
+
+Every pen declared under `[pens.<slug>]` prunes unlisted shares, persistent listeners, and connects by default (prompting `[y/N]` on an interactive TTY or requiring `--yes` / `-y` in non-TTY, piped-stdout, or `--json` mode), while undeclared pens and an omitted `[services]` section remain untouched.
 
 `hogman apply --dry-run --json` returns a structured JSON plan (`status: "dry_run"`, top-level `elevations[]`, and per-pen `shares`, `listeners`, `connects` `create`/`update`/`remove`/`unchanged` diffs plus `elevations[]`) matching the human-readable plan without touching disk or network.
 

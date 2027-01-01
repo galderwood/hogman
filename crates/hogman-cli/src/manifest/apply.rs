@@ -56,14 +56,14 @@ pub struct ApplyOptions {
     pub pen: Option<String>,
     /// Preview plan only (zero disk writes, zero network publish).
     pub dry_run: bool,
-    /// Pen-scoped prune (remove unlisted shares/listeners/dials in targeted pens only).
-    pub prune: bool,
-    /// Skip normal confirmation prompt (required in non-TTY mode).
+    /// Skip interactive confirmation prompt (required for removals or `[services]` changes in non-TTY / piped-stdout / `--json` mode).
     pub yes: bool,
     /// Explicitly authorize newly introduced / retargeted security elevations.
     pub allow_unsafe: bool,
     /// Skip registry sync and `SignedHostShares` upload (local-only commit).
     pub offline: bool,
+    /// True when `--json` output mode is active (forces non-interactive fail-closed confirmation gates).
+    pub json: bool,
     /// Allow loopback `http://` control-plane URLs in tests.
     pub allow_insecure_http: bool,
     /// Test hook: inject a Phase 3 post-publish failure after Phase 2 succeeds to test `seq+2` rollback.
@@ -71,20 +71,38 @@ pub struct ApplyOptions {
     pub fail_phase3_after_publish_for_test: Option<String>,
 }
 
-/// Interactive confirmation I/O abstraction (allows deterministic TTY and non-TTY tests).
+/// Parses an interactive `[y/N]` confirmation answer (default `N`: empty, EOF, or anything
+/// other than case-insensitive `y`/`yes` returns `false`).
+pub(crate) fn parse_confirm_answer(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Interactive confirmation I/O abstraction (allows deterministic TTY, piped-stdout, and non-TTY tests).
 pub trait ApplyPromptIo {
-    fn is_tty(&self) -> bool;
+    fn is_stdin_tty(&self) -> bool;
+    fn is_stdout_tty(&self) -> bool {
+        self.is_stdin_tty()
+    }
+    /// Returns `true` only when BOTH `stdin` and `stdout` are live terminals (foreground TTY),
+    /// so piped stdout fails closed instead of hanging on an interactive prompt.
+    fn is_tty(&self) -> bool {
+        self.is_stdin_tty() && self.is_stdout_tty()
+    }
     fn print_plan(&mut self, plan_text: &str) -> anyhow::Result<()>;
     fn prompt_confirm(&mut self, prompt: &str) -> anyhow::Result<bool>;
 }
 
-/// Production stdin/stderr TTY confirmation implementation.
+/// Production stdin/stdout foreground-TTY confirmation implementation.
 #[derive(Debug, Default)]
 pub struct StdApplyPromptIo;
 
 impl ApplyPromptIo for StdApplyPromptIo {
-    fn is_tty(&self) -> bool {
-        io::stdin().is_terminal() && io::stderr().is_terminal()
+    fn is_stdin_tty(&self) -> bool {
+        io::stdin().is_terminal()
+    }
+
+    fn is_stdout_tty(&self) -> bool {
+        io::stdout().is_terminal()
     }
 
     fn print_plan(&mut self, plan_text: &str) -> anyhow::Result<()> {
@@ -99,9 +117,11 @@ impl ApplyPromptIo for StdApplyPromptIo {
         write!(stderr, "{prompt}")?;
         stderr.flush()?;
         let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        let ans = line.trim().to_ascii_lowercase();
-        Ok(matches!(ans.as_str(), "y" | "yes"))
+        let read = io::stdin().read_line(&mut line)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        Ok(parse_confirm_answer(&line))
     }
 }
 
@@ -196,7 +216,6 @@ pub struct ApplyJsonOutput {
     pub manifest: String,
     pub status: &'static str,
     pub dry_run: bool,
-    pub prune: bool,
     pub declined: bool,
     pub ok: bool,
     pub elevations: Vec<ApplyJsonElevation>,
@@ -252,6 +271,7 @@ pub struct ApplyPenOutcome {
 pub struct ApplyReport {
     pub plan: PlannedManifest,
     pub plan_text: String,
+    pub plan_printed: bool,
     pub dry_run: bool,
     pub declined: bool,
     pub service_outcomes: Vec<ApplyServiceOutcome>,
@@ -445,7 +465,6 @@ impl ApplyReport {
             manifest: self.plan.manifest_display_path.display().to_string(),
             status,
             dry_run: self.dry_run,
-            prune: self.plan.prune,
             declined: self.declined,
             ok: !self.has_failure(),
             elevations: self
@@ -685,7 +704,6 @@ pub async fn apply_manifest_with_io_and_service_runtime(
             &rec,
             &state,
             pen_manifest,
-            opts.prune,
             &cumulative_connect_binds,
             cumulative_connect_count,
         )?;
@@ -721,7 +739,6 @@ pub async fn apply_manifest_with_io_and_service_runtime(
 
     let planned = PlannedManifest {
         manifest_display_path: canonical_manifest_path,
-        prune: opts.prune,
         services: services_plan,
         pens: plans_for_display,
     };
@@ -772,6 +789,7 @@ pub async fn apply_manifest_with_io_and_service_runtime(
         return Ok(ApplyReport {
             plan: planned,
             plan_text,
+            plan_printed: false,
             dry_run: true,
             declined: false,
             service_outcomes,
@@ -808,6 +826,7 @@ pub async fn apply_manifest_with_io_and_service_runtime(
         return Ok(ApplyReport {
             plan: planned,
             plan_text,
+            plan_printed: false,
             dry_run: false,
             declined: false,
             service_outcomes,
@@ -817,48 +836,73 @@ pub async fn apply_manifest_with_io_and_service_runtime(
 
     // --- Confirmation & Widened Elevation Gate ---
     let elevations = planned.all_elevations();
-    let is_tty = prompt_io.is_tty();
+    let has_elevations = !elevations.is_empty();
+    let removal_count = planned.removal_count();
+    let has_removals = removal_count > 0;
+    let has_service_changes = planned.services.as_ref().is_some_and(|s| s.changed);
+    let requires_confirmation = has_removals || has_service_changes;
+    let interactive = prompt_io.is_tty() && !opts.json;
     let mut plan_printed = false;
-    if !is_tty {
-        if !opts.yes {
+
+    if !interactive {
+        if has_elevations {
+            if !opts.yes || !opts.allow_unsafe {
+                let flags: Vec<String> = elevations
+                    .iter()
+                    .map(|e| format!("{}/{} ({})", e.pen_slug, e.resource, e.flag.as_str()))
+                    .collect();
+                bail!(
+                    "manifest introduces security-sensitive elevation(s): {}; pass both --yes and --allow-unsafe to apply non-interactively (use --dry-run to preview)",
+                    flags.join(", ")
+                );
+            }
+        } else if requires_confirmation && !opts.yes {
+            if has_removals {
+                bail!(
+                    "manifest plan removes {removal_count} item(s); non-interactive (or --json / piped-stdout) mode requires --yes to apply removals (use --dry-run to preview)"
+                );
+            }
             bail!(
-                "non-interactive mode requires --yes to apply changes (use --dry-run to preview)"
+                "non-interactive (or --json / piped-stdout) mode requires --yes to apply [services] changes (use --dry-run to preview)"
             );
         }
-        if !elevations.is_empty() && !opts.allow_unsafe {
-            let flags: Vec<String> = elevations
-                .iter()
-                .map(|e| format!("{}/{} ({})", e.pen_slug, e.resource, e.flag.as_str()))
-                .collect();
-            bail!(
-                "manifest introduces security-sensitive elevation(s): {}; pass both --yes and --allow-unsafe to apply non-interactively",
-                flags.join(", ")
-            );
-        }
-    } else if !elevations.is_empty() && !opts.allow_unsafe {
+    } else if has_elevations && !opts.allow_unsafe {
         prompt_io.print_plan(&plan_text)?;
         plan_printed = true;
-        let confirmed = prompt_io.prompt_confirm(
-            "Manifest introduces security-sensitive elevation(s) listed above. Apply anyway? [y/N] ",
-        )?;
+        let prompt = if has_removals {
+            format!(
+                "Manifest introduces security-sensitive elevation(s) and removes {removal_count} item(s) listed above. Apply anyway? [y/N] "
+            )
+        } else {
+            "Manifest introduces security-sensitive elevation(s) listed above. Apply anyway? [y/N] "
+                .to_owned()
+        };
+        let confirmed = prompt_io.prompt_confirm(&prompt)?;
         if !confirmed {
             return Ok(ApplyReport {
                 plan: planned,
                 plan_text,
+                plan_printed,
                 dry_run: false,
                 declined: true,
                 service_outcomes: Vec::new(),
                 outcomes: Vec::new(),
             });
         }
-    } else if !opts.yes {
+    } else if requires_confirmation && !opts.yes {
         prompt_io.print_plan(&plan_text)?;
         plan_printed = true;
-        let confirmed = prompt_io.prompt_confirm("Apply these changes? [y/N] ")?;
+        let prompt = if has_removals {
+            format!("Apply these changes and remove {removal_count} item(s)? [y/N] ")
+        } else {
+            "Apply these changes? [y/N] ".to_owned()
+        };
+        let confirmed = prompt_io.prompt_confirm(&prompt)?;
         if !confirmed {
             return Ok(ApplyReport {
                 plan: planned,
                 plan_text,
+                plan_printed,
                 dry_run: false,
                 declined: true,
                 service_outcomes: Vec::new(),
@@ -1049,6 +1093,7 @@ pub async fn apply_manifest_with_io_and_service_runtime(
     Ok(ApplyReport {
         plan: planned,
         plan_text,
+        plan_printed,
         dry_run: false,
         declined: false,
         service_outcomes,

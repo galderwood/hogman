@@ -146,16 +146,12 @@ async fn run_apply_toml(
     manifest_dir: &Path,
     filename: &str,
     toml_body: &str,
-    prune: bool,
     allow_unsafe: bool,
 ) -> CliOutput {
     let path = manifest_dir.join(filename);
     std::fs::write(&path, toml_body).expect("write test hogman.toml");
     let path_str = path.to_str().unwrap().to_owned();
     let mut args = vec!["--allow-insecure-http", "apply", &path_str, "--yes"];
-    if prune {
-        args.push("--prune");
-    }
     if allow_unsafe {
         args.push("--allow-unsafe");
     }
@@ -167,16 +163,12 @@ async fn run_apply_toml_json(
     manifest_dir: &Path,
     filename: &str,
     toml_body: &str,
-    prune: bool,
     allow_unsafe: bool,
 ) -> serde_json::Value {
     let path = manifest_dir.join(filename);
     std::fs::write(&path, toml_body).expect("write test hogman.toml");
     let path_str = path.to_str().unwrap().to_owned();
     let mut args = vec!["--allow-insecure-http", "--json", "apply", &path_str, "--yes"];
-    if prune {
-        args.push("--prune");
-    }
     if allow_unsafe {
         args.push("--allow-unsafe");
     }
@@ -1535,7 +1527,7 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
         "version = 1\n\n[pens.idlab.listeners.lb-id]\ntarget = \"{tcp_be_addr}\"\nallow = [\"@bob/lap\"]\nhttp_identity = true\n"
     );
     let out_no_unsafe =
-        run_apply_toml(&host_dir, tmp.path(), "lb-id.toml", &lb_id_toml, false, false).await;
+        run_apply_toml(&host_dir, tmp.path(), "lb-id.toml", &lb_id_toml, false).await;
     assert!(
         !out_no_unsafe.success() && out_no_unsafe.stderr.contains("allow-unsafe"),
         "loopback http_identity elevation must require --allow-unsafe non-interactively: {}",
@@ -1565,7 +1557,7 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
         "version = 1\n\n[pens.idlab.listeners.id-api]\ntarget = {:?}\nallow = [\"@bob/lap\"]\nhttp_identity = true\n",
         backend_sock.display().to_string()
     );
-    let _ = run_apply_toml_json(&host_dir, tmp.path(), "id-api.toml", &id_api_toml, false, false)
+    let _ = run_apply_toml_json(&host_dir, tmp.path(), "id-api.toml", &id_api_toml, false)
         .await;
 
     let id_list = cli(&host_dir)
@@ -2088,7 +2080,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
     let host_tickets_toml = format!(
         "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"@bob/worker\"]\n"
     );
-    let _ = run_apply_toml_json(&host_dir, work.path(), "host-tickets.toml", &host_tickets_toml, false, false).await;
+    let _ = run_apply_toml_json(&host_dir, work.path(), "host-tickets.toml", &host_tickets_toml, false).await;
     assert!(host_daemon.is_pen_hosting(&gid).await);
     let alpns = host_daemon.pen_endpoint_alpns(&gid).await.unwrap();
     assert!(alpns.contains(&ALPN_STREAM.to_vec()));
@@ -2120,7 +2112,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "version = 1\n\n[pens.perslab.listeners.eph-only]\ntarget = \"{be_addr}\"\nallow = [\"@bob/worker\"]\n"
     );
     let pers_collide =
-        run_apply_toml(&host_dir, work.path(), "host-eph-collide.toml", &collide_toml, false, false)
+        run_apply_toml(&host_dir, work.path(), "host-eph-collide.toml", &collide_toml, false)
             .await;
     assert!(
         !pers_collide.success() && pers_collide.stderr.contains("ephemeral"),
@@ -2144,7 +2136,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "version = 1\n\n[pens.perslab.connects.tickets-tcp]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = \"{tcp_dial_addr}\"\n\n[pens.perslab.connects.tickets-uds]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = {:?}\n",
         uds_dial_path.display().to_string()
     );
-    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-connects.toml", &bob_connects_toml, false, false).await;
+    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-connects.toml", &bob_connects_toml, false).await;
 
     // RT-5: Both bound TCP port and UDS path are dynamically registered in Bob's live DialGuard!
     assert!(bob_daemon.dial_guard().is_forbidden_loopback_port(tcp_dial_addr.port()));
@@ -2211,7 +2203,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\n",
         carol_pk.to_hex()
     );
-    let _ = run_apply_toml_json(&host_dir, work.path(), "host-carol-only.toml", &host_carol_only_toml, false, false).await;
+    let _ = run_apply_toml_json(&host_dir, work.path(), "host-carol-only.toml", &host_carol_only_toml, false).await;
 
     assert_stream_closes_within(
         &mut held_stream,
@@ -2248,7 +2240,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "version = 1\n\n[pens.perslab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\n",
         bob_pk.to_hex()
     );
-    let _ = run_apply_toml_json(&host_dir, work.path(), "host-bob-readd.toml", &host_bob_hex_toml, false, false).await;
+    let _ = run_apply_toml_json(&host_dir, work.path(), "host-bob-readd.toml", &host_bob_hex_toml, false).await;
     assert_echo(UnixStream::connect(&uds_dial_path).await.unwrap(), b"RECOVERED!").await;
 
     // 7. Stop & restart Host's persistent listener -> Bob's persisted TCP & UDS connects stay bound
@@ -2258,7 +2250,6 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         work.path(),
         "host-empty.toml",
         "version = 1\n\n[pens.perslab]\n",
-        true,
         false,
     )
     .await;
@@ -2270,7 +2261,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "removing last persistent stream with 0 shares must stop HostdServer"
     );
 
-    let _ = run_apply_toml_json(&host_dir, work.path(), "host-bob-readd.toml", &host_bob_hex_toml, false, false).await;
+    let _ = run_apply_toml_json(&host_dir, work.path(), "host-bob-readd.toml", &host_bob_hex_toml, false).await;
     assert!(host_daemon.is_pen_hosting(&gid).await);
     assert_echo(TcpStream::connect(tcp_dial_addr).await.unwrap(), b"AFTER-DROP").await;
 
@@ -2364,10 +2355,11 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
 
     let carol_dial_addr = pick_free_persistent_tcp_port();
     let bob_carol_toml = format!(
-        "version = 1\n\n[pens.perslab.connects.carol-svc]\nservice = \"carol-svc\"\npeer = \"{}\"\nbind = \"{carol_dial_addr}\"\n",
+        "version = 1\n\n[pens.perslab.connects.tickets-tcp]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = \"{tcp_dial_addr}\"\n\n[pens.perslab.connects.tickets-uds]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = {:?}\n\n[pens.perslab.connects.carol-svc]\nservice = \"carol-svc\"\npeer = \"{}\"\nbind = \"{carol_dial_addr}\"\n",
+        uds_dial_path.display().to_string(),
         carol_pk.to_hex()
     );
-    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-carol-connect.toml", &bob_carol_toml, false, false).await;
+    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-carol-connect.toml", &bob_carol_toml, false).await;
 
     let kick_out = cli(&host_dir)
         .run(&["--allow-insecure-http", "kick", "carol", "--pen", "perslab", "--yes"])
@@ -2394,11 +2386,11 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
         "kicking host peer must transition persistent connect to denied (peer_revoked)"
     );
 
-    // Verify `hogman apply --prune` removes `tickets-uds` cleanly and updates daemon + connects.json!
+    // Verify `hogman apply` prunes `tickets-uds` by default and updates daemon + connects.json!
     let bob_pruned_toml = format!(
         "version = 1\n\n[pens.perslab.connects.tickets-tcp]\nservice = \"tickets\"\npeer = \"@alice/srv\"\nbind = \"{tcp_dial_addr}\"\n"
     );
-    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-prune-uds.toml", &bob_pruned_toml, true, false).await;
+    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-prune-uds.toml", &bob_pruned_toml, false).await;
     assert!(!uds_dial_path.exists(), "removed UDS connect must unlink socket cleanly");
     assert!(
         !bob_daemon.dial_guard().is_forbidden_unix_path(&uds_dial_path),
@@ -2466,7 +2458,7 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
         bob_pk1.to_hex(),
         bob_pk1.to_hex(),
     );
-    let _ = run_apply_toml_json(&host_dir, work.path(), "host-penone.toml", &host_penone_toml, false, true).await;
+    let _ = run_apply_toml_json(&host_dir, work.path(), "host-penone.toml", &host_penone_toml, true).await;
     sync_pens(&[&bob_dir], "penone").await;
 
     let missing_uds_path = work.child("nonexistent-tmpfs-dir").join("broken.sock");
@@ -2552,7 +2544,7 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
         "version = 1\n\n[pens.pentwo.connects.echo-svc]\nservice = \"echo-svc\"\npeer = \"{}\"\nbind = \"{healthy_tcp_addr}\"\n",
         host_pk2.to_hex()
     );
-    let dup_cli = run_apply_toml(&bob_dir, work.path(), "bob-pentwo-dup.toml", &dup_pentwo_toml, false, false).await;
+    let dup_cli = run_apply_toml(&bob_dir, work.path(), "bob-pentwo-dup.toml", &dup_pentwo_toml, false).await;
     assert!(
         !dup_cli.success() && dup_cli.stderr.contains("already claimed"),
         "cross-pen duplicate bind target must fail closed in hogman apply: {}",
@@ -2642,7 +2634,7 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
         bob_pk.to_hex()
     );
     let pub_a =
-        run_apply_toml_json(&host_a_dir, work.path(), "host-a.toml", &host_a_toml, false, true)
+        run_apply_toml_json(&host_a_dir, work.path(), "host-a.toml", &host_a_toml, true)
             .await;
     assert_eq!(pub_a["pens"][0]["published_seq"], 1);
 
@@ -2693,7 +2685,7 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
     let bob_decl_toml = format!(
         "version = 1\n\n[pens.disclab.connects.tickets]\nservice = \"tickets\"\npeer = \"@alice/srv-a\"\nbind = \"{dial_port_1}\"\n"
     );
-    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-decl-connect.toml", &bob_decl_toml, false, false).await;
+    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-decl-connect.toml", &bob_decl_toml, false).await;
 
     let connects_file =
         LocalConnectsFile::load_from_file(&default_connects_file_path(&bob_dir, &gid)).unwrap();
@@ -2750,7 +2742,6 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
         work.path(),
         "host-a-empty.toml",
         "version = 1\n\n[pens.disclab]\n",
-        true,
         false,
     )
     .await;
@@ -2758,7 +2749,7 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
         "version = 1\n\n[pens.disclab.listeners.tickets]\ntarget = \"{be_addr}\"\nallow = [\"{}\"]\n",
         bob_pk.to_hex()
     );
-    let _ = run_apply_toml_json(&host_b_dir, work.path(), "host-b.toml", &host_b_toml, false, false).await;
+    let _ = run_apply_toml_json(&host_b_dir, work.path(), "host-b.toml", &host_b_toml, false).await;
     sync_pens(&[&bob_dir], "disclab").await;
 
     let hijack = cli(&bob_dir)
@@ -2794,7 +2785,7 @@ async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_dis
     let bob_disambig_toml = format!(
         "version = 1\n\n[pens.disclab.connects.tickets-b]\nservice = \"tickets\"\npeer = \"@dave/srv-b\"\nbind = \"{dial_port_2}\"\n"
     );
-    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-disambig.toml", &bob_disambig_toml, false, false).await;
+    let _ = run_apply_toml_json(&bob_dir, work.path(), "bob-disambig.toml", &bob_disambig_toml, false).await;
     let connects_file_2 =
         LocalConnectsFile::load_from_file(&default_connects_file_path(&bob_dir, &gid)).unwrap();
     let tickets_b = connects_file_2

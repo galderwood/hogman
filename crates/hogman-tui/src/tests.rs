@@ -7270,9 +7270,10 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
     assert!(
         state.toast.as_ref().is_some_and(|(_, m, _)| {
             m.contains("hogman listen remove tickets --pen homepen")
-                && m.contains("hogman apply --prune")
+                && m.contains("hogman apply")
+                && !m.contains("--prune")
         }),
-        "x on [STR] must point user to hogman.toml + hogman apply --prune: {:?}",
+        "x on [STR] must point user to hogman.toml + hogman apply: {:?}",
         state.toast
     );
 }

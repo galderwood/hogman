@@ -1,5 +1,5 @@
-//! Comprehensive unit & integration tests for declarative `hogman.toml` (`hogman apply` /
-//! `hogman export`), `ValidatePenConfig` / `ReloadPenConfig`,
+//! Comprehensive unit & integration tests for declarative `hogman.toml` (`hogman apply`),
+//! `ValidatePenConfig` / `ReloadPenConfig`,
 //! widened elevation gates (`#6204` Q2), `seq+2` rollback,
 //! multi-pen stop-and-report, Windows Phase 0 fail-closed rules, and `#5608` `sk_owner` isolation.
 
@@ -12,7 +12,9 @@ use hogman_dag::{
     PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
     derive_pen_transport_key, encrypt_directory, sign_device_pop, wrap_gmk,
 };
-use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile};
+#[cfg(unix)]
+use hogman_hostd::config::{LocalAllowedPeers, LocalStreamSpec};
+use hogman_hostd::config::LocalStreamsFile;
 use url::Url;
 
 use crate::cli::{Cli, Commands};
@@ -32,7 +34,6 @@ use crate::state::{
 use super::apply::{
     ApplyOptions, ApplyPenStatus, ApplyPromptIo, apply_manifest_with_io,
 };
-use super::export::{ExportOptions, export_manifest};
 use super::schema::{
     ABSOLUTE_PATH_ERROR_MSG, UTF16_BOM_ERROR_MSG, parse_manifest_bytes,
     sniff_and_decode_manifest_utf8, validate_manifest_absolute_path,
@@ -102,6 +103,7 @@ struct ManifestTestPen {
     local_dev_pk: Ed25519PublicKey,
     peer_alice_pk: Ed25519PublicKey,
     peer_bob_pk: Ed25519PublicKey,
+    #[allow(dead_code)]
     revoked_pk: Ed25519PublicKey,
 }
 
@@ -868,51 +870,12 @@ bind = "127.0.0.1:15432"
         rep1.outcomes[0].message
     );
 
-    // 3. Export -> apply --dry-run round-trip yields ZERO diffs AND always prints `direct_only` on listeners!
-    let exported_path = fx.root.join("exported.toml");
-    let exp = export_manifest(
-        &fx.state_dir,
-        &ExportOptions {
-            pen: None,
-            out_file: Some(exported_path.clone()),
-        },
-    )
-    .expect("export must succeed");
-    assert!(exp.warnings.is_empty());
-    assert!(!exp.toml.starts_with('\u{FEFF}'), "export must be BOM-free UTF-8");
-    assert!(exp.toml.contains("direct_only = true"));
-    assert!(exp.toml.contains("allow = \"all\""));
-    assert!(exp.toml.contains("proto = \"tcp_udp\""));
-    assert!(exp.toml.contains("@alice/laptop"));
-    assert!(exp.toml.contains("@bob/workstation"));
-    assert!(exp.toml.contains("[pens.homelab.connects.ci-db]"));
-    #[cfg(unix)]
-    {
-        // Normal user permissions matching the active process umask (NOT forced 0600)!
-        use std::os::unix::fs::PermissionsExt;
-        let ref_file = fx.root.join("umask-ref.txt");
-        std::fs::write(&ref_file, b"ref").unwrap();
-        let expected_umask_mode = std::fs::symlink_metadata(&ref_file)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        let mode = std::fs::symlink_metadata(&exported_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, expected_umask_mode,
-            "hogman export -o must respect normal process umask permissions (not forced 0600)"
-        );
-    }
-
+    // 3. Re-applying the same manifest in dry-run yields ZERO diffs (idempotent).
     let rt_dry = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(exported_path.clone()),
+            file: Some(manifest_path.clone()),
             dry_run: true,
             allow_insecure_http: true,
             ..Default::default()
@@ -920,10 +883,10 @@ bind = "127.0.0.1:15432"
         &mut io,
     )
     .await
-    .expect("round-trip dry-run must succeed");
+    .expect("idempotent dry-run must succeed");
     assert!(
         !rt_dry.plan.has_any_change(),
-        "export -> apply --dry-run MUST have zero diffs, got:\n{}",
+        "re-applying unchanged manifest MUST have zero diffs, got:\n{}",
         rt_dry.plan_text
     );
 
@@ -1010,26 +973,6 @@ target = "http://127.0.0.1:8096"
     assert_eq!(shares_after_prune.shares.len(), 1);
     assert_eq!(shares_after_prune.shares[0].slug, "jellyfin");
 
-    // Verify symlink destination rejected on `export -o`!
-    #[cfg(unix)]
-    {
-        let victim = fx.root.join("victim.txt");
-        std::fs::write(&victim, "keep-me").unwrap();
-        let sym = fx.root.join("out-link.toml");
-        std::os::unix::fs::symlink(&victim, &sym).unwrap();
-        assert!(
-            export_manifest(
-                &fx.state_dir,
-                &ExportOptions {
-                    pen: None,
-                    out_file: Some(sym),
-                },
-            )
-            .is_err(),
-            "export -o MUST refuse overwriting a symlink"
-        );
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
-    }
     let _ = local_pk;
 }
 
@@ -1326,61 +1269,6 @@ target = "http://127.0.0.1:8082"
     assert_eq!(rep_all_fail_first.outcomes[2].status, ApplyPenStatus::Skipped);
 }
 
-#[tokio::test]
-async fn export_d56_handles_ambiguous_and_revoked_peers() {
-    let mut fx = ManifestFixture::start().await;
-    let pen = fx.add_pen("homelab", true).await;
-    let gid = pen.group_id;
-    let alice_pk = pen.peer_alice_pk;
-    let revoked_pk = pen.revoked_pk;
-
-    // Ambiguous `@alice/laptop` (bob renamed to duplicate alice/laptop) -> falls back to 64-hex!
-    // Revoked peer -> falls back to 64-hex + emits sanitized stderr warning!
-    let streams_path = default_streams_file_path(&fx.state_dir, &gid);
-    let streams_file = LocalStreamsFile::new(vec![LocalStreamSpec::tcp(
-        "rpc",
-        "127.0.0.1:18080".parse().unwrap(),
-        LocalAllowedPeers::Explicit(vec![alice_pk.to_hex(), revoked_pk.to_hex()]),
-    )]);
-    streams_file.save_to_file(&streams_path).unwrap();
-
-    // Inject duplicate `@alice/laptop` on bob's profile in ClientStore directory to create ambiguity.
-    {
-        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let mut rec = store.get_pen(&gid).unwrap().clone();
-        let bob_pk = fx.pens["homelab"].peer_bob_pk;
-        rec.directory.as_mut().unwrap().members.insert(
-            bob_pk,
-            MemberProfile {
-                handle: "alice".to_owned(),
-                device_name: "laptop".to_owned(),
-                member_id: None,
-            },
-        );
-        store.upsert_pen(rec).unwrap();
-    }
-
-    let exp = export_manifest(&fx.state_dir, &ExportOptions::default()).unwrap();
-    let exported_peers = match &exp.manifest.pens["homelab"].listeners["rpc"].allow {
-        super::schema::AllowManifestValue::Explicit(peers) => peers,
-        other => panic!("expected explicit allow list, got {other:?}"),
-    };
-    assert!(
-        exported_peers.contains(&alice_pk.to_hex()),
-        "ambiguous @alice/laptop MUST fall back to exact 64-hex peer_id, got: {exported_peers:?}"
-    );
-    assert!(
-        exported_peers.contains(&revoked_pk.to_hex()),
-        "revoked peer MUST export as exact 64-hex peer_id"
-    );
-    assert_eq!(exp.warnings.len(), 1);
-    assert!(
-        exp.warnings[0].contains(&revoked_pk.to_hex()[..12]),
-        "warning should include 12-hex prefix of revoked peer: {:?}",
-        exp.warnings
-    );
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn live_daemon_validate_pen_config_blocks_ephemeral_and_rt5_collisions_and_reloads_atomically()
@@ -1622,20 +1510,15 @@ fn cli_parses_apply_and_export_within_visible_flag_budget() {
         other => panic!("expected Apply, got {other:?}"),
     }
 
-    match Cli::try_parse_from(["hogman", "export", "--pen", "homelab", "-o", "out.toml"])
-        .unwrap()
-        .command
-    {
-        Commands::Export(e) => {
-            assert_eq!(e.pen.as_deref(), Some("homelab"));
-            assert_eq!(e.out, Some(PathBuf::from("out.toml")));
-        }
-        other => panic!("expected Export, got {other:?}"),
-    }
+    // `hogman export` was removed in D-133 Option A.
+    assert!(
+        Cli::try_parse_from(["hogman", "export", "--pen", "homelab", "-o", "out.toml"]).is_err(),
+        "removed `hogman export` must be rejected"
+    );
 }
 
 #[test]
-fn manifest_apply_and_export_source_audit_zero_owner_key_vault_or_sk_owner_access() {
+fn manifest_apply_source_audit_zero_owner_key_vault_or_sk_owner_access() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     if !manifest_dir.is_dir() {
         eprintln!("skipping source audit: relocated test binary without checkout");
@@ -1645,7 +1528,6 @@ fn manifest_apply_and_export_source_audit_zero_owner_key_vault_or_sk_owner_acces
         manifest_dir.join("src/manifest/mod.rs"),
         manifest_dir.join("src/manifest/schema.rs"),
         manifest_dir.join("src/manifest/validate.rs"),
-        manifest_dir.join("src/manifest/export.rs"),
         manifest_dir.join("src/manifest/apply.rs"),
         manifest_dir.join("src/cli/manifest.rs"),
     ];
@@ -1727,7 +1609,7 @@ target = "http://127.0.0.1:8080"
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(initial_path),
+            file: Some(initial_path.clone()),
             yes: true,
             allow_insecure_http: true,
             ..Default::default()
@@ -1751,13 +1633,11 @@ target = "http://127.0.0.1:8080"
             .unwrap();
     assert_eq!(shares_disk.shares.len(), 2);
 
-    let exported = export_manifest(&fx.state_dir, &ExportOptions::default()).unwrap();
-    let exported_file = fx.write_manifest("exported_fwd.toml", &exported.toml);
     let rt_dry = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(exported_file),
+            file: Some(initial_path.clone()),
             dry_run: true,
             allow_insecure_http: true,
             ..Default::default()
@@ -1768,7 +1648,7 @@ target = "http://127.0.0.1:8080"
     .unwrap();
     assert!(
         !rt_dry.plan.has_any_change(),
-        "export -> apply --dry-run must be zero-diff:\n{}",
+        "re-applying slim web shares in dry-run must be zero-diff:\n{}",
         rt_dry.plan_text
     );
 
@@ -2481,21 +2361,25 @@ async fn export_share_and_apply_seamlessly_upgrade_lossless_v1_shares_and_stream
     )
     .unwrap();
 
-    // 1. `hogman export` seamlessly reads lossless v1 shares.json & streams.json.
-    let exported = export_manifest(&fx.state_dir, &ExportOptions::default())
-        .expect("hogman export must seamlessly upgrade lossless v1 files");
-    assert!(exported.toml.contains(&pin), "tls_pin must survive v1 export:\n{}", exported.toml);
-    assert!(
-        exported.toml.contains("direct_only = false"),
-        "allow_relay = true must export as direct_only = false:\n{}",
-        exported.toml
-    );
-    assert!(exported.toml.contains("[pens.homelab.shares.app]"));
-    assert!(exported.toml.contains("[pens.homelab.shares.docs]"));
-    assert!(exported.toml.contains("[pens.homelab.listeners.ollama]"));
+    // 1. `hogman apply` using equivalent v1 manifest persists v2 on disk for both files!
+    let equivalent_toml = format!(
+        r#"version = 1
 
-    // 2. `hogman apply` using the exported manifest persists v2 on disk for both files!
-    let exported_file = fx.write_manifest("exported_from_v1.toml", &exported.toml);
+[pens.homelab.shares.app]
+target = "https://127.0.0.1:8443"
+tls_pin = "{pin}"
+direct_only = true
+
+[pens.homelab.shares.docs]
+path = {folder_json}
+
+[pens.homelab.listeners.ollama]
+target = "127.0.0.1:11434"
+allow = ["{peer_bob_hex}"]
+direct_only = false
+"#
+    );
+    let exported_file = fx.write_manifest("equivalent_from_v1.toml", &equivalent_toml);
     let mut io = MockPromptIo::non_tty();
     let dry = apply_manifest_with_io(
         &fx.state_dir,
@@ -3092,7 +2976,6 @@ cwd = "{home}/work"
 async fn d129_apply_reconciles_services_before_pens_omits_when_absent_and_exports_roundtrip() {
     use std::sync::Arc;
     use super::apply::{ApplyServiceStatus, apply_manifest_with_io_and_service_runtime};
-    use super::export::export_manifest_with_home;
     use crate::service::{ServiceEnv, ServicePlatform, load_services_ledger_optional};
 
     let mut fx = ManifestFixture::start().await;
@@ -3228,31 +3111,16 @@ target = "http://127.0.0.1:18080"
         "omitted [services] must preserve existing services.json entries"
     );
 
-    // 3. Full-host `hogman export` includes `[services]` with `{state_dir}` and `{home}` shortened
-    //    and round-trips to an unchanged apply; single-pen `export --pen homelab` sets `services = None`!
-    let full_exp = export_manifest_with_home(
-        &fx.state_dir,
-        &ExportOptions::default(),
-        Some(&home_dir),
-    )
-    .expect("full-host export");
-    let exp_svcs = full_exp
-        .manifest
-        .services
-        .as_ref()
-        .expect("full-host export must include [services]");
-    assert_eq!(
-        exp_svcs["addon-bridge"].exec,
-        vec![
-            "{home}/.local/bin/addon-bridge".to_owned(),
-            "--state".to_owned(),
-            "{state_dir}/api/api.sock".to_owned(),
-        ]
-    );
-    assert_eq!(exp_svcs["addon-bridge"].cwd.as_deref(), Some("{home}/work"));
+    // 3. Re-applying a manifest with identical `[services]` is a no-op!
+    let rt_path = fx.write_manifest(
+        "roundtrip.toml",
+        r#"version = 1
 
-    // Round-trip exported TOML back into `hogman apply` -> zero changes!
-    let rt_path = fx.write_manifest("roundtrip.toml", &full_exp.toml);
+[services.addon-bridge]
+exec = ["{home}/.local/bin/addon-bridge", "--state", "{state_dir}/api/api.sock"]
+cwd = "{home}/work"
+"#,
+    );
     let rt_runner = RecordingServiceRunner::ok();
     let rt_rep = apply_manifest_with_io_and_service_runtime(
         &fx.state_dir,
@@ -3268,25 +3136,9 @@ target = "http://127.0.0.1:18080"
         &rt_runner,
     )
     .await
-    .expect("exported manifest must round-trip cleanly");
+    .expect("re-applying unchanged services manifest must succeed");
     assert!(!rt_rep.plan.has_any_change());
     assert!(rt_runner.calls().is_empty());
-
-    // Single-pen export MUST set `services = None`!
-    let pen_exp = export_manifest_with_home(
-        &fx.state_dir,
-        &ExportOptions {
-            pen: Some("homelab".to_owned()),
-            out_file: None,
-        },
-        Some(&home_dir),
-    )
-    .expect("single-pen export");
-    assert!(
-        pen_exp.manifest.services.is_none(),
-        "single-pen export --pen MUST omit [services]"
-    );
-    assert!(!pen_exp.toml.contains("[services"));
 
     // 4. If a service install fails, pens MUST be skipped rather than reloaded against a broken addon!
     let fail_manifest = fx.write_manifest(
@@ -3454,7 +3306,6 @@ fn d129_schema_services_literal_brace_escaping_single_pass_and_fail_closed() {
 #[tokio::test]
 async fn d129_literal_braces_export_apply_roundtrip_and_yes_stderr_plan_prints_unescaped_argv() {
     use super::apply::{ApplyServiceStatus, apply_manifest_with_io_and_service_runtime};
-    use super::export::{ExportOptions, export_manifest_with_home};
     use crate::service::{ServiceEnv, ServicePlatform, load_services_ledger_optional};
 
     let root = unique_tmp_dir("hm-d129-braces-rt");
@@ -3541,39 +3392,14 @@ exec = [
         ]
     );
 
-    // 2. `hogman export` re-escapes `{handle}` -> `{{handle}}`, `{home}` -> `{{home}}`, and
-    //    shortens `exec[0]` to `{home}/.local/bin/penhq`.
-    let exported = export_manifest_with_home(
-        &state_dir,
-        &ExportOptions {
-            pen: None,
-            out_file: None,
-        },
-        Some(&home_dir),
-    )
-    .expect("export services with literal braces");
-    let exp_exec = &exported.manifest.services.as_ref().unwrap()["penhq"].exec;
-    assert_eq!(
-        exp_exec,
-        &vec![
-            "{home}/.local/bin/penhq".to_owned(),
-            "--wake-hook-cmd".to_owned(),
-            "notify {{handle}} from {{home}}".to_owned(),
-            "--jq".to_owned(),
-            ".[] | {{name: .name}}".to_owned(),
-        ]
-    );
-
-    // 3. Re-applying exported TOML round-trips losslessly with ZERO changes!
-    let roundtrip_path = root.join("exported.toml");
-    std::fs::write(&roundtrip_path, &exported.toml).unwrap();
+    // 2. Re-applying the manifest with escaped braces is a no-op with ZERO changes!
     let runner2 = RecordingServiceRunner::ok();
     let mut io2 = MockPromptIo::non_tty();
     let rep2 = apply_manifest_with_io_and_service_runtime(
         &state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(roundtrip_path),
+            file: Some(root.join("hogman.toml")),
             yes: true,
             ..Default::default()
         },
@@ -3582,7 +3408,7 @@ exec = [
         &runner2,
     )
     .await
-    .expect("exported manifest with literal braces must round-trip losslessly");
+    .expect("re-applying manifest with literal braces must be idempotent");
     assert!(!rep2.plan.has_any_change());
     assert!(runner2.calls().is_empty());
 
@@ -3728,7 +3554,6 @@ async fn d130_manifest_peer_identity_key_apply_export_roundtrip_and_validation_m
     use std::os::unix::fs::PermissionsExt;
 
     use super::apply::apply_manifest_with_io_and_service_runtime;
-    use super::export::export_manifest_with_home;
     use crate::service::{ServiceEnv, ServicePlatform};
 
     let mut fx = ManifestFixture::start().await;
@@ -3819,33 +3644,13 @@ direct_only = false
     assert_eq!(saved.streams[0].allowed_peers, LocalAllowedPeers::All);
     assert!(!saved.streams[0].direct_only);
 
-    // 2. `hogman export` emits `{home}/...` for BOTH `target` and `peer_identity_key`!
-    let exported = export_manifest_with_home(
-        &fx.state_dir,
-        &ExportOptions {
-            pen: Some("my-pen".to_owned()),
-            out_file: None,
-        },
-        Some(&home_dir),
-    )
-    .expect("export listener with peer_identity_key");
-    let exp_listener = &exported.manifest.pens["my-pen"].listeners["home-server"];
-    assert_eq!(exp_listener.target, "{home}/.hogman-ssh/run/hogman-ssh.sock");
-    assert_eq!(
-        exp_listener.peer_identity_key.as_deref(),
-        Some("{home}/.hogman-ssh/run/peer_identity.key")
-    );
-    assert_eq!(exp_listener.allow, super::schema::AllowManifestValue::All);
-
-    // 3. Re-applying exported TOML produces ZERO changes (lossless round-trip)!
-    let exported_path = fx.root.join("exported.toml");
-    std::fs::write(&exported_path, &exported.toml).unwrap();
+    // 2. Re-applying the manifest produces ZERO changes (idempotent)!
     let mut io2 = MockPromptIo::non_tty();
     let rep2 = apply_manifest_with_io_and_service_runtime(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(exported_path),
+            file: Some(fx.root.join("hogman.toml")),
             yes: true,
             offline: true,
             allow_insecure_http: true,
@@ -3856,7 +3661,7 @@ direct_only = false
         &runner,
     )
     .await
-    .expect("exported peer_identity_key manifest must round-trip losslessly");
+    .expect("re-applying peer_identity_key manifest must be idempotent");
     assert!(!rep2.plan.has_any_change());
 
     // 4. Negative manifest matrix: TCP target, UDP proto, http_identity=true, {state_dir},
@@ -3965,7 +3770,6 @@ allow = "all"
 async fn d131_browser_exit_manifest_validation_apply_plan_toggle_export_roundtrip() {
     use hogman_dag::{HostShareEntry, HostShareKind, StreamProto};
 
-    use super::export::export_manifest_with_home;
     use super::validate::{PlanDiffOp, format_apply_plan};
     use crate::daemon::{LocalConnectsFile, default_connects_file_path};
 
@@ -4087,18 +3891,13 @@ bind = "127.0.0.1:1081"
             .browser_exit
     );
 
-    // 2. `hogman export` emits `browser_exit = true` ONLY for the exit connect and round-trips losslessly.
-    let exp = export_manifest_with_home(&fx.state_dir, &ExportOptions::default(), Some(&fx.root))
-        .expect("export succeeds");
-    assert_eq!(exp.toml.matches("browser_exit = true").count(), 1);
-    assert!(!exp.toml.contains("browser_exit = false"));
-    let rt_path = fx.write_manifest("rt.toml", &exp.toml);
+    // 2. Re-applying the same manifest is idempotent (zero diffs).
     let mut io_rt = MockPromptIo::non_tty();
     let rep_rt = apply_manifest_with_io(
         &fx.state_dir,
         &keychain,
         &ApplyOptions {
-            file: Some(rt_path),
+            file: Some(fx.root.join("m1.toml")),
             yes: true,
             offline: true,
             allow_insecure_http: true,
@@ -4107,7 +3906,7 @@ bind = "127.0.0.1:1081"
         &mut io_rt,
     )
     .await
-    .expect("round-trip apply succeeds");
+    .expect("re-applying browser_exit manifest succeeds");
     assert!(!rep_rt.plan.has_any_change());
 
     // 3. Toggling browser_exit true -> false MUST be detected as connects_changed = true (Update).

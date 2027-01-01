@@ -11,7 +11,9 @@ use anyhow::bail;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::browser_setup::BrowserSetupEnv;
+use crate::browser_setup::{
+    BrowserSetupEnv, BrowserSetupInstallOutcome, BrowserSetupInstallRequest, install_browser_setup,
+};
 use crate::daemon::{
     DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_ipc_socket_path,
     is_daemon_lock_held,
@@ -25,7 +27,9 @@ use crate::native_host::{
     AllowedOrigins, chrome_native_manifest_json, firefox_native_manifest_json,
     run_native_host_loop, verify_browser_caller_origin,
 };
-use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
+use crate::service::{
+    CommandRunner, ServiceEnv, ServiceKind, SystemCommandRunner, service_status,
+};
 
 use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
 use super::terminal::sanitize_cli_display;
@@ -313,12 +317,32 @@ pub(crate) fn run_doctor_reset_state_with_io<IO: ApprovePromptIo>(
     Ok(())
 }
 
+/// Runs browser Native Messaging repair for `hogman doctor --fix` without ever touching
+/// `OwnerKeyVault` or `sk_owner`.
+pub(crate) fn run_doctor_fix_browser_setup(
+    browser_env: &BrowserSetupEnv,
+    runner: &dyn CommandRunner,
+    binary_path: &Path,
+) -> anyhow::Result<BrowserSetupInstallOutcome> {
+    install_browser_setup(
+        browser_env,
+        runner,
+        &BrowserSetupInstallRequest {
+            binary_path: binary_path.to_path_buf(),
+            register_all: false,
+            allowed_origins: AllowedOrigins::official(),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_doctor_cmd(
     ctx: &CliContext,
     default_sock: PathBuf,
     relays: Vec<Url>,
     proxy: Option<Url>,
     socket: Option<PathBuf>,
+    fix: bool,
     reset_state: bool,
 ) -> anyhow::Result<()> {
     if reset_state && ctx.json {
@@ -330,9 +354,52 @@ pub(super) async fn run_doctor_cmd(
             Some(ServiceEnv::from_system(ctx.state_dir.clone())),
             Some(BrowserSetupEnv::from_system(ctx.state_dir.clone())),
         )
+    } else if fix {
+        (
+            None,
+            Some(BrowserSetupEnv::from_system(ctx.state_dir.clone())),
+        )
     } else {
         (None, None)
     };
+
+    if fix && let Some(ref b_env) = browser_setup_env {
+        let runner = SystemCommandRunner::new();
+        let binary_path = std::env::current_exe().map_err(|err| {
+            anyhow::anyhow!("cannot determine current hogman executable path for --fix: {err}")
+        })?;
+        match run_doctor_fix_browser_setup(b_env, &runner, &binary_path) {
+            Ok(outcome) => {
+                if !ctx.json {
+                    println!(
+                        "Repaired browser Native Messaging launcher: {}",
+                        sanitize_cli_display(&outcome.launcher_path)
+                    );
+                    if outcome.registered.is_empty() {
+                        println!(
+                            "  No supported browser profiles were detected (open Chrome/Firefox once and re-run `hogman doctor --fix`)."
+                        );
+                    } else {
+                        for entry in &outcome.registered {
+                            println!(
+                                "  Registered {}: {}",
+                                sanitize_cli_display(&entry.display_name),
+                                sanitize_cli_display(&entry.manifest_path)
+                            );
+                        }
+                    }
+                    println!();
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: browser Native Messaging repair failed: {}",
+                    sanitize_cli_display(&err.to_string())
+                );
+            }
+        }
+    }
+
     let report = run_doctor(&DoctorConfig {
         relay_urls: relays,
         proxy_url: proxy,
@@ -806,5 +873,72 @@ mod daemon_startup_msg_tests {
                 "non-Unix/Windows daemon startup message must report state_dir: {msg}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_repairs_browser_setup_in_tempdir_without_touching_owner_keys() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::browser_setup::{BrowserPlatform, BrowserSetupEnv, inspect_browser_setup};
+        use crate::service::{CmdOutput, CommandRunner};
+
+        struct NoopRunner;
+        impl CommandRunner for NoopRunner {
+            fn run(&self, _program: &str, _args: &[String]) -> std::io::Result<CmdOutput> {
+                Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("hm-doc-fix-{}", hex::encode(rnd)));
+        let home_dir = tmp.join("home");
+        let state_dir = tmp.join("state");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fake_bin = tmp.join("hogman");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Create a detected Chrome NativeMessagingHosts parent directory inside tempdir home.
+        let chrome_parent = home_dir.join("Library/Application Support/Google/Chrome");
+        std::fs::create_dir_all(&chrome_parent).unwrap();
+
+        let browser_env = BrowserSetupEnv {
+            platform: BrowserPlatform::MacOs,
+            home_dir: Some(home_dir),
+            xdg_config_home: None,
+            local_app_data: None,
+            app_data: None,
+            state_dir: state_dir.clone(),
+        };
+        let outcome =
+            run_doctor_fix_browser_setup(&browser_env, &NoopRunner, &fake_bin).expect("doctor --fix");
+        assert!(
+            !outcome.launcher_path.is_empty(),
+            "doctor --fix must install Native Messaging launcher"
+        );
+        let inspected =
+            inspect_browser_setup(&browser_env, &NoopRunner).expect("inspect after fix");
+        assert!(inspected.launcher_present);
+        assert!(
+            inspected.browsers.iter().any(|b| b.registered),
+            "doctor --fix must register detected browser manifest"
+        );
+        assert!(
+            !state_dir.join("keys").exists(),
+            "doctor --fix must never create or access owner key files"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

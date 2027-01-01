@@ -180,7 +180,7 @@ fn resolve_recovery_devices(
                 }
                 if state.revoked_pubkeys().contains(pk) {
                     bail!(
-                        "cannot --keep-device {}: device is already permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`",
+                        "cannot --keep-device {}: device is already permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman inbox approve`",
                         pk.to_hex()
                     );
                 }

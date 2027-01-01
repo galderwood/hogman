@@ -339,7 +339,7 @@ fn format_sync_outcome(out: &SyncPenOutcome, verbose: bool, use_color: bool) -> 
             ));
         } else {
             rendered.push_str(&format!(
-                "{} Pen '{safe_slug}' frozen by verified Layer-0 equivocation at seq {} (GMK wiped pending `hogman recover`).\n",
+                "{} Pen '{safe_slug}' frozen by verified Layer-0 equivocation at seq {} (GMK wiped pending `hogman pen recover`).\n",
                 style::error("!", use_color),
                 out.head_seq,
             ));
@@ -429,7 +429,7 @@ fn format_sync_outcome(out: &SyncPenOutcome, verbose: bool, use_color: bool) -> 
         if out.self_revokes_since_gmk_rotation > 0 {
             let prefix = format!("  {} ", style::warn("Notice:", use_color));
             let body = format!(
-                "{} device(s) left via self-revocation since the last GMK rotation (pen '{safe_slug}', gmk_epoch={}). Live access is revoked; directory metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {safe_slug} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
+                "{} device(s) left via self-revocation since the last GMK rotation (pen '{safe_slug}', gmk_epoch={}). Live access is revoked; directory metadata key clears at the next kick of a remaining device, or immediately via `hogman pen recover --pen {safe_slug} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
                 out.self_revokes_since_gmk_rotation, out.gmk_epoch,
             );
             rendered.push_str(&format!(

@@ -13,7 +13,7 @@ use hogman_dag::{
     AuthorityState, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, GroupId,
     HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HostShareEntry,
     HostShareKind, HostSharesPayload, SignedHostShares, StreamProto, derive_pen_transport_key,
-    encrypt_and_sign_host_shares, format_device_name_for_render, sanitize_device_name_for_render,
+    encrypt_and_sign_host_shares, format_device_name_for_render,
 };
 
 use crate::registry_client::RegistryClient;
@@ -191,7 +191,7 @@ async fn load_verified_host_context_inner(
     let initial_rec = resolve_pen(store, pen_slug)?.clone();
     if initial_rec.is_quarantined() {
         bail!(
-            "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
+            "pen '{}' is quarantined; run `hogman pen recover --pen {}` to recover ownership first",
             initial_rec.pen_slug,
             initial_rec.pen_slug
         );
@@ -238,7 +238,7 @@ async fn load_verified_host_context_inner(
 
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             initial_rec.pen_slug,
             initial_rec.pen_slug
         );
@@ -257,9 +257,6 @@ async fn load_verified_host_context_inner(
         let device_display = profile
             .map(|p| format_device_name_for_render(&p.device_name, &initial_rec.device_pubkey))
             .unwrap_or_else(|| format_short_device_fingerprint(&initial_rec.device_pubkey));
-        let handle_display = profile
-            .map(|p| sanitize_device_name_for_render(&p.handle))
-            .unwrap_or_else(|| "<handle>".to_owned());
         if opts.inspect_owner_hint {
             let is_owner = match open_owner_vault_readonly(store.root_dir())
                 .inspect_owner_state(initial_rec.group_id)
@@ -286,7 +283,7 @@ async fn load_verified_host_context_inner(
             };
             if is_owner {
                 bail!(
-                    "Hosting is not enabled on this computer ({device_display}). Run: hogman server enable {handle_display} {device_display}"
+                    "Hosting is not enabled on this computer ({device_display}); re-enroll this device without `--client-only` to enable hosting."
                 );
             }
         }
@@ -296,18 +293,17 @@ async fn load_verified_host_context_inner(
             .is_none_or(|d| d.members_can_host);
         if !members_can_host {
             bail!(
-                "Member hosting is disabled by pen policy; ask the pen owner to run 'hogman server enable @{handle_display}/{device_display} --pen {}' or enable member hosting with 'hogman pen policy {} --members-can-host on'.",
-                initial_rec.pen_slug,
+                "Member hosting is disabled by pen policy for pen '{}'; only host-enabled devices can publish shares.",
                 initial_rec.pen_slug
             );
         }
         if opts.inspect_owner_hint {
             bail!(
-                "Hosting is not enabled on this computer ({device_display}). Ask your pen owner to run: hogman server enable {handle_display} {device_display}"
+                "Hosting is not enabled on this computer ({device_display}); ask your pen owner to re-enroll this device without `--client-only`."
             );
         }
         bail!(
-            "Hosting is not enabled on this computer ({device_display}) for pen '{}'. Have the pen owner run: hogman server enable {handle_display} {device_display}",
+            "Hosting is not enabled on this computer ({device_display}) for pen '{}'; re-enroll this device without `--client-only` to enable hosting.",
             initial_rec.pen_slug
         );
     }
@@ -1002,16 +998,6 @@ pub async fn publish_host_share(
             .values()
             .any(|g| g.host_pubkey == rec.device_pubkey && g.expires_at_unix <= now_unix);
         if !has_active_grant && (!req.offline || has_expired_grant_for_host) {
-            let profile = rec
-                .directory
-                .as_ref()
-                .and_then(|d| d.members.get(&rec.device_pubkey));
-            let device_display = profile
-                .map(|p| format_device_name_for_render(&p.device_name, &rec.device_pubkey))
-                .unwrap_or_else(|| format_short_device_fingerprint(&rec.device_pubkey));
-            let handle_display = profile
-                .map(|p| sanitize_device_name_for_render(&p.handle))
-                .unwrap_or_else(|| "<handle>".to_owned());
             let is_owner = open_owner_vault_readonly(store.root_dir())
                 .inspect_owner_state(rec.group_id)
                 .ok()
@@ -1019,12 +1005,12 @@ pub async fn publish_host_share(
                 .unwrap_or(false);
             let owner_action = if is_owner {
                 format!(
-                    "Re-issue a 90-day certificate grant by running:\n  hogman server enable @{handle_display}/{device_display} --pen {}",
+                    "Renew the host certificate grant by running:\n  hogman pen renew --pen {}",
                     rec.pen_slug
                 )
             } else {
                 format!(
-                    "Ask the pen owner to re-issue a 90-day certificate grant by running:\n  hogman server enable @{handle_display}/{device_display} --pen {}",
+                    "Ask the pen owner to renew the host certificate grant by running:\n  hogman pen renew --pen {}",
                     rec.pen_slug
                 )
             };
@@ -1230,7 +1216,7 @@ async fn sign_save_upload_streams(
     }
     let gmk = load_verified_pen_gmk(keychain, state).with_context(|| {
         format!(
-            "pen encryption key is unavailable for pen '{}'; run `hogman sync --pen {}` first",
+            "pen encryption key is unavailable for pen '{}'; run `hogman status --sync --pen {}` first",
             rec.pen_slug, rec.pen_slug
         )
     })?;

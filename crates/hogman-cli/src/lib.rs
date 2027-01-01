@@ -229,11 +229,6 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if cli::is_help_all_invocation(&raw_args) {
-        print!("{}", cli::render_all_commands_help());
-        return ExitCode::SUCCESS;
-    }
-
     let parsed = match cli::Cli::try_parse_from(&raw_args) {
         Ok(c) => c,
         Err(err) => {

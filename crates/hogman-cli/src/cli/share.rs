@@ -1,4 +1,4 @@
-//! 1-command host share publishing (`hogman share <name> <target>`), `hogman unshare`,
+//! 1-command host share publishing (`hogman share <name> <target>`), `hogman share remove`,
 //! share listing with validated `cert_status.json` (`#4393`, `#4434`, `#4441`, `#4442`,
 //! `#4447`, `#4450`), share URL / static PAC, and Owner directory catalog commands.
 
@@ -334,7 +334,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     Ok(())
 }
 
-pub(super) async fn run_unshare(
+async fn run_unshare(
     ctx: &CliContext,
     name: String,
     pen: Option<String>,

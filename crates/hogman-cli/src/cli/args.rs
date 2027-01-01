@@ -8,9 +8,9 @@ use url::Url;
 
 use super::DEFAULT_PEN_APEX;
 
-const CLI_AFTER_HELP: &str = "Recovery & leaving: `hogman recover` (stolen/lost device) · `hogman leave` (leave a pen)\nRun `hogman help --all` to list all commands (admin, scripting, and plumbing).";
-const OPEN_AFTER_HELP: &str = "Warning: bare `hogman open` waits in the foreground and auto-approves anyone who redeems the key before the door closes (default 15m, max 10 joins; Ctrl-C closes immediately).\nUse `--verify` for 6-digit verification code confirmation with `hogman approve`, `--one` for a single-use key, or `--client-only` to disallow hosting.";
-const DOCTOR_AFTER_HELP: &str = "Related maintenance commands: `hogman sync`, `hogman browser-setup`, `hogman service status`, `hogman grant renew`.\nRun `hogman help --all` to list all commands.";
+const CLI_AFTER_HELP: &str = "Recovery & leaving: `hogman pen recover` (stolen/lost device) · `hogman pen leave` (leave a pen)";
+const OPEN_AFTER_HELP: &str = "Warning: bare `hogman open` waits in the foreground and auto-approves anyone who redeems the key before the door closes (default 15m, max 10 joins; Ctrl-C closes immediately).\nUse `--verify` for interactive 6-digit verification code confirmation (or `hogman inbox approve` when non-interactive), `--own-device` to pair another device of yours, `--close` to close an open door, `--one` for a single-use key, or `--client-only` to disallow hosting.";
+const DOCTOR_AFTER_HELP: &str = "Related maintenance commands: `hogman status --sync`, `hogman doctor --fix`, `hogman service status`, `hogman pen renew`.";
 const SHARE_AFTER_HELP: &str = "Remove a share with `hogman share remove <name>`. For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
 const LISTEN_AFTER_HELP: &str = "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply";
 const CONNECT_AFTER_HELP: &str = "For persistent background connects and Unix socket binds, use hogman.toml + hogman apply";
@@ -54,72 +54,45 @@ pub enum Commands {
     /// Initialize a new pen, generating a 24-word offline recovery phrase and signed Genesis op.
     Init(Box<InitArgs>),
 
-    /// Show local read-only status of joined pens, members, and devices (zero network calls).
-    Status {
-        /// Filter status output to a specific pen slug.
-        #[arg(long)]
-        pen: Option<String>,
-    },
-
-    /// Stream live daemon metadata events (directory, membership, shares, PO Box) without enabling api.sock.
-    #[command(hide = true)]
-    Events {
-        /// Filter events to a specific pen slug or 64-hex `GroupId` (omit to stream all pens).
-        #[arg(long)]
-        pen: Option<String>,
-    },
-
-    /// Print the local loopback HTTP CONNECT proxy URL (`http://127.0.0.1:<port>`) for a running pen.
-    #[command(hide = true)]
-    ProxyUrl {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long, conflicts_with = "all")]
-        pen: Option<String>,
-
-        /// List proxy URLs for all active pens with running daemon proxies.
-        #[arg(long, conflicts_with = "pen")]
-        all: bool,
-    },
-
-    /// Enable or disable hosting on an active pen device (Owner-only).
-    #[command(hide = true)]
-    Server {
-        #[command(subcommand)]
-        action: ServerCommand,
-    },
-
-    /// Open a door (`hgd1.`) for new members (auto-approves in foreground; pass `--verify` for 6-digit SAS or `--own-device` to pair your own device).
+    /// Open a door (`hgd1.`) for new members (auto-approves in foreground; pass `--verify` for 6-digit SAS, `--own-device` to pair your own device, or `--close` to close an open door).
     #[command(after_help = OPEN_AFTER_HELP)]
     Open {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Require 6-digit verification code and manual `hogman approve` (returns immediately instead of waiting in the foreground).
-        #[arg(long, conflicts_with = "show")]
+        /// Require typed 6-digit verification code confirmation (waits interactively in a TTY; non-blocking with `--json` or piped output).
+        #[arg(long, conflicts_with_all = ["show", "own_device", "close"])]
         verify: bool,
 
         /// Open a single-use own-device door to pair another device of yours (always 6-digit verified, never auto-approves).
-        #[arg(long, conflicts_with = "show")]
+        #[arg(long, conflicts_with_all = ["show", "verify", "close"])]
         own_device: bool,
 
         /// Display the reconstructed `hgd1.` key of the currently open door on this pen without opening a new door.
         #[arg(
             long,
-            conflicts_with_all = ["own_device", "verify", "one", "client_only", "ttl", "max_drops"]
+            conflicts_with_all = ["own_device", "verify", "close", "one", "client_only", "ttl", "max_drops"]
         )]
         show: bool,
 
+        /// Close an open PO Box drop-slot door and wipe its local ephemeral secret.
+        #[arg(
+            long,
+            conflicts_with_all = ["own_device", "verify", "show", "one", "client_only", "ttl", "max_drops"]
+        )]
+        close: bool,
+
         /// Open a single-use door (burn-on-first-join; shortcut for `--max 1`).
-        #[arg(long, hide = true, conflicts_with_all = ["max_drops", "show", "own_device"])]
+        #[arg(long, hide = true, conflicts_with_all = ["max_drops", "show", "own_device", "close"])]
         one: bool,
 
-        /// Deny hosting rights on auto-approved joiners (`is_host=false`, no initial 90-day `CertGrant`).
-        #[arg(long, hide = true, conflicts_with_all = ["show", "own_device"])]
+        /// Deny hosting rights on approved joiners (`is_host=false`, no initial 90-day `CertGrant`).
+        #[arg(long, hide = true, conflicts_with_all = ["show", "own_device", "close"])]
         client_only: bool,
 
         /// Door lifetime (`10m`, `15m`, `1h`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; auto-approve default/max `15m`, `--verify` default `1h`, max `7d`).
-        #[arg(long, alias = "for", hide = true, conflicts_with = "show")]
+        #[arg(long, alias = "for", hide = true, conflicts_with_all = ["show", "close"])]
         ttl: Option<String>,
 
         /// Maximum number of joins / buffered knocks (`1..=100`; auto-approve default `10`, `--verify` default `100`).
@@ -128,111 +101,166 @@ pub enum Commands {
             alias = "max",
             hide = true,
             value_parser = clap::value_parser!(u8).range(1..=100),
-            conflicts_with = "show"
+            conflicts_with_all = ["show", "close"]
         )]
         max_drops: Option<u8>,
+
+        /// Specific 32-hex `door_id` to close (`--close` only).
+        #[arg(long = "door-id", hide = true, requires = "close", conflicts_with = "all", value_name = "DOOR_ID")]
+        door_id: Option<String>,
+
+        /// Close open doors across all pens on this device (`--close` only).
+        #[arg(long, hide = true, requires = "close", conflicts_with_all = ["pen", "door_id"])]
+        all: bool,
     },
 
     /// Knock on a PO Box public drop-slot door using a strict `hgd1.` door key.
     Knock(Box<KnockArgs>),
 
-    /// Close an open PO Box drop-slot door and wipe its local ephemeral secret.
-    ///
-    /// With no arguments: closes the sole open door immediately, or prompts to pick a pen when
-    /// multiple pens have open doors.
-    #[command(hide = true)]
-    Close {
-        /// Pen slug to close (defaults to sole open door, or prompts if multiple pens are open).
+    /// Revoke all active devices of a member (or a single device via `@handle/device`, `--device`, or 64-hex pubkey).
+    Kick {
+        /// Pen slug (required when multiple active pens exist).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Close open doors across all pens on this device.
-        #[arg(long, conflicts_with_all = ["pen", "door_id_flag", "door_id_pos"])]
-        all: bool,
+        /// Target member handle (`alice` / `@alice`), single device (`@alice/laptop`), or 64-hex `device_pubkey`.
+        target: Option<String>,
 
-        /// Specific 32-hex `door_id` to close (flag form, optional).
-        #[arg(long = "door-id", value_name = "DOOR_ID")]
-        door_id_flag: Option<String>,
+        /// Target a single device (`<name|16..64-hex>`), or omit the value in a TTY to pick interactively.
+        #[arg(long, num_args = 0..=1, value_name = "DEVICE")]
+        device: Option<Option<String>>,
 
-        /// Specific 32-hex `door_id` to close (positional form, optional).
-        #[arg(value_name = "DOOR_ID", conflicts_with = "door_id_flag")]
-        door_id_pos: Option<String>,
+        /// Confirm high-privilege Owner revocation non-interactively.
+        #[arg(long = "yes", alias = "confirm")]
+        yes: bool,
     },
 
-    /// Approve pending PO Box join requests, own-device requests, and forwarded device-add requests.
-    Approve {
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
+    /// Publish a local web or folder HTTPS share (`hogman share <name> <target>`), list (`hogman share list`), remove (`hogman share remove <name>`), or assign (`hogman share assign`).
+    Share(ShareArgs),
 
-        /// Optional 32-hex `door_id` to target a specific open door.
-        #[arg(long)]
-        door_id: Option<String>,
+    /// Expose a local loopback TCP, UDP, or TCP+UDP service over your pen (persisted by default;
+    /// pass `--temp` for a foreground ephemeral listener), or list/remove listeners.
+    Listen(ListenArgs),
 
-        /// Approve as a client-only device (`is_host=false`, no initial 90-day `CertGrant`).
-        #[arg(long)]
-        client_only: bool,
-    },
+    /// Connect to a remote peer's TCP, UDP, or TCP+UDP listener (binds a local loopback port by
+    /// default; pass `--stdio` for raw TCP piping), or manage connects and TOFU host trust pins.
+    Connect(ConnectArgs),
 
-    /// Send an end-to-end encrypted direct message or `--app` envelope (`<= 44 KiB`).
+    /// Reconcile local shares, persistent listeners, connects, and addon services from `hogman.toml`.
+    Apply(ApplyArgs),
+
+    /// Send a file or folder directly peer-to-peer to another device in your pen (direct UDP only, zero relay bytes).
+    #[command(long_about = super::send::SEND_LONG_ABOUT)]
+    Send(SendArgs),
+
+    /// Send an end-to-end encrypted direct message, `--all` pen broadcast, or `--app` envelope.
     Msg(Box<MsgArgs>),
 
-    /// Post a GMK-encrypted shout envelope (`<= 16 KiB`) to a pen (use `--pin` as owner to pin an announcement).
-    #[command(hide = true)]
-    Shout {
-        /// Shout message text.
-        text: String,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Pin this shout as the pen owner.
-        #[arg(long)]
-        pin: bool,
-
-        /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, defaults to `"shout"`).
-        #[arg(long)]
-        app: Option<String>,
-    },
-
-    /// Inspect synced direct messages, shouts, and `--app` PO Box envelopes.
-    #[command(hide = true)]
+    /// Inspect messages, incoming files, and pending requests (read-only), or run `inbox receive`, `inbox approve`, `inbox read`, `inbox delete`.
     Inbox(InboxArgs),
 
-    /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
-    #[command(hide = true)]
-    Sync {
-        /// Hex-encoded `GroupID` (64 hex chars).
-        #[arg(long, hide = true)]
-        group_id: Option<String>,
+    /// Open the live pen console (VT100 terminal).
+    Vt100 {
+        /// Initial pen slug to focus (optional; switch pens inside [1] Pens with j/k)
+        #[arg(long)]
+        pen: Option<String>,
+        /// Periodic state refresh interval in seconds (2..=300; overrides vt100.json)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(2..=300))]
+        refresh_secs: Option<u64>,
+    },
 
-        /// Pen slug (omit to sync all joined pens).
+    /// Show local read-only status of joined pens, members, and devices (pass `--sync` to refresh from registry).
+    Status {
+        /// Filter status output (or `--sync`) to a specific pen slug.
         #[arg(long)]
         pen: Option<String>,
 
-        /// Optional one-off registry base URL override (does not overwrite pinned `registry_url` unless `--save-registry` is also passed).
-        #[arg(long, hide = true)]
+        /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
+        #[arg(long)]
+        sync: bool,
+
+        /// Hex-encoded `GroupID` (64 hex chars; `--sync` only).
+        #[arg(long, hide = true, requires = "sync", conflicts_with = "pen")]
+        group_id: Option<String>,
+
+        /// Optional one-off registry base URL override (`--sync` only; does not overwrite pinned `registry_url` unless `--save-registry` is also passed).
+        #[arg(long, hide = true, requires = "sync")]
         registry: Option<Url>,
 
-        /// Permanently save the `--registry` override into this pen's stored `registry_url`.
-        #[arg(long, requires = "registry", hide = true)]
+        /// Permanently save the `--registry` override into this pen's stored `registry_url` (`--sync` only).
+        #[arg(long, hide = true, requires_all = ["sync", "registry"])]
         save_registry: bool,
     },
 
-    /// Manage Layer-0 ACME host `CertGrant`s (Owner operation).
-    #[command(hide = true)]
-    Grant {
+    /// Manage pens, member handles, owner-key vaults, cert grants, leaving, deletion, and recovery.
+    Pen {
         #[command(subcommand)]
-        action: GrantCommand,
+        action: PenCommand,
     },
 
-    /// Manage local owner-key password vault custody (`status`, `lock`, `passwd`, `unlock-to-file`).
-    #[command(hide = true)]
-    Key {
+    /// Manage the per-user `hogman-daemon` and declarative addon background services (zero `sudo`).
+    Service {
         #[command(subcommand)]
-        action: KeyCommand,
+        action: ServiceCommand,
     },
+
+    /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay, certs).
+    #[command(after_help = DOCTOR_AFTER_HELP)]
+    Doctor {
+        /// Relay URL(s) to probe with `/ping`.
+        #[arg(long = "relay")]
+        relays: Vec<Url>,
+
+        /// Optional explicit upstream corporate HTTP proxy URL.
+        #[arg(long)]
+        proxy: Option<Url>,
+
+        /// Repair browser Native Messaging registrations before running diagnostics (never touches owner keys).
+        #[arg(long, conflicts_with = "reset_state")]
+        fix: bool,
+
+        /// Local daemon Unix socket path to verify (`0600` + UID ownership).
+        #[arg(long, hide = true)]
+        socket: Option<PathBuf>,
+
+        /// Move the local state directory to a timestamped sibling backup (preserving all keys and
+        /// logs) and initialize a clean `0700` state directory after explicit `RESET` confirmation.
+        #[arg(long, conflicts_with = "fix")]
+        reset_state: bool,
+    },
+
+    /// Verify and install a dual-signed (`Ed25519` + `ML-DSA-87`) Hogman V2 client release.
+    Update {
+        /// Verify the latest release manifest, dual signatures, and anti-rollback serial without modifying the installed binary.
+        #[arg(long)]
+        check_only: bool,
+
+        /// Specific release version tag to verify or install (e.g. `v2.0.0`). Defaults to `/releases/latest`.
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Custom releases base URL (strictly `https://` in release builds; loopback `http://` allowed only in debug/test builds).
+        #[arg(long, hide = true)]
+        releases_base_url: Option<Url>,
+    },
+
+    /// Developer and scripting plumbing (`proxy-url`, `events`, `stream`).
+    Dev {
+        #[command(subcommand)]
+        action: DevCommand,
+    },
+
+    /// Run the desktop client daemon (local `0600` snapshot socket).
+    #[command(hide = true)]
+    Daemon {
+        /// Local daemon Unix socket path (`0600`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Run the read-only Chrome/Firefox Native Messaging host (`network.hogman.browser`).
+    #[command(hide = true)]
+    NativeHost(Box<NativeHostArgs>),
 
     /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
     #[command(hide = true)]
@@ -254,175 +282,34 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Revoke all active devices of a member (or a single device via `@handle/device`, `--device`, or 64-hex pubkey).
-    Kick {
-        /// Pen slug (required when multiple active pens exist).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Target member handle (`alice` / `@alice`), single device (`@alice/laptop`), or 64-hex `device_pubkey`.
-        target: Option<String>,
-
-        /// Target a single device (`<name|16..64-hex>`), or omit the value in a TTY to pick interactively.
-        #[arg(long, num_args = 0..=1, value_name = "DEVICE")]
-        device: Option<Option<String>>,
-
-        /// Confirm high-privilege Owner revocation non-interactively.
-        #[arg(long = "yes", alias = "confirm")]
-        yes: bool,
-    },
-
-    /// Manage pen members (Owner-only handle rename).
-    #[command(hide = true)]
-    Member {
-        #[command(subcommand)]
-        action: MemberCommand,
-    },
-
-    /// Manage pens and pen-level settings (list, default pen, relays, deletion, and delete cancellation).
-    #[command(hide = true)]
-    Pen {
-        #[command(subcommand)]
-        action: PenCommand,
-    },
-
-    /// Leave a pen and securely wipe local keys, shares, and state on this device.
-    #[command(hide = true)]
-    Leave {
-        /// Pen slug (or 64-hex `GroupID`) to leave (explicitly required).
-        pen: String,
-
-        /// Confirm leaving non-interactively without prompting.
-        #[arg(short = 'y', long)]
-        yes: bool,
-
-        /// Wipe local state without contacting `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
-    /// Publish a local web or folder HTTPS share (`hogman share <name> <target>`), list (`hogman share list`), remove (`hogman share remove <name>`), or assign (`hogman share assign`).
-    Share(ShareArgs),
-
-    /// Remove a local host share from `shares.json` and publish updated `SignedHostShares`.
-    #[command(hide = true)]
-    Unshare {
-        /// Share slug to remove (`3..=20` lowercase RFC 1123 chars).
-        name: String,
-
-        /// Pen target (`<pen>`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Update local `shares.json` without uploading `SignedHostShares` to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
-    /// Expose a local loopback TCP, UDP, or TCP+UDP service over your pen (persisted by default;
-    /// pass `--temp` for a foreground ephemeral listener), or list/remove listeners.
-    Listen(ListenArgs),
-
-    /// Connect to a remote peer's TCP, UDP, or TCP+UDP listener (binds a local loopback port by
-    /// default; pass `--stdio` for raw TCP piping), or manage connects and TOFU host trust pins.
-    Connect(ConnectArgs),
-
-    /// Open or dial an ephemeral peer-authenticated direct byte stream (`ALPN_STREAM`).
-    #[command(hide = true)]
-    Stream(StreamArgs),
-
-    /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
-    ///
-    /// By default, revokes every active Layer-0 device except this local device (when active)
-    /// and revokes all active ACME CertGrants so zero thief-added devices, shares, or grants survive.
-    /// Prints a preview plan and requires typing the pen slug to confirm (or `--yes` non-interactively);
-    /// pass `--dry-run` to preview without signing or mutating state.
-    #[command(hide = true)]
-    Recover(Box<RecoverArgs>),
-
-    /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay, certs).
-    #[command(after_help = DOCTOR_AFTER_HELP)]
-    Doctor {
-        /// Relay URL(s) to probe with `/ping`.
-        #[arg(long = "relay")]
-        relays: Vec<Url>,
-
-        /// Optional explicit upstream corporate HTTP proxy URL.
-        #[arg(long)]
-        proxy: Option<Url>,
-
-        /// Local daemon Unix socket path to verify (`0600` + UID ownership).
-        #[arg(long, hide = true)]
-        socket: Option<PathBuf>,
-
-        /// Move the local state directory to a timestamped sibling backup (preserving all keys and
-        /// logs) and initialize a clean `0700` state directory after explicit `RESET` confirmation.
-        #[arg(long)]
-        reset_state: bool,
-    },
-
-    /// Run the read-only Chrome/Firefox Native Messaging host (`network.hogman.browser`).
-    #[command(hide = true)]
-    NativeHost(Box<NativeHostArgs>),
-
-    /// Manage the per-user `hogman-daemon` and declarative addon background services (zero `sudo`).
-    #[command(hide = true)]
-    Service {
-        #[command(subcommand)]
-        action: ServiceCommand,
-    },
-
     /// Register or manage browser Native Messaging manifests (`network.hogman.browser.json`, zero `sudo`).
     #[command(hide = true)]
     BrowserSetup(Box<BrowserSetupArgs>),
+}
 
-    /// Verify and install a dual-signed (`Ed25519` + `ML-DSA-87`) Hogman V2 client release.
-    Update {
-        /// Verify the latest release manifest, dual signatures, and anti-rollback serial without modifying the installed binary.
-        #[arg(long)]
-        check_only: bool,
+/// Subcommands under `hogman dev`.
+#[derive(Debug, Subcommand)]
+pub enum DevCommand {
+    /// Print the local loopback HTTP CONNECT proxy URL (`http://127.0.0.1:<port>`) for a running pen.
+    ProxyUrl {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
 
-        /// Specific release version tag to verify or install (e.g. `v2.0.0`). Defaults to `/releases/latest`.
-        #[arg(long)]
-        version: Option<String>,
-
-        /// Custom releases base URL (strictly `https://` in release builds; loopback `http://` allowed only in debug/test builds).
-        #[arg(long, hide = true)]
-        releases_base_url: Option<Url>,
+        /// List proxy URLs for all active pens with running daemon proxies.
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
     },
 
-    /// Run the desktop client daemon (local `0600` snapshot socket).
-    #[command(hide = true)]
-    Daemon {
-        /// Local daemon Unix socket path (`0600`).
-        #[arg(long)]
-        socket: Option<PathBuf>,
-    },
-
-    /// Open the live pen console (VT100 terminal)
-    Vt100 {
-        /// Initial pen slug to focus (optional; switch pens inside [1] Pens with j/k)
+    /// Stream live daemon metadata events (directory, membership, shares, PO Box) without enabling api.sock.
+    Events {
+        /// Filter events to a specific pen slug or 64-hex `GroupId` (omit to stream all pens).
         #[arg(long)]
         pen: Option<String>,
-        /// Periodic state refresh interval in seconds (2..=300; overrides vt100.json)
-        #[arg(long, value_parser = clap::value_parser!(u64).range(2..=300))]
-        refresh_secs: Option<u64>,
     },
 
-    /// Reconcile local shares, persistent listeners, connects, and addon services from `hogman.toml`.
-    Apply(ApplyArgs),
-
-    /// Export local shares, persistent listeners, connects, and addon services as `hogman.toml` (read-only, zero network, secret-free).
-    #[command(hide = true)]
-    Export(ExportArgs),
-
-    /// Send a file or folder directly peer-to-peer to another device in your pen (direct UDP only, zero relay bytes).
-    #[command(long_about = super::send::SEND_LONG_ABOUT)]
-    Send(SendArgs),
-
-    /// Receive direct peer-to-peer file or folder transfers from devices in your pen.
-    #[command(long_about = super::send::RECEIVE_LONG_ABOUT)]
-    Receive(ReceiveArgs),
+    /// Open or dial an ephemeral peer-authenticated direct byte stream (`ALPN_STREAM`).
+    Stream(StreamArgs),
 }
 
 /// Arguments for `hogman stream <listen|dial>`.
@@ -464,7 +351,7 @@ pub enum StreamCommand {
         #[arg(value_name = "PEER")]
         peer: String,
 
-        /// 64-hex ephemeral stream capability token printed by `hogman stream listen`.
+        /// 64-hex ephemeral stream capability token printed by `hogman dev stream listen`.
         #[arg(value_name = "TOKEN")]
         token: String,
 
@@ -598,18 +485,6 @@ pub struct ApplyArgs {
     /// Commit locally without syncing or uploading `SignedHostShares` to the registry.
     #[arg(long, hide = true)]
     pub offline: bool,
-}
-
-/// Arguments for `hogman export`.
-#[derive(Debug, Args)]
-pub struct ExportArgs {
-    /// Export only a single pen slug (omit to export all active pens on this machine).
-    #[arg(long, value_name = "SLUG")]
-    pub pen: Option<String>,
-
-    /// Write clean UTF-8 TOML atomically to a file instead of stdout (normal user permissions; rejects symlinks).
-    #[arg(short = 'o', long = "out", value_name = "FILE")]
-    pub out: Option<PathBuf>,
 }
 
 /// Arguments for `hogman init`.
@@ -768,8 +643,8 @@ pub struct KnockArgs {
 #[derive(Debug, Args)]
 #[command(after_help = MSG_AFTER_HELP)]
 pub struct MsgArgs {
-    /// Positional arguments: `<recipient> <text>` for handle DMs, or optional inline
-    /// `<payload>` when `--peer` is set.
+    /// Positional arguments: `<recipient> <text>` for handle DMs, `<text>` with `--all`, or
+    /// optional inline `<payload>` when `--peer` is set.
     #[arg(value_name = "ARGS")]
     pub args: Vec<String>,
 
@@ -777,20 +652,28 @@ pub struct MsgArgs {
     #[arg(long)]
     pub pen: Option<String>,
 
-    /// Target single active device (`64-hex peer_id` or `@handle/device`; required for `--app`).
-    #[arg(long, value_name = "PEER")]
+    /// Target single active device (`64-hex peer_id` or `@handle/device`; required for `--app` DMs).
+    #[arg(long, value_name = "PEER", group = "app_target", conflicts_with = "all")]
     pub peer: Option<String>,
 
-    /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, defaults to `"dm"`, requires `--peer`).
-    #[arg(long, requires = "peer")]
+    /// Broadcast a GMK-encrypted shout (`<= 16 KiB`) to everyone in the pen.
+    #[arg(long, group = "app_target", conflicts_with_all = ["peer", "stdin", "file"])]
+    pub all: bool,
+
+    /// Pin this broadcast shout as the pen owner (requires `--all`).
+    #[arg(long, requires = "all", conflicts_with = "peer")]
+    pub pin: bool,
+
+    /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, requires `--peer` or `--all`).
+    #[arg(long, requires = "app_target")]
     pub app: Option<String>,
 
-    /// Read payload bytes from stdin (`<= 44 KiB`, mutually exclusive with `--file` and inline payload).
-    #[arg(long, conflicts_with = "file")]
+    /// Read payload bytes from stdin (`<= 44 KiB`, mutually exclusive with `--file`, `--all`, and inline payload).
+    #[arg(long, conflicts_with_all = ["file", "all"])]
     pub stdin: bool,
 
-    /// Read payload bytes from a private file (`<= 44 KiB`, mutually exclusive with `--stdin` and inline payload).
-    #[arg(long, conflicts_with = "stdin")]
+    /// Read payload bytes from a private file (`<= 44 KiB`, mutually exclusive with `--stdin`, `--all`, and inline payload).
+    #[arg(long, conflicts_with_all = ["stdin", "all"])]
     pub file: Option<PathBuf>,
 }
 
@@ -919,7 +802,7 @@ pub struct BrowserSetupArgs {
     pub firefox_ids: Vec<String>,
 }
 
-/// Arguments for `hogman inbox [--pen <slug>] [--app <ns>]`, `--watch`, `--shouts`, `read`, or `delete`.
+/// Arguments for `hogman inbox [--pen <slug>] [--msg] [--file] [--request]`, `--watch`, `--shouts`, `receive`, `approve`, `read`, or `delete`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct InboxArgs {
@@ -929,6 +812,18 @@ pub struct InboxArgs {
     /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
     #[arg(long)]
     pub pen: Option<String>,
+
+    /// Show only direct messages and pen broadcasts (read-only).
+    #[arg(long, conflicts_with_all = ["watch", "shouts", "app", "from_start", "since", "reset_clock_guard"])]
+    pub msg: bool,
+
+    /// Show only pending incoming and paused file transfers (read-only).
+    #[arg(long, conflicts_with_all = ["watch", "shouts", "app", "from_start", "since", "reset_clock_guard"])]
+    pub file: bool,
+
+    /// Show only pending join, own-device, and forwarded device-add requests (read-only; never unlocks owner vault).
+    #[arg(long, conflicts_with_all = ["watch", "shouts", "app", "from_start", "since", "reset_clock_guard"])]
+    pub request: bool,
 
     /// Stream incoming envelopes (or `#pen` shouts with `--shouts`) as compact single-line NDJSON (with `--json`) via `hogman daemon`.
     #[arg(long, conflicts_with = "reset_clock_guard")]
@@ -958,6 +853,29 @@ pub struct InboxArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum InboxCommand {
+    /// Receive direct peer-to-peer file or folder transfers from devices in your pen.
+    #[command(long_about = super::send::RECEIVE_LONG_ABOUT)]
+    Receive(ReceiveArgs),
+
+    /// Approve pending PO Box join requests, own-device requests, and forwarded device-add requests.
+    Approve {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Optional 32-hex `door_id` to target a specific open door.
+        #[arg(long)]
+        door_id: Option<String>,
+
+        /// Approve as a client-only device (`is_host=false`, no initial 90-day `CertGrant`).
+        #[arg(long)]
+        client_only: bool,
+
+        /// Explicit 6-digit verification code (`NNNNNN` or `NNN-NNN`) to approve one matching pending request (required when not in an interactive TTY).
+        #[arg(long, value_name = "CODE")]
+        code: Option<String>,
+    },
+
     /// Read a stored local PO Box envelope by sender and message ID without deleting it.
     Read {
         /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
@@ -992,140 +910,6 @@ pub enum InboxCommand {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ServerCommand {
-    /// Enable hosting on a member's device (sets `is_host=true` and issues a 90-day Root-Pen ACME grant).
-    Enable {
-        /// Member handle (or exact 64-hex device public key).
-        handle: String,
-
-        /// Optional device name or 64-hex public key (prompted in a TTY when the member has multiple devices).
-        device: Option<String>,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-    },
-
-    /// Disable hosting on a member's device (sets `is_host=false` and revokes all active ACME grants).
-    Disable {
-        /// Member handle (or exact 64-hex device public key).
-        handle: String,
-
-        /// Optional device name or 64-hex public key (prompted in a TTY when the member has multiple devices).
-        device: Option<String>,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-    },
-}
-
-/// Subcommands for `hogman grant`.
-#[derive(Debug, Subcommand)]
-pub enum GrantCommand {
-    /// Renew active HTTPS host ACME `CertGrant`s expiring within 30 days (Owner operation).
-    Renew {
-        /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Validity duration in days for renewed grants (`1..=90`, default 90).
-        #[arg(long, default_value_t = 90)]
-        ttl_days: u64,
-
-        /// Append renewed grants locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-}
-
-/// Subcommands for `hogman key`.
-#[derive(Debug, Subcommand)]
-pub enum KeyCommand {
-    /// Show local owner-key custody status (`plaintext-file`, `password-sealed`, or `absent`).
-    Status {
-        /// Pen slug or 64-hex `GroupId` (omit to inspect all local pens).
-        #[arg(long)]
-        pen: Option<String>,
-    },
-
-    /// Seal local plaintext owner key(s) into a password-protected `HGO1` vault and wipe legacy files.
-    Lock {
-        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long, conflicts_with = "all")]
-        pen: Option<String>,
-
-        /// Seal all local pens with unencrypted owner keys (and clean any leftover plaintext files).
-        #[arg(long, conflicts_with = "pen")]
-        all: bool,
-    },
-
-    /// Change the local owner password on password-sealed pen vault(s).
-    Passwd {
-        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long, conflicts_with = "all")]
-        pen: Option<String>,
-
-        /// Change the owner password across all password-sealed pens (verifies old password on all before writing).
-        #[arg(long, conflicts_with = "pen")]
-        all: bool,
-    },
-
-    /// Permanently decrypt a password-sealed owner vault back to an unencrypted `0600` file on disk.
-    UnlockToFile {
-        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Required explicit acknowledgement that any same-UID local process can read an unencrypted `0600` owner key file.
-        #[arg(long)]
-        i_understand_same_uid_risk: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum MemberCommand {
-    /// Owner-only: rename a member handle across all of their active devices in the encrypted directory.
-    Rename {
-        /// Existing member handle to rename.
-        old: String,
-
-        /// New member handle (`[a-z0-9_-]`, 1..=32 ASCII chars).
-        new: String,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Persist updated directory locally without PUTting to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
-
-    /// Owner-only: authorize (or `--cancel`) restoring a previously retired member handle and its original `member_id` for 7 days.
-    Restore {
-        /// Retired member handle to restore (or cancel pending restore for).
-        handle: String,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Cancel an active pending restore for `<handle>` (leaves `<handle>` safely retired).
-        #[arg(long, conflicts_with = "yes")]
-        cancel: bool,
-
-        /// Confirm restoration non-interactively.
-        #[arg(short = 'y', long)]
-        yes: bool,
-
-        /// Validate against local state without syncing from `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
     },
 }
 
@@ -1303,46 +1087,11 @@ pub struct ShareArgs {
     pub offline: bool,
 }
 
-/// Toggle value (`on` / `off`) for pen policy switches such as `--members-can-host`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum PolicyToggle {
-    On,
-    Off,
-}
-
-impl PolicyToggle {
-    pub const fn as_bool(self) -> bool {
-        matches!(self, Self::On)
-    }
-}
-
 #[derive(Debug, Subcommand)]
 pub enum PenCommand {
     /// List locally configured pens, active status, default marker, and member/share counts (read-only).
     #[command(visible_alias = "ls")]
     List,
-
-    /// Inspect or update pen-level default hosting policy (`members_can_host`).
-    Policy {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
-        pen: Option<String>,
-
-        /// Explicit pen slug override (flag form).
-        #[arg(long = "pen", conflicts_with = "pen")]
-        pen_flag: Option<String>,
-
-        /// Enable or disable default hosting for non-owner desktop members (`on` or `off`).
-        #[arg(long, value_enum)]
-        members_can_host: Option<PolicyToggle>,
-
-        /// Confirm policy change non-interactively.
-        #[arg(short = 'y', long, hide = true)]
-        yes: bool,
-
-        /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
 
     /// Set, inspect, or clear the default pen in `~/.hogman/config.json`.
     Use {
@@ -1355,34 +1104,89 @@ pub enum PenCommand {
         clear: bool,
     },
 
-    /// Display owner-signed and active/registry relay URLs for a pen.
-    Relays {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+    /// Owner-only: rename a member handle across all of their active devices in the encrypted directory.
+    Rename {
+        /// Existing member handle to rename.
+        old: String,
+
+        /// New member handle (`[a-z0-9_-]`, 1..=32 ASCII chars).
+        new: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
         pen: Option<String>,
 
-        /// Explicit pen slug override (flag form).
-        #[arg(long = "pen", hide = true, conflicts_with = "pen")]
-        pen_flag: Option<String>,
+        /// Persist updated directory locally without PUTting to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
     },
 
-    /// Sign and publish an authoritative owner-signed relay URL allowlist (`DirectorySnapshot.allowed_relay_urls`).
-    SetRelays {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+    /// Owner-only: authorize (or `--cancel`) restoring a previously retired member handle and its original `member_id` for 7 days.
+    Restore {
+        /// Retired member handle to restore (or cancel pending restore for).
+        handle: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
         pen: Option<String>,
 
-        /// Explicit pen slug override (flag form).
-        #[arg(long = "pen", hide = true, conflicts_with = "pen")]
-        pen_flag: Option<String>,
+        /// Cancel an active pending restore for `<handle>` (leaves `<handle>` safely retired).
+        #[arg(long, conflicts_with = "yes")]
+        cancel: bool,
 
-        /// Authoritative HTTPS DNS relay URL(s) to sign (`1..=8` unique URLs; zero silent drops or truncation).
-        #[arg(long = "relay", conflicts_with = "clear")]
-        relays: Vec<Url>,
+        /// Confirm restoration non-interactively.
+        #[arg(short = 'y', long)]
+        yes: bool,
 
-        /// Clear the owner-signed relay URL allowlist (publishes an empty list in `DirectorySnapshot`).
-        #[arg(long, conflicts_with = "relays")]
-        clear: bool,
+        /// Validate against local state without syncing from `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
 
-        /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
+    /// Seal local plaintext owner key(s) into a password-protected `HGO1` vault and wipe legacy files.
+    Lock {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// Seal all local pens with unencrypted owner keys (and clean any leftover plaintext files).
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
+    },
+
+    /// Permanently decrypt a password-sealed owner vault back to an unencrypted `0600` file on disk.
+    #[command(alias = "unlock-to-file")]
+    Unlock {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Required explicit acknowledgement that any same-UID local process can read an unencrypted `0600` owner key file.
+        #[arg(long)]
+        i_understand_same_uid_risk: bool,
+    },
+
+    /// Change the local owner password on password-sealed pen vault(s).
+    Passwd {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// Change the owner password across all password-sealed pens (verifies old password on all before writing).
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
+    },
+
+    /// Leave a pen and securely wipe local keys, shares, and state on this device.
+    Leave {
+        /// Pen slug (or 64-hex `GroupID`) to leave (explicitly required).
+        pen: String,
+
+        /// Confirm leaving non-interactively without prompting.
+        #[arg(short = 'y', long)]
+        yes: bool,
+
+        /// Wipe local state without contacting `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
     },
@@ -1423,6 +1227,29 @@ pub enum PenCommand {
         phrase_file: Option<PathBuf>,
 
         /// Record `CancelDelete` locally without POSTing to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
+
+    /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
+    ///
+    /// By default, revokes every active Layer-0 device except this local device (when active)
+    /// and revokes all active ACME CertGrants so zero thief-added devices, shares, or grants survive.
+    /// Prints a preview plan and requires typing the pen slug to confirm (or `--yes` non-interactively);
+    /// pass `--dry-run` to preview without signing or mutating state.
+    Recover(Box<RecoverArgs>),
+
+    /// Renew active HTTPS host ACME `CertGrant`s expiring within 30 days (Owner operation).
+    Renew {
+        /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Validity duration in days for renewed grants (`1..=90`, default 90).
+        #[arg(long, default_value_t = 90)]
+        ttl_days: u64,
+
+        /// Append renewed grants locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
     },

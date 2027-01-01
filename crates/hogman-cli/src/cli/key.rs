@@ -1,4 +1,4 @@
-//! Local owner-key password vault management (`hogman key status|lock|passwd|unlock-to-file`,
+//! Local owner-key password vault management (`hogman pen lock|passwd|unlock`,
 //! `I-137` Phase 1).
 
 use std::io::IsTerminal;
@@ -15,130 +15,15 @@ use crate::ops::{
 };
 use crate::state::{
     ClientStore, OwnerCustodyKind, OwnerKeyVault, OwnerKeyVaultStore, UnlockedOwnerKeys,
-    open_owner_vault, open_owner_vault_readonly, seal_active_hgo1_bundle,
-    seal_pending_hgo1_bundle, unseal_active_hgo1_bundle, unseal_pending_hgo1_bundle,
-    validate_new_owner_password,
+    open_owner_vault, seal_active_hgo1_bundle, seal_pending_hgo1_bundle,
+    unseal_active_hgo1_bundle, unseal_pending_hgo1_bundle, validate_new_owner_password,
 };
 
-use super::args::KeyCommand;
 use super::terminal::{
     read_new_owner_password_interactive, read_password_from_file_or_stdin, read_password_no_echo,
     sanitize_cli_display,
 };
 use super::{CliContext, note_implicit_pen};
-
-/// Machine-readable row for `hogman key status --json`.
-#[derive(Debug, Clone, Serialize)]
-pub struct KeyStatusRow {
-    pub group_id: String,
-    pub pen_slug: String,
-    pub local_is_owner: bool,
-    pub owner_key_custody: String,
-    pub owner_vault_sealed: bool,
-    pub anti_downgrade_ok: bool,
-    pub leftover_plaintext_files: bool,
-    pub staged_pending_vault: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// Executes `hogman key <subcommand>`.
-pub(super) async fn run_key(ctx: &CliContext, action: KeyCommand) -> anyhow::Result<()> {
-    match action {
-        KeyCommand::Status { pen } => run_key_status(ctx, pen),
-        KeyCommand::Lock { pen, all } => run_key_lock(ctx, pen, all),
-        KeyCommand::Passwd { pen, all } => run_key_passwd(ctx, pen, all),
-        KeyCommand::UnlockToFile {
-            pen,
-            i_understand_same_uid_risk,
-        } => run_key_unlock_to_file(ctx, pen, i_understand_same_uid_risk),
-    }
-}
-
-fn run_key_status(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
-    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let vault = open_owner_vault_readonly(&ctx.state_dir);
-
-    let mut recs: Vec<_> = if let Some(ref target) = pen {
-        vec![resolve_pen(&store, target)?.clone()]
-    } else {
-        store.list_pens().into_iter().cloned().collect()
-    };
-    recs.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
-
-    let mut rows = Vec::with_capacity(recs.len());
-    for rec in &recs {
-        let effective_pk_owner = store
-            .load_pen_authority_log_readonly(&rec.group_id)
-            .ok()
-            .flatten()
-            .map_or(rec.pk_owner, |st| st.pk_owner());
-        let info = vault.inspect_owner_state(rec.group_id)?;
-        let consistency = info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed);
-        let anti_downgrade_ok = consistency.is_ok();
-        let error = consistency
-            .err()
-            .map(|e| e.to_string())
-            .or_else(|| info.active_error.clone())
-            .or_else(|| info.staged_sk_error.clone());
-        let local_is_owner = info
-            .matches_active_owner(&effective_pk_owner)
-            .unwrap_or(false);
-        rows.push(KeyStatusRow {
-            group_id: rec.group_id.to_hex(),
-            pen_slug: rec.pen_slug.clone(),
-            local_is_owner,
-            owner_key_custody: info.custody.as_str().to_owned(),
-            owner_vault_sealed: rec.owner_vault_sealed,
-            anti_downgrade_ok,
-            leftover_plaintext_files: info.leftover_plaintext_with_sealed_vault,
-            staged_pending_vault: info.sealed_pending_vault,
-            error,
-        });
-    }
-
-    if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "pens": rows }))?
-        );
-        return Ok(());
-    }
-
-    if rows.is_empty() {
-        println!("No local pens found.");
-        return Ok(());
-    }
-
-    for row in &rows {
-        let safe_slug = sanitize_cli_display(&row.pen_slug);
-        let owner_badge = if row.local_is_owner {
-            "owner"
-        } else {
-            "member"
-        };
-        println!("{safe_slug} ({owner_badge}): {}", row.owner_key_custody);
-        if let Some(ref err) = row.error {
-            println!("  ERROR: {}", sanitize_cli_display(err));
-        }
-        if row.leftover_plaintext_files {
-            println!(
-                "  WARNING: leftover unencrypted plaintext owner key file(s) exist alongside sealed vault; run 'hogman key lock --pen {safe_slug}' to wipe them."
-            );
-        }
-        if row.staged_pending_vault {
-            println!(
-                "  Note: staged pending owner vault awaits promotion; run 'hogman sync --pen {safe_slug}'."
-            );
-        }
-        if row.local_is_owner && row.owner_key_custody == OwnerCustodyKind::PlaintextFile.as_str() {
-            println!(
-                "  Tip: run 'hogman key lock --pen {safe_slug}' to protect this owner key with a local password."
-            );
-        }
-    }
-    Ok(())
-}
 
 /// Summary returned by [`lock_pens_with_password`].
 #[derive(Debug, Clone, Serialize)]
@@ -148,7 +33,7 @@ pub struct KeyLockOutcome {
     pub already_locked_pens: Vec<String>,
 }
 
-fn run_key_lock(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Result<()> {
+pub(super) fn run_key_lock(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let vault = open_owner_vault(&ctx.state_dir)?;
 
@@ -239,7 +124,7 @@ fn run_key_lock(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Res
             "Note: This local owner password protects your owner key on this device. Your 24-word recovery phrase still recovers pen ownership if you ever forget this password."
         );
         println!(
-            "Warning: `hogman key lock` seals your existing owner key in place — any backups, filesystem snapshots, or disk copies taken before locking may still contain the old plaintext owner key. Full rotation to a new owner key requires `hogman recover --lock --pen <pen>`."
+            "Warning: `hogman pen lock` seals your existing owner key in place — any backups, filesystem snapshots, or disk copies taken before locking may still contain the old plaintext owner key. Full rotation to a new owner key requires `hogman pen recover --lock --pen <pen>`."
         );
         println!(
             "Note: On copy-on-write filesystems (APFS/Btrfs/ZFS) and SSDs, previously written plaintext blocks may persist in snapshots/wear-leveling; for future high-sensitivity pens, use `hogman init --lock`."
@@ -404,14 +289,14 @@ pub struct KeyPasswdOutcome {
     pub rotated_pens: Vec<String>,
 }
 
-fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Result<()> {
+pub(super) fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Result<()> {
     if ctx.password_file.is_some() {
         bail!(
-            "'hogman key passwd' prompts interactively for both current and new owner passwords and does not accept --password-file"
+            "'hogman pen passwd' prompts interactively for both current and new owner passwords and does not accept --password-file"
         );
     }
     if !std::io::stdin().is_terminal() {
-        bail!("'hogman key passwd' requires an interactive terminal");
+        bail!("'hogman pen passwd' requires an interactive terminal");
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
@@ -428,7 +313,7 @@ fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::R
         }
         pairs.sort();
         if pairs.is_empty() {
-            bail!("no password-sealed pens found; run 'hogman key lock' first");
+            bail!("no password-sealed pens found; run 'hogman pen lock' first");
         }
         pairs.into_iter().map(|(_, gid)| gid).collect()
     } else {
@@ -439,7 +324,7 @@ fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::R
         info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
         if info.custody != OwnerCustodyKind::PasswordSealed {
             bail!(
-                "pen '{}' is not password-sealed (custody: {}); run 'hogman key lock --pen {}' first",
+                "pen '{}' is not password-sealed (custody: {}); run 'hogman pen lock --pen {}' first",
                 sanitize_cli_display(&rec.pen_slug),
                 info.custody.as_str(),
                 sanitize_cli_display(&rec.pen_slug),
@@ -514,7 +399,7 @@ fn unlock_all_sealed_targets(
                     .unlock_pending_vault(gid, old_password)
                     .map_err(|err| {
                         anyhow::anyhow!(
-                            "failed unlocking staged pending owner vault for pen '{}' with current owner password ({err}); run 'hogman sync --pen {}' first",
+                            "failed unlocking staged pending owner vault for pen '{}' with current owner password ({err}); run 'hogman status --sync --pen {}' first",
                             sanitize_cli_display(&rec.pen_slug),
                             sanitize_cli_display(&rec.pen_slug),
                         )
@@ -615,7 +500,7 @@ pub(crate) fn rotate_vault_passwords_with_passwords(
     commit_rotated_vault_passwords(store, vault, unlocked, new_password)
 }
 
-fn run_key_unlock_to_file(
+pub(super) fn run_key_unlock_to_file(
     ctx: &CliContext,
     pen: Option<String>,
     i_understand_same_uid_risk: bool,
@@ -685,7 +570,7 @@ pub(crate) fn unlock_pen_to_plaintext_file_with_password(
     }
     if info.sealed_pending_vault {
         bail!(
-            "pen '{safe_slug}' has a staged pending owner vault; run 'hogman sync --pen {safe_slug}' to finalize it before unlocking to plaintext"
+            "pen '{safe_slug}' has a staged pending owner vault; run 'hogman status --sync --pen {safe_slug}' to finalize it before unlocking to plaintext"
         );
     }
     let unlocked = vault

@@ -56,7 +56,8 @@ pub use sender::{
 pub use signaling::{
     PendingOfferRecord, SEND_SIGNAL_VERSION, SEND_SIGNALING_APP, SendSignalMessage,
     consume_matching_decline, decline_and_wipe_offer, is_authorized_transfer_peer,
-    load_and_prune_pending_offers, send_cancel_best_effort, send_signal_message, wipe_signal_blob,
+    load_and_prune_pending_offers, load_pending_offers_readonly, send_cancel_best_effort,
+    send_signal_message, wipe_signal_blob,
 };
 pub use wire::{
     AbortReason, CHUNK_HEADER_LEN, ChunkHeader, DoneStatus, FRAME_TAG_ABORT, FRAME_TAG_CHUNK,
@@ -925,7 +926,30 @@ pub fn list_resumable_partials(
     scan_dir: Option<&Path>,
     now_unix: i64,
 ) -> Vec<ResumablePartialSummary> {
-    let _ = purge_stale_and_revoked_staging(state_dir, now_unix);
+    list_resumable_partials_inner(state_dir, group_filter, scan_dir, now_unix, true)
+}
+
+/// Strictly read-only variant of [`list_resumable_partials`] for inspection (`hogman inbox`,
+/// `hogman inbox --file`): never deletes staging directories or rewrites `send_staging.json`.
+pub fn list_resumable_partials_readonly(
+    state_dir: &Path,
+    group_filter: Option<&str>,
+    scan_dir: Option<&Path>,
+    now_unix: i64,
+) -> Vec<ResumablePartialSummary> {
+    list_resumable_partials_inner(state_dir, group_filter, scan_dir, now_unix, false)
+}
+
+fn list_resumable_partials_inner(
+    state_dir: &Path,
+    group_filter: Option<&str>,
+    scan_dir: Option<&Path>,
+    now_unix: i64,
+    prune: bool,
+) -> Vec<ResumablePartialSummary> {
+    if prune {
+        let _ = purge_stale_and_revoked_staging(state_dir, now_unix);
+    }
     let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -946,7 +970,9 @@ pub fn list_resumable_partials(
     let mut seen_keys = HashSet::new();
     for dir_path in dirs_to_scan {
         if let Ok(cap_dir) = open_validated_receive_dir(&dir_path, state_dir) {
-            let _ = sweep_expired_partials_in_dir(&cap_dir, now_unix);
+            if prune {
+                let _ = sweep_expired_partials_in_dir(&cap_dir, now_unix);
+            }
             for p in list_partials_in_dir(&cap_dir, &dir_path, group_filter, now_unix) {
                 if seen_keys.insert((p.dest_dir.clone(), p.resume_key.clone())) {
                     partials.push(p);

@@ -147,7 +147,7 @@ pub async fn kick_devices_checked(
     let rec = resolve_pen(store, pen_slug)?.clone();
     // S1 (`#4680` §4): Refuse revoking the active local owner device even by explicit 64-hex pubkey.
     if unique_pks.contains(&rec.device_pubkey) {
-        bail!("cannot kick the active owner device; use 'hogman recover' to rotate owner keys");
+        bail!("cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys");
     }
     let sk_owner = load_owner_secret_key(owner, rec.group_id)?;
 
@@ -178,7 +178,7 @@ pub async fn kick_devices_checked(
         };
         if resolved_owner_handle == norm_handle {
             bail!(
-                "refusing to kick the owner's own handle '@{norm_handle}'; revoke individual secondary owner devices explicitly via 'hogman kick @{norm_handle}/<device>' or 'hogman kick {norm_handle} --device' (or run 'hogman recover' to rotate owner keys)"
+                "refusing to kick the owner's own handle '@{norm_handle}'; revoke individual secondary owner devices explicitly via 'hogman kick @{norm_handle}/<device>' or 'hogman kick {norm_handle} --device' (or run 'hogman pen recover' to rotate owner keys)"
             );
         }
         let live_pks: BTreeSet<Ed25519PublicKey> =

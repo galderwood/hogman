@@ -1183,7 +1183,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     assert!(state.modal.is_none());
     assert!(state.log_lines.iter().any(|l| {
         l.text
-            .contains("Cannot kick this active owner device — use hogman recover")
+            .contains("Cannot kick this active owner device — use hogman pen recover")
     }));
 
     // 2. Secondary owner-handle device (`owner-ipad`, index 2) requires exact case-sensitive `KICK`!
@@ -2131,7 +2131,7 @@ fn n1_panic_flag_and_n4_in_flight_commit_and_non_blocking_busy_controls() {
     assert!(check_tui_panicked(true).is_err());
     assert_eq!(
         format_in_flight_interrupt_warning("approve"),
-        "Interrupted during approve; run `hogman sync` to reconcile local state."
+        "Interrupted during approve; run `hogman status --sync` to reconcile local state."
     );
 
     let now = Instant::now();
@@ -7626,10 +7626,10 @@ fn vt100_open_door_config_owner_toggles_friend_vs_own_device_and_renders_live_hi
     let live_text = buffer_text(&term);
     assert!(live_text.contains("hogman knock --stdin"));
     assert!(live_text.contains("no handle needed"));
-    assert!(live_text.contains("hogman server enable <handle> <device-name>"));
+    assert!(!live_text.contains("hogman server enable"));
 
     // 4. `OpenDoorLive` for non-owner `AddOwnDevice` also shows `hogman knock --stdin` /
-    //    `no handle needed`, without the owner-only `hogman server enable` hint.
+    //    `no handle needed`, without any removed `hogman server enable` hint.
     let mut mem_live_state = sample_multi_pen_state();
     mem_live_state.select_pen("pen-b");
     let mut mem_own_view = sample_door_view(Vec::new());

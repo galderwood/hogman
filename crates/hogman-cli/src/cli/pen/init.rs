@@ -971,7 +971,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
 
         if let Err(err) = store.clear_pending_op(&group_id, genesis.body.seq) {
             eprintln!(
-                "Warning: could not clear pending Genesis op locally ({err}); run `hogman sync` once ready."
+                "Warning: could not clear pending Genesis op locally ({err}); run `hogman status --sync` once ready."
             );
         }
         match parse_and_validate_relays(&create_resp.allowed_relay_urls, ctx.allow_insecure_http) {
@@ -984,14 +984,14 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                         Ok(())
                     }) {
                         eprintln!(
-                            "Warning: could not save registry relay URLs locally ({err}); run `hogman sync` once ready."
+                            "Warning: could not save registry relay URLs locally ({err}); run `hogman status --sync` once ready."
                         );
                     }
                 }
             }
             Err(err) => {
                 eprintln!(
-                    "Warning: registry returned invalid relay URL(s) ({err}); ignoring untrusted relay list. Run `hogman sync` or `hogman pen set-relays` once connected."
+                    "Warning: registry returned invalid relay URL(s) ({err}); ignoring untrusted relay list. Run `hogman status --sync` once connected."
                 );
             }
         }
@@ -1064,7 +1064,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 }
                 Err(err) => {
                     eprintln!(
-                        "Warning: pen was created, but issuing the initial host ACME certificate grant (seq=2) failed ({err}). Run `hogman server enable {handle}` once connected."
+                        "Warning: pen was created, but issuing the initial host ACME certificate grant (seq=2) failed ({err}). Run `hogman status --sync` once connected."
                     );
                 }
             }
@@ -1155,7 +1155,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         println!("{}", format_init_ready_footer(enable_hosting));
         if owner_key_custody != OwnerCustodyKind::PasswordSealed {
             println!(
-                "\nTip: run 'hogman key lock' to protect your owner key with a local password."
+                "\nTip: run 'hogman pen lock' to protect your owner key with a local password."
             );
         }
     }

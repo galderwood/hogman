@@ -542,7 +542,7 @@ fn trigger_unlock_owner_vault(state: &mut TuiState, now: Instant) {
     if !pen.owner_vault_sealed {
         state.set_toast(
             LogLevel::Info,
-            "Active pen's owner key is not password-sealed (use `hogman key lock` to enable).",
+            "Active pen's owner key is not password-sealed (use `hogman pen lock` to enable).",
             now,
         );
         return;
@@ -909,7 +909,7 @@ fn trigger_kick_device(state: &mut TuiState, now: Instant) {
         }
     };
     if dev.is_this_device {
-        let msg = "Cannot kick this active owner device — use hogman recover";
+        let msg = "Cannot kick this active owner device — use hogman pen recover";
         state.push_log(LogLevel::Error, msg);
         state.set_toast(LogLevel::Error, msg, now);
         return;

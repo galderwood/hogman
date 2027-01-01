@@ -229,7 +229,7 @@ pub fn load_owner_secret_key(
         .load_owner_secret(&OwnerKeySlot::OwnerSigningKey(group_id))?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "owner key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman recover`)",
+                "owner key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman pen recover`)",
                 group_id.to_hex()
             )
         })?;
@@ -276,7 +276,7 @@ pub fn load_owner_kem_keypair(
 ) -> anyhow::Result<HybridKemKeyPair> {
     load_owner_kem_keypair_opt(keychain, group_id)?.ok_or_else(|| {
         anyhow::anyhow!(
-            "owner encryption key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman recover`)",
+            "owner encryption key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman pen recover`)",
             group_id.to_hex()
         )
     })
@@ -502,7 +502,7 @@ pub fn load_verified_pen_gmk(
 ) -> anyhow::Result<Gmk> {
     let gmk = load_pen_gmk(keychain, state.group_id())?.ok_or_else(|| {
         anyhow::anyhow!(
-            "pen encryption key not found locally for pen {}; run `hogman sync` first",
+            "pen encryption key not found locally for pen {}; run `hogman status --sync` first",
             state.group_id().to_hex()
         )
     })?;
@@ -514,7 +514,7 @@ pub fn load_verified_pen_gmk(
     );
     if !commit.ct_eq(&state.key_commit()) {
         bail!(
-            "local pen encryption key is out of date (owner epoch {}, key epoch {}); run `hogman sync`",
+            "local pen encryption key is out of date (owner epoch {}, key epoch {}); run `hogman status --sync`",
             state.owner_epoch(),
             state.gmk_epoch()
         );

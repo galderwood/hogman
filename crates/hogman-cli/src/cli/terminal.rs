@@ -558,6 +558,7 @@ pub struct ScriptedIo {
     prompts: String,
     outputs: String,
     interactive: bool,
+    stdout_tty: bool,
     prompt_tty: bool,
     stderr_tty: bool,
     stdout_color: bool,
@@ -578,6 +579,7 @@ impl ScriptedIo {
             prompts: String::new(),
             outputs: String::new(),
             interactive: false,
+            stdout_tty: false,
             prompt_tty: false,
             stderr_tty: false,
             stdout_color: false,
@@ -586,8 +588,8 @@ impl ScriptedIo {
     }
 
     /// Creates an interactive TTY scripted I/O harness (`is_interactive() == true`,
-    /// `is_prompt_tty() == true`, `is_stderr_tty() == true`) yielding the provided reply lines
-    /// in order (followed by EOF).
+    /// `is_stdout_tty() == true`, `is_prompt_tty() == true`, `is_stderr_tty() == true`) yielding
+    /// the provided reply lines in order (followed by EOF).
     pub fn interactive<I, S>(replies: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -598,6 +600,7 @@ impl ScriptedIo {
             prompts: String::new(),
             outputs: String::new(),
             interactive: true,
+            stdout_tty: true,
             prompt_tty: true,
             stderr_tty: true,
             stdout_color: false,
@@ -616,6 +619,7 @@ impl ScriptedIo {
             prompts: String::new(),
             outputs: String::new(),
             interactive,
+            stdout_tty: interactive,
             prompt_tty: interactive,
             stderr_tty: interactive,
             stdout_color: false,
@@ -626,8 +630,15 @@ impl ScriptedIo {
     /// Overrides the TTY flags reported by [`ApprovePromptIo`].
     pub fn with_tty(mut self, interactive: bool, prompt_tty: bool, stderr_tty: bool) -> Self {
         self.interactive = interactive;
+        self.stdout_tty = interactive;
         self.prompt_tty = prompt_tty;
         self.stderr_tty = stderr_tty;
+        self
+    }
+
+    /// Overrides whether stdout is reported as a live TTY (e.g. `false` for piped stdout).
+    pub fn with_stdout_tty(mut self, stdout_tty: bool) -> Self {
+        self.stdout_tty = stdout_tty;
         self
     }
 
@@ -658,6 +669,10 @@ impl ScriptedIo {
 impl ApprovePromptIo for ScriptedIo {
     fn is_interactive(&self) -> bool {
         self.interactive
+    }
+
+    fn is_stdout_tty(&self) -> bool {
+        self.stdout_tty
     }
 
     fn is_prompt_tty(&self) -> bool {

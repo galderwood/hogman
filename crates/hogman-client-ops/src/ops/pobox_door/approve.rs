@@ -352,7 +352,7 @@ pub async fn forward_device_add_to_owner(
         sync_authority_state_from_registry(store, client, sk_member, &drop.group_id).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             drop.pen_slug,
             drop.pen_slug
         );
@@ -447,7 +447,7 @@ pub async fn forward_device_add_to_owner(
                 group_id = %drop.group_id.to_hex(),
                 door_id = %hex::encode(drop.door_id),
                 %err,
-                "failed closing AddOwnDevice PO Box door after forwarding request; keeping local door secret so `hogman close` can retry"
+                "failed closing AddOwnDevice PO Box door after forwarding request; keeping local door secret so `hogman open --close` can retry"
             );
             false
         }
@@ -610,12 +610,12 @@ pub async fn backfill_join_drop_directory_if_missing(
                 }
                 PendingRestoreStatus::Expired => {
                     bail!(
-                        "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and its 7-day `hogman member restore` window expired; refusing to approve. Run `hogman member restore {norm_handle} --pen {pen_slug}` again if you still intend to restore the returning member, or have them choose a different handle."
+                        "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and its 7-day `hogman pen restore` window expired; refusing to approve. Run `hogman pen restore {norm_handle} --pen {pen_slug}` again if you still intend to restore the returning member, or have them choose a different handle."
                     );
                 }
                 PendingRestoreStatus::None | PendingRestoreStatus::Stale => {
                     bail!(
-                        "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {norm_handle} --pen {pen_slug}` to deliberately restore the returning member."
+                        "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman pen restore {norm_handle} --pen {pen_slug}` to deliberately restore the returning member."
                     );
                 }
             }
@@ -629,7 +629,7 @@ pub async fn backfill_join_drop_directory_if_missing(
         } else {
             if hydrated.snapshot.handles_exhausted() {
                 bail!(
-                    "refusing directory backfill for new handle '@{norm_handle}' in pen '{pen_slug}': retired handles reached the 512-entry limit (handles_exhausted); resolve with `hogman recover --pen {pen_slug} --clear-retired-handles`"
+                    "refusing directory backfill for new handle '@{norm_handle}' in pen '{pen_slug}': retired handles reached the 512-entry limit (handles_exhausted); resolve with `hogman pen recover --pen {pen_slug} --clear-retired-handles`"
                 );
             }
             Some(generate_unique_member_id(&hydrated.snapshot)?)
@@ -706,14 +706,14 @@ pub async fn approve_pobox_join_drop(
         sync_authority_state_from_registry(store, client, sk_owner, &drop.group_id).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             drop.pen_slug,
             drop.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             drop.pen_slug,
             drop.pen_slug
         );
@@ -833,14 +833,14 @@ pub async fn approve_pobox_join_drop(
                 }
                 PendingRestoreStatus::Expired => {
                     bail!(
-                        "Handle '@{final_handle}' was previously retired in pen '{}' and its 7-day `hogman member restore` window expired; refusing to approve. Run `hogman member restore {final_handle} --pen {}` again if you still intend to restore the returning member, or have them choose a different handle.",
+                        "Handle '@{final_handle}' was previously retired in pen '{}' and its 7-day `hogman pen restore` window expired; refusing to approve. Run `hogman pen restore {final_handle} --pen {}` again if you still intend to restore the returning member, or have them choose a different handle.",
                         drop.pen_slug,
                         drop.pen_slug
                     );
                 }
                 PendingRestoreStatus::None | PendingRestoreStatus::Stale => {
                     bail!(
-                        "Handle '@{final_handle}' was previously retired in pen '{}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {final_handle} --pen {}` to deliberately restore the returning member.",
+                        "Handle '@{final_handle}' was previously retired in pen '{}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman pen restore {final_handle} --pen {}` to deliberately restore the returning member.",
                         drop.pen_slug,
                         drop.pen_slug
                     );
@@ -857,7 +857,7 @@ pub async fn approve_pobox_join_drop(
         } else {
             if hydrated.snapshot.handles_exhausted() {
                 bail!(
-                    "cannot approve new handle '@{final_handle}' in pen '{}': retired handles reached the 512-entry limit (handles_exhausted); resolve with `hogman recover --pen {} --clear-retired-handles`",
+                    "cannot approve new handle '@{final_handle}' in pen '{}': retired handles reached the 512-entry limit (handles_exhausted); resolve with `hogman pen recover --pen {} --clear-retired-handles`",
                     drop.pen_slug,
                     drop.pen_slug
                 );
@@ -913,7 +913,7 @@ pub async fn approve_pobox_join_drop(
                     group_id = %drop.group_id.to_hex(),
                     door_id = %hex::encode(drop.door_id),
                     %err,
-                    "failed closing JoinPen PO Box door after approval; keeping local door secret so `hogman close` can retry"
+                    "failed closing JoinPen PO Box door after approval; keeping local door secret so `hogman open --close` can retry"
                 );
                 approved.door_closed = false;
             }
@@ -1088,7 +1088,7 @@ pub async fn approve_pobox_owner_own_device_drop(
         sync_authority_state_from_registry(store, client, sk_owner, &drop.group_id).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             drop.pen_slug,
             drop.pen_slug
         );
@@ -1101,7 +1101,7 @@ pub async fn approve_pobox_owner_own_device_drop(
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             drop.pen_slug,
             drop.pen_slug
         );
@@ -1213,7 +1213,7 @@ pub async fn approve_pobox_owner_own_device_drop(
                 group_id = %drop.group_id.to_hex(),
                 door_id = %hex::encode(drop.door_id),
                 %err,
-                "failed closing AddOwnDevice PO Box door after owner approval; keeping local door secret so `hogman close` can retry"
+                "failed closing AddOwnDevice PO Box door after owner approval; keeping local door secret so `hogman open --close` can retry"
             );
             approved.door_closed = false;
         }
@@ -1427,12 +1427,12 @@ pub async fn process_pobox_owner_request(
         .unwrap_or_else(|| req.group_id.to_hex());
     if state.is_frozen() {
         bail!(
-            "pen '{pen_label}' is frozen due to a security conflict; run `hogman recover --pen {pen_label}` with your 24-word recovery phrase"
+            "pen '{pen_label}' is frozen due to a security conflict; run `hogman pen recover --pen {pen_label}` with your 24-word recovery phrase"
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{pen_label}'; run this command on your owner device (or recover ownership with `hogman recover --pen {pen_label}`)"
+            "this is an owner-only action for pen '{pen_label}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {pen_label}`)"
         );
     }
     if state.owner_epoch() != req.owner_epoch {

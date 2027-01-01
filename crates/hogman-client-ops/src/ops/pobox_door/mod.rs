@@ -91,7 +91,7 @@ pub const KNOCK_WAIT_TIMEOUT_MSG: &str = "waiting for approval — daemon will f
 
 /// Message displayed when `hogman knock` times out and automatic background service setup is disabled.
 pub const KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG: &str =
-    "waiting for approval — run 'hogman sync' once approved";
+    "waiting for approval — run 'hogman status --sync' once approved";
 
 // ---------------------------------------------------------------------------
 // Startup sweep & duration parsing
@@ -404,7 +404,7 @@ pub async fn open_pobox_door_with_client(
             }
             Ok(Some(_)) => {
                 bail!(
-                    "pen '{}' already has an open door ({rem} left); run `hogman open --show --pen {}` to view its key, or `hogman close --pen {}` to close it",
+                    "pen '{}' already has an open door ({rem} left); run `hogman open --show --pen {}` to view its key, or `hogman open --close --pen {}` to close it",
                     rec.pen_slug,
                     rec.pen_slug,
                     rec.pen_slug
@@ -412,7 +412,7 @@ pub async fn open_pobox_door_with_client(
             }
             Err(err) => {
                 bail!(
-                    "pen '{}' already has a locally tracked open door ({rem} left) and could not verify its status ({err}); run `hogman open --show --pen {}` to view its key, or `hogman close --pen {}` to close it",
+                    "pen '{}' already has a locally tracked open door ({rem} left) and could not verify its status ({err}); run `hogman open --show --pen {}` to view its key, or `hogman open --close --pen {}` to close it",
                     rec.pen_slug,
                     rec.pen_slug,
                     rec.pen_slug
@@ -434,7 +434,7 @@ pub async fn open_pobox_door_with_client(
         sync_authority_state_from_registry(store, client, sync_sk, &rec.group_id).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -674,7 +674,7 @@ pub(super) fn verify_directory_owner_ek<'a>(
     let actual = compute_owner_ek_hash(dir_ek)?;
     if !bool::from(actual.ct_eq(expected_ek_hash)) {
         bail!(
-            "pen '{pen_slug}' directory owner encryption key does not match the pen's committed key; run `hogman sync --pen {pen_slug}`"
+            "pen '{pen_slug}' directory owner encryption key does not match the pen's committed key; run `hogman status --sync --pen {pen_slug}`"
         );
     }
     Ok((dir_ek, expected_ek_hash))

@@ -538,8 +538,11 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         personal_err
             .to_string()
             .contains("Hosting is not enabled on this computer")
-            && personal_err.to_string().contains("hogman server enable"),
-        "expected uniform #4669 hosting gate error, got: {personal_err}"
+            && personal_err
+                .to_string()
+                .contains("re-enroll this device without `--client-only`")
+            && !personal_err.to_string().contains("hogman server enable"),
+        "expected uniform #4669 hosting gate error without removed server enable hint, got: {personal_err}"
     );
 
     // 2. Server publishes a Web share, a Folder share (cross-platform Unix+Windows `#6472`),
@@ -2687,7 +2690,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
 /// End-to-end Layer-1 Phase-B Identity test (`v0.2.15` §4 + Layer-1 Identity v1.1):
 /// 1. Phase-B pen assigns a shared non-zero 16-byte `member_id` across multi-device members.
 /// 2. Phase-B `rename_member` preserves `member_id`, retires `(old, mid)`, blocks reusing retired handles.
-/// 3. Phase-B `JoinPen` approve mints unique `member_id`, rejects retired handles with `hogman member restore`
+/// 3. Phase-B `JoinPen` approve mints unique `member_id`, rejects retired handles with `hogman pen restore`
 ///    guidance, rejects unseen handles when `handles_exhausted()`.
 /// 4. Kicking a member retires `(handle, mid)`; `plan_restore_member` + `restore_member` restores that
 ///    exact `original_member_id` upon re-enrollment (even when `handles_exhausted() == true`), and
@@ -2912,7 +2915,9 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     .await
     .expect_err("JoinPen approve with retired handle must fail closed");
     assert!(
-        retired_join_err.to_string().contains("hogman member restore alice"),
+        retired_join_err
+            .to_string()
+            .contains("hogman pen restore alice"),
         "expected restore hint, got: {retired_join_err}"
     );
 
@@ -3122,7 +3127,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     assert_eq!(cap_dir.handles_exhausted_at_unix, Some(1_780_000_123));
     assert!(cap_dir.handles_exhausted());
 
-    // 9. `hogman recover --clear-retired-handles` clears `retired_handles` and `handles_exhausted_at_unix`!
+    // 9. `hogman pen recover --clear-retired-handles` clears `retired_handles` and `handles_exhausted_at_unix`!
     let rec_plan = plan_recover_rotate_owner_with_options(
         &o_store,
         "myfarm",

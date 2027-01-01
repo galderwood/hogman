@@ -668,6 +668,139 @@ mod tests {
         );
     }
 
+    struct WindowsFakeRunner {
+        daemon_running: bool,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl WindowsFakeRunner {
+        fn new(daemon_running: bool) -> Self {
+            Self {
+                daemon_running,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.lock().expect("lock calls").clone()
+        }
+    }
+
+    impl CommandRunner for WindowsFakeRunner {
+        fn run(&self, program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
+            self.calls
+                .lock()
+                .expect("lock calls")
+                .push((program.to_owned(), args.to_vec()));
+            if args.first().map(String::as_str) == Some("/Query") {
+                let status_line = if self.daemon_running {
+                    "Status:                               Running\n"
+                } else {
+                    "Status:                               Ready\n"
+                };
+                return Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: format!(
+                        "TaskName:                             {}\n{status_line}",
+                        crate::service::windows::windows_task_name(ServiceKind::Daemon)
+                    ),
+                    stderr: String::new(),
+                });
+            }
+            Ok(CmdOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn restarts_running_daemon_on_update_windows_and_old_v0217_daemon_unit_parses() {
+        use clap::Parser;
+
+        // Installed v0.2.17 macOS launchd / Windows Task Scheduler / systemd units invoke
+        // the hidden `daemon` subcommand with `--state-dir` either before or after `daemon`.
+        for argv in [
+            ["hogman", "--state-dir", "/tmp/hogman-state", "daemon"].as_slice(),
+            ["hogman", "daemon", "--state-dir", "/tmp/hogman-state"].as_slice(),
+        ] {
+            let parsed = crate::cli::Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("old v0.2.17 unit argv {argv:?} must parse: {e}"));
+            assert!(
+                matches!(parsed.command, crate::cli::Commands::Daemon { .. }),
+                "expected Commands::Daemon for {argv:?}"
+            );
+            assert_eq!(
+                parsed.state_dir.as_deref(),
+                Some(std::path::Path::new("/tmp/hogman-state"))
+            );
+        }
+
+        // macOS launchd restart check on pre-existing unit.
+        let tmp_mac = TestDir::new("daemon-restart-v0217-mac");
+        let mac_env = setup_launchd_env(tmp_mac.path(), true);
+        let mac_runner = Arc::new(FakeRunner::new(true, false));
+        let mac_results = restart_updated_services_with_env(
+            &mac_env,
+            true,
+            false,
+            false,
+            true,
+            Arc::clone(&mac_runner),
+            None,
+        );
+        assert_eq!(mac_results.len(), 1);
+        assert!(mac_results[0].restarted);
+        assert!(mac_results[0].warning.is_none());
+
+        // Windows Task Scheduler restart check via mock `schtasks.exe`.
+        let tmp_win = TestDir::new("daemon-restart-v0217-win");
+        let win_env = ServiceEnv {
+            platform: ServicePlatform::Windows,
+            home_dir: Some(tmp_win.path().to_path_buf()),
+            xdg_config_home: None,
+            xdg_runtime_dir: None,
+            state_dir: tmp_win.path().to_path_buf(),
+            service_dir_override: Some(tmp_win.path().to_path_buf()),
+            uid: None,
+            sudo_uid: None,
+            windows_user_sid: Some("S-1-5-21-100-200-300-1001".to_owned()),
+            hogman_bin: None,
+        };
+        let win_runner = Arc::new(WindowsFakeRunner::new(true));
+        let win_results = restart_updated_services_with_env(
+            &win_env,
+            true,
+            false,
+            false,
+            true,
+            Arc::clone(&win_runner),
+            None,
+        );
+        assert_eq!(win_results.len(), 1);
+        assert_eq!(win_results[0].service, ServiceKind::Daemon.service_name());
+        assert!(win_results[0].restarted);
+        assert!(win_results[0].warning.is_none());
+
+        let expected_task = crate::service::windows::windows_task_name(ServiceKind::Daemon);
+        let calls = win_runner.recorded_calls();
+        assert!(
+            calls.iter().any(|(prog, args)| prog == "schtasks.exe"
+                && args.first().map(String::as_str) == Some("/End")
+                && args.contains(&expected_task.to_owned())),
+            "expected schtasks.exe /End for {expected_task}, got: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(prog, args)| prog == "schtasks.exe"
+                && args.first().map(String::as_str) == Some("/Run")
+                && args.contains(&expected_task.to_owned())),
+            "expected schtasks.exe /Run for {expected_task}, got: {calls:?}"
+        );
+    }
+
     #[test]
     fn does_not_start_installed_but_stopped_daemon_on_update() {
         let tmp = TestDir::new("daemon-stopped");

@@ -1234,8 +1234,8 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
     .expect_err("HTTPS share without active CertGrant must fail fast");
     let msg = web_err.to_string();
     assert!(
-        msg.contains("hogman server enable") && msg.contains("@alice/alice-box"),
-        "expected actionable server enable guidance, got: {msg}"
+        msg.contains("hogman pen renew --pen myfarm") && !msg.contains("hogman server enable"),
+        "expected actionable pen renew guidance without removed server enable, got: {msg}"
     );
 
     // 2. UDP/TCP+UDP listener (`hogman listen --proto tcp_udp`) succeeds cleanly without any CertGrant!

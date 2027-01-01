@@ -162,7 +162,7 @@ pub async fn execute_unlock_owner_vault(
 }
 
 pub fn format_in_flight_interrupt_warning(op: &str) -> String {
-    format!("Interrupted during {op}; run `hogman sync` to reconcile local state.")
+    format!("Interrupted during {op}; run `hogman status --sync` to reconcile local state.")
 }
 
 /// Fail-closed mutation guard blocking `o`, `a`, `x`, `n`, `m`, and `s` on non-active pens.
@@ -176,12 +176,12 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
     }
     if lower.starts_with("frozen") {
         return Err(format!(
-            "Pen '{slug}' is frozen — recover with `hogman recover --pen {slug}` before mutating."
+            "Pen '{slug}' is frozen — recover with `hogman pen recover --pen {slug}` before mutating."
         ));
     }
     if lower.starts_with("quarantined") {
         return Err(format!(
-            "Pen '{slug}' is quarantined — recover with `hogman recover --pen {slug}` before mutating."
+            "Pen '{slug}' is quarantined — recover with `hogman pen recover --pen {slug}` before mutating."
         ));
     }
     if lower == "pending" || pen.head_seq == 0 {
@@ -1004,7 +1004,7 @@ pub async fn execute_approval_action(
             let msg = if approved.is_host {
                 format!("Approved own device '{d}' for '@{h}' in '{p}' (desktop hosting enabled; seq={}).", approved.entry_seq)
             } else {
-                format!("Approved own device '{d}' for '@{h}' in '{p}' (client-only; seq={}). To host on that device: hogman server enable {h} {d}", approved.entry_seq)
+                format!("Approved own device '{d}' for '@{h}' in '{p}' (client-only; seq={}).", approved.entry_seq)
             };
             let (logs, toast, close_id) = if approved.door_closed {
                 (vec![(LogLevel::Ok, msg)], (LogLevel::Ok, format!("Approved own device @{h} / {d}")), door_opt)

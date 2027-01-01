@@ -657,7 +657,7 @@ async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuse
                 .expect_err("kick_devices must refuse active owner device even by 64-hex");
         assert!(
             err.to_string().contains(
-                "cannot kick the active owner device; use 'hogman recover' to rotate owner keys"
+                "cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys"
             ),
             "unexpected self-kick error: {err}"
         );
@@ -1098,7 +1098,7 @@ async fn d106_recover_default_wipes_thief_device_grants_poisoned_directory_and_s
     assert!(summary.contains("Directory rebuilt cleanly"));
     assert!(summary.contains("hogman open"));
     assert!(summary.contains("hogman knock"));
-    assert!(summary.contains("hogman approve"));
+    assert!(summary.contains("hogman inbox approve"));
 
     fx.shutdown().await;
 
@@ -1735,7 +1735,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
     assert!(dry_out.contains("Local pen status will remain Quarantined on this machine"));
     assert!(dry_out.contains("hogman open --pen myfarm"));
     assert!(dry_out.contains("hogman knock <door-key>"));
-    assert!(dry_out.contains("hogman approve --pen myfarm"));
+    assert!(dry_out.contains("hogman inbox approve --pen myfarm"));
     assert!(dry_out.contains("Active devices to revoke (1):"));
     assert!(dry_out.contains(&evil_pk.to_hex()));
     assert!(dry_out.contains("Active devices to keep (0):"));
@@ -1768,7 +1768,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
     ));
     assert!(exec_out.contains("hogman open --pen myfarm"));
     assert!(exec_out.contains("hogman knock <door-key>"));
-    assert!(exec_out.contains("hogman approve --pen myfarm"));
+    assert!(exec_out.contains("hogman inbox approve --pen myfarm"));
 
     let reg_after = fx.registry.authority_state(fx.group_id).unwrap();
     assert_eq!(reg_after.owner_epoch(), 2);
@@ -2207,7 +2207,7 @@ async fn v0215_kick_whole_member_default_handle_only_and_single_device_selectors
     .await
     .expect_err("bare owner device name must fail closed");
     assert!(
-        owner_dev_err.to_string().contains("hogman recover"),
+        owner_dev_err.to_string().contains("hogman pen recover"),
         "unexpected owner-box bare error: {owner_dev_err}"
     );
 
@@ -2537,7 +2537,7 @@ async fn v0215_kick_interactive_device_picker_tty_non_tty_and_owner_secondary() 
     .expect_err("owner --device with 0 secondaries must fail closed");
     assert!(
         no_sec_err.to_string().contains("no secondary devices")
-            && no_sec_err.to_string().contains("hogman recover"),
+            && no_sec_err.to_string().contains("hogman pen recover"),
         "unexpected no-secondaries error: {no_sec_err}"
     );
 
@@ -2557,7 +2557,7 @@ async fn v0215_kick_interactive_device_picker_tty_non_tty_and_owner_secondary() 
     assert!(
         self_slash_err
             .to_string()
-            .contains("cannot kick the active owner device; use 'hogman recover'"),
+            .contains("cannot kick the active owner device; use 'hogman pen recover'"),
         "unexpected @owner/owner-box error: {self_slash_err}"
     );
 
@@ -3173,23 +3173,21 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "set_pen_relays with invalid http relay must return explicit error"
     );
 
-    let set_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        state_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "pen",
-        "set-relays",
+    let explicit_relays = vec![
+        url::Url::parse("https://relay-one.hogman.example/").unwrap(),
+        url::Url::parse("https://relay-two.hogman.example").unwrap(),
+    ];
+    set_pen_relays(
+        &mut store,
+        &hot_kc,
+        &owner_vault,
         "cleanfarm",
-        "--relay",
-        "https://relay-one.hogman.example/",
-        "--relay",
-        "https://relay-two.hogman.example",
-    ])
-    .unwrap();
-    run_cli(set_cli)
-        .await
-        .expect("hogman pen set-relays succeeds");
+        &explicit_relays,
+        false,
+        true,
+    )
+    .await
+    .expect("set_pen_relays succeeds");
 
     store.reload().unwrap();
     let rec_signed = store.find_by_slug("cleanfarm").unwrap().clone();
@@ -3207,21 +3205,6 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
             "https://relay-two.hogman.example".to_owned(),
         ]
     );
-
-    // `hogman pen relays` succeeds cleanly (human and JSON).
-    let show_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        state_dir.to_str().unwrap(),
-        "pen",
-        "relays",
-        "cleanfarm",
-        "--json",
-    ])
-    .unwrap();
-    run_cli(show_cli)
-        .await
-        .expect("hogman pen relays --json succeeds");
 
     // Syncing ignores the unsigned registry relay while owner-signed relays are set.
     let sync_signed = sync_pen_once(
@@ -3243,21 +3226,18 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         ]
     );
 
-    // `hogman pen set-relays --clear` clears owner_signed_relay_urls and publishes [].
-    let clear_cli = Cli::try_parse_from([
-        "hogman",
-        "--state-dir",
-        state_dir.to_str().unwrap(),
-        "--allow-insecure-http",
-        "pen",
-        "set-relays",
+    // Clearing owner-signed relays publishes [] and removes owner_signed_relay_urls.
+    set_pen_relays(
+        &mut store,
+        &hot_kc,
+        &owner_vault,
         "cleanfarm",
-        "--clear",
-    ])
-    .unwrap();
-    run_cli(clear_cli)
-        .await
-        .expect("hogman pen set-relays --clear succeeds");
+        &[],
+        false,
+        true,
+    )
+    .await
+    .expect("set_pen_relays clear succeeds");
     store.reload().unwrap();
     let rec_cleared = store.find_by_slug("cleanfarm").unwrap().clone();
     assert!(rec_cleared.owner_signed_relay_urls.is_empty());

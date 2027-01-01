@@ -389,7 +389,7 @@ pub(crate) async fn fetch_and_unwrap_device_gmk(
         Some(w) => w,
         None => find_inline_wrap_for_device(state, device_pubkey).ok_or_else(|| {
             anyhow::anyhow!(
-                "no encrypted pen key found for device {} (owner epoch {}, key epoch {}); run `hogman sync` or ask the pen owner to re-enroll this device with `hogman open`",
+                "no encrypted pen key found for device {} (owner epoch {}, key epoch {}); run `hogman status --sync` or ask the pen owner to re-enroll this device with `hogman open`",
                 device_pubkey.to_hex(),
                 state.owner_epoch(),
                 state.gmk_epoch()
@@ -428,14 +428,14 @@ pub async fn load_or_unwrap_verified_pen_gmk(
     let device_pubkey = sk_transport.public_key();
     if state.revoked_pubkeys().contains(&device_pubkey) {
         bail!(
-            "device {} has been revoked in pen {}; refusing to unlock pen encryption key (re-enroll with `hogman open` -> `hogman knock` -> `hogman approve`)",
+            "device {} has been revoked in pen {}; refusing to unlock pen encryption key (re-enroll with `hogman open` -> `hogman knock` -> `hogman inbox approve`)",
             device_pubkey.to_hex(),
             group_id.to_hex()
         );
     }
     if state.is_frozen() {
         bail!(
-            "pen {} is frozen due to a security conflict; run `hogman recover` with your 24-word recovery phrase",
+            "pen {} is frozen due to a security conflict; run `hogman pen recover` with your 24-word recovery phrase",
             group_id.to_hex()
         );
     }
@@ -447,7 +447,7 @@ pub async fn load_or_unwrap_verified_pen_gmk(
     }
     if !state.active_devices().contains_key(&device_pubkey) {
         bail!(
-            "device {} is not active in pen {} (seq={}); run `hogman sync` or re-enroll with `hogman open`",
+            "device {} is not active in pen {} (seq={}); run `hogman status --sync` or re-enroll with `hogman open`",
             device_pubkey.to_hex(),
             group_id.to_hex(),
             state.head_seq()
@@ -464,7 +464,7 @@ pub async fn load_or_unwrap_verified_pen_gmk(
             rec.verify_authority_state(state)?;
             if !matches!(rec.status, PenLifecycleStatus::Active) {
                 return Err(crate::CliError::Config(format!(
-                    "pen {} is not active; refusing to save unlocked pen encryption key (run `hogman sync` or `hogman recover`)",
+                    "pen {} is not active; refusing to save unlocked pen encryption key (run `hogman status --sync` or `hogman pen recover`)",
                     group_id.to_hex()
                 )));
             }

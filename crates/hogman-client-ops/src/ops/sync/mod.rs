@@ -92,7 +92,7 @@ pub fn log_sync_pending_notices_warn(outcome: &SyncPenOutcome) {
             handle = %dev.handle,
             device_name = %dev.device_name,
             fingerprint = %dev.fingerprint,
-            "SECURITY NOTICE: new device added to your member account; run `hogman status` or `hogman sync` to inspect and contact your pen owner if unrecognized"
+            "SECURITY NOTICE: new device added to your member account; run `hogman status` or `hogman status --sync` to inspect and contact your pen owner if unrecognized"
         );
     }
     if outcome.hosting_enabled_notice {

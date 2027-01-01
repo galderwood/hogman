@@ -255,14 +255,14 @@ pub async fn issue_cert_grant(
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "issuing a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "issuing a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -404,14 +404,14 @@ pub async fn revoke_cert_grant(
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "revoking a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "revoking a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -533,7 +533,7 @@ pub async fn renew_due_cert_grants(
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -543,7 +543,7 @@ pub async fn renew_due_cert_grants(
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "renewing host certificate grants is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "renewing host certificate grants is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );

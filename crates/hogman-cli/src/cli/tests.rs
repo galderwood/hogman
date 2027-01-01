@@ -9,7 +9,6 @@ use hogman_dag::{
     derive_pen_transport_key, sign_device_pop, wrap_gmk,
 };
 
-use crate::cli::args::GrantCommand;
 use crate::cli::terminal::ScriptedIo;
 use crate::state::ClientStore;
 
@@ -248,35 +247,12 @@ fn clap_parses_all_v2_subcommands() {
             "--max-drops",
             "10",
         ],
-        vec!["hogman", "close"],
-        vec!["hogman", "close", "--pen", "myfarm"],
-        vec!["hogman", "close", "--all"],
+        vec!["hogman", "open", "--close"],
+        vec!["hogman", "open", "--close", "--pen", "myfarm"],
+        vec!["hogman", "open", "--close", "--all"],
         vec!["hogman", "open", "--own-device", "--pen", "myfarm"],
-        vec!["hogman", "approve", "--pen", "myfarm"],
-        vec![
-            "hogman", "server", "enable", "alice", "macbook", "--pen", "myfarm",
-        ],
-        vec![
-            "hogman", "server", "disable", "alice", "macbook", "--pen", "myfarm",
-        ],
-        vec!["hogman", "pen", "relays", "myfarm"],
-        vec!["hogman", "pen", "relays", "myfarm", "--json"],
-        vec![
-            "hogman",
-            "pen",
-            "set-relays",
-            "myfarm",
-            "--relay",
-            "https://relay.example.net",
-        ],
-        vec![
-            "hogman",
-            "pen",
-            "set-relays",
-            "myfarm",
-            "--clear",
-            "--offline",
-        ],
+        vec!["hogman", "inbox", "approve", "--pen", "myfarm"],
+        vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--code", "123456"],
         vec![
             "hogman",
             "knock",
@@ -291,6 +267,7 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
+            "inbox",
             "approve",
             "--pen",
             "myfarm",
@@ -312,7 +289,8 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
-            "shout",
+            "msg",
+            "--all",
             "maintenance at 5",
             "--pen",
             "myfarm",
@@ -320,7 +298,8 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
-            "shout",
+            "msg",
+            "--all",
             "deploying v2",
             "--pen",
             "myfarm",
@@ -328,10 +307,18 @@ fn clap_parses_all_v2_subcommands() {
             "ci-bot/v1",
         ],
         vec!["hogman", "inbox", "--pen", "myfarm"],
+        vec!["hogman", "inbox", "--pen", "myfarm", "--msg"],
+        vec!["hogman", "inbox", "--pen", "myfarm", "--file"],
+        vec!["hogman", "inbox", "--pen", "myfarm", "--request"],
         vec!["hogman", "inbox", "--pen", "myfarm", "--app", "hogman.send"],
-        vec!["hogman", "events"],
-        vec!["hogman", "events", "--json"],
-        vec!["hogman", "events", "--pen", "demo", "--json"],
+        vec!["hogman", "inbox", "receive"],
+        vec!["hogman", "inbox", "receive", "list"],
+        vec!["hogman", "dev", "events"],
+        vec!["hogman", "dev", "events", "--json"],
+        vec!["hogman", "dev", "events", "--pen", "demo", "--json"],
+        vec!["hogman", "dev", "proxy-url"],
+        vec!["hogman", "dev", "proxy-url", "--all", "--json"],
+        vec!["hogman", "dev", "stream", "listen", "--allow", "@alice/box"],
         vec![
             "hogman",
             "inbox",
@@ -346,14 +333,16 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
-        vec!["hogman", "sync", "--pen", "myfarm"],
+        vec!["hogman", "status", "--sync", "--pen", "myfarm"],
         vec![
             "hogman",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "myfarm",
             "--registry",
@@ -361,7 +350,8 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "myfarm",
             "--registry",
@@ -447,7 +437,7 @@ fn clap_parses_all_v2_subcommands() {
             "--pen",
             "homelab",
         ],
-        vec!["hogman", "sync"],
+        vec!["hogman", "status", "--sync"],
         vec![
             "hogman",
             "listen",
@@ -461,7 +451,7 @@ fn clap_parses_all_v2_subcommands() {
             "homelab",
         ],
         vec!["hogman", "listen", "remove", "mc", "--pen", "homelab"],
-        vec!["hogman", "unshare", "immich", "--pen", "homelab"],
+        vec!["hogman", "share", "remove", "immich", "--pen", "homelab"],
         vec!["hogman", "listen", "list"],
         vec!["hogman", "listen", "list", "--pen", "homelab", "--json"],
         vec!["hogman", "connect", "list"],
@@ -479,8 +469,6 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec!["hogman", "apply"],
         vec!["hogman", "apply", "hogman.toml", "--pen", "homelab", "--dry-run", "--prune"],
-        vec!["hogman", "export"],
-        vec!["hogman", "export", "--pen", "homelab", "-o", "hogman.toml"],
         vec![
             "hogman", "share", "url", "--pen", "myfarm", "--share", "photos",
         ],
@@ -505,9 +493,10 @@ fn clap_parses_all_v2_subcommands() {
             "--peer",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
-        vec!["hogman", "recover", "--pen", "myfarm"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm"],
         vec![
             "hogman",
+            "pen",
             "recover",
             "--pen",
             "myfarm",
@@ -516,6 +505,7 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec![
             "hogman",
+            "pen",
             "recover",
             "--pen",
             "myfarm",
@@ -523,10 +513,19 @@ fn clap_parses_all_v2_subcommands() {
             "--revoke",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
-        vec!["hogman", "recover", "--pen", "myfarm", "--dry-run"],
-        vec!["hogman", "recover", "--pen", "myfarm", "--yes"],
-        vec!["hogman", "recover", "--pen", "myfarm", "-y"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--dry-run"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--yes"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "-y"],
+        vec!["hogman", "pen", "leave", "myfarm", "--yes"],
+        vec!["hogman", "pen", "lock", "--pen", "myfarm"],
+        vec!["hogman", "pen", "unlock", "--pen", "myfarm"],
+        vec!["hogman", "pen", "unlock-to-file", "--pen", "myfarm"],
+        vec!["hogman", "pen", "passwd", "--pen", "myfarm"],
+        vec!["hogman", "pen", "rename", "old", "new"],
+        vec!["hogman", "pen", "restore", "old"],
+        vec!["hogman", "pen", "renew", "--pen", "myfarm"],
         vec!["hogman", "doctor"],
+        vec!["hogman", "doctor", "--fix"],
         vec!["hogman", "native-host"],
         vec![
             "hogman",
@@ -585,9 +584,17 @@ fn clap_parses_all_v2_subcommands() {
             "alice",
             "--is-host",
         ],
-        // #4375: approve MUST NOT accept --is-host or --server (role comes from verified enc_meta).
-        vec!["hogman", "approve", "--pen", "myfarm", "--is-host"],
-        vec!["hogman", "approve", "--pen", "myfarm", "--server"],
+        // #4375: inbox approve MUST NOT accept --is-host or --server (role comes from verified enc_meta).
+        vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--is-host"],
+        vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--server"],
+        // D-133: open --verify and --own-device are mutually exclusive; --close conflicts with --verify/--own-device.
+        vec!["hogman", "open", "--verify", "--own-device"],
+        vec!["hogman", "open", "--close", "--verify"],
+        vec!["hogman", "open", "--close", "--own-device"],
+        vec!["hogman", "open", "--door-id", "deadbeef"],
+        vec!["hogman", "doctor", "--fix", "--reset-state"],
+        vec!["hogman", "status", "--pen", "myfarm", "--save-registry"],
+        vec!["hogman", "status", "--sync", "--pen", "myfarm", "--save-registry"],
         vec![
             "hogman",
             "kick",
@@ -606,10 +613,10 @@ fn clap_parses_all_v2_subcommands() {
             "--confirm",
             "--offline",
         ],
-        vec!["hogman", "sync", "--pen", "myfarm", "--save-registry"],
         // Retired background auto-renew flags (`--no-auto-renew`, `--auto-renew`) must fail clap cleanly.
         vec![
             "hogman",
+            "inbox",
             "approve",
             "--pen",
             "myfarm",
@@ -840,7 +847,7 @@ fn clap_parses_all_v2_subcommands() {
         );
     }
 
-    // Verify `issue-grant` and `grant renew --ttl-days` parse cleanly.
+    // Verify `issue-grant` and `pen renew --ttl-days` parse cleanly.
     let ig_default = Cli::try_parse_from([
         "hogman",
         "issue-grant",
@@ -858,31 +865,31 @@ fn clap_parses_all_v2_subcommands() {
         }
         other => panic!("unexpected command: {other:?}"),
     }
-    let gr_default = Cli::try_parse_from(["hogman", "grant", "renew", "--pen", "myfarm"])
-        .expect("parse default grant renew");
+    let gr_default = Cli::try_parse_from(["hogman", "pen", "renew", "--pen", "myfarm"])
+        .expect("parse default pen renew");
     match gr_default.command {
-        Commands::Grant {
-            action: GrantCommand::Renew { ttl_days, .. },
+        Commands::Pen {
+            action: PenCommand::Renew { ttl_days, .. },
         } => {
-            assert_eq!(ttl_days, 90, "grant renew must default --ttl-days to 90");
+            assert_eq!(ttl_days, 90, "pen renew must default --ttl-days to 90");
         }
         other => panic!("unexpected command: {other:?}"),
     }
     let gr_custom = Cli::try_parse_from([
         "hogman",
-        "grant",
+        "pen",
         "renew",
         "--pen",
         "myfarm",
         "--ttl-days",
         "14",
     ])
-    .expect("parse custom ttl grant renew");
+    .expect("parse custom ttl pen renew");
     match gr_custom.command {
-        Commands::Grant {
-            action: GrantCommand::Renew { ttl_days, .. },
+        Commands::Pen {
+            action: PenCommand::Renew { ttl_days, .. },
         } => {
-            assert_eq!(ttl_days, 14, "grant renew must accept custom --ttl-days");
+            assert_eq!(ttl_days, 14, "pen renew must accept custom --ttl-days");
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -1246,15 +1253,17 @@ async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
     std::fs::create_dir_all(&empty_dir).unwrap();
 
     // 1. 0 local pens -> clear actionable error message.
-    let empty_err = run_cli_args(["hogman", "--state-dir", empty_dir.to_str().unwrap(), "sync"])
-        .await
-        .expect_err("sync with 0 pens must error clearly");
+    let empty_err = run_cli_args([
+        "hogman", "--state-dir", empty_dir.to_str().unwrap(), "status", "--sync",
+    ])
+    .await
+    .expect_err("status --sync with 0 pens must error clearly");
     assert!(
         empty_err.to_string().contains("no local pens found"),
         "expected 'no local pens found' message, got: {empty_err}"
     );
 
-    // 2. Enroll one client into TWO pens, then run `hogman sync` with zero pen flags!
+    // 2. Enroll one client into TWO pens, then run `hogman status --sync` with zero pen flags!
     let registry = MockRegistry::start().await;
     let reg_url = registry.public_url().clone();
 
@@ -1277,12 +1286,13 @@ async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
         assert_eq!(before.find_by_slug("penbeta").unwrap().head_seq, 0);
     }
 
-    // Run `hogman sync` with NO `--pen` and NO `--group-id` -> MUST sync BOTH pens!
+    // Run `hogman status --sync` with NO `--pen` and NO `--group-id` -> MUST sync BOTH pens!
     run_cli_args([
-        "hogman", "--state-dir", client_dir.to_str().unwrap(), "--allow-insecure-http", "sync",
+        "hogman", "--state-dir", client_dir.to_str().unwrap(), "--allow-insecure-http",
+        "status", "--sync",
     ])
     .await
-    .expect("hogman sync with no flags must sync all local pens");
+    .expect("hogman status --sync with no flags must sync all local pens");
 
     let after = ClientStore::open(client_dir).unwrap();
     let rec_a = after.find_by_slug("penalpha").unwrap();
@@ -1737,14 +1747,14 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
         );
     }
 
-    // 5. Rename `bob` -> `robert` via CLI (`hogman member rename bob robert`, resolving sole pen implicitly!).
+    // 5. Rename `bob` -> `robert` via CLI (`hogman pen rename bob robert`, resolving sole pen implicitly!).
     let dir_seq_before = owner_store.find_by_slug("renamepen").unwrap().directory_seq;
     run_cli_args([
         "hogman", "--state-dir", owner_dir.to_str().unwrap(), "--allow-insecure-http",
-        "member", "rename", "bob", "robert",
+        "pen", "rename", "bob", "robert",
     ])
     .await
-    .expect("CLI member rename succeeds");
+    .expect("CLI pen rename succeeds");
 
     owner_store.reload().unwrap();
     let dir_seq_after_online = {
@@ -2041,13 +2051,15 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         "pen cancel-delete must expose --recovery and --phrase-file:\n{cancel_delete_help}"
     );
     let leave_help = root
+        .find_subcommand_mut("pen")
+        .unwrap()
         .find_subcommand_mut("leave")
         .unwrap()
         .render_help()
         .to_string();
     assert!(
         leave_help.contains("--yes") && leave_help.contains("-y"),
-        "leave must expose -y/--yes:\n{leave_help}"
+        "pen leave must expose -y/--yes:\n{leave_help}"
     );
 
     let share_help = root
@@ -2083,11 +2095,13 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
-            "hogman msg" => 5,
-            "hogman inbox" => 6,
+            "hogman msg" => 7,
+            "hogman inbox" => 9,
+            "hogman inbox approve" => 4,
             "hogman knock" => 5,
+            "hogman open" => 5,
             "hogman init" => 4,
-            "hogman open" => 4,
+            "hogman doctor" => 4,
             _ => 3,
         };
         assert!(
@@ -2104,10 +2118,10 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     }
     check_visible_flag_budget(&root, "hogman");
 
-    // Verify `hogman member restore` has 3/3 visible flags (`--pen`, `--cancel`, `--yes`)
+    // Verify `hogman pen restore` has 3/3 visible flags (`--pen`, `--cancel`, `--yes`)
     // and parses `--cancel` cleanly while conflicting with `--yes`.
     let restore_help = root
-        .find_subcommand_mut("member")
+        .find_subcommand_mut("pen")
         .unwrap()
         .find_subcommand_mut("restore")
         .unwrap()
@@ -2116,16 +2130,16 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     for flag in ["--pen", "--cancel", "--yes"] {
         assert!(
             restore_help.contains(flag),
-            "member restore help must show {flag}:\n{restore_help}"
+            "pen restore help must show {flag}:\n{restore_help}"
         );
     }
-    match Cli::try_parse_from(["hogman", "member", "restore", "carol", "--cancel"])
+    match Cli::try_parse_from(["hogman", "pen", "restore", "carol", "--cancel"])
         .unwrap()
         .command
     {
-        Commands::Member {
+        Commands::Pen {
             action:
-                MemberCommand::Restore {
+                PenCommand::Restore {
                     handle,
                     cancel,
                     yes,
@@ -2136,11 +2150,11 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             assert!(cancel);
             assert!(!yes);
         }
-        other => panic!("unexpected member restore --cancel parse: {other:?}"),
+        other => panic!("unexpected pen restore --cancel parse: {other:?}"),
     }
     assert!(
-        Cli::try_parse_from(["hogman", "member", "restore", "carol", "--cancel", "--yes"]).is_err(),
-        "--cancel and --yes must conflict on `hogman member restore`"
+        Cli::try_parse_from(["hogman", "pen", "restore", "carol", "--cancel", "--yes"]).is_err(),
+        "--cancel and --yes must conflict on `hogman pen restore`"
     );
 
     // Verify `kick --help` shows `--yes` (not `--confirm`), while `--confirm` still parses as alias!
@@ -2342,9 +2356,11 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         "hidden flags must continue to parse cleanly"
     );
 
-    // Verify `recover --help` exposes only `--pen`, `--keep-device`, `--dry-run` (<= 3 visible
+    // Verify `pen recover --help` exposes only `--pen`, `--keep-device`, `--dry-run` (<= 3 visible
     // flags) while keeping advanced/non-interactive flags hidden yet parseable.
     let recover_help = root
+        .find_subcommand_mut("pen")
+        .unwrap()
         .find_subcommand_mut("recover")
         .unwrap()
         .render_help()
@@ -2352,7 +2368,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     for visible_recover in ["--pen", "--keep-device", "--dry-run"] {
         assert!(
             recover_help.contains(visible_recover),
-            "recover --help must show {visible_recover}:\n{recover_help}"
+            "pen recover --help must show {visible_recover}:\n{recover_help}"
         );
     }
     for hidden_recover in [
@@ -2364,24 +2380,28 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     ] {
         assert!(
             !recover_help.contains(hidden_recover),
-            "hidden recover flag {hidden_recover} leaked into recover --help:\n{recover_help}"
+            "hidden pen recover flag {hidden_recover} leaked into pen recover --help:\n{recover_help}"
         );
     }
-    match Cli::try_parse_from(["hogman", "recover", "--pen", "myfarm", "--dry-run"])
+    match Cli::try_parse_from(["hogman", "pen", "recover", "--pen", "myfarm", "--dry-run"])
         .unwrap()
         .command
     {
-        Commands::Recover(args) => {
+        Commands::Pen {
+            action: PenCommand::Recover(args),
+        } => {
             assert!(args.dry_run);
             assert!(!args.yes);
         }
         other => panic!("unexpected: {other:?}"),
     }
-    match Cli::try_parse_from(["hogman", "recover", "--pen", "myfarm", "-y"])
+    match Cli::try_parse_from(["hogman", "pen", "recover", "--pen", "myfarm", "-y"])
         .unwrap()
         .command
     {
-        Commands::Recover(args) => {
+        Commands::Pen {
+            action: PenCommand::Recover(args),
+        } => {
             assert!(!args.dry_run);
             assert!(args.yes);
         }
@@ -2997,7 +3017,8 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
         &anyhow::Error::new(hogman_dag::DagError::PenPendingDelete { delete_seq: 7 }),
     );
     assert!(
-        pending_del.contains("hogman pen cancel-delete") && pending_del.contains("hogman recover"),
+        pending_del.contains("hogman pen cancel-delete")
+            && pending_del.contains("hogman pen recover"),
         "got: {pending_del}"
     );
 
@@ -3010,7 +3031,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
         &crate::ops::load_owner_secret_key(&empty_vault, dag.group_id).unwrap_err(),
     );
     assert!(
-        missing_owner.contains("owner key") && missing_owner.contains("hogman recover"),
+        missing_owner.contains("owner key") && missing_owner.contains("hogman pen recover"),
         "got: {missing_owner}"
     );
 
@@ -3020,7 +3041,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
     );
     assert!(
         missing_owner_kem.contains("owner encryption key")
-            && missing_owner_kem.contains("hogman recover"),
+            && missing_owner_kem.contains("hogman pen recover"),
         "got: {missing_owner_kem}"
     );
 
@@ -3101,7 +3122,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
     );
     assert!(
         missing_log.contains("no local pen state found")
-            && missing_log.contains("hogman sync --pen alpha"),
+            && missing_log.contains("hogman status --sync --pen alpha"),
         "got: {missing_log}"
     );
 
@@ -3110,7 +3131,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
         &super::stream::verify_pen_active_and_load_state(&mut store, "bravo").unwrap_err(),
     );
     assert!(
-        frozen_err.contains("hogman recover --pen bravo"),
+        frozen_err.contains("hogman pen recover --pen bravo"),
         "got: {frozen_err}"
     );
 
@@ -3119,7 +3140,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
         &super::stream::verify_pen_active_and_load_state(&mut store, "charlie").unwrap_err(),
     );
     assert!(
-        quarantined_err.contains("hogman recover --pen charlie"),
+        quarantined_err.contains("hogman pen recover --pen charlie"),
         "got: {quarantined_err}"
     );
 
@@ -3130,7 +3151,8 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
         &crate::ops::load_verified_pen_gmk(&empty_hot, &dag.state).unwrap_err(),
     );
     assert!(
-        missing_gmk.contains("pen encryption key") && missing_gmk.contains("hogman sync"),
+        missing_gmk.contains("pen encryption key")
+            && missing_gmk.contains("hogman status --sync"),
         "got: {missing_gmk}"
     );
 
@@ -3167,7 +3189,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
                 code: None,
                 message: "unauthorized".to_owned(),
             },
-            &["\nHint:", "hogman sync"],
+            &["\nHint:", "hogman status --sync"],
         ),
         (
             "reg_http_403",
@@ -3176,7 +3198,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
                 code: None,
                 message: "forbidden".to_owned(),
             },
-            &["\nHint:", "hogman sync"],
+            &["\nHint:", "hogman status --sync"],
         ),
         (
             "reg_http_404",
@@ -3185,7 +3207,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
                 code: None,
                 message: "pen not found".to_owned(),
             },
-            &["\nHint:", "hogman pen list", "hogman sync"],
+            &["\nHint:", "hogman pen list", "hogman status --sync"],
         ),
         (
             "reg_http_429",
@@ -3693,27 +3715,31 @@ fn step2a_knock_no_wait_visible_and_proxy_url_and_share_identity_headers_cli() {
         "knock --help must expose --no-wait:\n{knock_help}"
     );
 
-    // 2. `hogman proxy-url` parses default, `--pen`, `--all --json`, and rejects `--pen` + `--all`.
-    match Cli::try_parse_from(["hogman", "proxy-url"])
+    // 2. `hogman dev proxy-url` parses default, `--pen`, `--all --json`, and rejects `--pen` + `--all`.
+    match Cli::try_parse_from(["hogman", "dev", "proxy-url"])
         .unwrap()
         .command
     {
-        Commands::ProxyUrl { pen, all } => {
+        Commands::Dev {
+            action: DevCommand::ProxyUrl { pen, all },
+        } => {
             assert_eq!(pen, None);
             assert!(!all);
         }
         other => panic!("unexpected: {other:?}"),
     }
-    let parsed_all = Cli::try_parse_from(["hogman", "proxy-url", "--all", "--json"]).unwrap();
+    let parsed_all = Cli::try_parse_from(["hogman", "dev", "proxy-url", "--all", "--json"]).unwrap();
     assert!(parsed_all.json);
     match parsed_all.command {
-        Commands::ProxyUrl { pen, all } => {
+        Commands::Dev {
+            action: DevCommand::ProxyUrl { pen, all },
+        } => {
             assert_eq!(pen, None);
             assert!(all);
         }
         other => panic!("unexpected: {other:?}"),
     }
-    assert!(Cli::try_parse_from(["hogman", "proxy-url", "--pen", "farm", "--all"]).is_err());
+    assert!(Cli::try_parse_from(["hogman", "dev", "proxy-url", "--pen", "farm", "--all"]).is_err());
 
     // 3. Removed `--identity-headers` and `--allow-lan-identity-headers` CLI flags fail clap parse
     //    (configured strictly via `hogman.toml` + `hogman apply`).
@@ -4042,54 +4068,57 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
 }
 
 #[test]
-fn clap_parses_events_subcommand_and_exposes_in_help_all() {
+fn clap_parses_dev_events_subcommand() {
     use clap::CommandFactory;
 
     let mut root = Cli::command();
     let root_help = root.render_help().to_string();
     assert!(
         !root_help.contains("  events"),
-        "events must be hidden from default root --help under T-55:\n{root_help}"
-    );
-    let all_help = super::render_all_commands_help();
-    assert!(
-        all_help.contains("  events"),
-        "events must appear in `hogman help --all`:\n{all_help}"
+        "events must live under `hogman dev`, not top-level --help:\n{root_help}"
     );
     let events_help = root
+        .find_subcommand_mut("dev")
+        .expect("dev subcommand must exist")
         .find_subcommand_mut("events")
-        .expect("events subcommand must exist")
+        .expect("dev events subcommand must exist")
         .render_help()
         .to_string();
     assert!(
         events_help.contains("--pen"),
-        "events --help must expose --pen:\n{events_help}"
+        "dev events --help must expose --pen:\n{events_help}"
     );
     assert!(
         events_help.contains("api.sock"),
-        "events --help must document streaming without enabling api.sock:\n{events_help}"
+        "dev events --help must document streaming without enabling api.sock:\n{events_help}"
     );
 
-    let bare = Cli::try_parse_from(["hogman", "events"]).expect("parse `hogman events`");
+    let bare = Cli::try_parse_from(["hogman", "dev", "events"]).expect("parse `hogman dev events`");
     assert!(!bare.json);
     match bare.command {
-        Commands::Events { pen } => assert_eq!(pen, None),
+        Commands::Dev {
+            action: DevCommand::Events { pen },
+        } => assert_eq!(pen, None),
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let json_only =
-        Cli::try_parse_from(["hogman", "events", "--json"]).expect("parse `hogman events --json`");
+    let json_only = Cli::try_parse_from(["hogman", "dev", "events", "--json"])
+        .expect("parse `hogman dev events --json`");
     assert!(json_only.json);
     match json_only.command {
-        Commands::Events { pen } => assert_eq!(pen, None),
+        Commands::Dev {
+            action: DevCommand::Events { pen },
+        } => assert_eq!(pen, None),
         other => panic!("unexpected command: {other:?}"),
     }
 
-    let scoped = Cli::try_parse_from(["hogman", "events", "--pen", "demo", "--json"])
-        .expect("parse `hogman events --pen demo --json`");
+    let scoped = Cli::try_parse_from(["hogman", "dev", "events", "--pen", "demo", "--json"])
+        .expect("parse `hogman dev events --pen demo --json`");
     assert!(scoped.json);
     match scoped.command {
-        Commands::Events { pen } => assert_eq!(pen.as_deref(), Some("demo")),
+        Commands::Dev {
+            action: DevCommand::Events { pen },
+        } => assert_eq!(pen.as_deref(), Some("demo")),
         other => panic!("unexpected command: {other:?}"),
     }
 }
@@ -4800,7 +4829,12 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
         vec!["pen", "direct_only"]
     );
     assert_eq!(
-        count_visible_opts(root.find_subcommand("unshare").unwrap()),
+        count_visible_opts(
+            root.find_subcommand("share")
+                .unwrap()
+                .find_subcommand("remove")
+                .unwrap()
+        ),
         vec!["pen"]
     );
     assert_eq!(
@@ -4872,10 +4906,6 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
         );
     }
     assert_eq!(
-        count_visible_opts(root.find_subcommand("export").unwrap()),
-        vec!["pen", "out"]
-    );
-    assert_eq!(
         count_visible_opts(root.find_subcommand("kick").unwrap()),
         vec!["pen", "device", "yes"]
     );
@@ -4930,9 +4960,8 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
 }
 
 #[test]
-fn t55_trimmed_root_help_16_everyday_verbs_help_all_share_remove_knock_device_and_doctor_hints() {
+fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
     use std::collections::BTreeSet;
-    use std::ffi::OsString;
 
     use clap::CommandFactory;
 
@@ -4943,126 +4972,97 @@ fn t55_trimmed_root_help_16_everyday_verbs_help_all_share_remove_knock_device_an
         .map(|s| s.get_name().to_owned())
         .collect();
     let expected_visible: BTreeSet<String> = [
-        "init", "open", "knock", "approve", "kick", "share", "listen", "connect", "apply", "send",
-        "receive", "msg", "vt100", "status", "doctor", "update",
+        "init", "open", "knock", "kick", "share", "listen", "connect", "apply", "send", "msg",
+        "inbox", "vt100", "status", "pen", "service", "doctor", "update", "dev",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
     assert_eq!(
         visible_subs, expected_visible,
-        "default `hogman --help` must expose strictly the 16 everyday verbs"
+        "default `hogman --help` must expose strictly the 18 user-facing commands"
+    );
+
+    let hidden_subs: BTreeSet<String> = root
+        .get_subcommands()
+        .filter(|s| s.is_hide_set() && s.get_name() != "help")
+        .map(|s| s.get_name().to_owned())
+        .collect();
+    let expected_hidden: BTreeSet<String> = [
+        "daemon",
+        "native-host",
+        "issue-grant",
+        "browser-setup",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        hidden_subs, expected_hidden,
+        "strictly 4 hidden internal top-level commands must exist"
     );
 
     let root_help = root.render_help().to_string();
     assert!(
-        root_help.contains("hogman recover")
-            && root_help.contains("hogman leave")
-            && root_help.contains("hogman help --all"),
-        "default root --help must include recovery/leave and `hogman help --all` footer:\n{root_help}"
+        root_help.contains("hogman pen recover")
+            && root_help.contains("hogman pen leave")
+            && !root_help.contains("help --all"),
+        "default root --help must mention `hogman pen recover` / `hogman pen leave` and drop `help --all`:\n{root_help}"
     );
-    for hidden_user_cmd in [
-        "close",
-        "shout",
-        "inbox",
-        "sync",
-        "grant",
-        "key",
-        "member",
-        "pen",
-        "leave",
-        "unshare",
-        "stream",
-        "recover",
-        "service",
-        "browser-setup",
-        "export",
-        "events",
-        "proxy-url",
-        "server",
-    ] {
+    for hidden_cmd in ["daemon", "native-host", "issue-grant", "browser-setup"] {
         assert!(
-            !root_help.contains(&format!("  {hidden_user_cmd} ")),
-            "hidden command {hidden_user_cmd:?} leaked into default root --help:\n{root_help}"
+            !root_help.contains(&format!("  {hidden_cmd} ")),
+            "hidden internal command {hidden_cmd:?} leaked into default root --help:\n{root_help}"
         );
     }
 
-    // `hogman help --all` detection and rendered output.
-    let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
-    assert!(super::is_help_all_invocation(&os(&["hogman", "help", "--all"])));
-    assert!(super::is_help_all_invocation(&os(&["hogman", "help", "-a"])));
-    assert!(super::is_help_all_invocation(&os(&[
-        "hogman",
-        "--verbose",
-        "--state-dir",
-        "/tmp/x",
-        "help",
-        "--all",
-    ])));
-    assert!(!super::is_help_all_invocation(&os(&["hogman", "help"])));
-    assert!(!super::is_help_all_invocation(&os(&["hogman", "status"])));
-
-    let all_help = super::render_all_commands_help();
-    for expected_in_all in [
-        "  close",
-        "  shout",
-        "  inbox",
-        "  sync",
-        "  grant",
-        "  key",
-        "  member",
-        "  pen",
-        "  leave",
-        "  unshare",
-        "  stream",
-        "  recover",
-        "  service",
-        "  browser-setup",
-        "  export",
-        "  events",
-        "  proxy-url",
-        "  server",
-    ] {
-        assert!(
-            all_help.contains(expected_in_all),
-            "`hogman help --all` must list {expected_in_all:?}:\n{all_help}"
-        );
-    }
-    for internal in ["  native-host", "  issue-grant"] {
-        assert!(
-            !all_help.contains(internal),
-            "strictly internal command {internal:?} must stay hidden in `hogman help --all`:\n{all_help}"
-        );
-    }
-
-    // Hidden top-level commands remain 100% parseable for scripts, bots, and power users.
+    // All 4 hidden internal commands parse cleanly.
     for argv in [
-        vec!["hogman", "close", "--all"],
-        vec!["hogman", "shout", "hello"],
-        vec!["hogman", "inbox"],
-        vec!["hogman", "sync"],
-        vec!["hogman", "grant", "renew"],
-        vec!["hogman", "key", "status"],
-        vec!["hogman", "member", "rename", "old", "new"],
-        vec!["hogman", "pen", "list"],
-        vec!["hogman", "leave", "demo", "--yes"],
-        vec!["hogman", "unshare", "docs", "--pen", "demo"],
-        vec!["hogman", "stream", "listen", "--allow", "@alice/box"],
-        vec!["hogman", "recover", "--pen", "demo", "--dry-run"],
-        vec!["hogman", "service", "status"],
+        vec!["hogman", "daemon"],
+        vec!["hogman", "native-host"],
+        vec!["hogman", "issue-grant", "--pen", "demo", "--server", "nas"],
         vec!["hogman", "browser-setup", "--status"],
-        vec!["hogman", "export"],
-        vec!["hogman", "events"],
-        vec!["hogman", "proxy-url", "--all"],
-        vec!["hogman", "server", "enable", "alice"],
     ] {
         assert!(
             Cli::try_parse_from(&argv).is_ok(),
-            "hidden command must still parse cleanly: {argv:?}"
+            "hidden internal command must parse cleanly: {argv:?}"
         );
     }
 
-    // `hogman share remove` aliases `hogman unshare` cleanly.
+    // ALL 16 removed top-level commands, removed `pen` subcommands, and `help --all` MUST fail closed!
+    for removed in [
+        vec!["hogman", "unshare", "docs"],
+        vec!["hogman", "close"],
+        vec!["hogman", "close", "--all"],
+        vec!["hogman", "sync"],
+        vec!["hogman", "grant", "renew"],
+        vec!["hogman", "server", "enable", "alice"],
+        vec!["hogman", "server", "disable", "alice"],
+        vec!["hogman", "export"],
+        vec!["hogman", "approve"],
+        vec!["hogman", "receive"],
+        vec!["hogman", "shout", "hello"],
+        vec!["hogman", "member", "rename", "old", "new"],
+        vec!["hogman", "member", "restore", "old"],
+        vec!["hogman", "key", "lock"],
+        vec!["hogman", "key", "status"],
+        vec!["hogman", "leave", "demo", "--yes"],
+        vec!["hogman", "recover", "--pen", "demo", "--dry-run"],
+        vec!["hogman", "events"],
+        vec!["hogman", "proxy-url"],
+        vec!["hogman", "stream", "listen", "--allow", "@alice/box"],
+        vec!["hogman", "pen", "policy", "demo", "--members-can-host", "off"],
+        vec!["hogman", "pen", "relays", "demo"],
+        vec!["hogman", "pen", "set-relays", "demo", "--clear"],
+        vec!["hogman", "help", "--all"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&removed).is_err(),
+            "removed command MUST fail clap parsing: {removed:?}"
+        );
+    }
+
+    // `hogman share remove` parses cleanly.
     match Cli::try_parse_from(["hogman", "share", "remove", "docs", "--pen", "demo"])
         .unwrap()
         .command
@@ -5094,24 +5094,27 @@ fn t55_trimmed_root_help_16_everyday_verbs_help_all_share_remove_knock_device_an
         other => panic!("unexpected knock parse: {other:?}"),
     }
 
-    // `hogman doctor --help` and rendered report hints.
+    // `hogman doctor --help` and rendered report hints reference only live commands.
     let doctor_help = root
         .find_subcommand_mut("doctor")
         .unwrap()
         .render_help()
         .to_string();
     for hint in [
-        "hogman sync",
-        "hogman browser-setup",
+        "hogman status --sync",
+        "hogman doctor --fix",
         "hogman service status",
-        "hogman grant renew",
-        "hogman help --all",
+        "hogman pen renew",
     ] {
         assert!(
             doctor_help.contains(hint),
             "doctor --help must mention {hint:?}:\n{doctor_help}"
         );
     }
+    assert!(
+        !doctor_help.contains("help --all") && !doctor_help.contains("browser-setup"),
+        "doctor --help must not mention removed commands:\n{doctor_help}"
+    );
 
     let ok_report = crate::doctor::DoctorReport {
         checks: vec![crate::doctor::DoctorCheck {
@@ -5136,10 +5139,12 @@ fn t55_trimmed_root_help_16_everyday_verbs_help_all_share_remove_knock_device_an
     };
     let warn_plain = warn_report.render_plain();
     assert!(
-        warn_plain.contains("hogman sync")
-            && warn_plain.contains("hogman browser-setup")
-            && warn_plain.contains("hogman help --all"),
-        "warning/failing doctor report must include maintenance footer:\n{warn_plain}"
+        warn_plain.contains("hogman status --sync")
+            && warn_plain.contains("hogman doctor --fix")
+            && warn_plain.contains("hogman pen renew")
+            && !warn_plain.contains("help --all")
+            && !warn_plain.contains("browser-setup"),
+        "warning/failing doctor report must include updated maintenance footer:\n{warn_plain}"
     );
 }
 

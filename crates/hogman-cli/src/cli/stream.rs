@@ -279,7 +279,7 @@ pub fn resolve_stream_peer_arg(
     let norm_handle = normalize_member_handle(raw_handle.trim())?;
     let Some(dir) = directory else {
         bail!(
-            "no decrypted pen directory available to resolve '{}'; run `hogman sync` or pass a 64-hex peer_id",
+            "no decrypted pen directory available to resolve '{}'; run `hogman status --sync` or pass a 64-hex peer_id",
             sanitize_cli_display(trimmed)
         );
     };
@@ -611,7 +611,7 @@ pub(super) fn verify_pen_active_and_load_state(
         crate::state::PenLifecycleStatus::Active => {}
         crate::state::PenLifecycleStatus::Quarantined { .. } => {
             bail!(
-                "pen '{}' is quarantined; run `hogman recover --pen {}` first",
+                "pen '{}' is quarantined; run `hogman pen recover --pen {}` first",
                 rec.pen_slug,
                 rec.pen_slug
             );
@@ -625,7 +625,7 @@ pub(super) fn verify_pen_active_and_load_state(
         }
         crate::state::PenLifecycleStatus::Frozen { .. } => {
             bail!(
-                "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+                "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
                 rec.pen_slug,
                 rec.pen_slug
             );
@@ -635,14 +635,14 @@ pub(super) fn verify_pen_active_and_load_state(
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no local pen state found for '{}'; run `hogman sync --pen {}` first",
+                "no local pen state found for '{}'; run `hogman status --sync --pen {}` first",
                 rec.pen_slug,
                 rec.pen_slug
             )
         })?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -725,17 +725,12 @@ fn format_listen_not_host_error(
         .map(|p| sanitize_device_name_for_render(&p.handle))
         .unwrap_or_else(|| "<handle>".to_owned());
     let pen_display = sanitize_cli_display(&rec.pen_slug);
-    let cmd = format!(
-        "hogman server enable {} {} --pen {}",
-        sanitize_cli_display(&handle_display),
-        sanitize_cli_display(&device_display),
-        pen_display
-    );
+    let _ = handle_display;
     if is_owner {
         format!(
             "this device ({}) is not an active server (is_host=true) in pen '{pen_display}'; \
-             `hogman listen` requires `is_host=true` on this device (only the pen owner can enable hosting) — \
-             run `{cmd}` first",
+             `hogman listen` requires `is_host=true` on this device — \
+             re-enroll this device without `--client-only` to enable hosting",
             sanitize_cli_display(&device_display),
         )
     } else {
@@ -747,8 +742,8 @@ fn format_listen_not_host_error(
         };
         format!(
             "this device ({}) is not an active server (is_host=true) in pen '{pen_display}'; \
-             `hogman listen` requires `is_host=true` on this device, and only the pen owner can enable hosting — \
-             ask the pen owner{owner_who} to run `{cmd}`",
+             `hogman listen` requires `is_host=true` on this device — \
+             ask the pen owner{owner_who} to re-enroll this device without `--client-only`",
             sanitize_cli_display(&device_display),
         )
     }
@@ -2101,13 +2096,13 @@ pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Re
                 let trimmed = raw_peer.trim();
                 if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
                     bail!(
-                        "`hogman stream listen` requires explicit peer allowlist entries (`--allow @handle/device` or 64-hex peer_id); wildcard `all` is not permitted"
+                        "`hogman dev stream listen` requires explicit peer allowlist entries (`--allow @handle/device` or 64-hex peer_id); wildcard `all` is not permitted"
                     );
                 }
                 let resolved =
                     resolve_stream_peer_arg(&state, rec.directory.as_ref(), trimmed, false)?;
                 if resolved.peer_id == rec.device_pubkey {
-                    bail!("refusing to allow local device itself on `hogman stream listen`");
+                    bail!("refusing to allow local device itself on `hogman dev stream listen`");
                 }
                 if seen.insert(resolved.peer_id) {
                     allowed_peers.push(resolved.peer_id);
@@ -2827,19 +2822,23 @@ mod tests {
         let non_owner_msg = format_listen_not_host_error(&bob_rec, &state, false);
         assert!(non_owner_msg.contains("is_host=true"), "msg={non_owner_msg}");
         assert!(
-            non_owner_msg.contains("only the pen owner can enable hosting"),
+            non_owner_msg.contains("re-enroll this device without `--client-only`"),
             "msg={non_owner_msg}"
         );
         assert!(non_owner_msg.contains("@alice"), "msg={non_owner_msg}");
         assert!(
-            non_owner_msg.contains("hogman server enable bob worker-box --pen dev-lab"),
+            !non_owner_msg.contains("hogman server enable"),
             "msg={non_owner_msg}"
         );
 
         let owner_msg = format_listen_not_host_error(&bob_rec, &state, true);
         assert!(owner_msg.contains("is_host=true"), "msg={owner_msg}");
         assert!(
-            owner_msg.contains("run `hogman server enable bob worker-box --pen dev-lab`"),
+            owner_msg.contains("re-enroll this device without `--client-only`"),
+            "msg={owner_msg}"
+        );
+        assert!(
+            !owner_msg.contains("hogman server enable"),
             "msg={owner_msg}"
         );
     }
@@ -3167,18 +3166,21 @@ response_header_timeout_secs = 300
 
     #[test]
     fn stream_listen_and_dial_cli_parse_and_visible_flag_budget() {
-        use crate::cli::args::{Cli, Commands, StreamCommand};
+        use crate::cli::args::{Cli, Commands, DevCommand, StreamCommand};
         use clap::CommandFactory;
 
         let root = Cli::command();
-        let stream_cmd = root
+        let dev_cmd = root
+            .find_subcommand("dev")
+            .expect("dev subcommand present");
+        let stream_cmd = dev_cmd
             .find_subcommand("stream")
-            .expect("stream subcommand present");
+            .expect("dev stream subcommand present");
 
         let count_visible = |sub_name: &str| -> Vec<String> {
             stream_cmd
                 .find_subcommand(sub_name)
-                .unwrap_or_else(|| panic!("missing stream {sub_name}"))
+                .unwrap_or_else(|| panic!("missing dev stream {sub_name}"))
                 .get_arguments()
                 .filter(|a| {
                     !a.is_hide_set()
@@ -3194,17 +3196,18 @@ response_header_timeout_secs = 300
         assert_eq!(
             listen_flags.len(),
             3,
-            "hogman stream listen must expose 3/3 visible flags (--allow, --pen, --ttl), got {listen_flags:?}"
+            "hogman dev stream listen must expose 3/3 visible flags (--allow, --pen, --ttl), got {listen_flags:?}"
         );
         let dial_flags = count_visible("dial");
         assert_eq!(
             dial_flags.len(),
             2,
-            "hogman stream dial must expose 2/3 visible flags (--pen, --timeout), got {dial_flags:?}"
+            "hogman dev stream dial must expose 2/3 visible flags (--pen, --timeout), got {dial_flags:?}"
         );
 
         let parsed_listen = Cli::try_parse_from([
             "hogman",
+            "dev",
             "stream",
             "listen",
             "--allow",
@@ -3214,9 +3217,11 @@ response_header_timeout_secs = 300
             "--ttl",
             "120",
         ])
-        .expect("parse hogman stream listen");
+        .expect("parse hogman dev stream listen");
         match parsed_listen.command {
-            Commands::Stream(args) => match args.action {
+            Commands::Dev {
+                action: DevCommand::Stream(args),
+            } => match args.action {
                 StreamCommand::Listen {
                     allow,
                     pen,
@@ -3230,12 +3235,13 @@ response_header_timeout_secs = 300
                 }
                 other => panic!("expected Listen, got {other:?}"),
             },
-            other => panic!("expected Stream, got {other:?}"),
+            other => panic!("expected Dev::Stream, got {other:?}"),
         }
 
         let tok = "ab".repeat(32);
         let parsed_dial = Cli::try_parse_from([
             "hogman",
+            "dev",
             "stream",
             "dial",
             "@alice/desktop",
@@ -3245,9 +3251,11 @@ response_header_timeout_secs = 300
             "--timeout",
             "15",
         ])
-        .expect("parse hogman stream dial");
+        .expect("parse hogman dev stream dial");
         match parsed_dial.command {
-            Commands::Stream(args) => match args.action {
+            Commands::Dev {
+                action: DevCommand::Stream(args),
+            } => match args.action {
                 StreamCommand::Dial {
                     peer,
                     token,
@@ -3263,17 +3271,20 @@ response_header_timeout_secs = 300
                 }
                 other => panic!("expected Dial, got {other:?}"),
             },
-            other => panic!("expected Stream, got {other:?}"),
+            other => panic!("expected Dev::Stream, got {other:?}"),
         }
 
         // TTL bounds 5..=600 enforced by clap parser.
         assert!(
-            Cli::try_parse_from(["hogman", "stream", "listen", "--allow", "@bob/a", "--ttl", "4"])
-                .is_err()
+            Cli::try_parse_from([
+                "hogman", "dev", "stream", "listen", "--allow", "@bob/a", "--ttl", "4"
+            ])
+            .is_err()
         );
         assert!(
             Cli::try_parse_from([
                 "hogman",
+                "dev",
                 "stream",
                 "listen",
                 "--allow",

@@ -77,6 +77,14 @@ pub trait ApprovePromptIo {
     fn is_interactive(&self) -> bool {
         false
     }
+    fn is_stdout_tty(&self) -> bool {
+        self.is_interactive()
+    }
+    /// Returns `true` only when BOTH `stdin` and `stdout` are live terminals (so piped stdout
+    /// like `key=$(hogman open)` or `hogman open | pbcopy` never hangs in foreground auto-approve).
+    fn is_foreground_tty(&self) -> bool {
+        self.is_interactive() && self.is_stdout_tty()
+    }
     fn is_prompt_tty(&self) -> bool {
         self.is_interactive()
     }
@@ -96,6 +104,10 @@ pub(super) struct StdApproveIo;
 impl ApprovePromptIo for StdApproveIo {
     fn is_interactive(&self) -> bool {
         io::stdin().is_terminal()
+    }
+
+    fn is_stdout_tty(&self) -> bool {
+        io::stdout().is_terminal()
     }
 
     fn is_prompt_tty(&self) -> bool {
@@ -783,7 +795,7 @@ where
     IO: ApprovePromptIo,
     FShutdown: std::future::Future<Output = ()>,
 {
-    let auto_approve = !opts.own_device && !opts.verify && !json && io.is_interactive();
+    let auto_approve = !opts.own_device && !opts.verify && !json && io.is_foreground_tty();
     if opts.client_only && !auto_approve {
         bail!(
             "--client-only only applies to foreground auto-approve doors; use 'hogman approve --client-only' for verified doors"
@@ -5918,6 +5930,104 @@ mod tests {
             )
             .await
             .unwrap();
+        }
+
+        // 7. Piped stdout with TTY stdin (e.g. `key=$(hogman open)` / `hogman open | pbcopy` /
+        //    `subprocess.run(..., capture_output=True)`) MUST NOT enter auto-approve or hang (`RUN-040`).
+        {
+            struct PipedStdoutTtyIo {
+                out: String,
+                prompts: String,
+            }
+            impl ApprovePromptIo for PipedStdoutTtyIo {
+                fn is_interactive(&self) -> bool {
+                    true
+                }
+                fn is_stdout_tty(&self) -> bool {
+                    false
+                }
+                fn read_line(&mut self) -> io::Result<Option<String>> {
+                    Ok(None)
+                }
+                fn write_prompt(&mut self, text: &str) -> io::Result<()> {
+                    self.prompts.push_str(text);
+                    Ok(())
+                }
+                fn write_output(&mut self, text: &str) -> io::Result<()> {
+                    self.out.push_str(text);
+                    Ok(())
+                }
+            }
+
+            let mut io = PipedStdoutTtyIo {
+                out: String::new(),
+                prompts: String::new(),
+            };
+            let opened = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
+            )
+            .await
+            .expect("piped stdout with TTY stdin must return fast without entering wait loop")
+            .expect("piped stdout with TTY stdin must return immediately in verified mode");
+            assert_eq!(opened.door_kind, DoorKind::JoinPen);
+            assert!(!io.out.contains("Waiting for joins"));
+            assert!(io.out.contains("hogman approve"));
+            let _ = close_pobox_door(
+                &mut fx.store(),
+                &fx.hot(),
+                &fx.client(),
+                &fx.sk_owner,
+                &fx.gid(),
+                &opened.door_id,
+            )
+            .await
+            .unwrap();
+
+            // `--client-only` with piped stdout also fails closed fast.
+            let mut io_co = PipedStdoutTtyIo {
+                out: String::new(),
+                prompts: String::new(),
+            };
+            let err = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        client_only: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io_co,
+                )),
+            )
+            .await
+            .expect("--client-only with piped stdout must fail fast")
+            .expect_err("--client-only with piped stdout must fail closed");
+            assert!(
+                err.to_string()
+                    .contains("--client-only only applies to foreground auto-approve doors"),
+                "unexpected error: {err}"
+            );
         }
         })
         .await;

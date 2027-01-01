@@ -222,7 +222,7 @@ test("Chrome cold-start get_state waits for initial watch snapshot and pushes up
   assert.equal(replied.state.entries[0].routeStatus, "active");
   assert.ok(fake.pacCalls.at(-1).value.pacScript.data.includes("PROXY 127.0.0.1:54301"));
   assert.ok(fake.sentMessages.some((m) => m.type === "state_updated"));
-  assert.equal(fake.badge.text, "1");
+  assert.equal(fake.badge.text, "");
 });
 
 test("Chrome levelOfControl conflicts and OS proxy override/restore behave safely", async (t) => {

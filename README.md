@@ -20,7 +20,7 @@ curl -fsSL https://hogman.network/install.sh | sh
 irm https://hogman.network/install.ps1 | iex
 ```
 
-Windows supports the native unified daemon (over named pipes), hosting/ACME, TCP/UDP `listen`/`connect`, `hogman send`/`receive`, `hogman vt100`, and Task Scheduler `[services.*]` units; Unix-socket listener/connect targets and opt-in `api.sock` are Unix-only (macOS/Linux).
+Windows supports the native unified daemon (over named pipes), hosting/ACME, TCP/UDP `listen`/`connect`, `hogman send` / `hogman inbox receive`, `hogman vt100`, and Task Scheduler `[services.*]` units; Unix-socket listener/connect targets and opt-in `api.sock` are Unix-only (macOS/Linux).
 
 The installer verifies the release's Ed25519 signature (plus the dedicated promotion signature on `latest`) and the binary's SHA-256 before installing. When the installer script is fetched from the GitHub release itself, verify it independently first (`gh attestation verify install.sh -R galderwood/hogman`, or compare its SHA-256 against the signed `hogman-SHA256SUMS`). After install, `hogman update` enforces dual Ed25519 + ML-DSA-87 signatures, promotion attestations, and anti-rollback serials.
 
@@ -39,15 +39,15 @@ hogman share notes http://127.0.0.1:8080
 #    Expose a TCP/UDP port (or Unix socket on macOS/Linux) directly peer-to-peer:
 #    hogman listen game 127.0.0.1:25565 --proto tcp_udp --allow @bob
 #    hogman connect game                                    # on a peer device
-#    For persistent multi-resource config and managed addon services, use hogman.toml:
-#    hogman export -o hogman.toml && hogman apply hogman.toml
+#    For persistent multi-resource config and managed addon services, declare hogman.toml (see docs/compute-recipes.md):
+#    hogman apply hogman.toml
 
 # 3. Open a PO Box door to invite a new member (owner-only) or pair another device of your own
-hogman open                        # owner-only: prints an hgd1.<id>.<pin>.<secret> door key to invite someone
-hogman open --own-device           # owner or member: prints a single-use own-device key (no handle needed on knock)
-hogman knock hgd1.<...>            # on the joining device (or `hogman knock --stdin`); compare the 6-digit code out-of-band
-hogman approve                     # confirm the 6-digit code (owners admit directly; members forward to pen owner)
-hogman close                       # optional: close an open door early
+hogman open                        # owner-only: prints an hgd1.<id>.<pin>.<secret> timed auto-approve door key (pass --verify for 6-digit approval)
+hogman open --own-device           # owner or member: prints a single-use own-device key (requires 6-digit approval; no handle needed on knock)
+hogman knock hgd1.<...>            # on the joining device (or `hogman knock --stdin`)
+hogman inbox approve               # confirm a pending 6-digit code or member own-device request
+hogman open --close                # optional: close an open door early
 
 # 4. Send encrypted messages, app envelopes, and pen shouts via the PO Box
 hogman msg @bob "hello"            # direct message (or --peer @bob/laptop --app <ns> for typed app envelopes, <= 44 KiB)
@@ -56,14 +56,14 @@ hogman inbox                       # sync and display messages (`hogman inbox --
 
 # 5. Send a file or folder directly peer-to-peer (direct-only, pull-only, refuses relay fallback)
 hogman send @bob report.pdf        # on the sender (offers transfer over PO Box and waits for recipient to pull)
-hogman receive                     # on the recipient (accepts the offer and pulls directly from the sender)
+hogman inbox receive               # on the recipient (accepts the offer and pulls directly from the sender)
 ```
 
 **Choosing between `hogman send`, `hogman share`, `hogman listen`, and `hogman msg`:**
-- `hogman send <target> <file-or-folder>`: ad-hoc, direct-only, pull-only P2P file or folder transfer between two pen devices built on ephemeral peer-authenticated `ALPN_STREAM` tokens and PO Box offers (`crates/hogman-send`). Requires no hosting role or ACME certificate, verifies every `256 KiB` chunk with BLAKE3, resumes interrupted transfers safely, stamps macOS `com.apple.quarantine` / Windows `Zone.Identifier` before commit, and refuses relay fallback (aborting if the direct path drops). Recipients explicitly pull via `hogman receive` — nothing is written to disk automatically.
+- `hogman send <target> <file-or-folder>`: ad-hoc, direct-only, pull-only P2P file or folder transfer between two pen devices built on ephemeral peer-authenticated `ALPN_STREAM` tokens and PO Box offers (`crates/hogman-send`). Requires no hosting role or ACME certificate, verifies every `256 KiB` chunk with BLAKE3, resumes interrupted transfers safely, stamps macOS `com.apple.quarantine` / Windows `Zone.Identifier` before commit, and refuses relay fallback (aborting if the direct path drops). Recipients explicitly pull via `hogman inbox receive` — nothing is written to disk automatically.
 - `hogman share <name> <target>`: always-on hosted HTTPS web app or confined static folder served by a host device (`is_host=true`).
 - `hogman listen` / `hogman connect`: peer-authenticated TCP, UDP, TCP+UDP, or Unix-socket tunnels over unified `ALPN_STREAM` (with optional `http_identity = true` for `X-Hogman-*` headers).
-- `hogman msg <@handle>` / `hogman shout`: offline, store-and-forward E2E encrypted PO Box envelopes (`<= 44 KiB` direct, `<= 16 KiB` shouts). PO Box envelopes are **not** for raw secrets: decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.
+- `hogman msg <@handle>` / `hogman msg --all`: offline, store-and-forward E2E encrypted PO Box envelopes (`<= 44 KiB` direct, `<= 16 KiB` shouts). PO Box envelopes are **not** for raw secrets: decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.
 
 Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. Although `hogman daemon` never loads the owner private key (`sk_owner`) into memory, on a default install the owner key is still stored on the same machine under the same OS user account — so anything running as that user (including a compromised daemon or `[services.*]` addon) can reach it unless protected by the opt-in `HGO1` local passphrase vault or kept on a dedicated owner machine that does not host shares (with shares hosted from a separate device enrolled via `hogman open` / `hogman knock` / `hogman inbox approve`). Always compare the 6-digit verification code over a channel outside Hogman.
 
@@ -86,8 +86,8 @@ Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README
   ```
 
   - **Trust model:** `[services.<name>]` registers commands that **run arbitrary local code as your OS user at every login**. Only apply `hogman.toml` files you wrote or inspected yourself. `hogman apply` always prints the full resolved `exec` and `cwd` plan to stderr (even under `--yes`), resolves `exec[0]` to its real file and verifies that file and every parent directory (owner, not group/world-writable), requires `cwd` to be a real non-symlink directory with the same ownership/permission checks, refuses to run as `root` / under `sudo`, and never stores unit paths in `<state_dir>/services.json`.
-  - **Portable paths & scoping:** Only the two built-in placeholders `{home}` and `{state_dir}` are expanded in `[services.<name>]` — use `{{` and `}}` for literal braces in `exec` args (any other `{...}`, stray brace, or `$` fails closed). Full-host `hogman export` includes `[services]` with literal braces escaped and `{home}` / `{state_dir}` shortened automatically; `hogman export --pen <slug>` omits `[services]`, and omitting `[services]` in `hogman.toml` leaves existing managed services untouched (`services = {}` removes all managed addon services).
-  - **Raw Unix-socket listener peer-identity preambles (`peer_identity_key`, `D-130`):** Non-HTTP Unix-socket listeners under `[pens.<pen>.listeners.<name>]` can set `peer_identity_key = "{home}/.../peer_identity.key"` (`proto = "tcp"`, `http_identity = false`, `0700` non-symlink parent dir outside `HOGMAN_STATE_DIR`, per-dial `O_NOFOLLOW` + `0600` exact 32-byte key read). Both `listeners.*.target` and `listeners.*.peer_identity_key` support `{home}` expansion and `{{`/`}}` escapes (rejecting `{state_dir}`, other `{...}`, stray `}`, and `$`), and `hogman export` shortens `$HOME/...` to `{home}/...` automatically.
+  - **Portable paths & scoping:** Only the two built-in placeholders `{home}` and `{state_dir}` are expanded in `[services.<name>]` — use `{{` and `}}` for literal braces in `exec` args (any other `{...}`, stray brace, or `$` fails closed). Omitting `[services]` in `hogman.toml` leaves existing managed services untouched, while `services = {}` removes all managed addon services.
+  - **Raw Unix-socket listener peer-identity preambles (`peer_identity_key`, `D-130`):** Non-HTTP Unix-socket listeners under `[pens.<pen>.listeners.<name>]` can set `peer_identity_key = "{home}/.../peer_identity.key"` (`proto = "tcp"`, `http_identity = false`, `0700` non-symlink parent dir outside `HOGMAN_STATE_DIR`, per-dial `O_NOFOLLOW` + `0600` exact 32-byte key read). Both `listeners.*.target` and `listeners.*.peer_identity_key` support `{home}` expansion and `{{`/`}}` escapes (rejecting `{state_dir}`, other `{...}`, stray `}`, and `$`).
     - **Security contract:** Setting `peer_identity_key` with `allow = "all"` delegates peer authorization to the backend listening on the Unix socket — that backend MUST verify the `HGPI\x01` HMAC-SHA256 preamble and enforce its own allowlist. Pointing `peer_identity_key` + `allow = "all"` at a backend that ignores the preamble opens that socket to every member of the pen.
   - **Browser Exits (`browser_exit = true`, `D-131`):** Any persistent loopback TCP connect under `[pens.<pen>.connects.<name>]` bound to `127.0.0.1:<1024..=65535>` pointing at a standard RFC 1928 SOCKS5 proxy listener (such as `hogman-labs/hogman-exit` or any raw TCP SOCKS5 backend; `proto = "tcp"`, `http_identity = false`) can set `browser_exit = true`:
 
@@ -120,7 +120,7 @@ Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README
 | `crates/hogman-daemon` | Library | Unified `sk_owner`-free background daemon (`PenInboundRouter`, embedded hosting, persistent `connects`, SSE `/watch`, owner-only `ipc.sock` / Windows named pipe) |
 | `crates/hogman-send` | Library | Isolated pull-only, direct-only P2P file/folder transfer leaf crate built strictly on ephemeral `ALPN_STREAM` and PO Box app envelopes |
 | `crates/hogman-tui` | Library | Live `hogman vt100` terminal console and interactive admin modals |
-| `crates/hogman-cli` | Lib + `hogman` | CLI entrypoint, `hogman.toml` (`apply`/`export`), blind `CONNECT` PQ proxy, read-only Native Messaging host, `hogman doctor`, dual-signed updater |
+| `crates/hogman-cli` | Lib + `hogman` | CLI entrypoint, `hogman.toml` (`apply`), blind `CONNECT` PQ proxy, read-only Native Messaging host, `hogman doctor`, dual-signed updater |
 | `crates/hogman-darwin-proc` / `crates/hogman-win-proc` | Library | Platform process/peer-UID/SID/SDDL helpers |
 | `crates/hogman-test-support` | Library | Shared offline test builders (strictly `dev-dependencies` only) |
 

@@ -979,11 +979,11 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
         let safe_pen = sanitize_single_line(&pen.pen_slug);
         let msg = if share.hosted_by_this_device {
             format!(
-                "Listener '{safe_slug}' — run `hogman listen remove {safe_slug} --pen {safe_pen}` (or manage via hogman.toml + `hogman apply --prune`).",
+                "Listener '{safe_slug}' — run `hogman listen remove {safe_slug} --pen {safe_pen}` (or manage via hogman.toml + `hogman apply`).",
             )
         } else {
             format!(
-                "Listener '{safe_slug}' is hosted on {} — remove it on that host via `hogman listen remove {safe_slug} --pen {safe_pen}` (or hogman.toml + `hogman apply --prune`).",
+                "Listener '{safe_slug}' is hosted on {} — remove it on that host via `hogman listen remove {safe_slug} --pen {safe_pen}` (or hogman.toml + `hogman apply`).",
                 sanitize_single_line(&share.host_device_name),
             )
         };

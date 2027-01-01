@@ -466,7 +466,8 @@ fn clap_parses_all_v2_subcommands() {
             "homelab",
         ],
         vec!["hogman", "apply"],
-        vec!["hogman", "apply", "hogman.toml", "--pen", "homelab", "--dry-run", "--prune"],
+        vec!["hogman", "apply", "hogman.toml", "--pen", "homelab", "--dry-run"],
+        vec!["hogman", "apply", "hogman.toml", "-y"],
         vec![
             "hogman", "share", "url", "--pen", "myfarm", "--share", "photos",
         ],
@@ -5088,19 +5089,27 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
     );
     assert_eq!(
         count_visible_opts(root.find_subcommand("apply").unwrap()),
-        vec!["dry_run", "prune", "yes"]
+        vec!["dry_run", "yes"]
     );
     let apply_help = root
         .find_subcommand_mut("apply")
         .unwrap()
         .render_help()
         .to_string();
-    for flag in ["--dry-run", "--prune", "--yes"] {
+    for flag in ["--dry-run", "-y", "--yes"] {
         assert!(
             apply_help.contains(flag),
             "`hogman apply --help` must show {flag}:\n{apply_help}"
         );
     }
+    assert!(
+        !apply_help.contains("--prune"),
+        "`hogman apply --help` must NOT show removed --prune flag:\n{apply_help}"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "apply", "--prune"]).is_err(),
+        "removed `--prune` flag must be rejected by Clap"
+    );
     assert_eq!(
         count_visible_opts(root.find_subcommand("kick").unwrap()),
         vec!["pen", "device", "yes"]

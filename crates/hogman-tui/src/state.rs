@@ -946,12 +946,10 @@ pub enum ModalState {
     },
     ComposeMessage {
         pen_slug: String,
-        is_owner: bool,
         mode: ComposeMode,
         active_field: ComposeField,
         recipient: ModalInput,
         body: ModalInput,
-        pinned: bool,
         error: Option<String>,
     },
     UnlockOwnerVault {

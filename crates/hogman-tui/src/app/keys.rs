@@ -1039,12 +1039,10 @@ fn trigger_compose(state: &mut TuiState, mode: ComposeMode, now: Instant) {
     state.open_modal_at(
         ModalState::ComposeMessage {
             pen_slug: pen.pen_slug,
-            is_owner: pen.local_is_owner,
             mode,
             active_field,
             recipient: ModalInput::new(prefill_recipient),
             body: ModalInput::default(),
-            pinned: false,
             error: None,
         },
         now,

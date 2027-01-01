@@ -39,8 +39,8 @@ use crate::ops::pobox::{
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::pobox_door::workflow::{PendingApprovalsSnapshot, inspect_pen_pending_approvals};
 use crate::ops::{
-    load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
-    load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry, unix_now_secs,
+    load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, resolve_pen,
+    sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -108,13 +108,8 @@ pub fn format_send_direct_summary(recipient_handle: &str, outcome: &SendDirectOu
 
 /// Formats a [`SendShoutOutcome`] for terminal output with `pen_slug` sanitized.
 pub fn format_send_shout_summary(pen_slug: &str, outcome: &SendShoutOutcome) -> String {
-    let label = if outcome.pinned {
-        "pinned shout"
-    } else {
-        "shout"
-    };
     format!(
-        "Posted {label} #{} to '{}' (epoch {}).",
+        "Posted shout #{} to '{}' (epoch {}).",
         outcome.seq,
         sanitize_cli_display(pen_slug),
         outcome.gmk_epoch,
@@ -153,11 +148,9 @@ pub fn format_inbox_display(
             };
             human_lines.push(format!("  [dm] {sender} ({when}): {safe_body}"));
         } else if env.app == POBOX_APP_SHOUT && env.lane == EnvelopeLane::Shout {
-            let tag = match (env.pinned, env.shout_seq) {
-                (true, Some(seq)) => format!("[pinned #{seq}]"),
-                (true, None) => "[pinned]".to_owned(),
-                (false, Some(seq)) => format!("[shout #{seq}]"),
-                (false, None) => "[shout]".to_owned(),
+            let tag = match env.shout_seq {
+                Some(seq) => format!("[shout #{seq}]"),
+                None => "[shout]".to_owned(),
             };
             let safe_body = match env.text.as_deref() {
                 Some(t) => sanitize_cli_display(t),
@@ -202,7 +195,6 @@ pub(super) struct MsgCommandArgs {
     pub pen: Option<String>,
     pub peer: Option<String>,
     pub all: bool,
-    pub pin: bool,
     pub app: Option<String>,
     pub stdin: bool,
     pub file: Option<PathBuf>,
@@ -229,7 +221,6 @@ pub(crate) enum ParsedMsgInvocation {
         source: MsgPayloadSource,
     },
     BroadcastShout {
-        pinned: bool,
         app: Option<String>,
         text: String,
     },
@@ -237,16 +228,15 @@ pub(crate) enum ParsedMsgInvocation {
 
 /// Resolves the `hogman msg` positional + flag grammar fail-closed (`DX-08`, `D-133`):
 /// - With `--all`: rejects `--peer`, `--stdin`, `--file`; requires strictly 1 positional `<text>`;
-///   supports `--pin` and `--app`.
-/// - With `--peer`: rejects `--all`, `--pin`; accepts 0 or 1 positional payload (2+ is an error);
+///   supports `--app`.
+/// - With `--peer`: rejects `--all`; accepts 0 or 1 positional payload (2+ is an error);
 ///   `--stdin`, `--file`, and inline payload are mutually exclusive; `--app` defaults to `"dm"`.
-/// - Without `--peer`/`--all`: `--app`, `--pin`, `--stdin`, and `--file` are rejected; positional 0
+/// - Without `--peer`/`--all`: `--app`, `--stdin`, and `--file` are rejected; positional 0
 ///   is `<recipient>` and positional 1 is `<text>` (sent with `app = "dm"`).
 pub(crate) fn parse_msg_invocation(
     args: Vec<String>,
     peer: Option<String>,
     all: bool,
-    pin: bool,
     app: Option<String>,
     stdin: bool,
     file: Option<PathBuf>,
@@ -268,15 +258,7 @@ pub(crate) fn parse_msg_invocation(
         if let Some(ref ns) = app {
             validate_app_namespace(ns)?;
         }
-        return Ok(ParsedMsgInvocation::BroadcastShout {
-            pinned: pin,
-            app,
-            text,
-        });
-    }
-
-    if pin {
-        bail!("--pin requires --all");
+        return Ok(ParsedMsgInvocation::BroadcastShout { app, text });
     }
 
     if let Some(peer_sel) = peer {
@@ -307,7 +289,7 @@ pub(crate) fn parse_msg_invocation(
     let mut iter = args.into_iter();
     let Some(recipient) = iter.next() else {
         bail!(
-            "usage: `hogman msg <recipient> <text>`, `hogman msg --all [--pin] <text>`, or `hogman msg --peer <peer> [--app <ns>] (<payload> | --stdin | --file <path>)`"
+            "usage: `hogman msg <recipient> <text>`, `hogman msg --all <text>`, or `hogman msg --peer <peer> [--app <ns>] (<payload> | --stdin | --file <path>)`"
         );
     };
     let Some(text) = iter.next() else {
@@ -416,18 +398,10 @@ fn load_payload_bytes(source: &MsgPayloadSource, max_bytes: usize) -> anyhow::Re
 /// CLI entrypoint for `hogman msg` (handle DM, `--all` broadcast shout, OR `--peer` / `--app` single-device envelope).
 pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Result<()> {
     let reads_stdin = cmd.stdin;
-    let parsed = parse_msg_invocation(
-        cmd.args,
-        cmd.peer,
-        cmd.all,
-        cmd.pin,
-        cmd.app,
-        cmd.stdin,
-        cmd.file,
-    )?;
+    let parsed = parse_msg_invocation(cmd.args, cmd.peer, cmd.all, cmd.app, cmd.stdin, cmd.file)?;
 
-    if let ParsedMsgInvocation::BroadcastShout { pinned, app, text } = parsed {
-        return run_shout(ctx, cmd.pen, pinned, app, text).await;
+    if let ParsedMsgInvocation::BroadcastShout { app, text } = parsed {
+        return run_shout(ctx, cmd.pen, app, text).await;
     }
 
     // Fail-closed local payload + namespace validation BEFORE opening network connections.
@@ -553,11 +527,10 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     Ok(())
 }
 
-/// CLI entrypoint for `hogman msg --all [--pen <pen>] [--pin] [--app <ns>] <text>`.
+/// CLI entrypoint for `hogman msg --all [--pen <pen>] [--app <ns>] <text>`.
 pub(super) async fn run_shout(
     ctx: &CliContext,
     pen: Option<String>,
-    pinned: bool,
     app: Option<String>,
     text: String,
 ) -> anyhow::Result<()> {
@@ -579,66 +552,29 @@ pub(super) async fn run_shout(
     if let Err(err) = sweep_expired_doors(&store, &keychain) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
     }
-    let (sk_sender, owner_vault_for_renew) = if pinned {
-        let owner = crate::state::open_owner_vault_with_cache(
-            &ctx.state_dir,
-            std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
-        )?;
-        let pw_source =
-            super::owner_unlock::PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-        super::owner_unlock::reconcile_and_unlock_pen_record(
-            &mut store,
-            &owner,
-            rec.group_id,
-            true,
-            &pw_source,
-        )?;
-        let sk = load_owner_secret_key(&owner, rec.group_id)?;
-        (sk, Some(owner))
-    } else {
-        let master_seed = load_master_seed_readonly(&keychain)?;
-        (derive_pen_transport_key(&master_seed, &rec.group_id), None)
-    };
+    let master_seed = load_master_seed_readonly(&keychain)?;
+    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
         rec.registry_url.clone(),
         ctx.allow_insecure_http,
     )?;
     let (state, _meta) =
-        sync_authority_state_from_registry(&mut store, &client, &sk_sender, &rec.group_id).await?;
-    let gmk = match load_verified_pen_gmk(&keychain, &state) {
-        Ok(gmk) => gmk,
-        Err(_) => {
-            let master_seed = load_master_seed_readonly(&keychain)?;
-            let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
-            load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state)
-                .await?
-        }
-    };
+        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
+    let gmk =
+        load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await?;
 
     let outcome = send_shout_envelope(
         &client,
-        &sk_sender,
+        &sk_device,
         &state,
         &gmk,
         &app_ns,
         text.into_bytes(),
-        pinned,
+        false,
         now_unix,
     )
     .await?;
-
-    if let Some(ref owner) = owner_vault_for_renew {
-        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-            ctx.allow_insecure_http,
-            ctx.json,
-            &mut store,
-            owner,
-            rec.group_id,
-            false,
-        )
-        .await;
-    }
 
     if ctx.json {
         let json = serde_json::json!({
@@ -849,11 +785,9 @@ pub(crate) fn format_unified_inbox_display(
                 };
                 msg_lines.push(format!("  [dm] {sender} ({when}): {safe_body}"));
             } else if env.app == POBOX_APP_SHOUT && env.lane == EnvelopeLane::Shout {
-                let tag = match (env.pinned, env.shout_seq) {
-                    (true, Some(seq)) => format!("[pinned #{seq}]"),
-                    (true, None) => "[pinned]".to_owned(),
-                    (false, Some(seq)) => format!("[shout #{seq}]"),
-                    (false, None) => "[shout]".to_owned(),
+                let tag = match env.shout_seq {
+                    Some(seq) => format!("[shout #{seq}]"),
+                    None => "[shout]".to_owned(),
                 };
                 let safe_body = match env.text.as_deref() {
                     Some(t) => crate::tui::sanitize_single_line(t),
@@ -1295,8 +1229,7 @@ fn write_watch_item<W: std::io::Write>(
             writeln!(writer, "[dm] {sender}: {}", sanitize_cli_display(text))?;
         } else if view.lane == EnvelopeLane::Shout && view.app == POBOX_APP_SHOUT {
             let text = view.text.as_deref().unwrap_or("");
-            let tag = if view.pinned { "[pinned]" } else { "[shout]" };
-            writeln!(writer, "{tag} {sender}: {}", sanitize_cli_display(text))?;
+            writeln!(writer, "[shout] {sender}: {}", sanitize_cli_display(text))?;
         } else {
             writeln!(
                 writer,
@@ -1639,11 +1572,9 @@ pub(super) async fn run_inbox_shouts(
                 .unwrap_or_else(|| {
                     sanitize_cli_display(&s.sender_peer_id.chars().take(12).collect::<String>())
                 });
-            let tag = match (s.pinned, s.shout_seq) {
-                (true, Some(seq)) => format!("[pinned #{seq}]"),
-                (true, None) => "[pinned]".to_owned(),
-                (false, Some(seq)) => format!("[shout #{seq}]"),
-                (false, None) => "[shout]".to_owned(),
+            let tag = match s.shout_seq {
+                Some(seq) => format!("[shout #{seq}]"),
+                None => "[shout]".to_owned(),
             };
             let when = style::format_unix_brief(s.sent_at_unix);
             if s.app == POBOX_APP_SHOUT {
@@ -1998,7 +1929,7 @@ mod tests {
         match cli.command {
             Commands::Msg(m) => {
                 let parsed = parse_msg_invocation(
-                    m.args, m.peer, m.all, m.pin, m.app, m.stdin, m.file,
+                    m.args, m.peer, m.all, m.app, m.stdin, m.file,
                 )
                 .unwrap();
                 assert_eq!(
@@ -2018,7 +1949,7 @@ mod tests {
         match legacy.command {
             Commands::Msg(m) => {
                 let parsed = parse_msg_invocation(
-                    m.args, m.peer, m.all, m.pin, m.app, m.stdin, m.file,
+                    m.args, m.peer, m.all, m.app, m.stdin, m.file,
                 )
                 .unwrap();
                 assert_eq!(
@@ -2032,21 +1963,20 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // 2b. `hogman msg --all [--pin] [--app <ns>] <text>` parses cleanly (`D-133`)!
+        // 2b. `hogman msg --all [--app <ns>] <text>` parses cleanly (`D-133`, `T-64`)!
         let shout_cli =
-            Cli::try_parse_from(["hogman", "msg", "--all", "--pin", "--app", "ci/v1", "deploy"])
+            Cli::try_parse_from(["hogman", "msg", "--all", "--app", "ci/v1", "deploy"])
                 .unwrap();
         match shout_cli.command {
             Commands::Msg(m) => {
                 let parsed = parse_msg_invocation(
-                    m.args, m.peer, m.all, m.pin, m.app, m.stdin, m.file,
+                    m.args, m.peer, m.all, m.app, m.stdin, m.file,
                 )
                 .unwrap();
                 assert_eq!(
                     parsed,
                     ParsedMsgInvocation::BroadcastShout {
                         text: "deploy".to_owned(),
-                        pinned: true,
                         app: Some("ci/v1".to_owned()),
                     }
                 );
@@ -2056,6 +1986,7 @@ mod tests {
         assert!(Cli::try_parse_from(["hogman", "msg", "--all", "--peer", "@a/b", "hi"]).is_err());
         assert!(Cli::try_parse_from(["hogman", "msg", "--all", "--stdin"]).is_err());
         assert!(Cli::try_parse_from(["hogman", "msg", "--all", "--file", "/tmp/a"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "msg", "--all", "--pin", "hi"]).is_err());
         assert!(Cli::try_parse_from(["hogman", "msg", "--pin", "@alice", "hi"]).is_err());
 
         // 3. Conflicts & removed flags fail closed:
@@ -2073,7 +2004,6 @@ mod tests {
                 vec!["a".to_owned(), "b".to_owned()],
                 Some("@me/box".to_owned()),
                 false,
-                false,
                 Some("bot/v1".to_owned()),
                 false,
                 None,
@@ -2086,7 +2016,6 @@ mod tests {
                 vec![r#"{"a":1}"#.to_owned()],
                 Some("@me/box".to_owned()),
                 false,
-                false,
                 Some("bot/v1".to_owned()),
                 true,
                 None,
@@ -2097,7 +2026,6 @@ mod tests {
             parse_msg_invocation(
                 vec![r#"{"a":1}"#.to_owned()],
                 Some("@me/box".to_owned()),
-                false,
                 false,
                 Some("bot/v1".to_owned()),
                 false,
@@ -2112,6 +2040,147 @@ mod tests {
             read_bounded_payload_reader(big.as_slice(), MAX_DIRECT_ENVELOPE_BYTES, "stdin")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn t64_msg_pin_removed_from_cli_help_and_display_while_legacy_pinned_shouts_decode() {
+        use crate::cli::Cli;
+        use crate::state::PendingEnvelope;
+        use clap::{CommandFactory, Parser};
+        use hogman_dag::pobox::{
+            AppEnvelope, MailBody, MailScope, POBOX_VERSION, SignedMailPayload, open_shout_mail,
+            seal_shout_mail,
+        };
+        use hogman_dag::{CanonicalCbor, Ed25519Signature, Gmk, GroupId};
+
+        // 1. `--pin` is rejected by `hogman msg` parser and absent from `hogman msg --help`.
+        assert!(
+            Cli::try_parse_from(["hogman", "msg", "--all", "--pin", "hi"]).is_err(),
+            "`hogman msg --all --pin` MUST be rejected after T-64"
+        );
+        let cmd = Cli::command();
+        let msg_sub = cmd
+            .find_subcommand("msg")
+            .expect("`msg` subcommand must exist");
+        let help_text = msg_sub.clone().render_long_help().to_string();
+        assert!(
+            !help_text.contains("--pin"),
+            "`hogman msg --help` must not advertise `--pin`:\n{help_text}"
+        );
+
+        // 2. Wire-level legacy `v0.2.18` `pinned: true` shout payloads still decode cleanly.
+        let group_id = GroupId::generate().unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let now = unix_now_secs();
+        let msg_id = [0x42u8; 16];
+        let mut legacy_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id,
+            msg_id,
+            sent_at_unix: now - 30,
+            sender_pubkey: sk_owner.public_key(),
+            scope: MailScope::Shout {
+                gmk_epoch: 1,
+                pinned: true,
+            },
+            body: MailBody::Envelope(
+                AppEnvelope::new(POBOX_APP_SHOUT, b"legacy pinned notice".to_vec()).unwrap(),
+            ),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        legacy_payload.sign(&sk_owner).unwrap();
+        let wire_env = seal_shout_mail(&gmk, &legacy_payload).unwrap();
+        let wire_cbor = wire_env.to_canonical_cbor().unwrap();
+        let decoded_env = hogman_dag::pobox::ShoutEnvelope::from_canonical_cbor(&wire_cbor)
+            .expect("legacy pinned ShoutEnvelope CBOR must still decode");
+        assert!(decoded_env.pinned);
+        let opened = open_shout_mail(&gmk, &group_id, 1, &decoded_env, now)
+            .expect("legacy pinned shout must still open cleanly");
+        assert_eq!(
+            opened.scope,
+            MailScope::Shout {
+                gmk_epoch: 1,
+                pinned: true,
+            }
+        );
+
+        // 3. Stored `pinned: true` shout in `PoboxEnvelopeStore` decodes cleanly, preserves
+        //    `EnvelopeView` JSON schema, and renders without `[pinned]`/`[PIN]` CLI badges.
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir =
+            std::env::temp_dir().join(format!("hm-t64-legacy-pin-{}", hex::encode(rnd)));
+        let env_store = PoboxEnvelopeStore::new(&state_dir, group_id);
+        env_store
+            .record_and_store_batch_atomic(
+                &[PendingEnvelope {
+                    lane: EnvelopeLane::Shout,
+                    app: POBOX_APP_SHOUT.to_owned(),
+                    sender_pk: *sk_owner.public_key().as_bytes(),
+                    msg_id,
+                    sent_at_unix: now - 30,
+                    shout_seq: Some(9),
+                    pinned: true,
+                    payload: b"legacy pinned notice".to_vec(),
+                }],
+                now,
+                Some(9),
+            )
+            .unwrap();
+        let views = query_local_envelopes(
+            &state_dir,
+            &group_id,
+            "myfarm",
+            None,
+            Some(EnvelopeLane::Shout),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(views[0].pinned, "EnvelopeView JSON schema remains backwards-compatible");
+        assert_eq!(views[0].text.as_deref(), Some("legacy pinned notice"));
+
+        let inbox_rendered = format_inbox_display("myfarm", &views, None);
+        assert!(inbox_rendered.contains("[shout #9]"));
+        assert!(inbox_rendered.contains("legacy pinned notice"));
+        assert!(!inbox_rendered.contains("[pinned"));
+        assert!(!inbox_rendered.contains("[PIN"));
+
+        let unified_report = UnifiedInboxReport {
+            pen: "myfarm".to_owned(),
+            messages: views.clone(),
+            files: InboxFilesView::default(),
+            requests: InboxRequestsView::default(),
+            warnings: vec![],
+        };
+        let unified_rendered =
+            format_unified_inbox_display(&unified_report, None, true, false, false);
+        assert!(unified_rendered.contains("[shout #9]"));
+        assert!(!unified_rendered.contains("[pinned"));
+        assert!(!unified_rendered.contains("[PIN"));
+
+        let mut watch_buf = Vec::new();
+        write_watch_item(&mut watch_buf, &views[0], false).unwrap();
+        let watch_rendered = String::from_utf8(watch_buf).unwrap();
+        assert!(watch_rendered.starts_with("[shout] "));
+        assert!(!watch_rendered.contains("[pinned]"));
+
+        let summary = format_send_shout_summary(
+            "myfarm",
+            &SendShoutOutcome {
+                msg_id,
+                gmk_epoch: 1,
+                pinned: false,
+                seq: 10,
+            },
+        );
+        assert_eq!(summary, "Posted shout #10 to 'myfarm' (epoch 1).");
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]

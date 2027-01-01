@@ -660,10 +660,6 @@ pub struct MsgArgs {
     #[arg(long, group = "app_target", conflicts_with_all = ["peer", "stdin", "file"])]
     pub all: bool,
 
-    /// Pin this broadcast shout as the pen owner (requires `--all`).
-    #[arg(long, requires = "all", conflicts_with = "peer")]
-    pub pin: bool,
-
     /// Application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, requires `--peer` or `--all`).
     #[arg(long, requires = "app_target")]
     pub app: Option<String>,

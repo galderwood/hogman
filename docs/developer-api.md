@@ -303,7 +303,7 @@ hogman msg --pen <slug> --peer @bob/worker --app ci/v1 --file ./result.json
   - `--app`: `^[a-z0-9][a-z0-9._/-]{0,63}$` (defaults to `"dm"` on `hogman msg` and `"shout"` on `hogman shout`).
   - Payloads are opaque bytes (`<= 44 KiB` direct, `<= 16 KiB` shout; `D-56` reject-don't-truncate).
   - `--peer` targets strictly one verified active device (required for all non-`"dm"` apps; never fans out to a multi-device handle).
-- **Direct messages & shouts:** `hogman msg <handle> "<text>"` (fans out `app = "dm"` to every active non-revoked device of `<handle>`) and `hogman shout [--pen <slug>] [--app <namespace>] [--pin] "<text>"` (`--pin` is owner-only).
+- **Direct messages & shouts:** `hogman msg <handle> "<text>"` (fans out `app = "dm"` to every active non-revoked device of `<handle>`) and `hogman msg --all [--pen <slug>] [--app <namespace>] "<text>"`.
 
 ### Reading, deleting, and watching (`hogman inbox`)
 

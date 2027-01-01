@@ -294,7 +294,6 @@ fn clap_parses_all_v2_subcommands() {
             "maintenance at 5",
             "--pen",
             "myfarm",
-            "--pin",
         ],
         vec![
             "hogman",

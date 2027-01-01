@@ -224,7 +224,7 @@ pub async fn set_pen_relays(
         load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     dir.allowed_relay_urls = dir_relay_urls.clone();
-    let published = publish_directory_with_state_inner(
+    let published = Box::pin(publish_directory_with_state_inner(
         store,
         hot,
         owner,
@@ -234,7 +234,7 @@ pub async fn set_pen_relays(
         dir,
         hydrated.dir_seq,
         true,
-    )
+    ))
     .await?;
 
     Ok(SetPenRelaysOutcome {
@@ -259,7 +259,7 @@ pub(crate) async fn publish_directory_with_state(
     snapshot: DirectorySnapshot,
     min_base_dir_seq: u64,
 ) -> anyhow::Result<PublishDirectoryOutcome> {
-    publish_directory_with_state_inner(
+    Box::pin(publish_directory_with_state_inner(
         store,
         hot,
         owner,
@@ -269,7 +269,7 @@ pub(crate) async fn publish_directory_with_state(
         snapshot,
         min_base_dir_seq,
         false,
-    )
+    ))
     .await
 }
 

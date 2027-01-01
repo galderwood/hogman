@@ -358,7 +358,7 @@ pub async fn kick_devices(
     device_pubkeys: &[Ed25519PublicKey],
     allow_insecure_http: bool,
 ) -> anyhow::Result<KickDeviceOutcome> {
-    kick_devices_checked(
+    Box::pin(kick_devices_checked(
         store,
         hot,
         owner,
@@ -366,7 +366,7 @@ pub async fn kick_devices(
         device_pubkeys,
         None,
         allow_insecure_http,
-    )
+    ))
     .await
 }
 

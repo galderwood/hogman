@@ -127,55 +127,56 @@ pub fn hosts_needing_legacy_cert_grant_migration(state: &AuthorityState) -> Vec<
 /// registry enforcing a 90-day TTL cap) or transport errors are logged with `tracing::warn!` and
 /// skipped so the next owner write retries automatically. Emits 0 entries once every active host
 /// holds a sentinel grant.
-pub async fn migrate_legacy_finite_cert_grants_best_effort(
-    store: &mut ClientStore,
-    state: &mut AuthorityState,
-    client: &RegistryClient,
-    sk_owner: &Ed25519SecretKey,
-) -> LegacyCertGrantMigrationOutcome {
+pub fn migrate_legacy_finite_cert_grants_best_effort<'a>(
+    store: &'a mut ClientStore,
+    state: &'a mut AuthorityState,
+    client: &'a RegistryClient,
+    sk_owner: &'a Ed25519SecretKey,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = LegacyCertGrantMigrationOutcome> + Send + 'a>,
+> {
     if state.is_frozen()
         || state.is_pending_delete()
         || sk_owner.public_key() != state.pk_owner()
     {
-        return LegacyCertGrantMigrationOutcome::default();
+        return Box::pin(std::future::ready(LegacyCertGrantMigrationOutcome::default()));
     }
 
     let targets = hosts_needing_legacy_cert_grant_migration(state);
     if targets.is_empty() {
-        return LegacyCertGrantMigrationOutcome::default();
+        return Box::pin(std::future::ready(LegacyCertGrantMigrationOutcome::default()));
     }
 
-    // Box the migration loop future so callers with large async state machines (e.g.
-    // `publish_directory_with_state_inner`, `kick_devices_checked`) do not bloat their stack frame.
     Box::pin(migrate_legacy_finite_cert_grants_best_effort_inner(
         store, state, client, sk_owner, targets,
     ))
-    .await
 }
 
 /// Same as [`migrate_legacy_finite_cert_grants_best_effort`], for callers holding only an
 /// immutable `&AuthorityState` (clones `state` lazily inside the boxed future only when
 /// legacy finite grants actually exist, keeping the caller's async frame minimal).
-pub(crate) async fn migrate_legacy_finite_cert_grants_best_effort_ref(
-    store: &mut ClientStore,
-    state: &AuthorityState,
-    client: &RegistryClient,
-    sk_owner: &Ed25519SecretKey,
-) -> LegacyCertGrantMigrationOutcome {
+pub(crate) fn migrate_legacy_finite_cert_grants_best_effort_ref<'a>(
+    store: &'a mut ClientStore,
+    state: &'a AuthorityState,
+    client: &'a RegistryClient,
+    sk_owner: &'a Ed25519SecretKey,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = LegacyCertGrantMigrationOutcome> + Send + 'a>,
+> {
     if state.is_frozen()
         || state.is_pending_delete()
         || sk_owner.public_key() != state.pk_owner()
     {
-        return LegacyCertGrantMigrationOutcome::default();
+        return Box::pin(std::future::ready(LegacyCertGrantMigrationOutcome::default()));
     }
 
     let targets = hosts_needing_legacy_cert_grant_migration(state);
     if targets.is_empty() {
-        return LegacyCertGrantMigrationOutcome::default();
+        return Box::pin(std::future::ready(LegacyCertGrantMigrationOutcome::default()));
     }
 
-    let mut owned_state = state.clone();
     Box::pin(async move {
+        let mut owned_state = state.clone();
         migrate_legacy_finite_cert_grants_best_effort_inner(
             store,
             &mut owned_state,
@@ -185,7 +186,6 @@ pub(crate) async fn migrate_legacy_finite_cert_grants_best_effort_ref(
         )
         .await
     })
-    .await
 }
 
 async fn migrate_legacy_finite_cert_grants_best_effort_inner(

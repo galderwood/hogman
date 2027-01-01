@@ -65,10 +65,10 @@ pub use approve::{
     process_pobox_owner_request,
 };
 pub use knock::{
-    DoorDropsBatch, KnockWaitOutcome, OWN_DEVICE_HANDLE_FLAG_ERR, OWN_DEVICE_SERVER_FLAG_ERR,
-    SubmittedKnock, VerifiedKnockDoor, VerifiedPoboxDrop, fetch_and_verify_door_drops,
-    fetch_and_verify_door_for_knock, poll_knock_pickup, poll_knock_pickup_with_door_recheck,
-    submit_pobox_knock, submit_verified_pobox_knock,
+    DOOR_CLOSED_OR_USED_ERR, DoorDropsBatch, KnockWaitOutcome, OWN_DEVICE_HANDLE_FLAG_ERR,
+    OWN_DEVICE_SERVER_FLAG_ERR, SubmittedKnock, VerifiedKnockDoor, VerifiedPoboxDrop,
+    fetch_and_verify_door_drops, fetch_and_verify_door_for_knock, poll_knock_pickup,
+    poll_knock_pickup_with_door_recheck, submit_pobox_knock, submit_verified_pobox_knock,
 };
 
 /// Maximum number of door drop IDs acknowledged per `POST .../drops/ack` request.

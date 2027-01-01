@@ -130,7 +130,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     let Some(name) = args.name else {
         bail!(
-            "usage: `hogman share <name> <target> [--pen <pen>]` or `hogman share <list|assign>`"
+            "usage: `hogman share <name> <target> [--pen <pen>]` or `hogman share <list|remove|assign>`"
         );
     };
     validate_cli_share_name(&name)?;
@@ -202,6 +202,22 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     }
     if emit_ct_notice && out.kind.requires_cert_grant() {
         emit_ct_log_notice_once(&mut store, &out.group_id, &out.fqdn, ctx.json);
+    }
+
+    // Opportunistic `<= 30d` CertGrant renewal for unsealed active owners (empty cache -> never prompts).
+    if !args.offline
+        && let Ok(owner) =
+            open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))
+    {
+        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+            ctx.allow_insecure_http,
+            ctx.json,
+            &mut store,
+            &owner,
+            out.group_id,
+            args.offline,
+        )
+        .await;
     }
 
     // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): ensure `hogman-daemon` is
@@ -426,6 +442,15 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 ctx.allow_insecure_http,
             )
             .await?;
+            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+                ctx.allow_insecure_http,
+                ctx.json,
+                &mut store,
+                &owner,
+                out.group_id,
+                offline,
+            )
+            .await;
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -485,6 +510,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             Ok(())
         }
         ShareCommand::List { pen } => run_share_list(ctx, pen),
+        ShareCommand::Remove { name, pen, offline } => run_unshare(ctx, name, pen, offline).await,
     }
 }
 

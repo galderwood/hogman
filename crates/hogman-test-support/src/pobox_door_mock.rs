@@ -47,6 +47,11 @@ pub struct MockState {
     pub door_get_calls: usize,
     pub probe_calls: usize,
     pub approve_after_probes: Option<usize>,
+    /// Deterministic close-race hook: on the next `GET /v2/pobox/doors/{door_id}`, removes the
+    /// door (returning 404) AND clears `approve_after_probes` so the immediately following
+    /// `probe_pen_exists` returns `200 OK` (simulating owner committing `AddDevice` + closing
+    /// the door between `probe_pen_exists` and `pobox_get_door_payload`).
+    pub approve_and_close_on_door_get: bool,
     pub put_dir_before_ack: bool,
     pub event_log: Vec<&'static str>,
 }
@@ -217,6 +222,12 @@ pub async fn spawn_mock_registry(
                     async move {
                         let mut guard = st.lock().unwrap();
                         guard.door_get_calls += 1;
+                        if guard.approve_and_close_on_door_get {
+                            guard.approve_and_close_on_door_get = false;
+                            guard.approve_after_probes = None;
+                            guard.doors.remove(&door_id);
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
                         match guard.doors.get(&door_id) {
                             Some((cbor, drops)) => {
                                 if DoorOpenPayload::from_canonical_cbor(cbor)

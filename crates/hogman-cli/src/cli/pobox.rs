@@ -519,7 +519,7 @@ pub(super) async fn run_shout(
     if let Err(err) = sweep_expired_doors(&store, &keychain) {
         tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
     }
-    let sk_sender = if pinned {
+    let (sk_sender, owner_vault_for_renew) = if pinned {
         let owner = crate::state::open_owner_vault_with_cache(
             &ctx.state_dir,
             std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
@@ -533,10 +533,11 @@ pub(super) async fn run_shout(
             true,
             &pw_source,
         )?;
-        load_owner_secret_key(&owner, rec.group_id)?
+        let sk = load_owner_secret_key(&owner, rec.group_id)?;
+        (sk, Some(owner))
     } else {
         let master_seed = load_master_seed_readonly(&keychain)?;
-        derive_pen_transport_key(&master_seed, &rec.group_id)
+        (derive_pen_transport_key(&master_seed, &rec.group_id), None)
     };
     let client = RegistryClient::for_state_dir(
         store.root_dir(),
@@ -566,6 +567,18 @@ pub(super) async fn run_shout(
         now_unix,
     )
     .await?;
+
+    if let Some(ref owner) = owner_vault_for_renew {
+        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+            ctx.allow_insecure_http,
+            ctx.json,
+            &mut store,
+            owner,
+            rec.group_id,
+            false,
+        )
+        .await;
+    }
 
     if ctx.json {
         let json = serde_json::json!({

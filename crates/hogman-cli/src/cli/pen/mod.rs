@@ -260,6 +260,15 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
                 ctx.allow_insecure_http,
             )
             .await?;
+            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+                ctx.allow_insecure_http,
+                ctx.json,
+                &mut store,
+                &owner,
+                out.group_id,
+                offline,
+            )
+            .await;
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -388,6 +397,15 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
                 ctx.allow_insecure_http,
             )
             .await?;
+            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+                ctx.allow_insecure_http,
+                ctx.json,
+                &mut store,
+                &owner,
+                out.group_id,
+                offline,
+            )
+            .await;
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -491,6 +509,15 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 ctx.allow_insecure_http,
             )
             .await?;
+            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+                ctx.allow_insecure_http,
+                ctx.json,
+                &mut store,
+                &owner,
+                out.group_id,
+                offline,
+            )
+            .await;
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -709,6 +736,15 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 ctx.allow_insecure_http,
             )
             .await?;
+            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+                ctx.allow_insecure_http,
+                ctx.json,
+                &mut store,
+                &owner,
+                out.group_id,
+                offline,
+            )
+            .await;
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);

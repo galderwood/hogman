@@ -178,12 +178,6 @@ impl AclBackedNs1Client {
         (**self.pen_admission.load()).clone()
     }
 
-    fn now_unix(&self) -> i64 {
-        self.clock
-            .as_ref()
-            .map_or_else(system_unix_secs, |clock| clock())
-    }
-
     fn resolve_challenge_fqdn(&self, challenge_fqdn: &str) -> hogman_acme::Result<ShareFqdn> {
         let norm = challenge_fqdn
             .trim()
@@ -221,10 +215,9 @@ impl AclBackedNs1Client {
     }
 
     async fn build_ns1_client(&self) -> hogman_acme::Result<Ns1HttpClient> {
-        let now_unix = self.now_unix();
         let grant = self
             .acl
-            .find_active_cert_grant(now_unix)
+            .find_active_cert_grant()
             .await
             .ok_or_else(|| {
                 AcmeError::DnsChallenge(
@@ -555,8 +548,9 @@ pub fn spawn_acme_worker(
 
             // 1. Zero-network Layer-0 CertGrant check FIRST for every managed share
             //    (BEFORE `check_ari_renewal` `UpToDate`): immediately unload cached certs
-            //    whose grant was revoked/expired/invalidated and remove stale certs from
+            //    whose grant was revoked/invalidated and remove stale certs from
             //    disk without touching ACME CA accounts or writing `retry.json`.
+            //    Cert renewal cadence is purely X.509 / ARI (D-135 Design A).
             let mut shares_with_active_grant: Vec<String> = Vec::new();
             let mut fqdns_with_active_grant: HashSet<String> = HashSet::new();
             let mut needs_ungranted_disk_gc = false;
@@ -582,12 +576,7 @@ pub fn spawn_acme_worker(
                         break;
                     }
 
-                    if let Some(grant) = acl.find_active_cert_grant(now_unix).await {
-                        clamp_earlier_wakeup(
-                            &mut next_wakeup_unix,
-                            grant.expires_at_unix,
-                            now_unix,
-                        );
+                    if acl.find_active_cert_grant().await.is_some() {
                         fqdns_with_active_grant.insert(fqdn.clone());
                         shares_with_active_grant.push(fqdn.clone());
                     } else {
@@ -794,7 +783,7 @@ pub fn spawn_acme_worker(
                             );
                             break;
                         }
-                        if acl.find_active_cert_grant(clock()).await.is_none() {
+                        if acl.find_active_cert_grant().await.is_none() {
                             cert_resolver.remove_cert(fqdn);
                             fqdns_with_active_grant.remove(fqdn);
                             if let Err(err) =
@@ -1610,7 +1599,7 @@ mod tests {
         .unwrap();
         let mut state = AuthorityState::from_genesis(genesis).unwrap();
         let grant_id = GrantId([0x42; 16]);
-        let expires_at_unix = now_unix + 3600;
+        let expires_at_unix = hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX;
         let grant_entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id,

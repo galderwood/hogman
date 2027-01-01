@@ -1,8 +1,8 @@
 //! Unit tests for PR 2 Phase B1 `daemon` features:
 //! - Anti-hijack share pinning (`#4395`): Host B with valid CertGrant NEVER hijacks Host A's share
 //! - SSE `event: host_shares` waking daemon sync
-//! - Owner local-only `0600` automatic `CertGrant` renewal
-//! - `<= 14d` expiring `CertGrant` warnings in snapshots and `hogman grant renew`.
+//! - D-135 host `CertGrant` issuance (`CERT_GRANT_NO_EXPIRY_UNIX`), legacy past-expiry continuity,
+//!   immediate revocation, and missing-grant fail-fast guidance.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,25 +11,24 @@ use url::Url;
 
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareEntry, HostShareKind,
-    HostSharesPayload, HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION,
-    SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, compute_key_commit,
-    derive_pen_transport_key, encrypt_and_sign_host_shares, encrypt_directory,
+    AddDeviceOp, AuthorityState, CERT_GRANT_NO_EXPIRY_UNIX, CanonicalCbor, DirectorySnapshot,
+    Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareEntry,
+    HostShareKind, HostSharesPayload, HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile,
+    PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg,
+    compute_key_commit, derive_pen_transport_key, encrypt_and_sign_host_shares, encrypt_directory,
     sign_acme_root_grant, sign_device_pop, wrap_gmk,
 };
 
 struct EnrollOutcome {
     auto_cert_grant_id: Option<GrantId>,
-    auto_cert_expires_at_unix: Option<i64>,
 }
 
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    self, PenTarget, RENEW_GRANT_THRESHOLD_SECS, collect_expiring_cert_grants, issue_cert_grant,
-    load_or_init_master_seed, load_verified_pen_gmk, revoke_cert_grant, store_device_hybrid_kem,
-    store_pen_gmk, sync_pen_once, unix_now_secs, update_share_host_pin,
+    self, PenTarget, issue_cert_grant, load_or_init_master_seed, load_verified_pen_gmk,
+    revoke_cert_grant, store_device_hybrid_kem, store_pen_gmk, sync_pen_once, unix_now_secs,
+    update_share_host_pin,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -264,10 +263,9 @@ impl DaemonFixture {
             .await
             .unwrap();
         let mut auto_cert_grant_id = None;
-        let mut auto_cert_expires_at_unix = None;
         if is_server {
             let grant_id = GrantId::generate().unwrap();
-            let expires_at_unix = unix_now_secs() + 90 * 86_400;
+            let expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
             let ns1_grant_sig = sign_acme_root_grant(
                 &self.owner_sk,
                 &self.group_id,
@@ -302,7 +300,6 @@ impl DaemonFixture {
                 .await
                 .unwrap();
             auto_cert_grant_id = Some(grant_id);
-            auto_cert_expires_at_unix = Some(expires_at_unix);
         }
         let mut dir = owner_rec.directory.clone().unwrap();
         dir.members.insert(
@@ -367,10 +364,7 @@ impl DaemonFixture {
         (
             dev_dir,
             dev_sk,
-            EnrollOutcome {
-                auto_cert_grant_id,
-                auto_cert_expires_at_unix,
-            },
+            EnrollOutcome { auto_cert_grant_id },
         )
     }
 
@@ -603,107 +597,66 @@ fn attach_active_web_share_in_cache(
 }
 
 #[tokio::test]
-async fn grant_renew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
+async fn d135_issue_and_revoke_cert_grant_stamps_no_expiry_sentinel_and_enforces_owner_only() {
     let fx = DaemonFixture::setup().await;
     let (_host_dir, host_sk, approve_host) = fx.enroll("host", "nas", "nas-1", true).await;
     let (member_dir, _member_sk, _) = fx.enroll("member", "carol", "carol-mac", false).await;
     let host_pk = host_sk.public_key();
-    {
-        let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        attach_active_web_share_in_cache(&mut s, fx.group_id, host_pk, "app");
-    }
-    let initial_root_grant_id = approve_host.auto_cert_grant_id.unwrap();
-    let initial_root_exp = approve_host.auto_cert_expires_at_unix.unwrap();
+    let initial_grant_id = approve_host.auto_cert_grant_id.unwrap();
 
-    // 1. Not due (> 30d remaining): skipped without renewing.
-    let now_early = initial_root_exp - (RENEW_GRANT_THRESHOLD_SECS + 10_000);
+    // 1. Revoke initial auto-grant -> snapshot reflects has_active_cert_grant = false.
     {
         let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
         let owner = open_owner_vault(&fx.owner_dir).unwrap();
-        let r1 = ops::renew_due_cert_grants(
+        revoke_cert_grant(
             &mut s,
             &owner,
-            &fx.group_id.to_hex(),
-            90,
+            "myfarm",
+            &initial_grant_id.to_hex(),
             false,
             true,
-            now_early,
         )
         .await
         .unwrap();
-        assert!(r1.renewed.is_empty());
-        assert_eq!(r1.skipped_not_due, 1);
-    }
-
-    // 2. Due (<= 30d remaining): Owner renews RootPen grant cleanly.
-    let now_due = initial_root_exp - (RENEW_GRANT_THRESHOLD_SECS - 3_600);
-    let renewed_root_id = {
-        let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let owner = open_owner_vault(&fx.owner_dir).unwrap();
-        let r2 = ops::renew_due_cert_grants(
-            &mut s,
-            &owner,
-            &fx.group_id.to_hex(),
-            90,
-            false,
-            true,
-            now_due,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r2.renewed.len(), 1);
-        assert_eq!(r2.renewed[0].old_grant_id, Some(initial_root_grant_id));
-        assert_ne!(r2.renewed[0].new_grant_id, initial_root_grant_id);
-        assert_eq!(r2.renewed[0].host_pubkey, host_pk);
-        assert_eq!(r2.renewed[0].ttl_days, 90);
-        // Snapshot hides expiry warning since a fresh 90d grant exists.
         let snap = build_admin_dashboard_snapshot(&mut s, &HashMap::new());
-        assert!(snap.pens[0].expiring_cert_grants.is_empty());
-        r2.renewed[0].new_grant_id
+        let host_view = snap.pens[0]
+            .members
+            .iter()
+            .find(|m| m.device_pubkey_hex == host_pk.to_hex())
+            .expect("host member present");
+        assert!(!host_view.has_active_cert_grant);
+    }
+
+    // 2. Owner issues a new CertGrant -> stamped with CERT_GRANT_NO_EXPIRY_UNIX and active in snapshot.
+    let issued_gid = {
+        let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+        let owner = open_owner_vault(&fx.owner_dir).unwrap();
+        let out = issue_cert_grant(
+            &mut s,
+            &hot,
+            &owner,
+            &PenTarget {
+                pen_slug: "myfarm".to_owned(),
+            },
+            &host_pk.to_hex(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.expires_at_unix, CERT_GRANT_NO_EXPIRY_UNIX);
+        let snap = build_admin_dashboard_snapshot(&mut s, &HashMap::new());
+        let host_view = snap.pens[0]
+            .members
+            .iter()
+            .find(|m| m.device_pubkey_hex == host_pk.to_hex())
+            .expect("host member present");
+        assert!(host_view.has_active_cert_grant);
+        out.grant_id
     };
 
-    // 3. Revoke both grants -> neither collect_expiring_cert_grants nor renew_due_cert_grants revives a revoked grant.
-    {
-        let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let owner = open_owner_vault(&fx.owner_dir).unwrap();
-        revoke_cert_grant(
-            &mut s,
-            &owner,
-            "myfarm",
-            &renewed_root_id.to_hex(),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        revoke_cert_grant(
-            &mut s,
-            &owner,
-            "myfarm",
-            &initial_root_grant_id.to_hex(),
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-        let r3 = ops::renew_due_cert_grants(
-            &mut s,
-            &owner,
-            &fx.group_id.to_hex(),
-            90,
-            false,
-            true,
-            now_due + 50,
-        )
-        .await
-        .unwrap();
-        assert!(
-            r3.renewed.is_empty(),
-            "revoked grant MUST NEVER be renewed"
-        );
-    }
-
-    // 4. Non-owner device (without sk_owner) MUST fail closed on renew_due_cert_grants.
+    // 3. Non-owner device (without sk_owner) MUST fail closed on both issue_cert_grant and revoke_cert_grant.
     {
         let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
         let member_hot = open_hot_keychain(&member_dir).unwrap();
@@ -719,62 +672,148 @@ async fn grant_renew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
         )
         .await
         .unwrap();
-        attach_active_web_share_in_cache(&mut member_store, fx.group_id, host_pk, "app");
-        let err = ops::renew_due_cert_grants(
+        let issue_err = issue_cert_grant(
             &mut member_store,
+            &member_hot,
             &member_owner,
-            &fx.group_id.to_hex(),
-            90,
+            &PenTarget {
+                pen_slug: "myfarm".to_owned(),
+            },
+            &host_pk.to_hex(),
             false,
             true,
-            now_due + 100,
         )
         .await
-        .expect_err("non-owner device MUST NOT renew CertGrants");
-        assert!(
-            err.to_string().contains("owner"),
-            "unexpected non-owner renew error: {err}"
-        );
+        .expect_err("non-owner MUST NOT issue CertGrants");
+        assert!(issue_err.to_string().contains("owner"));
+
+        let revoke_err = revoke_cert_grant(
+            &mut member_store,
+            &member_owner,
+            "myfarm",
+            &issued_gid.to_hex(),
+            false,
+            true,
+        )
+        .await
+        .expect_err("non-owner MUST NOT revoke CertGrants");
+        assert!(revoke_err.to_string().contains("owner"));
     }
 
     fx.shutdown().await;
 }
 
 #[tokio::test]
-async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
+async fn d135_legacy_past_expiry_cert_grant_remains_active_in_snapshot_and_resolver_until_revoked()
+{
     let fx = DaemonFixture::setup().await;
-    let (_srv_dir, srv_sk, _) = fx.enroll("srv-snap", "srv1", "nas-snap", true).await;
+    let (_srv_dir, srv_sk, approve_srv) = fx.enroll("srv-snap", "srv1", "nas-snap", true).await;
     let srv_pk = srv_sk.public_key();
+    let initial_gid = approve_srv.auto_cert_grant_id.unwrap();
+
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    attach_active_web_share_in_cache(&mut store, fx.group_id, srv_pk, "snap-app");
-    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
     let owner = open_owner_vault(&fx.owner_dir).unwrap();
 
-    // Verify collect_expiring_cert_grants warns when only <= 14d remains.
-    let rec = store.get_pen(&fx.group_id).unwrap().clone();
-    let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
-    let near_exp = unix_now_secs() + 80 * 86_400; // 10 days before the 90-day auto grant expires
-    let expiring = collect_expiring_cert_grants(&st, &rec, Some(&fx.owner_dir), near_exp);
-    assert_eq!(expiring.len(), 1);
-    assert_eq!(expiring[0].host_pubkey, srv_pk);
-
-    // Issue a fresh 90-day grant via CLI ops and verify at `now` it is NOT expiring.
-    let _ = issue_cert_grant(
+    // Revoke the sentinel grant and stamp a legacy past-expiry (> 0) grant directly into the log.
+    revoke_cert_grant(
         &mut store,
-        &hot,
         &owner,
-        &PenTarget {
-            pen_slug: "myfarm".to_owned(),
-        },
-        &srv_pk.to_hex(),
-        90,
+        "myfarm",
+        &initial_gid.to_hex(),
         false,
         true,
     )
     .await
     .unwrap();
+
+    let mut st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let legacy_gid = GrantId::generate().unwrap();
+    let legacy_past_exp = unix_now_secs() - 30 * 86_400;
+    let legacy_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: st.head_seq() + 1,
+        prev_hash: st.head_hash(),
+        owner_epoch: st.owner_epoch(),
+        recovery_epoch: st.recovery_epoch(),
+        author: fx.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: legacy_gid,
+            host_pubkey: srv_pk,
+            expires_at_unix: legacy_past_exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                st.owner_epoch(),
+                &legacy_gid,
+                &srv_pk,
+                legacy_past_exp,
+            ),
+        }),
+    }
+    .sign(&fx.owner_sk)
+    .unwrap();
+    st.apply_entry(legacy_entry.clone(), None).unwrap();
+    let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+    client
+        .append_entry(&fx.owner_sk, &fx.group_id, &legacy_entry, None, &[])
+        .await
+        .unwrap();
+    store.save_pen_authority_log(&st).unwrap();
+    store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.record_verified_authority_head(&st);
+            Ok(())
+        })
+        .unwrap();
+    attach_active_web_share_in_cache(&mut store, fx.group_id, srv_pk, "snap-app");
+
+    // 1. Legacy past-expiry (> 0) grant stays active in snapshot AND LivePenRouteTable::resolve_at!
     let snap = build_admin_dashboard_snapshot(&mut store, &HashMap::new());
-    assert!(snap.pens[0].expiring_cert_grants.is_empty());
+    let srv_view = snap.pens[0]
+        .members
+        .iter()
+        .find(|m| m.device_pubkey_hex == srv_pk.to_hex())
+        .expect("srv member present");
+    assert!(srv_view.has_active_cert_grant);
+    assert!(
+        snap.pens[0]
+            .shares
+            .iter()
+            .any(|s| s.share_slug == "snap-app")
+    );
+
+    let now = unix_now_secs();
+    let rec = store.get_pen(&fx.group_id).unwrap().clone();
+    let label = ShareLabel::new("snap-app", "myfarm").unwrap();
+    let table = LivePenRouteTable::from_verified_state(&st, &rec, HashMap::new(), now);
+    assert!(
+        table.resolve_at(&label, now + 365 * 86_400).is_some(),
+        "D-135: LivePenRouteTable::resolve_at must resolve legacy past-expiry grant until revoked"
+    );
+
+    // 2. Explicit RevokeGrant immediately clears has_active_cert_grant and omits the share!
+    revoke_cert_grant(
+        &mut store,
+        &owner,
+        "myfarm",
+        &legacy_gid.to_hex(),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let snap_after = build_admin_dashboard_snapshot(&mut store, &HashMap::new());
+    let srv_after = snap_after.pens[0]
+        .members
+        .iter()
+        .find(|m| m.device_pubkey_hex == srv_pk.to_hex())
+        .expect("srv member present");
+    assert!(!srv_after.has_active_cert_grant);
+    assert!(snap_after.pens[0].shares.is_empty());
 
     fx.shutdown().await;
 }
@@ -925,7 +964,6 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
             pen_slug: "myfarm".to_owned(),
         },
         &host_a_pk.to_hex(),
-        90,
         false,
         true,
     )
@@ -982,192 +1020,13 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
     fx.shutdown().await;
 }
 
-/// Verifies `ops::renew_due_cert_grants` (`hogman grant renew`) inspects live
-/// `AuthorityState.effective_active_grants()`, renews every active HTTPS host expiring within
-/// `<= 30 d` using the requested `--ttl-days` (default 90d), and is idempotent immediately after.
+/// Regression test (D-135 Design A): when a desktop host with `is_host=true` attempts to create
+/// an HTTPS share without any active `CertGrant`, `publish_host_share` fails fast with an
+/// actionable `hogman issue-grant --pen <slug> --server <host>` hint (and no expired-grant or
+/// `hogman pen renew` / `hogman server enable` text), while a UDP/game listener succeeds with zero
+/// `CertGrant`!
 #[tokio::test]
-async fn phase0_grant_renew_renews_due_expiring_grants_from_live_authority_state() {
-    let fx = DaemonFixture::setup().await;
-    let (_h1_dir, h1_sk, approve_h1) = fx.enroll("host-r1", "nas1", "nas-r1", true).await;
-    let (_h2_dir, h2_sk, approve_h2) = fx.enroll("host-r2", "nas2", "nas-r2", true).await;
-    let h1_exp = approve_h1.auto_cert_expires_at_unix.unwrap();
-    let h2_exp = approve_h2.auto_cert_expires_at_unix.unwrap();
-    let h1_pk = h1_sk.public_key();
-    let h2_pk = h2_sk.public_key();
-    let h1_orig_gid = approve_h1.auto_cert_grant_id.unwrap();
-
-    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    attach_active_web_share_in_cache(&mut store, fx.group_id, h1_pk, "r1-app");
-    attach_active_web_share_in_cache(&mut store, fx.group_id, h2_pk, "r2-app");
-
-    let owner = open_owner_vault(&fx.owner_dir).unwrap();
-    let now_due = h1_exp.max(h2_exp) - (20 * 86_400);
-
-    let out = crate::ops::renew_due_cert_grants(
-        &mut store,
-        &owner,
-        &fx.group_id.to_hex(),
-        90,
-        false,
-        true,
-        now_due,
-    )
-    .await
-    .expect("renew_due_cert_grants");
-    assert_eq!(out.renewed.len(), 2, "must renew both due active HTTPS hosts");
-    assert!(out.registry_synced);
-    let h1_item = out
-        .renewed
-        .iter()
-        .find(|i| i.host_pubkey == h1_pk)
-        .expect("h1 renewal item");
-    assert_eq!(h1_item.old_grant_id, Some(h1_orig_gid));
-    assert_ne!(h1_item.new_grant_id, h1_orig_gid);
-    assert_eq!(h1_item.ttl_days, 90);
-    assert!(out.renewed.iter().any(|i| i.host_pubkey == h2_pk));
-
-    // Re-running immediately should report 0 due renewals and skipped_not_due == 2.
-    let out2 = crate::ops::renew_due_cert_grants(
-        &mut store,
-        &owner,
-        &fx.group_id.to_hex(),
-        90,
-        false,
-        true,
-        now_due,
-    )
-    .await
-    .expect("idempotent second renew_due_cert_grants");
-    assert!(out2.renewed.is_empty());
-    assert_eq!(out2.skipped_not_due, 2);
-    assert!(out2.earliest_remaining_secs.unwrap_or(0) > 80 * 86_400);
-
-    // Custom `--ttl-days` (e.g. 14d) applies exact TTL when due later.
-    let now_due_again = now_due + 70 * 86_400;
-    let out3 = crate::ops::renew_due_cert_grants(
-        &mut store,
-        &owner,
-        &fx.group_id.to_hex(),
-        14,
-        false,
-        true,
-        now_due_again,
-    )
-    .await
-    .expect("renew_due_cert_grants with custom ttl_days");
-    assert_eq!(out3.renewed.len(), 2);
-    assert!(
-        out3.renewed
-            .iter()
-            .all(|i| i.ttl_days == 14 && i.expires_at_unix == now_due_again + 14 * 86_400),
-        "custom --ttl-days must be applied without widening to 90 days"
-    );
-
-    fx.shutdown().await;
-}
-
-/// Regression test (`v0.2.15` §3.3 / `RT-6`):
-/// 1. Idle desktop hosts with 0 HTTPS shares (or only Stream shares) generate ZERO
-///    `hogman grant renew` writes and ZERO `collect_expiring_cert_grants` warnings (`status`/`doctor`).
-/// 2. Adding a Web/Folder share before day 90 immediately enables both expiry warnings and
-///    `hogman grant renew` for that host only.
-#[tokio::test]
-async fn v0215_idle_host_zero_grant_renew_churn_and_resumes_when_https_share_added() {
-    let fx = DaemonFixture::setup().await;
-    let (_h1_dir, h1_sk, approve_h1) = fx.enroll("idle-h1", "alice", "alice-mac", true).await;
-    let (_h2_dir, h2_sk, approve_h2) = fx.enroll("idle-h2", "bob", "bob-linux", true).await;
-    let h1_pk = h1_sk.public_key();
-    let h2_pk = h2_sk.public_key();
-    let exp1 = approve_h1.auto_cert_expires_at_unix.unwrap();
-    let exp2 = approve_h2.auto_cert_expires_at_unix.unwrap();
-
-    // Give h1 a Stream-only share (still non-HTTPS!) and h2 zero shares.
-    {
-        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        store
-            .mutate_pen_atomic(&fx.group_id, |rec| {
-                rec.cached_host_shares.insert(
-                    h1_pk,
-                    vec![HostShareEntry {
-                        slug: "mcraft".to_owned(),
-                        display_name: None,
-                        kind: HostShareKind::Stream,
-                        stream_proto: Some(hogman_dag::StreamProto::TcpUdp),
-                        default_port: Some(25565),
-                        stream_http_identity: false,
-                        stream_allow_relay: false,
-                    }],
-                );
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    let now_due = exp1.max(exp2) - (10 * 86_400); // 10 days before expiry (inside 30d & 14d windows)
-
-    // 1. Both idle hosts skipped cleanly: 0 expiring warnings and 0 renewals!
-    {
-        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let owner = open_owner_vault(&fx.owner_dir).unwrap();
-        let rec = store.get_pen(&fx.group_id).unwrap().clone();
-        let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
-        assert!(
-            collect_expiring_cert_grants(&st, &rec, Some(&fx.owner_dir), now_due).is_empty(),
-            "idle hosts with 0 HTTPS shares must produce zero status/doctor expiry warnings"
-        );
-        let manual = crate::ops::renew_due_cert_grants(
-            &mut store,
-            &owner,
-            &fx.group_id.to_hex(),
-            90,
-            false,
-            true,
-            now_due,
-        )
-        .await
-        .unwrap();
-        assert!(
-            manual.renewed.is_empty(),
-            "manual grant renew must skip idle hosts without HTTPS shares"
-        );
-    }
-
-    // 2. Host 1 activates an HTTPS Web share before day 90 -> warning + grant renew cover h1 ONLY!
-    {
-        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let owner = open_owner_vault(&fx.owner_dir).unwrap();
-        attach_active_web_share_in_cache(&mut store, fx.group_id, h1_pk, "photos");
-        let rec = store.get_pen(&fx.group_id).unwrap().clone();
-        let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
-        let exp = collect_expiring_cert_grants(&st, &rec, Some(&fx.owner_dir), now_due);
-        assert_eq!(exp.len(), 1);
-        assert_eq!(exp[0].host_pubkey, h1_pk);
-        let renewed = crate::ops::renew_due_cert_grants(
-            &mut store,
-            &owner,
-            &fx.group_id.to_hex(),
-            90,
-            false,
-            true,
-            now_due,
-        )
-        .await
-        .unwrap();
-        assert_eq!(renewed.renewed.len(), 1);
-        assert_eq!(renewed.renewed[0].host_pubkey, h1_pk);
-        assert!(!renewed.renewed.iter().any(|r| r.host_pubkey == h2_pk));
-    }
-
-    fx.shutdown().await;
-}
-
-/// Regression test (`v0.2.15` §3.3): when a desktop host with `is_host=true` attempts to create
-/// its first HTTPS share after its initial 90-day `CertGrant` expired unused (or without any
-/// active grant), `publish_host_share` fails fast with an actionable `hogman server enable` hint,
-/// while a `Game` share succeeds with zero `CertGrant`!
-#[tokio::test]
-async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_server_enable_guidance()
-{
+async fn d135_missing_cert_grant_fails_fast_on_first_https_share_with_issue_grant_guidance() {
     let fx = DaemonFixture::setup().await;
     let (host_dir, host_sk, approve_host) = fx.enroll("exp-host", "alice", "alice-box", true).await;
     let host_pk = host_sk.public_key();
@@ -1210,7 +1069,7 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
         .unwrap();
     assert!(st.is_host_active(&host_pk));
 
-    // 1. First HTTPS Web share fails fast with `hogman server enable` guidance!
+    // 1. First HTTPS Web share fails fast with `hogman issue-grant` guidance!
     let web_err = ops::publish_host_share(
         &mut host_store,
         &host_hot,
@@ -1233,9 +1092,13 @@ async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_se
     .await
     .expect_err("HTTPS share without active CertGrant must fail fast");
     let msg = web_err.to_string();
+    let expected_cmd = format!("hogman issue-grant --pen myfarm --server {}", host_pk.to_hex());
     assert!(
-        msg.contains("hogman pen renew --pen myfarm") && !msg.contains("hogman server enable"),
-        "expected actionable pen renew guidance without removed server enable, got: {msg}"
+        msg.contains(&expected_cmd)
+            && !msg.contains("hogman pen renew")
+            && !msg.contains("hogman server enable")
+            && !msg.contains("expired"),
+        "expected actionable issue-grant guidance without removed pen renew / expiry copy, got: {msg}"
     );
 
     // 2. UDP/TCP+UDP listener (`hogman listen --proto tcp_udp`) succeeds cleanly without any CertGrant!

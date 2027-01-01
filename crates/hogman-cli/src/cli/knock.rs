@@ -297,7 +297,7 @@ fn prompt_confirm_server<IO: ApprovePromptIo>(
     drop: &VerifiedPoboxDrop,
 ) -> anyhow::Result<String> {
     let prompt = format!(
-        "Type SERVER to approve server access for '{}' ({}) on *.{} for 90 days [anything else cancels]: ",
+        "Type SERVER to approve server access for '{}' ({}) on *.{} [anything else cancels]: ",
         sanitize_cli_display(&drop.knock.handle),
         sanitize_cli_display(&drop.knock.device_name),
         sanitize_cli_display(&drop.pen_apex),
@@ -1686,19 +1686,6 @@ where
         ),
     )
     .await?;
-
-    // Opportunistic `<= 30d` CertGrant renewal best-effort on owner JoinPen doors (never on --own-device).
-    if opened.door_kind == DoorKind::JoinPen {
-        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-            allow_insecure_http,
-            json,
-            &mut store,
-            &owner,
-            opened.group_id,
-            false,
-        )
-        .await;
-    }
 
     match mode {
         OpenDoorMode::NonBlocking => {
@@ -3453,15 +3440,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             _ => unreachable!("matched only actionable variants"),
         };
 
-        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-            allow_insecure_http,
-            json,
-            &mut store,
-            &owner,
-            rec.group_id,
-            false,
-        )
-        .await;
         return Ok(approved_count);
     }
 
@@ -4086,16 +4064,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             "No pending join requests for pen '{safe_slug}'.\n{hint}\n"
         ))?;
     }
-
-    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-        allow_insecure_http,
-        json,
-        &mut store,
-        &owner,
-        rec.group_id,
-        false,
-    )
-    .await;
 
     Ok(approved_count)
 }

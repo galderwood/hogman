@@ -23,7 +23,7 @@ use crate::state::{
 };
 
 use super::resolve::resolve_host_device_selector;
-use super::share_resolve::active_cert_grant_expiry_for_scope;
+use super::share_resolve::has_active_cert_grant_for_scope;
 use super::sync::{
     decrypt_latest_directory, map_canonical_cbor_upgrade_error, sync_owner_log_or_local,
 };
@@ -652,8 +652,7 @@ pub async fn assign_share(
         .get_pen(&rec.group_id)
         .is_some_and(|r| r.orphaned_share_slugs.contains(&scope_key));
     let has_active_cert_grant =
-        active_cert_grant_expiry_for_scope(&state, &target.device_pubkey, unix_now_secs())
-            .is_some();
+        has_active_cert_grant_for_scope(&state, &target.device_pubkey);
 
     let published = upsert_directory_share_with_state(
         store,

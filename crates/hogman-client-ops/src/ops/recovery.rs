@@ -13,17 +13,17 @@ use zeroize::Zeroizing;
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::recovery::RecoveryDerivedSecrets;
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, DeviceRecord, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, Gmk, GrantId, GroupId,
-    HybridKemKeyPair, HybridKemPublicKey, IssueCertGrantOp, LogOp, MAX_RETIRED_HANDLES,
-    MEMBER_ID_LEN, MemberProfile, PROTOCOL_VERSION, PenSlugBinding, RecoveryPhrase, RotateOwnerOp,
-    ShareDefinition, SigAlg, SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry,
-    compute_key_commit, compute_owner_ek_hash, decrypt_recovery_dk, derive_pen_transport_key,
-    encrypt_directory, normalize_and_validate_device_name, normalize_member_handle,
-    normalize_member_handle_for_write, sign_acme_owner_rotate, sign_acme_root_grant,
-    sign_device_pop, sign_epoch_freshness_attestation, sign_freshness_attestation,
-    sign_pen_slug_binding, unwrap_gmk, validate_directory_display_str,
-    verify_and_decrypt_host_shares, wrap_gmk,
+    AddDeviceOp, AuthorityState, CERT_GRANT_NO_EXPIRY_UNIX, CanonicalCbor, DeviceRecord,
+    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, FRESHNESS_MAX_TTL_SECS,
+    FreshnessAttestation, Gmk, GrantId, GroupId, HybridKemKeyPair, HybridKemPublicKey,
+    IssueCertGrantOp, LogOp, MAX_RETIRED_HANDLES, MEMBER_ID_LEN, MemberProfile, PROTOCOL_VERSION,
+    PenSlugBinding, RecoveryPhrase, RotateOwnerOp, ShareDefinition, SigAlg,
+    SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry, compute_key_commit,
+    compute_owner_ek_hash, decrypt_recovery_dk, derive_pen_transport_key, encrypt_directory,
+    normalize_and_validate_device_name, normalize_member_handle, normalize_member_handle_for_write,
+    sign_acme_owner_rotate, sign_acme_root_grant, sign_device_pop,
+    sign_epoch_freshness_attestation, sign_freshness_attestation, sign_pen_slug_binding,
+    unwrap_gmk, validate_directory_display_str, verify_and_decrypt_host_shares, wrap_gmk,
 };
 
 use crate::registry_client::{RecoveryLookupWrap, RegistryClient, WrapUpload};
@@ -34,7 +34,6 @@ use crate::state::{
     read_private_file_bounded_readonly, wipe_and_remove_private_file,
 };
 
-use super::cert_grants::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
 use super::directory::{
     generate_nonzero_member_id, generate_unique_member_id, publish_directory_with_state,
 };
@@ -69,9 +68,11 @@ pub enum RecoveryDeviceRiskFlag {
     /// Device admission entry was compacted away by `EmitCheckpoint` (defeats `AddDevice` +
     /// `EmitCheckpoint` evasion).
     CompactedAdmissionUnknown,
-    /// Host holds an active current-epoch `CertGrant` expiring in `> (AUTO_SERVER_CERT_GRANT_TTL_DAYS - 7)` days
-    /// (issued within the last 7 days; survives `EmitCheckpoint` compaction).
-    RecentCertGrant,
+    /// Enrolled machine where host holds an active current-epoch `CertGrant` whose `grant_id` was
+    /// NOT present in `local_pre_sync_state.active_grants()` (catches thief `SetDeviceHost(true)` +
+    /// `IssueCertGrant` promotion of an already-known synced device, both uncompacted and across
+    /// `EmitCheckpoint` compaction because `CheckpointBlob.active_grants` preserves exact `GrantId`s).
+    UnknownCertGrant,
     /// Blank-machine recovery has no local pre-sync baseline (`default_revoke = true`).
     BlankMachineNoBaseline,
     /// Directory is unavailable (compacted pre-upgrade pen with `recovery_wrap == None` or
@@ -95,8 +96,8 @@ pub struct RecoveryDeviceSummary {
     pub admitted_at_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted_owner_epoch: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_grant_expires_at_unix: Option<i64>,
+    #[serde(default)]
+    pub has_active_cert_grant: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub had_active_shares: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -131,7 +132,7 @@ pub struct BlankMachineEnrollConfig {
     /// Display name for this recovering device.
     pub device_name: String,
     /// When `true`, enroll as client-only (`is_host = false`, no `CertGrant`);
-    /// when `false`, enroll as host (`is_host = true` + 90-day `CertGrant`).
+    /// when `false`, enroll as host (`is_host = true` + host `CertGrant`).
     pub client_only: bool,
     /// Optional pen slug override used only in degraded pubkey-only mode when the directory
     /// could not be decrypted.
@@ -145,7 +146,7 @@ pub struct BlankMachineEnrollConfig {
 /// Execution options for [`execute_recover_rotate_owner_with_options`] (`D-134`).
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryExecuteOptions {
-    /// Surviving active hosts explicitly confirmed to receive immediate fresh 90-day
+    /// Surviving active hosts explicitly confirmed to receive immediate fresh host
     /// `CertGrant`s and preserve their `DirectorySnapshot.shares` assignments.
     /// Any surviving host NOT in this set stays active in Layer-0, receives NO new `CertGrant`,
     /// and has its `DirectorySnapshot.shares` entries stripped.
@@ -156,7 +157,7 @@ pub struct RecoveryExecuteOptions {
     pub seal_password: Option<Zeroizing<String>>,
 }
 
-/// Fresh 90-day `CertGrant` re-issued during post-`RotateOwner` zero-downtime recovery (`D-134`).
+/// Fresh host `CertGrant` re-issued during post-`RotateOwner` zero-downtime recovery (`D-134`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReissuedHostGrant {
     pub host_pubkey: Ed25519PublicKey,
@@ -248,7 +249,6 @@ pub struct RecoverRotateOwnerPlan {
     offline: bool,
     allow_insecure_http: bool,
     staged_resume: Option<StagedRecoveryState>,
-    planned_at_unix: i64,
 }
 
 impl RecoverRotateOwnerPlan {
@@ -281,7 +281,6 @@ impl RecoverRotateOwnerPlan {
             offline: self.offline,
             allow_insecure_http: self.allow_insecure_http,
             staged_resume: self.staged_resume.clone(),
-            now_unix: self.planned_at_unix,
         })
     }
 }
@@ -399,29 +398,26 @@ fn find_device_admission_meta(
     (None, None)
 }
 
-/// Finds the latest expiry timestamp among all non-revoked current-epoch `CertGrant`s held by
-/// `pk` (intentionally inspecting `state.active_grants()` directly so the `RecentCertGrant`
-/// signal still fires even when a thief froze or pending-deleted the pen).
-fn active_current_epoch_grant_expiry_including_halted(
+/// Collects all non-revoked current-epoch `CertGrant` IDs held by active host `pk`
+/// (intentionally inspecting `state.active_grants()` directly so `has_active_cert_grant` and
+/// the `UnknownCertGrant` signal still fire even when a thief froze or pending-deleted the pen).
+fn active_current_epoch_grant_ids_including_halted(
     state: &AuthorityState,
     pk: &Ed25519PublicKey,
-    now_unix: i64,
-) -> Option<i64> {
+) -> Vec<GrantId> {
     if !state.is_host_active(pk) {
-        return None;
+        return Vec::new();
     }
-    let mut best: Option<i64> = None;
-    for (gid, grant) in state.active_grants() {
-        if state.revoked_grants().contains(gid)
-            || grant.host_pubkey != *pk
-            || grant.owner_epoch != state.owner_epoch()
-            || grant.expires_at_unix <= now_unix
-        {
-            continue;
-        }
-        best = Some(best.map_or(grant.expires_at_unix, |prev| prev.max(grant.expires_at_unix)));
-    }
-    best
+    state
+        .active_grants()
+        .iter()
+        .filter(|(gid, grant)| {
+            !state.revoked_grants().contains(*gid)
+                && grant.host_pubkey == *pk
+                && grant.owner_epoch == state.owner_epoch()
+        })
+        .map(|(gid, _)| *gid)
+        .collect()
 }
 
 fn collect_device_active_shares(
@@ -509,13 +505,12 @@ fn build_device_summary(
     pen_slug: &str,
     is_blank_machine: bool,
     degraded_pubkey_only: bool,
-    now_unix: i64,
 ) -> RecoveryDeviceSummary {
     let is_local_device = local_device_pubkey == Some(pk);
     let is_host = state.is_host_active(&pk);
     let (admitted_at_seq, admitted_owner_epoch) = find_device_admission_meta(state, &pk);
-    let active_grant_expires_at_unix =
-        active_current_epoch_grant_expiry_including_halted(state, &pk, now_unix);
+    let active_grant_ids = active_current_epoch_grant_ids_including_halted(state, &pk);
+    let has_active_cert_grant = !active_grant_ids.is_empty();
 
     let (handle, device_name, had_active_shares) = if degraded_pubkey_only {
         (None, None, Vec::new())
@@ -559,14 +554,15 @@ fn build_device_summary(
         risk_flags.push(RecoveryDeviceRiskFlag::CompactedAdmissionUnknown);
     }
 
-    // Signal 4: RecentCertGrant (survives EmitCheckpoint compaction).
-    let recent_grant_cutoff = now_unix.saturating_add(
-        AUTO_SERVER_CERT_GRANT_TTL_DAYS
-            .saturating_sub(7)
-            .saturating_mul(86_400),
-    );
-    if active_grant_expires_at_unix.is_some_and(|exp| exp > recent_grant_cutoff) {
-        risk_flags.push(RecoveryDeviceRiskFlag::RecentCertGrant);
+    // Signal 4: UnknownCertGrant (enrolled machine baseline check; survives EmitCheckpoint
+    // compaction because CheckpointBlob.active_grants preserves exact GrantIds).
+    if !is_blank_machine
+        && let Some(pre_state) = local_pre_sync_state
+        && active_grant_ids
+            .iter()
+            .any(|gid| !pre_state.active_grants().contains_key(gid))
+    {
+        risk_flags.push(RecoveryDeviceRiskFlag::UnknownCertGrant);
     }
 
     // Signal 5: BlankMachineNoBaseline.
@@ -593,7 +589,7 @@ fn build_device_summary(
                 f,
                 RecoveryDeviceRiskFlag::UnknownToLocalState
                     | RecoveryDeviceRiskFlag::CompactedAdmissionUnknown
-                    | RecoveryDeviceRiskFlag::RecentCertGrant
+                    | RecoveryDeviceRiskFlag::UnknownCertGrant
             )
         })
     };
@@ -613,7 +609,7 @@ fn build_device_summary(
         is_host,
         admitted_at_seq,
         admitted_owner_epoch,
-        active_grant_expires_at_unix,
+        has_active_cert_grant,
         had_active_shares,
         risk_flags,
         default_revoke,
@@ -1398,7 +1394,6 @@ struct PlanBuildContext {
     offline: bool,
     allow_insecure_http: bool,
     staged_resume: Option<StagedRecoveryState>,
-    now_unix: i64,
 }
 
 fn build_plan_from_context(ctx: PlanBuildContext) -> anyhow::Result<RecoverRotateOwnerPlan> {
@@ -1441,7 +1436,6 @@ fn build_plan_from_context(ctx: PlanBuildContext) -> anyhow::Result<RecoverRotat
             &ctx.pen_slug,
             ctx.is_blank_machine,
             ctx.degraded_pubkey_only,
-            ctx.now_unix,
         )
     };
     let revoked_device_summaries: Vec<RecoveryDeviceSummary> =
@@ -1527,7 +1521,6 @@ fn build_plan_from_context(ctx: PlanBuildContext) -> anyhow::Result<RecoverRotat
         offline: ctx.offline,
         allow_insecure_http: ctx.allow_insecure_http,
         staged_resume: ctx.staged_resume,
-        planned_at_unix: ctx.now_unix,
     })
 }
 
@@ -1819,7 +1812,6 @@ pub async fn plan_recover_rotate_owner_with_options(
         offline,
         allow_insecure_http,
         staged_resume,
-        now_unix: unix_now_secs(),
     })
 }
 
@@ -1955,7 +1947,6 @@ pub async fn plan_blank_machine_recovery(
         offline: false,
         allow_insecure_http,
         staged_resume,
-        now_unix: unix_now_secs(),
     })
 }
 
@@ -2164,7 +2155,6 @@ async fn execute_rotate_owner_phase1_inner(
         offline,
         allow_insecure_http,
         staged_resume: _,
-        planned_at_unix: _,
     } = plan;
 
     let derived = phrase.derive_secrets();
@@ -2869,7 +2859,6 @@ async fn resume_staged_recovery_inner(
             &staged.pen_slug,
             staged.is_blank_machine,
             staged.degraded_pubkey_only,
-            now_unix,
         )
     };
     let revoked_device_summaries = staged
@@ -3077,17 +3066,12 @@ async fn finish_post_rotation_steps(
 
     let mut issued_grants_by_host: BTreeMap<Ed25519PublicKey, GrantId> = BTreeMap::new();
     let mut reissued_grants: Vec<ReissuedHostGrant> = Vec::new();
-    let ttl_secs = AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400);
 
     for host_pk in hosts_needing_grant {
         // Idempotent resume check: reuse an already-issued current-epoch active grant if present.
         if let Some((&existing_gid, existing_grant)) = state
             .effective_active_grants()
-            .find(|(_, g)| {
-                g.host_pubkey == host_pk
-                    && g.owner_epoch == state.owner_epoch()
-                    && g.expires_at_unix > now_unix
-            })
+            .find(|(_, g)| g.host_pubkey == host_pk && g.owner_epoch == state.owner_epoch())
         {
             issued_grants_by_host.insert(host_pk, existing_gid);
             reissued_grants.push(ReissuedHostGrant {
@@ -3100,9 +3084,7 @@ async fn finish_post_rotation_steps(
         }
 
         let grant_id = GrantId::generate()?;
-        let expires_at_unix = now_unix
-            .checked_add(ttl_secs)
-            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
+        let expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
         let ns1_grant_sig = sign_acme_root_grant(
             &sk_owner_new,
             &group_id,
@@ -3207,10 +3189,7 @@ async fn finish_post_rotation_steps(
             is_host: state.is_host_active(&local_pk),
             admitted_at_seq: blank_machine_add_device_seq,
             admitted_owner_epoch: Some(state.owner_epoch()),
-            active_grant_expires_at_unix: reissued_grants
-                .iter()
-                .find(|g| g.host_pubkey == local_pk)
-                .map(|g| g.expires_at_unix),
+            has_active_cert_grant: reissued_grants.iter().any(|g| g.host_pubkey == local_pk),
             had_active_shares: Vec::new(),
             risk_flags: Vec::new(),
             default_revoke: false,

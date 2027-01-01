@@ -261,15 +261,6 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         ctx.allow_insecure_http,
     )
     .await?;
-    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-        ctx.allow_insecure_http,
-        ctx.json,
-        &mut store,
-        &owner,
-        out.group_id,
-        false,
-    )
-    .await;
 
     if ctx.json {
         if out.revoked_devices.len() == 1 {

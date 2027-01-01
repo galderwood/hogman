@@ -1,5 +1,5 @@
 //! End-to-end integration test suite for PR 2 (Client + Host UX, 1-command `hogman share`,
-//! `cert_status.json`, automatic 90-day `CertGrant` issuance & renewal,
+//! `cert_status.json`, automatic `CertGrant` issuance (valid until revoked),
 //! handle-based `kick` / `issue-grant`, and `game connect <share>`).
 
 
@@ -219,7 +219,7 @@ async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare(
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
-    // 1. Init pen, enroll host (`--server`, gets auto 90-day Root-Pen CertGrant!), enroll client.
+    // 1. Init pen, enroll host (`--server`, gets auto Root-Pen CertGrant!), enroll client.
     let init = run_hogman_json(
         &owner_dir,
         &[
@@ -523,13 +523,19 @@ async fn e2e_one_command_share_reload_cert_status_share_list_doctor_and_unshare(
 }
 
 // ============================================================================
-// 2. Auto 90-day Root-Pen CertGrant on `--server` approve + `hogman grant renew`
-//    at <= 30d (default 90d & custom `--ttl-days`) + `hogman doctor` warning at <= 14d
+// 2. D-135 Design A: `init`, `--server` approve, and `issue-grant` mint
+//    `CERT_GRANT_NO_EXPIRY_UNIX`; `pen renew` and `issue-grant --ttl-days` are
+//    rejected; `status` and `doctor` emit zero expiry warnings for legacy grants.
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
-    let tmp = make_temp_dir("grant-renew");
+async fn e2e_init_approve_issue_grant_no_expiry_pen_renew_rejected_and_doctor_clean() {
+    use hogman_dag::{
+        CERT_GRANT_NO_EXPIRY_UNIX, GrantId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, SigAlg,
+        UnsignedLogEntry, sign_acme_root_grant,
+    };
+
+    let tmp = make_temp_dir("grant-no-expiry");
     let owner_dir = tmp.join("owner");
     let srv1_dir = tmp.join("srv1");
     let srv2_dir = tmp.join("srv2");
@@ -537,6 +543,7 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
 
+    // 1. Default `hogman init` (hosting enabled) mints seq=2 CertGrant with CERT_GRANT_NO_EXPIRY_UNIX.
     let init = run_hogman_json(
         &owner_dir,
         &[
@@ -553,7 +560,22 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
     )
     .await;
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let owner_dev_pk =
+        Ed25519PublicKey::from_hex(init["device_pubkey"].as_str().unwrap()).unwrap();
+    {
+        let st = registry.authority_state(gid).unwrap();
+        let owner_grants: Vec<_> = st
+            .effective_active_grants()
+            .filter(|(_, g)| g.host_pubkey == owner_dev_pk)
+            .collect();
+        assert_eq!(owner_grants.len(), 1, "default init must mint seq=2 CertGrant");
+        assert_eq!(
+            owner_grants[0].1.expires_at_unix, CERT_GRANT_NO_EXPIRY_UNIX,
+            "hogman init must stamp CERT_GRANT_NO_EXPIRY_UNIX"
+        );
+    }
 
+    // 2. `--server` approve also mints CERT_GRANT_NO_EXPIRY_UNIX.
     let (srv1_approved, _) = enroll_member(
         &owner_dir,
         &srv1_dir,
@@ -584,9 +606,18 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
     let srv2_pk =
         Ed25519PublicKey::from_hex(srv2_approved["approved_device_pubkey"].as_str().unwrap())
             .unwrap();
+    assert_ne!(srv1_pk, srv2_pk);
+    {
+        let st = registry.authority_state(gid).unwrap();
+        for pk in [srv1_pk, srv2_pk] {
+            assert!(
+                st.effective_active_grants()
+                    .any(|(_, g)| g.host_pubkey == pk && g.expires_at_unix == CERT_GRANT_NO_EXPIRY_UNIX),
+                "server approve must mint CERT_GRANT_NO_EXPIRY_UNIX for host {pk}"
+            );
+        }
+    }
 
-    // Assign one active HTTPS share to each host so `v0.2.15` active-HTTPS-only expiry
-    // monitoring and `hogman grant renew` treat `srv1` and `srv2` as active HTTPS hosts.
     let _ = run_hogman_json(
         &owner_dir,
         &[
@@ -618,43 +649,60 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
     )
     .await;
 
-    // Fresh 90-day grants: `hogman grant renew` reports 0 due renewals and skips both hosts.
-    let early_renew = run_hogman_json(
+    // 3. `hogman pen renew` and `hogman issue-grant --ttl-days` are rejected by the CLI parser.
+    let (renew_ok, _, _) = run_hogman(
+        &owner_dir,
+        &["--allow-insecure-http", "pen", "renew", "--pen", "renewpen"],
+        &[],
+    )
+    .await;
+    assert!(!renew_ok, "hogman pen renew must fail closed (removed in D-135)");
+
+    let (ttl_ok, _, _) = run_hogman(
         &owner_dir,
         &[
             "--allow-insecure-http",
-            "--json",
-            "pen",
-            "renew",
+            "issue-grant",
             "--pen",
             "renewpen",
+            "--server",
+            "srv2",
+            "--ttl-days",
+            "7",
         ],
+        &[],
     )
     .await;
-    assert_eq!(early_renew["renewed"].as_array().unwrap().len(), 0);
-    assert_eq!(early_renew["skipped_not_due"], 2);
+    assert!(!ttl_ok, "hogman issue-grant --ttl-days must fail closed");
 
-    // Replace srv2's 90d grant with an explicit 7-day CertGrant (<= 14d threshold):
-    // verify `hogman doctor` emits a `cert_grants` `<= 14d` warning!
-    {
-        let mut s = ClientStore::open(owner_dir.clone()).unwrap();
-        let owner_vault = open_owner_vault(&owner_dir).unwrap();
-        let gid_hex_to_revoke = srv2_approved["auto_cert_grant_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let _ = hogman_cli::ops::revoke_cert_grant(
-            &mut s,
-            &owner_vault,
+    // 4. `hogman issue-grant` (plain text & JSON) mints CERT_GRANT_NO_EXPIRY_UNIX and prints "valid until revoked".
+    let (plain_ok, plain_stdout, plain_stderr) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "issue-grant",
+            "--pen",
             "renewpen",
-            &gid_hex_to_revoke,
-            false,
-            true,
-        )
-        .await
-        .unwrap();
-    }
-    let _short_grant = run_hogman_json(
+            "--server",
+            "srv2",
+        ],
+        &[],
+    )
+    .await;
+    assert!(
+        plain_ok,
+        "plain issue-grant must succeed:\nstdout={plain_stdout}\nstderr={plain_stderr}"
+    );
+    assert!(
+        plain_stdout.contains("valid until revoked"),
+        "plain issue-grant must print 'valid until revoked':\n{plain_stdout}"
+    );
+    assert!(
+        !plain_stdout.contains("9999") && !plain_stdout.contains("90d"),
+        "plain issue-grant must not leak sentinel year or 90d wording:\n{plain_stdout}"
+    );
+
+    let json_grant = run_hogman_json(
         &owner_dir,
         &[
             "--allow-insecure-http",
@@ -664,89 +712,124 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
             "renewpen",
             "--server",
             "srv2",
-            "--ttl-days",
-            "7",
         ],
     )
     .await;
+    assert_eq!(json_grant["host_pubkey"], srv2_pk.to_hex());
+    assert_eq!(
+        json_grant["expires_at_unix"].as_i64().unwrap(),
+        CERT_GRANT_NO_EXPIRY_UNIX
+    );
+
+    // 5. Replace srv2's grants with a legacy past-expiry (> 0) CertGrant and verify BOTH
+    //    `hogman doctor` and `hogman status --json` emit zero grant-expiry warnings or errors!
+    {
+        let mut s = ClientStore::open(owner_dir.clone()).unwrap();
+        let owner_vault = open_owner_vault(&owner_dir).unwrap();
+        let st_before = s.load_pen_authority_log(&gid).unwrap().unwrap();
+        let srv2_grant_ids: Vec<String> = st_before
+            .active_grants()
+            .values()
+            .filter(|g| g.host_pubkey == srv2_pk)
+            .map(|g| g.grant_id.to_hex())
+            .collect();
+        for ghex in srv2_grant_ids {
+            let _ = hogman_cli::ops::revoke_cert_grant(
+                &mut s,
+                &owner_vault,
+                "renewpen",
+                &ghex,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let sk_owner = hogman_cli::ops::load_owner_secret_key(&owner_vault, gid).unwrap();
+        let mut st = s.load_pen_authority_log(&gid).unwrap().unwrap();
+        let legacy_gid = GrantId::generate().unwrap();
+        let legacy_past_exp = (unix_now() - 86_400).max(1);
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: legacy_gid,
+                host_pubkey: srv2_pk,
+                expires_at_unix: legacy_past_exp,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &sk_owner,
+                    &gid,
+                    st.owner_epoch(),
+                    &legacy_gid,
+                    &srv2_pk,
+                    legacy_past_exp,
+                ),
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        st.apply_entry(entry.clone(), None).unwrap();
+        let reg_client = hogman_cli::registry_client::RegistryClient::new(
+            url::Url::parse(&reg_url).unwrap(),
+            true,
+        )
+        .unwrap();
+        reg_client
+            .append_entry(&sk_owner, &gid, &entry, None, &[])
+            .await
+            .unwrap();
+        s.save_pen_authority_log(&st).unwrap();
+        s.mutate_pen_atomic(&gid, |rec| {
+            rec.record_verified_authority_head(&st);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     let doc_report = run_doctor(&DoctorConfig {
         state_dir: Some(owner_dir.clone()),
         ..Default::default()
     })
     .await;
-    let grant_check = doc_report
-        .checks
-        .iter()
-        .find(|c| c.name == "cert_grants")
-        .expect("doctor must emit cert_grants check");
     assert!(
-        grant_check.detail.contains("<= 14d"),
-        "doctor must warn on <= 14d expiring CertGrant, got: {}",
-        grant_check.detail
+        !doc_report.checks.iter().any(|c| c.name == "cert_grants"),
+        "doctor must not emit removed cert_grants expiry check: {:?}",
+        doc_report.checks
+    );
+    assert!(
+        !doc_report.render_plain().contains("hogman pen renew"),
+        "doctor output must not mention hogman pen renew:\n{}",
+        doc_report.render_plain()
     );
 
-    // Run `hogman grant renew --pen renewpen --ttl-days 21`: MUST renew ONLY srv2 (expiring in 7d <= 30d)
-    // with exact 21d TTL, leaving srv1 (still ~90d remaining) untouched!
-    let custom_renew = run_hogman_json(
+    let status_json = run_hogman_json(
         &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "pen",
-            "renew",
-            "--pen",
-            "renewpen",
-            "--ttl-days",
-            "21",
-        ],
+        &["--allow-insecure-http", "--json", "status", "--pen", "renewpen"],
     )
     .await;
-    let renewed_arr = custom_renew["renewed"].as_array().unwrap();
-    assert_eq!(renewed_arr.len(), 1, "only srv2 (7d <= 30d) must renew");
-    assert_eq!(renewed_arr[0]["host_pubkey"], srv2_pk.to_hex());
-    assert_eq!(renewed_arr[0]["ttl_days"], 21);
-    assert_eq!(custom_renew["skipped_not_due"], 1);
-    assert_ne!(srv1_pk, srv2_pk);
-
-    // Now run default `hogman grant renew --pen renewpen` (default 90d TTL): srv2 now has 21d <= 30d
-    // remaining, so it renews up to 90d and clears the `<= 14d` doctor warning!
-    let default_renew = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "pen",
-            "renew",
-            "--pen",
-            "renewpen",
-        ],
-    )
-    .await;
-    let renewed_default = default_renew["renewed"].as_array().unwrap();
-    assert_eq!(renewed_default.len(), 1);
-    assert_eq!(renewed_default[0]["host_pubkey"], srv2_pk.to_hex());
-    assert_eq!(renewed_default[0]["ttl_days"], 90);
+    let pen_view = &status_json["pens"][0];
+    assert!(pen_view.get("cert_grant_status").is_none());
     assert!(
-        registry
-            .authority_state(gid)
-            .unwrap()
-            .effective_active_grants()
-            .any(|(_, g)| g.host_pubkey == srv2_pk && g.expires_at_unix > unix_now() + 80 * 86_400),
-        "default grant renew must commit fresh 90d CertGrant to Layer-0"
+        pen_view
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty()),
+        "status must emit zero errors for legacy past-expiry grant: {pen_view}"
     );
-
-    let doc_after = run_doctor(&DoctorConfig {
-        state_dir: Some(owner_dir.clone()),
-        ..Default::default()
-    })
-    .await;
     assert!(
-        !doc_after
-            .checks
-            .iter()
-            .any(|c| c.name == "cert_grants" && c.detail.contains("<= 14d")),
-        "doctor cert_grants warning must clear after grant renew"
+        pen_view
+            .get("warnings")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty()),
+        "status must emit zero warnings for legacy past-expiry grant: {pen_view}"
     );
 
     registry.shutdown().await;
@@ -930,6 +1013,10 @@ async fn e2e_kick_handle_and_issue_grant() {
     )
     .await;
     assert_eq!(grant["host_pubkey"], nas_pk.to_hex());
+    assert_eq!(
+        grant["expires_at_unix"].as_i64().unwrap(),
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX
+    );
 
     // `hogman kick --pen opsfarm alice` MUST exclude owner's own device on handle match!
     let (self_kick_ok, _, _) = run_hogman(

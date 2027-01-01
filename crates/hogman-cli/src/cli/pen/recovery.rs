@@ -275,8 +275,8 @@ fn format_risk_flag(flag: RecoveryDeviceRiskFlag) -> &'static str {
         RecoveryDeviceRiskFlag::CompactedAdmissionUnknown => {
             "compacted_admission_unknown (admission entry compacted by checkpoint)"
         }
-        RecoveryDeviceRiskFlag::RecentCertGrant => {
-            "recent_cert_grant (host grant issued within last 7 days)"
+        RecoveryDeviceRiskFlag::UnknownCertGrant => {
+            "unknown_cert_grant (new cert grant since last sync)"
         }
         RecoveryDeviceRiskFlag::BlankMachineNoBaseline => {
             "blank_machine_no_baseline (no local pre-sync baseline)"
@@ -332,13 +332,10 @@ fn format_recovery_device_block(
         _ => "admitted: compacted / unknown".to_owned(),
     };
     let mut meta_parts = vec![format!("pubkey: {}", dev.device_pubkey.to_hex()), admission];
-    if let Some(reissued) = reissued_grant {
-        meta_parts.push(format!(
-            "re-issued 90d grant expires: {}",
-            style::format_unix_brief(reissued.expires_at_unix)
-        ));
-    } else if let Some(exp) = dev.active_grant_expires_at_unix {
-        meta_parts.push(format!("grant expires: {}", style::format_unix_brief(exp)));
+    if reissued_grant.is_some() {
+        meta_parts.push("re-issued grant: active (valid until revoked)".to_owned());
+    } else if dev.has_active_cert_grant {
+        meta_parts.push("grant: active".to_owned());
     } else if dev.is_host {
         meta_parts.push("grant: none".to_owned());
     }
@@ -572,7 +569,7 @@ fn format_recovery_preview_plan_detailed(
     if !confirmed_host_summaries.is_empty() || !skipped_flagged_hosts.is_empty() {
         lines.push(String::new());
         lines.push(format!(
-            "Surviving hosts scheduled for fresh 90-day CertGrant re-issuance ({}):",
+            "Surviving hosts scheduled for fresh CertGrant re-issuance ({}):",
             confirmed_host_summaries.len()
         ));
         if confirmed_host_summaries.is_empty() {
@@ -589,7 +586,7 @@ fn format_recovery_preview_plan_detailed(
         }
         if !skipped_flagged_hosts.is_empty() {
             lines.push(format!(
-                "Flagged surviving hosts NOT auto-confirmed in non-interactive mode ({}; will keep Layer-0 membership with NO CertGrant — run interactive `hogman pen recover` or `hogman pen renew`):",
+                "Flagged surviving hosts NOT auto-confirmed in non-interactive mode ({}; will keep Layer-0 membership with NO CertGrant — run interactive `hogman pen recover --pen {safe_slug}` or `hogman issue-grant --pen {safe_slug} --server <host>`):",
                 skipped_flagged_hosts.len()
             ));
             for host in skipped_flagged_hosts {
@@ -818,22 +815,21 @@ fn format_recovery_audit_summary_with_context(
         out.revoked_grants_count
     ));
     lines.push(format!(
-        "Fresh 90-day ACME CertGrants re-issued: {}",
+        "Fresh ACME CertGrants re-issued: {}",
         out.reissued_grants.len()
     ));
     for grant in &out.reissued_grants {
         lines.push(format!(
-            "  - host {} ({}) -> grant expires {}",
+            "  - host {} ({}) -> grant active (valid until revoked)",
             crate::ops::format_device_fingerprint(&grant.host_pubkey),
             grant.host_pubkey.to_hex(),
-            style::format_unix_brief(grant.expires_at_unix)
         ));
     }
 
     if !skipped_flagged_hosts.is_empty() {
         lines.push(String::new());
         lines.push(format!(
-            "Notice: {} flagged surviving host(s) did NOT receive an automatic 90-day CertGrant in non-interactive mode (run interactive `hogman pen recover --pen {}` or `hogman pen renew --pen {}` after auditing):",
+            "Notice: {} flagged surviving host(s) did NOT receive an automatic CertGrant in non-interactive mode (run interactive `hogman pen recover --pen {}` or `hogman issue-grant --pen {} --server <host>` after auditing):",
             skipped_flagged_hosts.len(),
             sanitize_cli_display(&out.pen_slug),
             sanitize_cli_display(&out.pen_slug),
@@ -1554,9 +1550,10 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
     );
     let mut confirmed_surviving_hosts = BTreeSet::new();
     if !surviving_hosts.is_empty() {
-        io.write_prompt(
-            "\nStep B — Surviving host 90-day HTTPS CertGrant re-issuance (surviving hosts only):\n  Confirming a host re-issues a fresh 90-day CertGrant and preserves its directory shares.\n  Declining keeps the host in Layer-0 with NO CertGrant and strips its shares (re-enable later with `hogman pen renew`).\n",
-        )?;
+        let safe_slug = sanitize_cli_display(&plan.pen_slug);
+        io.write_prompt(&format!(
+            "\nStep B — Surviving host HTTPS CertGrant re-issuance (surviving hosts only):\n  Confirming a host re-issues a fresh CertGrant and preserves its directory shares.\n  Declining keeps the host in Layer-0 with NO CertGrant and strips its shares (re-enable later with `hogman issue-grant --pen {safe_slug} --server <host>`).\n",
+        ))?;
         for host in &surviving_hosts {
             let name_part = format_device_name_label(host, plan.degraded_pubkey_only);
             let flagged =
@@ -1580,7 +1577,7 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
                     .collect::<Vec<_>>()
                     .join(", ");
                 io.write_prompt(&format!(
-                    "  Host {}{name_part}{shares_note} — flags: {flags_str}\n  Re-issue 90-day CertGrant & preserve shares for FLAGGED host {}{name_part}? [y/N]: ",
+                    "  Host {}{name_part}{shares_note} — flags: {flags_str}\n  Re-issue CertGrant & preserve shares for FLAGGED host {}{name_part}? [y/N]: ",
                     host.fingerprint, host.fingerprint
                 ))?;
                 let Some(raw) = io.read_line()? else {
@@ -1593,7 +1590,7 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
                 }
             } else {
                 io.write_prompt(&format!(
-                    "  Re-issue 90-day CertGrant & preserve shares for known host {}{name_part}{shares_note}? [Y/n]: ",
+                    "  Re-issue CertGrant & preserve shares for known host {}{name_part}{shares_note}? [Y/n]: ",
                     host.fingerprint
                 ))?;
                 let Some(raw) = io.read_line()? else {
@@ -1824,7 +1821,7 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
             }
 
             // Enrolled machine non-TTY `--revoke` / `--revoke-none`: auto-confirm ONLY unflagged
-            // known surviving hosts; NEVER silently issue a 90-day grant to a flagged surviving host.
+            // known surviving hosts; NEVER silently issue a grant to a flagged surviving host.
             let mut confirmed = BTreeSet::new();
             let mut skipped = Vec::new();
             if !opts.stolen && !plan.is_blank_machine && !plan.degraded_pubkey_only {

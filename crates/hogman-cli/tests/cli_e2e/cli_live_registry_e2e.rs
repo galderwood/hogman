@@ -274,8 +274,6 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
             "myfarm",
             "--server",
             &bob_dev_pk_hex,
-            "--ttl-days",
-            "30",
         ],
         None,
     )
@@ -284,7 +282,10 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(root_grant["group_id"], group_id_hex);
     assert_eq!(root_grant["host_pubkey"], bob_dev_pk_hex);
     assert_eq!(root_grant["entry_seq"], 6);
-    assert!(root_grant["expires_at_unix"].as_i64().unwrap() > 1_700_000_000);
+    assert_eq!(
+        root_grant["expires_at_unix"].as_i64().unwrap(),
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX
+    );
 
     // 8. Verify CLI-issued ACME grant directly against Layer-0 AuthorityState + proof bundle!
     let now_unix = SystemTime::now()
@@ -612,8 +613,6 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
                 "pagepen",
                 "--server",
                 &owner_dev_pk_hex,
-                "--ttl-days",
-                "30",
             ],
             None,
         )

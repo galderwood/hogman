@@ -75,7 +75,6 @@ fn sample_pen_status(slug: &str, gid: String, peer_id: String) -> PenStatusView 
         orphaned_share_slugs: Vec::new(),
         self_revokes_since_gmk_rotation: 0,
         staged_recovery_keys: Vec::new(),
-        cert_grant_status: None,
         errors: Vec::new(),
         warnings: Vec::new(),
     }
@@ -363,8 +362,6 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--server",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "--ttl-days",
-            "30",
         ],
         vec![
             "hogman",
@@ -528,7 +525,6 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "pen", "passwd", "--pen", "myfarm"],
         vec!["hogman", "pen", "rename", "old", "new"],
         vec!["hogman", "pen", "restore", "old"],
-        vec!["hogman", "pen", "renew", "--pen", "myfarm"],
         vec!["hogman", "doctor"],
         vec!["hogman", "doctor", "--fix"],
         vec!["hogman", "native-host"],
@@ -879,7 +875,7 @@ fn clap_parses_all_v2_subcommands() {
         );
     }
 
-    // Verify `issue-grant` and `pen renew --ttl-days` parse cleanly.
+    // Verify `issue-grant` parses without `--ttl-days`, rejects `--ttl-days`, and `pen renew` is rejected (D-135).
     let ig_default = Cli::try_parse_from([
         "hogman",
         "issue-grant",
@@ -887,44 +883,42 @@ fn clap_parses_all_v2_subcommands() {
         "myfarm",
         "--server",
         "nas",
-        "--ttl-days",
-        "7",
     ])
     .expect("parse issue-grant");
     match ig_default.command {
-        Commands::IssueGrant { ttl_days, .. } => {
-            assert_eq!(ttl_days, 7);
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
-    let gr_default = Cli::try_parse_from(["hogman", "pen", "renew", "--pen", "myfarm"])
-        .expect("parse default pen renew");
-    match gr_default.command {
-        Commands::Pen {
-            action: PenCommand::Renew { ttl_days, .. },
+        Commands::IssueGrant {
+            pen,
+            server,
+            offline,
         } => {
-            assert_eq!(ttl_days, 90, "pen renew must default --ttl-days to 90");
+            assert_eq!(pen, "myfarm");
+            assert_eq!(server, "nas");
+            assert!(!offline);
         }
         other => panic!("unexpected command: {other:?}"),
     }
-    let gr_custom = Cli::try_parse_from([
-        "hogman",
-        "pen",
-        "renew",
-        "--pen",
-        "myfarm",
-        "--ttl-days",
-        "14",
-    ])
-    .expect("parse custom ttl pen renew");
-    match gr_custom.command {
-        Commands::Pen {
-            action: PenCommand::Renew { ttl_days, .. },
-        } => {
-            assert_eq!(ttl_days, 14, "pen renew must accept custom --ttl-days");
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "issue-grant",
+            "--pen",
+            "myfarm",
+            "--server",
+            "nas",
+            "--ttl-days",
+            "7",
+        ])
+        .is_err(),
+        "issue-grant must reject removed --ttl-days flag"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "renew", "--pen", "myfarm"]).is_err(),
+        "removed `hogman pen renew` must fail clap parsing"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "renew"]).is_err(),
+        "removed bare `hogman pen renew` must fail clap parsing"
+    );
 }
 
 #[test]
@@ -5259,6 +5253,9 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
         vec!["hogman", "pen", "policy", "demo", "--members-can-host", "off"],
         vec!["hogman", "pen", "relays", "demo"],
         vec!["hogman", "pen", "set-relays", "demo", "--clear"],
+        vec!["hogman", "pen", "renew"],
+        vec!["hogman", "pen", "renew", "--pen", "demo"],
+        vec!["hogman", "issue-grant", "--pen", "demo", "--server", "nas", "--ttl-days", "30"],
         vec!["hogman", "help", "--all"],
     ] {
         assert!(
@@ -5266,6 +5263,39 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
             "removed command MUST fail clap parsing: {removed:?}"
         );
     }
+
+    // `hogman pen --help` must expose strictly the 11 visible `pen` subcommands (D-135 drops `renew`).
+    let pen_cmd = root.find_subcommand_mut("pen").unwrap();
+    let visible_pen_subs: BTreeSet<String> = pen_cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        .map(|s| s.get_name().to_owned())
+        .collect();
+    let expected_pen_subs: BTreeSet<String> = [
+        "list",
+        "use",
+        "rename",
+        "restore",
+        "lock",
+        "unlock",
+        "passwd",
+        "leave",
+        "delete",
+        "cancel-delete",
+        "recover",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        visible_pen_subs, expected_pen_subs,
+        "`hogman pen --help` must expose strictly 11 visible subcommands (without `renew`)"
+    );
+    let pen_help = pen_cmd.render_help().to_string();
+    assert!(
+        !pen_help.contains("  renew ") && !pen_help.contains("cert grants"),
+        "`hogman pen --help` must not mention removed `renew` or cert grants:\n{pen_help}"
+    );
 
     // `hogman share remove` parses cleanly.
     match Cli::try_parse_from(["hogman", "share", "remove", "docs", "--pen", "demo"])
@@ -5309,7 +5339,6 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
         "hogman status --sync",
         "hogman doctor --fix",
         "hogman service status",
-        "hogman pen renew",
     ] {
         assert!(
             doctor_help.contains(hint),
@@ -5317,7 +5346,9 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
         );
     }
     assert!(
-        !doctor_help.contains("help --all") && !doctor_help.contains("browser-setup"),
+        !doctor_help.contains("help --all")
+            && !doctor_help.contains("browser-setup")
+            && !doctor_help.contains("pen renew"),
         "doctor --help must not mention removed commands:\n{doctor_help}"
     );
 
@@ -5346,7 +5377,8 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
     assert!(
         warn_plain.contains("hogman status --sync")
             && warn_plain.contains("hogman doctor --fix")
-            && warn_plain.contains("hogman pen renew")
+            && warn_plain.contains("hogman service status")
+            && !warn_plain.contains("hogman pen renew")
             && !warn_plain.contains("help --all")
             && !warn_plain.contains("browser-setup"),
         "warning/failing doctor report must include updated maintenance footer:\n{warn_plain}"

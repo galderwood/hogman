@@ -257,15 +257,6 @@ async fn run_pen_rename(
         ctx.allow_insecure_http,
     )
     .await?;
-    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-        ctx.allow_insecure_http,
-        ctx.json,
-        &mut store,
-        &owner,
-        out.group_id,
-        offline,
-    )
-    .await;
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -395,15 +386,6 @@ async fn run_pen_restore(
         ctx.allow_insecure_http,
     )
     .await?;
-    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-        ctx.allow_insecure_http,
-        ctx.json,
-        &mut store,
-        &owner,
-        out.group_id,
-        offline,
-    )
-    .await;
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -579,11 +561,6 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             )
             .await
         }
-        PenCommand::Renew {
-            pen,
-            ttl_days,
-            offline,
-        } => super::grant::run_grant_renew(ctx, pen, ttl_days, offline).await,
         PenCommand::Register(args) => run_pen_register(ctx, *args).await,
     }
 }

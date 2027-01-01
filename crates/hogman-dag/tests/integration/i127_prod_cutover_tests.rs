@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::test_support::DagFixture;
 use hogman_dag::{
-    ACME_PEN_SLUG_BINDING_DOMAIN, AcmeGrantProofBundle, AuthorityState, CanonicalCbor,
-    CheckpointBlob, DagError, DirectorySnapshot, DirectorySnapshotBody, Ed25519SecretKey,
+    ACME_PEN_SLUG_BINDING_DOMAIN, AcmeGrantProofBundle, AuthorityState, CERT_GRANT_NO_EXPIRY_UNIX,
+    CanonicalCbor, CheckpointBlob, DagError, DirectorySnapshot, DirectorySnapshotBody, Ed25519SecretKey,
     EmitCheckpointOp, EntryHash, FRESHNESS_ATTESTATION_DOMAIN, FRESHNESS_MAX_FUTURE_SKEW_SECS,
     FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, Gmk, GrantId, GroupId, LogOp, PenSlugBinding,
     PenSlugBindingStatus, SigAlg, SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry,
@@ -930,17 +930,24 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
         .is_err(),
         "explicit verify_freshness_attestation_with_ttl MUST reject expired attestation at Day 91+"
     );
-    // Grant expiry ITSELF is still strictly enforced past Day 90!
+    // D-135 Design A: legacy finite expires_at_unix > 0 grants remain valid past their nominal
+    // timestamp while active & non-revoked, whereas tampering expires_at_unix without re-signing
+    // grant_sig MUST still fail closed!
+    ep2_bundle
+        .verify_unpinned_no_rollback_protection(
+            &pen.group_id,
+            &grant_ep2,
+            &host_pk,
+            Some(day_91 + 7 * 86_400),
+        )
+        .expect("D-135: active non-revoked legacy grant MUST remain valid past nominal expires_at_unix");
+    let mut tampered_exp_bundle = ep2_bundle.clone();
+    tampered_exp_bundle.expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
     assert!(
-        ep2_bundle
-            .verify_unpinned_no_rollback_protection(
-                &pen.group_id,
-                &grant_ep2,
-                &host_pk,
-                Some(day_91 + 7 * 86_400),
-            )
+        tampered_exp_bundle
+            .verify_pinned(&pen.group_id, &grant_ep2, &host_pk, day_91, 2, 2)
             .is_err(),
-        "AcmeGrantProofBundle::verify_unpinned_no_rollback_protection MUST still reject expired CertGrant"
+        "D-135: tampering expires_at_unix in AcmeGrantProofBundle without re-signing MUST fail closed"
     );
     // Pinned verifier at high-water mark (2, 1) MUST reject old epoch-1 bundle even before expiry!
     assert!(matches!(

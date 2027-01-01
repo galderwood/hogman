@@ -346,7 +346,10 @@ impl CanonicalCbor for KeyRotationProof {
 ///
 /// `ns1` verifies `group_id == BLAKE3("hogman-v2-group-id" || genesis_pk_owner || genesis_pk_recovery)`,
 /// replays every ordered [`KeyRotationProof`] step from Genesis `(1, 1)` to `(owner_epoch, recovery_epoch)`,
-/// enforces `expires_at_unix > now_unix`, and verifies the owner-signed grant signature with zero CBOR parsing.
+/// validates structural `expires_at_unix > 0`, verifies the mandatory recovery-signed freshness
+/// attestation, and verifies the owner-signed grant signature covering exact `expires_at_unix`
+/// with zero CBOR parsing (D-135 Design A: grants last until revoked; wall-clock grant expiry is
+/// not enforced).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeGrantProofBundle {
     /// Active `owner_epoch` in which the grant was signed.
@@ -363,7 +366,9 @@ pub struct AcmeGrantProofBundle {
     pub pk_recovery: Ed25519PublicKey,
     /// Public key that signed `grant_sig` (must equal active `pk_owner`).
     pub issuer_pubkey: Ed25519PublicKey,
-    /// Mandatory positive Unix timestamp (seconds) after which this grant expires.
+    /// Mandatory positive Unix timestamp (seconds) covered by `grant_sig` (newly minted grants
+    /// stamp [`crate::CERT_GRANT_NO_EXPIRY_UNIX`]; legacy finite timestamps remain valid until
+    /// revoked under D-135 Design A).
     pub expires_at_unix: i64,
     /// Strict Ed25519 signature by `issuer_pubkey` over the grant payload.
     pub grant_sig: Ed25519Signature,
@@ -382,7 +387,8 @@ impl AcmeGrantProofBundle {
     /// `min_att_recovery_epoch = 1`).
     ///
     /// Requires `now_unix = Some(now)` and enforces:
-    /// - Grant expiry: `self.expires_at_unix > now`
+    /// - Structural positive timestamp: `self.expires_at_unix > 0` (D-135 Design A: grants last
+    ///   until revoked; `grant_sig` still binds exact `self.expires_at_unix`)
     /// - Contiguous `key_rotations` replay from Genesis `(1, 1)` to `(owner_epoch, recovery_epoch)`
     /// - Mandatory recovery-signed embedded [`FreshnessAttestation`] with strict
     ///   `(owner_epoch, recovery_epoch)` equality, structural TTL bounds (`0 < TTL <= 90d`),
@@ -403,7 +409,7 @@ impl AcmeGrantProofBundle {
     ) -> Result<()> {
         let now = now_unix.ok_or_else(|| {
             DagError::Unauthorized(
-                "AcmeGrantProofBundle verification requires explicit now_unix for grant expiry"
+                "AcmeGrantProofBundle verification requires explicit now_unix for freshness attestation verification"
                     .to_owned(),
             )
         })?;
@@ -411,11 +417,11 @@ impl AcmeGrantProofBundle {
     }
 
     /// End-to-end zero-CBOR verification for an already-pinned verifier (`ns1`, `hostd`,
-    /// `hogman-cli`, `hogman-mobile`): enforces grant expiry (`self.expires_at_unix > now_unix`),
-    /// strict `(owner_epoch, recovery_epoch)` equality on the mandatory
-    /// [`FreshnessAttestation`], and the verifier's persisted monotonic high-water marks
-    /// `(min_att_owner_epoch, min_att_recovery_epoch)` without rejecting Day-91+ steady-state
-    /// renewals when no key rotation has occurred.
+    /// `hogman-cli`, `hogman-mobile`): enforces structural `self.expires_at_unix > 0`, valid
+    /// `grant_sig` covering exact `self.expires_at_unix`, strict `(owner_epoch, recovery_epoch)`
+    /// equality on the mandatory [`FreshnessAttestation`], and the verifier's persisted monotonic
+    /// high-water marks `(min_att_owner_epoch, min_att_recovery_epoch)` without wall-clock grant
+    /// expiry or Day-91+ steady-state renewal rejection (D-135 Design A / `R2-C2`).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_pinned(
         &self,
@@ -457,12 +463,6 @@ impl AcmeGrantProofBundle {
             return Err(DagError::Unauthorized(
                 "ACME grant expires_at_unix must be positive".to_owned(),
             ));
-        }
-        if self.expires_at_unix <= now_unix {
-            return Err(DagError::Unauthorized(format!(
-                "ACME grant expired at {} (now {})",
-                self.expires_at_unix, now_unix
-            )));
         }
 
         // Replay ordered key rotations strictly from Genesis (owner_epoch=1, recovery_epoch=1).

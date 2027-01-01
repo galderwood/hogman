@@ -872,8 +872,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
             TEST_PEN_SLUG,
             "--server",
             &host_pk_hex,
-            "--ttl-days",
-            "30",
         ],
         None,
     )

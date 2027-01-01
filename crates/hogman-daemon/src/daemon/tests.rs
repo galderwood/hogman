@@ -218,7 +218,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
     let mut direct_addrs = HashMap::new();
     direct_addrs.insert(root_host, vec![direct_hint]);
 
-    let future_exp = crate::ops::unix_now_secs() + 86_400;
     let resolved_shares = vec![
         crate::ops::ResolvedShareRoute {
             scope_key: crate::state::canonical_share_scope_key("app"),
@@ -228,7 +227,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
             display_name: "Root App".to_owned(),
             kind: hogman_dag::HostShareKind::Web,
             host_pubkey: root_host,
-            grant_expires_at_unix: future_exp,
             from_owner_directory: true,
             has_verified_host_metadata: true,
         },
@@ -240,7 +238,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
             display_name: "Wiki App".to_owned(),
             kind: hogman_dag::HostShareKind::Web,
             host_pubkey: second_host,
-            grant_expires_at_unix: future_exp,
             from_owner_directory: true,
             has_verified_host_metadata: true,
         },
@@ -664,7 +661,6 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
             pen_slug: "myfarm".to_owned(),
         },
         &host_pk.to_hex(),
-        30,
         false,
         true,
     )
@@ -1907,16 +1903,22 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     );
     dag.state.apply_entry(self_revoke, None).unwrap();
 
-    // Issue active CertGrants for local laptop, bob's NAS, and unprofiled server.
-    let laptop_grant_exp = now + 60 * 86_400;
-    let bob_grant_exp = now + 45 * 86_400;
-    let unprofiled_grant_exp = now + 30 * 86_400;
+    // Issue active CertGrants for local laptop (no-expiry sentinel), bob's NAS (legacy past-expiry > 0),
+    // and unprofiled server.
     let laptop_grant_id = GrantId::from_bytes([0x11; 16]);
     let bob_grant_id = GrantId::from_bytes([0x22; 16]);
     let unprofiled_grant_id = GrantId::from_bytes([0x33; 16]);
-    dag.issue_grant_with_id(owner_laptop_pk, laptop_grant_id, laptop_grant_exp);
-    dag.issue_grant_with_id(bob_nas.pk, bob_grant_id, bob_grant_exp);
-    dag.issue_grant_with_id(unprofiled_srv.pk, unprofiled_grant_id, unprofiled_grant_exp);
+    dag.issue_grant_with_id(
+        owner_laptop_pk,
+        laptop_grant_id,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX,
+    );
+    dag.issue_grant_with_id(bob_nas.pk, bob_grant_id, now - 86_400);
+    dag.issue_grant_with_id(
+        unprofiled_srv.pk,
+        unprofiled_grant_id,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX,
+    );
 
     // Store sk_owner and a staged pending_owner_key in local owner vault.
     owner_vault
@@ -2170,7 +2172,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     assert!(m_laptop.is_owner_handle);
     assert!(m_laptop.is_host);
     assert_eq!(m_laptop.fingerprint, format_device_fingerprint(&owner_laptop_pk));
-    assert_eq!(m_laptop.active_cert_grant_expires_at_unix, Some(laptop_grant_exp));
+    assert!(m_laptop.has_active_cert_grant);
     assert_eq!(m_laptop.share_count, 2);
     assert_eq!(m_laptop.stream_service_count, 1);
 
@@ -2181,19 +2183,22 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         "secondary device sharing normalized owner handle must have is_owner_handle=true"
     );
     assert!(!m_phone.is_host);
-    assert_eq!(m_phone.active_cert_grant_expires_at_unix, None);
+    assert!(!m_phone.has_active_cert_grant);
     assert_eq!(m_phone.share_count, 0);
 
     let m_bob = find_member(&bob_nas.pk);
     assert!(!m_bob.is_this_device);
     assert!(!m_bob.is_owner_handle);
     assert!(m_bob.is_host);
-    assert_eq!(m_bob.active_cert_grant_expires_at_unix, Some(bob_grant_exp));
+    assert!(
+        m_bob.has_active_cert_grant,
+        "D-135: legacy past-expiry (> 0) grant must report has_active_cert_grant=true"
+    );
     assert_eq!(m_bob.share_count, 1);
 
     let m_demoted = find_member(&demoted_srv.pk);
     assert!(!m_demoted.is_host, "demoted server must have is_host=false");
-    assert_eq!(m_demoted.active_cert_grant_expires_at_unix, None);
+    assert!(!m_demoted.has_active_cert_grant);
     assert_eq!(m_demoted.share_count, 0);
 
     // Share-level fields.
@@ -2336,11 +2341,7 @@ fn admin_dashboard_snapshot_surfaces_pending_delete_timestamp_and_clears_active_
     assert_eq!(pen.delete_at_unix, Some(1_700_259_200));
     assert_eq!(pen.proxy_port, None);
     assert!(pen.shares.is_empty());
-    assert!(
-        pen.members
-            .iter()
-            .all(|m| m.active_cert_grant_expires_at_unix.is_none())
-    );
+    assert!(pen.members.iter().all(|m| !m.has_active_cert_grant));
 }
 
 #[tokio::test]

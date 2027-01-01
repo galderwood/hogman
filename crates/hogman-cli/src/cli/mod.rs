@@ -525,11 +525,8 @@ fn dispatch_cli_command(
         Commands::IssueGrant {
             pen,
             server,
-            ttl_days,
             offline,
-        } => Box::pin(async move {
-            grant::run_issue_grant(&ctx, pen, server, ttl_days, offline).await
-        }),
+        } => Box::pin(async move { grant::run_issue_grant(&ctx, pen, server, offline).await }),
         Commands::Kick {
             pen,
             target,

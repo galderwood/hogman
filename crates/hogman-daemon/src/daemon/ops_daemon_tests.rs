@@ -17,8 +17,8 @@ use hogman_dag::{
 
 use crate::mock_registry::MockRegistry;
 use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, load_or_init_master_seed, store_device_hybrid_kem,
-    store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk, sync_pen_once, unix_now_secs,
+    load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
+    store_owner_secret_key, store_pen_gmk, sync_pen_once, unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault};
@@ -136,9 +136,7 @@ impl LivePenFixture {
             .unwrap();
 
         if is_server {
-            let (_, grant) = self
-                .dag
-                .issue_grant(added.pk, AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400);
+            let (_, grant) = self.dag.issue_grant_no_expiry(added.pk);
             client
                 .append_entry(&self.owner_sk, &self.group_id, &grant, None, &[])
                 .await

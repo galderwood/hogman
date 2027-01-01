@@ -360,8 +360,8 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
     {
         return;
     }
-    let active_grant_exp =
-        ops::active_cert_grant_expiry_for_scope(state, &rec.device_pubkey, now_unix);
+    let has_active_grant =
+        ops::has_active_cert_grant_for_scope(state, &rec.device_pubkey);
     let shares_path = ops::default_shares_file_path(state_dir, &rec.group_id);
     let local_file = match ops::load_local_shares_file_optional(&shares_path) {
         Ok(Some(f)) => f,
@@ -426,9 +426,9 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
             ops::LocalShareKind::Web => hogman_dag::HostShareKind::Web,
             ops::LocalShareKind::Folder => hogman_dag::HostShareKind::Folder,
         };
-        let Some(grant_expires_at_unix) = active_grant_exp else {
+        if !has_active_grant {
             continue;
-        };
+        }
         resolved.push(ResolvedShareRoute {
             scope_key,
             share_slug: spec.slug.clone(),
@@ -437,7 +437,6 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
             display_name: spec.slug.clone(),
             kind,
             host_pubkey: rec.device_pubkey,
-            grant_expires_at_unix,
             from_owner_directory: false,
             has_verified_host_metadata: true,
         });

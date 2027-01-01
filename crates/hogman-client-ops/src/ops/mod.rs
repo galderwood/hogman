@@ -48,12 +48,8 @@ pub use admin_workflows::{
     unlock_owner_vault_into_cache,
 };
 pub use cert_grants::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS,
-    EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, IssueCertGrantOutcome,
-    IssueGrantTargetPreview, RENEW_GRANT_THRESHOLD_SECS, RenewCertGrantsOutcome,
-    RenewedCertGrantItem, RevokeCertGrantOutcome, collect_expiring_cert_grants,
-    collect_expiring_cert_grants_within, issue_cert_grant, prepare_issue_grant_target,
-    renew_due_cert_grants, revoke_cert_grant,
+    IssueCertGrantOutcome, IssueGrantTargetPreview, RevokeCertGrantOutcome, issue_cert_grant,
+    prepare_issue_grant_target, revoke_cert_grant,
 };
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
@@ -127,8 +123,8 @@ pub use server::{
 };
 pub use share_resolve::{
     ResolvedConnectService, ResolvedConnectTarget, ResolvedShareRoute, ResolvedStreamService,
-    ShareSlugConflict, active_cert_grant_expiry_for_scope, apply_fetched_host_shares_and_pins,
-    detect_share_slug_conflicts, host_add_seq, host_has_active_https_shares, list_effective_shares,
+    ShareSlugConflict, apply_fetched_host_shares_and_pins, detect_share_slug_conflicts,
+    has_active_cert_grant_for_scope, host_add_seq, list_effective_shares,
     resolve_connect_target_with_tofu, resolve_effective_connect_services,
     resolve_effective_pen_shares, resolve_effective_stream_services, update_share_host_pin,
     update_stream_host_pin,

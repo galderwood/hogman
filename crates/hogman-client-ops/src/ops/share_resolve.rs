@@ -3,7 +3,6 @@
 //! TOFU stream/listener host pinning (`#6354`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use anyhow::bail;
 use tracing::{info, warn};
@@ -16,7 +15,7 @@ use hogman_net::stream::validate_stream_service_slug;
 
 pub use hogman_client_core::share_query::{
     ResolvedConnectService, ResolvedShareRoute, ResolvedStreamService, ShareSlugConflict,
-    active_cert_grant_expiry_for_scope, detect_share_slug_conflicts, host_add_seq,
+    detect_share_slug_conflicts, has_active_cert_grant_for_scope, host_add_seq,
     resolve_effective_connect_services, resolve_effective_pen_shares,
     resolve_effective_stream_services,
 };
@@ -36,61 +35,6 @@ pub struct ResolvedConnectTarget {
     pub override_warning: Option<String>,
 }
 
-/// Returns `true` iff `host_pk` currently advertises or hosts `>= 1` HTTPS (`Web` or `Folder`)
-/// share that requires a Layer-0 ACME `CertGrant` (`v0.2.15` §3.3 / `RT-6`).
-///
-/// Used to gate background `CertGrant` auto-renewal, `hogman grant renew`, and `status`/`doctor`
-/// expiry alerts so idle desktop member hosts produce zero renewal churn and zero false warnings.
-pub fn host_has_active_https_shares(
-    rec: &PenClientRecord,
-    state_dir: Option<&Path>,
-    host_pk: &Ed25519PublicKey,
-) -> bool {
-    // 1. Verified decrypted SignedHostShares for `host_pk` contains >= 1 Web or Folder entry.
-    if rec.cached_host_shares.get(host_pk).is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|e| e.kind.requires_cert_grant() && e.validate().is_ok())
-    }) {
-        return true;
-    }
-    // 2. Owner DirectorySnapshot.shares binds a share to `host_pk` (unless host metadata
-    //    explicitly classifies it as non-HTTPS).
-    if let Some(ref dir) = rec.directory {
-        for def in dir.shares.values() {
-            if def.host_pubkey != *host_pk {
-                continue;
-            }
-            let explicitly_non_https = rec
-                .cached_host_shares
-                .get(host_pk)
-                .and_then(|entries| entries.iter().find(|e| e.slug == def.share_slug))
-                .is_some_and(|e| !e.kind.requires_cert_grant());
-            if !explicitly_non_https {
-                return true;
-            }
-        }
-    }
-    // 3. For this local device itself, also inspect local `shares.json` so a freshly added
-    //    local HTTPS share triggers renewal even before registry round-trip completes.
-    if *host_pk == rec.device_pubkey
-        && let Some(sd) = state_dir
-    {
-        let shares_path = super::default_shares_file_path(sd, &rec.group_id);
-        if let Ok(Some(file)) = super::load_local_shares_file_optional(&shares_path)
-            && file.shares.iter().any(|s| {
-                matches!(
-                    s.kind,
-                    super::LocalShareKind::Web | super::LocalShareKind::Folder
-                )
-            })
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Verifies, decrypts, rollback-pins, and merges fetched [`SignedHostShares`] into
 /// `updated_rec`, prunes revoked/inactive entries, and updates
 /// `pinned_share_hosts` without ever transferring an existing pin on host drop (`#4395`).
@@ -101,7 +45,7 @@ pub fn apply_fetched_host_shares_and_pins(
     updated_rec: &mut PenClientRecord,
     gmk: &Gmk,
     fetched_host_shares: Vec<SignedHostShares>,
-    now_unix: i64,
+    _now_unix: i64,
 ) -> anyhow::Result<()> {
     let cur_owner_epoch = state.owner_epoch();
     let cur_gmk_epoch = state.gmk_epoch();
@@ -198,7 +142,7 @@ pub fn apply_fetched_host_shares_and_pins(
             {
                 continue;
             }
-            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
+            if !has_active_cert_grant_for_scope(state, &host_pk) {
                 continue;
             }
             unpinned_advertisers
@@ -943,7 +887,7 @@ mod tests {
         fx.state.apply_entry(add_d, None).unwrap();
         assert!(fx.state.is_host_active(&host_d_pk));
         assert!(
-            active_cert_grant_expiry_for_scope(&fx.state, &host_d_pk, fx.now).is_none(),
+            !has_active_cert_grant_for_scope(&fx.state, &host_d_pk),
             "Host D intentionally has ZERO CertGrant"
         );
 
@@ -1118,8 +1062,7 @@ mod tests {
         let mut fx = ShareResolveFixture::setup();
         let host_a_pk = fx.host_a_sk.public_key();
         let host_b_pk = fx.host_b_sk.public_key();
-        // Evaluate past the 90-day CertGrant expiry so neither host has ANY active CertGrant!
-        let now_no_grant = fx.now + 100 * 86_400;
+        let now_later = fx.now + 100 * 86_400;
 
         fx.rec.host_shares_pins.insert(host_a_pk, (1, 1));
         fx.rec.host_shares_pins.insert(host_b_pk, (1, 1));
@@ -1169,9 +1112,36 @@ mod tests {
             },
         );
 
+        // D-135 Design A: advancing wall clock past nominal expires_at_unix does NOT invalidate
+        // active CertGrants, so `blog` still resolves while `minecraft` / `valheim` stay excluded.
+        let routes_before_revoke = resolve_effective_pen_shares(&fx.state, &fx.rec, now_later);
+        assert_eq!(routes_before_revoke.len(), 1);
+        assert_eq!(routes_before_revoke[0].share_slug, "blog");
+
+        // Explicitly revoke all CertGrants so neither host has ANY active CertGrant.
+        let grant_ids: Vec<GrantId> = fx.state.active_grants().keys().copied().collect();
+        for grant_id in grant_ids {
+            let revoke = UnsignedLogEntry {
+                protocol_version: hogman_dag::PROTOCOL_VERSION,
+                group_id: fx.group_id,
+                seq: fx.state.head_seq() + 1,
+                prev_hash: fx.state.head_hash(),
+                owner_epoch: fx.state.owner_epoch(),
+                recovery_epoch: fx.state.recovery_epoch(),
+                author: fx.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::RevokeGrant(hogman_dag::RevokeGrantOp { grant_id }),
+            }
+            .sign(&fx.sk_owner)
+            .unwrap();
+            fx.state.apply_entry(revoke, None).unwrap();
+        }
+
         // Browser HTTPS share plane (`resolve_effective_pen_shares`) strictly excludes Stream listeners
         // and filters out Web shares without an active CertGrant!
-        let routes = resolve_effective_pen_shares(&fx.state, &fx.rec, now_no_grant);
+        let routes = resolve_effective_pen_shares(&fx.state, &fx.rec, now_later);
         assert!(
             routes.is_empty(),
             "HTTPS share plane must exclude Stream listeners and ungranted Web shares; got {routes:?}"
@@ -1436,57 +1406,5 @@ mod tests {
                 .iter()
                 .any(|c| c.share_slug == "plex")
         );
-    }
-
-    #[test]
-    fn v0215_host_has_active_https_shares_distinguishes_web_folder_vs_idle_game_stream() {
-        let mut fx = ShareResolveFixture::setup();
-        let host_a_pk = fx.host_a_sk.public_key();
-        assert!(!host_has_active_https_shares(&fx.rec, None, &host_a_pk));
-
-        // Only Stream (UDP + TCP) -> false!
-        fx.rec.cached_host_shares.insert(
-            host_a_pk,
-            vec![
-                HostShareEntry {
-                    slug: "mcraft".to_owned(),
-                    display_name: None,
-                    kind: HostShareKind::Stream,
-                    stream_proto: Some(StreamProto::TcpUdp),
-                    default_port: Some(25565),
-                    stream_http_identity: false,
-                    stream_allow_relay: false,
-                },
-                HostShareEntry {
-                    slug: "rpc".to_owned(),
-                    display_name: None,
-                    kind: HostShareKind::Stream,
-                    stream_proto: None,
-                    default_port: Some(8080),
-                    stream_http_identity: false,
-                    stream_allow_relay: false,
-                },
-            ],
-        );
-        assert!(
-            !host_has_active_https_shares(&fx.rec, None, &host_a_pk),
-            "Stream listeners (TCP, UDP, TCP+UDP) alone must not trigger HTTPS CertGrant renewal"
-        );
-
-        // Adding a Folder share -> true!
-        fx.rec
-            .cached_host_shares
-            .get_mut(&host_a_pk)
-            .unwrap()
-            .push(HostShareEntry {
-                slug: "docs".to_owned(),
-                display_name: None,
-                kind: HostShareKind::Folder,
-                stream_proto: None,
-                default_port: None,
-                stream_http_identity: false,
-                stream_allow_relay: false,
-            });
-        assert!(host_has_active_https_shares(&fx.rec, None, &host_a_pk));
     }
 }

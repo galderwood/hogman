@@ -1,8 +1,9 @@
 use super::{AcmeGrantCheck, AuthorityState};
 use crate::acme_proof::{
     AcmeGrantProofBundle, FreshnessAttestation, PenSlugBinding, PenSlugBindingStatus,
-    verify_freshness_attestation_pinned, verify_freshness_attestation_with_expiry,
-    verify_pen_slug_binding, verify_pen_slug_binding_status,
+    verify_acme_root_grant, verify_freshness_attestation_pinned,
+    verify_freshness_attestation_with_expiry, verify_pen_slug_binding,
+    verify_pen_slug_binding_status,
 };
 use crate::crypto::{
     Ed25519PublicKey, EntryHash, Gmk, GrantId, HostSharesPayload, SignedHostShares,
@@ -78,24 +79,28 @@ impl AuthorityState {
                     .to_owned(),
             ));
         }
+        verify_acme_root_grant(
+            &grant.issuer_pubkey,
+            &self.group_id,
+            self.owner_epoch,
+            &grant.grant_id,
+            &grant.host_pubkey,
+            grant.expires_at_unix,
+            &grant.ns1_grant_sig,
+        )?;
         Ok(grant)
     }
 
-    /// Live ACME grant verification with explicit wall-clock expiry enforcement
-    /// (`grant.expires_at_unix > now_unix`) (`#4324 #4`, `#4330 L`).
+    /// Live ACME grant verification (D-135 Design A: host cert authority lasts until revoked;
+    /// wall-clock `expires_at_unix <= now_unix` is no longer enforced, while structural
+    /// `expires_at_unix > 0`, active host, current `owner_epoch`, non-revoked/non-frozen/
+    /// non-pending-delete state, and valid `ns1_grant_sig` remain strictly enforced).
     pub fn verify_acme_grant_at(
         &self,
         req: &AcmeGrantCheck<'_>,
-        now_unix: i64,
+        _now_unix: i64,
     ) -> Result<&CertGrant> {
-        let grant = self.verify_acme_grant_inner(req)?;
-        if grant.expires_at_unix <= now_unix {
-            return Err(DagError::Unauthorized(format!(
-                "ACME CertGrant expired at {} (now {})",
-                grant.expires_at_unix, now_unix
-            )));
-        }
-        Ok(grant)
+        self.verify_acme_grant_inner(req)
     }
 
     /// Builds the Genesis-anchored zero-CBOR cryptographic `ns1` proof bundle for an active

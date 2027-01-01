@@ -505,17 +505,6 @@ fn append_pen_overview_lines(
             2,
         );
     }
-    if !pen.expiring_cert_grants.is_empty() {
-        b.section(format!("Expiring Host CertGrants ({}):", pen.expiring_cert_grants.len()), theme.warn());
-        for g in &pen.expiring_cert_grants {
-            let days = (g.remaining_secs.max(0) + 43_199) / 86_400;
-            b.styled(
-                format!("  host {} ({}) — ~{days}d left", abbreviate_hex(&g.host_pubkey_hex, 8, 4), sanitize_single_line(&g.scope)),
-                theme.warn_text(),
-                2,
-            );
-        }
-    }
     if !pen.staged_recovery_keys.is_empty() {
         b.section("Staged Recovery Keys:", theme.warn());
         for note in &pen.staged_recovery_keys {
@@ -631,15 +620,17 @@ fn append_device_inspector_lines(
     b.kv("Role:", role, if dev.is_host { theme.bright() } else { theme.base() });
     b.kv("Key ID:", sanitize_single_line(&dev.fingerprint), theme.bright());
     b.kv("Ed25519 Pub:", abbreviate_hex(&dev.device_pubkey_hex, 8, 8), theme.dim());
-    let grant_str = match dev.active_cert_grant_expires_at_unix {
-        Some(exp) => format_remaining_ttl(exp, crate::ops::unix_now_secs()),
-        None if dev.is_host => "none / expired".to_owned(),
-        None => "none (personal device)".to_owned(),
+    let grant_str = if dev.has_active_cert_grant {
+        "active"
+    } else if dev.is_host {
+        "none"
+    } else {
+        "none (personal device)"
     };
     b.kv(
         "Cert Grant:",
         grant_str,
-        if dev.active_cert_grant_expires_at_unix.is_some() { theme.ok() } else { theme.dim() },
+        if dev.has_active_cert_grant { theme.ok() } else { theme.dim() },
     );
     b.kv("Shares:", format!("{} active share(s)", dev.share_count), theme.base());
 

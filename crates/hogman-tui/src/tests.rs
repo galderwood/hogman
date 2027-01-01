@@ -193,9 +193,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "AAAA-AAAA-AAAA-AAAA".to_owned(),
                         is_this_device: true,
                         is_owner_handle: true,
-                        active_cert_grant_expires_at_unix: Some(
-                            crate::ops::unix_now_secs() + 80 * 86_400,
-                        ),
+                        has_active_cert_grant: true,
                         share_count: 1,
                         stream_service_count: 0,
                     },
@@ -207,7 +205,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "CCCC-CCCC-CCCC-CCCC".to_owned(),
                         is_this_device: false,
                         is_owner_handle: true,
-                        active_cert_grant_expires_at_unix: None,
+                        has_active_cert_grant: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -219,9 +217,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "BBBB-BBBB-BBBB-BBBB".to_owned(),
                         is_this_device: false,
                         is_owner_handle: false,
-                        active_cert_grant_expires_at_unix: Some(
-                            crate::ops::unix_now_secs() + 70 * 86_400,
-                        ),
+                        has_active_cert_grant: true,
                         share_count: 2,
                         stream_service_count: 0,
                     },
@@ -233,7 +229,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
                         is_this_device: false,
                         is_owner_handle: false,
-                        active_cert_grant_expires_at_unix: None,
+                        has_active_cert_grant: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -286,7 +282,6 @@ fn sample_populated_state() -> TuiState {
                     },
                 ],
                 pobox_envelopes: Vec::new(),
-                expiring_cert_grants: Vec::new(),
             }],
             applied_mutations: Vec::new(),
             warnings: Vec::new(),
@@ -330,13 +325,12 @@ fn sample_multi_pen_state() -> TuiState {
             fingerprint: "AAAA-1111-2222-3333".to_owned(),
             is_this_device: true,
             is_owner_handle: is_owner,
-            active_cert_grant_expires_at_unix: None,
+            has_active_cert_grant: false,
             share_count: 0,
             stream_service_count: 0,
         }],
         shares: Vec::new(),
         pobox_envelopes: Vec::new(),
-        expiring_cert_grants: Vec::new(),
     };
     let snapshot = TuiSnapshot {
         dashboard: AdminDashboardSnapshot {
@@ -2829,7 +2823,7 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
 
-    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + 90d CertGrant & acks owner envelope!
+    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + CertGrant & acks owner envelope!
     let appr_rep = execute_approval_action(
         owner_ctx,
         ApprovalAction::OwnerDeviceAdd {
@@ -6155,12 +6149,36 @@ fn members_panel_grouped_dropdown_badges_and_actions() {
         expanded_rows.join("\n")
     );
 
-    // Selecting child device `owner-ipad` shows Device Inspector, and Space collapses back to @alice.
+    // Selecting child device `laptop*` (active host with CertGrant) shows `Cert Grant:  active` (no TTL countdown),
+    // and `owner-ipad` shows `none (personal device)`; Space collapses back to @alice.
     let _ = press(&mut state, KeyCode::Char('j'), now); // laptop*
+    let host_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(host_details.contains("Device Inspector · @alice / laptop"));
+    assert!(
+        host_details.contains("Cert Grant:") && host_details.contains("active"),
+        "active host Device Inspector must show `Cert Grant: active`:\n{host_details}"
+    );
+    assert!(
+        !host_details.contains("d left") && !host_details.contains("Expiring Host CertGrants"),
+        "active host Device Inspector must omit TTL countdown:\n{host_details}"
+    );
+
+    // Host without active CertGrant shows clean `none` (not `none / expired`).
+    state.snapshot.dashboard.pens[0].members[0].has_active_cert_grant = false;
+    let host_no_grant_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        host_no_grant_details.contains("Cert Grant:")
+            && host_no_grant_details.contains("none")
+            && !host_no_grant_details.contains("none / expired"),
+        "host without CertGrant must show plain `none`:\n{host_no_grant_details}"
+    );
+    state.snapshot.dashboard.pens[0].members[0].has_active_cert_grant = true;
+
     let _ = press(&mut state, KeyCode::Char('j'), now); // owner-ipad
     let dev_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
     assert!(dev_details.contains("Device Inspector · @alice / owner-ipad"));
     assert!(dev_details.contains("device"));
+    assert!(dev_details.contains("none (personal device)"));
     assert!(!dev_details.contains("[DEV]"));
 
     let _ = press(&mut state, KeyCode::Char(' '), now);
@@ -8174,7 +8192,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         fingerprint: "B2B2-B2B2-B2B2-B2B2".to_owned(),
         is_this_device: false,
         is_owner_handle: false,
-        active_cert_grant_expires_at_unix: None,
+        has_active_cert_grant: false,
         share_count: 0,
         stream_service_count: 0,
     });
@@ -8186,7 +8204,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         fingerprint: "D2D2-D2D2-D2D2-D2D2".to_owned(),
         is_this_device: false,
         is_owner_handle: false,
-        active_cert_grant_expires_at_unix: None,
+        has_active_cert_grant: false,
         share_count: 0,
         stream_service_count: 0,
     });

@@ -137,7 +137,7 @@ async fn doctor_rejects_plaintext_http_relay_by_default() {
 }
 
 #[tokio::test]
-async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
+async fn doctor_emits_zero_cert_grant_expiry_warnings_for_legacy_near_or_past_expiry_grants() {
     use crate::state::PenClientRecord;
     use hogman_dag::{
         AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
@@ -226,10 +226,12 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
     .unwrap();
     let mut state = AuthorityState::from_genesis(genesis).unwrap();
 
-    // Issue a RootPen CertGrant expiring in 10 days (<= 14d threshold!).
+    // Issue a legacy RootPen CertGrant with a past-expiry positive timestamp (`now - 86_400`).
+    // Under D-135 Design A, CertGrants last until revoked and `hogman doctor` emits zero
+    // `cert_grants` expiry checks or renewal warnings.
     let now = crate::ops::unix_now_secs();
     let gid1 = GrantId::generate().unwrap();
-    let exp1 = now + 10 * 86_400;
+    let exp1 = (now - 86_400).max(1);
     let g1_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -299,58 +301,23 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
         )),
         ..Default::default()
     };
-    let warn_report = run_doctor(&cfg).await;
-    let warn_check = warn_report
+    let report = run_doctor(&cfg).await;
+    assert!(
+        !report.checks.iter().any(|c| c.name == "cert_grants"),
+        "doctor must not emit removed cert_grants expiry check: {:?}",
+        report.checks
+    );
+    let plain = report.render_plain();
+    assert!(
+        !plain.contains("hogman pen renew") && !plain.contains("expires in"),
+        "doctor output must omit grant expiry/renewal warnings:\n{plain}"
+    );
+    let client_state = report
         .checks
         .iter()
-        .find(|c| c.name == "cert_grants")
-        .expect("cert_grants check present");
-    assert_eq!(warn_check.status, CheckStatus::Warn);
-    assert!(warn_check.detail.contains("docpen"));
-
-    // Issue a fresh overlapping 90-day grant -> doctor check transitions to Pass!
-    let gid2 = GrantId::generate().unwrap();
-    let exp2 = now + 90 * 86_400;
-    let g2_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 3,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: gid2,
-            host_pubkey: host_sk.public_key(),
-            expires_at_unix: exp2,
-            ns1_grant_sig: sign_acme_root_grant(
-                &sk_owner,
-                &group_id,
-                1,
-                &gid2,
-                &host_sk.public_key(),
-                exp2,
-            ),
-        }),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(g2_entry, None).unwrap();
-    let mut rec2 = store.get_pen(&group_id).unwrap().clone();
-    rec2.record_verified_authority_head(&state);
-    store.upsert_pen(rec2).unwrap();
-    store.save_pen_authority_log(&state).unwrap();
-
-    let ok_report = run_doctor(&cfg).await;
-    let ok_check = ok_report
-        .checks
-        .iter()
-        .find(|c| c.name == "cert_grants")
-        .expect("cert_grants check present");
-    assert_eq!(ok_check.status, CheckStatus::Pass);
+        .find(|c| c.name == "client_state")
+        .expect("client_state check present");
+    assert_eq!(client_state.status, CheckStatus::Pass);
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
@@ -1071,12 +1038,11 @@ async fn doctor_fails_when_pen_authority_log_is_corrupt() {
         "expected exact pen + log path in failure detail, got: {}",
         check.detail
     );
-    let grant_check = report
-        .checks
-        .iter()
-        .find(|c| c.name == "cert_grants")
-        .expect("cert_grants check present");
-    assert_eq!(grant_check.status, CheckStatus::Warn);
+    assert!(
+        !report.checks.iter().any(|c| c.name == "cert_grants"),
+        "doctor must not emit removed cert_grants check: {:?}",
+        report.checks
+    );
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
@@ -1580,7 +1546,7 @@ async fn i156_doctor_daemon_socket_check_warns_on_windows_and_verifies_unix_sock
 }
 
 #[tokio::test]
-async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_keeping_7_to_14d_and_unsealed_warn() {
+async fn doctor_emits_zero_cert_grant_expiry_checks_on_sealed_and_unsealed_pens_and_reports_hot_key_backend() {
         use crate::state::{
             OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, hot_key_backend_name,
             open_owner_vault, seal_active_hgo1_bundle,
@@ -1782,66 +1748,33 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             (report, grant_id)
         }
 
-        // 1. Unsealed owner pen < 7d stays Warn and recommends manual `hogman pen renew` without
-        //    advertising removed daemon auto-renewal (`I-179`).
+        // D-135 Design A: neither unsealed nor sealed pens emit grant-expiry warnings/failures,
+        // even for legacy near-expiry (3d) or past-expiry (-1d) positive timestamps.
         let (unsealed_3d, _) = run_case(false, 3).await;
-        let c1 = unsealed_3d
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c1.status, CheckStatus::Warn);
-        let c1_rem = c1.remediation.as_deref().unwrap_or("");
-        assert!(c1_rem.contains("hogman pen renew"), "c1_rem={c1_rem}");
         assert!(
-            !c1_rem.to_ascii_lowercase().contains("auto-renew"),
-            "doctor Warn must not advertise removed auto-renewal: {c1_rem}"
+            !unsealed_3d.checks.iter().any(|c| c.name == "cert_grants"),
+            "unsealed pen must not emit cert_grants check"
         );
+        assert!(unsealed_3d.is_healthy());
 
-        // 2. Sealed active-owner pen 7d..=14d stays Warn.
-        let (sealed_10d, _) = run_case(true, 10).await;
-        let c2 = sealed_10d
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c2.status, CheckStatus::Warn);
-
-        // 3. Sealed active-owner pen < 7d escalates to Fail with actionable `hogman pen renew`
-        //    remediation and zero leaked grant_id.
         let (sealed_3d, grant_id_3d) = run_case(true, 3).await;
-        let c3 = sealed_3d
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c3.status, CheckStatus::Fail);
-        assert!(c3.detail.contains("sealpen"));
-        assert!(!c3.detail.contains(&grant_id_3d.to_hex()));
         assert!(
-            !c3.detail.to_ascii_lowercase().contains("unattended"),
-            "doctor Fail detail must not imply unattended renewal exists: {}",
-            c3.detail
+            !sealed_3d.checks.iter().any(|c| c.name == "cert_grants"),
+            "sealed pen must not emit cert_grants check"
         );
-        let c3_rem = c3.remediation.as_deref().unwrap_or("");
-        assert!(c3_rem.contains("hogman pen renew"), "c3_rem={c3_rem}");
+        assert!(sealed_3d.is_healthy());
+        let plain_3d = sealed_3d.render_plain();
+        assert!(!plain_3d.contains(&grant_id_3d.to_hex()));
+        assert!(!plain_3d.contains("hogman pen renew"));
+
+        let (sealed_past, _) = run_case(true, -1).await;
         assert!(
-            !c3_rem.to_ascii_lowercase().contains("auto-renew")
-                && !c3_rem.to_ascii_lowercase().contains("unattended"),
-            "doctor Fail remediation must not advertise removed auto-renewal: {c3_rem}"
+            !sealed_past.checks.iter().any(|c| c.name == "cert_grants"),
+            "sealed pen with legacy past-expiry grant must not emit cert_grants check"
         );
+        assert!(sealed_past.is_healthy());
 
-        // 4. Sealed active-owner pen already expired (-1d) also fails.
-        let (sealed_expired, _) = run_case(true, -1).await;
-        let c4 = sealed_expired
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c4.status, CheckStatus::Fail);
-        assert!(c4.detail.contains("expired"));
-
-        // 5. hot_key_backend check passes and reports the active platform backend.
+        // hot_key_backend check still passes and reports the active platform backend.
         let backend_check = sealed_3d
             .checks
             .iter()
@@ -2097,9 +2030,9 @@ async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_an
     let gmk = Gmk::generate().unwrap();
     let now = crate::ops::unix_now_secs();
 
-    // 1. Pre-Phase-B pen with expiring (3-day) CertGrant on IDLE host (0 HTTPS shares):
-    //    - `cert_grants` MUST be Pass (idle host!)
-    //    - `layer1_identity` MUST be non-failing Pass with `hogman pen upgrade-format` hint!
+    // 1. Pre-Phase-B pen with legacy 3-day CertGrant on host:
+    //    - no `cert_grants` check is emitted
+    //    - `member_identity` MUST be non-failing Pass!
     let mut dir_a = DirectorySnapshot {
         pen_name: "Legacy Pen".to_owned(),
         pen_slug: "legacypen".to_owned(),
@@ -2217,14 +2150,9 @@ async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_an
         ..Default::default()
     })
     .await;
-    assert_eq!(
-        rep1.checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap()
-            .status,
-        CheckStatus::Pass,
-        "idle host with 0 HTTPS shares must NOT warn or fail in doctor"
+    assert!(
+        !rep1.checks.iter().any(|c| c.name == "cert_grants"),
+        "doctor must not emit removed cert_grants expiry check"
     );
     let id_check1 = rep1
         .checks

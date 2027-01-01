@@ -119,6 +119,11 @@ impl NetSendStream {
         self.inner
     }
 
+    /// Numeric QUIC stream identifier of this send half.
+    pub fn stream_id(&self) -> u64 {
+        u64::from(self.inner.id())
+    }
+
     /// Marks the send stream as cleanly finished.
     pub fn finish(&mut self) -> Result<()> {
         self.inner

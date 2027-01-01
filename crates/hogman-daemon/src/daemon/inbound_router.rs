@@ -1316,7 +1316,8 @@ impl PenInboundRouter {
         //     path (`StreamAffinity::Sticky(direct_path_id)`) BEFORE writing `StreamBindAck::ok()`
         //     in both `Single` and `Multi` delivery modes.
         if claimed.direct_only
-            && let Err(err) = send.pin_to_direct_path(&conn)
+            && let Err(err) =
+                crate::stream_forward::pin_daemon_net_send_to_direct_path(&conn, &send)
         {
             debug!(
                 group_id = %self.group_id.to_hex(),
@@ -1459,5 +1460,221 @@ async fn wait_hosting_alpns_changed(
     match rx_opt.as_mut() {
         Some(rx) => rx.changed().await.is_ok(),
         None => std::future::pending::<bool>().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::VerifiedAuthorityRoutes;
+    use crate::stream_forward::direct_pin_test_hooks;
+    use arc_swap::ArcSwap;
+    use hogman_dag::test_support::DagFixture;
+    use hogman_net::direct::selected_direct_path_id;
+    use hogman_net::endpoint::{CaRootMode, PenEndpointConfig};
+    use hogman_net::stream::{connect_stream_direct, exchange_stream_bind};
+
+    async fn bind_loopback_ep(
+        group_id: GroupId,
+        sk: &hogman_dag::Ed25519SecretKey,
+    ) -> Arc<ManagedPenEndpoint> {
+        let mut cfg = PenEndpointConfig::new(*group_id.as_bytes(), *sk.as_bytes(), Vec::new());
+        cfg.allow_relay_disabled = true;
+        cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cfg.alpns = Vec::new();
+        cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        ManagedPenEndpoint::bind(cfg).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn t51_ephemeral_inbound_router_n10_pins_direct_only_send_half_and_fails_closed_while_relayed_unpinned()
+    {
+        hogman_net::ensure_crypto_provider();
+        let mut fx = DagFixture::new_pen_with_options("t51n10", false, false);
+        let client_dev = fx.add_device(false);
+        let client_pk = client_dev.sk.public_key();
+        let recv_pk = fx.initial_device_sk.public_key();
+
+        let recv_ep = bind_loopback_ep(fx.group_id, &fx.initial_device_sk).await;
+        let client_ep = bind_loopback_ep(fx.group_id, &client_dev.sk).await;
+
+        let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
+            Vec::new(),
+            Vec::new(),
+            VerifiedAuthorityRoutes::from_authority_state(&fx.state),
+            HashMap::new(),
+        )));
+        let (_routes_tx, routes_rx) = watch::channel(0u64);
+        let host_slot: SelfDialSlot = Arc::new(ArcSwap::from_pointee(None));
+        let router = PenInboundRouter::start(
+            fx.group_id,
+            recv_pk,
+            Arc::clone(&recv_ep),
+            routes,
+            routes_rx,
+            host_slot,
+            None,
+            CancellationToken::new(),
+            8,
+        );
+        let recv_addr = recv_ep.local_addr().to_iroh_addr().unwrap();
+
+        // 1. Direct-only ephemeral listener (`direct_only = true`, hogman send data direction):
+        //    router MUST pin server send half before StreamBindAck::ok() and deliver payload.
+        let reg_direct = router
+            .register_ephemeral_listener(HashSet::from([client_pk]), true, Duration::from_secs(30), 1)
+            .expect("register direct_only ephemeral listener");
+        let EphemeralListenerReceiver::Single(accept_rx_direct) = reg_direct.receiver else {
+            panic!("expected Single receiver for max_connections=1");
+        };
+
+        let (cli_conn_d, _cli_guard_d) =
+            connect_stream_direct(client_ep.endpoint(), recv_addr.clone(), Duration::from_secs(5))
+                .await
+                .expect("client direct connect for direct_only ephemeral");
+        let (mut cli_send_d, mut cli_recv_d) = cli_conn_d.open_bi().await.unwrap();
+        let ack_d = exchange_stream_bind(
+            &mut cli_send_d,
+            &mut cli_recv_d,
+            &StreamBindPreamble::new_ephemeral(reg_direct.token.clone()),
+        )
+        .await
+        .expect("direct_only ephemeral bind must succeed");
+        assert!(ack_d.is_ok());
+
+        let mut accepted_d = tokio::time::timeout(Duration::from_secs(5), accept_rx_direct)
+            .await
+            .expect("ephemeral accept timeout")
+            .expect("ephemeral accepted");
+        let srv_conn_d_id = accepted_d.conn.inner().stable_id();
+        let srv_send_d_id = u64::from(accepted_d.send.id());
+        let expected_srv_path_id = selected_direct_path_id(accepted_d.conn.inner())
+            .expect("server ephemeral conn must have direct PathId");
+
+        let srv_pins_d = direct_pin_test_hooks::pins_for_conn(srv_conn_d_id, client_pk.0);
+        assert_eq!(
+            srv_pins_d.len(),
+            1,
+            "N10: direct_only ephemeral router must record exactly 1 server send-half pin, got {srv_pins_d:?}"
+        );
+        assert_eq!(srv_pins_d[0].conn_stable_id, srv_conn_d_id);
+        assert_eq!(srv_pins_d[0].remote_peer_id, client_pk.0);
+        assert_eq!(srv_pins_d[0].stream_id, srv_send_d_id);
+        assert_eq!(srv_pins_d[0].path_id, expected_srv_path_id);
+
+        accepted_d
+            .send
+            .write_all(b"n10-ephemeral-file-bytes")
+            .await
+            .unwrap();
+        accepted_d.send.finish().unwrap();
+        let got_d = cli_recv_d.read_to_end(1024).await.unwrap();
+        assert_eq!(got_d, b"n10-ephemeral-file-bytes");
+
+        cli_conn_d.close(VarInt::from_u32(0), b"done");
+        drop(accepted_d);
+        drop(reg_direct.guard);
+
+        // 2. Direct-only fail-closed check: forcing pin failure for this client's server conn
+        //    MUST reset/stop stream and close connection with EPHEMERAL_CLOSE_CODE_DISABLED,
+        //    never writing StreamBindAck::ok() or delivering to the listener!
+        let reg_fail = router
+            .register_ephemeral_listener(HashSet::from([client_pk]), true, Duration::from_secs(30), 1)
+            .expect("register second direct_only ephemeral listener");
+        let EphemeralListenerReceiver::Single(mut accept_rx_fail) = reg_fail.receiver else {
+            panic!("expected Single receiver");
+        };
+        {
+            let _fail_guard = direct_pin_test_hooks::ForcePinFailGuard::for_remote_peer(client_pk.0);
+            let (cli_conn_f, _cli_guard_f) = connect_stream_direct(
+                client_ep.endpoint(),
+                recv_addr.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("client direct connect for fail-closed ephemeral");
+            let (mut cli_send_f, mut cli_recv_f) = cli_conn_f.open_bi().await.unwrap();
+            let bind_err = exchange_stream_bind(
+                &mut cli_send_f,
+                &mut cli_recv_f,
+                &StreamBindPreamble::new_ephemeral(reg_fail.token.clone()),
+            )
+            .await
+            .expect_err("N10: forced direct-pin failure must fail closed without ack");
+            assert!(!bind_err.to_string().is_empty());
+
+            let close_err = tokio::time::timeout(Duration::from_secs(3), cli_conn_f.closed())
+                .await
+                .expect("router must close conn on forced direct-pin failure");
+            assert!(
+                matches!(
+                    close_err,
+                    iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                        if c.error_code == VarInt::from_u32(EPHEMERAL_CLOSE_CODE_DISABLED)
+                ),
+                "N10: expected EPHEMERAL_CLOSE_CODE_DISABLED close, got {close_err:?}"
+            );
+            assert!(
+                accept_rx_fail.try_recv().is_err(),
+                "N10: failed direct-pin ephemeral stream must never be delivered to listener"
+            );
+        }
+        drop(reg_fail.guard);
+
+        // 3. Relay-allowed ephemeral counterfactual (`direct_only = false`):
+        //    records 0 server send-half pins and still succeeds even when ForcePinFailGuard is armed!
+        let reg_relayed = router
+            .register_ephemeral_listener(
+                HashSet::from([client_pk]),
+                false,
+                Duration::from_secs(30),
+                1,
+            )
+            .expect("register direct_only=false ephemeral listener");
+        let EphemeralListenerReceiver::Single(accept_rx_relayed) = reg_relayed.receiver else {
+            panic!("expected Single receiver");
+        };
+        let _relayed_guard =
+            direct_pin_test_hooks::ForcePinFailGuard::for_remote_peer(client_pk.0);
+        let (cli_conn_r, _cli_guard_r) =
+            connect_stream_direct(client_ep.endpoint(), recv_addr, Duration::from_secs(5))
+                .await
+                .expect("client connect for direct_only=false ephemeral");
+        let (mut cli_send_r, mut cli_recv_r) = cli_conn_r.open_bi().await.unwrap();
+        let ack_r = exchange_stream_bind(
+            &mut cli_send_r,
+            &mut cli_recv_r,
+            &StreamBindPreamble::new_ephemeral(reg_relayed.token.clone()),
+        )
+        .await
+        .expect("direct_only=false ephemeral bind must succeed without pinning");
+        assert!(ack_r.is_ok());
+
+        let mut accepted_r = tokio::time::timeout(Duration::from_secs(5), accept_rx_relayed)
+            .await
+            .expect("relayed ephemeral accept timeout")
+            .expect("relayed ephemeral accepted");
+        let srv_conn_r_id = accepted_r.conn.inner().stable_id();
+        assert!(
+            direct_pin_test_hooks::pins_for_conn(srv_conn_r_id, client_pk.0).is_empty(),
+            "N10: direct_only=false ephemeral router must record 0 server send-half pins"
+        );
+        accepted_r
+            .send
+            .write_all(b"n10-ephemeral-relayed-ok")
+            .await
+            .unwrap();
+        accepted_r.send.finish().unwrap();
+        let got_r = cli_recv_r.read_to_end(1024).await.unwrap();
+        assert_eq!(got_r, b"n10-ephemeral-relayed-ok");
+
+        cli_conn_r.close(VarInt::from_u32(0), b"done");
+        drop(accepted_r);
+        drop(reg_relayed.guard);
+        router.shutdown().await;
+        client_ep.shutdown().await;
+        recv_ep.shutdown().await;
     }
 }

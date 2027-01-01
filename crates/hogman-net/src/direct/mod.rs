@@ -90,6 +90,7 @@ pub fn pin_send_stream_to_direct_path(conn: &Connection, send: &SendStream) -> R
         return Err(NetError::DirectPathRequired);
     };
     if send.set_affinity(StreamAffinity::Sticky(path_id)).is_err() {
+        let _ = send.set_affinity(StreamAffinity::Block);
         return Err(NetError::DirectPathRequired);
     }
     if conn.close_reason().is_some() || selected_direct_path_id(conn) != Some(path_id) {

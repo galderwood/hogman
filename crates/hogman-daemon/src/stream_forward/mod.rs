@@ -369,7 +369,7 @@ impl StreamClientConnection {
             }
         })?;
         if self.direct_only
-            && let Err(err) = pin_send_stream_to_direct_path(&self.conn, &send)
+            && let Err(err) = pin_daemon_raw_send_to_direct_path(&self.conn, &send)
         {
             let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
             let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
@@ -1347,6 +1347,168 @@ async fn inspect_and_splice_local_stream<R, W>(
         }
     }
     bridge_task.abort();
+}
+
+#[inline]
+pub(crate) fn pin_daemon_raw_send_to_direct_path(
+    conn: &Connection,
+    send: &SendStream,
+) -> hogman_net::Result<hogman_net::direct::PathId> {
+    #[cfg(test)]
+    if direct_pin_test_hooks::is_forced_non_direct(conn.stable_id(), *conn.remote_id().as_bytes()) {
+        let _ = hogman_net::direct::block_send_stream(send);
+        return Err(hogman_net::NetError::DirectPathRequired);
+    }
+    let path_id = pin_send_stream_to_direct_path(conn, send)?;
+    #[cfg(test)]
+    direct_pin_test_hooks::record_pin(
+        conn.stable_id(),
+        *conn.remote_id().as_bytes(),
+        u64::from(send.id()),
+        path_id,
+    );
+    Ok(path_id)
+}
+
+#[inline]
+pub(crate) fn pin_daemon_net_send_to_direct_path(
+    conn: &hogman_net::transport::IrohPeerConnection,
+    send: &hogman_net::transport::NetSendStream,
+) -> hogman_net::Result<hogman_net::direct::PathId> {
+    #[cfg(test)]
+    if direct_pin_test_hooks::is_forced_non_direct(conn.inner().stable_id(), conn.remote_peer_id())
+    {
+        let _ = send.block_sending();
+        return Err(hogman_net::NetError::DirectPathRequired);
+    }
+    let path_id = send.pin_to_direct_path(conn)?;
+    #[cfg(test)]
+    direct_pin_test_hooks::record_pin(
+        conn.inner().stable_id(),
+        conn.remote_peer_id(),
+        send.stream_id(),
+        path_id,
+    );
+    Ok(path_id)
+}
+
+#[cfg(test)]
+pub(crate) mod direct_pin_test_hooks {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+
+    use hogman_net::direct::PathId;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct RecordedDirectPin {
+        pub(crate) conn_stable_id: usize,
+        pub(crate) remote_peer_id: [u8; 32],
+        pub(crate) stream_id: u64,
+        pub(crate) path_id: PathId,
+    }
+
+    #[derive(Default)]
+    struct HookState {
+        pins_by_conn: HashMap<(usize, [u8; 32]), Vec<RecordedDirectPin>>,
+        forced_non_direct_conns: HashSet<(usize, [u8; 32])>,
+        forced_non_direct_peers: HashSet<[u8; 32]>,
+    }
+
+    fn state() -> &'static Mutex<HookState> {
+        static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(HookState::default()))
+    }
+
+    pub(crate) fn is_forced_non_direct(conn_stable_id: usize, remote_peer_id: [u8; 32]) -> bool {
+        let guard = state()
+            .lock()
+            .expect("daemon direct_pin_test_hooks lock poisoned");
+        guard
+            .forced_non_direct_conns
+            .contains(&(conn_stable_id, remote_peer_id))
+            || guard.forced_non_direct_peers.contains(&remote_peer_id)
+    }
+
+    pub(crate) fn record_pin(
+        conn_stable_id: usize,
+        remote_peer_id: [u8; 32],
+        stream_id: u64,
+        path_id: PathId,
+    ) {
+        state()
+            .lock()
+            .expect("daemon direct_pin_test_hooks lock poisoned")
+            .pins_by_conn
+            .entry((conn_stable_id, remote_peer_id))
+            .or_default()
+            .push(RecordedDirectPin {
+                conn_stable_id,
+                remote_peer_id,
+                stream_id,
+                path_id,
+            });
+    }
+
+    pub(crate) fn pins_for_conn(
+        conn_stable_id: usize,
+        remote_peer_id: [u8; 32],
+    ) -> Vec<RecordedDirectPin> {
+        state()
+            .lock()
+            .expect("daemon direct_pin_test_hooks lock poisoned")
+            .pins_by_conn
+            .get(&(conn_stable_id, remote_peer_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    enum ForceTarget {
+        Conn(usize, [u8; 32]),
+        RemotePeer([u8; 32]),
+    }
+
+    pub(crate) struct ForcePinFailGuard {
+        target: ForceTarget,
+    }
+
+    impl ForcePinFailGuard {
+        pub(crate) fn for_conn(conn_stable_id: usize, remote_peer_id: [u8; 32]) -> Self {
+            state()
+                .lock()
+                .expect("daemon direct_pin_test_hooks lock poisoned")
+                .forced_non_direct_conns
+                .insert((conn_stable_id, remote_peer_id));
+            Self {
+                target: ForceTarget::Conn(conn_stable_id, remote_peer_id),
+            }
+        }
+
+        pub(crate) fn for_remote_peer(remote_peer_id: [u8; 32]) -> Self {
+            state()
+                .lock()
+                .expect("daemon direct_pin_test_hooks lock poisoned")
+                .forced_non_direct_peers
+                .insert(remote_peer_id);
+            Self {
+                target: ForceTarget::RemotePeer(remote_peer_id),
+            }
+        }
+    }
+
+    impl Drop for ForcePinFailGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = state().lock() {
+                match self.target {
+                    ForceTarget::Conn(id, peer) => {
+                        guard.forced_non_direct_conns.remove(&(id, peer));
+                    }
+                    ForceTarget::RemotePeer(peer) => {
+                        guard.forced_non_direct_peers.remove(&peer);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2620,10 +2782,28 @@ mod tests {
             .await
             .expect("direct_only connect");
         assert!(direct_conn.direct_only);
+        let direct_conn_id = direct_conn.connection().stable_id();
+        let direct_remote_peer_id = *direct_conn.connection().remote_id().as_bytes();
+        let expected_direct_path_id =
+            hogman_net::direct::selected_direct_path_id(direct_conn.connection())
+                .expect("direct_conn must have selected direct PathId");
         let (mut send_d, mut recv_d) = direct_conn
             .open_bound_stream(&StreamBindPreamble::new("direct-echo").unwrap())
             .await
             .expect("direct_only open_bound_stream");
+        let send_d_id = u64::from(send_d.id());
+        let direct_pins =
+            direct_pin_test_hooks::pins_for_conn(direct_conn_id, direct_remote_peer_id);
+        assert_eq!(
+            direct_pins.len(),
+            1,
+            "N8: direct_only StreamClientConnection must record exactly 1 client send-half pin, got {direct_pins:?}"
+        );
+        assert_eq!(direct_pins[0].conn_stable_id, direct_conn_id);
+        assert_eq!(direct_pins[0].remote_peer_id, direct_remote_peer_id);
+        assert_eq!(direct_pins[0].stream_id, send_d_id);
+        assert_eq!(direct_pins[0].path_id, expected_direct_path_id);
+
         let chunk1 = vec![0x41u8; 8192];
         let chunk2 = vec![0x42u8; 8192];
         send_d.write_all(&chunk1).await.unwrap();
@@ -2634,16 +2814,45 @@ mod tests {
         send_d.finish().unwrap();
         let echo2 = recv_d.read_to_end(16 * 1024).await.unwrap();
         assert_eq!(echo2, chunk2);
+
+        // 1b. N8 fail-closed check: forcing direct-pin failure on `direct_conn` MUST fail
+        //     `open_bound_stream_typed` with `StreamOpenError::DirectLoss` and record no new pin!
+        {
+            let _fail_guard = direct_pin_test_hooks::ForcePinFailGuard::for_conn(
+                direct_conn_id,
+                direct_remote_peer_id,
+            );
+            let open_err = direct_conn
+                .open_bound_stream_typed(&StreamBindPreamble::new("direct-echo").unwrap())
+                .await
+                .expect_err("N8: forced direct-pin failure must fail closed with DirectLoss");
+            assert!(
+                matches!(open_err, StreamOpenError::DirectLoss(_)),
+                "N8: expected StreamOpenError::DirectLoss, got {open_err:?}"
+            );
+        }
+        assert_eq!(
+            direct_pin_test_hooks::pins_for_conn(direct_conn_id, direct_remote_peer_id).len(),
+            1,
+            "N8: failed pin attempt must not record a successful pin"
+        );
         direct_conn.close(b"done");
 
         // 2. Relay-allowed connection (`allow_relay == true` -> `direct_only == false`):
-        //    remains unpinned even when currently on a direct loopback path!
+        //    remains unpinned even when currently on a direct loopback path and still succeeds
+        //    even when ForcePinFailGuard is armed for its connection!
         let relayed_conn = StreamClientConnection::connect(&cli_ep, &host_peer_addr, true)
             .await
             .expect("allow_relay connect");
         assert!(
             !relayed_conn.direct_only,
             "allow_relay == true must NOT set direct_only even when currently on direct path"
+        );
+        let relayed_conn_id = relayed_conn.connection().stable_id();
+        let relayed_remote_peer_id = *relayed_conn.connection().remote_id().as_bytes();
+        let _relayed_fail_guard = direct_pin_test_hooks::ForcePinFailGuard::for_conn(
+            relayed_conn_id,
+            relayed_remote_peer_id,
         );
         let (mut send_r, mut recv_r) = relayed_conn
             .open_bound_stream(&StreamBindPreamble::new("relayed-echo").unwrap())
@@ -2653,6 +2862,11 @@ mod tests {
         send_r.finish().unwrap();
         let echo_r = recv_r.read_to_end(1024).await.unwrap();
         assert_eq!(echo_r, b"unpinned-ok");
+        assert!(
+            direct_pin_test_hooks::pins_for_conn(relayed_conn_id, relayed_remote_peer_id)
+                .is_empty(),
+            "N8: allow_relay == true must record 0 client send-half pins"
+        );
         relayed_conn.close(b"done");
 
         host_cancel.cancel();

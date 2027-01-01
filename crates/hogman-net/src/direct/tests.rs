@@ -822,6 +822,15 @@ async fn t51_managed_endpoint_direct_path_pinning_and_fail_closed() {
     let reply = recv.read_to_end(1024).await.unwrap();
     assert_eq!(reply, b"reply-direct-pin");
 
+    // Pinning an already-finished/closed SendStream on a still-live direct connection must
+    // exercise the `set_affinity(Sticky)` error branch and fail closed with `DirectPathRequired`.
+    let closed_stream_err = pin_send_stream_to_direct_path(&client_conn, &send)
+        .expect_err("pinning a finished send stream must fail closed");
+    assert!(
+        matches!(closed_stream_err, NetError::DirectPathRequired),
+        "expected NetError::DirectPathRequired for finished stream, got {closed_stream_err:?}"
+    );
+
     // Now close connection -> `pin_send_stream_to_direct_path` MUST fail closed with
     // `NetError::DirectPathRequired` (and set `StreamAffinity::Block`)!
     let (send_after, _recv_after) = client_conn.open_bi().await.unwrap();

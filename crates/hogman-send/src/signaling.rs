@@ -336,7 +336,27 @@ pub fn load_and_prune_pending_offers(
     group_filter: Option<&GroupId>,
     now_unix: i64,
 ) -> anyhow::Result<Vec<PendingOfferRecord>> {
-    let mut store = ClientStore::open_readonly(state_dir.to_path_buf())?;
+    load_pending_offers_inner(state_dir, group_filter, now_unix, true)
+}
+
+/// Strictly read-only variant of [`load_and_prune_pending_offers`] for inspection (`hogman inbox`,
+/// `hogman inbox --file`): loads all valid, unexpired, uncancelled `hogman.send` offers without
+/// deleting any envelope blobs or writing any replay tombstones to disk.
+pub fn load_pending_offers_readonly(
+    state_dir: &Path,
+    group_filter: Option<&GroupId>,
+    now_unix: i64,
+) -> anyhow::Result<Vec<PendingOfferRecord>> {
+    load_pending_offers_inner(state_dir, group_filter, now_unix, false)
+}
+
+fn load_pending_offers_inner(
+    state_dir: &Path,
+    group_filter: Option<&GroupId>,
+    now_unix: i64,
+    prune: bool,
+) -> anyhow::Result<Vec<PendingOfferRecord>> {
+    let store = ClientStore::open_readonly(state_dir.to_path_buf())?;
     let pens: Vec<_> = store
         .list_pens()
         .into_iter()
@@ -347,7 +367,7 @@ pub fn load_and_prune_pending_offers(
 
     let mut out = Vec::new();
     for rec in pens {
-        let authority = store.load_pen_authority_log(&rec.group_id)?;
+        let authority = store.load_pen_authority_log_readonly(&rec.group_id)?;
         let env_store = PoboxEnvelopeStore::new(state_dir, rec.group_id);
         let metas = env_store.list_filtered(
             Some(EnvelopeLane::Direct),
@@ -375,31 +395,41 @@ pub fn load_and_prune_pending_offers(
                 .as_ref()
                 .is_some_and(|st| is_authorized_transfer_peer(st, &rec.device_pubkey, &sender_pk));
             if !authorized {
-                to_wipe.push((sender_pk, msg_id));
+                if prune {
+                    to_wipe.push((sender_pk, msg_id));
+                }
                 continue;
             }
 
             let raw_opt = env_store.load_payload(&meta.sender_pubkey_hex, &msg_id)?;
             let Some(raw) = raw_opt else {
-                to_wipe.push((sender_pk, msg_id));
+                if prune {
+                    to_wipe.push((sender_pk, msg_id));
+                }
                 continue;
             };
 
             let parsed_msg = serde_json::from_slice::<SendSignalMessage>(&raw).ok();
 
             let Some(msg) = parsed_msg else {
-                to_wipe.push((sender_pk, msg_id));
+                if prune {
+                    to_wipe.push((sender_pk, msg_id));
+                }
                 continue;
             };
 
             match msg {
                 SendSignalMessage::Offer { .. } => {
                     let Ok((offer, stream_token, expires_at_unix)) = msg.parse_offer() else {
-                        to_wipe.push((sender_pk, msg_id));
+                        if prune {
+                            to_wipe.push((sender_pk, msg_id));
+                        }
                         continue;
                     };
                     if expires_at_unix <= now_unix {
-                        to_wipe.push((sender_pk, msg_id));
+                        if prune {
+                            to_wipe.push((sender_pk, msg_id));
+                        }
                         continue;
                     }
                     let profile = rec.directory.as_ref().and_then(|d| d.members.get(&sender_pk));
@@ -424,11 +454,16 @@ pub fn load_and_prune_pending_offers(
                     {
                         cancelled.insert((sender_pk, tid));
                     }
-                    to_wipe.push((sender_pk, msg_id));
+                    if prune {
+                        to_wipe.push((sender_pk, msg_id));
+                    }
                 }
                 SendSignalMessage::Decline { .. } => {
                     // Leave recent declines for active senders to consume, but sweep stale ones.
-                    if now_unix.saturating_sub(meta.received_at_unix) > STALE_DECLINE_MAX_AGE_SECS {
+                    if prune
+                        && now_unix.saturating_sub(meta.received_at_unix)
+                            > STALE_DECLINE_MAX_AGE_SECS
+                    {
                         to_wipe.push((sender_pk, msg_id));
                     }
                 }
@@ -436,21 +471,27 @@ pub fn load_and_prune_pending_offers(
         }
 
         // Deduplicate by `(sender_peer_id, transfer_id)`, keeping the newest msg_id and wiping
-        // cancelled or duplicate offers immediately.
+        // cancelled or duplicate offers immediately when `prune == true`.
         let mut deduped: HashMap<(Ed25519PublicKey, [u8; 16]), PendingOfferRecord> = HashMap::new();
         for offer_rec in raw_offers {
             let key = (offer_rec.sender_peer_id, offer_rec.offer.transfer_id);
             if cancelled.contains(&key) {
-                to_wipe.push((offer_rec.sender_peer_id, offer_rec.msg_id));
+                if prune {
+                    to_wipe.push((offer_rec.sender_peer_id, offer_rec.msg_id));
+                }
                 continue;
             }
-            if let Some(prev) = deduped.insert(key, offer_rec) {
+            if let Some(prev) = deduped.insert(key, offer_rec)
+                && prune
+            {
                 to_wipe.push((prev.sender_peer_id, prev.msg_id));
             }
         }
 
-        for (sender_pk, msg_id) in to_wipe {
-            let _ = wipe_signal_blob(state_dir, &rec.group_id, &sender_pk, &msg_id);
+        if prune {
+            for (sender_pk, msg_id) in to_wipe {
+                let _ = wipe_signal_blob(state_dir, &rec.group_id, &sender_pk, &msg_id);
+            }
         }
 
         out.extend(deduped.into_values());

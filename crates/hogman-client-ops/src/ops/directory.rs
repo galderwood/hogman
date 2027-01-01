@@ -295,10 +295,10 @@ async fn publish_directory_with_state_inner(
     if state.is_frozen() {
         match pen_slug_hint {
             Some(slug) => bail!(
-                "cannot publish directory while pen '{slug}' is frozen due to a security conflict; run `hogman recover --pen {slug}` with your 24-word recovery phrase"
+                "cannot publish directory while pen '{slug}' is frozen due to a security conflict; run `hogman pen recover --pen {slug}` with your 24-word recovery phrase"
             ),
             None => bail!(
-                "cannot publish directory while pen is frozen due to a security conflict; run `hogman recover` with your 24-word recovery phrase"
+                "cannot publish directory while pen is frozen due to a security conflict; run `hogman pen recover` with your 24-word recovery phrase"
             ),
         }
     }
@@ -308,10 +308,10 @@ async fn publish_directory_with_state_inner(
     if sk_owner.public_key() != state.pk_owner() {
         match pen_slug_hint {
             Some(slug) => bail!(
-                "this is an owner-only action for pen '{slug}'; run this command on your owner device (or recover ownership with `hogman recover --pen {slug}`)"
+                "this is an owner-only action for pen '{slug}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {slug}`)"
             ),
             None => bail!(
-                "this is an owner-only action; run this command on your owner device (or recover ownership with `hogman recover`)"
+                "this is an owner-only action; run this command on your owner device (or recover ownership with `hogman pen recover`)"
             ),
         }
     }
@@ -603,7 +603,7 @@ pub async fn assign_share(
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
         bail!(
-            "cannot assign share while pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "cannot assign share while pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -616,7 +616,7 @@ pub async fn assign_share(
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "share assign is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "share assign is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -903,14 +903,14 @@ pub async fn rename_member(
 
     if state.is_frozen() {
         bail!(
-            "cannot rename member while pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "cannot rename member while pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "member rename is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "member rename is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -925,7 +925,7 @@ pub async fn rename_member(
     if is_phase_b {
         if dir.handles_exhausted() {
             bail!(
-                "cannot rename member in pen '{}': retired handles reached the {} limit (handles_exhausted); resolve with `hogman recover --pen {} --clear-retired-handles`",
+                "cannot rename member in pen '{}': retired handles reached the {} limit (handles_exhausted); resolve with `hogman pen recover --pen {} --clear-retired-handles`",
                 rec.pen_slug,
                 MAX_RETIRED_HANDLES,
                 rec.pen_slug
@@ -943,13 +943,13 @@ pub async fn rename_member(
             .is_some_and(|p| p.is_active_at(unix_now_secs()))
         {
             bail!(
-                "Handle '@{new_norm}' is reserved for a pending `hogman member restore` in pen '{}'; choose a different handle.",
+                "Handle '@{new_norm}' is reserved for a pending `hogman pen restore` in pen '{}'; choose a different handle.",
                 rec.pen_slug
             );
         }
         if dir.retired_handles.len() >= MAX_RETIRED_HANDLES {
             bail!(
-                "cannot rename member in pen '{}': retired handles reached the {} limit; resolve with `hogman recover --pen {} --clear-retired-handles`",
+                "cannot rename member in pen '{}': retired handles reached the {} limit; resolve with `hogman pen recover --pen {} --clear-retired-handles`",
                 rec.pen_slug,
                 MAX_RETIRED_HANDLES,
                 rec.pen_slug
@@ -1196,7 +1196,7 @@ pub async fn plan_restore_member(
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
         bail!(
-            "cannot restore member while pen '{}' is frozen; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "cannot restore member while pen '{}' is frozen; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -1275,7 +1275,7 @@ pub async fn restore_member(
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
         bail!(
-            "cannot restore member while pen '{}' is frozen; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "cannot restore member while pen '{}' is frozen; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );

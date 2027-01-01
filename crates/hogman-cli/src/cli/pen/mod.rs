@@ -1,4 +1,4 @@
-//! Pen lifecycle command handlers: `init`, `recover`, `member`, and `pen` subcommands.
+//! Pen lifecycle command handlers: `init` and `pen` subcommands.
 
 mod init;
 mod lifecycle;
@@ -16,9 +16,8 @@ use serde::Serialize;
 
 use crate::config::{HogmanConfig, mutate_config_atomic};
 use crate::ops::{
-    cancel_restore_member, canonical_relay_url_str, collect_directory_relay_urls,
-    plan_restore_member, rename_member, resolve_pen, restore_member, set_pen_members_can_host,
-    set_pen_relays, unix_now_secs,
+    cancel_restore_member, plan_restore_member, rename_member, resolve_pen, restore_member,
+    unix_now_secs,
 };
 use std::sync::Arc;
 
@@ -30,7 +29,7 @@ use crate::state::{
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, MemberCommand, PenCommand, note_implicit_pen};
+use super::{CliContext, PenCommand, note_implicit_pen};
 
 use self::lifecycle::{
     format_lifecycle_status_label, run_pen_cancel_delete_with_io, run_pen_delete_with_io,
@@ -230,332 +229,202 @@ pub(super) fn run_pen_list(ctx: &CliContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyhow::Result<()> {
-    match action {
-        MemberCommand::Rename {
-            old,
-            new,
-            pen,
-            offline,
-        } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let hot = open_hot_keychain(&ctx.state_dir)?;
-            let owner =
-                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
-            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-            note_implicit_pen(ctx, &resolved);
-            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
-                let gid = rec.group_id;
-                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
-            }
-            let out = rename_member(
-                &mut store,
-                &hot,
-                &owner,
-                &resolved.pen,
-                &old,
-                &new,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-                ctx.allow_insecure_http,
-                ctx.json,
-                &mut store,
-                &owner,
-                out.group_id,
-                offline,
-            )
-            .await;
+async fn run_pen_rename(
+    ctx: &CliContext,
+    old: String,
+    new: String,
+    pen: Option<String>,
+    offline: bool,
+) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
+    let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved);
+    if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+        let gid = rec.group_id;
+        let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
+        reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
+    }
+    let out = rename_member(
+        &mut store,
+        &hot,
+        &owner,
+        &resolved.pen,
+        &old,
+        &new,
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+        ctx.allow_insecure_http,
+        ctx.json,
+        &mut store,
+        &owner,
+        out.group_id,
+        offline,
+    )
+    .await;
 
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if ctx.verbose {
-                println!(
-                    "Renamed member '{}' -> '{}' across {} active device(s) in pen '{}' (dir_seq={}, {}).",
-                    sanitize_cli_display(&out.old_handle),
-                    sanitize_cli_display(&out.new_handle),
-                    out.updated_device_count,
-                    sanitize_cli_display(&out.pen_slug),
-                    out.dir_seq,
-                    if out.registry_synced {
-                        "synced to registry"
-                    } else {
-                        "offline"
-                    }
-                );
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else if ctx.verbose {
+        println!(
+            "Renamed member '{}' -> '{}' across {} active device(s) in pen '{}' (dir_seq={}, {}).",
+            sanitize_cli_display(&out.old_handle),
+            sanitize_cli_display(&out.new_handle),
+            out.updated_device_count,
+            sanitize_cli_display(&out.pen_slug),
+            out.dir_seq,
+            if out.registry_synced {
+                "synced to registry"
             } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                let dev_word = if out.updated_device_count == 1 {
-                    "device"
-                } else {
-                    "devices"
-                };
-                println!(
-                    "Renamed member '{}' -> '{}' across {} active {dev_word} in pen '{}'{offline_note}.",
-                    sanitize_cli_display(&out.old_handle),
-                    sanitize_cli_display(&out.new_handle),
-                    out.updated_device_count,
-                    sanitize_cli_display(&out.pen_slug),
-                );
+                "offline"
             }
-            Ok(())
+        );
+    } else {
+        let offline_note = if out.registry_synced {
+            ""
+        } else {
+            " (offline)"
+        };
+        let dev_word = if out.updated_device_count == 1 {
+            "device"
+        } else {
+            "devices"
+        };
+        println!(
+            "Renamed member '{}' -> '{}' across {} active {dev_word} in pen '{}'{offline_note}.",
+            sanitize_cli_display(&out.old_handle),
+            sanitize_cli_display(&out.new_handle),
+            out.updated_device_count,
+            sanitize_cli_display(&out.pen_slug),
+        );
+    }
+    Ok(())
+}
+
+async fn run_pen_restore(
+    ctx: &CliContext,
+    handle: String,
+    pen: Option<String>,
+    cancel: bool,
+    yes: bool,
+    offline: bool,
+) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let hot = open_hot_keychain(&ctx.state_dir)?;
+    let owner = open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
+    let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved);
+
+    if cancel {
+        let out = cancel_restore_member(&mut store, &owner, &resolved.pen, &handle)?;
+        if ctx.json {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            let safe_handle = sanitize_cli_display(&out.handle);
+            let safe_pen = sanitize_cli_display(&out.pen_slug);
+            println!(
+                "Cancelled pending restore for '@{safe_handle}' (member_id={}) in pen '{safe_pen}'; '@{safe_handle}' remains retired.",
+                out.original_member_id
+            );
         }
-        MemberCommand::Restore {
-            handle,
-            pen,
-            cancel,
-            yes,
-            offline,
-        } => {
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let hot = open_hot_keychain(&ctx.state_dir)?;
-            let owner =
-                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
-            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-            note_implicit_pen(ctx, &resolved);
+        return Ok(());
+    }
 
-            if cancel {
-                let out = cancel_restore_member(&mut store, &owner, &resolved.pen, &handle)?;
-                if ctx.json {
-                    println!("{}", serde_json::to_string_pretty(&out)?);
-                } else {
-                    let safe_handle = sanitize_cli_display(&out.handle);
-                    let safe_pen = sanitize_cli_display(&out.pen_slug);
-                    println!(
-                        "Cancelled pending restore for '@{safe_handle}' (member_id={}) in pen '{safe_pen}'; '@{safe_handle}' remains retired.",
-                        out.original_member_id
-                    );
-                }
-                return Ok(());
-            }
+    if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+        let gid = rec.group_id;
+        let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
+        reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
+    }
 
-            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
-                let gid = rec.group_id;
-                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
-            }
+    let plan = plan_restore_member(
+        &mut store,
+        &hot,
+        &owner,
+        &resolved.pen,
+        &handle,
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
 
-            let plan = plan_restore_member(
-                &mut store,
-                &hot,
-                &owner,
-                &resolved.pen,
-                &handle,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-
-            let interactive = std::io::stdin().is_terminal() && !ctx.json;
-            if !yes {
-                if !interactive {
-                    bail!(
-                        "restoring retired handle '@{}' requires explicit confirmation; pass --yes non-interactively",
-                        sanitize_cli_display(&plan.handle)
-                    );
-                }
-                let mut io = StdApproveIo;
-                let safe_handle = sanitize_cli_display(&plan.handle);
-                let safe_pen = sanitize_cli_display(&plan.pen_slug);
-                let existing_note = plan
-                    .existing_pending_expires_at_unix
-                    .map(|ts| {
-                        format!(
-                            "\n  Existing pending restore expires: {} (will refresh 7-day window)",
-                            super::style::format_unix_brief(ts)
-                        )
-                    })
-                    .unwrap_or_default();
-                io.write_prompt(&format!(
-                    "Authorize restore of retired member handle '@{safe_handle}' in pen '{safe_pen}':\n  Original member_id: {}\n  Restore window: 7 days{existing_note}\n\nWARNING: Approving a knock as '@{safe_handle}' within 7 days will restore their original identity (member_id {}) and inherit all app accounts keyed to '@{safe_handle}'.\n'@{safe_handle}' remains in retired_handles until you explicitly confirm '{safe_handle}' during `hogman approve`.\n\nType RESTORE to confirm [anything else cancels]: ",
-                    plan.original_member_id, plan.original_member_id
-                ))?;
-                let Some(line) = io.read_line()? else {
-                    io.write_output("Canceled.\n")?;
-                    return Ok(());
-                };
-                if line.trim() != "RESTORE" {
-                    io.write_output("Canceled.\n")?;
-                    return Ok(());
-                }
-            }
-
-            let out = restore_member(
-                &mut store,
-                &hot,
-                &owner,
-                &resolved.pen,
-                &handle,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-                ctx.allow_insecure_http,
-                ctx.json,
-                &mut store,
-                &owner,
-                out.group_id,
-                offline,
-            )
-            .await;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                let safe_handle = sanitize_cli_display(&out.handle);
-                let safe_pen = sanitize_cli_display(&out.pen_slug);
-                let expires_str = super::style::format_unix_brief(out.expires_at_unix);
-                println!(
-                    "Authorized 7-day pending restore for '@{safe_handle}' (member_id={}) in pen '{safe_pen}' (expires {expires_str}).",
-                    out.original_member_id
-                );
-                println!(
-                    "'@{safe_handle}' remains in retired_handles until explicitly confirmed during `hogman approve --pen {safe_pen}` (cancel any time with `hogman member restore {safe_handle} --cancel --pen {safe_pen}`)."
-                );
-            }
-            Ok(())
+    let interactive = std::io::stdin().is_terminal() && !ctx.json;
+    if !yes {
+        if !interactive {
+            bail!(
+                "restoring retired handle '@{}' requires explicit confirmation; pass --yes non-interactively",
+                sanitize_cli_display(&plan.handle)
+            );
+        }
+        let mut io = StdApproveIo;
+        let safe_handle = sanitize_cli_display(&plan.handle);
+        let safe_pen = sanitize_cli_display(&plan.pen_slug);
+        let existing_note = plan
+            .existing_pending_expires_at_unix
+            .map(|ts| {
+                format!(
+                    "\n  Existing pending restore expires: {} (will refresh 7-day window)",
+                    super::style::format_unix_brief(ts)
+                )
+            })
+            .unwrap_or_default();
+        io.write_prompt(&format!(
+            "Authorize restore of retired member handle '@{safe_handle}' in pen '{safe_pen}':\n  Original member_id: {}\n  Restore window: 7 days{existing_note}\n\nWARNING: Approving a knock as '@{safe_handle}' within 7 days will restore their original identity (member_id {}) and inherit all app accounts keyed to '@{safe_handle}'.\n'@{safe_handle}' remains in retired_handles until you explicitly confirm '{safe_handle}' during `hogman inbox approve`.\n\nType RESTORE to confirm [anything else cancels]: ",
+            plan.original_member_id, plan.original_member_id
+        ))?;
+        let Some(line) = io.read_line()? else {
+            io.write_output("Canceled.\n")?;
+            return Ok(());
+        };
+        if line.trim() != "RESTORE" {
+            io.write_output("Canceled.\n")?;
+            return Ok(());
         }
     }
+
+    let out = restore_member(
+        &mut store,
+        &hot,
+        &owner,
+        &resolved.pen,
+        &handle,
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
+        ctx.allow_insecure_http,
+        ctx.json,
+        &mut store,
+        &owner,
+        out.group_id,
+        offline,
+    )
+    .await;
+
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        let safe_handle = sanitize_cli_display(&out.handle);
+        let safe_pen = sanitize_cli_display(&out.pen_slug);
+        let expires_str = super::style::format_unix_brief(out.expires_at_unix);
+        println!(
+            "Authorized 7-day pending restore for '@{safe_handle}' (member_id={}) in pen '{safe_pen}' (expires {expires_str}).",
+            out.original_member_id
+        );
+        println!(
+            "'@{safe_handle}' remains in retired_handles until explicitly confirmed during `hogman inbox approve --pen {safe_pen}` (cancel any time with `hogman pen restore {safe_handle} --cancel --pen {safe_pen}`)."
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Result<()> {
     match action {
         PenCommand::List => run_pen_list(ctx),
-        PenCommand::Policy {
-            pen,
-            pen_flag,
-            members_can_host,
-            yes,
-            offline,
-        } => {
-            let explicit = pen.or(pen_flag);
-            let Some(toggle) = members_can_host else {
-                let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-                let resolved =
-                    ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
-                let rec = resolve_pen(&store, &resolved.pen)?;
-                let current = rec.directory.as_ref().is_none_or(|d| d.members_can_host);
-                if ctx.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "group_id": rec.group_id.to_hex(),
-                            "pen_slug": rec.pen_slug,
-                            "members_can_host": current,
-                        }))?
-                    );
-                } else {
-                    println!(
-                        "Pen '{}' policy:\n  members_can_host: {}",
-                        sanitize_cli_display(&rec.pen_slug),
-                        if current { "on" } else { "off" }
-                    );
-                }
-                return Ok(());
-            };
-
-            let target_enabled = toggle.as_bool();
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let hot = open_hot_keychain(&ctx.state_dir)?;
-            let owner =
-                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
-            let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
-            note_implicit_pen(ctx, &resolved);
-            let safe_slug = sanitize_cli_display(&resolved.pen);
-
-            if !target_enabled && !yes {
-                let interactive = std::io::stdin().is_terminal() && !ctx.json;
-                if !interactive {
-                    bail!(
-                        "disabling members_can_host writes a v0.2.15 directory policy field (<= v0.2.14 peers will stop syncing until updated); pass --yes to confirm non-interactively"
-                    );
-                }
-                let mut io = StdApproveIo;
-                io.write_prompt(&format!(
-                    "Disabling member hosting for pen '{safe_slug}' writes a v0.2.15 directory policy field (CBOR key 10=false).\n  - Devices on Hogman <= 0.2.14 will stop syncing until updated via `hogman update`.\n  - Existing member hosts stay active (use `hogman server disable` to demote existing hosts).\n\nType OFF (or '{safe_slug}') to confirm [anything else cancels]: "
-                ))?;
-                let Some(line) = io.read_line()? else {
-                    io.write_output("Canceled.\n")?;
-                    return Ok(());
-                };
-                let typed = line.trim();
-                if typed != "OFF" && typed != resolved.pen {
-                    io.write_output("Canceled.\n")?;
-                    return Ok(());
-                }
-            }
-
-            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
-                let gid = rec.group_id;
-                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
-            }
-
-            let out = set_pen_members_can_host(
-                &mut store,
-                &hot,
-                &owner,
-                &resolved.pen,
-                target_enabled,
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-                ctx.allow_insecure_http,
-                ctx.json,
-                &mut store,
-                &owner,
-                out.group_id,
-                offline,
-            )
-            .await;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                let mode = if out.members_can_host { "on" } else { "off" };
-                println!(
-                    "Updated pen '{}' policy: members_can_host={mode}{offline_note}.",
-                    sanitize_cli_display(&out.pen_slug)
-                );
-                if !out.members_can_host {
-                    if out.existing_non_owner_hosts.is_empty() {
-                        println!(
-                            "  Future non-owner approvals will default to client-only (no existing non-owner hosts)."
-                        );
-                    } else {
-                        println!(
-                            "  Future non-owner approvals will default to client-only. Existing non-owner hosts remain enabled unless disabled via `hogman server disable`:"
-                        );
-                        for h in &out.existing_non_owner_hosts {
-                            println!(
-                                "    - @{}/{}  (hogman server disable {} {} --pen {})",
-                                sanitize_cli_display(&h.handle),
-                                sanitize_cli_display(&h.device_name),
-                                sanitize_cli_display(&h.handle),
-                                sanitize_cli_display(&h.device_name),
-                                sanitize_cli_display(&out.pen_slug),
-                            );
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
         PenCommand::Use { slug, clear } => {
             if clear {
                 if ctx.state_dir.exists() {
@@ -624,175 +493,26 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             }
             Ok(())
         }
-        PenCommand::Relays { pen, pen_flag } => {
-            let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-            let explicit = pen.or(pen_flag);
-            let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
-            let rec = resolve_pen(&store, &resolved.pen)?;
-            let owner_signed: Vec<String> = rec
-                .owner_signed_relay_urls
-                .iter()
-                .map(canonical_relay_url_str)
-                .collect();
-            let active: Vec<String> = rec
-                .allowed_relay_urls
-                .iter()
-                .map(canonical_relay_url_str)
-                .collect();
-            let using_owner_signed = !owner_signed.is_empty();
-
-            if ctx.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "group_id": rec.group_id.to_hex(),
-                        "pen_slug": rec.pen_slug,
-                        "owner_signed_relay_urls": owner_signed,
-                        "active_relay_urls": active,
-                        "using_owner_signed_relays": using_owner_signed,
-                    }))?
-                );
-            } else {
-                let use_color = super::style::stdout_color(ctx.json);
-                let safe_slug = sanitize_cli_display(&rec.pen_slug);
-                if ctx.verbose {
-                    println!(
-                        "Pen '{}' (GroupID: {}):",
-                        super::style::pen_name(&safe_slug, use_color),
-                        rec.group_id.to_hex()
-                    );
-                } else {
-                    println!("Pen '{}':", super::style::pen_name(&safe_slug, use_color));
-                }
-                if owner_signed.is_empty() {
-                    println!("  Owner-signed relays: (none — using unsigned registry relays)");
-                } else {
-                    println!("  Owner-signed relays (authoritative):");
-                    for url in &owner_signed {
-                        println!("    - {url}");
-                    }
-                }
-                if active.is_empty() {
-                    println!("  Active/registry relays: (none)");
-                } else {
-                    println!("  Active/registry relays:");
-                    for url in &active {
-                        println!("    - {url}");
-                    }
-                }
-            }
-            Ok(())
-        }
-        PenCommand::SetRelays {
+        PenCommand::Rename {
+            old,
+            new,
             pen,
-            pen_flag,
-            relays,
-            clear,
             offline,
-        } => {
-            if !clear && relays.is_empty() {
-                bail!(
-                    "pass at least one --relay <https-url> or pass --clear to clear owner-signed relays"
-                );
-            }
-            let validated_display = if clear {
-                Vec::new()
-            } else {
-                collect_directory_relay_urls(&relays)?
-            };
-            let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let hot = open_hot_keychain(&ctx.state_dir)?;
-            let owner =
-                open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))?;
-            let explicit = pen.or(pen_flag);
-            let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
-            note_implicit_pen(ctx, &resolved);
-            let pen = resolved.pen;
-            if let Ok(rec) = resolve_pen(&store, &pen) {
-                let gid = rec.group_id;
-                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
-                reconcile_and_unlock_pen_record(&mut store, &owner, gid, true, &pw_source)?;
-            }
-            if !ctx.json {
-                if clear {
-                    println!(
-                        "Clearing owner-signed relay URL allowlist for pen '{pen}' (signing empty list)."
-                    );
-                } else {
-                    println!("Signing owner-authoritative relay URL allowlist for pen '{pen}':");
-                    for url in &validated_display {
-                        println!("  - {url}");
-                    }
-                }
-            }
-
-            let out = set_pen_relays(
-                &mut store,
-                &hot,
-                &owner,
-                &pen,
-                if clear { &[] } else { &relays },
-                offline,
-                ctx.allow_insecure_http,
-            )
-            .await?;
-            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-                ctx.allow_insecure_http,
-                ctx.json,
-                &mut store,
-                &owner,
-                out.group_id,
-                offline,
-            )
-            .await;
-
-            if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if ctx.verbose {
-                if out.owner_signed_relay_urls.is_empty() {
-                    println!(
-                        "Published cleared owner-signed relay list for pen '{}' (dir_seq={}, {}).",
-                        out.pen_slug,
-                        out.dir_seq,
-                        if out.registry_synced {
-                            "synced to registry"
-                        } else {
-                            "offline"
-                        }
-                    );
-                } else {
-                    println!(
-                        "Published {} owner-signed relay URL(s) for pen '{}' (dir_seq={}, {}).",
-                        out.owner_signed_relay_urls.len(),
-                        out.pen_slug,
-                        out.dir_seq,
-                        if out.registry_synced {
-                            "synced to registry"
-                        } else {
-                            "offline"
-                        }
-                    );
-                }
-            } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
-                let safe_slug = sanitize_cli_display(&out.pen_slug);
-                if out.owner_signed_relay_urls.is_empty() {
-                    println!(
-                        "Cleared owner-signed relay list for pen '{safe_slug}'{offline_note}."
-                    );
-                } else {
-                    println!(
-                        "Published {} owner-signed relay URL(s) for pen '{safe_slug}'{offline_note}.",
-                        out.owner_signed_relay_urls.len(),
-                    );
-                }
-            }
-            Ok(())
-        }
+        } => run_pen_rename(ctx, old, new, pen, offline).await,
+        PenCommand::Restore {
+            handle,
+            pen,
+            cancel,
+            yes,
+            offline,
+        } => run_pen_restore(ctx, handle, pen, cancel, yes, offline).await,
+        PenCommand::Lock { pen, all } => super::key::run_key_lock(ctx, pen, all),
+        PenCommand::Unlock {
+            pen,
+            i_understand_same_uid_risk,
+        } => super::key::run_key_unlock_to_file(ctx, pen, i_understand_same_uid_risk),
+        PenCommand::Passwd { pen, all } => super::key::run_key_passwd(ctx, pen, all),
+        PenCommand::Leave { pen, yes, offline } => run_leave(ctx, pen, yes, offline).await,
         PenCommand::Delete {
             pen,
             confirm,
@@ -836,6 +556,32 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             )
             .await
         }
+        PenCommand::Recover(args) => {
+            let a = *args;
+            let _ = a.revoke_all_others;
+            run_recover(
+                ctx,
+                RecoverCliOptions {
+                    pen: a.pen,
+                    keep_devices: a.keep_devices,
+                    revoke: a.revoke,
+                    keep_all_others: a.keep_all_others,
+                    dry_run: a.dry_run,
+                    yes: a.yes,
+                    authority_log: a.authority_log,
+                    offline: a.offline,
+                    lock: a.lock,
+                    no_lock: a.no_lock,
+                    clear_retired_handles: a.clear_retired_handles,
+                },
+            )
+            .await
+        }
+        PenCommand::Renew {
+            pen,
+            ttl_days,
+            offline,
+        } => super::grant::run_grant_renew(ctx, pen, ttl_days, offline).await,
         PenCommand::Register(args) => run_pen_register(ctx, *args).await,
     }
 }

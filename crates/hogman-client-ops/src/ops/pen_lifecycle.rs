@@ -291,14 +291,14 @@ pub async fn inspect_pen_for_delete(
         fetch_state_readonly(store, &rec, &sk_owner, offline, allow_insecure_http).await?;
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to equivocation; run `hogman recover` first",
+            "pen '{}' is frozen due to equivocation; run `hogman pen recover` first",
             rec.pen_slug
         );
     }
@@ -345,14 +345,14 @@ pub async fn execute_pen_delete(
 
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to equivocation; run `hogman recover` first",
+            "pen '{}' is frozen due to equivocation; run `hogman pen recover` first",
             rec.pen_slug
         );
     }
@@ -494,7 +494,7 @@ pub async fn execute_pen_cancel_delete(
 
     if !state.is_pending_delete() {
         bail!(
-            "pen '{}' is not currently pending deletion; run `hogman sync --pen {}` to update local status",
+            "pen '{}' is not currently pending deletion; run `hogman status --sync --pen {}` to update local status",
             rec.pen_slug,
             rec.pen_slug
         );

@@ -115,7 +115,7 @@ pub(super) fn run_browser_setup(
         );
         if outcome.registered.is_empty() {
             println!(
-                "No supported browser profiles were detected. Open your browser once or run `hogman browser-setup --all`."
+                "No supported browser profiles were detected. Open your browser once and re-run `hogman doctor --fix`."
             );
         } else {
             for entry in &outcome.registered {

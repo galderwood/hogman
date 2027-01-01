@@ -87,7 +87,7 @@ fn ensure_joinable_pen(store: &ClientStore, gid: &GroupId, pen_slug: &str) -> an
 }
 
 /// Plain-English error returned when `--server` is passed against an `AddOwnDevice` door (`#6111`).
-pub const OWN_DEVICE_SERVER_FLAG_ERR: &str = "Own-device doors add a regular device first (omit --server). After approval, run 'hogman server enable <handle> <device>' to enable hosting.";
+pub const OWN_DEVICE_SERVER_FLAG_ERR: &str = "Own-device doors do not accept --server (desktop devices receive hosting automatically when approved; omit --server).";
 
 /// Plain-English error returned when `--handle` is explicitly passed against an `AddOwnDevice` door (`#6111`).
 pub const OWN_DEVICE_HANDLE_FLAG_ERR: &str =

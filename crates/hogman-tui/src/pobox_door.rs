@@ -211,7 +211,7 @@ impl PoboxDoorController {
             self.pending_events.push_back(DoorEvent::Log(
                 LogLevel::Info,
                 format!(
-                    "Stopped live polling for pen '{prev_slug}' (its door {} stays open on the registry until expiry; switch to '{prev_slug}' and press c or run `hogman close --pen {prev_slug}` to close it).",
+                    "Stopped live polling for pen '{prev_slug}' (its door {} stays open on the registry until expiry; switch to '{prev_slug}' and press c or run `hogman open --close --pen {prev_slug}` to close it).",
                     prev.door_id_hex,
                 ),
             ));
@@ -668,7 +668,7 @@ impl DoorController for PoboxDoorController {
             let sess = self.stop_active_poller()?;
             let slug = sanitize_single_line(&sess.pen_slug);
             Some(Ok(format!(
-                "PO Box door for '{slug}' remains open until expiry (close with `hogman close --pen {slug}` or review requests with `hogman approve --pen {slug}`).",
+                "PO Box door for '{slug}' remains open until expiry (close with `hogman open --close --pen {slug}` or review requests with `hogman inbox approve --pen {slug}`).",
             )))
         })
     }

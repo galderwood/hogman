@@ -222,11 +222,11 @@ fn append_local_device_revoked_warning(
             .to_owned(),
     );
     lines.push(format!(
-        "    3. Back on this recovering machine: `hogman approve --pen {safe_slug}`"
+        "    3. Back on this recovering machine: `hogman inbox approve --pen {safe_slug}`"
     ));
     lines.push(style::wrap_indented(
         &format!(
-            "(Optional, to move ownership onto the newly enrolled active device): run `hogman recover --pen {safe_slug}` (with `--keep-device <pubkey>` for any other known-good devices) from that newly enrolled device using your 24-word recovery phrase, then retire this quarantined state directory."
+            "(Optional, to move ownership onto the newly enrolled active device): run `hogman pen recover --pen {safe_slug}` (with `--keep-device <pubkey>` for any other known-good devices) from that newly enrolled device using your 24-word recovery phrase, then retire this quarantined state directory."
         ),
         style::WRAP_WIDTH,
         "    4. ",
@@ -354,7 +354,7 @@ pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> Str
 
     lines.push(String::new());
     lines.push(style::wrap_indented(
-        "Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair:\n`hogman open` -> `hogman knock` -> `hogman approve`",
+        "Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair:\n`hogman open` -> `hogman knock` -> `hogman inbox approve`",
         style::WRAP_WIDTH,
         "Note: ",
         "      ",
@@ -459,7 +459,7 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
 
     lines.push(String::new());
     lines.push(style::wrap_indented(
-        "Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair:\n`hogman open` -> `hogman knock` -> `hogman approve`",
+        "Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair:\n`hogman open` -> `hogman knock` -> `hogman inbox approve`",
         style::WRAP_WIDTH,
         "Note: ",
         "      ",
@@ -525,7 +525,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
     }
     if ctx.password_file.as_deref() == Some(Path::new("-")) {
         bail!(
-            "cannot use --password-file - with 'hogman recover' because stdin is used for the 24-word recovery phrase; pass a 0600 file path instead"
+            "cannot use --password-file - with 'hogman pen recover' because stdin is used for the 24-word recovery phrase; pass a 0600 file path instead"
         );
     }
     let mut store = ClientStore::open(ctx.state_dir.clone())?;

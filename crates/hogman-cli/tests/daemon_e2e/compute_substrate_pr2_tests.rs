@@ -753,7 +753,14 @@ async fn pr2_e2e_dial_sock_pooled_streams_http_identity_banner_anti_oracle_and_p
     for d in [&host_dir, &cli_dir, &other_dir] {
         let _ = run_hogman_json(
             d,
-            &["--allow-insecure-http", "--json", "sync", "--pen", "devlab"],
+            &[
+                "--allow-insecure-http",
+                "--json",
+                "status",
+                "--sync",
+                "--pen",
+                "devlab",
+            ],
         )
         .await;
     }
@@ -1145,7 +1152,14 @@ async fn pr2_e2e_mid_stream_and_mid_connect_revocation_teardown_and_is_host_even
     for d in [&owner_dir, &worker_dir, &worker2_dir, &router_dir] {
         let _ = run_hogman_json(
             d,
-            &["--allow-insecure-http", "--json", "sync", "--pen", "gpulab"],
+            &[
+                "--allow-insecure-http",
+                "--json",
+                "status",
+                "--sync",
+                "--pen",
+                "gpulab",
+            ],
         )
         .await;
     }
@@ -1237,21 +1251,8 @@ async fn pr2_e2e_mid_stream_and_mid_connect_revocation_teardown_and_is_host_even
     reader.read_exact(&mut alive_buf).await.unwrap();
     assert_eq!(&alive_buf, b"alive");
 
-    // 2. Owner demotes worker1 (`hogman server disable`, ZERO published shares, unchanged dir_seq).
-    let (ok, stdout, stderr) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "server",
-            "disable",
-            "gpu",
-            "node1",
-            "--pen",
-            "gpulab",
-        ],
-    )
-    .await;
-    assert!(ok, "server disable failed:\n{stdout}\n{stderr}");
+    // 2. Owner demotes worker1 (`ops::server_disable`, ZERO published shares, unchanged dir_seq).
+    let _ = common::server_toggle_for_e2e(&owner_dir, "gpulab", false, "gpu", Some("node1")).await;
 
     // Trigger sync on router so routes + PenEventSnapshot update.
     router_daemon.trigger_sync("gpulab").await.unwrap();
@@ -1315,20 +1316,7 @@ async fn pr2_e2e_mid_stream_and_mid_connect_revocation_teardown_and_is_host_even
     });
 
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let (ok2, out2, err2) = run_hogman(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "server",
-            "disable",
-            "gpu",
-            "node2",
-            "--pen",
-            "gpulab",
-        ],
-    )
-    .await;
-    assert!(ok2, "server disable worker2 failed:\n{out2}\n{err2}");
+    let _ = common::server_toggle_for_e2e(&owner_dir, "gpulab", false, "gpu", Some("node2")).await;
     router_daemon.trigger_sync("gpulab").await.unwrap();
 
     let mid_connect_resp = tokio::time::timeout(Duration::from_secs(3), dial_task)

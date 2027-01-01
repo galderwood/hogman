@@ -1,26 +1,14 @@
-//! CLI handlers for `hogman apply` and `hogman export`.
+//! CLI handler for `hogman apply`.
 
 #![forbid(unsafe_code)]
 
 use anyhow::bail;
-use serde::Serialize;
 
-use crate::manifest::{
-    ApplyOptions, ExportOptions, StdApplyPromptIo, apply_manifest_with_io, export_manifest,
-};
+use crate::manifest::{ApplyOptions, StdApplyPromptIo, apply_manifest_with_io};
 use crate::state::open_hot_keychain;
 
 use super::CliContext;
-use super::args::{ApplyArgs, ExportArgs};
-
-#[derive(Debug, Serialize)]
-struct ExportJsonOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    out_file: Option<String>,
-    pens: Vec<String>,
-    toml: String,
-    warnings: Vec<String>,
-}
+use super::args::ApplyArgs;
 
 pub(super) async fn run_apply(ctx: &CliContext, args: ApplyArgs) -> anyhow::Result<()> {
     let keychain = open_hot_keychain(&ctx.state_dir)?;
@@ -122,33 +110,6 @@ pub(super) async fn run_apply(ctx: &CliContext, args: ApplyArgs) -> anyhow::Resu
                 .map(|o| format!("{}: {}", o.pen_slug, o.message)),
         );
         bail!("apply failed for {}", failed.join("; "));
-    }
-    Ok(())
-}
-
-pub(super) fn run_export(ctx: &CliContext, args: ExportArgs) -> anyhow::Result<()> {
-    let opts = ExportOptions {
-        pen: args.pen,
-        out_file: args.out,
-    };
-    let report = export_manifest(&ctx.state_dir, &opts)?;
-
-    for warning in &report.warnings {
-        eprintln!("{warning}");
-    }
-
-    if ctx.json {
-        let json_out = ExportJsonOutput {
-            out_file: report.out_file.as_ref().map(|p| p.display().to_string()),
-            pens: report.manifest.pens.keys().cloned().collect(),
-            toml: report.toml,
-            warnings: report.warnings,
-        };
-        println!("{}", serde_json::to_string_pretty(&json_out)?);
-    } else if let Some(ref out_path) = report.out_file {
-        eprintln!("Exported hogman.toml to {}", out_path.display());
-    } else {
-        print!("{}", report.toml);
     }
     Ok(())
 }

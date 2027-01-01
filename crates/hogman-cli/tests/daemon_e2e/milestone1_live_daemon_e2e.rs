@@ -917,7 +917,8 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],

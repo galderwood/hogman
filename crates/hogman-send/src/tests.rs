@@ -1025,6 +1025,34 @@ fn signaling_json_round_trip_redacted_debug_and_agent_result_wipe_tombstone() {
     // Malformed JSON blob must also be auto-wiped!
     store_env(pen.alice_sk.public_key(), [0xA5u8; 16], b"{not-valid-json");
 
+    // 0. Read-only inspection (`load_pending_offers_readonly`) MUST filter down to the exact same
+    //    single live offer while leaving EVERY blob untouched and writing ZERO replay tombstones!
+    let replay_path = state_dir
+        .join("pobox")
+        .join(pen.gid.to_hex())
+        .join("replay.json");
+    let replay_before = std::fs::read(&replay_path).ok();
+    let metas_before = env_store
+        .list_filtered(Some(EnvelopeLane::Direct), Some(SEND_SIGNALING_APP), None, None)
+        .unwrap();
+    let readonly = load_pending_offers_readonly(&state_dir, Some(&pen.gid), now).unwrap();
+    assert_eq!(readonly.len(), 1, "readonly view must show only live uncancelled offer");
+    assert_eq!(readonly[0].offer.transfer_id, offer.transfer_id);
+    assert_eq!(readonly[0].msg_id, live_msg_id);
+    let metas_after_ro = env_store
+        .list_filtered(Some(EnvelopeLane::Direct), Some(SEND_SIGNALING_APP), None, None)
+        .unwrap();
+    assert_eq!(
+        metas_after_ro.len(),
+        metas_before.len(),
+        "load_pending_offers_readonly must NEVER delete expired, cancelled, or malformed blobs"
+    );
+    assert_eq!(
+        std::fs::read(&replay_path).ok(),
+        replay_before,
+        "load_pending_offers_readonly must NEVER modify replay.json or write tombstones"
+    );
+
     let pending = load_and_prune_pending_offers(&state_dir, Some(&pen.gid), now).unwrap();
     assert_eq!(pending.len(), 1, "only live uncancelled offer should survive");
     assert_eq!(pending[0].offer.transfer_id, offer.transfer_id);
@@ -1045,10 +1073,6 @@ fn signaling_json_round_trip_redacted_debug_and_agent_result_wipe_tombstone() {
     let pending_after_wipe = load_and_prune_pending_offers(&state_dir, Some(&pen.gid), now).unwrap();
     assert!(pending_after_wipe.is_empty());
 
-    let replay_path = state_dir
-        .join("pobox")
-        .join(pen.gid.to_hex())
-        .join("replay.json");
     let mut replay = PoboxReplayCache::load_from_path(&replay_path).unwrap();
     assert!(
         !replay

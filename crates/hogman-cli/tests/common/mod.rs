@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use hogman_cli::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, load_or_init_master_seed, load_owner_secret_key,
-    load_verified_pen_gmk, store_device_hybrid_kem,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, ServerTargetResolution, load_or_init_master_seed,
+    load_owner_secret_key, load_verified_pen_gmk, prepare_server_target_candidates, server_disable,
+    server_enable, store_device_hybrid_kem,
 };
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
@@ -760,4 +761,52 @@ pub async fn enroll_direct_for_e2e(
     mem_store.upsert_pen(mem_rec).expect("upsert member pen");
 
     (mem_pk, grant_id_opt)
+}
+
+/// Direct `hogman-client-ops` helper replacing the removed `hogman server enable|disable` CLI
+/// subcommand in e2e tests (`D-133` Option A). Preserves exact Layer-0 `SetDeviceHost`, cert-grant
+/// issuance/revocation, and local `streams.json` cleanup (`RT-7`).
+#[allow(dead_code)]
+pub async fn server_toggle_for_e2e(
+    owner_dir: &Path,
+    pen: &str,
+    enable: bool,
+    handle_or_pk: &str,
+    device_opt: Option<&str>,
+) -> serde_json::Value {
+    let mut store = ClientStore::open(owner_dir.to_path_buf()).expect("open owner store");
+    let hot = open_hot_keychain(owner_dir).expect("open owner hot keychain");
+    let owner = open_owner_vault(owner_dir).expect("open owner vault");
+    let resolved = prepare_server_target_candidates(
+        &mut store,
+        &hot,
+        &owner,
+        pen,
+        handle_or_pk,
+        device_opt,
+        true,
+    )
+    .await
+    .expect("resolve server target candidate");
+    let target_pk = match resolved {
+        ServerTargetResolution::Single(cand) => cand.device_pubkey,
+        ServerTargetResolution::Multiple { candidates, .. } => {
+            panic!(
+                "ambiguous server target '{handle_or_pk}' ({:?}) in e2e helper: {} candidates",
+                device_opt,
+                candidates.len()
+            );
+        }
+    };
+    if enable {
+        let out = server_enable(&mut store, &hot, &owner, pen, target_pk, true)
+            .await
+            .expect("server_enable");
+        serde_json::to_value(out).expect("serialize ServerEnableOutcome")
+    } else {
+        let out = server_disable(&mut store, &hot, &owner, pen, target_pk, true)
+            .await
+            .expect("server_disable");
+        serde_json::to_value(out).expect("serialize ServerDisableOutcome")
+    }
 }

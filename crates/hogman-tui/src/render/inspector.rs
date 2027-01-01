@@ -688,7 +688,7 @@ fn append_device_inspector_lines(
     if !pen.local_is_owner {
         actions.push(Span::styled("owner-only: kick", theme.dim()));
     } else if dev.is_this_device {
-        actions.push(Span::styled("kick blocked (use hogman recover)", theme.dim()));
+        actions.push(Span::styled("kick blocked (use hogman pen recover)", theme.dim()));
     } else {
         actions.push(Span::styled("[x]", theme.bright()));
         actions.push(Span::styled(" kick/revoke", theme.dim()));

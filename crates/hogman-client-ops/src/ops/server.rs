@@ -126,14 +126,14 @@ pub async fn prepare_server_target_candidates(
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -305,14 +305,14 @@ pub async fn server_enable(
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );
@@ -479,14 +479,14 @@ pub async fn server_disable(
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
             rec.pen_slug,
             rec.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman pen recover --pen {}`)",
             rec.pen_slug,
             rec.pen_slug
         );

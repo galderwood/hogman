@@ -643,7 +643,7 @@ pub async fn apply_manifest_with_io_and_service_runtime(
             let rec = crate::ops::resolve_pen(store, pen_slug)?.clone();
             if rec.is_quarantined() {
                 bail!(
-                    "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
+                    "pen '{}' is quarantined; run `hogman pen recover --pen {}` to recover ownership first",
                     rec.pen_slug,
                     rec.pen_slug
                 );
@@ -1545,7 +1545,7 @@ async fn run_phase3_rollback(
                                 pen_slug: pen_slug.clone(),
                                 status: ApplyPenStatus::Failed,
                                 message: format!(
-                                    "CRITICAL: registry is ahead of local disk for pen '{pen_slug}' ({cause}; published seq {seq_next}, rollback PUT at seq {rollback_seq} failed: {rb_err}). Re-run `hogman apply` or `hogman unshare` to reconcile."
+                                    "CRITICAL: registry is ahead of local disk for pen '{pen_slug}' ({cause}; published seq {seq_next}, rollback PUT at seq {rollback_seq} failed: {rb_err}). Re-run `hogman apply` or `hogman share remove` to reconcile."
                                 ),
                                 published_seq: Some(seq_next),
                                 registry_ahead: true,
@@ -1558,7 +1558,7 @@ async fn run_phase3_rollback(
                         pen_slug: pen_slug.clone(),
                         status: ApplyPenStatus::Failed,
                         message: format!(
-                            "CRITICAL: registry is ahead of local disk for pen '{pen_slug}' ({cause}; published seq {seq_next}, failed signing rollback at seq {rollback_seq}: {sign_err}). Re-run `hogman apply` or `hogman unshare` to reconcile."
+                            "CRITICAL: registry is ahead of local disk for pen '{pen_slug}' ({cause}; published seq {seq_next}, failed signing rollback at seq {rollback_seq}: {sign_err}). Re-run `hogman apply` or `hogman share remove` to reconcile."
                         ),
                         published_seq: Some(seq_next),
                         registry_ahead: true,

@@ -265,7 +265,7 @@ impl RetiredHandleInspection {
                 "Retired handle '@{norm_handle}': 7-day restore window expired (approval will fail closed)."
             )),
             Self::Stale | Self::MissingRestore => Some(format!(
-                "Retired handle '@{norm_handle}': cannot reuse without `hogman member restore {norm_handle}` (approval will fail closed)."
+                "Retired handle '@{norm_handle}': cannot reuse without `hogman pen restore {norm_handle}` (approval will fail closed)."
             )),
         }
     }
@@ -274,10 +274,10 @@ impl RetiredHandleInspection {
         match self {
             Self::NotRetired | Self::ActiveRestore { .. } => None,
             Self::Expired => Some(format!(
-                "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and its 7-day `hogman member restore` window expired; refusing to approve. Run `hogman member restore {norm_handle} --pen {pen_slug}` again if you still intend to restore the returning member, or have them choose a different handle."
+                "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and its 7-day `hogman pen restore` window expired; refusing to approve. Run `hogman pen restore {norm_handle} --pen {pen_slug}` again if you still intend to restore the returning member, or have them choose a different handle."
             )),
             Self::Stale | Self::MissingRestore => Some(format!(
-                "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {norm_handle} --pen {pen_slug}` to deliberately restore the returning member."
+                "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman pen restore {norm_handle} --pen {pen_slug}` to deliberately restore the returning member."
             )),
         }
     }

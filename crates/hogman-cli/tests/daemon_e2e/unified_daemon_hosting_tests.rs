@@ -119,7 +119,14 @@ async fn init_pen(
 
 async fn sync_pen(state_dir: &Path, pen: &str) {
     let _ = cli(state_dir)
-        .run_json(&["--allow-insecure-http", "--json", "sync", "--pen", pen])
+        .run_json(&[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            pen,
+        ])
         .await;
 }
 
@@ -159,17 +166,7 @@ async fn listen_game(state_dir: &Path, pen: &str, slug: &str, port: u16) {
 }
 
 async fn server_toggle(state_dir: &Path, pen: &str, action: &str, handle: &str, device: &str) {
-    let _ = cli(state_dir)
-        .run_json(&[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            action,
-            handle,
-            device,
-            "--pen",
-            pen,
-        ])
+    let _ = common::server_toggle_for_e2e(state_dir, pen, action == "enable", handle, Some(device))
         .await;
 }
 
@@ -774,13 +771,14 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
     assert_eq!(st_self, StatusCode::OK);
     assert_eq!(body_self, "from-alice-host");
 
-    // 3. Removing all shares via `hogman unshare` stops embedded hosting and resets alpns=[]
+    // 3. Removing all shares via `hogman share remove` stops embedded hosting and resets alpns=[]
     //    while keeping outbound BlindConnectProxy alive!
     let _ = cli(&host_dir)
         .run_json(&[
             "--allow-insecure-http",
             "--json",
-            "unshare",
+            "share",
+            "remove",
             "localshare",
             "--pen",
             "optpen",

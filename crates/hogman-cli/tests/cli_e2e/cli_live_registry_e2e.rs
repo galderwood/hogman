@@ -180,7 +180,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],
@@ -218,7 +219,14 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     );
     let sync_bob_by_slug = run_hogman_json(
         &bob_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "myfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            "myfarm",
+        ],
         None,
     )
     .await;
@@ -242,7 +250,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],
@@ -380,7 +389,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],
@@ -448,7 +458,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],
@@ -491,7 +502,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],
@@ -512,7 +524,14 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
 
     let sync_owner_2 = run_hogman_json(
         &owner_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "myfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            "myfarm",
+        ],
         None,
     )
     .await;
@@ -737,7 +756,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &gid_hex,
         ],
@@ -760,20 +780,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let charlie_pk_hex = charlie_pk_obj.to_hex();
 
     // Enable hosting on Bob (seq=4 SetDeviceHost + seq=5 IssueCertGrant), then kick Bob (seq=6, RevokeDevice(Bob)).
-    let _ = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "server",
-            "enable",
-            "bob",
-            "--pen",
-            "rbpen",
-        ],
-        None,
-    )
-    .await;
+    let _ = common::server_toggle_for_e2e(&owner_dir, "rbpen", true, "bob", None).await;
     let kick_bob = run_hogman_json(
         &owner_dir,
         &[
@@ -798,7 +805,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &gid_hex,
         ],
@@ -888,7 +896,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &gid_hex,
             "--registry",
@@ -932,7 +941,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &gid_hex,
             "--registry",
@@ -953,7 +963,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &gid_hex,
             "--registry",
@@ -1143,7 +1154,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &gid_hex,
         ],
@@ -1174,7 +1186,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &gid_hex,
             "--registry",
@@ -1257,7 +1270,8 @@ async fn cli_live_registry_directory_shares_and_rollback_pin() {
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],
@@ -1347,7 +1361,8 @@ async fn cli_live_registry_directory_shares_and_rollback_pin() {
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--group-id",
             &group_id_hex,
         ],
@@ -1420,7 +1435,14 @@ async fn cli_live_registry_directory_shares_and_rollback_pin() {
 
     let sync_charlie_2 = run_hogman_json(
         &charlie_dir,
-        &["--allow-insecure-http", "--json", "sync", "--pen", "myfarm"],
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "status",
+            "--sync",
+            "--pen",
+            "myfarm",
+        ],
         None,
     )
     .await;
@@ -1517,7 +1539,8 @@ async fn cli_live_registry_directory_shares_and_rollback_pin() {
         &[
             "--allow-insecure-http",
             "--json",
-            "sync",
+            "status",
+            "--sync",
             "--pen",
             "myfarm",
             "--registry",

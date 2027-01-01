@@ -1,4 +1,4 @@
-//! ACME `CertGrant` (`grant renew` and hidden `issue-grant`) CLI handlers.
+//! ACME `CertGrant` (`pen renew` and hidden `issue-grant`) CLI handlers.
 
 use std::sync::Arc;
 
@@ -17,24 +17,12 @@ use crate::state::{
 };
 
 use super::CliContext;
-use super::args::GrantCommand;
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
 
-/// Executes `hogman grant <subcommand>`.
-pub(super) async fn run_grant(ctx: &CliContext, action: GrantCommand) -> anyhow::Result<()> {
-    match action {
-        GrantCommand::Renew {
-            pen,
-            ttl_days,
-            offline,
-        } => run_grant_renew(ctx, pen, ttl_days, offline).await,
-    }
-}
-
-/// Executes `hogman grant renew [--pen <pen>] [--ttl-days <1..=90>]`.
-async fn run_grant_renew(
+/// Executes `hogman pen renew [--pen <pen>] [--ttl-days <1..=90>]`.
+pub(super) async fn run_grant_renew(
     ctx: &CliContext,
     pen: Option<String>,
     ttl_days: u64,
@@ -318,7 +306,7 @@ pub(crate) async fn maybe_renew_expiring_cert_grants_opportunistically_at(
         {
             let safe_slug = sanitize_cli_display(&rec.pen_slug);
             eprintln!(
-                "Note: {} host CertGrant(s) in pen '{safe_slug}' expire within 14d; run 'hogman grant renew --pen {safe_slug}' to renew.",
+                "Note: {} host CertGrant(s) in pen '{safe_slug}' expire within 14d; run 'hogman pen renew --pen {safe_slug}' to renew.",
                 due.len()
             );
         }

@@ -147,12 +147,12 @@ pub fn check_pen_record_mutable(rec: &PenClientRecord) -> Result<(), String> {
     }
     if rec.is_quarantined() {
         return Err(format!(
-            "Pen '{slug}' is quarantined — recover with `hogman recover --pen {slug}` before mutating."
+            "Pen '{slug}' is quarantined — recover with `hogman pen recover --pen {slug}` before mutating."
         ));
     }
     if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
         return Err(format!(
-            "Pen '{slug}' is frozen — recover with `hogman recover --pen {slug}` before mutating."
+            "Pen '{slug}' is frozen — recover with `hogman pen recover --pen {slug}` before mutating."
         ));
     }
     if rec.head_seq == 0 {
@@ -172,7 +172,7 @@ pub fn check_authority_state_mutable(pen_slug: &str, state: &AuthorityState) -> 
     }
     if state.is_frozen() {
         return Err(format!(
-            "Pen '{pen_slug}' is frozen — recover with `hogman recover --pen {pen_slug}` before mutating."
+            "Pen '{pen_slug}' is frozen — recover with `hogman pen recover --pen {pen_slug}` before mutating."
         ));
     }
     Ok(())
@@ -194,7 +194,7 @@ async fn kick_pen_devices_impl(
     let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     if expected_pks.contains(&rec.device_pubkey) {
-        bail!("Cannot kick this active owner device — use hogman recover");
+        bail!("Cannot kick this active owner device — use hogman pen recover");
     }
     match checked_handle {
         Some(handle) => {

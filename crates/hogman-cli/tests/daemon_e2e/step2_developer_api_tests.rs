@@ -311,7 +311,7 @@ async fn enroll_member_device(
     // Sync member once so Bob holds GMK, verified authority log, and directory.
     let (ok, stdout, stderr) = run_hogman(
         member_dir,
-        &["--allow-insecure-http", "sync", "--pen", pen_slug],
+        &["--allow-insecure-http", "status", "--sync", "--pen", pen_slug],
     )
     .await;
     assert!(ok, "member sync failed:\n{stdout}\n{stderr}");
@@ -1236,14 +1236,15 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
         &alice_dir,
         &[
             "--allow-insecure-http",
-            "shout",
+            "msg",
+            "--all",
             "--pen",
             "bot-pen",
             "offline-shout",
         ],
     )
     .await;
-    assert!(sh_ok, "hogman shout failed:\n{sh_out}\n{sh_err}");
+    assert!(sh_ok, "hogman msg --all failed:\n{sh_out}\n{sh_err}");
 
     // 2. Start Bob's daemon (Notice: NO developer_api.json -> api.sock is OFF! Only ipc.sock is on.)
     let mut bob_cfg = DaemonConfig::new(bob_dir.clone());
@@ -1974,7 +1975,13 @@ async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
 
     let (sync_ok, sync_out, sync_err) = run_hogman(
         &alice_dir,
-        &["--allow-insecure-http", "sync", "--pen", "ergo-pen"],
+        &[
+            "--allow-insecure-http",
+            "status",
+            "--sync",
+            "--pen",
+            "ergo-pen",
+        ],
     )
     .await;
     assert!(sync_ok, "alice sync failed:\n{sync_out}\n{sync_err}");
@@ -2469,7 +2476,14 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
     for d in [&host_dir, &client_dir] {
         let _ = run_hogman_json(
             d,
-            &["--allow-insecure-http", "--json", "sync", "--pen", "apilab"],
+            &[
+                "--allow-insecure-http",
+                "--json",
+                "status",
+                "--sync",
+                "--pen",
+                "apilab",
+            ],
         )
         .await;
     }

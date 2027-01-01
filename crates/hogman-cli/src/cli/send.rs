@@ -148,7 +148,7 @@ pub fn resolve_send_target_peer(
 
     let Some(dir) = directory else {
         bail!(
-            "no decrypted pen directory available to resolve '{}'; run `hogman sync` or pass a 64-hex peer_id",
+            "no decrypted pen directory available to resolve '{}'; run `hogman status --sync` or pass a 64-hex peer_id",
             sanitize_cli_display(trimmed)
         );
     };
@@ -323,7 +323,7 @@ async fn run_send_impl(
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no verified local authority log found for pen '{}'; run `hogman sync`",
+                "no verified local authority log found for pen '{}'; run `hogman status --sync`",
                 sanitize_cli_display(&rec.pen_slug)
             )
         })?;
@@ -378,7 +378,7 @@ async fn run_send_impl(
                         format_bytes_human(total_bytes),
                     );
                     eprintln!(
-                        "Waiting for {peer_short} to accept (timeout {timeout_secs}s)...\nThey can run `hogman receive` to accept.",
+                        "Waiting for {peer_short} to accept (timeout {timeout_secs}s)...\nThey can run `hogman inbox receive` to accept.",
                     );
                 }
                 TransferProgressEvent::OfferAccepted { .. } => {
@@ -662,7 +662,7 @@ async fn run_receive_interactive(
     // Strict interactive TTY gate: ZERO silent auto-writes, ZERO `--yes` flag!
     if !prompt_io.is_tty() {
         bail!(
-            "`hogman receive` requires an interactive TTY to confirm incoming transfers before writing to disk"
+            "`hogman inbox receive` requires an interactive TTY to confirm incoming transfers before writing to disk"
         );
     }
 
@@ -947,7 +947,7 @@ fn format_offer_record_sender_label(o: &PendingOfferRecord) -> String {
 pub const SEND_LONG_ABOUT: &str = "Send a file or folder directly peer-to-peer to another active device in your pen over QUIC (zero cloud storage, zero relay bulk bandwidth).\n\nPrivacy note: Direct paths reveal each side's public IP and UDP port. `hogman send` requires a direct peer-to-peer UDP path and never falls back to a relay.";
 
 /// Help footer for `hogman receive`.
-pub const RECEIVE_LONG_ABOUT: &str = "Receive direct peer-to-peer files or folders from active devices in your pen.\n\nUses a pull-only model: your device keeps zero open inbound listeners and dials the sender's one-time direct stream only after you confirm.\n\nPrivacy note: Direct paths reveal each side's public IP and UDP port. `hogman receive` requires a direct peer-to-peer UDP path and never falls back to a relay.";
+pub const RECEIVE_LONG_ABOUT: &str = "Receive direct peer-to-peer files or folders from active devices in your pen.\n\nUses a pull-only model: your device keeps zero open inbound listeners and dials the sender's one-time direct stream only after you confirm.\n\nPrivacy note: Direct paths reveal each side's public IP and UDP port. `hogman inbox receive` requires a direct peer-to-peer UDP path and never falls back to a relay.";
 
 #[allow(dead_code)]
 const _ASSERT_PRIVACY_NOTE_USED: &str = SEND_DIRECT_IP_PRIVACY_NOTE;

@@ -148,7 +148,7 @@ impl OwnerVaultInspection {
                     || self.staged_kem.as_ref().is_some_and(|s| !s.sealed)));
         if rec_owner_vault_sealed && has_plaintext_without_sealed {
             return Err(CliError::Config(format!(
-                "owner vault anti-downgrade check failed for pen '{}': pen is marked password-sealed in local state, but only unencrypted plaintext owner key files exist on disk. Investigate local tampering, restore your sealed vault, or run 'hogman recover --pen {}' with your 24-word recovery phrase.",
+                "owner vault anti-downgrade check failed for pen '{}': pen is marked password-sealed in local state, but only unencrypted plaintext owner key files exist on disk. Investigate local tampering, restore your sealed vault, or run 'hogman pen recover --pen {}' with your 24-word recovery phrase.",
                 sanitize_err_display(pen_slug),
                 sanitize_err_display(pen_slug),
             )));

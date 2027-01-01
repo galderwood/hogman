@@ -166,7 +166,7 @@ pub enum DagError {
     #[error("recovery operation failed: {0}")]
     InvalidRecovery(String),
 
-    #[error("pen is pending deletion (seq {delete_seq}); run `hogman pen cancel-delete` to restore it or `hogman recover` to recover ownership")]
+    #[error("pen is pending deletion (seq {delete_seq}); run `hogman pen cancel-delete` to restore it or `hogman pen recover` to recover ownership")]
     PenPendingDelete { delete_seq: u64 },
 }
 

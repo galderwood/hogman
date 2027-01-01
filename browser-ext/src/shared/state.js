@@ -66,10 +66,8 @@ export function computeBadge(state) {
   if (state.activeExitStatus === "active") {
     return { text: "EXIT", color: BADGE_COLORS.exit };
   }
-  const entries = Array.isArray(state.entries) ? state.entries : [];
-  const activeCount = entries.filter((e) => e.routeStatus === "active").length;
   return {
-    text: activeCount > 0 ? String(activeCount) : "",
+    text: "",
     color: BADGE_COLORS.active,
   };
 }

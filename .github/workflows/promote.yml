@@ -238,7 +238,7 @@ jobs:
               hs = r.get("head_sha")
               if ev == "push" and hb == tag and hs == tag_commit:
                   matched.append(r["id"])
-              elif ev == "workflow_dispatch" and hb == "main":
+              elif ev == "workflow_dispatch" and hb == "main" and hs == tag_commit:
                   matched.append(r["id"])
           for rid in matched:
               print(rid)
@@ -1291,7 +1291,10 @@ jobs:
           if r.get("target_commitish") != commit:
               sys.exit(f"promote: post-publish target_commitish {r.get('target_commitish')!r} != {commit!r}")
           if r.get("immutable") is not True:
-              sys.exit(f"promote: expected immutable=true after publishing {tag}, got {r.get('immutable')!r}")
+              sys.exit(
+                  f"promote: {tag} was PUBLISHED as latest but is NOT immutable (immutable={r.get('immutable')!r}) — "
+                  "enable GitHub Immutable Releases in repo Settings before the next tag; do NOT re-run promote on this tag"
+              )
           assets = r.get("assets") or []
           got = {}
           for a in assets:

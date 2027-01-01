@@ -797,7 +797,10 @@ jobs:
           if r.get("tag_name") != tag or r.get("draft") is not False or r.get("prerelease") is not True:
               sys.exit(f"release: expected published prerelease, got tag={r.get('tag_name')} draft={r.get('draft')} prerelease={r.get('prerelease')}")
           if r.get("immutable") is not True:
-              sys.exit(f"release: expected immutable=true on published prerelease {tag}, got {r.get('immutable')!r}")
+              sys.exit(
+                  f"release: prerelease {tag} was PUBLISHED but is NOT immutable (immutable={r.get('immutable')!r}) — "
+                  "enable GitHub Immutable Releases in repo Settings before the next tag; do NOT re-run release on this tag"
+              )
           if r.get("target_commitish") != commit:
               sys.exit(f"release: target_commitish {r.get('target_commitish')!r} != {commit!r}")
           assets = r.get("assets") or []

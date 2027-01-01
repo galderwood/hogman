@@ -205,6 +205,14 @@ if args[0] == "api":
                     for a in r["assets"]:
                         if a["name"] == "hogman-linux-amd64":
                             a["digest"] = "sha256:" + ("0" * 64)
+                elif mode == "toctou_extra_asset_pre_publish" and state.get("uploaded_promo") and r["draft"]:
+                    if not any(a["name"] == "injected-extra.bin" for a in r["assets"]):
+                        r["assets"].append({
+                            "id": 9999,
+                            "name": "injected-extra.bin",
+                            "state": "uploaded",
+                            "digest": "sha256:" + ("e" * 64),
+                        })
                 print(json.dumps(r))
                 sys.exit(0)
         sys.stderr.write("HTTP 404 Not Found\n")
@@ -506,10 +514,19 @@ grep -q "API PATCH" "$TMP/log_promote_toctou_swap.txt" \
   && fail "promote_toctou_swap: must not PATCH when digest tampered between upload and pre-publish"
 ok "promote_toctou_swap (refused before PATCH; draft never auto-published)"
 
+run_promote_case "normal" "toctou_extra_asset_pre_publish" "fail" "promote_toctou_extra_asset"
+grep -q "API PATCH" "$TMP/log_promote_toctou_extra_asset.txt" \
+  && fail "promote_toctou_extra_asset: must not PATCH when unexpected extra asset injected between upload and pre-publish"
+grep -q "pre-publish asset set mismatch" "$TMP/out_promote_toctou_extra_asset.log" \
+  || fail "promote_toctou_extra_asset: expected pre-publish asset set mismatch error"
+ok "promote_toctou_extra_asset (refused extra asset injected pre-publish; zero PATCH)"
+
 run_promote_case "normal" "immutable_false_after_publish" "fail" "promote_immutable_false"
-grep -q "expected immutable=true" "$TMP/out_promote_immutable_false.log" \
-  || fail "promote_immutable_false: expected immutable=true error message"
-ok "promote_immutable_false (hard failure when immutable=false post-publish)"
+grep -q "PUBLISHED as latest but is NOT immutable" "$TMP/out_promote_immutable_false.log" \
+  || fail "promote_immutable_false: expected clear PUBLISHED-but-NOT-immutable do-not-rerun error"
+grep -q "do NOT re-run promote" "$TMP/out_promote_immutable_false.log" \
+  || fail "promote_immutable_false: expected do-not-rerun guidance"
+ok "promote_immutable_false (hard failure with do-not-rerun guidance when immutable=false post-publish)"
 
 run_promote_case "normal" "post_publish_digest_drift" "fail" "promote_post_publish_drift"
 grep -q "post-publish digest changed" "$TMP/out_promote_post_publish_drift.log" \
@@ -588,13 +605,13 @@ grep -q "RELEASE_EDIT v0.2.18-rc.1 draft=False prerelease=True" "$TMP/log_releas
 ok "release_rc_publishes_immutable (-rc published immediately with immutable=true)"
 
 run_release_case "v0.2.18-rc.1" "rc_immutable_false" "" "fail" "release_rc_immutable_false"
-grep -q "expected immutable=true" "$TMP/out_release_rc_immutable_false.log" \
-  || fail "release_rc_immutable_false: expected immutable=true error"
-ok "release_rc_immutable_false (hard failure if -rc published with immutable=false)"
+grep -q "PUBLISHED but is NOT immutable" "$TMP/out_release_rc_immutable_false.log" \
+  || fail "release_rc_immutable_false: expected clear PUBLISHED-but-NOT-immutable error"
+ok "release_rc_immutable_false (hard failure with do-not-rerun guidance if -rc published with immutable=false)"
 
 run_release_case "v0.2.18" "happy" "v0.2.18" "fail" "release_refuses_existing_draft"
 grep -q "RELEASE_CREATE" "$TMP/log_release_refuses_existing_draft.txt" \
   && fail "release_refuses_existing_draft: must not create duplicate release when draft already exists"
 ok "release_refuses_existing_draft (refused existing draft before release create)"
 
-echo "PASS: all 16 T-56 draft-until-promote and immutable release tests passed"
+echo "PASS: all 17 T-56 draft-until-promote and immutable release tests passed"

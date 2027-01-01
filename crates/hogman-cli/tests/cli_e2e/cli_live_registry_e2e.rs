@@ -120,7 +120,6 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
             "alice",
             "--name",
             "My Farm",
-            "--client-only",
             "--registry",
             reg_url,
         ],
@@ -189,7 +188,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     )
     .await;
     assert_eq!(sync_bob_1["group_id"], group_id_hex);
-    assert_eq!(sync_bob_1["head_seq"], 3);
+    assert_eq!(sync_bob_1["head_seq"], 4);
     assert_eq!(sync_bob_1["owner_epoch"], 1);
     assert_eq!(sync_bob_1["gmk_epoch"], 1);
     assert_eq!(sync_bob_1["device_pubkey"], bob_dev_pk_hex);
@@ -264,7 +263,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(sync_charlie_1["layer0_revocation_confirmed"], false);
     assert_eq!(sync_charlie_1["registry_access_denied"], false);
 
-    // 7. Owner: `hogman issue-grant` for Bob (seq = 5)
+    // 7. Owner: `hogman issue-grant` for Bob (seq = 6)
     let root_grant = run_hogman_json(
         &owner_dir,
         &[
@@ -284,7 +283,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     let root_grant_id = root_grant["grant_id"].as_str().unwrap().to_owned();
     assert_eq!(root_grant["group_id"], group_id_hex);
     assert_eq!(root_grant["host_pubkey"], bob_dev_pk_hex);
-    assert_eq!(root_grant["entry_seq"], 5);
+    assert_eq!(root_grant["entry_seq"], 6);
     assert!(root_grant["expires_at_unix"].as_i64().unwrap() > 1_700_000_000);
 
     // 8. Verify CLI-issued ACME grant directly against Layer-0 AuthorityState + proof bundle!
@@ -337,7 +336,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert!(plain_ok);
     assert_eq!(plain_stdout.trim(), want_photos_url);
 
-    // 10. Owner: `hogman kick` revokes Bob and rotates GMK (epoch 1 -> 2, seq = 6)!
+    // 10. Owner: `hogman kick` revokes Bob and rotates GMK (epoch 1 -> 2, seq = 7)!
     let kick_bob = run_hogman_json(
         &owner_dir,
         &[
@@ -357,7 +356,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(kick_bob["revoked_device"], bob_dev_pk_hex);
     assert_eq!(kick_bob["gmk_epoch"], 2);
     assert_eq!(kick_bob["gmk_rotated"], true);
-    assert_eq!(kick_bob["entry_seq"], 6);
+    assert_eq!(kick_bob["entry_seq"], 7);
     assert_eq!(kick_bob["registry_synced"], true);
 
     // Immediately after kick, Bob's ACME grants MUST be denied by Layer-0 AuthorityState!
@@ -471,7 +470,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(sync_bob_revoked["registry_access_denied"], true);
     assert_eq!(sync_bob_revoked["gmk_unwrap_ok"], false);
     assert_eq!(sync_bob_revoked["wrapped_gmk_bytes"], 0);
-    assert_eq!(sync_bob_revoked["head_seq"], 6);
+    assert_eq!(sync_bob_revoked["head_seq"], 7);
     assert_eq!(sync_bob_revoked["gmk_epoch"], 2);
     assert!(
         bob_hot
@@ -487,7 +486,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert!(matches!(
         bob_rec.status,
         PenLifecycleStatus::Quarantined {
-            revoked_at_seq: Some(6),
+            revoked_at_seq: Some(7),
             ..
         }
     ));
@@ -510,7 +509,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         None,
     )
     .await;
-    assert_eq!(sync_charlie_2["head_seq"], 6);
+    assert_eq!(sync_charlie_2["head_seq"], 7);
     assert_eq!(sync_charlie_2["gmk_epoch"], 2);
     assert_eq!(sync_charlie_2["device_pubkey"], charlie_dev_pk_hex);
     assert_eq!(sync_charlie_2["gmk_unwrap_ok"], true);
@@ -535,7 +534,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         None,
     )
     .await;
-    assert_eq!(sync_owner_2["head_seq"], 6);
+    assert_eq!(sync_owner_2["head_seq"], 7);
     assert_eq!(sync_owner_2["gmk_epoch"], 2);
     assert_eq!(sync_owner_2["device_pubkey"], owner_dev_pk_hex);
     assert_eq!(sync_owner_2["gmk_unwrap_ok"], true);
@@ -561,7 +560,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     );
 
     // Also confirm store state has 2 active devices (owner + charlie) and 1 revoked (bob).
-    assert_eq!(registry.count_active_entries(gid), 6);
+    assert_eq!(registry.count_active_entries(gid), 7);
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -720,8 +719,9 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let registry = MockRegistry::start().await;
     let reg_url = registry.url_str();
 
-    // 1. Owner initializes pen (seq=1), onboards Bob (seq=2) and Charlie (seq=3), enables
-    //    hosting on Bob (seq=4 SetDeviceHost + seq=5 IssueCertGrant), and kicks Bob (seq=6, gmk_epoch=2).
+    // 1. Owner initializes pen (seq=1 Genesis + seq=2 owner auto CertGrant), onboards Bob (seq=3)
+    //    and Charlie (seq=4), enables hosting on Bob (seq=5 SetDeviceHost + seq=6 IssueCertGrant),
+    //    and kicks Bob (seq=7, gmk_epoch=2).
     let init_json = run_hogman_json(
         &owner_dir,
         &[
@@ -734,7 +734,6 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
             "alice",
             "--name",
             "Rollback Pin Pen",
-            "--client-only",
             "--registry",
             &reg_url,
         ],
@@ -779,7 +778,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     .await;
     let charlie_pk_hex = charlie_pk_obj.to_hex();
 
-    // Enable hosting on Bob (seq=4 SetDeviceHost + seq=5 IssueCertGrant), then kick Bob (seq=6, RevokeDevice(Bob)).
+    // Enable hosting on Bob (seq=5 SetDeviceHost + seq=6 IssueCertGrant), then kick Bob (seq=7, RevokeDevice(Bob)).
     let _ = common::server_toggle_for_e2e(&owner_dir, "rbpen", true, "bob", None).await;
     let kick_bob = run_hogman_json(
         &owner_dir,
@@ -796,11 +795,11 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         None,
     )
     .await;
-    assert_eq!(kick_bob["entry_seq"], 6);
+    assert_eq!(kick_bob["entry_seq"], 7);
     assert_eq!(kick_bob["gmk_epoch"], 2);
 
-    // Charlie syncs cleanly to seq=6 (persisting RevokeDevice(Bob) + head_seq=6 pin).
-    let charlie_sync_6 = run_hogman_json(
+    // Charlie syncs cleanly to seq=7 (persisting RevokeDevice(Bob) + head_seq=7 pin).
+    let charlie_sync_7 = run_hogman_json(
         &charlie_dir,
         &[
             "--allow-insecure-http",
@@ -813,25 +812,25 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         None,
     )
     .await;
-    assert_eq!(charlie_sync_6["head_seq"], 6);
-    assert_eq!(charlie_sync_6["gmk_epoch"], 2);
-    assert_eq!(charlie_sync_6["gmk_unwrap_ok"], true);
+    assert_eq!(charlie_sync_7["head_seq"], 7);
+    assert_eq!(charlie_sync_7["gmk_epoch"], 2);
+    assert_eq!(charlie_sync_7["gmk_unwrap_ok"], true);
 
     let honest_client = RegistryClient::new(registry.public_url().clone(), true).unwrap();
 
-    // 2. Build a rogue/compromised mock registry serving a TRUNCATED log (seqs 1..=5 ONLY,
-    //    cutting off RevokeDevice(Bob) at seq 6!).
+    // 2. Build a rogue/compromised mock registry serving a TRUNCATED log (seqs 1..=6 ONLY,
+    //    cutting off RevokeDevice(Bob) at seq 7!).
     let mut owner_store_snap = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_state_6 = owner_store_snap
+    let owner_state_7 = owner_store_snap
         .load_pen_authority_log(&gid)
         .unwrap()
-        .expect("owner authority log at seq 6");
-    assert_eq!(owner_state_6.head_seq(), 6);
-    let seq6_hash = owner_state_6.head_hash();
-    let seq5_hash = owner_state_6.entry_hash(5).unwrap();
-    let truncated_entries_json: Vec<Value> = (1..=5u64)
+        .expect("owner authority log at seq 7");
+    assert_eq!(owner_state_7.head_seq(), 7);
+    let seq7_hash = owner_state_7.head_hash();
+    let seq6_hash = owner_state_7.entry_hash(6).unwrap();
+    let truncated_entries_json: Vec<Value> = (1..=6u64)
         .map(|seq| {
-            let e = owner_state_6.entry(seq).unwrap();
+            let e = owner_state_7.entry(seq).unwrap();
             serde_json::json!({
                 "seq": seq,
                 "owner_epoch": e.body.owner_epoch,
@@ -843,8 +842,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         .collect();
     let rogue_entries_body = serde_json::to_vec(&serde_json::json!({
         "group_id": gid_hex,
-        "head_seq": 5,
-        "head_hash": seq5_hash.to_hex(),
+        "head_seq": 6,
+        "head_hash": seq6_hash.to_hex(),
         "owner_epoch": 1,
         "recovery_epoch": 1,
         "gmk_epoch": 1,
@@ -854,7 +853,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         "allowed_relay_urls": ["https://relay1.hogman.example"],
         "entries": truncated_entries_json,
         "has_more": false,
-        "next_since_seq": 5,
+        "next_since_seq": 6,
     }))
     .unwrap();
 
@@ -921,8 +920,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     );
     let charlie_store_after = ClientStore::open(charlie_dir.clone()).unwrap();
     let charlie_rec_after = charlie_store_after.get_pen(&gid).unwrap();
-    assert_eq!(charlie_rec_after.head_seq, 6);
-    assert_eq!(charlie_rec_after.head_hash, seq6_hash);
+    assert_eq!(charlie_rec_after.head_seq, 7);
+    assert_eq!(charlie_rec_after.head_hash, seq7_hash);
     assert_eq!(
         charlie_rec_after.registry_url,
         *registry.public_url(),
@@ -1023,11 +1022,11 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     );
     let owner_store_after_rogue = ClientStore::open(owner_dir.clone()).unwrap();
     let owner_rec_after_rogue = owner_store_after_rogue.get_pen(&gid).unwrap();
-    assert_eq!(owner_rec_after_rogue.head_seq, 6);
-    assert_eq!(owner_rec_after_rogue.head_hash, seq6_hash);
+    assert_eq!(owner_rec_after_rogue.head_seq, 7);
+    assert_eq!(owner_rec_after_rogue.head_hash, seq7_hash);
 
-    // 6. Genuine forward-only `RotateOwner` (owner_epoch 1 -> 2 at seq=7 and post-recovery
-    //    EmitCheckpoint at seq=8) committed to the live registry MUST be accepted cleanly by
+    // 6. Genuine forward-only `RotateOwner` (owner_epoch 1 -> 2 at seq=8 and post-recovery
+    //    EmitCheckpoint at seq=9) committed to the live registry MUST be accepted cleanly by
     //    Charlie's `hogman sync`!
     let rec_phrase = RecoveryPhrase::parse(&recovery_phrase_str).unwrap();
     let rec_secrets = rec_phrase.derive_secrets();
@@ -1043,8 +1042,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let rotate_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: gid,
-        seq: 7,
-        prev_hash: seq6_hash,
+        seq: 8,
+        prev_hash: seq7_hash,
         owner_epoch: 2,
         recovery_epoch: 1,
         author: pk_recovery,
@@ -1060,7 +1059,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
             key_commit: compute_key_commit(&gid, 2, 3, &new_gmk),
             recovery_wrap: wrap_gmk(
                 &new_gmk,
-                owner_state_6.ek_recovery(),
+                owner_state_7.ek_recovery(),
                 &gid,
                 2,
                 3,
@@ -1072,7 +1071,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
                 &gid,
                 2,
                 3,
-                7,
+                8,
                 &new_owner_sk.public_key(),
                 &dir_epoch2,
             )
@@ -1088,8 +1087,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
                 gid,
                 2,
                 1,
-                6,
-                *seq6_hash.as_bytes(),
+                7,
+                *seq7_hash.as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -1103,9 +1102,9 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     .sign(sk_recovery)
     .unwrap();
 
-    // Build rotated GMK wraps for all currently active devices (owner and charlie; bob was revoked at seq 6).
+    // Build rotated GMK wraps for all currently active devices (owner and charlie; bob was revoked at seq 7).
     let mut rotate_wraps = Vec::new();
-    for (&dev_pk, dev_rec) in owner_state_6.active_devices() {
+    for (&dev_pk, dev_rec) in owner_state_7.active_devices() {
         let w = wrap_gmk(&new_gmk, &dev_rec.ek, &gid, 2, 3, &dev_pk).unwrap();
         rotate_wraps.push(WrapUpload::from_wrapped_gmk(2, 3, &dev_pk, &w).unwrap());
     }
@@ -1113,12 +1112,12 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         .append_entry(sk_recovery, &gid, &rotate_entry, None, &rotate_wraps)
         .await
         .expect("commit genuine RotateOwner to live registry");
-    assert_eq!(rot_commit.seq, 7);
+    assert_eq!(rot_commit.seq, 8);
     assert_eq!(rot_commit.owner_epoch, 2);
     assert_eq!(rot_commit.gmk_epoch, 3);
 
-    // New owner emits post-recovery EmitCheckpoint at seq=8.
-    let mut post_rot_state = owner_state_6.clone();
+    // New owner emits post-recovery EmitCheckpoint at seq=9.
+    let mut post_rot_state = owner_state_7.clone();
     post_rot_state
         .apply_entry(rotate_entry.clone(), None)
         .unwrap();
@@ -1126,7 +1125,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let cp_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: gid,
-        seq: 8,
+        seq: 9,
         prev_hash: post_rot_state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
@@ -1144,11 +1143,11 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         .append_entry(&new_owner_sk, &gid, &cp_entry, Some(&cp_blob), &[])
         .await
         .expect("commit post-RotateOwner EmitCheckpoint");
-    assert_eq!(cp_commit.seq, 8);
+    assert_eq!(cp_commit.seq, 9);
     assert_eq!(cp_commit.owner_epoch, 2);
 
-    // Charlie (previously pinned at owner_epoch=1, head_seq=6) syncs cleanly into
-    // owner_epoch=2, head_seq=8 and unwraps the new epoch-2 GMK!
+    // Charlie (previously pinned at owner_epoch=1, head_seq=7) syncs cleanly into
+    // owner_epoch=2, head_seq=9 and unwraps the new epoch-2 GMK!
     let charlie_sync_rot = run_hogman_json(
         &charlie_dir,
         &[
@@ -1163,14 +1162,14 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     )
     .await;
     assert_eq!(charlie_sync_rot["owner_epoch"], 2);
-    assert_eq!(charlie_sync_rot["head_seq"], 8);
+    assert_eq!(charlie_sync_rot["head_seq"], 9);
     assert_eq!(charlie_sync_rot["gmk_epoch"], 3);
     assert_eq!(charlie_sync_rot["gmk_unwrap_ok"], true);
     let mut charlie_store_rot = ClientStore::open(charlie_dir.clone()).unwrap();
     let charlie_rec_rot = charlie_store_rot.get_pen(&gid).unwrap();
     assert_eq!(charlie_rec_rot.owner_epoch, 2);
     assert_eq!(charlie_rec_rot.min_owner_epoch, 2);
-    assert_eq!(charlie_rec_rot.head_seq, 8);
+    assert_eq!(charlie_rec_rot.head_seq, 9);
     assert_eq!(charlie_rec_rot.head_hash, cp_entry.entry_hash().unwrap());
     // Persisted post-RotateOwner authority log reloads cleanly from disk!
     let charlie_reloaded = charlie_store_rot
@@ -1178,7 +1177,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         .expect("reload post-RotateOwner log from disk")
         .expect("log file present");
     assert_eq!(charlie_reloaded.owner_epoch(), 2);
-    assert_eq!(charlie_reloaded.head_seq(), 8);
+    assert_eq!(charlie_reloaded.head_seq(), 9);
 
     // After advancing to owner_epoch=2, the rogue epoch-1 registry MUST still be rejected!
     let (charlie_downgrade_ok, _, _) = run_hogman(
@@ -1599,7 +1598,6 @@ async fn e2e_offline_init_pen_register_with_admission_voucher_file() {
             "stagepen-k7m2",
             "--handle",
             "alice",
-            "--server",
             "--no-service",
             "--no-browser-setup",
         ],
@@ -1832,7 +1830,6 @@ async fn e2e_init_and_pen_register_with_claim_code_signup_adopts_free_slug_and_v
             "myhouse",
             "--handle",
             "alice",
-            "--server",
             "--registry",
             reg_url,
             "--claim-code-file",

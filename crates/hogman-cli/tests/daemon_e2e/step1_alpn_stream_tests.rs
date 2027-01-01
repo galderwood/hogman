@@ -1838,8 +1838,9 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
             && non_host.stderr.contains("@alice")
             && non_host
                 .stderr
-                .contains("re-enroll this device without `--client-only`")
-            && !non_host.stderr.contains("hogman server enable"),
+                .contains("re-enroll this device to enable hosting")
+            && !non_host.stderr.contains("hogman server enable")
+            && !non_host.stderr.contains("--client-only"),
         "expected crystal-clear non-owner listen error:\n{}",
         non_host.stderr
     );

@@ -538,11 +538,10 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         personal_err
             .to_string()
             .contains("Hosting is not enabled on this computer")
-            && personal_err
-                .to_string()
-                .contains("re-enroll this device without `--client-only`")
-            && !personal_err.to_string().contains("hogman server enable"),
-        "expected uniform #4669 hosting gate error without removed server enable hint, got: {personal_err}"
+            && personal_err.to_string().contains("re-enroll this device")
+            && !personal_err.to_string().contains("hogman server enable")
+            && !personal_err.to_string().contains("--client-only"),
+        "expected uniform #4669 hosting gate error without removed flag hints, got: {personal_err}"
     );
 
     // 2. Server publishes a Web share, a Folder share (cross-platform Unix+Windows `#6472`),

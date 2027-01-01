@@ -179,7 +179,6 @@ pub struct RecoverCliOptions {
     pub registry: Option<Url>,
     pub handle: Option<String>,
     pub device_name: Option<String>,
-    pub client_only: bool,
     pub authority_log: Option<PathBuf>,
     pub offline: bool,
     pub lock: bool,
@@ -492,7 +491,6 @@ struct BlankEnrollPreview {
     handle: Option<String>,
     inherited_owner_handle: bool,
     device_name: Option<String>,
-    client_only: bool,
 }
 
 fn format_recovery_preview_plan_detailed(
@@ -617,15 +615,10 @@ fn format_recovery_preview_plan_detailed(
             .as_deref()
             .map(sanitize_cli_display)
             .unwrap_or_else(|| "(prompt interactively or pass --device-name)".to_owned());
-        let role_desc = if enroll.client_only {
-            "client-only (no CertGrant)"
-        } else {
-            "host (with fresh 90-day CertGrant)"
-        };
         lines.push("Blank-machine self-enrollment (AddDevice at seq N+1):".to_owned());
         lines.push(format!("  - Handle:      {handle_desc}"));
         lines.push(format!("  - Device name: {dev_desc}"));
-        lines.push(format!("  - Role:        {role_desc}"));
+        lines.push("  - Role:        host (with fresh 90-day CertGrant)".to_owned());
     }
 
     lines.push(String::new());
@@ -1250,7 +1243,6 @@ fn build_blank_enroll_preview(
         handle,
         inherited_owner_handle,
         device_name,
-        client_only: opts.client_only,
     })
 }
 
@@ -1280,7 +1272,7 @@ fn resolve_blank_enroll_non_interactive(
     Ok(BlankMachineEnrollConfig {
         handle,
         device_name,
-        client_only: opts.client_only,
+        client_only: false,
         pen_slug_override: plan.degraded_pubkey_only.then(|| opts.pen.clone()).flatten(),
         pen_apex_override: ctx.config.apex.clone(),
     })
@@ -1326,7 +1318,7 @@ fn resolve_blank_enroll_interactive<IO: ApprovePromptIo>(
     Ok(BlankMachineEnrollConfig {
         handle,
         device_name,
-        client_only: opts.client_only,
+        client_only: false,
         pen_slug_override: plan.degraded_pubkey_only.then(|| opts.pen.clone()).flatten(),
         pen_apex_override: ctx.config.apex.clone(),
     })
@@ -1646,7 +1638,6 @@ fn confirm_final_interactive_write<IO: ApprovePromptIo>(
         inherited_owner_handle: cfg.handle.is_none()
             || cfg.handle.as_deref() == plan.owner_inheritable_handle.as_deref(),
         device_name: Some(cfg.device_name.clone()),
-        client_only: cfg.client_only,
     });
     io.write_prompt(&format!(
         "\n{}\n\n",
@@ -1736,11 +1727,9 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
         .await;
     }
 
-    if !plan.is_blank_machine
-        && (opts.handle.is_some() || opts.device_name.is_some() || opts.client_only)
-    {
+    if !plan.is_blank_machine && (opts.handle.is_some() || opts.device_name.is_some()) {
         bail!(
-            "--handle, --device-name, and --client-only apply only to blank-machine recovery (pen '{}' is already enrolled locally)",
+            "--handle and --device-name apply only to blank-machine recovery (pen '{}' is already enrolled locally)",
             sanitize_cli_display(&plan.pen_slug)
         );
     }
@@ -1786,7 +1775,6 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
                     "handle": b.handle,
                     "inherited_owner_handle": b.inherited_owner_handle,
                     "device_name": b.device_name,
-                    "client_only": b.client_only,
                 })),
                 "already_revoked_devices": plan.already_revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
                 "revoked_grants_count": plan.revoked_grants_count,

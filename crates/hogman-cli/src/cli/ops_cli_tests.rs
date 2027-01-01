@@ -2920,7 +2920,6 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_rotate_cutover
         "alice-srv",
         "--relay",
         "https://relay-owner.hogman.example",
-        "--server",
         "--offline",
         "--no-service",
         "--no-browser-setup",
@@ -3066,7 +3065,6 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         "alice-srv",
         "--registry",
         reg_url.as_str(),
-        "--server",
         "--no-service",
         "--no-browser-setup",
     ])
@@ -4150,7 +4148,6 @@ async fn d134_cli_blank_machine_recover_stolen_fail_closed_interactive_degraded_
                 yes: true,
                 registry: Some(reg_url),
                 device_name: Some("rescue-2".to_owned()),
-                client_only: true,
                 ..Default::default()
             },
             &dag.rec_bundle.phrase,
@@ -4160,7 +4157,11 @@ async fn d134_cli_blank_machine_recover_stolen_fail_closed_interactive_degraded_
         .expect("blank-machine non-TTY --stolen --yes with matching --pen must succeed");
         let reg_st = registry.authority_state(dag.group_id).unwrap();
         assert_eq!(reg_st.owner_epoch(), 2);
-        assert!(reg_st.active_grants().is_empty(), "--client-only must not issue CertGrant");
+        assert_eq!(
+            reg_st.active_grants().len(),
+            1,
+            "blank-machine CLI recovery always enrolls as host with a fresh 90-day CertGrant"
+        );
 
         registry.shutdown().await;
     }
@@ -4501,4 +4502,130 @@ async fn d134_cli_blank_machine_recover_stolen_fail_closed_interactive_degraded_
         registry.shutdown().await;
     }
 }
+
+/// D-136 (`@swinherd` #361 item 1): pre-existing `is_host = false` devices (both founding
+/// client-only owner devices and non-host member devices) MUST keep working cleanly and MUST
+/// NEVER silently upgrade to `is_host = true` across `status --sync` or `pen recover`.
+#[tokio::test]
+async fn d136_existing_non_host_devices_never_silently_upgrade_across_sync_and_recovery() {
+    let fx = LivePenFixture::setup(false).await;
+    let (bob_dir, bob_pk, _) = fx
+        .enroll_device(
+            "bob-nonhost",
+            "bob",
+            "bob-phone",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_carol_dir, carol_pk, _) = fx
+        .enroll_device(
+            "carol-host",
+            "carol",
+            "carol-srv",
+            true,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    // 1. Sync both owner (`is_host=false`) and bob (`is_host=false`) and verify neither upgrades.
+    {
+        let mut o_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let o_hot = open_hot_keychain(&fx.owner_dir).unwrap();
+        let o_owner = open_owner_vault(&fx.owner_dir).unwrap();
+        sync_pen_once(&mut o_store, &o_hot, &o_owner, "myfarm", None, false, true)
+            .await
+            .expect("owner sync succeeds");
+        let o_rec = o_store.get_pen(&fx.group_id).unwrap();
+        assert!(!o_rec.is_host, "existing non-host owner must stay rec.is_host=false after sync");
+        let o_st = o_store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+        assert!(!o_st.is_host_active(&fx.owner_dev_pk));
+        assert!(!o_st.is_host_active(&bob_pk));
+        assert!(o_st.is_host_active(&carol_pk));
+
+        let mut b_store = ClientStore::open(bob_dir.clone()).unwrap();
+        let b_hot = open_hot_keychain(&bob_dir).unwrap();
+        let b_owner = open_owner_vault(&bob_dir).unwrap();
+        sync_pen_once(&mut b_store, &b_hot, &b_owner, "myfarm", None, false, true)
+            .await
+            .expect("bob sync succeeds");
+        let b_rec = b_store.get_pen(&fx.group_id).unwrap();
+        assert!(!b_rec.is_host, "existing non-host member must stay rec.is_host=false after sync");
+    }
+
+    // 2. `hogman status` reports `this_is_host == false` on both existing non-host devices.
+    let owner_status = crate::cli::status::build_status_report(
+        &fx.owner_dir,
+        &crate::config::HogmanConfig::default(),
+        &fx.owner_dir.join("daemon.sock"),
+        Some("myfarm"),
+    )
+    .expect("owner status report");
+    assert!(!owner_status.pens[0].this_is_host);
+    let bob_status = crate::cli::status::build_status_report(
+        &bob_dir,
+        &crate::config::HogmanConfig::default(),
+        &bob_dir.join("daemon.sock"),
+        Some("myfarm"),
+    )
+    .expect("bob status report");
+    assert!(!bob_status.pens[0].this_is_host);
+
+    // 3. CLI surgical recovery (`pen recover --revoke-none --yes`) over a pen containing existing
+    //    `is_host = false` devices MUST keep both owner and bob at `is_host = false` with zero
+    //    CertGrants while keeping surviving host `carol` at `is_host = true`.
+    let ctx = make_test_recover_cli_ctx(fx.owner_dir.clone(), false);
+    let mut io = ScriptedIo::non_interactive([] as [&str; 0]);
+    crate::cli::run_recover_with_io(
+        &ctx,
+        crate::cli::RecoverCliOptions {
+            pen: Some("myfarm".to_owned()),
+            revoke_none: true,
+            yes: true,
+            ..Default::default()
+        },
+        &fx.recovery_phrase,
+        &mut io,
+    )
+    .await
+    .expect("surgical recovery with existing non-host devices must succeed");
+
+    let reg_st = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(reg_st.owner_epoch(), 2);
+    assert!(
+        !reg_st.is_host_active(&fx.owner_dev_pk),
+        "non-host owner must NOT silently upgrade to is_host=true on recovery"
+    );
+    assert!(
+        !reg_st.is_host_active(&bob_pk),
+        "non-host member bob must NOT silently upgrade to is_host=true on recovery"
+    );
+    assert!(
+        reg_st.is_host_active(&carol_pk),
+        "surviving host carol must remain is_host=true on recovery"
+    );
+    assert!(
+        !reg_st
+            .effective_active_grants()
+            .any(|(_, g)| g.host_pubkey == fx.owner_dev_pk || g.host_pubkey == bob_pk),
+        "non-host devices must NOT receive CertGrants on recovery"
+    );
+
+    // 4. Post-recovery sync on bob still preserves `rec.is_host == false`.
+    {
+        let mut b_store = ClientStore::open(bob_dir.clone()).unwrap();
+        let b_hot = open_hot_keychain(&bob_dir).unwrap();
+        let b_owner = open_owner_vault(&bob_dir).unwrap();
+        sync_pen_once(&mut b_store, &b_hot, &b_owner, "myfarm", None, false, true)
+            .await
+            .expect("bob post-recovery sync succeeds");
+        let b_rec = b_store.get_pen(&fx.group_id).unwrap();
+        assert!(!b_rec.is_host, "bob must remain rec.is_host=false after post-recovery sync");
+    }
+
+    fx.shutdown().await;
+}
+
 

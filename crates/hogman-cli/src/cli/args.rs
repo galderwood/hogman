@@ -9,7 +9,7 @@ use url::Url;
 use super::DEFAULT_PEN_APEX;
 
 const CLI_AFTER_HELP: &str = "Recovery & leaving: `hogman pen recover` (stolen/lost device) · `hogman pen leave` (leave a pen)";
-const OPEN_AFTER_HELP: &str = "Warning: bare `hogman open` waits in the foreground and auto-approves anyone who redeems the key before the door closes (default 15m, max 10 joins; Ctrl-C closes immediately).\nUse `--verify` for interactive 6-digit verification code confirmation (or `hogman inbox approve` when non-interactive), `--own-device` to pair another device of yours, `--close` to close an open door, `--one` for a single-use key, or `--client-only` to disallow hosting.";
+const OPEN_AFTER_HELP: &str = "Warning: bare `hogman open` waits in the foreground and auto-approves anyone who redeems the key before the door closes (default 15m, max 10 joins; Ctrl-C closes immediately).\nUse `--verify` for interactive 6-digit verification code confirmation (or `hogman inbox approve` when non-interactive), `--own-device` to pair another device of yours, `--close` to close an open door, or `--one` for a single-use key.";
 const DOCTOR_AFTER_HELP: &str = "Related maintenance commands: `hogman status --sync`, `hogman doctor --fix`, `hogman service status`, `hogman pen renew`.";
 const SHARE_AFTER_HELP: &str = "Remove a share with `hogman share remove <name>`. For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
 const LISTEN_AFTER_HELP: &str = "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply";
@@ -72,24 +72,20 @@ pub enum Commands {
         /// Display the reconstructed `hgd1.` key of the currently open door on this pen without opening a new door.
         #[arg(
             long,
-            conflicts_with_all = ["own_device", "verify", "close", "one", "client_only", "ttl", "max_drops"]
+            conflicts_with_all = ["own_device", "verify", "close", "one", "ttl", "max_drops"]
         )]
         show: bool,
 
         /// Close an open PO Box drop-slot door and wipe its local ephemeral secret.
         #[arg(
             long,
-            conflicts_with_all = ["own_device", "verify", "show", "one", "client_only", "ttl", "max_drops"]
+            conflicts_with_all = ["own_device", "verify", "show", "one", "ttl", "max_drops"]
         )]
         close: bool,
 
         /// Open a single-use door (burn-on-first-join; shortcut for `--max 1`).
         #[arg(long, hide = true, conflicts_with_all = ["max_drops", "show", "own_device", "close"])]
         one: bool,
-
-        /// Deny hosting rights on approved joiners (`is_host=false`, no initial 90-day `CertGrant`).
-        #[arg(long, hide = true, conflicts_with_all = ["show", "own_device", "close"])]
-        client_only: bool,
 
         /// Door lifetime (`10m`, `15m`, `1h`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; auto-approve default/max `15m`, `--verify` default `1h`, max `7d`).
         #[arg(long, alias = "for", hide = true, conflicts_with_all = ["show", "close"])]
@@ -534,14 +530,6 @@ pub struct InitArgs {
     #[arg(long = "relay", hide = true)]
     pub relays: Vec<Url>,
 
-    /// Mark the founding device as a `hostd` server (default on unless `--client-only` is set).
-    #[arg(long, hide = true, conflicts_with = "client_only")]
-    pub server: bool,
-
-    /// Keep this device as a cold-owner client only (disables default hosting on `hogman init`).
-    #[arg(long, conflicts_with = "server")]
-    pub client_only: bool,
-
     /// Skip launching the system browser automatically during `/cli` hand-off (prints the link instead).
     #[arg(long, hide = true)]
     pub no_browser_open: bool,
@@ -614,12 +602,8 @@ pub struct KnockArgs {
     #[arg(long, alias = "device")]
     pub device_name: Option<String>,
 
-    /// Join as a client-only device without hosting privileges (recommended for bots, mobile, or headless clients).
-    #[arg(long, conflicts_with = "server")]
-    pub client_only: bool,
-
-    /// Explicitly request hosting server authority (now default on for desktop joins unless `--client-only` is set).
-    #[arg(long, hide = true, conflicts_with = "client_only")]
+    /// Explicitly request hosting server authority (legacy no-op; desktop joins always request hosting).
+    #[arg(long, hide = true)]
     pub server: bool,
 
     /// Print the 6-digit verification code and return immediately after submitting the knock without waiting up to 120s for owner approval (recommended for scripted/bot joins).
@@ -721,10 +705,6 @@ pub struct RecoverArgs {
     /// Device display name for blank-machine self-enrollment (`^[a-z0-9][a-z0-9-]{0,31}$`).
     #[arg(long, hide = true)]
     pub device_name: Option<String>,
-
-    /// Enroll a blank recovering machine as client-only (`is_host=false`, no 90-day `CertGrant`).
-    #[arg(long, hide = true)]
-    pub client_only: bool,
 
     /// Optional explicit path to a persisted Layer-0 authority log file.
     #[arg(long, hide = true)]
@@ -875,10 +855,6 @@ pub enum InboxCommand {
         /// Optional 32-hex `door_id` to target a specific open door.
         #[arg(long)]
         door_id: Option<String>,
-
-        /// Approve as a client-only device (`is_host=false`, no initial 90-day `CertGrant`).
-        #[arg(long)]
-        client_only: bool,
 
         /// Explicit 6-digit verification code (`NNNNNN` or `NNN-NNN`) to approve one matching pending request (required when not in an interactive TTY).
         #[arg(long, value_name = "CODE")]

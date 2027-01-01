@@ -469,7 +469,6 @@ pub(super) struct OpenDoorCliOptions<'a> {
     pub max_drops: Option<u8>,
     pub own_device: bool,
     pub verify: bool,
-    pub client_only: bool,
     pub password_file: Option<&'a Path>,
 }
 
@@ -480,7 +479,6 @@ pub(crate) struct AutoApproveLoopConfig {
     pub invalid_drop_ceiling: usize,
     pub poll_interval: Duration,
     pub ttl: Duration,
-    pub client_only: bool,
 }
 
 /// Resolves a unique, write-valid handle for an auto-approved joiner (`D-132` / `T-54`).
@@ -565,7 +563,6 @@ fn emit_auto_approve_opened_output<IO: ApprovePromptIo>(
     opened: &OpenedPoboxDoor,
     ttl_secs: i64,
     max_approvals: usize,
-    client_only: bool,
     io: &mut IO,
 ) -> io::Result<()> {
     let use_color = io.use_stdout_color();
@@ -579,10 +576,9 @@ fn emit_auto_approve_opened_output<IO: ApprovePromptIo>(
     } else {
         format!("max {max_approvals} joins")
     };
-    let host_note = if client_only { ", client-only" } else { "" };
     let knock_cmd = format!("hogman knock {}", &*opened.door_key);
     io.write_output(&format!(
-        "Pen '{pen_styled}' is open for auto-approve joins ({dur_label}, {cap_label}{host_note}).\n\nSend this command to join:\n\n  {}\n\nWarning: anyone who runs this command before the door closes will join automatically.\nPress Ctrl-C to close immediately (use `hogman open --verify` for 6-digit code confirmation).\n\nWaiting for joins...\n",
+        "Pen '{pen_styled}' is open for auto-approve joins ({dur_label}, {cap_label}).\n\nSend this command to join:\n\n  {}\n\nWarning: anyone who runs this command before the door closes will join automatically.\nPress Ctrl-C to close immediately (use `hogman open --verify` for 6-digit code confirmation).\n\nWaiting for joins...\n",
         style::code(&knock_cmd, use_color),
     ))
 }
@@ -684,7 +680,7 @@ where
                             sk_owner,
                             &drop,
                             true,
-                            cfg.client_only,
+                            false,
                             Some(&unique_handle),
                             false,
                             None,
@@ -785,7 +781,6 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
             max_drops,
             own_device,
             verify: false,
-            client_only: false,
             password_file: None,
         },
         io,
@@ -827,7 +822,6 @@ fn emit_foreground_verify_opened_output<IO: ApprovePromptIo>(
     opened: &OpenedPoboxDoor,
     ttl_secs: i64,
     max_approvals: usize,
-    client_only: bool,
     io: &mut IO,
 ) -> io::Result<()> {
     let use_color = io.use_stdout_color();
@@ -841,9 +835,8 @@ fn emit_foreground_verify_opened_output<IO: ApprovePromptIo>(
     } else {
         format!("up to {max_approvals} joins")
     };
-    let host_note = if client_only { ", client-only" } else { "" };
     io.write_output(&format!(
-        "Pen '{pen_styled}' is open for verified joins ({dur_label}, {cap_label}{host_note}).\n\nSend this door key to the person/device joining:\n\n  {}\n\nThey run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)\n\nWaiting for incoming knocks... (Ctrl-C to close door)\n",
+        "Pen '{pen_styled}' is open for verified joins ({dur_label}, {cap_label}).\n\nSend this door key to the person/device joining:\n\n  {}\n\nThey run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)\n\nWaiting for incoming knocks... (Ctrl-C to close door)\n",
         style::code(&opened.door_key, use_color),
     ))
 }
@@ -1103,8 +1096,6 @@ where
                                     "client-only (owner-handle collision)"
                                 } else if !drop.knock.wants_host {
                                     "client-only"
-                                } else if cfg.client_only {
-                                    "client-only (--client-only)"
                                 } else if !hydrated.snapshot.members_can_host {
                                     "client-only (pen policy members_can_host=off)"
                                 } else {
@@ -1217,7 +1208,7 @@ where
                                     sk_owner,
                                     &drop,
                                     true,
-                                    cfg.client_only,
+                                    false,
                                     None,
                                     confirm_owner_handle,
                                     confirmed_restore_handle.as_deref(),
@@ -1608,16 +1599,6 @@ where
         OpenDoorMode::ForegroundAutoApprove
     };
     let auto_approve = mode == OpenDoorMode::ForegroundAutoApprove;
-    if opts.client_only
-        && !matches!(
-            mode,
-            OpenDoorMode::ForegroundAutoApprove | OpenDoorMode::ForegroundVerify
-        )
-    {
-        bail!(
-            "--client-only only applies to interactive foreground join doors; use 'hogman inbox approve --client-only' for non-interactive verified doors"
-        );
-    }
 
     let ttl_secs = if auto_approve {
         let parsed = match opts.duration {
@@ -1774,7 +1755,6 @@ where
                             poll_interval,
                             ttl: loop_ttl_override
                                 .unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
-                            client_only: false,
                         },
                         opts.password_file,
                         shutdown,
@@ -1855,14 +1835,12 @@ where
         invalid_drop_ceiling,
         poll_interval,
         ttl: loop_ttl_override.unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
-        client_only: opts.client_only,
     };
     let loop_res = if mode == OpenDoorMode::ForegroundVerify {
         match emit_foreground_verify_opened_output(
             &opened,
             ttl_secs,
             max_approvals,
-            opts.client_only,
             io,
         ) {
             Ok(()) => {
@@ -1886,7 +1864,6 @@ where
             &opened,
             ttl_secs,
             max_approvals,
-            opts.client_only,
             io,
         ) {
             Ok(()) => {
@@ -2320,7 +2297,7 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
     Ok(any_closed)
 }
 
-/// Runs `hogman knock [hgd1....|--stdin] [--client-only] [--no-wait]`, prints sanitized pen
+/// Runs `hogman knock [hgd1....|--stdin] [--no-wait]`, prints sanitized pen
 /// name and 6-digit SAS code (to stderr before polling when `--json` is set), and polls up to
 /// `max_wait` (default 2 min) for pickup unless `--no-wait` is set.
 #[allow(clippy::too_many_arguments)]
@@ -2332,47 +2309,7 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     stdin: bool,
     handle: Option<&str>,
     device_name: Option<&str>,
-    is_server: bool,
-    no_wait: bool,
-    auto_service_enabled: bool,
-    registry_override: Option<Url>,
-    max_wait: Option<Duration>,
-    poll_interval: Option<Duration>,
-    io: &mut IO,
-) -> anyhow::Result<(SubmittedKnock, KnockWaitOutcome)> {
-    run_pobox_knock_with_client_only(
-        state_dir,
-        allow_insecure_http,
-        json,
-        door_key_arg,
-        stdin,
-        handle,
-        device_name,
-        is_server,
-        false,
-        no_wait,
-        auto_service_enabled,
-        registry_override,
-        max_wait,
-        poll_interval,
-        io,
-    )
-    .await
-}
-
-/// Same as [`run_pobox_knock`], supporting explicit `--client-only` opt-out from default-on
-/// desktop hosting (`v0.2.15` §3.1).
-#[allow(clippy::too_many_arguments)]
-pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
-    state_dir: &Path,
-    allow_insecure_http: bool,
-    json: bool,
-    door_key_arg: Option<&str>,
-    stdin: bool,
-    handle: Option<&str>,
-    device_name: Option<&str>,
     explicit_server: bool,
-    client_only: bool,
     no_wait: bool,
     auto_service_enabled: bool,
     registry_override: Option<Url>,
@@ -2380,9 +2317,6 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
     poll_interval: Option<Duration>,
     io: &mut IO,
 ) -> anyhow::Result<(SubmittedKnock, KnockWaitOutcome)> {
-    if explicit_server && client_only {
-        bail!("--server and --client-only cannot be combined");
-    }
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let hot = open_hot_keychain(state_dir)?;
     let _ = sweep_expired_doors(&store, &hot)?;
@@ -2432,11 +2366,6 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
             if handle.is_some() {
                 bail!("{OWN_DEVICE_HANDLE_FLAG_ERR}");
             }
-            if client_only && !json {
-                io.write_prompt(
-                    "Note: for own-device pairing, ask the pen owner to pass '--client-only' on 'hogman inbox approve'.\n",
-                )?;
-            }
             // Keep wire `wants_host == false` on AddOwnDevice for v0.2.14 compatibility (`§3.1`).
             (RESERVED_OWN_DEVICE_HANDLE.to_owned(), false)
         }
@@ -2457,8 +2386,9 @@ pub async fn run_pobox_knock_with_client_only<IO: ApprovePromptIo>(
                     None => prompt_handle_with_default_io(None, io)?,
                 },
             };
-            // Default-on desktop member hosting (`v0.2.15` §3.1): `wants_host = true` unless `--client-only`.
-            (h, !client_only)
+            // Desktop CLI joins always request hosting (`wants_host = true`); Layer-0 `is_host`
+            // remains preserved for programmatic/mobile callers and existing `members_can_host=off` pens.
+            (h, true)
         }
     };
     let proposal = propose_default_device_name_with_store_and_config(Some(&store), &config);
@@ -3021,7 +2951,6 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
         json,
         pen,
         door_id_hex,
-        false,
         None,
         None,
         io,
@@ -3036,7 +2965,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     json: bool,
     pen: Option<&str>,
     door_id_hex: Option<&str>,
-    client_only: bool,
     code: Option<&str>,
     password_file: Option<&Path>,
     io: &mut IO,
@@ -3296,7 +3224,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                     &item.sk_opener,
                     &item.drop,
                     true,
-                    client_only,
+                    false,
                 )
                 .await?;
                 if json {
@@ -3500,7 +3428,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                     sk_owner,
                     &item.drop,
                     true,
-                    client_only,
+                    false,
                     None,
                     confirm_owner_handle,
                     confirmed_restore_handle.as_deref(),
@@ -3693,15 +3621,10 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                 }
                 DropClassification::AddOwnPending { .. } => {
                     write_prompt_sep(io, &mut shown_any_prompt)?;
-                    let own_role = if client_only {
-                        "client-only (--client-only)"
-                    } else {
-                        "desktop (hosting enabled)"
-                    };
                     io.write_prompt(&format_drop_summary_with_color(
                         drop,
                         owner_handle.as_deref(),
-                        Some(own_role),
+                        Some("desktop (hosting enabled)"),
                         io.use_stderr_color(),
                     ))?;
                     match prompt_sas_decision(io, &drop.sas, POBOX_TYPED_SAS_PROMPT)? {
@@ -3743,7 +3666,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         &sk_opener,
                         drop,
                         true,
-                        client_only,
+                        false,
                     )
                     .await?;
                     approved_count += 1;
@@ -3899,8 +3822,6 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         "client-only (owner-handle collision)"
                     } else if !drop.knock.wants_host {
                         "client-only"
-                    } else if client_only {
-                        "client-only (--client-only)"
                     } else if !hydrated.snapshot.members_can_host {
                         "client-only (pen policy members_can_host=off)"
                     } else {
@@ -3999,7 +3920,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         sk_owner,
                         drop,
                         true,
-                        client_only,
+                        false,
                         None,
                         confirm_owner_handle,
                         confirmed_restore_handle.as_deref(),
@@ -4087,9 +4008,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                 .get_pen(&rec.group_id)
                 .and_then(|r| r.directory.as_ref())
                 .is_none_or(|d| d.members_can_host);
-            let owner_req_role = if client_only {
-                "client-only (--client-only)"
-            } else if !members_can_host {
+            let owner_req_role = if !members_can_host {
                 "client-only (pen policy members_can_host=off)"
             } else {
                 "desktop (hosting enabled)"
@@ -4120,7 +4039,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             &client,
             sk_owner,
             req,
-            client_only,
+            false,
         )
         .await?;
         match action {
@@ -5955,7 +5874,6 @@ mod tests {
             false,
             Some("farm"),
             None,
-            false,
             None,
             Some(&pw_file),
             &mut approve_io,
@@ -6836,7 +6754,6 @@ mod tests {
                     false,
                     Some("farm"),
                     None,
-                    true,
                     None,
                     Some(&fake_pw_file),
                     &mut a1_bare_y_io,
@@ -6866,7 +6783,6 @@ mod tests {
                     false,
                     Some("farm"),
                     None,
-                    true,
                     None,
                     Some(&fake_pw_file),
                     &mut a1_wrong_sas_io,
@@ -6887,7 +6803,6 @@ mod tests {
                     true,
                     Some("farm"),
                     None,
-                    true,
                     None,
                     Some(&fake_pw_file),
                     &mut a1_fwd_json_io,
@@ -7270,46 +7185,17 @@ mod tests {
         let fx = setup_local_pen_fixture().await;
         const FAST_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
 
-        // 1. `--client-only` with non-interactive `--verify`, `--json`, or non-interactive bare open
-        //    fails closed fast; interactive foreground `open --verify --client-only` is allowed (`D-133`).
-        for (verify, json, interactive) in [
-            (true, true, true),
-            (true, false, false),
-            (false, true, true),
-            (false, false, false),
+        // 1. `--client-only` is rejected by Clap on `hogman open` across all modes (`D-136`).
+        for bad_argv in [
+            vec!["hogman", "open", "--client-only"],
+            vec!["hogman", "open", "--verify", "--client-only"],
+            vec!["hogman", "open", "--json", "--client-only"],
+            vec!["hogman", "open", "--own-device", "--client-only"],
+            vec!["hogman", "open", "--one", "--client-only"],
         ] {
-            let mut io = if interactive {
-                io_int(&[])
-            } else {
-                io_non_int(&[])
-            };
-            let err = tokio::time::timeout(
-                FAST_GUARD_TIMEOUT,
-                Box::pin(run_pobox_open_with_options_and_loop_controls(
-                    fx.owner_dir.path(),
-                    true,
-                    json,
-                    OpenDoorCliOptions {
-                        pen: Some("farm"),
-                        verify,
-                        client_only: true,
-                        ..Default::default()
-                    },
-                    Duration::from_millis(10),
-                    50,
-                    None,
-                    std::future::pending::<()>(),
-                    &mut io,
-                )),
-            )
-            .await
-            .expect("--client-only guard must fail fast without entering wait loop")
-            .expect_err("--client-only must fail closed outside interactive foreground join doors");
             assert!(
-                err.to_string()
-                    .contains("--client-only only applies to interactive foreground join doors")
-                    && err.to_string().contains("hogman inbox approve --client-only"),
-                "unexpected error: {err}"
+                <super::super::Cli as clap::Parser>::try_parse_from(&bad_argv).is_err(),
+                "`--client-only` must be rejected by clap on `hogman open`: {bad_argv:?}"
             );
         }
 
@@ -7563,39 +7449,6 @@ mod tests {
             )
             .await
             .unwrap();
-
-            // `--client-only` with piped stdout also fails closed fast.
-            let mut io_co = PipedStdoutTtyIo {
-                out: String::new(),
-                prompts: String::new(),
-            };
-            let err = tokio::time::timeout(
-                FAST_GUARD_TIMEOUT,
-                Box::pin(run_pobox_open_with_options_and_loop_controls(
-                    fx.owner_dir.path(),
-                    true,
-                    false,
-                    OpenDoorCliOptions {
-                        pen: Some("farm"),
-                        client_only: true,
-                        ..Default::default()
-                    },
-                    Duration::from_millis(10),
-                    50,
-                    None,
-                    std::future::pending::<()>(),
-                    &mut io_co,
-                )),
-            )
-            .await
-            .expect("--client-only with piped stdout must fail fast")
-            .expect_err("--client-only with piped stdout must fail closed");
-            assert!(
-                err.to_string()
-                    .contains("--client-only only applies to interactive foreground join doors")
-                    && err.to_string().contains("hogman inbox approve --client-only"),
-                "unexpected error: {err}"
-            );
         }
         })
         .await;
@@ -7658,7 +7511,8 @@ mod tests {
                     .unwrap();
             }
 
-            // Open a foreground auto-approve door capped at 3 joins (`--max 3`), `--client-only`.
+            // Open a foreground auto-approve door capped at 3 joins (`--max 3`).
+            // Programmatic/mobile joiners knocking with `wants_host = false` MUST keep `is_host = false`!
             let mut open_store = fx.store();
             let open_hot = fx.hot();
             let open_owner = open_owner_vault_with_cache(
@@ -7700,12 +7554,12 @@ mod tests {
             let j1_dir = TempStateDir::new("d132-j1");
             let j2_dir = TempStateDir::new("d132-j2");
             let j3_dir = TempStateDir::new("d132-j3");
-            // 1. Collides with OWNER's handle ("alice") -> must become "alice-2" with fresh member_id!
-            let j1 = knock_submit(j1_dir.path(), &client, &opened.door_key, "alice", "laptop-1", true).await;
+            // 1. Collides with OWNER's handle ("alice") -> must become "alice-2" with fresh member_id (`wants_host=false` stays `is_host=false`)!
+            let j1 = knock_submit(j1_dir.path(), &client, &opened.door_key, "alice", "laptop-1", false).await;
             // 2. Collides with RETIRED handle ("carol") -> must become "carol-2" with fresh member_id!
-            let j2 = knock_submit(j2_dir.path(), &client, &opened.door_key, "carol", "laptop-2", true).await;
+            let j2 = knock_submit(j2_dir.path(), &client, &opened.door_key, "carol", "laptop-2", false).await;
             // 3. Also collides with "alice" -> must become "alice-3" with fresh member_id!
-            let j3 = knock_submit(j3_dir.path(), &client, &opened.door_key, "alice", "laptop-3", true).await;
+            let j3 = knock_submit(j3_dir.path(), &client, &opened.door_key, "alice", "laptop-3", false).await;
 
             let mut loop_io = io_int(&[]);
             let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -7721,7 +7575,6 @@ mod tests {
                     invalid_drop_ceiling: 50,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: true,
                 },
                 async move {
                     let _ = rx.await;
@@ -7752,7 +7605,7 @@ mod tests {
             assert!(out.contains("✓ @alice-3 (laptop-3) joined — remove anytime: hogman kick alice-3"));
 
             // Verify every joiner got a brand-new distinct member_id (never owner_mid or retired_mid)
-            // and `--client-only` forced `is_host == false` with zero CertGrants!
+            // and wire `wants_host == false` stayed `is_host == false` with zero CertGrants!
             let final_store = fx.store();
             let final_rec = final_store.find_by_slug("farm").unwrap();
             let final_dir = final_rec.directory.as_ref().unwrap();
@@ -7772,7 +7625,7 @@ mod tests {
                 );
                 assert!(
                     !final_state.is_host_active(&pk),
-                    "--client-only must keep is_host=false for {expected_handle}"
+                    "wants_host=false must keep is_host=false for {expected_handle}"
                 );
             }
             assert!(
@@ -7830,7 +7683,6 @@ mod tests {
                     invalid_drop_ceiling: 50,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: false,
                 },
                 async move {
                     let _ = rx2.await;
@@ -7944,7 +7796,6 @@ mod tests {
                     invalid_drop_ceiling: 3,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: false,
                 },
                 async move {
                     let _ = rx3.await;
@@ -8203,7 +8054,6 @@ mod tests {
                     invalid_drop_ceiling: 50,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: false,
                 },
                 std::future::pending::<()>(),
                 &mut batch_io,
@@ -8268,8 +8118,17 @@ mod tests {
             let gid = fx.gid();
 
             // 1. Piped stdout (`stdin=TTY, stdout=pipe`) and `--json` return immediately for `--verify`
-            //    without blocking, and `--client-only` fails closed on non-TTY `--verify` hinting
-            //    `hogman inbox approve --client-only`.
+            //    without blocking, and `--client-only` is rejected by Clap (`D-136`).
+            assert!(
+                <super::super::Cli as clap::Parser>::try_parse_from([
+                    "hogman",
+                    "open",
+                    "--verify",
+                    "--client-only",
+                ])
+                .is_err(),
+                "`open --verify --client-only` must be rejected by clap"
+            );
             let mut piped_io = io_int(&[]).with_stdout_tty(false);
             let piped_open = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -8325,29 +8184,9 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut co_err_io = io_non_int(&[]);
-            let co_err = Box::pin(run_pobox_open_with_options_and_loop_controls(
-                fx.owner_dir.path(),
-                true,
-                false,
-                OpenDoorCliOptions {
-                    pen: Some("farm"),
-                    verify: true,
-                    client_only: true,
-                    ..Default::default()
-                },
-                Duration::from_millis(10),
-                50,
-                None,
-                std::future::pending::<()>(),
-                &mut co_err_io,
-            ))
-            .await
-            .expect_err("non-TTY --verify --client-only must fail closed");
-            assert!(co_err.to_string().contains("hogman inbox approve --client-only"));
-
             // 2. Foreground `open --verify` loop: bare `y` refused, wrong SAS refused, `d` declines + acks,
-            //    exact 6-digit SAS approves with `--client-only` forcing `is_host == false`!
+            //    exact 6-digit SAS preserves `wants_host=false` as `is_host=false` (never silently upgrades)
+            //    and admits desktop `wants_host=true` as `is_host=true`!
             let opened = fx.open_join(5).await;
             let j1 = TempStateDir::new("k-fgv-1");
             let k1 = knock_submit(j1.path(), &client, &opened.door_key, "bad1", "box1", false).await;
@@ -8356,10 +8195,12 @@ mod tests {
             let j3 = TempStateDir::new("k-fgv-3");
             let k3 = knock_submit(j3.path(), &client, &opened.door_key, "declined", "box3", false).await;
             let j4 = TempStateDir::new("k-fgv-4");
-            let k4 = knock_submit(j4.path(), &client, &opened.door_key, "alice", "alice-srv", true).await;
+            let k4 = knock_submit(j4.path(), &client, &opened.door_key, "alice", "alice-phone", false).await;
+            let j5 = TempStateDir::new("k-fgv-5");
+            let k5 = knock_submit(j5.path(), &client, &opened.door_key, "bob", "bob-srv", true).await;
 
             let wrong_sas = if k2.sas == "000-000" { "999-999" } else { "000-000" };
-            let mut fg_io = io_int(&["y\n", wrong_sas, "d\n", k4.sas.as_str()]);
+            let mut fg_io = io_int(&["y\n", wrong_sas, "d\n", k4.sas.as_str(), k5.sas.as_str()]);
             let mut store = fx.store();
             let hot = fx.hot();
             let owner = fx.owner();
@@ -8371,28 +8212,36 @@ mod tests {
                 &fx.sk_owner,
                 &opened,
                 AutoApproveLoopConfig {
-                    max_approvals: 1,
+                    max_approvals: 2,
                     invalid_drop_ceiling: 50,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: true,
                 },
                 std::future::pending::<()>(),
                 &mut fg_io,
             )
             .await
             .expect("foreground verify loop succeeds");
-            assert_eq!(approved, 1);
+            assert_eq!(approved, 2);
             assert!(fg_io.prompts().contains("Verification code mismatch; join request NOT approved."));
             assert!(fg_io.prompts().contains("Declined join request."));
             assert!(fg_io.outputs().contains("Approved 'alice'"));
+            assert!(fg_io.outputs().contains("Approved 'bob'"));
 
             let st = fx.store().load_pen_authority_log_readonly(&gid).unwrap().unwrap();
             assert!(!st.active_devices().contains_key(&k1.device_pubkey), "bare y must not approve");
             assert!(!st.active_devices().contains_key(&k2.device_pubkey), "wrong SAS must not approve");
             assert!(!st.active_devices().contains_key(&k3.device_pubkey), "d must decline, not approve");
             let alice_dev = st.active_devices().get(&k4.device_pubkey).expect("alice must be approved");
-            assert!(!alice_dev.is_host, "--client-only on open --verify must force is_host=false");
+            assert!(
+                !alice_dev.is_host,
+                "programmatic wants_host=false on open --verify must remain is_host=false"
+            );
+            let bob_dev = st.active_devices().get(&k5.device_pubkey).expect("bob must be approved");
+            assert!(
+                bob_dev.is_host,
+                "desktop wants_host=true on open --verify must become is_host=true"
+            );
             assert!(
                 fx.mock.lock().unwrap().acked_door_drops.len() >= 2,
                 "declined + approved drops must be acknowledged"
@@ -8497,7 +8346,6 @@ mod tests {
                     invalid_drop_ceiling: 50,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: false,
                 },
                 None, // NO password_file!
                 std::future::pending::<()>(),
@@ -8548,7 +8396,6 @@ mod tests {
                     invalid_drop_ceiling: 50,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: false,
                 },
                 Some(&pw_file),
                 std::future::pending::<()>(),
@@ -8595,7 +8442,6 @@ mod tests {
                     invalid_drop_ceiling: 50,
                     poll_interval: Duration::from_millis(10),
                     ttl: Duration::from_secs(5),
-                    client_only: false,
                 },
                 None,
                 std::future::pending::<()>(),
@@ -8633,7 +8479,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 None,
                 None,
                 &mut non_tty_io,
@@ -8654,7 +8499,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 None,
                 None,
                 &mut piped_io,
@@ -8672,7 +8516,6 @@ mod tests {
                     false,
                     Some("farm"),
                     None,
-                    false,
                     Some("12345"),
                     None,
                     &mut bad_fmt_io,
@@ -8694,7 +8537,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 Some(wrong_code),
                 None,
                 &mut wrong_io,
@@ -8712,7 +8554,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 Some(compact_k1.as_str()),
                 None,
                 &mut ok_code_io,
@@ -8734,7 +8575,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 Some(k2.sas.as_str()),
                 None,
                 &mut ambig_io,
@@ -8757,7 +8597,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 Some(k_own.sas.as_str()),
                 None,
                 &mut own_col_io,
@@ -8798,7 +8637,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 Some(k_carol.sas.as_str()),
                 None,
                 &mut restore_io,
@@ -8931,7 +8769,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 Some(a2_knock.sas.as_str()),
                 None,
                 &mut ambig_no_id_io,
@@ -8956,7 +8793,6 @@ mod tests {
                 false,
                 Some("farm"),
                 Some(mem_door_hex.as_str()),
-                false,
                 Some(a2_knock.sas.as_str()),
                 None,
                 &mut ambig_with_id_io,
@@ -8989,7 +8825,6 @@ mod tests {
                 false,
                 Some("farm"),
                 None,
-                false,
                 Some(a2_knock.sas.as_str()),
                 None,
                 &mut ok_io,

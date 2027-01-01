@@ -547,7 +547,6 @@ async fn e2e_server_auto_90d_grant_renew_and_doctor_warning() {
             "renewpen",
             "--handle",
             "owner",
-            "--client-only",
             "--registry",
             &reg_url,
         ],

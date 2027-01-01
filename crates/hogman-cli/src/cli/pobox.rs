@@ -2375,25 +2375,32 @@ mod tests {
             "dev-lab",
             "--code",
             "123-456",
-            "--client-only",
         ])
         .expect("parse `hogman inbox approve --code`");
         match appr.command {
             Commands::Inbox(a) => match a.action {
-                Some(InboxCommand::Approve {
-                    pen,
-                    code,
-                    client_only,
-                    ..
-                }) => {
+                Some(InboxCommand::Approve { pen, code, .. }) => {
                     assert_eq!(pen.as_deref(), Some("dev-lab"));
                     assert_eq!(code.as_deref(), Some("123-456"));
-                    assert!(client_only);
                 }
                 other => panic!("unexpected: {other:?}"),
             },
             other => panic!("unexpected: {other:?}"),
         }
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "inbox",
+                "approve",
+                "--pen",
+                "dev-lab",
+                "--code",
+                "123-456",
+                "--client-only",
+            ])
+            .is_err(),
+            "`hogman inbox approve --client-only` must be rejected by clap (D-136)"
+        );
     }
 
     #[tokio::test]

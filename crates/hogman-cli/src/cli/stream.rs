@@ -730,7 +730,7 @@ fn format_listen_not_host_error(
         format!(
             "this device ({}) is not an active server (is_host=true) in pen '{pen_display}'; \
              `hogman listen` requires `is_host=true` on this device — \
-             re-enroll this device without `--client-only` to enable hosting",
+             re-enroll this device to enable hosting",
             sanitize_cli_display(&device_display),
         )
     } else {
@@ -743,7 +743,7 @@ fn format_listen_not_host_error(
         format!(
             "this device ({}) is not an active server (is_host=true) in pen '{pen_display}'; \
              `hogman listen` requires `is_host=true` on this device — \
-             ask the pen owner{owner_who} to re-enroll this device without `--client-only`",
+             ask the pen owner{owner_who} to re-enroll this device to enable hosting",
             sanitize_cli_display(&device_display),
         )
     }
@@ -2822,23 +2822,24 @@ mod tests {
         let non_owner_msg = format_listen_not_host_error(&bob_rec, &state, false);
         assert!(non_owner_msg.contains("is_host=true"), "msg={non_owner_msg}");
         assert!(
-            non_owner_msg.contains("re-enroll this device without `--client-only`"),
+            non_owner_msg.contains("re-enroll this device to enable hosting"),
             "msg={non_owner_msg}"
         );
         assert!(non_owner_msg.contains("@alice"), "msg={non_owner_msg}");
         assert!(
-            !non_owner_msg.contains("hogman server enable"),
+            !non_owner_msg.contains("hogman server enable")
+                && !non_owner_msg.contains("--client-only"),
             "msg={non_owner_msg}"
         );
 
         let owner_msg = format_listen_not_host_error(&bob_rec, &state, true);
         assert!(owner_msg.contains("is_host=true"), "msg={owner_msg}");
         assert!(
-            owner_msg.contains("re-enroll this device without `--client-only`"),
+            owner_msg.contains("re-enroll this device to enable hosting"),
             "msg={owner_msg}"
         );
         assert!(
-            !owner_msg.contains("hogman server enable"),
+            !owner_msg.contains("hogman server enable") && !owner_msg.contains("--client-only"),
             "msg={owner_msg}"
         );
     }

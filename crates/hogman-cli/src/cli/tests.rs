@@ -229,7 +229,6 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--handle",
             "alice",
-            "--server",
             "--offline",
             "--no-service",
             "--no-browser-setup",
@@ -518,7 +517,6 @@ fn clap_parses_all_v2_subcommands() {
             "alice",
             "--device-name",
             "newbox",
-            "--client-only",
             "--stolen",
             "--yes",
         ],
@@ -580,7 +578,7 @@ fn clap_parses_all_v2_subcommands() {
     }
 
     for argv in [
-        // #4371: --is-host is replaced by --server.
+        // #4371: --is-host is replaced; D-136: dead hidden `init --server` and `--client-only` on all 5 commands are rejected.
         vec![
             "hogman",
             "init",
@@ -590,6 +588,33 @@ fn clap_parses_all_v2_subcommands() {
             "alice",
             "--is-host",
         ],
+        vec![
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--server",
+        ],
+        vec![
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--client-only",
+        ],
+        vec!["hogman", "open", "--pen", "myfarm", "--client-only"],
+        vec![
+            "hogman",
+            "knock",
+            "hgd1.aaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccc",
+            "--client-only",
+        ],
+        vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--client-only"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--client-only"],
         // #4375: inbox approve MUST NOT accept --is-host or --server (role comes from verified enc_meta).
         vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--is-host"],
         vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--server"],
@@ -1603,7 +1628,7 @@ async fn phase2b_pen_use_lifecycle_and_local_relays_isolation() {
 
     // Initialize two offline server pens (`alpha` and `beta`).
     for slug in ["alpha", "beta"] {
-        init_offline_pen(&state_dir, slug, "alice", "alice-srv", &["--server"]).await;
+        init_offline_pen(&state_dir, slug, "alice", "alice-srv", &[]).await;
     }
 
     // Verify `config.relays` was NEVER owner-signed into DirectorySnapshot on `init`!
@@ -2469,6 +2494,10 @@ fn d134_cli_pen_recover_help_visibility_and_removed_flags_rejected() {
         Cli::try_parse_from(["hogman", "pen", "recover", "--revoke-all-others"]).is_err(),
         "--revoke-all-others must be rejected by clap"
     );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--client-only"]).is_err(),
+        "--client-only must be rejected by clap (D-136)"
+    );
     // Mutually exclusive mode combinations MUST fail to parse!
     assert!(
         Cli::try_parse_from(["hogman", "pen", "recover", "--stolen", "--revoke", &pk]).is_err()
@@ -2491,7 +2520,6 @@ fn d134_cli_pen_recover_help_visibility_and_removed_flags_rejected() {
         "boss",
         "--device-name",
         "rescue-mac",
-        "--client-only",
         "--stolen",
         "--yes",
         "--clear-retired-handles",
@@ -2509,7 +2537,6 @@ fn d134_cli_pen_recover_help_visibility_and_removed_flags_rejected() {
             );
             assert_eq!(args.handle.as_deref(), Some("boss"));
             assert_eq!(args.device_name.as_deref(), Some("rescue-mac"));
-            assert!(args.client_only);
             assert!(args.stolen);
             assert!(args.yes);
             assert!(args.clear_retired_handles);
@@ -2928,24 +2955,84 @@ async fn low_status_rejects_symlink_and_world_readable_owner_key_file() {
 }
 
 #[tokio::test]
-async fn init_client_only_sets_founding_device_is_host_false() {
-    let tmp = TempStateDir::new("cli-init-client-only");
-    let dir = tmp.child("state");
+async fn d136_client_only_removed_from_all_cli_commands_and_init_defaults_to_host() {
+    use clap::CommandFactory;
 
+    // 1. Clap rejects `--client-only` on all 5 commands (`init`, `open`, `knock`, `inbox approve`, `pen recover`)
+    //    and rejects dead hidden `init --server`, while keeping `issue-grant --server` and hidden `knock --server`.
+    for bad_argv in [
+        vec!["hogman", "init", "--client-only"],
+        vec!["hogman", "init", "--pen", "p", "--handle", "alice", "--server"],
+        vec!["hogman", "open", "--client-only"],
+        vec!["hogman", "open", "--verify", "--client-only"],
+        vec!["hogman", "knock", "--client-only"],
+        vec!["hogman", "inbox", "approve", "--client-only"],
+        vec!["hogman", "pen", "recover", "--client-only"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad_argv).is_err(),
+            "removed CLI flag must be rejected by clap: {bad_argv:?}"
+        );
+    }
+    assert!(
+        Cli::try_parse_from(["hogman", "issue-grant", "--pen", "myfarm", "--server", "nas"])
+            .is_ok(),
+        "`issue-grant --server <host>` must remain intact"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "knock", "--server"]).is_ok(),
+        "hidden `knock --server` no-op stays accepted for installer/hostd compatibility"
+    );
+
+    // 2. `--client-only` must not appear anywhere in `--help` for any of the 5 commands.
+    let mut root = Cli::command();
+    let helps = [
+        ("init", root.find_subcommand_mut("init").unwrap().render_help().to_string()),
+        ("open", root.find_subcommand_mut("open").unwrap().render_help().to_string()),
+        ("knock", root.find_subcommand_mut("knock").unwrap().render_help().to_string()),
+        (
+            "inbox approve",
+            root.find_subcommand_mut("inbox")
+                .unwrap()
+                .find_subcommand_mut("approve")
+                .unwrap()
+                .render_help()
+                .to_string(),
+        ),
+        (
+            "pen recover",
+            root.find_subcommand_mut("pen")
+                .unwrap()
+                .find_subcommand_mut("recover")
+                .unwrap()
+                .render_help()
+                .to_string(),
+        ),
+    ];
+    for (cmd_name, help_text) in helps {
+        assert!(
+            !help_text.contains("--client-only"),
+            "`--client-only` leaked into `{cmd_name} --help`:\n{help_text}"
+        );
+    }
+
+    // 3. Default `hogman init --offline` sets `is_host = true` on local record and Layer-0 authority log.
+    let tmp = TempStateDir::new("cli-init-default-host");
+    let dir = tmp.child("state");
     run_cli_args([
         "hogman", "--state-dir", dir.to_str().unwrap(), "--allow-insecure-http", "init",
-        "--pen", "clientpen", "--handle", "alice", "--device-name", "alice-laptop",
+        "--pen", "hostpen", "--handle", "alice", "--device-name", "alice-laptop",
         "--registry", "http://127.0.0.1:8080", "--relay", "http://127.0.0.1:3340",
-        "--client-only", "--offline",
+        "--offline", "--no-service", "--no-browser-setup",
     ])
     .await
-    .expect("init --client-only offline succeeds");
+    .expect("init offline succeeds");
 
     let mut store = ClientStore::open(dir).unwrap();
-    let rec = store.find_by_slug("clientpen").expect("pen stored").clone();
+    let rec = store.find_by_slug("hostpen").expect("pen stored").clone();
     assert!(
-        !rec.is_host,
-        "hogman init --client-only must set rec.is_host = false"
+        rec.is_host,
+        "hogman init must set rec.is_host = true on founding device"
     );
     let st = store
         .load_pen_authority_log(&rec.group_id)
@@ -2954,8 +3041,8 @@ async fn init_client_only_sets_founding_device_is_host_false() {
     assert!(
         st.active_devices()
             .iter()
-            .any(|(pk, d)| *pk == rec.device_pubkey && !d.is_host),
-        "hogman init --client-only must set is_host = false on founding device in authority log"
+            .any(|(pk, d)| *pk == rec.device_pubkey && d.is_host),
+        "hogman init must set is_host = true on founding device in authority log"
     );
 }
 
@@ -4491,7 +4578,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     );
 
     // 2. Initialize an offline hosting pen.
-    init_offline_pen(&tmp, "lab", "alice", "box1", &["--server"]).await;
+    init_offline_pen(&tmp, "lab", "alice", "box1", &[]).await;
 
     let mut store = ClientStore::open(tmp.clone()).unwrap();
     let hot_kc = open_hot_keychain(&tmp).unwrap();
@@ -4756,12 +4843,16 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
             "open --help must expose {expected}:\n{open_help}"
         );
     }
-    for hidden in ["--ttl", "--max-drops", "--one", "--client-only"] {
+    for hidden in ["--ttl", "--max-drops", "--one"] {
         assert!(
             !open_help.contains(&format!("  {hidden}")),
             "open --help must keep {hidden} out of the visible flag list:\n{open_help}"
         );
     }
+    assert!(
+        !open_help.contains("--client-only"),
+        "open --help must not mention removed --client-only flag:\n{open_help}"
+    );
     assert!(
         open_help.contains("auto-approves") && open_help.contains("Ctrl-C"),
         "open --help must include clear auto-approve warning in after_help:\n{open_help}"
@@ -4775,7 +4866,6 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
             verify,
             show,
             one,
-            client_only,
             pen,
             ..
         } => {
@@ -4783,7 +4873,6 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
             assert!(!verify);
             assert!(!show);
             assert!(!one);
-            assert!(!client_only);
             assert_eq!(pen.as_deref(), Some("myfarm"));
         }
         other => panic!("unexpected: {other:?}"),
@@ -4794,7 +4883,6 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
         "--pen",
         "myfarm",
         "--one",
-        "--client-only",
         "--ttl",
         "10m",
     ])
@@ -4803,13 +4891,11 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
     {
         Commands::Open {
             one,
-            client_only,
             ttl,
             max_drops,
             ..
         } => {
             assert!(one);
-            assert!(client_only);
             assert_eq!(ttl.as_deref(), Some("10m"));
             assert_eq!(max_drops, None);
         }
@@ -4833,6 +4919,7 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
         vec!["hogman", "open", "--one", "--show"],
         vec!["hogman", "open", "--one", "--max", "2"],
         vec!["hogman", "open", "--one", "--own-device"],
+        vec!["hogman", "open", "--client-only"],
         vec!["hogman", "open", "--client-only", "--own-device"],
         vec!["hogman", "open", "--client-only", "--show"],
     ] {

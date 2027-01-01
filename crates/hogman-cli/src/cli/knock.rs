@@ -50,7 +50,8 @@ use crate::ops::{
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
     ClientStore, HotKeychainStore, OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache,
-    list_door_index, open_hot_keychain, open_owner_vault_readonly, open_owner_vault_with_cache,
+    delete_door_secret, list_door_index, open_hot_keychain, open_owner_vault_readonly,
+    open_owner_vault_with_cache,
 };
 
 use super::DEFAULT_REGISTRY_URL;
@@ -76,6 +77,14 @@ pub trait ApprovePromptIo {
     fn is_interactive(&self) -> bool {
         false
     }
+    fn is_stdout_tty(&self) -> bool {
+        self.is_interactive()
+    }
+    /// Returns `true` only when BOTH `stdin` and `stdout` are live terminals (so piped stdout
+    /// like `key=$(hogman open)` or `hogman open | pbcopy` never hangs in foreground auto-approve).
+    fn is_foreground_tty(&self) -> bool {
+        self.is_interactive() && self.is_stdout_tty()
+    }
     fn is_prompt_tty(&self) -> bool {
         self.is_interactive()
     }
@@ -95,6 +104,10 @@ pub(super) struct StdApproveIo;
 impl ApprovePromptIo for StdApproveIo {
     fn is_interactive(&self) -> bool {
         io::stdin().is_terminal()
+    }
+
+    fn is_stdout_tty(&self) -> bool {
+        io::stdout().is_terminal()
     }
 
     fn is_prompt_tty(&self) -> bool {
@@ -782,7 +795,7 @@ where
     IO: ApprovePromptIo,
     FShutdown: std::future::Future<Output = ()>,
 {
-    let auto_approve = !opts.own_device && !opts.verify && !json && io.is_interactive();
+    let auto_approve = !opts.own_device && !opts.verify && !json && io.is_foreground_tty();
     if opts.client_only && !auto_approve {
         bail!(
             "--client-only only applies to foreground auto-approve doors; use 'hogman approve --client-only' for verified doors"
@@ -899,31 +912,64 @@ where
     }
 
     // Auto-approve foreground mode (`DoorKind::JoinPen` strictly).
-    let sk_owner = load_owner_secret_key(&owner, opened.group_id)?;
-    let rec = resolve_pen(&store, &opened.group_id.to_hex())?.clone();
-    let client =
-        RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    let sk_owner = match load_owner_secret_key(&owner, opened.group_id) {
+        Ok(sk) => sk,
+        Err(err) => {
+            let _ = delete_door_secret(&store, &hot, &opened.door_id);
+            return Err(err);
+        }
+    };
+    let rec = match resolve_pen(&store, &opened.group_id.to_hex()) {
+        Ok(rec) => rec.clone(),
+        Err(err) => {
+            let _ = delete_door_secret(&store, &hot, &opened.door_id);
+            drop(sk_owner);
+            return Err(err);
+        }
+    };
+    let client = match RegistryClient::for_state_dir(
+        state_dir,
+        rec.registry_url.clone(),
+        allow_insecure_http,
+    ) {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = delete_door_secret(&store, &hot, &opened.door_id);
+            drop(sk_owner);
+            return Err(err.into());
+        }
+    };
     let max_approvals = usize::from(opened.max_drops);
-    emit_auto_approve_opened_output(&opened, ttl_secs, max_approvals, opts.client_only, io)?;
-
-    let loop_res = run_auto_approve_door_loop(
-        &mut store,
-        &hot,
-        &owner,
-        &client,
-        &sk_owner,
+    let loop_res = match emit_auto_approve_opened_output(
         &opened,
-        AutoApproveLoopConfig {
-            max_approvals,
-            invalid_drop_ceiling,
-            poll_interval,
-            ttl: loop_ttl_override.unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
-            client_only: opts.client_only,
-        },
-        shutdown,
+        ttl_secs,
+        max_approvals,
+        opts.client_only,
         io,
-    )
-    .await;
+    ) {
+        Ok(()) => {
+            run_auto_approve_door_loop(
+                &mut store,
+                &hot,
+                &owner,
+                &client,
+                &sk_owner,
+                &opened,
+                AutoApproveLoopConfig {
+                    max_approvals,
+                    invalid_drop_ceiling,
+                    poll_interval,
+                    ttl: loop_ttl_override
+                        .unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
+                    client_only: opts.client_only,
+                },
+                shutdown,
+                io,
+            )
+            .await
+        }
+        Err(err) => Err(err.into()),
+    };
 
     // Guaranteed cleanup on EVERY exit path (`Ctrl-C` / `SIGTERM` / timeout / max reached / error):
     if let Err(close_err) = close_pobox_door(
@@ -5656,9 +5702,11 @@ mod tests {
 
     #[tokio::test]
     async fn d132_open_mode_guards_verify_own_device_json_non_tty_ttl_cap_and_client_only() {
+        Box::pin(async {
         let fx = setup_local_pen_fixture().await;
+        const FAST_GUARD_TIMEOUT: Duration = Duration::from_secs(5);
 
-        // 1. `--client-only` with `--verify`, `--json`, or non-interactive fails closed.
+        // 1. `--client-only` with `--verify`, `--json`, or non-interactive fails closed fast.
         for (verify, json, interactive) in [
             (true, false, true),
             (false, true, true),
@@ -5669,23 +5717,27 @@ mod tests {
             } else {
                 io_non_int(&[])
             };
-            let err = run_pobox_open_with_options_and_loop_controls(
-                fx.owner_dir.path(),
-                true,
-                json,
-                OpenDoorCliOptions {
-                    pen: Some("farm"),
-                    verify,
-                    client_only: true,
-                    ..Default::default()
-                },
-                Duration::from_millis(10),
-                50,
-                None,
-                std::future::pending::<()>(),
-                &mut io,
+            let err = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    json,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        verify,
+                        client_only: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
             )
             .await
+            .expect("--client-only guard must fail fast without entering wait loop")
             .expect_err("--client-only must fail closed outside foreground auto-approve");
             assert!(
                 err.to_string()
@@ -5694,25 +5746,29 @@ mod tests {
             );
         }
 
-        // 2. Interactive bare `open --ttl 1h` (> 15m cap) fails closed before opening any door!
+        // 2. Interactive bare `open --ttl 1h` (> 15m cap) fails closed fast before opening any door!
         {
             let mut io = io_int(&[]);
-            let err = run_pobox_open_with_options_and_loop_controls(
-                fx.owner_dir.path(),
-                true,
-                false,
-                OpenDoorCliOptions {
-                    pen: Some("farm"),
-                    duration: Some("1h"),
-                    ..Default::default()
-                },
-                Duration::from_millis(10),
-                50,
-                None,
-                std::future::pending::<()>(),
-                &mut io,
+            let err = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        duration: Some("1h"),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
             )
             .await
+            .expect("TTL cap guard must fail fast without entering wait loop")
             .expect_err("auto-approve door > 15m must fail closed");
             assert!(
                 err.to_string().contains("capped at 15m") && err.to_string().contains("--verify"),
@@ -5721,26 +5777,30 @@ mod tests {
             assert!(fx.mock.lock().unwrap().doors.is_empty());
         }
 
-        // 3. Interactive `--verify` opens immediately and returns without waiting (pending shutdown never polled).
+        // 3. Interactive `--verify` opens immediately and returns fast without waiting.
         {
             let mut io = io_int(&[]);
-            let opened = run_pobox_open_with_options_and_loop_controls(
-                fx.owner_dir.path(),
-                true,
-                false,
-                OpenDoorCliOptions {
-                    pen: Some("farm"),
-                    duration: Some("1h"),
-                    verify: true,
-                    ..Default::default()
-                },
-                Duration::from_millis(10),
-                50,
-                None,
-                std::future::pending::<()>(),
-                &mut io,
+            let opened = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        duration: Some("1h"),
+                        verify: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
             )
             .await
+            .expect("--verify must return fast without entering wait loop")
             .expect("--verify must return immediately in verified mode");
             assert_eq!(opened.door_kind, DoorKind::JoinPen);
             assert!(io.outputs().contains("hogman approve"));
@@ -5757,25 +5817,29 @@ mod tests {
             .unwrap();
         }
 
-        // 4. Interactive `--own-device` NEVER auto-approves and returns immediately.
+        // 4. Interactive `--own-device` NEVER auto-approves and returns fast.
         {
             let mut io = io_int(&[]);
-            let opened = run_pobox_open_with_options_and_loop_controls(
-                fx.owner_dir.path(),
-                true,
-                false,
-                OpenDoorCliOptions {
-                    pen: Some("farm"),
-                    own_device: true,
-                    ..Default::default()
-                },
-                Duration::from_millis(10),
-                50,
-                None,
-                std::future::pending::<()>(),
-                &mut io,
+            let opened = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        own_device: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
             )
             .await
+            .expect("--own-device must return fast without entering wait loop")
             .expect("--own-device must return immediately in verified mode");
             assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
             assert_eq!(opened.max_drops, 1);
@@ -5794,24 +5858,28 @@ mod tests {
             .unwrap();
         }
 
-        // 5. `--json` even on interactive TTY returns JSON immediately (hogman-ops bot compatibility).
+        // 5. `--json` even on interactive TTY returns JSON fast (automation/bot compatibility).
         {
             let mut io = io_int(&[]);
-            let opened = run_pobox_open_with_options_and_loop_controls(
-                fx.owner_dir.path(),
-                true,
-                true,
-                OpenDoorCliOptions {
-                    pen: Some("farm"),
-                    ..Default::default()
-                },
-                Duration::from_millis(10),
-                50,
-                None,
-                std::future::pending::<()>(),
-                &mut io,
+            let opened = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    true,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
             )
             .await
+            .expect("--json open must return fast without entering wait loop")
             .expect("--json open must return immediately");
             let parsed: serde_json::Value = serde_json::from_str(io.outputs()).unwrap();
             assert_eq!(parsed["pen_slug"], "farm");
@@ -5826,6 +5894,143 @@ mod tests {
             .await
             .unwrap();
         }
+
+        // 6. Non-interactive bare `open` returns fast in verified mode (never auto-approves).
+        {
+            let mut io = io_non_int(&[]);
+            let opened = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
+            )
+            .await
+            .expect("non-interactive open must return fast without entering wait loop")
+            .expect("non-interactive open must return immediately in verified mode");
+            assert_eq!(opened.door_kind, DoorKind::JoinPen);
+            assert!(!io.outputs().contains("Waiting for joins"));
+            let _ = close_pobox_door(
+                &mut fx.store(),
+                &fx.hot(),
+                &fx.client(),
+                &fx.sk_owner,
+                &fx.gid(),
+                &opened.door_id,
+            )
+            .await
+            .unwrap();
+        }
+
+        // 7. Piped stdout with TTY stdin (e.g. `key=$(hogman open)` / `hogman open | pbcopy` /
+        //    `subprocess.run(..., capture_output=True)`) MUST NOT enter auto-approve or hang (`RUN-040`).
+        {
+            struct PipedStdoutTtyIo {
+                out: String,
+                prompts: String,
+            }
+            impl ApprovePromptIo for PipedStdoutTtyIo {
+                fn is_interactive(&self) -> bool {
+                    true
+                }
+                fn is_stdout_tty(&self) -> bool {
+                    false
+                }
+                fn read_line(&mut self) -> io::Result<Option<String>> {
+                    Ok(None)
+                }
+                fn write_prompt(&mut self, text: &str) -> io::Result<()> {
+                    self.prompts.push_str(text);
+                    Ok(())
+                }
+                fn write_output(&mut self, text: &str) -> io::Result<()> {
+                    self.out.push_str(text);
+                    Ok(())
+                }
+            }
+
+            let mut io = PipedStdoutTtyIo {
+                out: String::new(),
+                prompts: String::new(),
+            };
+            let opened = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io,
+                )),
+            )
+            .await
+            .expect("piped stdout with TTY stdin must return fast without entering wait loop")
+            .expect("piped stdout with TTY stdin must return immediately in verified mode");
+            assert_eq!(opened.door_kind, DoorKind::JoinPen);
+            assert!(!io.out.contains("Waiting for joins"));
+            assert!(io.out.contains("hogman approve"));
+            let _ = close_pobox_door(
+                &mut fx.store(),
+                &fx.hot(),
+                &fx.client(),
+                &fx.sk_owner,
+                &fx.gid(),
+                &opened.door_id,
+            )
+            .await
+            .unwrap();
+
+            // `--client-only` with piped stdout also fails closed fast.
+            let mut io_co = PipedStdoutTtyIo {
+                out: String::new(),
+                prompts: String::new(),
+            };
+            let err = tokio::time::timeout(
+                FAST_GUARD_TIMEOUT,
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        client_only: true,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    None,
+                    std::future::pending::<()>(),
+                    &mut io_co,
+                )),
+            )
+            .await
+            .expect("--client-only with piped stdout must fail fast")
+            .expect_err("--client-only with piped stdout must fail closed");
+            assert!(
+                err.to_string()
+                    .contains("--client-only only applies to foreground auto-approve doors"),
+                "unexpected error: {err}"
+            );
+        }
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -6252,6 +6457,227 @@ mod tests {
                 "hogman kick + reconcile_share_pins_with_state must orphan hosted share pins"
             );
             assert!(!post_kick_rec.pinned_share_hosts.contains_key("dave-app"));
+        })
+        .await;
+    }
+
+    struct KeyCaptureIo {
+        key_tx: Option<tokio::sync::oneshot::Sender<String>>,
+        out: String,
+        prompts: String,
+    }
+
+    impl ApprovePromptIo for KeyCaptureIo {
+        fn is_interactive(&self) -> bool {
+            true
+        }
+        fn read_line(&mut self) -> io::Result<Option<String>> {
+            Ok(None)
+        }
+        fn write_prompt(&mut self, text: &str) -> io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+        fn write_output(&mut self, text: &str) -> io::Result<()> {
+            self.out.push_str(text);
+            if let Some(pos) = text.find("hgd1.")
+                && let Some(tx) = self.key_tx.take()
+            {
+                let key = text[pos..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let _ = tx.send(key);
+            }
+            Ok(())
+        }
+    }
+
+    struct FailingEmitIo;
+
+    impl ApprovePromptIo for FailingEmitIo {
+        fn is_interactive(&self) -> bool {
+            true
+        }
+        fn read_line(&mut self) -> io::Result<Option<String>> {
+            Ok(None)
+        }
+        fn write_prompt(&mut self, _text: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_output(&mut self, _text: &str) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated broken pipe"))
+        }
+    }
+
+    /// Regression test killing mutation M10 (default 10-join cap on bare `hogman open`),
+    /// mutation M6 (per-batch overshoot break), and verifying best-effort door close on
+    /// early emit error before entering the foreground loop.
+    #[tokio::test]
+    async fn d132_bare_open_enforces_default_10_join_cap_batch_overshoot_and_early_emit_cleanup() {
+        Box::pin(async {
+            let fx = setup_local_pen_fixture().await;
+            let gid = fx.gid();
+
+            // 1. Bare `hogman open` (max_drops = None) MUST open with max_drops = 10,
+            //    auto-approve exactly 10 joiners, close the door immediately, and reject #11!
+            let (key_tx, key_rx) = tokio::sync::oneshot::channel::<String>();
+            let mut capture_io = KeyCaptureIo {
+                key_tx: Some(key_tx),
+                out: String::new(),
+                prompts: String::new(),
+            };
+            let client_for_knocks = fx.client();
+            let knocker_task = tokio::spawn(async move {
+                let door_key = key_rx.await.expect("open must emit hgd1 door key");
+                let mut joiner_dirs = Vec::new();
+                for i in 1..=10u32 {
+                    let dir = TempStateDir::new(&format!("d132-m10-j{i}"));
+                    let handle = format!("friend{i}");
+                    let dev = format!("laptop-{i}");
+                    let _ = knock_submit(dir.path(), &client_for_knocks, &door_key, &handle, &dev, false).await;
+                    joiner_dirs.push(dir);
+                }
+                (door_key, joiner_dirs)
+            });
+
+            let opened = tokio::time::timeout(
+                Duration::from_secs(15),
+                Box::pin(run_pobox_open_with_options_and_loop_controls(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    OpenDoorCliOptions {
+                        pen: Some("farm"),
+                        max_drops: None,
+                        ..Default::default()
+                    },
+                    Duration::from_millis(10),
+                    50,
+                    Some(Duration::from_secs(10)),
+                    std::future::pending::<()>(),
+                    &mut capture_io,
+                )),
+            )
+            .await
+            .expect("bare open must exit immediately after reaching the default 10-join cap")
+            .unwrap();
+            let (door_key, _joiner_dirs) = knocker_task.await.unwrap();
+
+            assert_eq!(
+                opened.max_drops, DEFAULT_AUTO_APPROVE_MAX_DROPS,
+                "bare open must default max_drops to 10 (not 100)"
+            );
+            assert!(capture_io.out.contains("max 10 joins"), "out={}", capture_io.out);
+            assert!(
+                capture_io.out.contains("Door closed (10 joined).\n"),
+                "bare open must close after 10 joins; out={}",
+                capture_io.out
+            );
+            assert!(fx.mock.lock().unwrap().doors.is_empty());
+            assert!(load_door_secret(&fx.hot(), &opened.door_id).unwrap().is_none());
+
+            // 11th knock after the 10-join cap must fail closed!
+            let j11_dir = TempStateDir::new("d132-m10-j11");
+            let j11_err = fetch_and_verify_door_for_knock(&fx.client(), &door_key)
+                .await
+                .expect_err("11th knock after bare open default 10-join cap must fail");
+            assert!(
+                j11_err.to_string().contains("closed, expired, or its key was already used"),
+                "unexpected 11th knock error: {j11_err}"
+            );
+            drop(j11_dir);
+
+            // 2. Batch overshoot (M6): single poll returns 3 valid drops when max_approvals == 2;
+            //    inner break MUST stop at 2 and NEVER admit the 3rd device!
+            let mut open_store = fx.store();
+            let open_hot = fx.hot();
+            let open_owner = fx.owner();
+            let opened_batch = open_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &open_owner,
+                "farm",
+                DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS,
+                Some(3),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            let b1_dir = TempStateDir::new("d132-m6-b1");
+            let b2_dir = TempStateDir::new("d132-m6-b2");
+            let b3_dir = TempStateDir::new("d132-m6-b3");
+            let b1 = knock_submit(b1_dir.path(), &fx.client(), &opened_batch.door_key, "batch1", "dev-1", false).await;
+            let b2 = knock_submit(b2_dir.path(), &fx.client(), &opened_batch.door_key, "batch2", "dev-2", false).await;
+            let b3 = knock_submit(b3_dir.path(), &fx.client(), &opened_batch.door_key, "batch3", "dev-3", false).await;
+            let mut batch_io = io_int(&[]);
+            let batch_approved = run_auto_approve_door_loop(
+                &mut open_store,
+                &open_hot,
+                &open_owner,
+                &fx.client(),
+                &fx.sk_owner,
+                &opened_batch,
+                AutoApproveLoopConfig {
+                    max_approvals: 2,
+                    invalid_drop_ceiling: 50,
+                    poll_interval: Duration::from_millis(10),
+                    ttl: Duration::from_secs(5),
+                    client_only: false,
+                },
+                std::future::pending::<()>(),
+                &mut batch_io,
+            )
+            .await
+            .unwrap();
+            assert_eq!(batch_approved, 2, "inner batch break must stop strictly at max_approvals");
+            close_pobox_door(
+                &mut open_store,
+                &open_hot,
+                &fx.client(),
+                &fx.sk_owner,
+                &gid,
+                &opened_batch.door_id,
+            )
+            .await
+            .unwrap();
+            let batch_state = fx.store().load_pen_authority_log_readonly(&gid).unwrap().unwrap();
+            assert!(batch_state.active_devices().contains_key(&b1.device_pubkey));
+            assert!(batch_state.active_devices().contains_key(&b2.device_pubkey));
+            assert!(
+                !batch_state.active_devices().contains_key(&b3.device_pubkey),
+                "3rd drop in an overshooting batch must NOT be approved"
+            );
+
+            // 3. Early emit error before loop MUST still close the opened door remotely and wipe local secret!
+            let mut fail_io = FailingEmitIo;
+            let emit_err = Box::pin(run_pobox_open_with_options_and_loop_controls(
+                fx.owner_dir.path(),
+                true,
+                false,
+                OpenDoorCliOptions {
+                    pen: Some("farm"),
+                    ..Default::default()
+                },
+                Duration::from_millis(10),
+                50,
+                Some(Duration::from_secs(5)),
+                std::future::pending::<()>(),
+                &mut fail_io,
+            ))
+            .await
+            .expect_err("broken pipe on emit must propagate error");
+            assert!(emit_err.to_string().contains("simulated broken pipe"));
+            assert!(
+                fx.mock.lock().unwrap().doors.is_empty(),
+                "early emit error must close the remote door best-effort"
+            );
+            assert!(
+                list_door_index(&fx.store()).unwrap().is_empty(),
+                "early emit error must wipe local door index entry"
+            );
         })
         .await;
     }

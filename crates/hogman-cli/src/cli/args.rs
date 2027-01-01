@@ -677,45 +677,58 @@ pub struct MsgArgs {
     pub file: Option<PathBuf>,
 }
 
-/// Arguments for `hogman recover`.
+/// Arguments for `hogman pen recover`.
 #[derive(Debug, Args)]
 pub struct RecoverArgs {
-    /// Pen slug to recover (explicitly required).
+    /// Pen slug to recover (optional on a blank machine; when supplied, locally verifies the
+    /// decrypted directory `pen_slug` matches before proceeding).
     #[arg(long)]
-    pub pen: String,
+    pub pen: Option<String>,
 
-    /// Explicit 64-hex active device pubkey(s) to KEEP during default revoke-all-others
-    /// recovery (repeatable).
-    #[arg(long = "keep-device", conflicts_with = "keep_all_others")]
-    pub keep_devices: Vec<String>,
+    /// Full theft lockdown: revokes all other active devices on an enrolled machine, or all
+    /// pre-existing active devices on a blank machine.
+    #[arg(long, conflicts_with_all = ["revoke", "revoke_none"])]
+    pub stolen: bool,
 
-    /// Preview the exact devices, grants, shares, and relays affected without signing,
-    /// submitting, or modifying any local or remote state.
+    /// Explicit 64-hex active device pubkey(s) to revoke surgically during `RotateOwner`
+    /// (repeatable; keeps all other surviving devices).
+    #[arg(
+        long = "revoke",
+        value_name = "PUBKEY",
+        conflicts_with_all = ["stolen", "revoke_none"]
+    )]
+    pub revoke: Vec<String>,
+
+    /// Rotate ownership and `GMK` without revoking any active devices.
+    #[arg(long = "revoke-none", conflicts_with_all = ["stolen", "revoke"])]
+    pub revoke_none: bool,
+
+    /// Preview the exact devices, risk flags, grants, shares, and enrollment plan without
+    /// signing, submitting, or modifying any local or remote state.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Skip the interactive pen-slug confirmation prompt (required for non-interactive runs).
+    /// Skip interactive confirmation prompts (required for non-interactive writes).
     #[arg(short = 'y', long, hide = true)]
     pub yes: bool,
 
-    /// Explicit 64-hex device pubkey(s) to revoke atomically during `RotateOwner` (repeatable).
-    /// By default all other active devices are revoked; pass `--keep-all-others` to revoke
-    /// ONLY the explicitly listed `--revoke` device(s).
-    #[arg(long = "revoke", hide = true)]
-    pub revoke: Vec<String>,
+    /// Registry base URL override for blank-machine recovery (defaults to `config.json`
+    /// `registry_url` or the build's default registry).
+    #[arg(long, hide = true)]
+    pub registry: Option<Url>,
 
-    /// Keep all currently active devices except those explicitly listed via `--revoke`
-    /// (surgical revocation mode; overrides the safe revoke-all-others default).
-    #[arg(long = "keep-all-others", hide = true, conflicts_with_all = ["keep_devices", "revoke_all_others"])]
-    pub keep_all_others: bool,
+    /// Member handle for blank-machine self-enrollment (inherits the owner's own handle
+    /// automatically when unambiguous).
+    #[arg(long, hide = true)]
+    pub handle: Option<String>,
 
-    /// Explicitly revoke every active Layer-0 device except this local device (safe default).
-    #[arg(
-        long = "revoke-all-others",
-        hide = true,
-        conflicts_with = "keep_all_others"
-    )]
-    pub revoke_all_others: bool,
+    /// Device display name for blank-machine self-enrollment (`^[a-z0-9][a-z0-9-]{0,31}$`).
+    #[arg(long, hide = true)]
+    pub device_name: Option<String>,
+
+    /// Enroll a blank recovering machine as client-only (`is_host=false`, no 90-day `CertGrant`).
+    #[arg(long, hide = true)]
+    pub client_only: bool,
 
     /// Optional explicit path to a persisted Layer-0 authority log file.
     #[arg(long, hide = true)]
@@ -1231,12 +1244,12 @@ pub enum PenCommand {
         offline: bool,
     },
 
-    /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
+    /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (prompted interactively or read from stdin; never passed via CLI arguments).
     ///
-    /// By default, revokes every active Layer-0 device except this local device (when active)
-    /// and revokes all active ACME CertGrants so zero thief-added devices, shares, or grants survive.
-    /// Prints a preview plan and requires typing the pen slug to confirm (or `--yes` non-interactively);
-    /// pass `--dry-run` to preview without signing or mutating state.
+    /// Supports interactive surgical device review, single-flag full theft lockdown (`--stolen`),
+    /// explicit surgical revocations (`--revoke <pubkey>...` or `--revoke-none`), and blank-machine
+    /// recovery without prior local state (omit `--pen` or pass `--pen <slug>` to verify).
+    /// Pass `--dry-run` to preview without signing or mutating state.
     Recover(Box<RecoverArgs>),
 
     /// Renew active HTTPS host ACME `CertGrant`s expiring within 30 days (Owner operation).

@@ -1163,7 +1163,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
         &owner,
         "recpen",
         &phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         None,
         false,
         true,
@@ -1208,7 +1208,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
         &owner,
         "recpen",
         &phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         None,
         false,
         true,
@@ -1663,7 +1663,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         &owner,
         "n5pen",
         &phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         None,
         false,
         true,
@@ -2043,8 +2043,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     use std::collections::BTreeSet;
 
     use crate::ops::{
-        PHASE_B_IDENTITY_UPGRADE_MSG, RecoveryRevocationPolicy, decrypt_latest_directory,
-        plan_recover_rotate_owner, recover_rotate_owner,
+        RecoveryRevocationPolicy, decrypt_latest_directory, recover_rotate_owner,
     };
     use hogman_dag::{MAX_RETIRED_HANDLES, MEMBER_ID_LEN, SignedDirectorySnapshot};
 
@@ -2143,9 +2142,8 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
         &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
-        RecoveryRevocationPolicy::RevokeAllOthers {
-            keep_devices: BTreeSet::from([alice1_pk]),
-            extra_revokes: BTreeSet::new(),
+        RecoveryRevocationPolicy::Surgical {
+            revoked_devices: BTreeSet::from([alice2_pk, bob_pk]),
         },
         None,
         false,
@@ -2271,7 +2269,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
         &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
-        RecoveryRevocationPolicy::default(), // strips alice1_pk, keeps owner_dev_pk
+        RecoveryRevocationPolicy::Stolen, // strips alice1_pk, keeps owner_dev_pk
         None,
         false,
         true,
@@ -2304,7 +2302,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
         &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
-        RecoveryRevocationPolicy::default(),
+        RecoveryRevocationPolicy::Stolen,
         None,
         false,
         true,
@@ -2322,31 +2320,40 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     assert_eq!(dir_4.handles_exhausted_at_unix, Some(exhausted_ts));
     assert_eq!(dir_4.members[&fx.owner_dev_pk].member_id, Some(mid_owner));
 
-    // Part 3: Fail closed cleanly with PHASE_B_IDENTITY_UPGRADE_MSG if recovery strips ALL
-    // active devices on a Phase-B pen (cannot drop retired_handles or emit invalid empty Phase-B).
-    let zero_surviving_err = plan_recover_rotate_owner(
-        &owner_store,
+    // Part 3 (D-134 Phase-B 0-survivor fix): If recovery strips ALL active devices on a Phase-B
+    // pen, RotateOwner MUST succeed with a clean empty DirectorySnapshot (`members: {}`,
+    // `retired_handles: {}`, `shares: {}`, `pen_slug_binding` + `owner_ek` set) that satisfies
+    // `validate_identity_invariants()` on all existing binaries instead of locking out recovery!
+    let out4 = Box::pin(recover_rotate_owner(
+        &mut owner_store,
+        &owner_hot,
+        &owner_vault,
         "myfarm",
         &fx.recovery_phrase,
-        RecoveryRevocationPolicy::RevokeAllOthers {
-            keep_devices: BTreeSet::new(),
-            extra_revokes: BTreeSet::from([fx.owner_dev_pk]),
+        RecoveryRevocationPolicy::Surgical {
+            revoked_devices: BTreeSet::from([fx.owner_dev_pk]),
         },
         None,
         false,
         true,
-    )
+    ))
     .await
-    .expect_err("Phase-B recovery leaving 0 surviving members must fail closed with upgrade msg");
-    assert_eq!(zero_surviving_err.to_string(), PHASE_B_IDENTITY_UPGRADE_MSG);
-    assert_eq!(
-        fx.registry
-            .authority_state(fx.group_id)
-            .unwrap()
-            .owner_epoch(),
-        4,
-        "failed Phase-B recovery plan must not mutate registry"
-    );
+    .expect("D-134 Phase-B 0-survivor recovery must succeed with valid empty DirectorySnapshot");
+    assert_eq!(out4.new_owner_epoch, 5);
+    assert!(out4.kept_devices.is_empty());
+    let st5 = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(st5.owner_epoch(), 5);
+    assert!(st5.active_devices().is_empty());
+    let gmk5 = load_verified_pen_gmk(&owner_hot, &st5).unwrap();
+    let inline_dir_5 = decrypt_latest_directory(&st5, &gmk5)
+        .unwrap()
+        .expect("inline RotateOwner 0-survivor directory must decrypt");
+    inline_dir_5.validate_display_fields().unwrap();
+    assert!(inline_dir_5.members.is_empty());
+    assert!(inline_dir_5.retired_handles.is_empty());
+    assert!(inline_dir_5.shares.is_empty());
+    assert!(inline_dir_5.pen_slug_binding.is_some());
+    assert!(inline_dir_5.owner_ek.is_some());
 
     fx.shutdown().await;
 }
@@ -3132,10 +3139,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         &o_store,
         "myfarm",
         &fx.recovery_phrase,
-        RecoveryRevocationPolicy::RevokeAllOthers {
-            keep_devices: std::collections::BTreeSet::from([fx.owner_dev_pk]),
-            extra_revokes: std::collections::BTreeSet::new(),
-        },
+        RecoveryRevocationPolicy::Stolen,
         None,
         false,
         true,

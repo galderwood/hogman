@@ -178,12 +178,15 @@ fn wipe_pending_ops_for_pen(state_dir: &Path, gid_hex: &str) {
         }
     };
     let prefix = format!("{gid_hex}-seq");
+    let recover_file = format!("{gid_hex}-recover.json");
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with(&prefix) && name_str.ends_with(".json") {
+        if (name_str.starts_with(&prefix) && name_str.ends_with(".json"))
+            || name_str == recover_file
+        {
             wipe_file_best_effort(&entry.path());
         }
     }

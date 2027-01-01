@@ -558,16 +558,19 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
         }
         PenCommand::Recover(args) => {
             let a = *args;
-            let _ = a.revoke_all_others;
             run_recover(
                 ctx,
                 RecoverCliOptions {
                     pen: a.pen,
-                    keep_devices: a.keep_devices,
+                    stolen: a.stolen,
                     revoke: a.revoke,
-                    keep_all_others: a.keep_all_others,
+                    revoke_none: a.revoke_none,
                     dry_run: a.dry_run,
                     yes: a.yes,
+                    registry: a.registry,
+                    handle: a.handle,
+                    device_name: a.device_name,
+                    client_only: a.client_only,
                     authority_log: a.authority_log,
                     offline: a.offline,
                     lock: a.lock,

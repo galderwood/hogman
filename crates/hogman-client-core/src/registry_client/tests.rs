@@ -767,3 +767,186 @@ fn rx12_and_rx13_claim_code_redaction_proxy_classifier_and_active_subscription_m
     .unwrap_err();
     assert!(!prose_only_err.is_active_subscription_block());
 }
+
+#[tokio::test]
+async fn recovery_challenge_and_lookup_wire_contract_is_slug_blind_and_fail_closed() {
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use hogman_dag::{CanonicalCbor, Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, wrap_gmk};
+
+    let gid = GroupId([0x3A; 32]);
+    let sk_rec = Ed25519SecretKey::generate().unwrap();
+    let rec_kem = HybridKemKeyPair::generate().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let wrapped = wrap_gmk(
+        &gmk,
+        &rec_kem.public_key().unwrap(),
+        &gid,
+        1,
+        2,
+        &sk_rec.public_key(),
+    )
+    .unwrap();
+    let wrap_hex = hex::encode(wrapped.to_canonical_cbor().unwrap());
+
+    let captured_requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_requests);
+    let responses: Arc<Mutex<Vec<(u16, String)>>> = Arc::new(Mutex::new(vec![
+        (
+            200,
+            serde_json::json!({
+                "challenge_hex": "00112233445566778899aabbccddeeff",
+                "expires_at_unix": 1_900_000_060i64,
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            serde_json::json!({
+                "group_id": gid.to_hex(),
+                "pinned_relay_url": "https://relay1.example",
+                "allowed_relay_urls": ["https://relay1.example"],
+                "recovery_wrap_owner_epoch": 1,
+                "recovery_wrap_gmk_epoch": 2,
+                "recovery_wrap_cbor_hex": wrap_hex,
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            serde_json::json!({
+                "group_id": gid.to_hex(),
+                "pinned_relay_url": "https://relay1.example",
+                "allowed_relay_urls": ["https://relay1.example"],
+                "recovery_wrap_owner_epoch": null,
+                "recovery_wrap_gmk_epoch": null,
+                "recovery_wrap_cbor_hex": null,
+            })
+            .to_string(),
+        ),
+        (
+            404,
+            serde_json::json!({"error": "pen not found or recovery key mismatch"}).to_string(),
+        ),
+        (
+            200,
+            serde_json::json!({
+                "group_id": gid.to_hex(),
+                "pinned_relay_url": "https://relay1.example",
+                "allowed_relay_urls": ["https://relay1.example"],
+                "recovery_wrap_owner_epoch": 1,
+                "recovery_wrap_gmk_epoch": null,
+                "recovery_wrap_cbor_hex": null,
+            })
+            .to_string(),
+        ),
+    ]));
+    let responses_srv = Arc::clone(&responses);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let hdrs = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let cl: usize = hdrs
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + cl {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let first_line = hdrs.lines().next().unwrap_or("").to_owned();
+            let body_str = String::from_utf8_lossy(&buf[header_end..header_end + cl]).into_owned();
+            captured_srv.lock().unwrap().push((first_line, body_str));
+
+            let (code, resp_body) = responses_srv.lock().unwrap().remove(0);
+            let reason = if code == 200 { "OK" } else { "Not Found" };
+            let raw = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(raw.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = RegistryClient::new(Url::parse(&format!("http://{addr}")).unwrap(), true).unwrap();
+
+    // 1. Challenge request sends empty `{}` body.
+    let ch = client.request_recovery_challenge().await.unwrap();
+    assert_eq!(ch.challenge_hex, "00112233445566778899aabbccddeeff");
+    assert_eq!(ch.expires_at_unix, 1_900_000_060);
+
+    // 2. Lookup with backfilled recovery_wrap succeeds.
+    let found = client
+        .lookup_recovery_pen(&sk_rec, &ch.challenge_hex)
+        .await
+        .unwrap()
+        .expect("unique match must return Some");
+    assert_eq!(found.group_id, gid);
+    let wrap_meta = found.recovery_wrap.expect("wrap metadata present");
+    assert_eq!(wrap_meta.owner_epoch, 1);
+    assert_eq!(wrap_meta.gmk_epoch, 2);
+
+    // 3. Lookup with None wrap (pre-upgrade pen) succeeds with recovery_wrap == None.
+    let pre_upgrade = client
+        .lookup_recovery_pen(&sk_rec, &ch.challenge_hex)
+        .await
+        .unwrap()
+        .expect("pre-upgrade pen must return Some");
+    assert!(pre_upgrade.recovery_wrap.is_none());
+
+    // 4. Uniform 404 returns Ok(None).
+    assert!(
+        client
+            .lookup_recovery_pen(&sk_rec, &ch.challenge_hex)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 5. Partial recovery_wrap fields fail closed with Protocol error.
+    let partial_err = client
+        .lookup_recovery_pen(&sk_rec, &ch.challenge_hex)
+        .await
+        .expect_err("partial recovery_wrap metadata must fail closed");
+    assert!(matches!(partial_err, RegistryClientError::Protocol(_)));
+
+    srv.await.unwrap();
+    let reqs = captured_requests.lock().unwrap();
+    assert_eq!(reqs[0].0, "POST /v2/recovery/challenge HTTP/1.1");
+    assert_eq!(reqs[0].1, "{}");
+    assert_eq!(reqs[1].0, "POST /v2/recovery/lookup HTTP/1.1");
+    assert_eq!(
+        reqs[1].1,
+        r#"{"challenge_hex":"00112233445566778899aabbccddeeff"}"#
+    );
+    assert!(
+        !reqs[0].1.contains("pen_slug") && !reqs[1].1.contains("pen_slug"),
+        "recovery challenge and lookup must never send pen_slug on the wire"
+    );
+}

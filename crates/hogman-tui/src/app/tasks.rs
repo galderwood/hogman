@@ -313,11 +313,9 @@ pub(super) fn spawn_foreground_action(
                     recipient,
                     body,
                 } => BgTaskResult::Action(execute_send_dm(ctx, pen_slug, recipient, body).await),
-                KeyAction::SendShout {
-                    pen_slug,
-                    body,
-                    pinned,
-                } => BgTaskResult::Action(execute_send_shout(ctx, pen_slug, body, pinned).await),
+                KeyAction::SendShout { pen_slug, body } => {
+                    BgTaskResult::Action(execute_send_shout(ctx, pen_slug, body).await)
+                }
                 KeyAction::SyncPen { pen_slug } => {
                     BgTaskResult::Action(execute_sync_pen(ctx, pen_slug).await)
                 }

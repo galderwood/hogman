@@ -54,7 +54,7 @@ hogman close                       # optional: close an open door early
 
 # 4. Send encrypted messages, app envelopes, and pen shouts via the PO Box
 hogman msg @bob "hello"            # direct message (or --peer @bob/laptop --app <ns> for typed app envelopes, <= 44 KiB)
-hogman shout "dinner at 6"         # GMK-encrypted #pen shout (--pin for pen owners; <= 16 KiB)
+hogman msg --all "dinner at 6"     # GMK-encrypted #pen shout (<= 16 KiB)
 hogman inbox                       # sync and display messages (`hogman inbox --watch --json` streams live via daemon)
 
 # 5. Send a file or folder directly peer-to-peer (direct-only, pull-only, refuses relay fallback)

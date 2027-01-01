@@ -190,11 +190,9 @@ pub(super) fn handle_modal_key_event(
             return KeyAction::None;
         }
         Some(ModalState::ComposeMessage {
-            is_owner,
             mode,
             active_field,
             recipient,
-            pinned,
             error,
             ..
         }) => {
@@ -211,19 +209,7 @@ pub(super) fn handle_modal_key_event(
                     }
                     _ => ComposeField::Body,
                 };
-                if *mode == ComposeMode::Direct {
-                    *pinned = false;
-                }
                 *error = None;
-                return KeyAction::None;
-            }
-            if modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(code, KeyCode::Char('p' | 'P'))
-            {
-                if *mode == ComposeMode::Shout && *is_owner {
-                    *pinned = !*pinned;
-                    *error = None;
-                }
                 return KeyAction::None;
             }
             if *mode == ComposeMode::Direct
@@ -665,11 +651,9 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         }
         ModalState::ComposeMessage {
             pen_slug,
-            is_owner,
             mode,
             recipient,
             body,
-            pinned,
             ..
         } => {
             let body_clean = body.as_str().trim().to_owned();
@@ -700,7 +684,6 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                     KeyAction::SendShout {
                         pen_slug,
                         body: body_clean,
-                        pinned: pinned && is_owner,
                     }
                 }
             }

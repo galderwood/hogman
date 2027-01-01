@@ -322,7 +322,6 @@ pub(crate) enum KeyAction {
     SendShout {
         pen_slug: String,
         body: String,
-        pinned: bool,
     },
     SyncPen {
         pen_slug: String,
@@ -339,7 +338,7 @@ pub(crate) enum KeyAction {
 impl KeyAction {
     /// Returns the target `pen_slug` if executing this action requires an unlocked local owner
     /// vault when the pen is locally owned and password-sealed.
-    fn requires_owner_vault_pen(&self) -> Option<&str> {
+    pub(crate) fn requires_owner_vault_pen(&self) -> Option<&str> {
         match self {
             Self::OpenDoor { pen_slug, .. }
             | Self::ResolveLiveKnock { pen_slug, .. }
@@ -349,11 +348,6 @@ impl KeyAction {
             | Self::CommitOwnDeviceBackfill { pen_slug, .. }
             | Self::KickDevice { pen_slug, .. }
             | Self::KickMember { pen_slug, .. } => Some(pen_slug.as_str()),
-            Self::SendShout {
-                pen_slug,
-                pinned: true,
-                ..
-            } => Some(pen_slug.as_str()),
             Self::CloseDoor {
                 pen_slug: Some(pen_slug),
                 ..

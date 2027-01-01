@@ -745,28 +745,20 @@ pub async fn execute_send_shout(
     ctx: CommandContext,
     pen_slug: String,
     body_text: String,
-    pinned: bool,
 ) -> ActionReport {
     match send_shout_for_pen(
         &ctx.state_dir,
         &pen_slug,
         body_text,
-        pinned,
         ctx.allow_insecure_http,
-        &ctx.owner_unlock_cache,
         true,
     )
     .await
     {
         Ok(res) => {
             let safe_pen = sanitize_single_line(&res.pen_slug);
-            let label = if res.outcome.pinned {
-                "pinned shout"
-            } else {
-                "shout"
-            };
             let msg = format!(
-                "Posted {label} #{} to #{safe_pen} (epoch {}).",
+                "Posted shout #{} to #{safe_pen} (epoch {}).",
                 res.outcome.seq, res.outcome.gmk_epoch
             );
             ActionReport {

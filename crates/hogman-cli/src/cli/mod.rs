@@ -454,7 +454,6 @@ fn dispatch_cli_command(
                     pen: a.pen,
                     peer: a.peer,
                     all: a.all,
-                    pin: a.pin,
                     app: a.app,
                     stdin: a.stdin,
                     file: a.file,

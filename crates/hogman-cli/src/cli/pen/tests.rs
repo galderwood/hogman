@@ -371,16 +371,11 @@ fn init_summary_and_ready_footer_format_cleanly() {
     let offline_plain = format_init_created_line("myfarm", DEFAULT_PEN_APEX, true, false);
     assert_eq!(offline_plain, "✓ Created pen 'myfarm' (offline)");
 
-    let footer_host = format_init_ready_footer(true);
+    let footer_host = format_init_ready_footer();
     assert!(footer_host.starts_with("\nReady! Next steps:\n"));
     assert!(footer_host.contains("hogman vt100"));
     assert!(footer_host.contains("hogman share <name> <target>"));
     assert!(footer_host.contains("hogman open"));
-
-    let footer_client = format_init_ready_footer(false);
-    assert!(footer_client.contains("hogman vt100"));
-    assert!(!footer_client.contains("hogman share"));
-    assert!(footer_client.contains("hogman open"));
 }
 
 #[test]
@@ -497,8 +492,6 @@ async fn init_offline_persists_identity_defaults_and_survives_readonly_config() 
             device_name: Some("dev-laptop-1".to_owned()),
             registry: Some(Url::parse("https://registry.example").unwrap()),
             relays: Vec::new(),
-            server: false,
-            client_only: true,
             no_browser_open: true,
             offline: true,
             no_service: true,
@@ -548,8 +541,6 @@ async fn init_offline_persists_identity_defaults_and_survives_readonly_config() 
                 device_name: Some("dev-laptop-2".to_owned()),
                 registry: Some(Url::parse("https://registry.example").unwrap()),
                 relays: Vec::new(),
-                server: false,
-                client_only: true,
                 no_browser_open: true,
                 offline: true,
                 no_service: true,
@@ -739,8 +730,6 @@ async fn owner_kem_init_and_recover_rotates_key_and_updates_directory_owner_ek()
             device_name: Some("owner-mac".to_owned()),
             registry: Some(reg_url.clone()),
             relays: Vec::new(),
-            server: false,
-            client_only: false,
             no_browser_open: true,
             offline: false,
             no_service: true,

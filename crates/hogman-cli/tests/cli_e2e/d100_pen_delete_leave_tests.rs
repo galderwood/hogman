@@ -139,7 +139,6 @@ async fn init_pen(owner_dir: &Path, reg_url: &str, slug: &str, handle: &str) -> 
             handle,
             "--device-name",
             "owner-laptop",
-            "--client-only",
             "--no-service",
             "--no-browser-setup",
             "--registry",

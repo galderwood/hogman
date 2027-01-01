@@ -283,7 +283,7 @@ async fn load_verified_host_context_inner(
             };
             if is_owner {
                 bail!(
-                    "Hosting is not enabled on this computer ({device_display}); re-enroll this device without `--client-only` to enable hosting."
+                    "Hosting is not enabled on this computer ({device_display}); re-enroll this device to enable hosting."
                 );
             }
         }
@@ -299,11 +299,11 @@ async fn load_verified_host_context_inner(
         }
         if opts.inspect_owner_hint {
             bail!(
-                "Hosting is not enabled on this computer ({device_display}); ask your pen owner to re-enroll this device without `--client-only`."
+                "Hosting is not enabled on this computer ({device_display}); ask your pen owner to re-enroll this device."
             );
         }
         bail!(
-            "Hosting is not enabled on this computer ({device_display}) for pen '{}'; re-enroll this device without `--client-only` to enable hosting.",
+            "Hosting is not enabled on this computer ({device_display}) for pen '{}'; re-enroll this device to enable hosting.",
             initial_rec.pen_slug
         );
     }

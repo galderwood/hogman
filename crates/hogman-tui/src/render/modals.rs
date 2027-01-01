@@ -292,7 +292,7 @@ fn build_modal_spec<'a>(modal: &'a ModalState, theme: &Theme, debouncing: bool) 
             let (role_str, role_style) = if *is_owner_handle_collision {
                 ("[!OWN] OWNER-HANDLE collision (host forced OFF; Step 2 OWNER-HANDLE)", theme.err_text())
             } else if *client_only {
-                ("client-only (--client-only; Tab to enable hosting)", theme.base())
+                ("client-only (Tab to enable hosting)", theme.base())
             } else if *wants_host || *door_kind == DoorKind::AddOwnDevice {
                 ("desktop (hosting enabled; Tab for client-only)", theme.bright())
             } else {

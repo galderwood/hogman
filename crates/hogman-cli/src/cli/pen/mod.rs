@@ -570,7 +570,6 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                     registry: a.registry,
                     handle: a.handle,
                     device_name: a.device_name,
-                    client_only: a.client_only,
                     authority_log: a.authority_log,
                     offline: a.offline,
                     lock: a.lock,

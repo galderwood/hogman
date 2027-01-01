@@ -32,9 +32,6 @@ The installer verifies the release's Ed25519 signature (plus the dedicated promo
 #    hosting is enabled by default)
 hogman init --handle alice
 
-#    For a cold-owner laptop that should NOT host shares, pass --client-only:
-#    hogman init --client-only --handle alice
-
 # 2. Share a local web app or static folder, or expose a TCP/UDP/Unix service
 hogman share notes http://127.0.0.1:8080
 #    Add --direct-only for high-bandwidth web/folder shares that should refuse relay fallback:
@@ -68,7 +65,7 @@ hogman receive                     # on the recipient (accepts the offer and pul
 - `hogman listen` / `hogman connect`: peer-authenticated TCP, UDP, TCP+UDP, or Unix-socket tunnels over unified `ALPN_STREAM` (with optional `http_identity = true` for `X-Hogman-*` headers).
 - `hogman msg <@handle>` / `hogman shout`: offline, store-and-forward E2E encrypted PO Box envelopes (`<= 44 KiB` direct, `<= 16 KiB` shouts). PO Box envelopes are **not** for raw secrets: decrypted payloads appear in `hogman inbox` and `/v1/pens/{pen}/messages`. Use `hogman send` for sensitive file transfers (direct-only, pull-only P2P), or encrypt secrets at the app layer before sending over `hogman msg --app`.
 
-Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. Although `hogman daemon` never loads the owner private key (`sk_owner`) into memory, on a default install the owner key is still stored on the same machine under the same OS user account — so anything running as that user (including a compromised daemon or `[services.*]` addon) can reach it unless protected by the opt-in `HGO1` local passphrase vault or kept on a separate cold-owner machine (`hogman init --client-only` + hosting from a separate device enrolled via `hogman open` / `hogman knock` / `hogman approve`). Always compare the 6-digit verification code over a channel outside Hogman.
+Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. Although `hogman daemon` never loads the owner private key (`sk_owner`) into memory, on a default install the owner key is still stored on the same machine under the same OS user account — so anything running as that user (including a compromised daemon or `[services.*]` addon) can reach it unless protected by the opt-in `HGO1` local passphrase vault or kept on a dedicated owner machine that does not host shares (with shares hosted from a separate device enrolled via `hogman open` / `hogman knock` / `hogman inbox approve`). Always compare the 6-digit verification code over a channel outside Hogman.
 
 Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman vt100` whenever you want the live pen console.
 
